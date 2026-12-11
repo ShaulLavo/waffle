@@ -12,6 +12,7 @@ const EMPTY_BYTES = new Uint8Array(0)
 
 /** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
 export interface ProcIdentity {
+  readonly taskPid: number
   readonly comm: Uint8Array
   readonly uid: number
   readonly gid: number
@@ -40,10 +41,8 @@ export class ProcfsSource implements ProcfsHooks {
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined
   /**
-   * @param left The identities of contexts that left while a row still names them. A process
-   * frees its descriptors at exit but, as Linux keeps `comm` and credentials until reap, its
-   * zombie keeps its name. Each context exit drops the entries no row names any more, so the map
-   * never holds more than the rows plus the context that just left.
+   * @param left Identity only, without descriptors. A published leader names the context
+   * of its zombie. Before publication a fork reservation holds the child's pid instead.
    */
   constructor(
     private readonly contexts: FsContextTable,
@@ -158,8 +157,8 @@ export class ProcfsSource implements ProcfsHooks {
   /**
    * What `row` shows: its own context, live or kept past its exit. A row with no record of its
    * own yet shows its parent's, as a Linux child shows its parent's image between `clone` and
-   * `execve`: a spawned child before the page attaches its lane, a fork child that exits without
-   * exec. Unlike Linux, that view's start time is its parent's too, until the child's own record
+   * `execve`: a spawned child before the page attaches its lane.
+   * That view also shows the parent's start time until the child's own record
    * is published. The parent word is written once, at publication, so it names the spawner. With no live
    * parent, such as a root before the owner binds its context, the row is not shown yet.
    */
@@ -190,27 +189,27 @@ export class ProcfsSource implements ProcfsHooks {
   }
 
   /**
-   * Keep a leaving context's identity, and drop every kept one no row names any more. The kernel
-   * does not see a reap, so a reaped zombie's entry goes here, at the next context exit, not at
-   * the reap itself; the map holds at most the rows plus the context that just left.
+   * Keep an identity while a published leader names its context or a reservation holds its
+   * pid. The kernel sees neither the reap nor the reservation release. The next context exit
+   * sweeps both, so the map stays bounded by the directory rows.
    */
   private keepLeaving(proc: Readonly<FsContext>): void {
     const rows = this.rows
     if (!rows) return
     this.left.set(proc.context, identityOf(proc))
-    const named = new Set(
-      Array.from(this.directories.values()).flatMap((directory) =>
-        rows.captureProcRows(directory).map((row) => row.context),
-      ),
-    )
-    for (const context of this.left.keys()) {
-      if (!named.has(context)) this.left.delete(context)
+    const named = new Set<number>()
+    const reserved = new Set<number>()
+    for (const directory of this.directories.values())
+      rows.collectProcIdentities(directory, named, reserved)
+    for (const [context, identity] of this.left) {
+      if (!named.has(context) && !reserved.has(identity.taskPid)) this.left.delete(context)
     }
   }
 }
 
 function identityOf(proc: Readonly<FsContext>): ProcIdentity {
   return {
+    taskPid: proc.taskPid,
     comm: proc.image?.comm ?? EMPTY_BYTES,
     uid: proc.caller.uid,
     gid: proc.caller.gid,

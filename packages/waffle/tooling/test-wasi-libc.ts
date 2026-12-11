@@ -49,6 +49,7 @@ import {
 import {
   buildForkFixtures,
   forkCachedArtifacts,
+  forkProcFixtures,
   optimizeForkArtifact,
   verifyForkArtifactSet,
   verifyForkFixtures,
@@ -986,6 +987,9 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
         source,
       ].concat(objects, ["-o", join(root, `${name}.wasm`)]),
     )
+  }
+  for (const name of (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures)) {
+    const source = join(repo, `tests/fixtures/${name}.c`)
     await run([
       process.env.CC ?? "cc",
       "-O2",
@@ -1078,7 +1082,7 @@ async function verifySplitLtoSjljFixtures(): Promise<void> {
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
 async function runNativeComparedOracles(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat([
+  const compared = (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures, [
     sjljFixture,
     s1bSignalFixture,
     s2aSignalFixture,

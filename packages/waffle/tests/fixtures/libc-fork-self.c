@@ -1,5 +1,6 @@
 // A fork child reads its own task while running its first image, before exec or exit.
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <string.h>
 #include "libc-fixture.h"
@@ -21,11 +22,24 @@ static void check_self(pid_t parent) {
   check(atoi(line) == getpid() && ppid == parent && state == 'R', "self identity");
 }
 
+static void check_private_fd(pid_t parent) {
+  int fd = open("/dev/null", O_RDONLY);
+  check(fd >= 0, "open child descriptor");
+  char path[64], target[128];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  check(readlink(path, target, sizeof target) > 0, "child descriptor listed");
+  snprintf(path, sizeof path, "/proc/%d/fd/%d", (int)parent, fd);
+  errno = 0;
+  check(readlink(path, target, sizeof target) == -1 && errno == ENOENT, "parent descriptor absent");
+  check(close(fd) == 0, "close child descriptor");
+}
+
 int main(void) {
   pid_t parent = getpid();
   pid_t child = fork();
   if (child == 0) {
     check_self(parent);
+    check_private_fd(parent);
     _exit(3);
   }
   check(child > 0, "fork");
