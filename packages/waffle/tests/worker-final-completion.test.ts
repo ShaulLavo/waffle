@@ -22,7 +22,7 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
 import { readOutcome, claimOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { setSignalDisposition, takeSignal } from "../proc/signals.js";
+import { setSignalDisposition, takeSignal, SignalClaim } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import { ProcessError, ProcessErrno, type ProcessContext } from "../proc/types.js";
 import {
@@ -34,6 +34,7 @@ import {
 } from "../proc/worker-client.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { guestChannel, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 
@@ -92,6 +93,7 @@ async function fixture() {
     const descriptors = new DescriptorTable();
     descriptorTables.push(descriptors);
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: {
@@ -126,7 +128,7 @@ async function fixture() {
     }
   }
   async function spawn(parent: WorkerProcessClient, job: number) {
-    const pid = await parent.spawnAsync(parent.pid, {
+    const pid = await publishHostSpawn(parent, parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},

@@ -22,15 +22,15 @@ test("the persistent interrupt revision pins the exact admission implementation"
     { revision: INTERRUPT_REWRITER_REVISION, hashes },
     "Bump INTERRUPT_REWRITER_REVISION and update its pinned hashes after any rewriter or limits-decoder edit",
   ).toEqual({
-    revision: 30,
+    revision: 33,
     hashes: {
       "interrupt/rewriter-internal.ts":
-        "17e8176379380123de81f1093f119dfd8e4d667e19cc8b411418335f7957b87d",
+        "7c2de0db0a4cd8e31d36f70aa6cb59edfd7909fe21276457fcc124be1fdef4f2",
       "memory/limits.ts": "28f46d96ba47f59c141d447620ca36a75a6c925ad81a8f277e3a6e7adf24daad",
-      "core/preview1-abi.ts": "7537f3dd60a64b20569cde47a99c1b7350c589c23601b8fe14f94cf50b47b778",
+      "core/preview1-abi.ts": "cabdba13548427dce2798c1f851e7ca3f2ed073889ef4dc773d761aa20537e55",
       "core/interrupt-profile.ts":
         "8d1cbffaf2c2aa903fc8e2937966655227b0fa019c1ea5f8042d8ba22617fe4f",
-      "memory/wasm-format.ts": "0b75ddac5ede63435d1a9ffd0d00b1fc130ef695e306ec10c7257446a7f5b7aa",
+      "memory/wasm-format.ts": "1aa8036fe87d1dc91ed5e39e9f514eef37205c09ee069f6de2bbb4ef1e56f467",
     },
   });
 });

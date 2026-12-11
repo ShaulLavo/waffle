@@ -11,7 +11,7 @@ import {
 } from "./fixtures/staged-open-matrix.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EEXIST, EIO, ENOTCAPABLE } from "../core/control/errno.js";
+import { EACCES, EEXIST, EIO, ENOENT, ENOTCAPABLE } from "../core/control/errno.js";
 import { wasiErrnoName } from "../core/control/errno-names.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
@@ -104,7 +104,7 @@ import {
   FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   MAX_OPEN_FDS_PER_PROCESS,
   PinWordRegistry,
   SlotKind,
@@ -124,6 +124,7 @@ import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
+import { startChild } from "./support/spawn.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -169,9 +170,9 @@ function makeAbiHarness() {
     pid: 1,
     cwd: () => "/",
     jobOf: () => 1,
-    spawn: (_pid: number, request: SpawnRequest) => {
+    requestSpawn: (_pid: number, request: SpawnRequest) => {
       lastSpawn = request;
-      return 42;
+      return { poll: () => 42, cancel: () => false };
     },
     exec: (_pid: number, request: unknown) => {
       lastExec = request;
@@ -222,7 +223,7 @@ async function createExactOwnerHarness(options?: {
 }) {
   const pinRegistry = new PinWordRegistry();
   const engine = new VfsEngine();
-  const processTable = new KernelProcessTable(engine, { pinRegistry });
+  const processTable = new FsContextTable(engine, { pinRegistry });
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     useWaitAsyncDoorbell: true,
@@ -2838,13 +2839,17 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         await removeMissing();
       }
       expect(lines).toEqual(matrixExpected());
+      // As Linux's name_to_int, a leading zero names no descriptor.
+      for (const path of ["/dev/fd/04", "/proc/self/fd/04", "/dev/fd/00"]) {
+        expect([path, await spawnOpen(path, { access: "read" })]).toEqual([path, -ENOENT]);
+      }
     } finally {
       await h.dispose();
     }
   });
 });
 
-function createKernelBackedRegistry(engine: VfsEngine, processTable: KernelProcessTable) {
+function createKernelBackedRegistry(engine: VfsEngine, processTable: FsContextTable) {
   return createEngineExecutableRegistry(engine, processTable, DEFAULT_EXEC_CALLER);
 }
 
@@ -4428,7 +4433,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
     });
     let caught: unknown;
     try {
-      supervisor.spawn(rootPid, {
+      startChild(supervisor, rootPid, {
         executable: "/bin/true",
         argv: ["/bin/true"],
         env: {},

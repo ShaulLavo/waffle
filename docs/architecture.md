@@ -18,7 +18,7 @@ start with [Getting started](getting-started.md).
 | `@waffle-os/runtime/preview/sw`     | App Service Worker        | `createPreviewServiceWorker`, `PreviewClient` (DOM-free)                                                                                                                                                                                 |
 | `@waffle-os/runtime/network`        | Standalone net            | `loadNetworkModule`, standalone Rust `wasm32` network module loader, `NetConnect` types                                                                                                                                                  |
 | `@waffle-os/runtime/adapter/host`   | Runtime adapters (page)   | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `RuntimeTerminal`, `OpenTerminalOptions`, `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
-| `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, pipe and terminal codecs                                                                                    |
+| `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, `SignalClaim`, pipe and terminal codecs                                                                     |
 | `@waffle-os/runtime/adapter/net`    | Network adapters          | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol                                                                                                                                                    |
 | `@waffle-os/runtime/adapter/node`   | Node/Bun CLIs & tests     | Node WASI descriptor bridge, `Wasi`, `FilesystemClient`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes)                                                                                                                 |
 | `@waffle-os/runtime/workers/*`      | Non-Vite bundlers         | Explicit worker entries (`./workers/fs`, `./workers/preview1`, `./workers/notification`, `./workers/gpu`)                                                                                                                                |
@@ -63,9 +63,14 @@ its process request.
 [Process image replacement](host-abi.md#process-image-replacement) keeps the PID and process lifetime while stopping the old Worker and memory ticket before admitting the next image.
 The current request, cwd, descriptors and handle live on `ProcessRecord.image`; process identity, outcome and waiters stay on the record. Adapter `ProcessContext` fields retain their shape.
 
-`reserveSpawn` synchronously snapshots argv/env/cwd and retains descriptor bindings (including
-nonstandard fds); `start` asynchronously resolves the module and launches the worker. `spawn`
-combines them without waiting. `ProcessIdentityAllocator` supplies monotonic ids in shared
+The process owner serves every spawn: guests request one through `ProcessABI`, Worker-side
+callers through the blocking `WorkerProcessClient.spawn`, a page command root through
+`publishHostSpawn`, and embedders through `runtime.spawn` or `runtime.run`. The owner commits the
+child's directory row, then the page adopts it with `reserveAdmittedSpawn`, which synchronously
+snapshots argv/env/cwd and retains descriptor bindings (including nonstandard fds); `start`
+asynchronously resolves the module and launches the worker. The borrowed `RuntimeSupervisor`
+exposes neither reservation. `reserveSpawn`, which reserves without an owner, serves only
+supervisor-level tests. `ProcessIdentityAllocator` supplies monotonic ids in shared
 memory so a blocked guest can reserve its pid before the page imports the service.
 `wait` is nonblocking; `waitForExit` and `onChildExit` provide asynchronous completion.
 Missing and non-runnable executables publish a typed `start-failed` outcome with
@@ -74,8 +79,8 @@ failures; shell-facing status helpers may derive conventional 127 (missing) and 
 values separately.
 
 `WorkerProcessClient` and `WorkerProcessBroker` connect a worker's descriptor table to that same
-supervisor. `createWorkerProcessTransport` reserves shared process identities; spawn retains
-serialized capabilities before posting its admission message. `WorkerDescriptorCodec` keeps the
+supervisor. `createWorkerProcessTransport` reserves shared process identities; a spawn request retains
+serialized capabilities before publishing to the owner. `WorkerDescriptorCodec` keeps the
 transport independent of each resource implementation. `createFilesystemDescriptorCodec` transfers
 file and directory capabilities with independent child pins and one shared open-file cursor, so
 closing, unlinking or terminating the parent cannot invalidate an admitted child's descriptions.

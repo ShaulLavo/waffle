@@ -89,10 +89,22 @@ export function writeFilestat(
   write.u64(ptr + 56, node?.ctime ?? 0n);
 }
 
+/**
+ * Fill a filestat layout for `node`, or for a descriptor-only stream of `streamType`.
+ * `streamRdev` is the device number of a stream with no inode behind it.
+ */
+type FilestatEncoder = (
+  write: FilestatWriter,
+  ptr: number,
+  node: FileStat | null,
+  streamType: number,
+  streamRdev?: bigint,
+) => void;
+
 /** A filestat layout: its size in guest memory and the encoder that fills it. */
 export interface FilestatRecord {
   readonly bytes: number;
-  readonly encode: typeof encodeFilestat;
+  readonly encode: FilestatEncoder;
 }
 
 /** The Preview 1 `filestat` record. */

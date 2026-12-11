@@ -67,6 +67,8 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 let runtime: Runtime | undefined;
@@ -221,6 +223,7 @@ async function runChild(
   descriptorTables.push(descriptors);
   const notices: WorkerProcessMessage[] = [];
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: {
@@ -235,7 +238,7 @@ async function runChild(
     postMessage: (message) => notices.push(message),
     processOwner: service.processOwner(root),
   });
-  const child = await client.spawnAsync(root, {
+  const child = await publishHostSpawn(client, root, {
     processKind,
     executable: "/app",
     argv: [],

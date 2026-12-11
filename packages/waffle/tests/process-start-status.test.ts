@@ -8,6 +8,7 @@ import type { ProcessService } from "../proc/abi.js";
 import type { ProcessContext } from "../proc/types.js";
 import { createOwnerCommits } from "./owner-harness.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -25,6 +26,8 @@ const {
   workerProcessState,
   confirmWorkerProcessJob,
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client");
+const { publishHostSpawn } =
+  isolated.load<typeof import("../proc/owner/host-spawn.js")>("owner/host-spawn");
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] };
@@ -251,6 +254,7 @@ test("a reused process slot rejects stale startup read, mark and claim without a
     discard() {},
   };
   const parent = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec,
@@ -259,7 +263,7 @@ test("a reused process slot rejects stale startup read, mark and claim without a
   });
   const childDescriptors = new DescriptorTable();
   try {
-    const pid = await parent.spawnAsync(parent.pid, request),
+    const pid = await publishHostSpawn(parent, parent.pid, request),
       oldTransport = owner.transport(pid);
     const state = workerProcessState(oldTransport),
       child = new WorkerProcessClient({
@@ -280,7 +284,7 @@ test("a reused process slot rejects stale startup read, mark and claim without a
     confirmWorkerProcessJob(oldTransport);
     expect(parent.wait(parent.pid, pid)).toEqual({ kind: "exited", code: 127, status: 127 });
     parent.waitJob(parent.pid, state.job);
-    const next = await parent.spawnAsync(parent.pid, request),
+    const next = await publishHostSpawn(parent, parent.pid, request),
       nextTransport = owner.transport(next);
     expect(nextTransport.slot).toBe(oldTransport.slot);
     expect(next).not.toBe(pid);
@@ -441,13 +445,14 @@ for (const adapter of ["worker", "supervisor"] as const)
         discard() {},
       };
       const parent = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport,
         descriptors,
         codec,
         postMessage() {},
         processOwner: owner.channel(transport),
       });
-      const pid = await parent.spawnAsync(parent.pid, request),
+      const pid = await publishHostSpawn(parent, parent.pid, request),
         childTransport = owner.transport(pid),
         state = workerProcessState(childTransport);
       const registry = new ExecutableRegistry(),

@@ -17,10 +17,12 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerProcessClientOptions,
+  type ImageOwnerOptions,
+  type WorkerProcessClientBaseOptions,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import { SignalClaim } from "../proc/signals.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import {
@@ -33,6 +35,7 @@ import {
   spawnableFilesystem,
   type SpawnableHooks,
 } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const ready = () => {};
 
@@ -129,7 +132,7 @@ async function fixture(options: FixtureOptions = {}) {
   const descriptors = new DescriptorTable();
   const client = (
     transport: WorkerProcessTransport = root,
-    overrides: Partial<WorkerProcessClientOptions> = {},
+    overrides: Partial<WorkerProcessClientBaseOptions> & ImageOwnerOptions = {},
   ) =>
     new WorkerProcessClient({
       transport,
@@ -162,9 +165,9 @@ async function fixture(options: FixtureOptions = {}) {
   /** A spawn from `source`, a guest image on `transport` whose launch started no Worker. */
   async function guestSpawn(source: WorkerProcessTransport, input = request) {
     const channel = guestChannel(ownerWorker(), source, filesystemOf(source), broker);
-    const guest = client(source, { processOwner: channel });
+    const guest = client(source, { processOwner: channel, signalClaim: SignalClaim.MAIN });
     owner.hold();
-    const pid = await guest.spawnAsync(guest.pid, input);
+    const pid = await publishHostSpawn(guest, guest.pid, input);
     const payload = ownerWorker().payloads.get(pid)!;
     await owner.deliver();
     await broker.admitted(pid);

@@ -118,6 +118,15 @@ export const WasmOp = Object.freeze({
   PrefixAtomic: 0xfe,
 } as const);
 
+/** Immediate sizes in bytes of `f32.const`, `f64.const` and a `v128` constant or shuffle. */
+export const WASM_F32_BYTES = 4;
+export const WASM_F64_BYTES = 8;
+export const WASM_V128_BYTES = 16;
+
+/** The alignment exponent (log2 of bytes) the memarg of each atomic wait must carry. */
+export const WASM_WAIT32_ALIGN_LOG2 = 2;
+export const WASM_WAIT64_ALIGN_LOG2 = 3;
+
 /** Global mutability byte. */
 export const WasmMutability = Object.freeze({ Const: 0, Var: 1 } as const);
 
@@ -231,6 +240,24 @@ export const WasmCustomSection = Object.freeze({
   Dylink: "dylink",
   Dylink0: "dylink.0",
 } as const);
+
+/*
+ * The two domains below are plain `as const` literals, not `Object.freeze` calls, so a bundle
+ * that imports this module without them (core does) drops them.
+ */
+
+/** The wasi-threads ABI: the `wasi.thread-spawn` import and the `wasi_thread_start` entry export. */
+export const WasiThreads = {
+  Module: "wasi",
+  Spawn: "thread-spawn",
+  Start: "wasi_thread_start",
+} as const;
+
+/** Supervised wait imports the interrupt rewriter adds to `WasmImportModule.RuntimeProc`. */
+export const WasmWaitImport = {
+  Wait32: "__waffle_wait32",
+  Wait64: "__waffle_wait64",
+} as const;
 
 /** Fork-profile function imports of `WasmImportModule.RuntimeProc`. */
 export const WasmForkImport = Object.freeze({

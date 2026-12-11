@@ -33,10 +33,12 @@ import {
   setSignalDisposition,
   SignalDisposition,
   SignalMaskHow,
+  SignalClaim,
 } from "../proc/signals.js";
 import { Signal } from "../proc/types.js";
 import { createRuntime } from "../runtime.ts";
 import { TestVfs } from "./vfs-test-fs.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const SIGPIPE_BIT = 1n << BigInt(Signal.SIGPIPE - 1);
 const encoder = new TextEncoder();
@@ -809,6 +811,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     });
     const notices: Parameters<typeof service.runtimeMessage>[0][] = [];
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec: pipes.codec(),
@@ -825,7 +828,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       reader.close();
       const brokenFd = descriptors.open(writer, RIGHT_FD_WRITE, 0n);
       try {
-        const child = await client.spawnAsync(root.pid, {
+        const child = await publishHostSpawn(client, root.pid, {
           executable,
           argv: [executable],
           env: {},

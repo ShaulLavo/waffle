@@ -13,6 +13,8 @@ import type { GraphicsGrant, GraphicsOpen } from "../../../browser/display/proto
 import { pressureBurst } from "./qualification-contract.js";
 import { ownershipPeerInput } from "./peer-input.js";
 import { interceptEventHandler } from "../event-handler-property.js";
+import { SignalClaim } from "../../../proc/signals.js";
+import { publishHostSpawn } from "../../../proc/owner/host-spawn.js";
 
 interface Run {
   pid: number;
@@ -228,6 +230,7 @@ async function root() {
     stop: () => descriptors.dispose(),
   });
   client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec: createWorkerPipeCodec(),
@@ -263,7 +266,7 @@ export async function launchTriangle(
   const imports: unknown[] = [];
   importEvents.set(authorityToken, imports);
   ownAuthority.set(authorityToken, []);
-  const pid = await client.spawnAsync(rootPid, {
+  const pid = await publishHostSpawn(client, rootPid, {
     executable: `/bin/${program}`,
     argv: Array.of<string>(program).concat(args),
     env: {

@@ -188,6 +188,15 @@ the browser's signal-only worker namespace also exposes it without activating th
 process service. The descriptor number itself (including stdio 0, 1 and 2) never
 determines its kind.
 
+### Pipe read readiness
+
+A `Stream` with `kind: "pipe"` reports the bytes it holds in `Readiness.nbytes` whenever it is
+readable, and `poll_oneoff` copies that count into the FD_READ event. libc's `poll` reports a
+hung-up pipe whose event carries `nbytes` 0 as `POLLHUP` alone, as Linux's `pipe_poll` does, and
+one with bytes left as `POLLIN | POLLHUP`. A host-supplied pipe stream that leaves `nbytes` out
+reads as drained once its writers close, and loses `POLLIN` while bytes remain. Waffle's own
+pipes report it. Sockets and terminals keep `POLLIN` with `POLLHUP` whatever the count.
+
 ## Guest pseudoterminals (TTY)
 
 Guests open and configure POSIX pseudoterminal pairs through the process owner's single
@@ -311,8 +320,18 @@ for the shared open description.
 Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` or `EXCL` returns `EINVAL` (28),
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
-Regular-file reopen checks [inode access policy](permissions.md) for read and write access.
-A write-only descriptor can reopen for reading when the inode permits reading. The caller's
+A regular-file reopen is a fresh open of the inode, and the filesystem's open decides its
+[access](permissions.md) as Linux's `may_open` does: from the caller's uid and groups, the inode's
+owner and mode, and the mount. A write-only descriptor can reopen for reading when the inode
+permits reading. A write or `TRUNC` open of a file on a read-only mount fails with `EROFS` (69),
+before the mode is consulted, as on a read-only Linux filesystem; a write or `TRUNC` open the mode
+refuses fails with `EACCES` (2). The same rules answer an open by name. After those inode and
+mount checks, the kernel still checks the source descriptor's own rights: a reopen asking for
+access they do not cover fails with `EACCES` (2), so reopening never widens a descriptor whose
+rights were narrowed. A write open (the libc's `O_WRONLY` or `O_RDWR`, which
+`path_open_mode` carries) or a `TRUNC` open of a directory fails with `EISDIR` (31) on any mount,
+by name or through a descriptor name. `O_DIRECTORY` on a regular file fails with `ENOTDIR` (54)
+before access is checked. The caller's
 live `/` preopen must carry `PATH_OPEN`, every requested right must fit the root preopen's
 inheriting rights, and `TRUNC` requires the root preopen's `PATH_FILESTAT_SET_SIZE` right.
 The source descriptor must also carry any requested [mode-mutation rights](#inode-mode-mutation)
@@ -338,7 +357,8 @@ of ordinary filesystem resolution. A trailing slash or `/.` requires a directory
 current descriptor table**, including inherited/remapped stdio and fd 3 when the root preopen
 has moved. They use the same reopen operation, while also checking the path-open directory's
 rights and the requested inheriting rights. A missing descriptor returns `ENOENT` (44), not
-`EBADF`. On Linux each name is a symbolic link to an open file, and opens treat it as one.
+`EBADF`. `N` is a decimal number without a leading zero, as Linux's `name_to_int` reads it, so
+`/dev/fd/03` names no descriptor and returns `ENOENT` too. On Linux each name is a symbolic link to an open file, and opens treat it as one.
 `O_CREAT` opens it without creating anything, `O_CREAT | O_EXCL` returns `EEXIST` (20), and
 `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. An open without the follow
 flag finds the link, unless a trailing slash follows it, and fails as it does on any
@@ -350,11 +370,21 @@ does not reach the descriptor unless a trailing slash follows the name. Because 
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
 open.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
-regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
-(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
-actions alike. These are WASI-only virtual names: the filesystem does not
+regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
+stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
+`/dev/full`, whose write then fails with `ENOSPC` (51). As on Linux, `O_TRUNC` asks for write
+permission on the file (`EACCES`, 2, otherwise) and empties it even in a read-only open, in
+`path_open` and spawn open actions alike. `fd_pread` of a devfs device reads what `fd_read` reads:
+zeros from `/dev/zero` and `/dev/full`. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
+
+`Wasi` neither checks an open's access nor truncates for an `O_TRUNC` open itself. A `FileSystem`
+given to `new Wasi({ fs })`, such as one an embedder passes through
+`@waffle-os/runtime/adapter/worker`, receives the access as `access` and the flag as
+`truncate: true` in the intent of `retain`, `reopen` or `create`. In that same open it must refuse
+an access the caller lacks (`EROFS` on a read-only mount, `EACCES` from the inode's mode), empty a
+regular file, and leave a device, FIFO or other kind untouched. Waffle's kernel-backed filesystem
+does this in the kernel's open.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`
@@ -744,6 +774,10 @@ reservation. Explicit BADF, SRCH and CHILD authority errors stay distinct.
 Filesystem capacity errors are normalized only at spawn, not other ABI calls.
 After the PID return, setup failures are collected as START_FAILED with the honest
 errno above; they cannot retroactively change the spawn call's return value.
+The process owner serves every spawn. An embedder that builds a `ProcessABI` over its own
+service supplies the owner either as `ProcessService.requestSpawn` or as the `requestSpawn`
+option on `ProcessABIOptions`, which takes precedence. With neither, `spawn` returns `-ENOSYS`
+(`-52`) before it reads the request.
 
 The initial Worker request carries the authoritative outcome before any dynamic
 process import. The instantiate phase and executor ready hook run only after
@@ -1010,8 +1044,11 @@ be ignored or handled.
 ### Logical process stop and continue
 
 Job-control stop and continue state is owned per logical process by the process owner
-(`proc/owner/stop.ts`) and coordinated with live execution rows via two per-row shared `Int32`
-control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
+(`proc/owner/stop.ts`) and coordinated with live execution rows via each row's shared `Int32`
+`jobStop` control word, a stop acknowledgement word for each image, and a root-level doorbell
+word. An image the owner launched acknowledges in its own park lane, so every thread of a process
+answers for itself; a page-held command or embedder channel, which has no park lane, acknowledges
+in the row's `jobStopAck`.
 
 - `SIGSTOP` (19) cannot be caught, ignored, or blocked; it always requests a logical stop.
 - `SIGTSTP` (20), `SIGTTIN` (21), and `SIGTTOU` (22) respect disposition and mask: ignored signals
@@ -1022,11 +1059,11 @@ control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
   `jobStop` for every live execution row of the logical process and wakes blocked workers (WASI
   `poll`/`sleep`, pipes, TTYs, shared-memory futex waits, and interrupt-rewritten Wasm loops,
   including pre-entry start sections and linked allocators). Each live member parks on `jobStop`
-  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in `jobStopAck`, and rings the
-  owner doorbell once. Only once every live member has parked (or physically stopped) does the
-  owner mark the logical stop complete, publish the unconsumed `STOPPED` event to the parent's
-  `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD` (`CLD_STOPPED`) unless the
-  parent set `SA_NOCLDSTOP`.
+  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in its acknowledgement word,
+  and rings the owner doorbell once. Only once every live member has parked (or physically
+  stopped) does the owner mark the logical stop complete, publish the unconsumed `STOPPED` event
+  to the parent's `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD`
+  (`CLD_STOPPED`) unless the parent set `SA_NOCLDSTOP`.
 - `SIGCONT` (18) cancels any pending stop signals (`19..22`) and any in-progress or completed
   logical stop, advances `jobStop` to the next even token, wakes all parked workers, and publishes
   an unconsumed `CONTINUED` event if the process had completed a stop (while also delivering
@@ -1829,6 +1866,8 @@ The 88-byte length-checked extended filestat cutover (`fd_filestat_ext`, `path_f
 removing the 80-byte `*_get_ext` imports) and `path_access` require `waffleHostInterface` 5.
 Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 5 with
 synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
+The 96-byte extended filestat, which adds a character device's number, requires
+`waffleHostInterface` 7.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -2065,19 +2104,20 @@ directories, and the umask applies to them. A program linked without the profile
 creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
 never more.
 
-The extended filestat is 88 bytes: the 64-byte Preview 1 record, four little-endian u32 words,
-and a little-endian u64 512-byte block count. Preview 1's own record and its padding are
-unchanged. `fd_filestat_ext` and `path_filestat_ext` require `buf_len == 88`; any other length
-returns `EINVAL` without writing any destination byte.
+The extended filestat is 96 bytes: the 64-byte Preview 1 record, four little-endian u32 words,
+a little-endian u64 512-byte block count and a little-endian u64 device number. Preview 1's own
+record and its padding are unchanged. `fd_filestat_ext` and `path_filestat_ext` require
+`buf_len == 96`; any other length returns `EINVAL` without writing any destination byte.
 
 | Offset | Field    | Meaning                                                                                  |
 | ------ | -------- | ---------------------------------------------------------------------------------------- |
 | 0      | filestat | The Preview 1 record                                                                     |
-| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO. Bit 4: `rdev` is set |
 | 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
 | 72     | uid      | The inode's owner                                                                        |
 | 76     | gid      | The inode's group                                                                        |
 | 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
+| 88     | rdev     | A character device's number in musl's `dev_t` layout, which `major()` and `minor()` decode |
 
 Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
 filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
@@ -2090,8 +2130,28 @@ from the main thread and from a thread alike.
 
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
-stream or socket, reports zero words, and flags zero apart from a pipe's bit 3. The rights, lookup flags and errors are those
-of `fd_filestat_get` and `path_filestat_get`.
+stream or socket, reports zero words, and flags zero apart from a pipe's bit 3 and a character
+device's bit 4. The rights, lookup flags and errors are those of `fd_filestat_get` and
+`path_filestat_get`.
+
+Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gives it, so libc's
+`st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same
+`st_rdev` as one file, and `cmp` stays quiet when its output is `/dev/null`.
+
+| Device                                        | Number (major:minor) |
+| --------------------------------------------- | -------------------- |
+| `/dev/null`, and the null device without devfs | 1:3                  |
+| `/dev/zero`                                   | 1:5                  |
+| `/dev/full`                                   | 1:7                  |
+| `/dev/random`                                 | 1:8                  |
+| `/dev/urandom`                                | 1:9                  |
+| `/dev/tty`                                    | 5:0                  |
+| A terminal with no pseudo-terminal behind it  | 5:1 (the console)    |
+| `/dev/ptmx`                                   | 5:2                  |
+| `/dev/pts/N`                                  | 136:N                |
+
+The page's own stdio terminal has no pseudo-terminal behind it, so it reports the console's
+number, as a program writing to a Linux console sees.
 
 `path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative
 pathname from `dirfd` in one VFS call. `dirfd` must be an open directory with

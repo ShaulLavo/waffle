@@ -54,6 +54,7 @@ import {
   SIGNAL_PENDING,
   SignalDisposition,
   SignalMaskHow,
+  SignalClaim,
 } from "../proc/signals.js";
 import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js";
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js";
@@ -76,6 +77,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import type { OwnerRoot } from "../proc/owner/spawn.js";
 import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -173,6 +175,7 @@ function setupDirectOwner() {
     const descriptors = new DescriptorTable();
     cleanup.push(() => descriptors.dispose());
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: testCodec,
@@ -235,7 +238,7 @@ async function spawnChild(
   readonly transport: WorkerProcessTransport;
   readonly img: ReturnType<ReturnType<typeof setupDirectOwner>["registerImage"]>;
 }> {
-  const pending = parent.client.spawnAsync(parent.client.pid, spawnReq(overrides));
+  const pending = publishHostSpawn(parent.client, parent.client.pid, spawnReq(overrides));
   setup.wakeOwner();
   // Drain microtask turns for async spawn pipeline.
   for (let i = 0; i < 10; i++) {

@@ -4,7 +4,7 @@ import { DescriptorTable } from "../../core/descriptors.js";
 import { createNullDevice } from "../../core/devices.js";
 import { encodeBytePath } from "../../vfs/bytes.js";
 import { VfsEngine } from "../../vfs/engine.js";
-import { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import { FsContextTable } from "../../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../../vfs/transport/supervisor.js";
@@ -37,6 +37,7 @@ import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { execCallerGuest, execTargetGuest, execFailureGuest } from "./exec-guest.js";
 import { onAbandonedTest, swapGlobalWorker } from "../helpers/global-worker.js";
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
 
 export type ExecIntegrationMode =
   | "replace"
@@ -51,7 +52,7 @@ export type ExecIntegrationMode =
 interface LocalKernel {
   readonly supervisor: LaneSupervisor;
   readonly dispatcher: VfsKernelDispatcher;
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
 }
 
 /**
@@ -239,7 +240,7 @@ export async function runExecIntegration(options: {
     await seedFile.close();
   }
   const laneSupervisor = new LaneSupervisor();
-  const kernelProcessTable = new KernelProcessTable(engine);
+  const kernelProcessTable = new FsContextTable(engine);
   const dispatcher = new VfsKernelDispatcher(engine, laneSupervisor, {
     processTable: kernelProcessTable,
     useWaitAsyncDoorbell: true,
@@ -359,7 +360,7 @@ export async function runExecIntegration(options: {
     const supervisor = await broker.ready();
     supervisor.onChildExit((event) => exits.record(event));
     attachOwner(broker, parent);
-    pid = await parent.spawnAsync(root.pid, {
+    pid = await publishHostSpawn(parent, root.pid, {
       executable: "caller",
       argv: ["caller"],
       env: {},

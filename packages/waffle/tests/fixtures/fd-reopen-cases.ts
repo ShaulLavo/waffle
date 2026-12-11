@@ -1,5 +1,5 @@
 import { resolvePath } from "../../core/embedder-paths.js";
-import { FilesystemError, type FileSystem } from "../../core/filesystem.js";
+import { FilesystemError, type FileSystem, type RetainIntent } from "../../core/filesystem.js";
 import { Wasi } from "../../core/wasi.js";
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/constants.js";
 import { TestVfs as MemFS } from "../vfs-test-fs.js";
@@ -333,40 +333,61 @@ test("direct and alias output spans are validated before TRUNC or allocation", (
 });
 test("inode open failures keep positive errno and leave output and bytes untouched", (f) => {
   const source = seed(f);
-  const permissions = f.fs.permissions.bind(f.fs);
-  const resize = f.fs.resize.bind(f.fs);
+  const retain = f.fs.retain.bind(f.fs);
+  const reopen = f.fs.reopen!.bind(f.fs);
   f.view().setUint32(128, 0xabcdef01, true);
-  const traces = f.traces.length;
-  f.fs.permissions = () => {
+  // The filesystem's open decides access and empties the file, so each refusal is a failed open.
+  let refuse = (_intent: RetainIntent | undefined): void => {
     throw new FilesystemError(2);
   };
+  f.fs.retain = (handle, intent) => {
+    refuse(intent);
+    return retain(handle, intent);
+  };
+  f.fs.reopen = (handle, intent) => {
+    refuse(intent);
+    return reopen(handle, intent);
+  };
+  const descriptors = () => {
+    let count = 0;
+    f.wasi.descriptors.forEach(() => count++);
+    return count;
+  };
+  const open = descriptors();
+  const traces = f.traces.length;
   equal(f.wasi.fdReopen(source, 8, 0, WRITE, 128), 2);
   equal(f.tryPath(`dev/fd/${source}`, 8, WRITE), 2);
   equal(f.tryPath("file", 8, WRITE), 2);
   equal(f.traces.length, traces);
-  f.fs.permissions = permissions;
-  f.fs.resize = () => 29;
+  refuse = (intent) => {
+    if (intent?.truncate) throw new FilesystemError(29);
+  };
   equal(f.wasi.fdReopen(source, 8, 0, WRITE, 128), 29);
   equal(f.tryPath(`dev/fd/${source}`, 8, WRITE), 29);
   equal(f.tryPath("file", 8, WRITE), 29);
-  f.fs.resize = resize;
+  // No failed open installs a descriptor.
+  equal(descriptors(), open);
+  f.fs.retain = retain;
+  f.fs.reopen = reopen;
   equal(f.view().getUint32(128, true), 0xabcdef01);
   equal(f.read(f.reopen(source)), "abcdef");
 });
 test("ordinary opens and descriptor reopens keep their original policy order", (f) => {
   const source = seed(f);
   equal(f.fs.setMode(resource(f, source).handle, 0o200), 0);
+  // As on Linux, O_DIRECTORY on a regular file fails ENOTDIR before the open checks access.
   equal(f.wasi.fdReopen(source, 2, 0, READ, 128), 54);
   equal(f.tryPath(`dev/fd/${source}`, 2), 54);
-  equal(f.tryPath("file", 2), 2);
+  equal(f.tryPath("file", 2), 54);
+  equal(f.tryPath("file", 0), 2);
   equal(f.wasi.fdReopen(f.root, 8, 0, READ, 128), 31);
   equal(f.tryPath(".", 8), 31);
 });
 test("direct reopen propagates unknown host errors while preview1 wraps them", (f) => {
   const source = seed(f);
-  const permissions = f.fs.permissions.bind(f.fs);
+  const reopen = f.fs.reopen!.bind(f.fs);
   const failure = new Error("fixture inode failure");
-  f.fs.permissions = () => {
+  f.fs.reopen = () => {
     throw failure;
   };
   let caught: unknown;
@@ -377,7 +398,7 @@ test("direct reopen propagates unknown host errors while preview1 wraps them", (
   }
   equal(caught, failure);
   equal(f.tryPath(`dev/fd/${source}`), 29);
-  f.fs.permissions = permissions;
+  f.fs.reopen = reopen;
 });
 
 test("only root directory bindings resolve normalized descriptor aliases", (f) => {

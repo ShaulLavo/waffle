@@ -295,12 +295,18 @@ for (const [mode, agent] of [
           .replace("worker: pathToFileURL(", "workerUrl: pathToFileURL(")
           // The historical runtime defaulted to IndexedDB; select its in-memory filesystem.
           .replace("createRuntime();", 'createRuntime({ filesystem: { mode: "memory" } });')
-          // The historical runtime spawned from the page synchronously, without a process owner.
+          // The historical runtime spawned from the page synchronously, without a process owner
+          // or the signal claim an owner channel names.
+          .replace("signalClaim: SignalClaim.MAIN,", "")
           .replace(
             "processOwner: service.processOwner(rootTransport.pid),",
             "prepareSpawn: () => ({ data: { filesystem: active.filesystem.createIdentity() } }),",
           )
-          .replace("await client.spawnAsync(parent,", "client.spawn(parent,")
+          .replace(
+            '  const { publishHostSpawn } = await import(url("proc/owner/host-spawn.ts"));\n',
+            "",
+          )
+          .replace("await publishHostSpawn(client, parent,", "client.spawn(parent,")
           .replace("await service.admitted(pid);", "")
           .replace(
             '"./memory-group-pie.js"',

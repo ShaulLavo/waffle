@@ -946,7 +946,6 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
       monotonicOriginNs: options?.monotonicOriginNs,
       service: {
         cwd: () => "/",
-        spawn: () => 0,
         waitid: () => null,
         childExited: () => false,
         startStatus: () => 0,
@@ -1448,7 +1447,6 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
       signals: row.signals,
       service: {
         cwd: () => "/",
-        spawn: () => 0,
         waitid: () => null,
         childExited: () => false,
         startStatus: () => 0,

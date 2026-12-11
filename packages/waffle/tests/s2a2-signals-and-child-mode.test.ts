@@ -40,8 +40,9 @@ import {
   signalDisposition,
   signalPending,
   snapshotForkExecSignals,
+  SignalClaim,
 } from "../proc/signals.js";
-import { bindWorkerTtyTransport, TtySignalClaim } from "../proc/tty/client.js";
+import { bindWorkerTtyTransport } from "../proc/tty/client.js";
 import {
   decodeTtyEndpointReply,
   encodeOwnerTtyIoctl,
@@ -273,7 +274,6 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
     pid: parentPid,
     job: 1,
     cwd: () => "/",
-    spawn: () => 99,
     wait: () => ({ kind: "exited" as const, code: 0, status: 0 }),
     waitJob: () => ({ kind: "exited" as const, code: 0, status: 0 }),
     jobOf: () => 1,
@@ -1138,6 +1138,7 @@ test("Gate 6 (P1 #3): parked child TTY wait ignores parent handler, interrupts o
       copyForkChildSignals(state.signals.signalState, childSignals.signalState);
       signalView.signals = childSignals;
       const client = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport,
         descriptors: new DescriptorTable(),
         codec: {
@@ -1662,18 +1663,20 @@ test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor ch
     const ttyClient = bindWorkerTtyTransport(
       captureTransport,
       {
-        lane: env.area.lane,
-        body: env.area.body,
-        doorbell: env.doorbell,
-        fault: captureFault,
-        attachments: { postMessage() {} },
+        channel: {
+          lane: env.area.lane,
+          body: env.area.body,
+          doorbell: env.doorbell,
+          fault: captureFault,
+          attachments: { postMessage() {} },
+        },
+        signalClaim: SignalClaim.MAIN,
       },
       () => captureLane,
       captureState.imageAdmission,
       captureState.wake,
       () => signalView.signals,
       () => {},
-      TtySignalClaim.MAIN,
     );
     const encodeClientWrite = (bytes: Uint8Array): Uint8Array => {
       ttyClient.write(slave.endpointId, bytes, false);

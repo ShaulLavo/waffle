@@ -22,7 +22,7 @@ import {
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { SyntheticName } from "../core/synthetic-names.js";
-import { TtyDeviceKind } from "../core/filesystem.js";
+import { DeviceNumber, ptsDeviceNumber, TtyDeviceKind } from "../core/filesystem.js";
 
 const utf8Encoder = new TextEncoder();
 const MAX_CRYPTO_CHUNK = 65_536;
@@ -34,6 +34,16 @@ const INO_URANDOM = 4n;
 const INO_PTMX = 5n;
 const INO_PTS_DIR = 6n;
 const INO_TTY = 7n;
+const INO_FULL = 8n;
+const INO_RANDOM = 9n;
+
+/** The byte devices' names, which are also their device ids. */
+const ByteDevice = {
+  FULL: "full",
+  RANDOM: "random",
+  URANDOM: "urandom",
+  ZERO: "zero",
+} as const;
 
 interface StaticDevEntry {
   readonly nameBytes: Uint8Array;
@@ -42,10 +52,22 @@ interface StaticDevEntry {
   readonly mode: number;
   readonly nlink: bigint;
   readonly deviceId: string | undefined;
+  /** The device's number, for a character device. */
+  readonly rdev?: bigint;
   readonly versionTag: string;
 }
 
 const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
+  {
+    nameBytes: utf8Encoder.encode(ByteDevice.FULL),
+    ino: INO_FULL,
+    kind: NodeKinds.DEVICE,
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: ByteDevice.FULL,
+    rdev: DeviceNumber.FULL,
+    versionTag: "dev:full",
+  },
   {
     nameBytes: utf8Encoder.encode(SyntheticName.NULL),
     ino: INO_NULL,
@@ -53,6 +75,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: SyntheticName.NULL,
+    rdev: DeviceNumber.NULL,
     versionTag: "dev:null",
   },
   {
@@ -62,6 +85,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: TtyDeviceKind.PTMX,
+    rdev: DeviceNumber.PTMX,
     versionTag: "dev:ptmx",
   },
   {
@@ -74,30 +98,43 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     versionTag: "dev:pts",
   },
   {
+    nameBytes: utf8Encoder.encode(ByteDevice.RANDOM),
+    ino: INO_RANDOM,
+    kind: NodeKinds.DEVICE,
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: ByteDevice.RANDOM,
+    rdev: DeviceNumber.RANDOM,
+    versionTag: "dev:random",
+  },
+  {
     nameBytes: utf8Encoder.encode("tty"),
     ino: INO_TTY,
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
     deviceId: TtyDeviceKind.TTY,
+    rdev: DeviceNumber.TTY,
     versionTag: "dev:tty",
   },
   {
-    nameBytes: utf8Encoder.encode("urandom"),
+    nameBytes: utf8Encoder.encode(ByteDevice.URANDOM),
     ino: INO_URANDOM,
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "urandom",
+    deviceId: ByteDevice.URANDOM,
+    rdev: DeviceNumber.URANDOM,
     versionTag: "dev:urandom",
   },
   {
-    nameBytes: utf8Encoder.encode("zero"),
+    nameBytes: utf8Encoder.encode(ByteDevice.ZERO),
     ino: INO_ZERO,
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "zero",
+    deviceId: ByteDevice.ZERO,
+    rdev: DeviceNumber.ZERO,
     versionTag: "dev:zero",
   },
 ];
@@ -160,7 +197,7 @@ function validateTtyTableResolver(
 
 let nextDevfsId = 1;
 
-/** Virtual /dev filesystem: null, zero, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
+/** Virtual /dev filesystem: null, zero, full, random, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
 export class DevfsDriver implements FilesystemDriver {
   readonly kind = DriverKind.DEVFS;
   readonly volumeId: VolumeId;
@@ -215,9 +252,7 @@ export class DevfsDriver implements FilesystemDriver {
   async getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord> {
     if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
     const def = STATIC_BY_INO.get(inode);
-    if (def) {
-      return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
-    }
+    if (def) return this.staticRecord(def);
     const pts = decodePtsIno(inode);
     if (pts) return this.getattrPts(context, inode, pts);
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
@@ -242,6 +277,7 @@ export class DevfsDriver implements FilesystemDriver {
         1n,
         gen,
         `pts:${slot}:${info.generation}`,
+        ptsDeviceNumber(slot),
       ),
       entryVersion: `dev:pts:${slot}:${info.generation}`,
     };
@@ -263,6 +299,7 @@ export class DevfsDriver implements FilesystemDriver {
       1n,
       pts.generation,
       `pts:${pts.ptsId}:${info.generation}`,
+      ptsDeviceNumber(pts.ptsId),
     );
   }
 
@@ -281,11 +318,12 @@ export class DevfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     if (inode === INO_NULL) return 0;
-    if (inode === INO_ZERO) {
+    // As on Linux, /dev/full reads as /dev/zero, and /dev/random as /dev/urandom.
+    if (inode === INO_ZERO || inode === INO_FULL) {
       into.fill(0);
       return into.byteLength;
     }
-    if (inode === INO_URANDOM) {
+    if (inode === INO_URANDOM || inode === INO_RANDOM) {
       fillRandomBounded(into);
       return into.byteLength;
     }
@@ -293,9 +331,11 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   async writeDevice(_context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number> {
-    if (inode === INO_NULL || inode === INO_ZERO || inode === INO_URANDOM) {
+    if (inode === INO_NULL || inode === INO_ZERO || inode === INO_URANDOM || inode === INO_RANDOM) {
       return bytes.byteLength;
     }
+    // Every write to /dev/full fails, as Linux's write_full does.
+    if (inode === INO_FULL) throw new VfsErrnoError(Errno.ENOSPC, "No space left on device");
     throw new VfsErrnoError(Errno.EINVAL, "Character device requires TTY transport");
   }
 
@@ -357,12 +397,23 @@ export class DevfsDriver implements FilesystemDriver {
   private lookupRoot(name: Uint8Array): LookupResult | undefined {
     for (const def of STATIC_ROOT_ENTRIES) {
       if (!bytesEqual(name, def.nameBytes)) continue;
-      return {
-        inode: this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId),
-        entryVersion: def.versionTag,
-      };
+      return { inode: this.staticRecord(def), entryVersion: def.versionTag };
     }
     return undefined;
+  }
+
+  private staticRecord(def: StaticDevEntry): InodeRecord {
+    return this.makeRecord(
+      def.ino,
+      def.kind,
+      def.mode,
+      0,
+      0,
+      def.nlink,
+      1n,
+      def.deviceId,
+      def.rdev,
+    );
   }
 
   private makeRecord(
@@ -374,6 +425,7 @@ export class DevfsDriver implements FilesystemDriver {
     nlink: bigint,
     generation: bigint,
     deviceId?: string,
+    rdev?: bigint,
   ): InodeRecord {
     return {
       ino,
@@ -395,6 +447,7 @@ export class DevfsDriver implements FilesystemDriver {
       inodeSealed: true,
       treeSealed: true,
       ...(deviceId !== undefined ? { deviceId } : {}),
+      ...(rdev !== undefined ? { rdev } : {}),
     };
   }
 }

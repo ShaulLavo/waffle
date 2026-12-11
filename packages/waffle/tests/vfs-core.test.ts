@@ -536,6 +536,25 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(rand.some((b) => b !== 0)).toBe(true);
     await devRand.close();
 
+    // As on Linux, /dev/full reads zeros and refuses every write, and /dev/random is /dev/urandom.
+    const devFull = await vfs.openPath("/dev/full", { access: "readwrite" });
+    const full = new Uint8Array(32).fill(9);
+    expect(await devFull.read(full)).toBe(32);
+    expect(full.every((b) => b === 0)).toBe(true);
+    await expectErrno(devFull.write(enc.encode("abc")), Errno.ENOSPC);
+    await devFull.close();
+
+    const devRandom = await vfs.openPath("/dev/random", { access: "readwrite" });
+    const random = new Uint8Array(70_000);
+    expect(await devRandom.read(random)).toBe(70_000);
+    expect(random.some((b) => b !== 0)).toBe(true);
+    expect(await devRandom.write(enc.encode("seed"))).toBe(4);
+    await devRandom.close();
+
+    for (const name of ["full", "random"]) {
+      expect(await vfs.statPath(`/dev/${name}`)).toMatchObject({ kind: "device", mode: 0o666 });
+    }
+
     await procRoot.close();
     await rootCap.close();
   });

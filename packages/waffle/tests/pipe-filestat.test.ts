@@ -13,6 +13,7 @@ import {
   pipeWriteRights,
   type PipeFilestatGuest,
 } from "./fixtures/pipe-filestat-guest.js";
+import { settledOwner } from "./support/spawn.ts";
 
 test("pipe metadata rights and filestat survive local supervisor inheritance without widening", () => {
   const fs = new MemFS();
@@ -41,6 +42,8 @@ test("pipe metadata rights and filestat survive local supervisor inheritance wit
     fs,
     pid,
     service: supervisor,
+    requestSpawn: settledOwner(supervisor).requestSpawn,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     signals: supervisor.get(pid)!,
   });
   const module = pipeFilestatModule();

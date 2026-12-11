@@ -33,6 +33,8 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.ts";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -161,6 +163,7 @@ for (const mode of [
     let parent!: WorkerProcessClient;
     const client = () =>
       new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport: root,
         descriptors,
         codec: {
@@ -197,7 +200,7 @@ for (const mode of [
       restoreWorker = swapGlobalWorker(DelayedStopWorker);
       await broker.adoptRuntimeRoot(root, { memory: [] });
       parent = client();
-      const pid = await parent.spawnAsync(parent.pid, {
+      const pid = await publishHostSpawn(parent, parent.pid, {
         executable: "fixture",
         argv: [],
         env: {},
@@ -240,7 +243,7 @@ for (const mode of [
       if (mode === "kill-wait" || expired || acquisition) {
         // The successor's row is committed; its launch payload stays in flight.
         owner.workers[0]!.hold();
-        const nextPid = await parent.spawnAsync(parent.pid, {
+        const nextPid = await publishHostSpawn(parent, parent.pid, {
           executable: "fixture",
           argv: [],
           env: {},

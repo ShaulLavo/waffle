@@ -1,5 +1,10 @@
 import type { CapturedWaitRegistration } from "../interrupt/wait.ts";
-import { readWaitRegistration, WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.ts";
+import {
+  MAX_WAIT_GENERATION,
+  readWaitRegistration,
+  WAIT_REGISTRATION_WORDS,
+  waitGenerationAfter,
+} from "../core/control/park-lane.ts";
 import { SeekWhence } from "../core/seek-whence.ts";
 import { FT_SYMLINK } from "../core/wasi/preview1-flags.ts";
 import {
@@ -412,7 +417,8 @@ export class ThreadWaitOwner {
     }
     if (value.kind !== "wait-registered" || !("registration" in value)) return false;
     const registration = capturedWait(value.registration);
-    if (!registration || registration.generation <= this.generation) return false;
+    if (!registration || !waitGenerationAfter(registration.generation, this.generation))
+      return false;
     if (this.active) {
       this.fail(new Error("overlapping guest wait registration"));
       return false;
@@ -473,7 +479,7 @@ export class ThreadWaitOwner {
   }
 
   private clear(generation: number): void {
-    if (generation < this.generation) return;
+    if (waitGenerationAfter(this.generation, generation)) return;
     if (this.active && this.active.registration.generation !== generation) {
       this.fail(new Error("wait clear skipped the parked generation"));
       return;
@@ -510,7 +516,9 @@ export class ThreadWaitOwner {
 }
 
 function waitGeneration(value: unknown): value is number {
-  return typeof value === "number" && safeInteger(value) && value > 0 && value <= MAX_SEQUENCE;
+  return (
+    typeof value === "number" && safeInteger(value) && value > 0 && value <= MAX_WAIT_GENERATION
+  );
 }
 function capturedWait(value: unknown): CapturedWaitRegistration | undefined {
   if (!value || typeof value !== "object") return;

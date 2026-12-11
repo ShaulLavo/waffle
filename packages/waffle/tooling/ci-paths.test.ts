@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NODE_HOST_CASES } from "../tests/node-host/cases.ts";
+import { NODE_HOST_CASES, NODE_HOST_LIBC_FIXTURES } from "../tests/node-host/cases.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1862,6 +1862,11 @@ test("leaf filters stay isolated from unrelated packages", () => {
   ])
     expect(selected(name, "packages/procps/src/index.ts"), name).toBe(false);
   expect(selected("curl", "packages/curl/src/index.ts")).toBe(true);
+  // curl's tests compile against runtime internals, so a runtime source change typechecks them.
+  expect(selected("curl", "packages/waffle/proc/worker-client.ts")).toBe(true);
+  // It resolves the runtime through its manifest, and its pack step checks the host interface.
+  expect(selected("curl", "packages/waffle/package.json")).toBe(true);
+  expect(selected("curl", "tools/waffle-family-metadata.ts")).toBe(true);
   expect(selected("awk", "packages/awk/scripts/build-awk.ts")).toBe(true);
   expect(selected("awk", "packages/jq/src/index.ts")).toBe(false);
   expect(selected("jq", "packages/jq/scripts/build-jq.ts")).toBe(true);
@@ -2943,6 +2948,7 @@ test("the Core job runs the Node host conformance cases against its packed archi
     "process-groups",
     "tty",
     "independent-runtimes",
+    "missing-worker-source",
     "worker-release",
   ]);
   // One archive path, produced by the pack step outside dist/ (later packs rebuild dist/), and
@@ -3198,6 +3204,46 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
   }
 });
 
+test("the Python browser filter selects every file the gates' scripts and pages import", () => {
+  // Each gate step runs a package script that is `bun <file>`; that file names the page it
+  // bundles with runBrowserPage. The filter selects the import closure of all of them.
+  const gate = browserWebkitSteps.find((step) =>
+    String(step.run ?? "").includes("--cwd packages/python test:browser"),
+  );
+  const packageScripts = record(
+    record(JSON.parse(readFileSync(join(repositoryRoot, "packages/python/package.json"), "utf8")))
+      .scripts,
+  );
+  const entries = Array.from(
+    String(gate?.run).matchAll(/bun run --cwd packages\/python (\S+)/g),
+    (match) => {
+      const script = String(packageScripts[match[1]!]).match(/^bun (test\/\S+\.ts)$/)?.[1];
+      if (!script) throw new Error(`${match[1]} runs no test file`);
+      return `packages/python/${script}`;
+    },
+  );
+  expect(entries).toEqual([
+    "packages/python/test/browser.ts",
+    "packages/python/test/network-browser.ts",
+  ]);
+  const pages = entries.flatMap((entry) =>
+    Array.from(
+      readFileSync(join(repositoryRoot, entry), "utf8").matchAll(
+        /runBrowserPage\(\s*\w+,\s*"([^"]+)"/g,
+      ),
+      (match) => `packages/python/test/${match[1]!}`,
+    ),
+  );
+  expect(pages).toEqual([
+    "packages/python/test/browser-main.ts",
+    "packages/python/test/network-browser-main.ts",
+  ]);
+  const closure = importClosure(entries.concat(pages));
+  expect(closure).toContain("packages/waffle/tests/dns-world.ts");
+  expect(closure).toContain("packages/waffle/testing/browser-session-bus.ts");
+  for (const path of closure) expect(selected("python_browser", path), path).toBe(true);
+});
+
 /** The path filters behind a selection output, following its `any` and `pick` derivation. */
 function filtersBehind(output: string): string[] {
   const script = String(select?.run);
@@ -3234,4 +3280,39 @@ test("one composite action owns the patched libc cache for every job that restor
   expect(consumers.length).toBeGreaterThanOrEqual(10);
   for (const name of consumers.concat(["python_browser"]))
     expect(selected(name, ".github/actions/wasi-libc-cache/action.yml"), name).toBe(true);
+});
+
+test("test:libc runs the pinned libc oracle fixtures under Node after the browser engines", () => {
+  expect(NODE_HOST_LIBC_FIXTURES).toEqual([
+    "libc-process",
+    "libc-posix-spawn-exec",
+    "libc-posix-wiring",
+    "libc-pipe-fstat",
+    "libc-sjlj",
+    "s1b-signal-dispatch",
+    "s2a-sigchld-waitid",
+    "s2b-sigpipe",
+    "s3-timers-sleep",
+  ]);
+  // The job that runs test:libc installs the pinned Node line the Node leg requires.
+  const node = browserWebkitSteps.findIndex(
+    (step) => step.uses === "./.github/actions/setup-tools",
+  );
+  const libc = browserWebkitSteps.findIndex((step) => step.run === "bun run test:libc");
+  expect(node).toBeGreaterThanOrEqual(0);
+  expect(record(browserWebkitSteps[node]?.with)["node-version"]).toBe("${{ env.NODE_VERSION }}");
+  expect(libc).toBeGreaterThan(node);
+  // The Node leg's inputs select the libc gate, so a Node host change reruns it.
+  for (const path of [
+    "packages/waffle/adapter/node-workers.ts",
+    "packages/waffle/build.ts",
+    "packages/waffle/tests/node-host/runner.ts",
+    "packages/waffle/tests/node-host/cases.ts",
+    "packages/waffle/tests/fixtures/libc-pipe-fstat.c",
+    "packages/waffle/tests/fixtures/libc-pipe-fstat.expected",
+  ])
+    expect(selected("libc", path), path).toBe(true);
+  // tooling/test-wasi-libc.ts passes its browser list; the Node run refuses any other list.
+  const libcTool = readFileSync(new URL("./test-wasi-libc.ts", import.meta.url), "utf8");
+  expect(libcTool).toContain('join(repo, "tests/node-host/conformance.ts"), "--libc", fixtures');
 });

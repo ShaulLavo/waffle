@@ -19,6 +19,9 @@ import { TestVfs } from "./vfs-test-fs.js";
 import { createOwnerHarness } from "./owner-harness.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { publishRaw } from "./owner-page-helpers.js";
+import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { settledOwner } from "./support/spawn.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -159,6 +162,8 @@ test("guest exec cannot select a cgroup and guest spawn validates it", () => {
     fs,
     descriptors: f.supervisor.get(f.root)!.image.descriptors,
     service: f.supervisor,
+    requestSpawn: settledOwner(f.supervisor).requestSpawn,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     pid: f.root,
     signals: f.supervisor.get(f.root)!,
   });
@@ -216,6 +221,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   const owner = createOwnerHarness({ broker, root: transport });
   cleanups.push(() => owner.dispose());
   const root = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec,
@@ -232,12 +238,13 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
     ...(cgroup === undefined ? {} : { cgroup }),
   });
   async function admit(client: WorkerProcessClient, request: SpawnRequest) {
-    const pid = await client.spawnAsync(client.pid, request);
+    const pid = await publishHostSpawn(client, client.pid, request);
     await owner.admitted(pid);
     const notice = owner.payloads.get(pid)!;
     const transport = notice.transport as WorkerProcessTransport;
     await f.supervisor.start(pid);
     const child = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,
@@ -258,7 +265,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   }
   const committed = owner.payloads.size;
   await expect(
-    grandchild.child.spawnAsync(grandchild.pid, spec(0, "elsewhere")),
+    publishHostSpawn(grandchild.child, grandchild.pid, spec(0, "elsewhere")),
   ).rejects.toMatchObject({ errno: ProcessErrno.PERM });
   expect(owner.payloads.size).toBe(committed);
   expect(messages).toHaveLength(0);
