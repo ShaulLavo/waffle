@@ -522,7 +522,8 @@ export class ProcessOwnerService {
     if (this.faulted) return
     switch (message.type) {
       case WorkerLifetimeType.HOLD:
-        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply))
+        // The report settles once the arm is released and its reply posted.
+        void reportWorkerLifetime(message, (reply) => this.page.postMessage(reply))
         return
       case OwnerControlType.DOORBELL:
         this.doorbell ??= new OwnerDoorbell(

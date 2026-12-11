@@ -59,7 +59,7 @@ export function admitAfterExitLock(
   return (event: MessageEvent) => {
     const message = event.data as KernelWorkerRequest | KernelExitLockMessage | HoldWorkerLifetime
     if (message.type === WorkerLifetimeType.HOLD) {
-      reportWorkerLifetime(message, send)
+      void reportWorkerLifetime(message, send)
       return
     }
     if (message.type === "holdExitLock") {

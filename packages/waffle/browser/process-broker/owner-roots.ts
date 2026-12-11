@@ -740,7 +740,8 @@ export class OwnerRoots {
     if (drop) root.procfsDropped(drop)
     this.receipts.forgetRoot(root.key)
     try {
-      if (image) this.host.retireImage(image.key)
+      // The owner's acknowledgement only fulfills; releasing the root does not wait for it.
+      if (image) void this.host.retireImage(image.key)
       return this.host.releaseRoot(root.key)
     } catch (error) {
       // Suspension closes registration traffic. The host retains the Worker's backing.

@@ -4,6 +4,7 @@
 // result into the worker's ring.
 
 import {
+  type ParsedResponseSink,
   type ResponseHead,
   type ResponseSink,
   ResponseParser,
@@ -381,7 +382,7 @@ export class NetHelper {
     let delivered: Promise<void> | undefined
     let connection: CancellableConnection | null = null
     let finished = false
-    const finish: PreviewSink = {
+    const finish: ParsedResponseSink = {
       head: (head: ResponseHead) => sinkHead(head),
       data: (chunk) => {
         const receipt = data(chunk)

@@ -1637,7 +1637,7 @@ export class ProcessImages {
   private stopSafely(child: RuntimeChild): void {
     try {
       const pending = this.stop(child)
-      if (pending) void pending.catch((error) => this.host.report(error))
+      if (pending !== undefined) void pending.catch((error) => this.host.report(error))
     } catch (error) {
       this.host.report(error)
     }
