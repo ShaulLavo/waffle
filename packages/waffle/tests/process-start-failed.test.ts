@@ -4,11 +4,14 @@ import { afterEach, expect, test } from "bun:test"
 import { ProcessABI } from "../proc/abi.js"
 import { createMockVfsExecutableRegistry } from "./fixtures/vfs-executable-registry.js"
 import { ExecutableRegistry } from "../proc/registry.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 
 import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js"
 import { ProcessError } from "../proc/types.js"
-import { startChild } from "./support/spawn.js"
+import { ownedSupervisor } from "./support/owned-supervisor.js"
+import { FilesystemError } from "../core/filesystem.js"
+
+/** WASI ENOENT, which a loader reports as the explicit ENOENT start failure. */
+const FILESYSTEM_ENOENT = 44
 
 const filesystems: TestVfs[] = []
 afterEach(() => {
@@ -58,13 +61,13 @@ for (const [error, code, wasi] of failures) {
     if (error === "ENOENT") executable = "/bin/missing"
     else if (error === "ENOTDIR") executable = "/bin/fixture/child"
     else if (error === "EACCES") executable = "/bin"
-    const supervisor = new ProcessSupervisor({
+    const owned = ownedSupervisor({
       registry,
       launch() {
         throw new Error("must not launch")
       },
     })
-    const shell = supervisor.createRoot()
+    const { supervisor, root: shell } = owned
     const memory = new WebAssembly.Memory({ initial: 1 })
     const abi = new ProcessABI({
       processIdentity: supervisor.get(shell)!.processIdentity,
@@ -76,7 +79,7 @@ for (const [error, code, wasi] of failures) {
       signals: supervisor.get(shell)!,
     })
     try {
-      const pid = startChild(supervisor, shell, {
+      const pid = await owned.spawn({
         executable,
         argv: [],
         env: {},
@@ -103,7 +106,7 @@ for (const [error, code, wasi] of failures) {
       expect([view.getUint32(96, true), view.getInt32(100, true)]).toEqual([2, wasi])
       expect(abi.imports.wait_job!(job, 1, 96)).toBe(-12)
     } finally {
-      supervisor.dispose()
+      owned.dispose()
     }
   })
 }
@@ -112,16 +115,16 @@ for (const status of [126, 127])
   test(`a program exiting ${status} remains an ordinary exit`, async () => {
     const registry = new ExecutableRegistry()
     registry.register("fixture", { module, adapter: "preview1" })
-    const supervisor = new ProcessSupervisor({
+    const owned = ownedSupervisor({
       registry,
       launch(context) {
         context.exit(status)
         return { terminate() {} }
       },
     })
-    const shell = supervisor.createRoot()
+    const { supervisor, root: shell } = owned
     try {
-      const pid = startChild(supervisor, shell, {
+      const pid = await owned.spawn({
         executable: "fixture",
         argv: [],
         env: {},
@@ -151,7 +154,7 @@ for (const status of [126, 127])
       expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([1, status])
       expect([view.getUint32(96, true), view.getInt32(100, true)]).toEqual([0, status])
     } finally {
-      supervisor.dispose()
+      owned.dispose()
     }
   })
 
@@ -176,8 +179,19 @@ test("typed startup failure becomes observable only after descriptor release and
     release = resolve
   })
   const events: string[] = []
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
+  // The loader holds the admitted child before its failure, so the test can give its image a
+  // descriptor first, as a reservation left unstarted did.
+  const loading = Promise.withResolvers<void>()
+  const registry = new ExecutableRegistry()
+  registry.register("missing", {
+    adapter: "fixture",
+    module: async () => {
+      await loading.promise
+      throw new FilesystemError(FILESYSTEM_ENOENT)
+    },
+  })
+  const owned = ownedSupervisor({
+    registry,
     launch() {
       throw new Error("must not launch")
     },
@@ -186,8 +200,8 @@ test("typed startup failure becomes observable only after descriptor release and
       return fence
     },
   })
-  const shell = supervisor.createRoot()
-  const pid = supervisor.reserveSpawn(shell, {
+  const { supervisor, root: shell } = owned
+  const pid = await owned.spawn({
     executable: "missing",
     argv: [],
     env: {},
@@ -198,6 +212,7 @@ test("typed startup failure becomes observable only after descriptor release and
   supervisor
     .get(pid)!
     .image.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => events.push("release"))
+  loading.resolve()
   try {
     await supervisor.start(pid)
     expect(readOutcome(supervisor.get(pid)!.outcome)).toMatchObject({
@@ -217,9 +232,10 @@ test("typed startup failure becomes observable only after descriptor release and
       status: null,
     })
   } finally {
+    loading.resolve()
     release()
     await fence
-    supervisor.dispose()
+    owned.dispose()
   }
 })
 
@@ -263,14 +279,12 @@ test("a generic root retains typed EIO when its first process import fails", asy
   }
 })
 
-test("signals use a tagged signal number rather than a shell status in both waits", () => {
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched")
-    },
-  })
-  const shell = supervisor.createRoot(),
+test("signals use a tagged signal number rather than a shell status in both waits", async () => {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module, adapter: "fixture" })
+  // The child keeps running until the kill.
+  const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  const { supervisor, root: shell } = owned,
     memory = new WebAssembly.Memory({ initial: 1 })
   const abi = new ProcessABI({
     processIdentity: supervisor.get(shell)!.processIdentity,
@@ -282,7 +296,7 @@ test("signals use a tagged signal number rather than a shell status in both wait
     signals: supervisor.get(shell)!,
   })
   try {
-    const pid = supervisor.reserveSpawn(shell, {
+    const pid = await owned.spawn({
       executable: "fixture",
       argv: [],
       env: {},
@@ -292,13 +306,15 @@ test("signals use a tagged signal number rather than a shell status in both wait
     })
     const job = supervisor.jobOf(pid)
     supervisor.kill(pid, 9)
+    // The kill's result publishes once the child's physical stop settles.
+    await supervisor.waitForExit(shell, pid)
     expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0)
     expect(abi.imports.wait_job!(job, 0, 96)).toBe(0)
     const view = new DataView(memory.buffer)
     expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([2, 9])
     expect([view.getUint32(96, true), view.getInt32(100, true)]).toEqual([1, 9])
   } finally {
-    supervisor.dispose()
+    owned.dispose()
   }
 })
 
@@ -316,15 +332,15 @@ for (const [errno, name, code] of [
         throw new FilesystemError(errno)
       },
     })
-    const supervisor = new ProcessSupervisor({
+    const owned = ownedSupervisor({
       registry,
       launch() {
         throw new Error("must not launch")
       },
     })
-    const shell = supervisor.createRoot()
+    const { supervisor, root: shell } = owned
     try {
-      const pid = startChild(supervisor, shell, {
+      const pid = await owned.spawn({
         executable: "fixture",
         argv: [],
         env: {},
@@ -339,7 +355,7 @@ for (const [errno, name, code] of [
         status: null,
       })
     } finally {
-      supervisor.dispose()
+      owned.dispose()
     }
   })
 }
