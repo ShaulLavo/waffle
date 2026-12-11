@@ -188,6 +188,15 @@ the browser's signal-only worker namespace also exposes it without activating th
 process service. The descriptor number itself (including stdio 0, 1 and 2) never
 determines its kind.
 
+### Pipe read readiness
+
+A `Stream` with `kind: "pipe"` reports the bytes it holds in `Readiness.nbytes` whenever it is
+readable, and `poll_oneoff` copies that count into the FD_READ event. libc's `poll` reports a
+hung-up pipe whose event carries `nbytes` 0 as `POLLHUP` alone, as Linux's `pipe_poll` does, and
+one with bytes left as `POLLIN | POLLHUP`. A host-supplied pipe stream that leaves `nbytes` out
+reads as drained once its writers close, and loses `POLLIN` while bytes remain. Waffle's own
+pipes report it. Sockets and terminals keep `POLLIN` with `POLLHUP` whatever the count.
+
 ## Guest pseudoterminals (TTY)
 
 Guests open and configure POSIX pseudoterminal pairs through the process owner's single
@@ -1857,6 +1866,8 @@ The 88-byte length-checked extended filestat cutover (`fd_filestat_ext`, `path_f
 removing the 80-byte `*_get_ext` imports) and `path_access` require `waffleHostInterface` 5.
 Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 5 with
 synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
+The 96-byte extended filestat, which adds a character device's number, requires
+`waffleHostInterface` 7.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -2093,19 +2104,20 @@ directories, and the umask applies to them. A program linked without the profile
 creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
 never more.
 
-The extended filestat is 88 bytes: the 64-byte Preview 1 record, four little-endian u32 words,
-and a little-endian u64 512-byte block count. Preview 1's own record and its padding are
-unchanged. `fd_filestat_ext` and `path_filestat_ext` require `buf_len == 88`; any other length
-returns `EINVAL` without writing any destination byte.
+The extended filestat is 96 bytes: the 64-byte Preview 1 record, four little-endian u32 words,
+a little-endian u64 512-byte block count and a little-endian u64 device number. Preview 1's own
+record and its padding are unchanged. `fd_filestat_ext` and `path_filestat_ext` require
+`buf_len == 96`; any other length returns `EINVAL` without writing any destination byte.
 
 | Offset | Field    | Meaning                                                                                  |
 | ------ | -------- | ---------------------------------------------------------------------------------------- |
 | 0      | filestat | The Preview 1 record                                                                     |
-| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO. Bit 4: `rdev` is set |
 | 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
 | 72     | uid      | The inode's owner                                                                        |
 | 76     | gid      | The inode's group                                                                        |
 | 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
+| 88     | rdev     | A character device's number in musl's `dev_t` layout, which `major()` and `minor()` decode |
 
 Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
 filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
@@ -2114,8 +2126,28 @@ filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
 
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
-stream or socket, reports zero words, and flags zero apart from a pipe's bit 3. The rights, lookup flags and errors are those
-of `fd_filestat_get` and `path_filestat_get`.
+stream or socket, reports zero words, and flags zero apart from a pipe's bit 3 and a character
+device's bit 4. The rights, lookup flags and errors are those of `fd_filestat_get` and
+`path_filestat_get`.
+
+Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gives it, so libc's
+`st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same
+`st_rdev` as one file, and `cmp` stays quiet when its output is `/dev/null`.
+
+| Device                                        | Number (major:minor) |
+| --------------------------------------------- | -------------------- |
+| `/dev/null`, and the null device without devfs | 1:3                  |
+| `/dev/zero`                                   | 1:5                  |
+| `/dev/full`                                   | 1:7                  |
+| `/dev/random`                                 | 1:8                  |
+| `/dev/urandom`                                | 1:9                  |
+| `/dev/tty`                                    | 5:0                  |
+| A terminal with no pseudo-terminal behind it  | 5:1 (the console)    |
+| `/dev/ptmx`                                   | 5:2                  |
+| `/dev/pts/N`                                  | 136:N                |
+
+The page's own stdio terminal has no pseudo-terminal behind it, so it reports the console's
+number, as a program writing to a Linux console sees.
 
 `path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative
 pathname from `dirfd` in one VFS call. `dirfd` must be an open directory with

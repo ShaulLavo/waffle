@@ -106,13 +106,13 @@ function profileHost(wrap: (fs: TestVfs) => FileSystem = (fs) => fs) {
     blocks: view().getBigUint64(STAT + 80, true),
   });
   const pathExt = (name: string, flags = FOLLOW, dirfd = 3): ExtStat => {
-    new Uint8Array(host.memory.buffer, STAT, 88).fill(0xff);
-    expect(call("path_filestat_ext")(dirfd, flags, PATH, path(name), STAT, 88)).toBe(0);
+    new Uint8Array(host.memory.buffer, STAT, 96).fill(0xff);
+    expect(call("path_filestat_ext")(dirfd, flags, PATH, path(name), STAT, 96)).toBe(0);
     return ext();
   };
   const fdExt = (fd: number): ExtStat => {
-    new Uint8Array(host.memory.buffer, STAT, 88).fill(0xff);
-    expect(call("fd_filestat_ext")(fd, STAT, 88)).toBe(0);
+    new Uint8Array(host.memory.buffer, STAT, 96).fill(0xff);
+    expect(call("fd_filestat_ext")(fd, STAT, 96)).toBe(0);
     return ext();
   };
   const preview1Padding = (name: string) => {
@@ -305,8 +305,9 @@ test("the extended filestat reports each inode's own mode and owner, and none fo
     blocks: 0n,
   });
   expect(pathExt("owned")).toEqual(fdExt(opened.fd));
-  // Standard output is a stream with no inode: no mode, no owner, and no blocks.
-  expect(fdExt(1)).toMatchObject({ flags: 0, mode: 0, uid: 0, gid: 0, blocks: 0n });
+  // Standard output is a terminal with no inode: no mode, no owner and no blocks, only the
+  // console's device number (flag 16).
+  expect(fdExt(1)).toMatchObject({ flags: 16, mode: 0, uid: 0, gid: 0, blocks: 0n });
   // Preview 1's own record keeps its padding zero.
   expect(preview1Padding("owned")).toEqual([0, 0, 0, 0, 0, 0, 0]);
 });
