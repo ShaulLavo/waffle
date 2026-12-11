@@ -97,11 +97,11 @@ import {
   type ForkLaneContext,
 } from "./client-fork.js"
 import type { OwnerSpawnRequest } from "./owner/spawn.js"
-import { OwnerAttachmentPort, splitSpawnResources } from "./owner/attachment.js"
+import { type OwnerAttachmentPort, splitSpawnResources } from "./owner/attachment.js"
 import { type ControlCells, controlCas, controlLoad, isOwnerFaulted } from "./control.js"
 import {
+  type directoryJob,
   findDirectoryProcess,
-  directoryJob,
   findDirectoryJob,
   findOwnedDirectoryJobByLeader,
   probeDirectoryJob,
@@ -113,7 +113,7 @@ import {
   collectDirectoryJob,
   settleDirectoryJobLifetimes,
 } from "./directory.js"
-import { OpenDescription, type Descriptor, type Stream } from "../core/descriptors.js"
+import { type OpenDescription, type Descriptor, type Stream } from "../core/descriptors.js"
 import type { TtyDeviceIdentity } from "../core/filesystem.js"
 import { installWorkerBindings } from "./filesystem-codec.js"
 export { installWorkerBindings } from "./filesystem-codec.js"

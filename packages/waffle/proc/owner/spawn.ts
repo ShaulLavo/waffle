@@ -35,8 +35,8 @@ import type { SharedPipe } from "../pipe/shared-pipe.js"
 import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js"
 import { spawnError } from "../start-failure.js"
 import {
+  type CommandPrograms,
   FIRST_IMAGE_GENERATION,
-  CommandPrograms,
   checkedCgroup,
   checkedJobLifetime,
   checkedProcessCwd,

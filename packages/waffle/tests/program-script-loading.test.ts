@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { createGitPackage } from "../../git/src/program.js"
 import { createRuntime, type Runtime } from "../index.js"
 import { type GuestLauncher } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 

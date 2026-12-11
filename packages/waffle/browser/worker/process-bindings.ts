@@ -20,10 +20,10 @@ import { ExecutableFormatError } from "../../proc/start-failure.js"
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js"
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
 import {
+  type SignalClaim,
   claimedSignalPending,
   requestSignal,
   SignalAction,
-  SignalClaim,
   type SignalView,
 } from "../../proc/signals.js"
 import { ProcessError, ProcessExitKind, Signal } from "../../proc/types.js"

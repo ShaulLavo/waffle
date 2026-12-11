@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createRuntime, type Runtime } from "../index.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ExecutableFormatError } from "../proc/start-failure.js"

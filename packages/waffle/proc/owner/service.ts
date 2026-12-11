@@ -25,7 +25,7 @@ import { spawnError } from "../start-failure.js"
 import { callerSignalClaim, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js"
 import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js"
 import { allocateTtyTable } from "../tty/table.js"
-import { CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js"
+import { type CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js"
 import {
   deliverTtyGroupSignal,
   deliverTtySessionLeaderSignal,

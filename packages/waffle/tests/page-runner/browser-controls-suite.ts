@@ -28,7 +28,7 @@ import {
 import { bounded } from "../../testing/page-runner/driver.js"
 import { storageWorker } from "../../testing/page-runner/storage-worker.js"
 import { withStorageCleanup } from "../../testing/storage-allocation.js"
-import { browserBundle, engines } from "../../testing/browser-runner-lifecycle.js"
+import { type engines, browserBundle } from "../../testing/browser-runner-lifecycle.js"
 import {
   BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,

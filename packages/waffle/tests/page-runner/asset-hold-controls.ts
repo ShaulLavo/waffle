@@ -7,7 +7,7 @@ import {
   type SuiteAdapter,
 } from "../../testing/page-runner/consumer.js"
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js"
-import { engines } from "../../testing/browser-runner-lifecycle.js"
+import type { engines } from "../../testing/browser-runner-lifecycle.js"
 
 const original = [0, 97, 115, 109, 1, 0, 255, 0]
 const ids = ["shell", "unheld-shell", "unheld-guest", "guest"]
