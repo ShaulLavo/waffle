@@ -56,7 +56,7 @@ function withReplacement(run: (b: KernelLane, replace: () => void) => void, clos
     const b = createKernelLane(
       connectTestVfsIdentity(createSiblingVfsIdentity(identity)),
       preview1,
-      { sibling: true, profile },
+      { sibling: true, profile, snapshotInherited: true },
     )
     sibling = b
     a.fs.writeFile("/file", contents)

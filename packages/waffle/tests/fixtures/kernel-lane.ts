@@ -21,6 +21,9 @@ export interface KernelLaneOptions {
    * adopts the process's descriptors on first use.
    */
   readonly sibling?: boolean
+  /** Take the launcher's inherited-fd snapshot before WASI records the root namespace.
+   * A cache test can omit this to observe adoption on first use. */
+  readonly snapshotInherited?: boolean
   /** A second module over the same memory, linked against the libc profile's `runtime_fs`. */
   readonly profile?: WebAssembly.Module
   /** The descriptor number the guest's host calls use, reserved in the kernel. */
@@ -65,6 +68,7 @@ export function createKernelLane(
   const profile = options.profile
     ? new WebAssembly.Instance(options.profile, wasi.imports(options.profile))
     : undefined
+  if (options.snapshotInherited) wasi.descriptors.inheritable()
   wasi.start(instance)
   return {
     fs,
