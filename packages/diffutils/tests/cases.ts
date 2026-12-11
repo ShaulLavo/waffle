@@ -1,14 +1,14 @@
 export interface DiffutilsCase {
-  readonly name: string;
-  readonly program: "diff" | "cmp";
-  readonly args: readonly string[];
-  readonly stdin?: string;
-  readonly exit: 0 | 1 | 2;
-  readonly ignoreHeaderLines?: number;
+  readonly name: string
+  readonly program: "diff" | "cmp"
+  readonly args: readonly string[]
+  readonly stdin?: string
+  readonly exit: 0 | 1 | 2
+  readonly ignoreHeaderLines?: number
 }
 
-export const leftText = "alpha\nbeta\ngamma\n";
-export const rightText = "alpha\nbeta two\ngamma\ndelta\n";
+export const leftText = "alpha\nbeta\ngamma\n"
+export const rightText = "alpha\nbeta two\ngamma\ndelta\n"
 
 export const fixtureFiles: Readonly<Record<string, string>> = {
   "left.txt": leftText,
@@ -24,7 +24,7 @@ export const fixtureFiles: Readonly<Record<string, string>> = {
   "tree-right/change.txt": "one\nchanged\n",
   "tree-right/only-right.txt": "right only\n",
   "tree-right/nested/shared.txt": "nested right\n",
-};
+}
 
 export const diffutilsCases: readonly DiffutilsCase[] = [
   { name: "diff identical", program: "diff", args: ["left.txt", "left.txt"], exit: 0 },
@@ -137,4 +137,4 @@ export const diffutilsCases: readonly DiffutilsCase[] = [
     stdin: leftText,
     exit: 0,
   },
-];
+]

@@ -1,18 +1,18 @@
-import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import assert from "node:assert/strict"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import {
   verifyStandaloneWasiModule,
   verifyWasiGuest,
   WASI_THREADS_TARGET,
   type WasiTarget,
-} from "./program-build-tools.ts";
+} from "./program-build-tools.ts"
 
 export type LegacyCwdAdapterKind =
   | "legacy-per-program-runtime-proc-cwd"
   | "legacy-pwd-adapter"
   | "legacy-pwd-adapter-cooperative"
-  | "missing-cwd-startup";
+  | "missing-cwd-startup"
 
 export type RouteProducerKind =
   | "c-command"
@@ -27,48 +27,48 @@ export type RouteProducerKind =
   | "library-crate"
   | "meta-package"
   | "native-relay"
-  | "external-engine";
+  | "external-engine"
 
 export interface SourceEvidence {
-  readonly file: string;
-  readonly pattern: RegExp;
-  readonly description: string;
+  readonly file: string
+  readonly pattern: RegExp
+  readonly description: string
 }
 
 interface BaseStartupRoute {
-  readonly id: string;
+  readonly id: string
   /** Directory name under `packages/`, or `null` for external third-party engines. */
-  readonly packageName: string | null;
-  readonly producer: RouteProducerKind;
-  readonly commands: readonly string[];
+  readonly packageName: string | null
+  readonly producer: RouteProducerKind
+  readonly commands: readonly string[]
   /** Relative path to the owning build script, source, or package entry (or `null` if external). */
-  readonly buildRoute: string | null;
+  readonly buildRoute: string | null
 }
 
 export interface SharedCrtRoute extends BaseStartupRoute {
-  readonly status: "shared-crt";
-  readonly linkedAdmission: "waffle-command-cwd.o";
+  readonly status: "shared-crt"
+  readonly linkedAdmission: "waffle-command-cwd.o"
   /** The sysroot triple the route links; omitted for `wasm32-wasip1`. */
-  readonly target?: WasiTarget;
-  readonly sourceFiles: readonly string[];
-  readonly note: string;
+  readonly target?: WasiTarget
+  readonly sourceFiles: readonly string[]
+  readonly note: string
 }
 
 export interface PendingCutoverRoute extends BaseStartupRoute {
-  readonly status: "pending-cutover";
-  readonly legacyAdapter: LegacyCwdAdapterKind;
-  readonly legacyEvidence: readonly SourceEvidence[];
-  readonly cutoverNote: string;
+  readonly status: "pending-cutover"
+  readonly legacyAdapter: LegacyCwdAdapterKind
+  readonly legacyEvidence: readonly SourceEvidence[]
+  readonly cutoverNote: string
 }
 
 export type StandaloneAdmissionProfile =
   | "patched-libc-capped"
   | "patched-libc-signals"
   | "stock-wasi-no-runtime-proc"
-  | "direct-abi-probe";
+  | "direct-abi-probe"
 
 export interface StandaloneStockWasiRoute extends BaseStartupRoute {
-  readonly status: "standalone-stock-wasi";
+  readonly status: "standalone-stock-wasi"
   /**
    * Linked admission profile for this standalone artifact:
    * - `"patched-libc-capped"`: compiled against Waffle's patched libc + 256 MiB cap, without any `runtime_proc` import or `__waffle_abort`.
@@ -76,26 +76,26 @@ export interface StandaloneStockWasiRoute extends BaseStartupRoute {
    * - `"stock-wasi-no-runtime-proc"`: genuine stock-WASI or raw-Wasm route without Waffle's patched scanner/256 MiB cap and without any `runtime_proc` import.
    * - `"direct-abi-probe"`: explicit low-level ABI probe that declares its own `runtime_proc.cwd` import without shared CRT startup.
    */
-  readonly admissionProfile: StandaloneAdmissionProfile;
-  readonly reason: string;
+  readonly admissionProfile: StandaloneAdmissionProfile
+  readonly reason: string
   /**
    * The shared-crt route whose artifact the same builder links with `waffle-command-cwd.o`.
    * Only then may the builder name the startup object; the standalone artifact's own exact
    * import check keeps it out of this route's link.
    */
-  readonly startupLinkedSibling?: string;
+  readonly startupLinkedSibling?: string
 }
 
 export interface NonWasiRuntimeRoute extends BaseStartupRoute {
-  readonly status: "non-wasi-runtime";
-  readonly reason: string;
+  readonly status: "non-wasi-runtime"
+  readonly reason: string
 }
 
 export interface BlockedSourceDraftRoute extends BaseStartupRoute {
-  readonly status: "blocked-source-draft";
-  readonly sourceFiles: readonly string[];
-  readonly buildRouteWiring: "shared-crt";
-  readonly limitation: string;
+  readonly status: "blocked-source-draft"
+  readonly sourceFiles: readonly string[]
+  readonly buildRouteWiring: "shared-crt"
+  readonly limitation: string
 }
 
 export type WasiCommandStartupRoute =
@@ -103,7 +103,7 @@ export type WasiCommandStartupRoute =
   | PendingCutoverRoute
   | BlockedSourceDraftRoute
   | StandaloneStockWasiRoute
-  | NonWasiRuntimeRoute;
+  | NonWasiRuntimeRoute
 
 /**
  * Single authoritative build-route and linked-admission inventory for Waffle's
@@ -933,11 +933,11 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     reason:
       "Independently constrained external engines in separate repositories consume Waffle's libc scripts/patches via @waffle-os/runtime and own their language startup.",
   },
-];
+]
 
 const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
-  readonly pattern: RegExp;
-  readonly label: string;
+  readonly pattern: RegExp
+  readonly label: string
 }[] = [
   {
     pattern: /import_module\("runtime_proc"\)\s*,\s*import_name\("cwd"\)/,
@@ -959,7 +959,7 @@ const FORBIDDEN_SHARED_CRT_ADAPTERS: readonly {
     pattern: /std::env::var(?:_os)?\s*\(\s*"PWD"\s*\)[\s\S]*?set_current_dir/,
     label: "per-program Rust PWD set_current_dir adapter",
   },
-];
+]
 
 function verifyNoForbiddenAdapters(
   root: string,
@@ -967,47 +967,47 @@ function verifyNoForbiddenAdapters(
   sourceFiles: readonly string[],
   label: string,
 ): void {
-  assert.ok(sourceFiles.length > 0, `${routeId}: ${label} route must list sourceFiles`);
+  assert.ok(sourceFiles.length > 0, `${routeId}: ${label} route must list sourceFiles`)
   for (const relativeFile of sourceFiles) {
-    const absoluteFile = resolve(root, relativeFile);
-    assert.ok(existsSync(absoluteFile), `${routeId}: missing source file ${relativeFile}`);
-    const source = readFileSync(absoluteFile, "utf8");
+    const absoluteFile = resolve(root, relativeFile)
+    assert.ok(existsSync(absoluteFile), `${routeId}: missing source file ${relativeFile}`)
+    const source = readFileSync(absoluteFile, "utf8")
     for (const forbidden of FORBIDDEN_SHARED_CRT_ADAPTERS) {
       assert.doesNotMatch(
         source,
         forbidden.pattern,
         `${routeId} (${relativeFile}): redundant ${forbidden.label} cannot remain on a ${label} route`,
-      );
+      )
     }
   }
 }
 
 function verifySharedCrtRoute(root: string, route: SharedCrtRoute): void {
-  verifyNoForbiddenAdapters(root, route.id, route.sourceFiles, "shared-crt");
+  verifyNoForbiddenAdapters(root, route.id, route.sourceFiles, "shared-crt")
 }
 
 function verifyBlockedSourceDraftRoute(root: string, route: BlockedSourceDraftRoute): void {
-  verifyNoForbiddenAdapters(root, route.id, route.sourceFiles, "blocked-source-draft");
+  verifyNoForbiddenAdapters(root, route.id, route.sourceFiles, "blocked-source-draft")
   assert.ok(
     route.limitation.trim().length > 0,
     `${route.id}: blocked-source-draft route must record a concrete limitation`,
-  );
+  )
 }
 
 function verifyPendingCutoverRoute(root: string, route: PendingCutoverRoute): void {
   assert.ok(
     route.legacyEvidence.length > 0,
     `${route.id}: pending-cutover route must record live legacyEvidence`,
-  );
+  )
   for (const evidence of route.legacyEvidence) {
-    const absoluteFile = resolve(root, evidence.file);
-    assert.ok(existsSync(absoluteFile), `${route.id}: missing evidence file ${evidence.file}`);
-    const source = readFileSync(absoluteFile, "utf8");
+    const absoluteFile = resolve(root, evidence.file)
+    assert.ok(existsSync(absoluteFile), `${route.id}: missing evidence file ${evidence.file}`)
+    const source = readFileSync(absoluteFile, "utf8")
     assert.match(
       source,
       evidence.pattern,
       `${route.id} (${evidence.file}): stale inventory entry; expected ${evidence.description}`,
-    );
+    )
   }
 }
 
@@ -1015,11 +1015,11 @@ function verifyStartupLinkedSibling(
   route: StandaloneStockWasiRoute,
   inventory: readonly WasiCommandStartupRoute[],
 ): void {
-  const sibling = inventory.find((entry) => entry.id === route.startupLinkedSibling);
+  const sibling = inventory.find((entry) => entry.id === route.startupLinkedSibling)
   assert.ok(
     sibling?.status === "shared-crt" && sibling.buildRoute === route.buildRoute,
     `${route.id}: startup-linked sibling must be a shared-crt route built by ${route.buildRoute}`,
-  );
+  )
 }
 
 function verifyStandaloneRoute(
@@ -1027,17 +1027,17 @@ function verifyStandaloneRoute(
   route: StandaloneStockWasiRoute,
   inventory: readonly WasiCommandStartupRoute[],
 ): void {
-  if (!route.buildRoute) return;
+  if (!route.buildRoute) return
   if (route.startupLinkedSibling !== undefined) {
-    verifyStartupLinkedSibling(route, inventory);
-    return;
+    verifyStartupLinkedSibling(route, inventory)
+    return
   }
-  const source = readFileSync(resolve(root, route.buildRoute), "utf8");
+  const source = readFileSync(resolve(root, route.buildRoute), "utf8")
   assert.doesNotMatch(
     source,
     /waffle-command-cwd\.o/,
     `${route.id}: standalone stock-WASI route must not link waffle-command-cwd.o`,
-  );
+  )
 }
 
 /**
@@ -1048,40 +1048,39 @@ export function verifyWasiCommandStartupInventory(
   root: string,
   inventory: readonly WasiCommandStartupRoute[] = WASI_COMMAND_STARTUP_INVENTORY,
 ): void {
-  const seenIds = new Set<string>();
-  const coveredPackages = new Set<string>();
+  const seenIds = new Set<string>()
+  const coveredPackages = new Set<string>()
   for (const route of inventory) {
-    assert.ok(!seenIds.has(route.id), `Duplicate startup inventory id: ${route.id}`);
-    seenIds.add(route.id);
-    if (route.packageName !== null) coveredPackages.add(route.packageName);
+    assert.ok(!seenIds.has(route.id), `Duplicate startup inventory id: ${route.id}`)
+    seenIds.add(route.id)
+    if (route.packageName !== null) coveredPackages.add(route.packageName)
     if (route.buildRoute !== null) {
       assert.ok(
         existsSync(resolve(root, route.buildRoute)),
         `${route.id}: missing build route ${route.buildRoute}`,
-      );
+      )
     }
-    if (route.status === "shared-crt") verifySharedCrtRoute(root, route);
-    else if (route.status === "pending-cutover") verifyPendingCutoverRoute(root, route);
-    else if (route.status === "blocked-source-draft") verifyBlockedSourceDraftRoute(root, route);
-    else if (route.status === "standalone-stock-wasi")
-      verifyStandaloneRoute(root, route, inventory);
+    if (route.status === "shared-crt") verifySharedCrtRoute(root, route)
+    else if (route.status === "pending-cutover") verifyPendingCutoverRoute(root, route)
+    else if (route.status === "blocked-source-draft") verifyBlockedSourceDraftRoute(root, route)
+    else if (route.status === "standalone-stock-wasi") verifyStandaloneRoute(root, route, inventory)
   }
   const actualPackages = readdirSync(resolve(root, "packages"), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
-    .toSorted();
+    .toSorted()
   for (const name of actualPackages) {
     assert.ok(
       coveredPackages.has(name),
       `Workspace package packages/${name} is missing from WASI_COMMAND_STARTUP_INVENTORY`,
-    );
+    )
   }
 }
 
 export interface LinkedInventoryArtifact {
-  readonly routeId: string;
-  readonly wasmPath: string;
-  readonly filesystemAdapter?: string;
+  readonly routeId: string
+  readonly wasmPath: string
+  readonly filesystemAdapter?: string
 }
 
 function verifyRouteArtifact(
@@ -1095,8 +1094,8 @@ function verifyRouteArtifact(
       filesystemAdapter: artifact.filesystemAdapter,
       commandCwd: "shared",
       ...(route.target ? { target: route.target } : {}),
-    });
-    return;
+    })
+    return
   }
   if (route.status === "standalone-stock-wasi") {
     if (route.admissionProfile.startsWith("patched-libc-")) {
@@ -1106,27 +1105,27 @@ function verifyRouteArtifact(
         commandCwd: "none",
         runtimeProc: route.admissionProfile === "patched-libc-signals" ? "signals" : "none",
         runtimeNet: "none",
-      });
-      return;
+      })
+      return
     }
     verifyStandaloneWasiModule(artifact.wasmPath, {
       allowDirectAbiProbe: route.admissionProfile === "direct-abi-probe",
-    });
-    return;
+    })
+    return
   }
   if (route.status === "pending-cutover") {
     verifyWasiGuest(artifact.wasmPath, {
       sdk,
       filesystemAdapter: artifact.filesystemAdapter,
-    });
-    return;
+    })
+    return
   }
   if (route.status === "blocked-source-draft") {
     assert.fail(
       `${route.id}: blocked source draft cannot admit a linked Wasm artifact (${route.limitation})`,
-    );
+    )
   }
-  assert.fail(`${route.id}: non-wasi-runtime route cannot admit a Wasm artifact`);
+  assert.fail(`${route.id}: non-wasi-runtime route cannot admit a Wasm artifact`)
 }
 
 /**
@@ -1136,15 +1135,15 @@ function verifyRouteArtifact(
 export function verifyLinkedInventoryArtifacts(
   artifacts: readonly LinkedInventoryArtifact[],
   options: {
-    readonly sdk?: string;
-    readonly inventory?: readonly WasiCommandStartupRoute[];
+    readonly sdk?: string
+    readonly inventory?: readonly WasiCommandStartupRoute[]
   } = {},
 ): void {
-  const inventory = options.inventory ?? WASI_COMMAND_STARTUP_INVENTORY;
-  const byId = new Map(inventory.map((route) => [route.id, route]));
+  const inventory = options.inventory ?? WASI_COMMAND_STARTUP_INVENTORY
+  const byId = new Map(inventory.map((route) => [route.id, route]))
   for (const artifact of artifacts) {
-    const route = byId.get(artifact.routeId);
-    assert.ok(route !== undefined, `Unknown startup inventory route: ${artifact.routeId}`);
-    verifyRouteArtifact(route, artifact, options.sdk);
+    const route = byId.get(artifact.routeId)
+    assert.ok(route !== undefined, `Unknown startup inventory route: ${artifact.routeId}`)
+    verifyRouteArtifact(route, artifact, options.sdk)
   }
 }

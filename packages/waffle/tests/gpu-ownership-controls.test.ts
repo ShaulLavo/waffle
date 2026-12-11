@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { validateOwnershipResult } from "./gpu-ownership-browser.js";
+import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { validateOwnershipResult } from "./gpu-ownership-browser.js"
 
 function controlSnapshot(live: number, retired: number) {
   return {
@@ -16,16 +16,16 @@ function controlSnapshot(live: number, retired: number) {
         shape: { kind: "fixed-buffer", length: 5505216 },
       })),
     ),
-  };
+  }
 }
 function cleanAuthority() {
-  const canaries = Array.from({ length: 33 }, () => "canary");
-  const leaks: string[] = [];
-  return { canaries, leaks };
+  const canaries = Array.from({ length: 33 }, () => "canary")
+  const leaks: string[] = []
+  return { canaries, leaks }
 }
 function heldHeapBytes(index: number, kind: string): number {
-  if (index !== 2) return 66_086;
-  return kind === "append" ? 4_932_356 : 131_622;
+  if (index !== 2) return 66_086
+  return kind === "append" ? 4_932_356 : 131_622
 }
 
 function proof(kind = "append") {
@@ -60,7 +60,7 @@ function proof(kind = "append") {
       terminal: retired ? 4 : 0,
     },
     replies: { head: 0, tail: 0, capacity: 262144, used: 0, writer: 0, terminal: retired ? 4 : 0 },
-  });
+  })
   const events = [
     {
       token: "victim",
@@ -93,7 +93,7 @@ function proof(kind = "append") {
       length: kind === "append" ? 4800184 : 1024,
     },
     { token: "victim", call: 3, name: kind, phase: "wait" },
-  ];
+  ]
   const phases = ["live", "armed", "blocked", "retired", "released"].map((name, index) => ({
     name,
     pid: 10,
@@ -126,17 +126,17 @@ function proof(kind = "append") {
         })),
       },
     },
-  }));
+  }))
   if (kind === "completions") {
     for (const phase of phases) {
-      const victim = phase.service.owners.find((item) => item.id === 2);
-      if (!victim) continue;
-      victim.partial = false;
-      victim.presenter = false;
-      victim.frame = false;
-      victim.devices = 0;
-      if (phase.name === "blocked") victim.pending = 1;
-      if (phase.name === "retired") victim.destroyed = 0;
+      const victim = phase.service.owners.find((item) => item.id === 2)
+      if (!victim) continue
+      victim.partial = false
+      victim.presenter = false
+      victim.frame = false
+      victim.devices = 0
+      if (phase.name === "blocked") victim.pending = 1
+      if (phase.name === "retired") victim.destroyed = 0
     }
   }
   return {
@@ -185,195 +185,195 @@ function proof(kind = "append") {
       frameTexturesLive: 0,
       presentCanvasesLive: 0,
     },
-  };
+  }
 }
 
 test("valid blocked append and completion proofs retain their target classifications", () => {
-  expect(() => validateOwnershipResult(proof())).not.toThrow();
-  expect(() => validateOwnershipResult(proof("completions"))).not.toThrow();
-});
+  expect(() => validateOwnershipResult(proof())).not.toThrow()
+  expect(() => validateOwnershipResult(proof("completions"))).not.toThrow()
+})
 
 test("missing observer coverage fails closed before acceptance", () => {
-  const value = proof();
-  value.coverage.ringReads = 0;
-  expect(() => validateOwnershipResult(value)).toThrow("coverage");
-});
+  const value = proof()
+  value.coverage.ringReads = 0
+  expect(() => validateOwnershipResult(value)).toThrow("coverage")
+})
 
 test("pre-import and already-returned kills are not blocked import evidence", () => {
-  const missing = proof();
-  missing.phases[2]!.events.pop();
-  expect(() => validateOwnershipResult(missing)).toThrow("import");
-  const returned = proof();
+  const missing = proof()
+  missing.phases[2]!.events.pop()
+  expect(() => validateOwnershipResult(missing)).toThrow("import")
+  const returned = proof()
   returned.phases[2]!.events.push({
     token: "victim",
     call: 3,
     name: "append",
     phase: "return",
     result: 0,
-  });
-  expect(() => validateOwnershipResult(returned)).toThrow("import");
-});
+  })
+  expect(() => validateOwnershipResult(returned)).toThrow("import")
+})
 
 test("missing, replaced and non-presenting survivors fail independently", () => {
-  const missing = proof();
-  missing.phases[3]!.service.owners.shift();
-  expect(() => validateOwnershipResult(missing)).toThrow("peer");
-  const replaced = proof();
-  replaced.phases[3]!.service.owners[0]!.device = 99;
-  expect(() => validateOwnershipResult(replaced)).toThrow("peer");
-  const stale = proof();
-  stale.phases[3]!.service.fairness.presents = stale.phases[2]!.service.fairness.presents;
-  expect(() => validateOwnershipResult(stale)).toThrow("present");
-});
+  const missing = proof()
+  missing.phases[3]!.service.owners.shift()
+  expect(() => validateOwnershipResult(missing)).toThrow("peer")
+  const replaced = proof()
+  replaced.phases[3]!.service.owners[0]!.device = 99
+  expect(() => validateOwnershipResult(replaced)).toThrow("peer")
+  const stale = proof()
+  stale.phases[3]!.service.fairness.presents = stale.phases[2]!.service.fairness.presents
+  expect(() => validateOwnershipResult(stale)).toThrow("present")
+})
 
 test("stale snapshots, wrong correlations and incomplete physical stop fail", () => {
-  const stale = proof();
-  stale.phases[3]!.service.serial = stale.phases[2]!.service.serial;
-  expect(() => validateOwnershipResult(stale)).toThrow("snapshot");
-  const wrong = proof();
-  wrong.phases[3]!.service.token = "other";
-  expect(() => validateOwnershipResult(wrong)).toThrow("snapshot");
-  const notStopped = proof();
-  notStopped.stop.physicallyStopped = false;
-  expect(() => validateOwnershipResult(notStopped)).toThrow("stop");
-});
+  const stale = proof()
+  stale.phases[3]!.service.serial = stale.phases[2]!.service.serial
+  expect(() => validateOwnershipResult(stale)).toThrow("snapshot")
+  const wrong = proof()
+  wrong.phases[3]!.service.token = "other"
+  expect(() => validateOwnershipResult(wrong)).toThrow("snapshot")
+  const notStopped = proof()
+  notStopped.stop.physicallyStopped = false
+  expect(() => validateOwnershipResult(notStopped)).toThrow("stop")
+})
 
 test("victim ring/partial/presenter/device leaks and late resurrection fail", () => {
   for (const field of ["partial", "presenter", "frame", "replayBusy"] as const) {
-    const value = proof();
-    value.phases[3]!.service.owners[1]![field] = true;
-    expect(() => validateOwnershipResult(value)).toThrow("retire");
+    const value = proof()
+    value.phases[3]!.service.owners[1]![field] = true
+    expect(() => validateOwnershipResult(value)).toThrow("retire")
   }
-  const late = proof("completions");
-  late.phases[4]!.service.owners[1]!.destroyed = 0;
-  expect(() => validateOwnershipResult(late)).toThrow("Late");
-  const reply = proof("completions");
-  reply.phases[2]!.service.owners[1]!.replies.used = 16;
-  expect(() => validateOwnershipResult(reply)).toThrow("completion");
-  const ring = proof();
-  ring.phases[2]!.service.owners[1]!.commands.used = 0;
-  expect(() => validateOwnershipResult(ring)).toThrow("append");
-});
+  const late = proof("completions")
+  late.phases[4]!.service.owners[1]!.destroyed = 0
+  expect(() => validateOwnershipResult(late)).toThrow("Late")
+  const reply = proof("completions")
+  reply.phases[2]!.service.owners[1]!.replies.used = 16
+  expect(() => validateOwnershipResult(reply)).toThrow("completion")
+  const ring = proof()
+  ring.phases[2]!.service.owners[1]!.commands.used = 0
+  expect(() => validateOwnershipResult(ring)).toThrow("append")
+})
 
 test("entry without an actual inner import wait and absent victim canaries fail", () => {
-  const noWait = proof();
-  noWait.phases[2]!.events.pop();
-  expect(() => validateOwnershipResult(noWait)).toThrow("import");
-  const noAuthority = proof();
+  const noWait = proof()
+  noWait.phases[2]!.events.pop()
+  expect(() => validateOwnershipResult(noWait)).toThrow("import")
+  const noAuthority = proof()
   const entry = noAuthority.phases[2]!.events.find(
     (event) => event.call === 3 && event.phase === "enter",
-  )!;
-  entry.authority = undefined;
-  expect(() => validateOwnershipResult(noAuthority)).toThrow();
-});
+  )!
+  entry.authority = undefined
+  expect(() => validateOwnershipResult(noAuthority)).toThrow()
+})
 
 test("late publications, reopened victim resources and reset debt fail", () => {
-  const revived = proof();
-  revived.phases[4]!.service.owners[1]!.state = "ready";
-  expect(() => validateOwnershipResult(revived)).toThrow("retire");
-  const debt = proof();
-  debt.stop.snapshot.holders[2]!.state = "released";
-  expect(() => validateOwnershipResult(debt)).toThrow("debt");
-  const published = proof();
-  published.phases[4]!.service.owners[1]!.replies.head++;
-  expect(() => validateOwnershipResult(published)).toThrow("Late work");
-  const cohort = proof();
-  cohort.phases[4]!.service.connections = 2;
-  expect(() => validateOwnershipResult(cohort)).toThrow("cohort");
-});
+  const revived = proof()
+  revived.phases[4]!.service.owners[1]!.state = "ready"
+  expect(() => validateOwnershipResult(revived)).toThrow("retire")
+  const debt = proof()
+  debt.stop.snapshot.holders[2]!.state = "released"
+  expect(() => validateOwnershipResult(debt)).toThrow("debt")
+  const published = proof()
+  published.phases[4]!.service.owners[1]!.replies.head++
+  expect(() => validateOwnershipResult(published)).toThrow("Late work")
+  const cohort = proof()
+  cohort.phases[4]!.service.connections = 2
+  expect(() => validateOwnershipResult(cohort)).toThrow("cohort")
+})
 
 test("unmet unchanged timing targets are reported, never converted into hardware qualification", () => {
-  const value = proof();
-  value.phases[4]!.service.fairness.slices[0]!.end = 14;
-  value.phases[4]!.service.fairness.presents.at(-1)!.at = 300;
+  const value = proof()
+  value.phases[4]!.service.fairness.slices[0]!.end = 14
+  value.phases[4]!.service.fairness.presents.at(-1)!.at = 300
   expect(validateOwnershipResult(value)).toMatchObject({
     targets: { sliceMs: 8, peerGapMs: 100 },
     targetStatus: "not-met",
     sliceTargetMet: false,
     peerGapTargetMet: false,
     hardwareQualified: false,
-  });
-});
+  })
+})
 
 test("the existing blocking runner always bundles and executes the ownership proof", () => {
-  const source = readFileSync(new URL("./gpu-browser-runner.ts", import.meta.url), "utf8");
-  expect(source).toContain('import { ownershipCases } from "./gpu-ownership-browser.js"');
-  expect(source).toContain('routes["/gpu/service-worker.ts/ownership"] = await browserBundle(');
-  expect(source).toContain("const ownership = await ownershipCases(page, url, available);");
+  const source = readFileSync(new URL("./gpu-browser-runner.ts", import.meta.url), "utf8")
+  expect(source).toContain('import { ownershipCases } from "./gpu-ownership-browser.js"')
+  expect(source).toContain('routes["/gpu/service-worker.ts/ownership"] = await browserBundle(')
+  expect(source).toContain("const ownership = await ownershipCases(page, url, available);")
   expect(source.indexOf("await ownershipCases(page")).toBeLessThan(
     source.indexOf("await fairnessCases(page"),
-  );
-});
+  )
+})
 
 for (const mode of ["append", "completions"]) {
   test(`every earlier ${mode} victim authority checkpoint is required and clean`, () => {
     for (const call of [1, 2]) {
-      const leaked = proof(mode);
+      const leaked = proof(mode)
       leaked.phases[2]!.events.find(
         (event) => event.call === call && event.phase === "enter",
-      )!.authority!.leaks.push("Atomics.load");
-      expect(() => validateOwnershipResult(leaked)).toThrow("authority");
-      const missing = proof(mode);
+      )!.authority!.leaks.push("Atomics.load")
+      expect(() => validateOwnershipResult(leaked)).toThrow("authority")
+      const missing = proof(mode)
       missing.phases[2]!.events.find(
         (event) => event.call === call && event.phase === "enter",
-      )!.authority = undefined;
-      expect(() => validateOwnershipResult(missing)).toThrow();
-      const noCanaries = proof(mode);
+      )!.authority = undefined
+      expect(() => validateOwnershipResult(missing)).toThrow()
+      const noCanaries = proof(mode)
       noCanaries.phases[2]!.events.find(
         (event) => event.call === call && event.phase === "enter",
-      )!.authority!.canaries.length = 0;
-      expect(() => validateOwnershipResult(noCanaries)).toThrow("authority");
+      )!.authority!.canaries.length = 0
+      expect(() => validateOwnershipResult(noCanaries)).toThrow("authority")
     }
-  });
+  })
 
   test(`${mode} retirement identities stay anchored to the blocked victim`, () => {
     for (const field of ["grant", "surface", "device"] as const) {
-      const value = proof(mode);
-      value.phases[3]!.service.owners[1]![field] = 99;
-      value.phases[4]!.service.owners[1]![field] = 99;
-      expect(() => validateOwnershipResult(value)).toThrow("ownership");
+      const value = proof(mode)
+      value.phases[3]!.service.owners[1]![field] = 99
+      value.phases[4]!.service.owners[1]![field] = 99
+      expect(() => validateOwnershipResult(value)).toThrow("ownership")
     }
-    const created = proof(mode);
+    const created = proof(mode)
     for (const phase of created.phases.slice(3)) {
-      const victim = phase.service.owners[1]!;
-      victim.created = 2;
-      victim.destroyed = mode === "completions" && phase.name === "retired" ? 0 : 2;
+      const victim = phase.service.owners[1]!
+      victim.created = 2
+      victim.destroyed = mode === "completions" && phase.name === "retired" ? 0 : 2
     }
-    expect(() => validateOwnershipResult(created)).toThrow("ownership");
-  });
+    expect(() => validateOwnershipResult(created)).toThrow("ownership")
+  })
 
   test(`${mode} service heap returns to the stable live-peer baseline`, () => {
     for (const index of [3, 4]) {
-      const value = proof(mode);
-      value.phases[index]!.service.heapBytes++;
-      expect(() => validateOwnershipResult(value)).toThrow("credit");
+      const value = proof(mode)
+      value.phases[index]!.service.heapBytes++
+      expect(() => validateOwnershipResult(value)).toThrow("credit")
     }
-    const unstable = proof(mode);
-    unstable.phases[1]!.service.heapBytes++;
-    expect(() => validateOwnershipResult(unstable)).toThrow("credit");
-  });
+    const unstable = proof(mode)
+    unstable.phases[1]!.service.heapBytes++
+    expect(() => validateOwnershipResult(unstable)).toThrow("credit")
+  })
 }
 
 test("blocked partial assembly requires its full observed logical credit", () => {
-  const uncharged = proof();
-  uncharged.phases[2]!.service.heapBytes = uncharged.phases[1]!.service.heapBytes;
-  expect(() => validateOwnershipResult(uncharged)).toThrow("credit");
-  const short = proof();
+  const uncharged = proof()
+  uncharged.phases[2]!.service.heapBytes = uncharged.phases[1]!.service.heapBytes
+  expect(() => validateOwnershipResult(uncharged)).toThrow("credit")
+  const short = proof()
   short.phases[2]!.service.heapBytes =
-    short.phases[1]!.service.heapBytes + short.phases[2]!.service.owners[1]!.logicalBytes - 1;
-  expect(() => validateOwnershipResult(short)).toThrow("credit");
-});
+    short.phases[1]!.service.heapBytes + short.phases[2]!.service.owners[1]!.logicalBytes - 1
+  expect(() => validateOwnershipResult(short)).toThrow("credit")
+})
 
 test("all intermediate service credit observations are present, finite byte counts", () => {
   for (const index of [0, 1, 2, 3, 4]) {
-    const value = proof();
-    const service: Record<string, unknown> = value.phases[index]!.service;
-    delete service.heapBytes;
-    expect(() => validateOwnershipResult(value)).toThrow();
+    const value = proof()
+    const service: Record<string, unknown> = value.phases[index]!.service
+    delete service.heapBytes
+    expect(() => validateOwnershipResult(value)).toThrow()
   }
   for (const invalid of [NaN, Infinity, -1, 1.5]) {
-    const value = proof();
-    value.phases[2]!.service.heapBytes = invalid;
-    expect(() => validateOwnershipResult(value)).toThrow();
+    const value = proof()
+    value.phases[2]!.service.heapBytes = invalid
+    expect(() => validateOwnershipResult(value)).toThrow()
   }
-});
+})

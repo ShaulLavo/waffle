@@ -1,20 +1,20 @@
-import { initializeCommandExec } from "./command-transfer.js";
+import { initializeCommandExec } from "./command-transfer.js"
 import {
   DescriptorTable,
   MAX_DESCRIPTOR,
   isKernelSocket,
   type Descriptor,
-} from "../core/descriptors.js";
-import { allocateSharedControl } from "../memory/control.ts";
-import { type ControlCells, controlLoad, isOwnerFaulted } from "./control.js";
+} from "../core/descriptors.js"
+import { allocateSharedControl } from "../memory/control.ts"
+import { type ControlCells, controlLoad, isOwnerFaulted } from "./control.js"
 import {
   createDirectory,
   directoryState,
   reserveDirectoryProcess,
   wakeDirectory,
-} from "./directory.js";
-import { EXEC_COMPLETION_BYTES, readExecCompletion, resetExecCompletion } from "./exec.js";
-import { ProcessIdentityAllocator } from "./identity.js";
+} from "./directory.js"
+import { EXEC_COMPLETION_BYTES, readExecCompletion, resetExecCompletion } from "./exec.js"
+import { ProcessIdentityAllocator } from "./identity.js"
 import {
   SetConstructor,
   arrayAppend,
@@ -26,10 +26,10 @@ import {
   reflectApply,
   setAdd,
   setHas,
-} from "./intrinsics.ts";
-import { hasLiveDirectoryLeader } from "./owner/directory-siblings.js";
-import type { ProcessObservationTransfer } from "./observation.js";
-import type { ForkExecSignalInit, SignalTransport } from "./signals.js";
+} from "./intrinsics.ts"
+import { hasLiveDirectoryLeader } from "./owner/directory-siblings.js"
+import type { ProcessObservationTransfer } from "./observation.js"
+import type { ForkExecSignalInit, SignalTransport } from "./signals.js"
 import {
   FIRST_IMAGE_GENERATION,
   ProcessExitKind,
@@ -42,8 +42,8 @@ import {
   type ProcessExit,
   type ProcessKind,
   type SpawnRequest,
-} from "./types.js";
-import type { OwnerSpawnTicket } from "./abi.js";
+} from "./types.js"
+import type { OwnerSpawnTicket } from "./abi.js"
 import type {
   OwnerSpawnPlan,
   WorkerExitRequest,
@@ -53,31 +53,31 @@ import type {
   WorkerProcessTransport,
   WorkerSpawnDescription,
   workerProcessState,
-} from "./worker-client.js";
-import { OwnerAttachmentPort } from "./owner/attachment.js";
-import type { OwnerRequestLane } from "./owner/lane.js";
+} from "./worker-client.js"
+import { OwnerAttachmentPort } from "./owner/attachment.js"
+import type { OwnerRequestLane } from "./owner/lane.js"
 import {
   encodeOwnerForkExec,
   encodeOwnerStartStatus,
   writeOwnerForkCancelFixed,
   writeOwnerForkExitFixed,
   writeOwnerForkReserveFixed,
-} from "./owner/request-codec.js";
-import { NodeKinds } from "../core/node-kinds.js";
-import { ProcOperation } from "./owner/proc-operation.js";
+} from "./owner/request-codec.js"
+import { NodeKinds } from "../core/node-kinds.js"
+import { ProcOperation } from "./owner/proc-operation.js"
 
 export interface ForkLaneContext {
-  readonly transport: WorkerProcessTransport;
-  readonly wake: Int32Array;
-  readonly park?: Int32Array;
-  readonly owner: WorkerProcessOwner;
-  readonly lane: OwnerRequestLane;
-  readonly admission: ControlCells;
-  readonly checkAlive: () => void;
-  readonly checkImage: (admission: ControlCells) => void;
-  readonly postMessage: (message: WorkerProcessMessage) => void;
-  readonly allocateShared?: (length: number) => SharedArrayBuffer;
-  readonly registerRevocation?: (hook: () => void) => () => void;
+  readonly transport: WorkerProcessTransport
+  readonly wake: Int32Array
+  readonly park?: Int32Array
+  readonly owner: WorkerProcessOwner
+  readonly lane: OwnerRequestLane
+  readonly admission: ControlCells
+  readonly checkAlive: () => void
+  readonly checkImage: (admission: ControlCells) => void
+  readonly postMessage: (message: WorkerProcessMessage) => void
+  readonly allocateShared?: (length: number) => SharedArrayBuffer
+  readonly registerRevocation?: (hook: () => void) => () => void
 }
 
 export function hasLiveDirectorySibling(
@@ -85,7 +85,7 @@ export function hasLiveDirectorySibling(
   logicalPid: number,
   selfPid: number,
 ): boolean {
-  return hasLiveDirectoryLeader(directory, logicalPid, selfPid, false);
+  return hasLiveDirectoryLeader(directory, logicalPid, selfPid, false)
 }
 
 function publishOwnerFrameOnLane(
@@ -93,23 +93,22 @@ function publishOwnerFrameOnLane(
   body: Uint8Array,
   failureMessage?: string,
 ): OwnerSpawnTicket {
-  ctx.lane.checkIdle();
-  const id = ctx.lane.publish(body);
+  ctx.lane.checkIdle()
+  const id = ctx.lane.publish(body)
   return {
     poll: () => {
-      const result = ctx.lane.result(id);
+      const result = ctx.lane.result(id)
       if (result === undefined) {
-        if (isOwnerFaulted(ctx.owner.fault))
-          throw new ProcessError(29, "process owner has faulted");
-        ctx.checkImage(ctx.admission);
-        return undefined;
+        if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted")
+        ctx.checkImage(ctx.admission)
+        return undefined
       }
       if (result < 0 && failureMessage !== undefined)
-        throw new ProcessError(-result, failureMessage);
-      return result;
+        throw new ProcessError(-result, failureMessage)
+      return result
     },
     cancel: () => ctx.lane.cancel(id),
-  };
+  }
 }
 
 export function runOwnerFrameBlocking(
@@ -117,29 +116,29 @@ export function runOwnerFrameBlocking(
   body: Uint8Array,
   failureMessage?: string,
 ): number {
-  const waitWord = ctx.park ?? ctx.wake;
-  const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage);
+  const waitWord = ctx.park ?? ctx.wake
+  const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage)
   try {
     for (;;) {
-      const sequence = atomicsLoad(waitWord, 0);
-      const result = ticket.poll();
-      if (result !== undefined) return result;
-      ctx.checkAlive();
-      atomicsWait(waitWord, 0, sequence);
+      const sequence = atomicsLoad(waitWord, 0)
+      const result = ticket.poll()
+      if (result !== undefined) return result
+      ctx.checkAlive()
+      atomicsWait(waitWord, 0, sequence)
     }
   } catch (error) {
-    ticket.cancel();
-    throw error;
+    ticket.cancel()
+    throw error
   }
 }
 
 export function readOwnerStartStatus(ctx: ForkLaneContext, pid: number): number {
-  const result = runOwnerFrameBlocking(ctx, encodeOwnerStartStatus(pid));
+  const result = runOwnerFrameBlocking(ctx, encodeOwnerStartStatus(pid))
   if (result === 0 || result === -ProcessErrno.CANCELED || result === -ProcessErrno.AGAIN) {
-    return result;
+    return result
   }
-  if (result < 0) throw new ProcessError(-result, "not a retained child process");
-  return result;
+  if (result < 0) throw new ProcessError(-result, "not a retained child process")
+  return result
 }
 
 export async function runOwnerFrameAsync(
@@ -147,64 +146,64 @@ export async function runOwnerFrameAsync(
   body: Uint8Array,
   failureMessage?: string,
 ): Promise<number> {
-  const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage);
+  const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage)
   try {
     for (;;) {
-      const sequence = atomicsLoad(ctx.wake, 0);
-      const result = ticket.poll();
-      if (result !== undefined) return result;
-      ctx.checkAlive();
-      await atomicsWaitAsync(ctx.wake, 0, sequence).value;
+      const sequence = atomicsLoad(ctx.wake, 0)
+      const result = ticket.poll()
+      if (result !== undefined) return result
+      ctx.checkAlive()
+      await atomicsWaitAsync(ctx.wake, 0, sequence).value
     }
   } catch (error) {
-    ticket.cancel();
-    throw error;
+    ticket.cancel()
+    throw error
   }
 }
 
 function awaitOwnerReply(ctx: ForkLaneContext, id: number, cancel: () => void): number {
-  const waitWord = ctx.park ?? ctx.wake;
+  const waitWord = ctx.park ?? ctx.wake
   try {
     for (;;) {
-      const sequence = atomicsLoad(waitWord, 0);
-      const result = ctx.lane.result(id);
-      if (result !== undefined) return result;
-      if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
-      ctx.checkImage(ctx.admission);
-      ctx.checkAlive();
-      atomicsWait(waitWord, 0, sequence);
+      const sequence = atomicsLoad(waitWord, 0)
+      const result = ctx.lane.result(id)
+      if (result !== undefined) return result
+      if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted")
+      ctx.checkImage(ctx.admission)
+      ctx.checkAlive()
+      atomicsWait(waitWord, 0, sequence)
     }
   } catch (error) {
-    cancel();
-    throw error;
+    cancel()
+    throw error
   }
 }
 
 export function runForkReserve(ctx: ForkLaneContext): number {
-  ctx.lane.checkForkReserveIdle();
-  const length = writeOwnerForkReserveFixed(ctx.lane.scratch);
-  const id = ctx.lane.publishFixed(length, false);
+  ctx.lane.checkForkReserveIdle()
+  const length = writeOwnerForkReserveFixed(ctx.lane.scratch)
+  const id = ctx.lane.publishFixed(length, false)
   const result = awaitOwnerReply(ctx, id, () => {
-    ctx.lane.cancel(id);
-  });
-  if (result < 0) throw new ProcessError(-result, "fork reserve refused");
-  ctx.lane.setReservedFinalId(true);
-  return result;
+    ctx.lane.cancel(id)
+  })
+  if (result < 0) throw new ProcessError(-result, "fork reserve refused")
+  ctx.lane.setReservedFinalId(true)
+  return result
 }
 
 export function runForkCancel(ctx: ForkLaneContext, reservationPid: number): void {
-  ctx.lane.checkIdle(true);
-  const length = writeOwnerForkCancelFixed(ctx.lane.scratch, ctx.lane.scratchView, reservationPid);
-  const id = ctx.lane.publishFixed(length, true);
+  ctx.lane.checkIdle(true)
+  const length = writeOwnerForkCancelFixed(ctx.lane.scratch, ctx.lane.scratchView, reservationPid)
+  const id = ctx.lane.publishFixed(length, true)
   try {
     const result = awaitOwnerReply(ctx, id, () => {
-      ctx.lane.cancel(id);
-    });
-    ctx.lane.setReservedFinalId(false);
-    if (result < 0) throw new ProcessError(-result, "fork cancel refused");
+      ctx.lane.cancel(id)
+    })
+    ctx.lane.setReservedFinalId(false)
+    if (result < 0) throw new ProcessError(-result, "fork cancel refused")
   } catch (error) {
-    ctx.lane.setReservedFinalId(false);
-    throw error;
+    ctx.lane.setReservedFinalId(false)
+    throw error
   }
 }
 
@@ -214,22 +213,22 @@ export function runForkExit(
   outcomeKind: ProcessCompletionKind,
   outcomeCode: number,
 ): number {
-  ctx.lane.checkIdle(true);
+  ctx.lane.checkIdle(true)
   const length = writeOwnerForkExitFixed(
     ctx.lane.scratch,
     ctx.lane.scratchView,
     reservationPid,
     outcomeKind,
     outcomeCode,
-  );
-  const id = ctx.lane.publishFixed(length, true);
+  )
+  const id = ctx.lane.publishFixed(length, true)
   const result = awaitOwnerReply(ctx, id, () => {
-    ctx.lane.cancel(id);
-  });
-  ctx.lane.setReservedFinalId(false);
-  ctx.checkAlive();
-  if (result < 0) throw new ProcessError(-result, "fork exit refused");
-  return result;
+    ctx.lane.cancel(id)
+  })
+  ctx.lane.setReservedFinalId(false)
+  ctx.checkAlive()
+  if (result < 0) throw new ProcessError(-result, "fork exit refused")
+  return result
 }
 
 function precommitForkExec(
@@ -241,11 +240,11 @@ function precommitForkExec(
   cwd: string,
   argv: string[],
 ): { readonly result: number; readonly diagnostic: string } {
-  const completion = getCompletion();
-  resetExecCompletion(completion);
+  const completion = getCompletion()
+  resetExecCompletion(completion)
   const unregister = ctx.registerRevocation?.(() => {
-    wakeDirectory(ctx.transport.directory);
-  });
+    wakeDirectory(ctx.transport.directory)
+  })
   try {
     ctx.postMessage({
       type: "runtime-proc",
@@ -257,17 +256,17 @@ function precommitForkExec(
       cwd,
       argv,
       completion,
-    });
+    })
     for (;;) {
-      const sequence = atomicsLoad(ctx.wake, 0);
-      const done = readExecCompletion(completion);
-      if (done) return done;
-      ctx.checkImage(ctx.admission);
-      ctx.checkAlive();
-      atomicsWait(ctx.wake, 0, sequence);
+      const sequence = atomicsLoad(ctx.wake, 0)
+      const done = readExecCompletion(completion)
+      if (done) return done
+      ctx.checkImage(ctx.admission)
+      ctx.checkAlive()
+      atomicsWait(ctx.wake, 0, sequence)
     }
   } finally {
-    unregister?.();
+    unregister?.()
   }
 }
 
@@ -280,8 +279,8 @@ export function runForkExec(
   getCompletion: () => SharedArrayBuffer,
   onDiagnostic?: (text: string) => void,
 ): number {
-  const body = encodeOwnerForkExec(reservationPid, signals, plan.request);
-  const requestId = ctx.lane.nextId;
+  const body = encodeOwnerForkExec(reservationPid, signals, plan.request)
+  const requestId = ctx.lane.nextId
   const precommit = precommitForkExec(
     ctx,
     getCompletion,
@@ -290,45 +289,45 @@ export function runForkExec(
     plan.request.executable,
     plan.request.cwd,
     plan.request.argv,
-  );
+  )
   if (precommit.result < 0) {
-    onDiagnostic?.(precommit.diagnostic);
-    return precommit.result;
+    onDiagnostic?.(precommit.diagnostic)
+    return precommit.result
   }
-  if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted");
-  ctx.checkImage(ctx.admission);
-  ctx.lane.checkIdle(false);
-  const attachment = plan.attachment;
+  if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted")
+  ctx.checkImage(ctx.admission)
+  ctx.lane.checkIdle(false)
+  const attachment = plan.attachment
   const attachments = attachment
     ? new OwnerAttachmentPort(ctx.owner.attachments, () => ctx.lane.announce())
-    : undefined;
+    : undefined
   const id = ctx.lane.publish(
     body,
     attachment ? (next) => attachments!.postAttach(next, attachment) : undefined,
-  );
+  )
   const result = awaitOwnerReply(ctx, id, () => {
-    if (ctx.lane.cancel(id)) attachments?.postWithdrawn(id);
-  });
-  if (result < 0) return result;
-  ctx.lane.setReservedFinalId(false);
-  description?.spawned?.();
-  return result;
+    if (ctx.lane.cancel(id)) attachments?.postWithdrawn(id)
+  })
+  if (result < 0) return result
+  ctx.lane.setReservedFinalId(false)
+  description?.spawned?.()
+  return result
 }
 
 export function allocateForkCompletion(
   allocateShared?: (length: number) => SharedArrayBuffer,
 ): SharedArrayBuffer {
-  return (allocateShared ?? allocateSharedControl)(EXEC_COMPLETION_BYTES);
+  return (allocateShared ?? allocateSharedControl)(EXEC_COMPLETION_BYTES)
 }
 
 export function resolveSpawnSources(
   descriptors: DescriptorTable,
   request: SpawnRequest,
 ): Descriptor[] {
-  const fds = new SetConstructor<number>();
-  const sources: Descriptor[] = [];
+  const fds = new SetConstructor<number>()
+  const sources: Descriptor[] = []
   for (let index = 0; index < request.fds.length; index++) {
-    const binding = request.fds[index]!;
+    const binding = request.fds[index]!
     if (
       !Number.isInteger(binding.child) ||
       binding.child < 0 ||
@@ -338,36 +337,36 @@ export function resolveSpawnSources(
       binding.parent > MAX_DESCRIPTOR ||
       setHas(fds, binding.child)
     )
-      throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
-    setAdd(fds, binding.child);
-    const source = descriptors.get(binding.parent);
-    if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor");
+      throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding")
+    setAdd(fds, binding.child)
+    const source = descriptors.get(binding.parent)
+    if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor")
     if (source.resource.kind === NodeKinds.SOCKET && !isKernelSocket(source))
-      throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
-    arrayAppend(sources, source);
+      throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported")
+    arrayAppend(sources, source)
   }
-  return sources;
+  return sources
 }
 
 export function createInitialWorkerProcessTransport(
   options: {
-    pid?: number;
-    job?: number;
-    identity?: SharedArrayBuffer;
-    capacity?: number;
-    foreground?: boolean;
-    cwd?: string;
+    pid?: number
+    job?: number
+    identity?: SharedArrayBuffer
+    capacity?: number
+    foreground?: boolean
+    cwd?: string
   } = {},
 ): WorkerProcessTransport {
-  const capacity = options.capacity ?? 1024;
-  const cwd = checkedProcessCwd(options.cwd === undefined ? "/" : options.cwd);
+  const capacity = options.capacity ?? 1024
+  const cwd = checkedProcessCwd(options.cwd === undefined ? "/" : options.cwd)
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 65536)
-    throw new RangeError("invalid process directory capacity");
-  const identities = new ProcessIdentityAllocator(options.identity);
-  const pid = options.pid ?? identities.pid();
-  const job = options.job ?? identities.job();
-  identities.observePid(pid);
-  identities.observeJob(job);
+    throw new RangeError("invalid process directory capacity")
+  const identities = new ProcessIdentityAllocator(options.identity)
+  const pid = options.pid ?? identities.pid()
+  const job = options.job ?? identities.job()
+  identities.observePid(pid)
+  identities.observeJob(job)
   const base = {
     directory: createDirectory(capacity),
     identity: identities.buffer,
@@ -376,7 +375,7 @@ export function createInitialWorkerProcessTransport(
     bindings: [] as WorkerProcessTransport["bindings"],
     resources: [] as unknown[],
     cwd,
-  };
+  }
   return reserveWorkerTransportRecord(
     base,
     pid,
@@ -387,7 +386,7 @@ export function createInitialWorkerProcessTransport(
     options.foreground ?? true,
     JobLifetime.INDEPENDENT,
     cwd,
-  );
+  )
 }
 
 function reserveWorkerTransportRecord(
@@ -424,31 +423,31 @@ function reserveWorkerTransportRecord(
     resources: [],
     cwd,
     ...(cgroup === undefined ? {} : { cgroup }),
-  };
-  if (!transport.commandTransfer) return reserved;
-  const scoped = { ...reserved, commandTransfer: transport.commandTransfer };
-  initializeCommandExec(scoped);
-  return scoped;
+  }
+  if (!transport.commandTransfer) return reserved
+  const scoped = { ...reserved, commandTransfer: transport.commandTransfer }
+  initializeCommandExec(scoped)
+  return scoped
 }
 
 export interface CompletionContext {
-  readonly pid: number;
-  readonly logicalPid: number;
-  readonly processKind: ProcessKind;
-  readonly outcome: SignalTransport["outcome"];
-  readonly requestedSignal: SignalTransport["requestedSignal"];
-  readonly transport: WorkerProcessTransport;
-  readonly source: WorkerProcessTransport;
-  readonly observation: ProcessObservationTransfer;
-  readonly notify: (message: WorkerProcessMessage) => void;
-  readonly revokeProcess?: (pid: number, transport: WorkerProcessTransport) => void;
+  readonly pid: number
+  readonly logicalPid: number
+  readonly processKind: ProcessKind
+  readonly outcome: SignalTransport["outcome"]
+  readonly requestedSignal: SignalTransport["requestedSignal"]
+  readonly transport: WorkerProcessTransport
+  readonly source: WorkerProcessTransport
+  readonly observation: ProcessObservationTransfer
+  readonly notify: (message: WorkerProcessMessage) => void
+  readonly revokeProcess?: (pid: number, transport: WorkerProcessTransport) => void
 }
 
 export function buildCompletionContext(
   options: WorkerProcessClientOptions,
   state: ReturnType<typeof workerProcessState>,
 ): CompletionContext {
-  const live = options.transport;
+  const live = options.transport
   const transport: WorkerProcessTransport = objectFreeze({
     kind: NodeKinds.DIRECTORY,
     bootstrapClaim: objectHasOwn(live, "bootstrapClaim") ? live.bootstrapClaim : undefined,
@@ -461,9 +460,9 @@ export function buildCompletionContext(
     bindings: [],
     resources: [],
     cwd: live.cwd,
-  });
-  const post = options.postMessage;
-  const revoke = options.revokeProcess;
+  })
+  const post = options.postMessage
+  const revoke = options.revokeProcess
   return objectFreeze({
     pid: state.pid,
     logicalPid: state.processIdentity.pid,
@@ -484,15 +483,15 @@ export function buildCompletionContext(
       ? (pid: number, target: WorkerProcessTransport) =>
           reflectApply(revoke, options, [pid, target])
       : undefined,
-  });
+  })
 }
 
 export function checkedExitRequest(request: WorkerExitRequest): Pick<ProcessExit, "kind" | "code"> {
-  const { kind, code } = request;
-  if (kind === ProcessExitKind.SIGNALED) return { kind, code: checkedSignal(code) };
+  const { kind, code } = request
+  if (kind === ProcessExitKind.SIGNALED) return { kind, code: checkedSignal(code) }
   if (kind !== ProcessExitKind.EXITED || !Number.isSafeInteger(code))
-    throw new ProcessError(ProcessErrno.INVAL, "invalid exit request");
-  return { kind, code };
+    throw new ProcessError(ProcessErrno.INVAL, "invalid exit request")
+  return { kind, code }
 }
 
 export function revokeProcessTargets(
@@ -501,20 +500,20 @@ export function revokeProcessTargets(
   siblings: readonly number[],
   source: WorkerProcessTransport,
 ): { readonly error: unknown } | undefined {
-  let first: { readonly error: unknown } | undefined;
+  let first: { readonly error: unknown } | undefined
   try {
-    revokeProcess(pid, source);
+    revokeProcess(pid, source)
   } catch (error) {
-    first = { error };
+    first = { error }
   }
   for (let index = 0; index < siblings.length; index++) {
     try {
-      revokeProcess(siblings[index]!, source);
+      revokeProcess(siblings[index]!, source)
     } catch (error) {
-      if (!first) first = { error };
+      if (!first) first = { error }
     }
   }
-  return first;
+  return first
 }
 
 export function checkForkLaneImage(
@@ -522,14 +521,14 @@ export function checkForkLaneImage(
   owner: WorkerProcessOwner | undefined,
   lane: OwnerRequestLane | undefined,
 ): {
-  readonly owner: WorkerProcessOwner;
-  readonly lane: OwnerRequestLane;
-  readonly admission: ControlCells;
+  readonly owner: WorkerProcessOwner
+  readonly lane: OwnerRequestLane
+  readonly admission: ControlCells
 } {
-  if (!owner || !lane) throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
-  if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
-  const admission = directoryState(transport).imageAdmission;
+  if (!owner || !lane) throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner")
+  if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted")
+  const admission = directoryState(transport).imageAdmission
   if (controlLoad(admission) !== transport.generation)
-    throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
-  return { owner, lane, admission };
+    throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current")
+  return { owner, lane, admission }
 }

@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
-import { parseArgs } from "node:util";
-import { WASI } from "node:wasi";
+import { readFileSync } from "node:fs"
+import { parseArgs } from "node:util"
+import { WASI } from "node:wasi"
 import {
   DispatchFlags,
   MAX_SIGNAL_NESTING,
@@ -9,7 +9,7 @@ import {
   RuntimeSignalFlags,
   RuntimeSignalMode,
   SIGSET_BYTES,
-} from "../packages/waffle/core/control/signal-restart.ts";
+} from "../packages/waffle/core/control/signal-restart.ts"
 import {
   blockedPendingSignals,
   changeSignalMask,
@@ -20,24 +20,18 @@ import {
   signalMask,
   SignalMaskHow,
   takeSignal,
-} from "../packages/waffle/proc/signals.ts";
-import { ProcessError, Signal } from "../packages/waffle/proc/types.ts";
-import { RIGHT_FD_FILESTAT_SET_SIZE, RIGHT_FD_WRITE } from "../packages/waffle/core/rights.ts";
+} from "../packages/waffle/proc/signals.ts"
+import { ProcessError, Signal } from "../packages/waffle/proc/types.ts"
+import { RIGHT_FD_FILESTAT_SET_SIZE, RIGHT_FD_WRITE } from "../packages/waffle/core/rights.ts"
 import {
   LOOKUP_SYMLINK_FOLLOW,
   PREVIEW1_OFLAGS,
-} from "../packages/waffle/core/wasi/preview1-flags.ts";
-import {
-  EFAULT,
-  EINTR,
-  EINVAL,
-  ENOSYS,
-  ENOTTY,
-} from "../packages/waffle/core/control/errno.ts";
-import { loadStockLocks, type StockLockPreview1, type StockLocks } from "./program-wasi-locks.ts";
+} from "../packages/waffle/core/wasi/preview1-flags.ts"
+import { EFAULT, EINTR, EINVAL, ENOSYS, ENOTTY } from "../packages/waffle/core/control/errno.ts"
+import { loadStockLocks, type StockLockPreview1, type StockLocks } from "./program-wasi-locks.ts"
 
-export { ENOSYS };
-const unsupported = () => ENOSYS;
+export { ENOSYS }
+const unsupported = () => ENOSYS
 
 /** The Preview 1 calls a stock host serves the profile's opens and truncates with. */
 export interface StockPreview1 {
@@ -51,12 +45,12 @@ export interface StockPreview1 {
     rightsInheriting: bigint,
     fdflags: number,
     opened: number,
-  ): number;
-  fd_filestat_set_size(fd: number, size: bigint): number;
-  fd_close(fd: number): number;
+  ): number
+  fd_filestat_set_size(fd: number, size: bigint): number
+  fd_close(fd: number): number
 }
 
-const FD_BYTES = 4;
+const FD_BYTES = 4
 
 /**
  * The `runtime_fs` imports of Waffle's libc profile (`waffle-command-cwd.o`) for a stock host,
@@ -104,7 +98,7 @@ export function stockRuntimeFs(preview1: () => StockPreview1, memory: () => WebA
     chdir: unsupported,
     fchdir: unsupported,
     getcwd: unsupported,
-  };
+  }
 }
 
 /**
@@ -120,10 +114,10 @@ function stockTruncate(
   pathLength: number,
   size: bigint,
 ): number {
-  if (path + Math.max(pathLength, FD_BYTES) > memory.buffer.byteLength) return EFAULT;
-  const view = new DataView(memory.buffer);
-  const saved = view.getUint32(path, true);
-  const rights = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE;
+  if (path + Math.max(pathLength, FD_BYTES) > memory.buffer.byteLength) return EFAULT
+  const view = new DataView(memory.buffer)
+  const saved = view.getUint32(path, true)
+  const rights = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE
   const opened = preview1.path_open(
     dirfd,
     LOOKUP_SYMLINK_FOLLOW,
@@ -134,13 +128,13 @@ function stockTruncate(
     0n,
     0,
     path,
-  );
-  const fd = view.getUint32(path, true);
-  view.setUint32(path, saved, true);
-  if (opened !== 0) return opened;
-  const resized = preview1.fd_filestat_set_size(fd, size);
-  const closed = preview1.fd_close(fd);
-  return resized === 0 ? closed : resized;
+  )
+  const fd = view.getUint32(path, true)
+  view.setUint32(path, saved, true)
+  if (opened !== 0) return opened
+  const resized = preview1.fd_filestat_set_size(fd, size)
+  const closed = preview1.fd_close(fd)
+  return resized === 0 ? closed : resized
 }
 
 /**
@@ -166,39 +160,39 @@ export const stockRuntimeNet = Object.fromEntries(
     "recvfrom",
     "shutdown",
   ].map((name) => [name, unsupported]),
-);
+)
 
 export function commandCwdImport(memory: () => WebAssembly.Memory, cwd: string) {
   if (!cwd.startsWith("/") || cwd.includes("\0") || !cwd.isWellFormed())
-    throw new Error("Expected an absolute, well-formed guest cwd without NUL bytes");
-  const bytes = new TextEncoder().encode(cwd);
+    throw new Error("Expected an absolute, well-formed guest cwd without NUL bytes")
+  const bytes = new TextEncoder().encode(cwd)
   return (ptr: number, capacity: number): number => {
-    ptr >>>= 0;
-    capacity >>>= 0;
-    const buffer = memory().buffer;
-    if (ptr + capacity > buffer.byteLength) return -EFAULT;
-    if (capacity >= bytes.length) new Uint8Array(buffer, ptr, bytes.length).set(bytes);
-    return bytes.length;
-  };
+    ptr >>>= 0
+    capacity >>>= 0
+    const buffer = memory().buffer
+    if (ptr + capacity > buffer.byteLength) return -EFAULT
+    if (capacity >= bytes.length) new Uint8Array(buffer, ptr, bytes.length).set(bytes)
+    return bytes.length
+  }
 }
 
 /** A command ended by a signal's default action. Its shell status is `128 + signal`. */
 export class CommandSignalExit extends Error {
-  readonly signal: number;
-  readonly status: number;
+  readonly signal: number
+  readonly status: number
   constructor(signal: number) {
-    super(`terminated by signal ${signal}`);
-    this.signal = signal;
-    this.status = 128 + signal;
+    super(`terminated by signal ${signal}`)
+    this.signal = signal
+    this.status = 128 + signal
   }
 }
 
 function signalResult(run: () => number): number {
   try {
-    return run();
+    return run()
   } catch (error) {
-    if (error instanceof ProcessError) return -error.errno;
-    throw error;
+    if (error instanceof ProcessError) return -error.errno
+    throw error
   }
 }
 
@@ -206,21 +200,21 @@ function dispatchStandaloneSignals(
   getDispatch: (() => unknown) | undefined,
   counters: { criticalDepth: number; hostDepth: number },
 ): void {
-  const fn = getDispatch?.();
-  if (typeof fn !== "function" || counters.criticalDepth > 0) return;
-  const dispatch = fn as () => number;
+  const fn = getDispatch?.()
+  if (typeof fn !== "function" || counters.criticalDepth > 0) return
+  const dispatch = fn as () => number
   while (counters.criticalDepth === 0 && counters.hostDepth < MAX_SIGNAL_NESTING) {
-    const savedCritical = counters.criticalDepth;
-    counters.criticalDepth = savedCritical + 1;
-    counters.hostDepth++;
-    let flags = 0;
+    const savedCritical = counters.criticalDepth
+    counters.criticalDepth = savedCritical + 1
+    counters.hostDepth++
+    let flags = 0
     try {
-      flags = dispatch() | 0;
+      flags = dispatch() | 0
     } finally {
-      counters.hostDepth--;
-      counters.criticalDepth = savedCritical;
+      counters.hostDepth--
+      counters.criticalDepth = savedCritical
     }
-    if ((flags & DispatchFlags.RAN) === 0) break;
+    if ((flags & DispatchFlags.RAN) === 0) break
   }
 }
 
@@ -234,116 +228,116 @@ export function commandSignalImports(
   memory: () => WebAssembly.Memory,
   getDispatch?: () => unknown,
 ) {
-  const state = createSignalState();
-  const counters = { criticalDepth: 0, hostDepth: 0 };
+  const state = createSignalState()
+  const counters = { criticalDepth: 0, hostDepth: 0 }
   const view = (ptr: number, length = SIGSET_BYTES) => {
-    ptr >>>= 0;
-    const buffer = memory().buffer;
-    if (ptr + length > buffer.byteLength) return undefined;
-    return new DataView(buffer, ptr, length);
-  };
+    ptr >>>= 0
+    const buffer = memory().buffer
+    if (ptr + length > buffer.byteLength) return undefined
+    return new DataView(buffer, ptr, length)
+  }
   return {
     signal(signal: number, mode: number): number {
       if (signal === 0) {
-        if (mode === RuntimeSignalMode.DEFAULT) return takeSignal(state);
-        if (mode === RuntimeSignalMode.CHECK_FATAL) return 0;
+        if (mode === RuntimeSignalMode.DEFAULT) return takeSignal(state)
+        if (mode === RuntimeSignalMode.CHECK_FATAL) return 0
         if (mode === RuntimeSignalMode.CRITICAL_ENTER) {
-          counters.criticalDepth++;
-          return 0;
+          counters.criticalDepth++
+          return 0
         }
         if (mode === RuntimeSignalMode.CRITICAL_EXIT) {
-          if (counters.criticalDepth > 0) counters.criticalDepth--;
-          return 0;
+          if (counters.criticalDepth > 0) counters.criticalDepth--
+          return 0
         }
         if (mode === RuntimeSignalMode.CRITICAL_EXIT_DISPATCH) {
-          if (counters.criticalDepth > 0) counters.criticalDepth--;
-          dispatchStandaloneSignals(getDispatch, counters);
-          return 0;
+          if (counters.criticalDepth > 0) counters.criticalDepth--
+          dispatchStandaloneSignals(getDispatch, counters)
+          return 0
         }
-        return -EINVAL;
+        return -EINVAL
       }
       return signalResult(() => {
         if (mode === RuntimeSignalMode.ABORT) {
-          if (signal !== Signal.SIGABRT) return -EINVAL;
-          throw new CommandSignalExit(Signal.SIGABRT);
+          if (signal !== Signal.SIGABRT) return -EINVAL
+          throw new CommandSignalExit(Signal.SIGABRT)
         }
-        if (mode === RuntimeSignalMode.QUERY) return signalDisposition(state, signal);
-        const chldFlags = mode & RuntimeSignalFlags.CHLD_MASK;
-        const baseMode = mode & ~RuntimeSignalFlags.CHLD_MASK;
+        if (mode === RuntimeSignalMode.QUERY) return signalDisposition(state, signal)
+        const chldFlags = mode & RuntimeSignalFlags.CHLD_MASK
+        const baseMode = mode & ~RuntimeSignalFlags.CHLD_MASK
         if (baseMode < RuntimeSignalMode.DEFAULT || baseMode > RuntimeSignalMode.RAISE) {
-          return -EINVAL;
+          return -EINVAL
         }
         if (
           chldFlags !== 0 &&
           (signal !== Signal.SIGCHLD || baseMode === RuntimeSignalMode.RAISE)
         ) {
-          return -EINVAL;
+          return -EINVAL
         }
         if (baseMode === RuntimeSignalMode.RAISE) {
-          if (publishSignal(state, signal) === "default") throw new CommandSignalExit(signal);
-          dispatchStandaloneSignals(getDispatch, counters);
-          return 0;
+          if (publishSignal(state, signal) === "default") throw new CommandSignalExit(signal)
+          dispatchStandaloneSignals(getDispatch, counters)
+          return 0
         }
-        if (baseMode > RuntimeSignalMode.HANDLE) return -EINVAL;
-        if (setSignalDisposition(state, signal, baseMode)) throw new CommandSignalExit(signal);
-        return 0;
-      });
+        if (baseMode > RuntimeSignalMode.HANDLE) return -EINVAL
+        if (setSignalDisposition(state, signal, baseMode)) throw new CommandSignalExit(signal)
+        return 0
+      })
     },
     signal_mask(how: number, setPtr: number, oldPtr: number): number {
-      const noDispatch = (how & RuntimeSigmaskFlags.NO_DISPATCH) !== 0;
-      const baseHow = how & ~RuntimeSigmaskFlags.NO_DISPATCH;
-      const old = oldPtr === 0 ? undefined : view(oldPtr);
-      const set = setPtr === 0 ? undefined : view(setPtr);
-      if ((oldPtr !== 0 && !old) || (setPtr !== 0 && !set)) return -EFAULT;
+      const noDispatch = (how & RuntimeSigmaskFlags.NO_DISPATCH) !== 0
+      const baseHow = how & ~RuntimeSigmaskFlags.NO_DISPATCH
+      const old = oldPtr === 0 ? undefined : view(oldPtr)
+      const set = setPtr === 0 ? undefined : view(setPtr)
+      if ((oldPtr !== 0 && !old) || (setPtr !== 0 && !set)) return -EFAULT
       return signalResult(() => {
         const change = set
           ? changeSignalMask(state, baseHow, set.getBigUint64(0, true))
-          : { previous: signalMask(state), fatal: 0 };
-        old?.setBigUint64(0, change.previous, true);
-        if (change.fatal) throw new CommandSignalExit(change.fatal);
-        if (set && !noDispatch) dispatchStandaloneSignals(getDispatch, counters);
-        return 0;
-      });
+          : { previous: signalMask(state), fatal: 0 }
+        old?.setBigUint64(0, change.previous, true)
+        if (change.fatal) throw new CommandSignalExit(change.fatal)
+        if (set && !noDispatch) dispatchStandaloneSignals(getDispatch, counters)
+        return 0
+      })
     },
     signal_pending(ptr: number): number {
-      const target = view(ptr);
-      if (!target) return -EFAULT;
-      target.setBigUint64(0, blockedPendingSignals(state), true);
-      return 0;
+      const target = view(ptr)
+      if (!target) return -EFAULT
+      target.setBigUint64(0, blockedPendingSignals(state), true)
+      return 0
     },
     claim_signal(infoPtr: number): number {
-      const target = view(infoPtr, RAW_SIGINFO_BYTES);
-      if (!target) return -EFAULT;
-      const sig = takeSignal(state);
-      if (sig === 0) return 0;
+      const target = view(infoPtr, RAW_SIGINFO_BYTES)
+      if (!target) return -EFAULT
+      const sig = takeSignal(state)
+      if (sig === 0) return 0
       for (let offset = 0; offset < RAW_SIGINFO_BYTES; offset += 4) {
-        target.setInt32(offset, 0, true);
+        target.setInt32(offset, 0, true)
       }
-      return sig;
+      return sig
     },
     sigsuspend(maskPtr: number, maskLen: number): number {
-      const len = maskLen >>> 0;
-      if (len !== 0 && len !== SIGSET_BYTES) return -EINVAL;
-      const maskView = len === SIGSET_BYTES ? view(maskPtr, SIGSET_BYTES) : undefined;
-      if (len === SIGSET_BYTES && !maskView) return -EFAULT;
+      const len = maskLen >>> 0
+      if (len !== 0 && len !== SIGSET_BYTES) return -EINVAL
+      const maskView = len === SIGSET_BYTES ? view(maskPtr, SIGSET_BYTES) : undefined
+      if (len === SIGSET_BYTES && !maskView) return -EFAULT
       return signalResult(() => {
         const oldMask = maskView
           ? changeSignalMask(state, SignalMaskHow.SETMASK, maskView.getBigUint64(0, true))
-          : undefined;
-        if (oldMask?.fatal) throw new CommandSignalExit(oldMask.fatal);
-        dispatchStandaloneSignals(getDispatch, counters);
+          : undefined
+        if (oldMask?.fatal) throw new CommandSignalExit(oldMask.fatal)
+        dispatchStandaloneSignals(getDispatch, counters)
         if (oldMask) {
-          const restored = changeSignalMask(state, SignalMaskHow.SETMASK, oldMask.previous);
-          if (restored.fatal) throw new CommandSignalExit(restored.fatal);
-          dispatchStandaloneSignals(getDispatch, counters);
+          const restored = changeSignalMask(state, SignalMaskHow.SETMASK, oldMask.previous)
+          if (restored.fatal) throw new CommandSignalExit(restored.fatal)
+          dispatchStandaloneSignals(getDispatch, counters)
         }
-        return -EINTR;
-      });
+        return -EINTR
+      })
     },
-  };
+  }
 }
 
-const noSystem = () => -ENOSYS;
+const noSystem = () => -ENOSYS
 
 /**
  * The interval and POSIX timer imports libc.a's `alarm`, `setitimer` and `timer_*` link. Outside
@@ -357,7 +351,7 @@ const unsupportedTimers = {
   timer_gettime: noSystem,
   timer_getoverrun: noSystem,
   timer_delete: noSystem,
-};
+}
 
 /**
  * The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, and TTY
@@ -375,55 +369,55 @@ export function commandProcessImports(
     tty_openpt: noSystem,
     tty_open_peer: noSystem,
     tty_ioctl: () => -ENOTTY,
-  };
+  }
 }
 
 interface WasiCommandOptions {
-  readonly cwd: string;
-  readonly args: string[];
-  readonly env: Readonly<Record<string, string>>;
-  readonly preopens: Readonly<Record<string, string>>;
+  readonly cwd: string
+  readonly args: string[]
+  readonly env: Readonly<Record<string, string>>
+  readonly preopens: Readonly<Record<string, string>>
   /** The lock table from `loadStockLocks`, loaded once before the first command runs. */
-  readonly locks: StockLocks;
+  readonly locks: StockLocks
 }
 
 export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandOptions): number {
-  const { args, env, preopens, cwd } = options;
-  const wasi = new WASI({ version: "preview1", args, env, preopens, returnOnExit: true });
-  let memory: WebAssembly.Memory | undefined;
-  let dispatchExport: unknown;
+  const { args, env, preopens, cwd } = options
+  const wasi = new WASI({ version: "preview1", args, env, preopens, returnOnExit: true })
+  let memory: WebAssembly.Memory | undefined
+  let dispatchExport: unknown
   const guestMemory = () => {
-    if (!memory) throw new Error("WASI command memory is required before a Waffle import");
-    return memory;
-  };
-  const preview1 = wasi.wasiImport as unknown as StockPreview1 & StockLockPreview1;
-  const locks = options.locks(() => preview1, guestMemory);
+    if (!memory) throw new Error("WASI command memory is required before a Waffle import")
+    return memory
+  }
+  const preview1 = wasi.wasiImport as unknown as StockPreview1 & StockLockPreview1
+  const locks = options.locks(() => preview1, guestMemory)
   const instance = new WebAssembly.Instance(module, {
     wasi_snapshot_preview1: { ...wasi.wasiImport, ...locks.preview1 },
     runtime_proc: commandProcessImports(guestMemory, cwd, () => dispatchExport),
     runtime_fs: { ...stockRuntimeFs(() => preview1, guestMemory), ...locks.runtimeFs },
     runtime_net: stockRuntimeNet,
-  });
+  })
   if (!(instance.exports.memory instanceof WebAssembly.Memory))
-    throw new Error("Expected a WASI command exporting memory");
-  memory = instance.exports.memory;
-  dispatchExport = instance.exports.__waffle_signal_dispatch;
+    throw new Error("Expected a WASI command exporting memory")
+  memory = instance.exports.memory
+  dispatchExport = instance.exports.__waffle_signal_dispatch
   try {
-    return wasi.start(instance);
+    return wasi.start(instance)
   } catch (error) {
-    if (error instanceof CommandSignalExit) return error.status;
-    throw error;
+    if (error instanceof CommandSignalExit) return error.status
+    throw error
   }
 }
 
 function assignments(values: readonly string[], option: string): Record<string, string> {
   return Object.fromEntries(
     values.map((pair) => {
-      const separator = pair.indexOf("=");
-      if (separator < 1) throw new Error(`Expected ${option} NAME=VALUE`);
-      return [pair.slice(0, separator), pair.slice(separator + 1)];
+      const separator = pair.indexOf("=")
+      if (separator < 1) throw new Error(`Expected ${option} NAME=VALUE`)
+      return [pair.slice(0, separator), pair.slice(separator + 1)]
     }),
-  );
+  )
 }
 
 if (import.meta.main) {
@@ -435,15 +429,15 @@ if (import.meta.main) {
       env: { type: "string", multiple: true, default: [] },
       dir: { type: "string", multiple: true, default: [] },
     },
-  });
-  const [path, ...args] = positionals;
-  if (!path) throw new Error("Pass -- COMMAND.wasm [ARG ...]");
-  const module = new WebAssembly.Module(readFileSync(path));
+  })
+  const [path, ...args] = positionals
+  if (!path) throw new Error("Pass -- COMMAND.wasm [ARG ...]")
+  const module = new WebAssembly.Module(readFileSync(path))
   process.exitCode = runWasiCommand(module, {
     cwd: values.cwd,
     args: [values.argv0 ?? path].concat(args),
     env: assignments(values.env, "--env"),
     preopens: assignments(values.dir, "--dir"),
     locks: await loadStockLocks(),
-  });
+  })
 }

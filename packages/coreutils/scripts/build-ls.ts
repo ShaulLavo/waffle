@@ -1,4 +1,4 @@
-import { buildFamilyPrograms, stageFamilyPrograms } from "./build-family.ts";
+import { buildFamilyPrograms, stageFamilyPrograms } from "./build-family.ts"
 
-buildFamilyPrograms(["-p", "waffle-coreutils", "--bin", "ls"], ["ls"]);
-stageFamilyPrograms(["ls"]);
+buildFamilyPrograms(["-p", "waffle-coreutils", "--bin", "ls"], ["ls"])
+stageFamilyPrograms(["ls"])

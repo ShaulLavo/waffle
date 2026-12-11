@@ -1,21 +1,21 @@
-import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import assert from "node:assert/strict"
+import { readFileSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 /** Generates NOTICE from the Git rows of docs/bun-patches.md and the sections they link to. */
 
-const version = "v2.56.0";
-const revision = "a018953688f1b10bddf91bff8747068f5f4746a4";
-const packageRoot = resolve(fileURLToPath(import.meta.url), "../..");
-const ledgerPath = resolve(packageRoot, "../../docs/bun-patches.md");
-const noticePath = resolve(packageRoot, "NOTICE");
+const version = "v2.56.0"
+const revision = "a018953688f1b10bddf91bff8747068f5f4746a4"
+const packageRoot = resolve(fileURLToPath(import.meta.url), "../..")
+const ledgerPath = resolve(packageRoot, "../../docs/bun-patches.md")
+const noticePath = resolve(packageRoot, "NOTICE")
 
 export interface GitAdaptation {
   /** The ledger's first column, naming the files in this package. */
-  readonly files: string;
+  readonly files: string
   /** Git source paths the row and its linked sections cite. */
-  readonly upstream: readonly string[];
+  readonly upstream: readonly string[]
 }
 
 const header = `@waffle-os/git
@@ -55,100 +55,106 @@ Each group below rewrites behaviour from Git ${version} (revision
 ${revision}, GPL-2.0-only) in TypeScript and lists the
 upstream paths it follows. scripts/git-notice.ts generates this list from the Git
 rows of docs/bun-patches.md in the Waffle repository, which holds the full record.
-`;
+`
 
-const upstreamPath = /^[\w.+-]+(?:\/[\w.+-]+)*\.[ch](?::[\d-]+)?$/;
+const upstreamPath = /^[\w.+-]+(?:\/[\w.+-]+)*\.[ch](?::[\d-]+)?$/
 
 function backticked(text: string): string[] {
-  return Array.from(text.matchAll(/`([^`]+)`/g), (match) => match[1]!);
+  return Array.from(text.matchAll(/`([^`]+)`/g), (match) => match[1]!)
 }
 
 function anchor(heading: string): string {
   return heading
     .toLowerCase()
     .replace(/[^a-z0-9 -]/g, "")
-    .replaceAll(" ", "-");
+    .replaceAll(" ", "-")
 }
 
 function sectionsByAnchor(lines: readonly string[]): Map<string, string> {
-  const sections = new Map<string, string>();
-  let current: string | undefined;
-  let body: string[] = [];
+  const sections = new Map<string, string>()
+  let current: string | undefined
+  let body: string[] = []
   for (const line of lines.concat("## end")) {
     if (!line.startsWith("## ")) {
-      body.push(line);
-      continue;
+      body.push(line)
+      continue
     }
-    if (current) sections.set(current, body.join("\n"));
-    current = anchor(line.slice(3));
-    body = [];
+    if (current) sections.set(current, body.join("\n"))
+    current = anchor(line.slice(3))
+    body = []
   }
-  return sections;
+  return sections
 }
 
 function assertPinned(row: string): void {
   for (const match of row.matchAll(/Git (v[\d.]+)/g))
-    assert.equal(match[1], version, `Ledger row cites Git ${match[1]}: ${row.slice(0, 80)}`);
+    assert.equal(match[1], version, `Ledger row cites Git ${match[1]}: ${row.slice(0, 80)}`)
   for (const match of row.matchAll(/Git v[\d.]+[^|`]*`([0-9a-f]{40})`/g))
-    assert.equal(match[1], revision, `Ledger row cites Git revision ${match[1]}`);
+    assert.equal(match[1], revision, `Ledger row cites Git revision ${match[1]}`)
 }
 
 export function gitAdaptations(ledger: string): GitAdaptation[] {
-  const lines = ledger.split("\n");
-  const sections = sectionsByAnchor(lines);
-  const rows = lines.filter((line) => line.startsWith("| ") && /\bGit v\d/.test(line));
+  const lines = ledger.split("\n")
+  const sections = sectionsByAnchor(lines)
+  const rows = lines.filter((line) => line.startsWith("| ") && /\bGit v\d/.test(line))
   return rows.map((row) => {
-    assertPinned(row);
-    const cells = row.split("|").map((cell) => cell.trim());
+    assertPinned(row)
+    const cells = row.split("|").map((cell) => cell.trim())
     const linked = Array.from(row.matchAll(/\(#([a-z0-9-]+)\)/g), (match) => {
-      const section = sections.get(match[1]!);
-      assert.ok(section !== undefined, `Ledger row links a missing section: #${match[1]}`);
-      return section;
-    });
-    const scope = [cells.slice(2).join(" ")].concat(linked).join("\n");
+      const section = sections.get(match[1]!)
+      assert.ok(section !== undefined, `Ledger row links a missing section: #${match[1]}`)
+      return section
+    })
+    const scope = [cells.slice(2).join(" ")].concat(linked).join("\n")
     const upstream = Array.from(
       new Set(
         backticked(scope)
           .filter((token) => upstreamPath.test(token))
           .map((token) => token.replace(/:.*/, "")),
       ),
-    ).sort();
-    const files = cells[1]!.replaceAll("`", "").replaceAll("packages/git/", "");
-    assert.ok(upstream.length > 0, `Ledger row names no Git source path: ${files}`);
-    return { files, upstream };
-  });
+    ).sort()
+    const files = cells[1]!.replaceAll("`", "").replaceAll("packages/git/", "")
+    assert.ok(upstream.length > 0, `Ledger row names no Git source path: ${files}`)
+    return { files, upstream }
+  })
 }
 
 /** Wraps words at 84 columns, each line starting with `indent`. */
 function wrap(words: readonly string[], indent: string): string {
-  const lines: string[] = [];
-  let line = "";
+  const lines: string[] = []
+  let line = ""
   for (const word of words) {
     if (line && line.length + 1 + word.length > 84) {
-      lines.push(line);
-      line = "";
+      lines.push(line)
+      line = ""
     }
-    line = line ? `${line} ${word}` : `${indent}${word}`;
+    line = line ? `${line} ${word}` : `${indent}${word}`
   }
-  return lines.concat(line).join("\n");
+  return lines.concat(line).join("\n")
 }
 
 export function renderGitNotice(ledger: string): string {
   const groups = gitAdaptations(ledger).map(
     (group) =>
       `${wrap(group.files.split(" "), "")}\n${wrap(
-        group.upstream.map((path, index) => (index === group.upstream.length - 1 ? path : `${path},`)),
+        group.upstream.map((path, index) =>
+          index === group.upstream.length - 1 ? path : `${path},`,
+        ),
         "  ",
       )}\n`,
-  );
-  return [header].concat(groups).join("\n");
+  )
+  return [header].concat(groups).join("\n")
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const notice = renderGitNotice(readFileSync(ledgerPath, "utf8"));
+  const notice = renderGitNotice(readFileSync(ledgerPath, "utf8"))
   if (process.argv.includes("--check")) {
-    assert.equal(readFileSync(noticePath, "utf8"), notice, "NOTICE is stale: run scripts/git-notice.ts");
+    assert.equal(
+      readFileSync(noticePath, "utf8"),
+      notice,
+      "NOTICE is stale: run scripts/git-notice.ts",
+    )
   } else {
-    writeFileSync(noticePath, notice);
+    writeFileSync(noticePath, notice)
   }
 }

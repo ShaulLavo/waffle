@@ -1,19 +1,16 @@
-import type { PipeEndpointHandle } from "../../proc/pipes.js";
-import type { OutcomeCellTransfer, OutcomeWordTransfer } from "../../proc/outcome.js";
-import type { WorkerProcessTransport } from "../../proc/worker-client.js";
-import { isSyntheticFileTokenRecord } from "../runtime-terminals.js";
-import {
-  isWorkerPipeDescriptorToken,
-  isWorkerTtyDescriptorToken,
-} from "../../proc/worker-pipes.js";
+import type { PipeEndpointHandle } from "../../proc/pipes.js"
+import type { OutcomeCellTransfer, OutcomeWordTransfer } from "../../proc/outcome.js"
+import type { WorkerProcessTransport } from "../../proc/worker-client.js"
+import { isSyntheticFileTokenRecord } from "../runtime-terminals.js"
+import { isWorkerPipeDescriptorToken, isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js"
 
-type Claimed<T> = T & { readonly bootstrapClaim: SharedArrayBuffer };
+type Claimed<T> = T & { readonly bootstrapClaim: SharedArrayBuffer }
 
 export interface BootstrapCapabilities<Filesystem extends object, Outcome extends object> {
-  filesystem: Filesystem;
-  runtimeProcess: WorkerProcessTransport;
-  outcome: Outcome;
-  startupStderr?: PipeEndpointHandle;
+  filesystem: Filesystem
+  runtimeProcess: WorkerProcessTransport
+  outcome: Outcome
+  startupStderr?: PipeEndpointHandle
 }
 
 /**
@@ -31,17 +28,17 @@ export function claimBootstrapCapabilities<
   claim: SharedArrayBuffer,
   records: BootstrapCapabilities<Filesystem, Outcome>,
 ): BootstrapCapabilities<Claimed<Filesystem>, Claimed<Outcome>> {
-  const stamp = <T extends object>(record: T): Claimed<T> => ({ ...record, bootstrapClaim: claim });
+  const stamp = <T extends object>(record: T): Claimed<T> => ({ ...record, bootstrapClaim: claim })
   const endpoint = (handle: PipeEndpointHandle) =>
-    stamp(handle.registry ? { ...handle, registry: stamp(handle.registry) } : handle);
+    stamp(handle.registry ? { ...handle, registry: stamp(handle.registry) } : handle)
   const token = (value: unknown): unknown => {
-    if (isWorkerPipeDescriptorToken(value)) return { ...value, endpoint: endpoint(value.endpoint) };
-    if (isWorkerTtyDescriptorToken(value)) return stamp(value);
-    if (isSyntheticFileTokenRecord(value)) return stamp(value);
-    return value;
-  };
-  const transport = records.runtimeProcess;
-  const outcome = records.outcome;
+    if (isWorkerPipeDescriptorToken(value)) return { ...value, endpoint: endpoint(value.endpoint) }
+    if (isWorkerTtyDescriptorToken(value)) return stamp(value)
+    if (isSyntheticFileTokenRecord(value)) return stamp(value)
+    return value
+  }
+  const transport = records.runtimeProcess
+  const outcome = records.outcome
   return {
     filesystem: stamp(records.filesystem),
     runtimeProcess: stamp({
@@ -55,20 +52,20 @@ export function claimBootstrapCapabilities<
         : outcome,
     ),
     startupStderr: records.startupStderr && endpoint(records.startupStderr),
-  };
+  }
 }
 
 /** Only the runtime's own `filesystem`, `pipeRegistry` and `ttyTable` entries are replaced. */
 function claimedData(data: unknown, stamp: <T extends object>(record: T) => T): unknown {
-  if (!data || typeof data !== "object") return data;
+  if (!data || typeof data !== "object") return data
   const { filesystem, pipeRegistry, ttyTable } = data as {
-    filesystem?: unknown;
-    pipeRegistry?: unknown;
-    ttyTable?: unknown;
-  };
-  const claimed: Record<string, unknown> = { ...data };
-  if (filesystem && typeof filesystem === "object") claimed.filesystem = stamp(filesystem);
-  if (pipeRegistry && typeof pipeRegistry === "object") claimed.pipeRegistry = stamp(pipeRegistry);
-  if (ttyTable && typeof ttyTable === "object") claimed.ttyTable = stamp(ttyTable);
-  return claimed;
+    filesystem?: unknown
+    pipeRegistry?: unknown
+    ttyTable?: unknown
+  }
+  const claimed: Record<string, unknown> = { ...data }
+  if (filesystem && typeof filesystem === "object") claimed.filesystem = stamp(filesystem)
+  if (pipeRegistry && typeof pipeRegistry === "object") claimed.pipeRegistry = stamp(pipeRegistry)
+  if (ttyTable && typeof ttyTable === "object") claimed.ttyTable = stamp(ttyTable)
+  return claimed
 }

@@ -1,25 +1,25 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { constants } from "node:os";
-import { ESRCH, ProcessHandle } from "./pidfd.js";
-import { NO_SESSION_BUS } from "./browser-session-bus.js";
+import { readdirSync, readFileSync } from "node:fs"
+import { readFile } from "node:fs/promises"
+import { constants } from "node:os"
+import { ESRCH, ProcessHandle } from "./pidfd.js"
+import { NO_SESSION_BUS } from "./browser-session-bus.js"
 
-const TAG = "WAFFLE_BROWSER_PROCESS";
-const SWITCH = "--waffle-browser-process";
+const TAG = "WAFFLE_BROWSER_PROCESS"
+const SWITCH = "--waffle-browser-process"
 /** How long `describeProcesses` waits for `ps` before abandoning it. */
-const DESCRIBE_MS = 2000;
+const DESCRIBE_MS = 2000
 
 /** The launch options the tag goes into. */
-type Taggable = { env?: Record<string, string | undefined>; args?: string[] };
-type Engine = "chromium" | "firefox" | "webkit";
+type Taggable = { env?: Record<string, string | undefined>; args?: string[] }
+type Engine = "chromium" | "firefox" | "webkit"
 
 /** Processes that were sent a signal, held until `release()`. */
 export interface Signalled {
   /** PIDs of the live processes that were signalled. */
-  readonly pids: readonly number[];
+  readonly pids: readonly number[]
   /** Signalled processes that have not exited, and any other live process left in the group. */
-  remaining(): Promise<number[]>;
-  release(): void;
+  remaining(): Promise<number[]>
+  release(): void
 }
 
 /**
@@ -29,112 +29,112 @@ export interface Signalled {
  */
 export interface BrowserProcessTree {
   /** True once the launch found the browser's process group. */
-  readonly recorded: boolean;
+  readonly recorded: boolean
   /** Why recording failed, when it did. The launch itself still succeeds. */
-  readonly recordError?: unknown;
+  readonly recordError?: unknown
   /** Live processes in the browser's process group, for a listing. */
-  members(): Promise<number[]>;
+  members(): Promise<number[]>
   /**
    * SIGKILLs the browser's processes unless `deadline` (a `performance.now()` time) passed
    * while they were being read. Throws without signalling when live processes remain in the
    * group but the browser can no longer be proven to own it, or when a signal fails.
    */
-  kill(deadline?: number): Promise<Signalled>;
+  kill(deadline?: number): Promise<Signalled>
   /** A process listing for a teardown diagnostic. */
-  describe(pids: readonly number[]): Promise<string>;
+  describe(pids: readonly number[]): Promise<string>
   /** Watches the browser's groups for their last process to exit, without signalling any. */
-  exitWatch(): GroupExit;
+  exitWatch(): GroupExit
 }
 
 /** One inventory of a watched group. */
 export interface GroupExitRound {
   /** Members still running. */
-  readonly running: readonly number[];
+  readonly running: readonly number[]
   /**
    * True only when this inventory and the one before it found no running member and no member
    * not already seen to exit, so nothing a member forked before exiting can be missing.
    */
-  readonly settled: boolean;
+  readonly settled: boolean
 }
 
 /** Repeated inventories of the groups of a browser whose leader is gone. */
 export interface GroupExit {
-  poll(): Promise<GroupExitRound>;
+  poll(): Promise<GroupExitRound>
 }
 
 /** A browser's first process: it leads the group, and its start time pins its identity. */
 export interface BrowserLeader {
-  readonly pid: number;
-  readonly start: string;
+  readonly pid: number
+  readonly start: string
 }
 
 interface Stat {
-  readonly parent: number;
-  readonly group: number;
+  readonly parent: number
+  readonly group: number
   /** Start time in clock ticks since boot: with the PID, it names one process. */
-  readonly start: string;
+  readonly start: string
 }
 
 /** `/proc/<pid>/stat` comes from the kernel's task records and never reads process memory. */
 function parseStat(text: string | undefined): Stat | undefined {
-  if (!text) return undefined;
+  if (!text) return undefined
   // Fields after the parenthesized command: state, ppid, pgrp, ... starttime is field 22.
-  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
-  return { parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] ?? "" };
+  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ")
+  return { parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] ?? "" }
 }
 
 function readNow(path: string): string | undefined {
   try {
-    return readFileSync(path, "latin1");
+    return readFileSync(path, "latin1")
   } catch {
-    return undefined;
+    return undefined
   }
 }
 
 /** Reads stat on the thread pool, so a read stuck behind an `exec` cannot block the caller. */
 async function stat(pid: number): Promise<Stat | undefined> {
-  return parseStat(await readFile(`/proc/${pid}/stat`, "latin1").catch(() => undefined));
+  return parseStat(await readFile(`/proc/${pid}/stat`, "latin1").catch(() => undefined))
 }
 
 function processIds(): number[] {
-  if (process.platform !== "linux") return [];
+  if (process.platform !== "linux") return []
   return readdirSync("/proc")
     .filter((name) => /^\d+$/.test(name))
-    .map(Number);
+    .map(Number)
 }
 
 /** PIDs whose stat names `group`. */
 async function inGroup(group: number): Promise<number[]> {
-  const ids = processIds();
-  const stats = await Promise.all(ids.map(stat));
-  return ids.filter((_, index) => stats[index]?.group === group);
+  const ids = processIds()
+  const stats = await Promise.all(ids.map(stat))
+  return ids.filter((_, index) => stats[index]?.group === group)
 }
 
 /** True while some thread of `pid` runs; a stat state of `Z` alone does not say so. */
 function running(pid: number): boolean {
-  const handle = ProcessHandle.open(pid);
-  if (!handle) return false;
+  const handle = ProcessHandle.open(pid)
+  if (!handle) return false
   try {
-    return !handle.exited();
+    return !handle.exited()
   } finally {
-    handle.close();
+    handle.close()
   }
 }
 
 /** Processes in `group` that have not exited. */
 export async function liveInGroup(group: number): Promise<number[]> {
-  return (await inGroup(group)).filter(running);
+  return (await inGroup(group)).filter(running)
 }
 
 /** This process's children, from every thread's list. */
 function children(): number[] {
-  if (process.platform !== "linux") return [];
-  const pids = new Set<number>();
+  if (process.platform !== "linux") return []
+  const pids = new Set<number>()
   for (const thread of readdirSync("/proc/self/task")) {
-    const text = readNow(`/proc/self/task/${thread}/children`) ?? "";
-    for (const pid of text.split(" ").filter(Boolean)) pids.add(Number(pid));
+    const text = readNow(`/proc/self/task/${thread}/children`) ?? ""
+    for (const pid of text.split(" ").filter(Boolean)) pids.add(Number(pid))
   }
-  return Array.from(pids);
+  return Array.from(pids)
 }
 
 /**
@@ -142,46 +142,46 @@ function children(): number[] {
  * reads tags, right after the launch resolved; teardown reads stat alone.
  */
 function carries(pid: number, tag: string): boolean {
-  if (readNow(`/proc/${pid}/environ`)?.split("\0").includes(`${TAG}=${tag}`)) return true;
+  if (readNow(`/proc/${pid}/environ`)?.split("\0").includes(`${TAG}=${tag}`)) return true
   // Chromium rewrites its environ and its command line for its process title, so it carries the
   // tag as a switch, and its command line becomes one space-separated string.
-  return readNow(`/proc/${pid}/cmdline`)?.split(/[\0 ]/).includes(`${SWITCH}=${tag}`) ?? false;
+  return readNow(`/proc/${pid}/cmdline`)?.split(/[\0 ]/).includes(`${SWITCH}=${tag}`) ?? false
 }
 
 /** `pid` as a leader: a running process leading its own group. */
 export async function leaderAt(pid: number): Promise<BrowserLeader | undefined> {
-  const handle = ProcessHandle.open(pid);
-  if (!handle) return undefined;
+  const handle = ProcessHandle.open(pid)
+  if (!handle) return undefined
   try {
-    const found = await stat(pid);
-    if (found?.group !== pid || handle.exited()) return undefined;
-    return { pid, start: found.start };
+    const found = await stat(pid)
+    if (found?.group !== pid || handle.exited()) return undefined
+    return { pid, start: found.start }
   } finally {
-    handle.close();
+    handle.close()
   }
 }
 
 /** Our tagged child that leads its own group, read while a pidfd holds it. */
 function launchedLeader(pid: number, tag: string): BrowserLeader | undefined {
-  const handle = ProcessHandle.open(pid);
-  if (!handle) return undefined;
+  const handle = ProcessHandle.open(pid)
+  if (!handle) return undefined
   try {
-    const found = parseStat(readNow(`/proc/${pid}/stat`));
-    if (!found || found.parent !== process.pid || found.group !== pid) return undefined;
-    return carries(pid, tag) && handle.alive() ? { pid, start: found.start } : undefined;
+    const found = parseStat(readNow(`/proc/${pid}/stat`))
+    if (!found || found.parent !== process.pid || found.group !== pid) return undefined
+    return carries(pid, tag) && handle.alive() ? { pid, start: found.start } : undefined
   } finally {
-    handle.close();
+    handle.close()
   }
 }
 
 /** True while `pid` is still the process that started at `start` and some thread of it runs. */
 async function runningAs(pid: number, start: string): Promise<boolean> {
-  const handle = ProcessHandle.open(pid);
-  if (!handle) return false;
+  const handle = ProcessHandle.open(pid)
+  if (!handle) return false
   try {
-    return (await stat(pid))?.start === start && !handle.exited();
+    return (await stat(pid))?.start === start && !handle.exited()
   } finally {
-    handle.close();
+    handle.close()
   }
 }
 
@@ -196,68 +196,68 @@ async function runningAs(pid: number, start: string): Promise<boolean> {
  * identified by its PID and start time.
  */
 class GroupExitWatch implements GroupExit {
-  readonly #exited = new Map<number, string>();
-  #quiet = false;
+  readonly #exited = new Map<number, string>()
+  #quiet = false
   constructor(
     private readonly groups: readonly number[],
     /** Runs between a round's scan and its liveness checks. */
     private readonly scanned: () => void | Promise<void> = () => {},
   ) {}
   async poll(): Promise<GroupExitRound> {
-    const ids = processIds();
-    const stats = await Promise.all(ids.map(stat));
+    const ids = processIds()
+    const stats = await Promise.all(ids.map(stat))
     const members = ids.flatMap((pid, index) => {
-      const found = stats[index];
-      return found && this.groups.includes(found.group) ? [{ pid, start: found.start }] : [];
-    });
-    await this.scanned();
-    const running: number[] = [];
-    let exitSeen = false;
+      const found = stats[index]
+      return found && this.groups.includes(found.group) ? [{ pid, start: found.start }] : []
+    })
+    await this.scanned()
+    const running: number[] = []
+    let exitSeen = false
     for (const { pid, start } of members) {
-      if (this.#exited.get(pid) === start) continue;
+      if (this.#exited.get(pid) === start) continue
       if (await runningAs(pid, start)) {
-        running.push(pid);
-        continue;
+        running.push(pid)
+        continue
       }
-      this.#exited.set(pid, start);
-      exitSeen = true;
+      this.#exited.set(pid, start)
+      exitSeen = true
     }
-    const quiet = running.length === 0 && !exitSeen;
-    const settled = quiet && this.#quiet;
-    this.#quiet = quiet;
-    return { running, settled };
+    const quiet = running.length === 0 && !exitSeen
+    const settled = quiet && this.#quiet
+    this.#quiet = quiet
+    return { running, settled }
   }
 }
 
 /** True when `found` is `leader`: the same start time, still leading its group. */
 function isLeader(found: Stat | undefined, leader: BrowserLeader): boolean {
-  return found?.start === leader.start && found.group === leader.pid;
+  return found?.start === leader.start && found.group === leader.pid
 }
 
 /** Opens `leader` again: the same PID, start time and group, not yet reaped. */
 async function openLeader(leader: BrowserLeader): Promise<ProcessHandle | undefined> {
-  const handle = ProcessHandle.open(leader.pid);
-  if (!handle) return undefined;
-  if (isLeader(await stat(leader.pid), leader) && handle.alive()) return handle;
-  handle.close();
-  return undefined;
+  const handle = ProcessHandle.open(leader.pid)
+  if (!handle) return undefined
+  if (isLeader(await stat(leader.pid), leader) && handle.alive()) return handle
+  handle.close()
+  return undefined
 }
 
 /** A running member of `group`, held through a pidfd opened before its stat was read. */
 async function openMember(pid: number, group: number): Promise<ProcessHandle | undefined> {
-  const handle = ProcessHandle.open(pid);
-  if (!handle) return undefined;
-  let held = false;
+  const handle = ProcessHandle.open(pid)
+  if (!handle) return undefined
+  let held = false
   try {
-    held = (await stat(pid))?.group === group && !handle.exited();
-    return held ? handle : undefined;
+    held = (await stat(pid))?.group === group && !handle.exited()
+    return held ? handle : undefined
   } finally {
-    if (!held) handle.close();
+    if (!held) handle.close()
   }
 }
 
 function closeAll(handles: readonly ProcessHandle[]): void {
-  for (const handle of handles) handle.close();
+  for (const handle of handles) handle.close()
 }
 
 class SignalledGroup implements Signalled {
@@ -266,15 +266,15 @@ class SignalledGroup implements Signalled {
     private readonly handles: readonly ProcessHandle[],
   ) {}
   get pids(): number[] {
-    return this.handles.map((handle) => handle.pid);
+    return this.handles.map((handle) => handle.pid)
   }
   async remaining(): Promise<number[]> {
-    const left = new Set(this.handles.filter((handle) => !handle.exited()).map((h) => h.pid));
-    for (const pid of await liveInGroup(this.group)) left.add(pid);
-    return Array.from(left);
+    const left = new Set(this.handles.filter((handle) => !handle.exited()).map((h) => h.pid))
+    for (const pid of await liveInGroup(this.group)) left.add(pid)
+    return Array.from(left)
   }
   release(): void {
-    closeAll(this.handles);
+    closeAll(this.handles)
   }
 }
 
@@ -283,15 +283,15 @@ class SignalledGroup implements Signalled {
  * handles the others opened are closed before the failure is thrown.
  */
 async function openOthers(leader: BrowserLeader): Promise<ProcessHandle[]> {
-  const pids = (await inGroup(leader.pid)).filter((pid) => pid !== leader.pid);
-  const settled = await Promise.allSettled(pids.map((pid) => openMember(pid, leader.pid)));
+  const pids = (await inGroup(leader.pid)).filter((pid) => pid !== leader.pid)
+  const settled = await Promise.allSettled(pids.map((pid) => openMember(pid, leader.pid)))
   const handles = settled
     .map((result) => (result.status === "fulfilled" ? result.value : undefined))
-    .filter((handle): handle is ProcessHandle => handle !== undefined);
-  const failed = settled.find((result) => result.status === "rejected");
-  if (!failed) return handles;
-  closeAll(handles);
-  throw failed.reason;
+    .filter((handle): handle is ProcessHandle => handle !== undefined)
+  const failed = settled.find((result) => result.status === "rejected")
+  if (!failed) return handles
+  closeAll(handles)
+  throw failed.reason
 }
 
 /**
@@ -301,20 +301,20 @@ async function openOthers(leader: BrowserLeader): Promise<ProcessHandle[]> {
  * other members are read. A leader whose every thread exited is released, not signalled.
  */
 async function provenGroup(leader: BrowserLeader): Promise<ProcessHandle[] | undefined> {
-  const anchor = await openLeader(leader);
-  if (!anchor) return undefined;
-  let others: ProcessHandle[] = [];
+  const anchor = await openLeader(leader)
+  if (!anchor) return undefined
+  let others: ProcessHandle[] = []
   try {
-    others = await openOthers(leader);
-    const proven = isLeader(await stat(leader.pid), leader) && anchor.alive();
-    if (proven && !anchor.exited()) return [anchor].concat(others);
-    anchor.close();
-    if (proven) return others;
-    closeAll(others);
-    return undefined;
+    others = await openOthers(leader)
+    const proven = isLeader(await stat(leader.pid), leader) && anchor.alive()
+    if (proven && !anchor.exited()) return [anchor].concat(others)
+    anchor.close()
+    if (proven) return others
+    closeAll(others)
+    return undefined
   } catch (error) {
-    closeAll([anchor].concat(others));
-    throw error;
+    closeAll([anchor].concat(others))
+    throw error
   }
 }
 
@@ -329,7 +329,7 @@ export class UnprovenGroupError extends Error {
   ) {
     super(
       `Browser leader ${leader} is gone, so processes ${live.join(", ")} in its group cannot be proven to be the browser's; none was signalled`,
-    );
+    )
   }
 }
 
@@ -337,7 +337,7 @@ function sendAll(handles: readonly ProcessHandle[], signal: NodeJS.Signals): str
   return handles
     .map((handle) => ({ pid: handle.pid, error: handle.signal(constants.signals[signal]) }))
     .filter(({ error }) => error !== 0 && error !== ESRCH)
-    .map(({ pid, error }) => `${pid}: errno ${error}`);
+    .map(({ pid, error }) => `${pid}: errno ${error}`)
 }
 
 /**
@@ -352,19 +352,19 @@ export async function signalGroup(
   signal: NodeJS.Signals,
   deadline = Infinity,
 ): Promise<Signalled> {
-  const handles = await provenGroup(leader);
+  const handles = await provenGroup(leader)
   if (!handles) {
-    const live = await liveInGroup(leader.pid);
-    if (live.length) throw new UnprovenGroupError(leader.pid, live);
-    return new SignalledGroup(leader.pid, []);
+    const live = await liveInGroup(leader.pid)
+    if (live.length) throw new UnprovenGroupError(leader.pid, live)
+    return new SignalledGroup(leader.pid, [])
   }
   const failures =
     performance.now() > deadline
       ? [`reading the group outlasted its deadline`]
-      : sendAll(handles, signal);
-  if (!failures.length) return new SignalledGroup(leader.pid, handles);
-  closeAll(handles);
-  throw new Error(`Cannot send ${signal} to the group of ${leader.pid}: ${failures.join(", ")}`);
+      : sendAll(handles, signal)
+  if (!failures.length) return new SignalledGroup(leader.pid, handles)
+  closeAll(handles)
+  throw new Error(`Cannot send ${signal} to the group of ${leader.pid}: ${failures.join(", ")}`)
 }
 
 /** Releases every group in `rounds`, also when one of them throws. */
@@ -372,13 +372,13 @@ function joined(rounds: readonly Signalled[]): Signalled {
   return {
     pids: rounds.flatMap((round) => round.pids),
     remaining: async () => {
-      const left = await Promise.all(rounds.map((round) => round.remaining()));
-      return Array.from(new Set(left.flat()));
+      const left = await Promise.all(rounds.map((round) => round.remaining()))
+      return Array.from(new Set(left.flat()))
     },
     release: () => {
-      for (const round of rounds) round.release();
+      for (const round of rounds) round.release()
     },
-  };
+  }
 }
 
 /**
@@ -390,11 +390,11 @@ function joined(rounds: readonly Signalled[]): Signalled {
  * only through pidfds. Linux only: elsewhere nothing is recorded.
  */
 export class LaunchedBrowserProcesses implements BrowserProcessTree {
-  readonly tag = crypto.randomUUID();
-  #leaders: BrowserLeader[] = [];
-  recordError: unknown;
+  readonly tag = crypto.randomUUID()
+  #leaders: BrowserLeader[] = []
+  recordError: unknown
   get recorded(): boolean {
-    return this.#leaders.length > 0;
+    return this.#leaders.length > 0
   }
   /**
    * Adds the tag to `options`, and Chromium also gets it as a switch it ignores. The browser is
@@ -405,45 +405,45 @@ export class LaunchedBrowserProcesses implements BrowserProcessTree {
       ...(options.env ?? process.env),
       [TAG]: this.tag,
       DBUS_SESSION_BUS_ADDRESS: NO_SESSION_BUS,
-    };
-    if (engine !== "chromium") return { ...options, env };
-    const args = (options.args ?? []).concat(`${SWITCH}=${this.tag}`);
-    return { ...options, env, args };
+    }
+    if (engine !== "chromium") return { ...options, env }
+    const args = (options.args ?? []).concat(`${SWITCH}=${this.tag}`)
+    return { ...options, env, args }
   }
   /** Records the launched browser's leader. Call once its launch resolved; it never throws. */
   record(): void {
     try {
       for (const pid of children()) {
-        const leader = launchedLeader(pid, this.tag);
-        if (leader) this.#leaders.push(leader);
+        const leader = launchedLeader(pid, this.tag)
+        if (leader) this.#leaders.push(leader)
       }
     } catch (error) {
-      this.recordError = error;
+      this.recordError = error
     }
   }
   async members(): Promise<number[]> {
-    const groups = await Promise.all(this.#leaders.map((leader) => liveInGroup(leader.pid)));
-    return groups.flat();
+    const groups = await Promise.all(this.#leaders.map((leader) => liveInGroup(leader.pid)))
+    return groups.flat()
   }
   async kill(deadline = Infinity): Promise<Signalled> {
-    const rounds: Signalled[] = [];
+    const rounds: Signalled[] = []
     try {
       for (const leader of this.#leaders)
-        rounds.push(await signalGroup(leader, "SIGKILL", deadline));
+        rounds.push(await signalGroup(leader, "SIGKILL", deadline))
     } catch (error) {
-      joined(rounds).release();
-      throw error;
+      joined(rounds).release()
+      throw error
     }
-    return joined(rounds);
+    return joined(rounds)
   }
   describe(pids: readonly number[]): Promise<string> {
-    return describeProcesses(pids);
+    return describeProcesses(pids)
   }
   exitWatch(): GroupExit {
     return new GroupExitWatch(
       this.#leaders.map((leader) => leader.pid),
       () => this.scanned(),
-    );
+    )
   }
   /** Runs between an exit watch's scan and its liveness checks. Tests place a fork here. */
   protected scanned(): void | Promise<void> {}
@@ -455,19 +455,19 @@ export function launchTracked<T, O extends object>(
   options: O & Taggable,
   launch: (options: O & Taggable) => Promise<T>,
 ): { creation: Promise<T>; processes: LaunchedBrowserProcesses } {
-  const tree = new LaunchedBrowserProcesses();
+  const tree = new LaunchedBrowserProcesses()
   const creation = launch(tree.options(engine, options)).then((resource) => {
-    tree.record();
-    return resource;
-  });
-  return { creation, processes: tree };
+    tree.record()
+    return resource
+  })
+  return { creation, processes: tree }
 }
 
 interface DescribeOptions {
-  deadlineMs?: number;
-  command?: string[];
+  deadlineMs?: number
+  command?: string[]
   /** Called with the listing process's PID once it is spawned. */
-  spawned?: (pid: number) => void;
+  spawned?: (pid: number) => void
 }
 
 /**
@@ -479,28 +479,28 @@ export async function describeProcesses(
   pids: readonly number[],
   { deadlineMs = DESCRIBE_MS, command = ["ps"], spawned }: DescribeOptions = {},
 ): Promise<string> {
-  if (!pids.length) return "(no live processes)";
-  const args = ["--forest", "-o", "pid,ppid,pgid,stat,wchan:32,etimes,args", "-p", pids.join(",")];
-  let child: ReturnType<typeof Bun.spawn>;
+  if (!pids.length) return "(no live processes)"
+  const args = ["--forest", "-o", "pid,ppid,pgid,stat,wchan:32,etimes,args", "-p", pids.join(",")]
+  let child: ReturnType<typeof Bun.spawn>
   try {
-    child = Bun.spawn(command.concat(args), { stdout: "pipe", stderr: "ignore" });
+    child = Bun.spawn(command.concat(args), { stdout: "pipe", stderr: "ignore" })
   } catch (error) {
-    return `ps failed: ${String(error)}; PIDs ${pids.join(", ")}`;
+    return `ps failed: ${String(error)}; PIDs ${pids.join(", ")}`
   }
-  spawned?.(child.pid);
-  const listing = new Response(child.stdout as ReadableStream).text();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  spawned?.(child.pid)
+  const listing = new Response(child.stdout as ReadableStream).text()
+  let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => resolve(undefined), deadlineMs);
-  });
+    timer = setTimeout(() => resolve(undefined), deadlineMs)
+  })
   try {
-    const text = await Promise.race([listing, late]);
-    if (text !== undefined) return text.trimEnd();
-    child.kill("SIGKILL");
-    child.unref();
-    void listing.catch(() => {});
-    return `ps did not finish within ${deadlineMs} ms; PIDs ${pids.join(", ")}`;
+    const text = await Promise.race([listing, late])
+    if (text !== undefined) return text.trimEnd()
+    child.kill("SIGKILL")
+    child.unref()
+    void listing.catch(() => {})
+    return `ps did not finish within ${deadlineMs} ms; PIDs ${pids.join(", ")}`
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }

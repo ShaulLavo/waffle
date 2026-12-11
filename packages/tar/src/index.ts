@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 /** Optional upstream libarchive bsdtar with built-in gzip and capability-scoped mode handling. */
 export const tar = defineProgramPackage({
@@ -10,4 +10,4 @@ export const tar = defineProgramPackage({
       wasm: new URL("../dist/tar.wasm", import.meta.url),
     },
   ],
-});
+})

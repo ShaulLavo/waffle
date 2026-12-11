@@ -1,29 +1,29 @@
-import { bindGraphicsLaunch } from "../../../browser/display/launch-retention.js";
-import type { GraphicsGrant } from "../../../browser/display/protocol.js";
+import { bindGraphicsLaunch } from "../../../browser/display/launch-retention.js"
+import type { GraphicsGrant } from "../../../browser/display/protocol.js"
 import {
   createServiceReaders,
   attachServiceAccess,
-} from "../../../browser/display/service-readers.js";
-import { installSharedControlAllocator } from "../../../memory/control.js";
-import { SharedMemoryLedger, bytes } from "../../../memory/reservations.js";
-import { defaultSharedMemoryPlatform } from "../../../memory/platform.js";
+} from "../../../browser/display/service-readers.js"
+import { installSharedControlAllocator } from "../../../memory/control.js"
+import { SharedMemoryLedger, bytes } from "../../../memory/reservations.js"
+import { defaultSharedMemoryPlatform } from "../../../memory/platform.js"
 const page = new SharedMemoryLedger(defaultSharedMemoryPlatform).openRuntime(
   defaultSharedMemoryPlatform,
-);
+)
 export function serviceReaderOwner() {
   const restore = installSharedControlAllocator((length) =>
     page.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
-  );
+  )
   try {
-    const readers = createServiceReaders();
-    return { readers, access: attachServiceAccess(readers.bootstrap) };
+    const readers = createServiceReaders()
+    return { readers, access: attachServiceAccess(readers.bootstrap) }
   } finally {
-    restore();
+    restore()
   }
 }
 
 export function serviceAccess() {
-  return serviceReaderOwner().access;
+  return serviceReaderOwner().access
 }
 
 export function enrollGraphics(grant: GraphicsGrant): void {
@@ -34,6 +34,6 @@ export function enrollGraphics(grant: GraphicsGrant): void {
     group: "none",
     connection: false,
     controls: true,
-  });
-  bindGraphicsLaunch(grant, ticket.retainControlsForGraphics());
+  })
+  bindGraphicsLaunch(grant, ticket.retainControlsForGraphics())
 }

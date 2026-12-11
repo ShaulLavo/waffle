@@ -1,4 +1,4 @@
-import { ProcessOwnerService, type OwnerControlMessage } from "../proc/owner/service.js";
+import { ProcessOwnerService, type OwnerControlMessage } from "../proc/owner/service.js"
 
 /**
  * The process owner: one dedicated Worker that serves every spawn as two synchronous turns.
@@ -7,5 +7,5 @@ import { ProcessOwnerService, type OwnerControlMessage } from "../proc/owner/ser
  */
 const service = new ProcessOwnerService({
   postMessage: (message) => self.postMessage(message),
-});
-self.onmessage = (event: MessageEvent) => service.handle(event.data as OwnerControlMessage);
+})
+self.onmessage = (event: MessageEvent) => service.handle(event.data as OwnerControlMessage)

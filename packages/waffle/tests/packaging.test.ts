@@ -1,16 +1,16 @@
-import { fileURLToPath } from "node:url";
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { cp, copyFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { execFileSync } from "node:child_process";
-import { buildNetwork, verifyNetwork, NETWORK_ASSETS } from "../tooling/build-network";
-import { buildFrameworkBootstrap, buildNodeModules, rewriteNodeImports } from "../build";
-import { assertWasiLibcBuildInputs } from "../tooling/package-inputs";
-import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
+import { fileURLToPath } from "node:url"
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { cp, copyFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { execFileSync } from "node:child_process"
+import { buildNetwork, verifyNetwork, NETWORK_ASSETS } from "../tooling/build-network"
+import { buildFrameworkBootstrap, buildNodeModules, rewriteNodeImports } from "../build"
+import { assertWasiLibcBuildInputs } from "../tooling/package-inputs"
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("Node emission rewrites import syntax, never matching strings, comments or regexes", async () => {
   const root = await mkdtemp(
@@ -18,12 +18,12 @@ test("Node emission rewrites import syntax, never matching strings, comments or 
       process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
       "bun-wasm-emission-",
     ),
-  );
+  )
   try {
-    await mkdir(join(root, "nested"));
-    await writeFile(join(root, "nested", "thing.with.dots.ts"), "export const value = 1;");
-    await mkdir(join(root, "directory"));
-    await writeFile(join(root, "directory", "index.ts"), "export const value = 1;");
+    await mkdir(join(root, "nested"))
+    await writeFile(join(root, "nested", "thing.with.dots.ts"), "export const value = 1;")
+    await mkdir(join(root, "directory"))
+    await writeFile(join(root, "directory", "index.ts"), "export const value = 1;")
     const code = `import { value } from './nested/thing.with.dots';
 export { value as other } from "./nested/thing.with.dots.ts";
 const later = import('./directory');
@@ -33,45 +33,45 @@ const spaced = new /* worker */ URL('./nested/thing.with.dots.ts', import /* mod
 const payload = new URL('./nested/thing.with.dots.ts', location.href);
 const quoted = "new URL('./keep.ts', import.meta.url)";
 // import('./nested/thing.with.dots')
-const pattern = /import('keep')/;`;
-    const emitted = rewriteNodeImports(code, join(root, "index.ts"), root);
-    expect(emitted).toContain('from "./nested/thing.with.dots.js"');
-    expect(emitted).toContain('import("./directory/index.js")');
-    expect(emitted).toContain('new URL("./nested/thing.with.dots.js", import.meta.url)');
+const pattern = /import('keep')/;`
+    const emitted = rewriteNodeImports(code, join(root, "index.ts"), root)
+    expect(emitted).toContain('from "./nested/thing.with.dots.js"')
+    expect(emitted).toContain('import("./directory/index.js")')
+    expect(emitted).toContain('new URL("./nested/thing.with.dots.js", import.meta.url)')
     expect(emitted).toContain(
       'new /* worker */ URL("./nested/thing.with.dots.js", import /* module */ .meta.url,)',
-    );
-    expect(emitted).toContain("new URL('./nested/thing.with.dots.ts', location.href)");
-    expect(emitted).toContain("new URL('./keep.ts', import.meta.url)");
-    expect(emitted).toContain("const ordinary = './nested/thing.with.dots'");
-    expect(emitted).toContain("// import('./nested/thing.with.dots')");
-    expect(emitted).toContain("const pattern = /import('keep')/");
+    )
+    expect(emitted).toContain("new URL('./nested/thing.with.dots.ts', location.href)")
+    expect(emitted).toContain("new URL('./keep.ts', import.meta.url)")
+    expect(emitted).toContain("const ordinary = './nested/thing.with.dots'")
+    expect(emitted).toContain("// import('./nested/thing.with.dots')")
+    expect(emitted).toContain("const pattern = /import('keep')/")
     expect(() => rewriteNodeImports("import './missing';", join(root, "index.ts"), root)).toThrow(
       "Cannot resolve",
-    );
+    )
     expect(() => rewriteNodeImports("import '../outside';", join(root, "index.ts"), root)).toThrow(
       "outside package",
-    );
+    )
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 test("framework browser controls prepare only their bootstrap in a clean output", async () => {
-  const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "framework-bootstrap-"));
+  const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "framework-bootstrap-"))
   try {
-    const source = fileURLToPath(new URL("../", import.meta.url));
-    await buildFrameworkBootstrap(source, root);
-    const output = join(root, "testing/page-runner/framework-bootstrap.js");
-    const script = await Bun.file(output).text();
-    expect(script).toContain("__waffleFrameworkConfiguration");
-    expect(new Bun.Transpiler({ loader: "js" }).scanImports(script)).toEqual([]);
-    expect(existsSync(join(root, "index.js"))).toBe(false);
-    expect(existsSync(join(root, "browser/net/network.wasm"))).toBe(false);
+    const source = fileURLToPath(new URL("../", import.meta.url))
+    await buildFrameworkBootstrap(source, root)
+    const output = join(root, "testing/page-runner/framework-bootstrap.js")
+    const script = await Bun.file(output).text()
+    expect(script).toContain("__waffleFrameworkConfiguration")
+    expect(new Bun.Transpiler({ loader: "js" }).scanImports(script)).toEqual([])
+    expect(existsSync(join(root, "index.js"))).toBe(false)
+    expect(existsSync(join(root, "browser/net/network.wasm"))).toBe(false)
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 test("WASI libc package-input check rejects a missing or invalid pin", async () => {
   const root = await mkdtemp(
@@ -79,34 +79,34 @@ test("WASI libc package-input check rejects a missing or invalid pin", async () 
       process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
       "waffle-package-inputs-",
     ),
-  );
-  const packageRoot = fileURLToPath(new URL("../", import.meta.url));
-  const builder = join(root, "scripts/build-wasi-libc.sh");
-  const pinPath = join(root, "scripts/wasi-libc.json");
+  )
+  const packageRoot = fileURLToPath(new URL("../", import.meta.url))
+  const builder = join(root, "scripts/build-wasi-libc.sh")
+  const pinPath = join(root, "scripts/wasi-libc.json")
   try {
-    await mkdir(join(root, "scripts"), { recursive: true });
-    expect(() => assertWasiLibcBuildInputs(packageRoot)).not.toThrow();
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("scripts/build-wasi-libc.sh");
-    await copyFile(join(packageRoot, "scripts/build-wasi-libc.sh"), builder);
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("scripts/wasi-libc.json");
-    await writeFile(pinPath, '{"schema": 99}\n');
-    expect(() => assertWasiLibcBuildInputs(root)).toThrow("wasi-libc.json");
-    await copyFile(join(packageRoot, "scripts/wasi-libc.json"), pinPath);
-    expect(() => assertWasiLibcBuildInputs(root)).not.toThrow();
+    await mkdir(join(root, "scripts"), { recursive: true })
+    expect(() => assertWasiLibcBuildInputs(packageRoot)).not.toThrow()
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("scripts/build-wasi-libc.sh")
+    await copyFile(join(packageRoot, "scripts/build-wasi-libc.sh"), builder)
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("scripts/wasi-libc.json")
+    await writeFile(pinPath, '{"schema": 99}\n')
+    expect(() => assertWasiLibcBuildInputs(root)).toThrow("wasi-libc.json")
+    await copyFile(join(packageRoot, "scripts/wasi-libc.json"), pinPath)
+    expect(() => assertWasiLibcBuildInputs(root)).not.toThrow()
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 test("prepare emits the same network asset beside source and Node loaders", async () => {
   const source = await Bun.file(
     new URL("../browser/net/network.wasm", import.meta.url),
-  ).arrayBuffer();
+  ).arrayBuffer()
   const prepared = await Bun.file(
     new URL("../dist/browser/net/network.wasm", import.meta.url),
-  ).arrayBuffer();
-  expect(new Uint8Array(prepared)).toEqual(new Uint8Array(source));
-});
+  ).arrayBuffer()
+  expect(new Uint8Array(prepared)).toEqual(new Uint8Array(source))
+})
 
 async function networkFixture(): Promise<string> {
   const root = await mkdtemp(
@@ -114,11 +114,11 @@ async function networkFixture(): Promise<string> {
       process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
       "waffle-network-package-",
     ),
-  );
-  const source = fileURLToPath(new URL("../", import.meta.url));
+  )
+  const source = fileURLToPath(new URL("../", import.meta.url))
   try {
-    await mkdir(join(root, "tooling"));
-    await mkdir(join(root, "browser/net"), { recursive: true });
+    await mkdir(join(root, "tooling"))
+    await mkdir(join(root, "browser/net"), { recursive: true })
     for (const path of [
       "Cargo.toml",
       "Cargo.lock",
@@ -133,85 +133,85 @@ async function networkFixture(): Promise<string> {
       "browser/net/buffer-module.ts",
       "browser/net/network.buffer.d.ts",
     ])
-      await cp(join(source, path), join(root, path), { recursive: true });
-    return root;
+      await cp(join(source, path), join(root, path), { recursive: true })
+    return root
   } catch (error) {
-    await rm(root, { recursive: true, force: true });
-    throw error;
+    await rm(root, { recursive: true, force: true })
+    throw error
   }
 }
 
 async function seedNetwork(root: string): Promise<Uint8Array<ArrayBuffer>> {
-  const source = fileURLToPath(new URL("../browser/net/", import.meta.url));
+  const source = fileURLToPath(new URL("../browser/net/", import.meta.url))
   for (const asset of NETWORK_ASSETS)
-    await cp(join(source, asset), join(root, "browser/net", asset));
-  const bytes = new Uint8Array(await Bun.file(join(source, "network.wasm")).arrayBuffer());
-  return bytes;
+    await cp(join(source, asset), join(root, "browser/net", asset))
+  const bytes = new Uint8Array(await Bun.file(join(source, "network.wasm")).arrayBuffer())
+  return bytes
 }
 
 async function forbidNetworkBuild(): Promise<never> {
-  throw new Error("Cargo forbidden");
+  throw new Error("Cargo forbidden")
 }
 
 test("cached network artifact survives dist cleanup without calling Cargo", async () => {
-  const root = await networkFixture();
+  const root = await networkFixture()
   try {
-    const bytes = await seedNetwork(root);
-    await mkdir(join(root, "dist"));
-    await writeFile(join(root, "dist/stale"), "must disappear");
+    const bytes = await seedNetwork(root)
+    await mkdir(join(root, "dist"))
+    await writeFile(join(root, "dist/stale"), "must disappear")
     await buildNodeModules(
       root,
       (path) => buildNetwork(path, forbidNetworkBuild),
       () => {},
-    );
-    expect(existsSync(join(root, "dist/stale"))).toBe(false);
-    expect(existsSync(join(root, "dist/browser/net/module.js"))).toBe(true);
+    )
+    expect(existsSync(join(root, "dist/stale"))).toBe(false)
+    expect(existsSync(join(root, "dist/browser/net/module.js"))).toBe(true)
     expect(
       new Uint8Array(await Bun.file(join(root, "dist/browser/net/network.wasm")).arrayBuffer()),
-    ).toEqual(bytes);
-    await verifyNetwork(root);
+    ).toEqual(bytes)
+    await verifyNetwork(root)
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 test("network build runs once when absent and rejects missing compiler output", async () => {
-  const root = await networkFixture();
-  let builds = 0;
-  const missing = join(root, "missing.wasm");
+  const root = await networkFixture()
+  let builds = 0
+  const missing = join(root, "missing.wasm")
   try {
     await expect(
       buildNetwork(root, async () => {
-        builds++;
-        return missing;
+        builds++
+        return missing
       }),
-    ).rejects.toThrow(missing);
-    expect(builds).toBe(1);
-    expect(existsSync(join(root, "browser/net/network.input-hash"))).toBe(false);
+    ).rejects.toThrow(missing)
+    expect(builds).toBe(1)
+    expect(existsSync(join(root, "browser/net/network.input-hash"))).toBe(false)
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 test("artifact verification rejects changed bytes and stale input without compiling", async () => {
-  const root = await networkFixture();
+  const root = await networkFixture()
   try {
-    const bytes = await seedNetwork(root);
-    await verifyNetwork(root);
-    await writeFile(join(root, "browser/net/network.wasm"), bytes.slice(1));
-    await expect(verifyNetwork(root)).rejects.toThrow("checksum");
-    await seedNetwork(root);
-    await writeFile(join(root, "network/src/queue.rs"), "changed input");
-    await expect(verifyNetwork(root)).rejects.toThrow("input");
+    const bytes = await seedNetwork(root)
+    await verifyNetwork(root)
+    await writeFile(join(root, "browser/net/network.wasm"), bytes.slice(1))
+    await expect(verifyNetwork(root)).rejects.toThrow("checksum")
+    await seedNetwork(root)
+    await writeFile(join(root, "network/src/queue.rs"), "changed input")
+    await expect(verifyNetwork(root)).rejects.toThrow("input")
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 test(
   "generated network artifacts stay ignored and untracked",
   () => {
-    const root = fileURLToPath(new URL("../", import.meta.url));
+    const root = fileURLToPath(new URL("../", import.meta.url))
     const paths = [
       "browser/net/network.wasm",
       "browser/net/network.input-hash",
@@ -219,21 +219,21 @@ test(
       "browser/net/network.buffer.js",
       "browser/net/network.buffer.sha256",
       "browser/net/network.growth.json",
-    ];
+    ]
     expect(
       execFileSync("git", ["check-ignore"].concat(paths), { cwd: root, encoding: "utf8" })
         .trim()
         .split("\n"),
-    ).toEqual(paths);
-    expect(execFileSync("git", ["ls-files", "*.wasm"], { cwd: root, encoding: "utf8" })).toBe("");
+    ).toEqual(paths)
+    expect(execFileSync("git", ["ls-files", "*.wasm"], { cwd: root, encoding: "utf8" })).toBe("")
   },
   testCap(2),
-);
+)
 
 test("CI preparation fails rather than launching Cargo for a missing artifact", async () => {
-  const root = await networkFixture();
+  const root = await networkFixture()
   try {
-    const module = new URL("../tooling/build-network.ts", import.meta.url).href;
+    const module = new URL("../tooling/build-network.ts", import.meta.url).href
     const child = Bun.spawn(
       [
         process.execPath,
@@ -245,48 +245,46 @@ test("CI preparation fails rather than launching Cargo for a missing artifact", 
         stdout: "pipe",
         stderr: "pipe",
       },
-    );
-    const error = await new Response(child.stderr).text();
-    expect(await child.exited).not.toBe(0);
-    expect(error).toContain("Cargo and translation are forbidden in this job");
-    expect(existsSync(join(root, "browser/net/network.wasm"))).toBe(false);
+    )
+    const error = await new Response(child.stderr).text()
+    expect(await child.exited).not.toBe(0)
+    expect(error).toContain("Cargo and translation are forbidden in this job")
+    expect(existsSync(join(root, "browser/net/network.wasm"))).toBe(false)
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true })
   }
-});
+})
 
 for (const damage of ["missing", "corrupt", "pin", "growth"]) {
   test(`prepare rejects ${damage} translated artifacts before deleting dist`, async () => {
-    const root = await networkFixture();
+    const root = await networkFixture()
     try {
-      await seedNetwork(root);
-      await mkdir(join(root, "dist"));
-      await writeFile(join(root, "dist/sentinel"), "preserve");
-      if (damage === "missing") await rm(join(root, "browser/net/network.buffer.js"));
+      await seedNetwork(root)
+      await mkdir(join(root, "dist"))
+      await writeFile(join(root, "dist/sentinel"), "preserve")
+      if (damage === "missing") await rm(join(root, "browser/net/network.buffer.js"))
       if (damage === "corrupt")
-        await writeFile(join(root, "browser/net/network.buffer.js"), "corrupt");
+        await writeFile(join(root, "browser/net/network.buffer.js"), "corrupt")
       if (damage === "pin")
-        await writeFile(join(root, "tooling/network-translator/package.json"), "changed pin");
-      if (damage === "growth") await writeFile(join(root, "browser/net/network.growth.json"), "{}");
+        await writeFile(join(root, "tooling/network-translator/package.json"), "changed pin")
+      if (damage === "growth") await writeFile(join(root, "browser/net/network.growth.json"), "{}")
       await expect(
         buildNodeModules(
           root,
           (path) => buildNetwork(path, forbidNetworkBuild),
           () => {},
         ),
-      ).rejects.toThrow();
-      expect(await Bun.file(join(root, "dist/sentinel")).text()).toBe("preserve");
+      ).rejects.toThrow()
+      expect(await Bun.file(join(root, "dist/sentinel")).text()).toBe("preserve")
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true })
     }
-  });
+  })
 }
 
 test("generated network source retains Binaryen helper copyright and license attribution", async () => {
-  const source = await Bun.file(
-    new URL("../browser/net/network.buffer.js", import.meta.url),
-  ).text();
-  expect(source).toContain("Copyright 2015 WebAssembly Community Group participants");
-  expect(source).toContain("Binaryen 132.0.0");
-  expect(source).toContain("Apache-2.0; see LICENSES/Apache-2.0.txt");
-});
+  const source = await Bun.file(new URL("../browser/net/network.buffer.js", import.meta.url)).text()
+  expect(source).toContain("Copyright 2015 WebAssembly Community Group participants")
+  expect(source).toContain("Binaryen 132.0.0")
+  expect(source).toContain("Apache-2.0; see LICENSES/Apache-2.0.txt")
+})

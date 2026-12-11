@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-const fixture = fileURLToPath(new URL("./fixtures/process-cell-clone.ts", import.meta.url));
+const fixture = fileURLToPath(new URL("./fixtures/process-cell-clone.ts", import.meta.url))
 
 for (const [mode, description] of [
   ["instances", "directory cell instances are cloneable in real Node workerData"],
@@ -32,9 +32,9 @@ for (const [mode, description] of [
         encoding: "utf8",
         stdio: "pipe",
         timeout: CHILD_LIMIT_MS,
-      });
-      expect(output.trim()).toBe(`ok ${mode}`);
+      })
+      expect(output.trim()).toBe(`ok ${mode}`)
     },
     SUBPROCESS_TEST_MS,
-  );
+  )
 }

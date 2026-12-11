@@ -1,5 +1,5 @@
-export const networkId = "network-browser: complete";
-export const relayId = "network-relay-browser: complete";
+export const networkId = "network-browser: complete"
+export const relayId = "network-relay-browser: complete"
 export const networkLabels = [
   "network-only phase completes with zero process activation; final Preview 1 phase uses one real broker and the same ledger",
   "Preview 1 loopback listener accepts a same-runtime Bun-shaped peer, pending poll, NONBLOCK, duplex and half-close through the normal worker",
@@ -12,8 +12,8 @@ export const networkLabels = [
   "bind conflict and namespace isolation",
   "failed startup, abrupt owner exit and unrelated socket survival",
   "HTTP over service-worker preview and cross-worker TCP",
-] as const;
-export type NetworkTarget = "chromium" | "firefox" | "webkit" | "ios-safari";
+] as const
+export type NetworkTarget = "chromium" | "firefox" | "webkit" | "ios-safari"
 export const networkBudgets = () => ({
   hello: 20_000,
   heartbeat: 10_000,
@@ -21,4 +21,4 @@ export const networkBudgets = () => ({
   case: 600_000,
   group: 600_000,
   run: 600_000,
-});
+})

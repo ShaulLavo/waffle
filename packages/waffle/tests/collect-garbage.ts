@@ -21,19 +21,19 @@ export async function collectGarbage(
   settled: () => boolean = () => true,
   limitMs = 10_000,
 ): Promise<boolean> {
-  const deadline = performance.now() + limitMs;
+  const deadline = performance.now() + limitMs
   // Unwind the caller's synchronous frame before the first collection.
-  await Bun.sleep(5);
+  await Bun.sleep(5)
   for (let pass = 0; ; pass++) {
-    installReadyJitPlans();
-    scrubStack(64, pass);
-    collectFromDepth(pass % 16);
-    await Bun.sleep(5);
-    if (pass < 4) continue;
-    if (settled()) return true;
-    if (performance.now() >= deadline) return false;
+    installReadyJitPlans()
+    scrubStack(64, pass)
+    collectFromDepth(pass % 16)
+    await Bun.sleep(5)
+    if (pass < 4) continue
+    if (settled()) return true
+    if (performance.now() >= deadline) return false
     // End the turn after `settled()` (which may call `WeakRef.deref()`) before the next GC.
-    await Bun.sleep(0);
+    await Bun.sleep(0)
   }
 }
 
@@ -41,8 +41,8 @@ export async function collectGarbage(
  * Loop iterations that reach the interpreter's tier-up check, which fires once a loop's counter
  * hits 500, with headroom. Far more (10,000) would also queue an optimizing compile each pass.
  */
-const TIER_UP_ITERATIONS = 1_024;
-let tierUpSources = 0;
+const TIER_UP_ITERATIONS = 1_024
+let tierUpSources = 0
 
 /**
  * Run a function no code shares, so its loop reaches the interpreter's tier-up check, which
@@ -50,25 +50,25 @@ let tierUpSources = 0;
  * one compiled function between identical sources, and the second one never checks.
  */
 function installReadyJitPlans(): number {
-  tierUpSources++;
+  tierUpSources++
   const source = `// collectGarbage tier-up ${tierUpSources}
 let sum = 0;
 for (let i = 0; i < ${TIER_UP_ITERATIONS}; i++) sum = (sum + i) | 0;
-return sum;`;
-  return (new Function(source) as () => number)();
+return sum;`
+  return (new Function(source) as () => number)()
 }
 
 function scrubStack(depth: number, seed: number): number {
-  const a = seed ^ 0x1111;
-  const b = seed ^ 0x2222;
-  const c = seed ^ 0x3333;
-  const d = seed ^ 0x4444;
-  if (depth > 0) return (scrubStack(depth - 1, seed + 1) + a + b + c + d) | 0;
-  return (a + b + c + d) | 0;
+  const a = seed ^ 0x1111
+  const b = seed ^ 0x2222
+  const c = seed ^ 0x3333
+  const d = seed ^ 0x4444
+  if (depth > 0) return (scrubStack(depth - 1, seed + 1) + a + b + c + d) | 0
+  return (a + b + c + d) | 0
 }
 
 function collectFromDepth(depth: number): number {
-  if (depth > 0) return collectFromDepth(depth - 1) + 1;
-  Bun.gc(true);
-  return 0;
+  if (depth > 0) return collectFromDepth(depth - 1) + 1
+  Bun.gc(true)
+  return 0
 }

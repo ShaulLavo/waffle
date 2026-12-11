@@ -1,35 +1,35 @@
-import { isSharedArrayBuffer, wasmMemoryBuffer } from "../intrinsics.ts";
+import { isSharedArrayBuffer, wasmMemoryBuffer } from "../intrinsics.ts"
 
 /** Shared backing reachable through the structured-clone request and launch records. */
 export function sharedSpawnBacking(value: unknown): Set<SharedArrayBuffer> {
-  const buffers = new Set<SharedArrayBuffer>();
-  const seen = new Set<object>();
+  const buffers = new Set<SharedArrayBuffer>()
+  const seen = new Set<object>()
   function visit(item: unknown): void {
-    if (typeof item !== "object" || !item || seen.has(item)) return;
-    seen.add(item);
+    if (typeof item !== "object" || !item || seen.has(item)) return
+    seen.add(item)
     if (isSharedArrayBuffer(item)) {
-      buffers.add(item);
-      return;
+      buffers.add(item)
+      return
     }
-    if (ArrayBuffer.isView(item)) return visit(item.buffer);
-    if (item instanceof WebAssembly.Memory) return visit(wasmMemoryBuffer(item));
+    if (ArrayBuffer.isView(item)) return visit(item.buffer)
+    if (item instanceof WebAssembly.Memory) return visit(wasmMemoryBuffer(item))
     if (item instanceof Error) {
-      visit(item.cause);
-      if (item instanceof AggregateError) visit(item.errors);
+      visit(item.cause)
+      if (item instanceof AggregateError) visit(item.errors)
     }
     if (item instanceof Map) {
       for (const [key, value] of item) {
-        visit(key);
-        visit(value);
+        visit(key)
+        visit(value)
       }
-      return;
+      return
     }
     if (item instanceof Set) {
-      for (const value of item) visit(value);
-      return;
+      for (const value of item) visit(value)
+      return
     }
-    for (const value of Object.values(item)) visit(value);
+    for (const value of Object.values(item)) visit(value)
   }
-  visit(value);
-  return buffers;
+  visit(value)
+  return buffers
 }

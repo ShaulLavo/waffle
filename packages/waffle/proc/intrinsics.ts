@@ -36,7 +36,7 @@ export {
   bigIntAsIntN,
   NumberConstructor,
   numberIsInteger,
-} from "./intrinsics/core.ts";
+} from "./intrinsics/core.ts"
 export {
   MessageChannelConstructor,
   cloneStructured,
@@ -133,4 +133,4 @@ export {
   setForEach,
   isSharedArrayBuffer,
   KickFlag,
-} from "./intrinsics/host.ts";
+} from "./intrinsics/host.ts"

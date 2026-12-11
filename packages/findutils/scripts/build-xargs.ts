@@ -1,3 +1,3 @@
-import { buildFindutils } from "./build-findutils.ts";
+import { buildFindutils } from "./build-findutils.ts"
 
-buildFindutils({ programs: ["xargs"] });
+buildFindutils({ programs: ["xargs"] })

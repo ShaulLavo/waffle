@@ -1,5 +1,5 @@
-import { admitProcessObservation, captureNativeReturn } from "./observation.js";
-import { directoryState, wakeDirectory, type DirectoryHandle } from "./directory.js";
+import { admitProcessObservation, captureNativeReturn } from "./observation.js"
+import { directoryState, wakeDirectory, type DirectoryHandle } from "./directory.js"
 import {
   canProbeJobTarget,
   canProbeTarget,
@@ -9,35 +9,35 @@ import {
   canWaitJobTarget,
   isLiveDirectoryJob,
   isLiveDirectoryRecord,
-} from "./supervisor/authorization.js";
-import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
-import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
+} from "./supervisor/authorization.js"
+import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js"
+import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js"
 import {
   ExecutableFormatError,
   spawnError,
   startFailure,
   startFailureErrno,
-} from "./start-failure.js";
-import { ProcessRetirement } from "./supervisor/retirement.js";
-import { controlLoad } from "./control.js";
+} from "./start-failure.js"
+import { ProcessRetirement } from "./supervisor/retirement.js"
+import { controlLoad } from "./control.js"
 import {
   checkedSignalNumber,
   createSignalState,
   registerLocalSignalScope,
   registerSupervisorFatalPruner,
   terminateSignal,
-} from "./signals.js";
-import { DescriptorTable } from "../core/descriptors.js";
+} from "./signals.js"
+import { DescriptorTable } from "../core/descriptors.js"
 import {
   ExecutableLeaseHolder,
   type ExecutableLeaseHandle,
   type ResolvedExecutable,
-} from "./registry.js";
+} from "./registry.js"
 import {
   createSupervisorExecAccess,
   type SupervisorExecAccess,
   type SupervisorExecAccessOptions,
-} from "./supervisor/access.js";
+} from "./supervisor/access.js"
 import {
   admitPresetRecordInto,
   adoptSharedJob,
@@ -58,7 +58,7 @@ import {
   validateSpawnFdBindings,
   type RootProcessOptions,
   type SupervisorOptions,
-} from "./supervisor/helpers.js";
+} from "./supervisor/helpers.js"
 import {
   ImagePhase,
   JobLifetimeState,
@@ -69,7 +69,7 @@ import {
   type ProcessReplacement,
   createProcessImage,
   retainReplacementCleanup,
-} from "./table.js";
+} from "./table.js"
 import {
   OutcomeCell,
   claimWaitEvent,
@@ -80,7 +80,7 @@ import {
   markStarted,
   startStatus,
   readStartDiagnostic,
-} from "./outcome.js";
+} from "./outcome.js"
 import {
   FIRST_IMAGE_GENERATION,
   ProcessExitKind,
@@ -110,26 +110,26 @@ import {
   type SharedJobIdentity,
   type WaitIdResult,
   ObservationSourceKind,
-} from "./types.js";
-import { waitIdSupervisor } from "./abi/waitid.js";
-import { NodeKinds } from "../core/node-kinds.js";
+} from "./types.js"
+import { waitIdSupervisor } from "./abi/waitid.js"
+import { NodeKinds } from "../core/node-kinds.js"
 
-export type { RootProcessOptions, SupervisorOptions };
+export type { RootProcessOptions, SupervisorOptions }
 
 /** Responsive control plane. launch must hand execution to a worker, never run a guest inline. */
 export class ProcessSupervisor {
-  readonly table: ProcessTable;
-  private readonly options: SupervisorOptions;
-  private readonly jobReadiness = new Set<(job: number) => boolean>();
-  private readonly jobReapListeners = new Set<(job: number) => void>();
-  private readonly childAccess = new Set<(pid: number, consume: boolean) => boolean>();
-  private readonly jobReapClaims = new Set<(job: number) => boolean>();
-  private readonly retirement: ProcessRetirement;
-  private readonly accesses: SupervisorExecAccess;
-  private disposed = false;
+  readonly table: ProcessTable
+  private readonly options: SupervisorOptions
+  private readonly jobReadiness = new Set<(job: number) => boolean>()
+  private readonly jobReapListeners = new Set<(job: number) => void>()
+  private readonly childAccess = new Set<(pid: number, consume: boolean) => boolean>()
+  private readonly jobReapClaims = new Set<(job: number) => boolean>()
+  private readonly retirement: ProcessRetirement
+  private readonly accesses: SupervisorExecAccess
+  private disposed = false
   constructor(options: SupervisorOptions) {
-    this.options = options;
-    this.table = options.table ?? new ProcessTable();
+    this.options = options
+    this.table = options.table ?? new ProcessTable()
     this.accesses = createSupervisorExecAccess({
       table: this.table,
       registry: options.registry,
@@ -137,82 +137,82 @@ export class ProcessSupervisor {
       accessOwner: (pid) => this.accessOwner(pid),
       registerImageRevocation: (record, image, hook) =>
         this.registerImageRevocation(record, image, hook),
-    });
+    })
     this.retirement = new ProcessRetirement(this.table, options, {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
       releaseImage: (record, onError) => {
         if (record.replacement && record.replacement.state.phase !== "done") {
-          this.safely(() => record.replacement!.releaseLease(), onError);
+          this.safely(() => record.replacement!.releaseLease(), onError)
         }
         this.revokeImage(record.image, (error) => {
-          record.revocationFailure ??= { error };
-        });
-        this.disposeDescriptors(record.image.descriptors, onError);
+          record.revocationFailure ??= { error }
+        })
+        this.disposeDescriptors(record.image.descriptors, onError)
       },
       jobIsEmpty: (job) => this.jobIsEmpty(job, true),
       killJob: (job) => this.killJob(job, Signal.SIGKILL),
       reapJob: (owner, job) => this.reapJob(owner, job),
       safely: (operation) => this.safely(operation),
       report: (error) => this.report(error),
-    });
-    registerSupervisorFatalPruner(this, () => this.retirement.pruneFatalLogicalSignals());
+    })
+    registerSupervisorFatalPruner(this, () => this.retirement.pruneFatalLogicalSignals())
     registerLocalSignalScope(this, (pid) => {
-      const record = this.table.get(pid);
-      return record ? this.retirement.isLocalSignalScope(record) : false;
-    });
+      const record = this.table.get(pid)
+      return record ? this.retirement.isLocalSignalScope(record) : false
+    })
   }
   get(pid: number): ProcessRecord | undefined {
-    return this.table.get(pid);
+    return this.table.get(pid)
   }
   job(id: number) {
-    return this.table.job(id);
+    return this.table.job(id)
   }
   jobOf(pid: number): number {
-    return resolveJobOf(this.table, pid);
+    return resolveJobOf(this.table, pid)
   }
   registerOwnedJobCleanup(
     cleanup: (pid: number, result: ProcessExit) => void | Promise<void>,
   ): () => void {
-    return this.retirement.registerOwnedJobCleanup(cleanup);
+    return this.retirement.registerOwnedJobCleanup(cleanup)
   }
   onJobRetirement(listener: (job: number) => void): () => void {
-    return this.retirement.onJobRetirement(listener);
+    return this.retirement.onJobRetirement(listener)
   }
   /** True while `pid` has an in-flight retirement fence or physical stop owned by `ProcessRetirement`. */
   hasPendingRetirement(pid: number): boolean {
-    return this.retirement.hasPendingRetirement(pid);
+    return this.retirement.hasPendingRetirement(pid)
   }
   /** Page-owner shutdown hook. The caller has already fenced every consumer's filesystem
    * and adapter work. Start physical stops without waiting for parent result publication. */
   retireFencedProcesses(): Promise<void> {
-    if (!this.disposed) throw new ProcessError(ProcessErrno.INVAL, "process service is still live");
-    return this.retirement.retireFencedProcesses();
+    if (!this.disposed) throw new ProcessError(ProcessErrno.INVAL, "process service is still live")
+    return this.retirement.retireFencedProcesses()
   }
   jobCleanupReady(callerPid: number, jobId: number): boolean {
-    this.accessOwner(callerPid);
-    const job = this.requireWaitJob(callerPid, jobId);
+    this.accessOwner(callerPid)
+    const job = this.requireWaitJob(callerPid, jobId)
     if (this.table.get(callerPid)?.job === jobId)
-      throw new ProcessError(ProcessErrno.INVAL, "cannot cleanup-wait the caller's job");
-    const retired = this.jobRetired(jobId);
-    return this.jobIsEmpty(job) && retired;
+      throw new ProcessError(ProcessErrno.INVAL, "cannot cleanup-wait the caller's job")
+    const retired = this.jobRetired(jobId)
+    return this.jobIsEmpty(job) && retired
   }
   jobRetired(jobId: number): boolean {
-    return this.retirement.jobRetired(jobId);
+    return this.retirement.jobRetired(jobId)
   }
   /** A guest wait can consume its job while its physical stops remain in this owner. */
   rootConsumersRetired(rootPid: number): boolean {
-    return this.retirement.rootConsumersRetired(rootPid);
+    return this.retirement.rootConsumersRetired(rootPid)
   }
 
   cwd(pid: number): string {
-    return this.accessOwner(pid).image.cwd;
+    return this.accessOwner(pid).image.cwd
   }
   private accessOwner(pid: number): ProcessRecord {
-    const record = this.table.get(pid);
+    const record = this.table.get(pid)
     if (this.disposed || !record || record.revoked || readOutcome(record.outcome))
-      throw new ProcessError(ProcessErrno.SRCH, "querying process has exited");
-    return record;
+      throw new ProcessError(ProcessErrno.SRCH, "querying process has exited")
+    return record
   }
   execAccess(
     pid: number,
@@ -220,24 +220,24 @@ export class ProcessSupervisor {
     cwd = "",
     options?: SupervisorExecAccessOptions,
   ): Promise<number> {
-    return this.accesses.check(pid, path, cwd, options);
+    return this.accesses.check(pid, path, cwd, options)
   }
   execAccessSync(pid: number, path: string, cwd = ""): number {
-    return this.accesses.checkSync(pid, path, cwd);
+    return this.accesses.checkSync(pid, path, cwd)
   }
   private requireLiveCaller(callerPid: number): ProcessRecord {
-    const caller = this.table.require(callerPid);
+    const caller = this.table.require(callerPid)
     if (this.disposed || caller.result !== null || caller.revoked || readOutcome(caller.outcome))
-      throw new ProcessError(ProcessErrno.SRCH, "process has exited");
-    return caller;
+      throw new ProcessError(ProcessErrno.SRCH, "process has exited")
+    return caller
   }
   /** Guest adapters may signal themselves and descendants, never a sibling or ancestor. */
   canSignal(callerPid: number, pid: number): boolean {
-    return canSignalTarget(this.table, this.requireLiveCaller(callerPid), callerPid, pid);
+    return canSignalTarget(this.table, this.requireLiveCaller(callerPid), callerPid, pid)
   }
   /** Signal 0 execution-handle probe: authoritative shared directory for directory-backed targets. */
   canProbe(callerPid: number, pid: number): boolean {
-    return canProbeTarget(this.table, this.requireLiveCaller(callerPid), callerPid, pid);
+    return canProbeTarget(this.table, this.requireLiveCaller(callerPid), callerPid, pid)
   }
   /** Probe a logical process PID P across live and uncollected zombie members. */
   canSignalProcess(callerPid: number, processId: number): boolean {
@@ -246,29 +246,29 @@ export class ProcessSupervisor {
       this.requireLiveCaller(callerPid),
       callerPid,
       processId,
-    );
+    )
   }
   canSignalJob(callerPid: number, jobId: number): boolean {
-    return canSignalJobTarget(this.table, this.requireLiveCaller(callerPid), callerPid, jobId);
+    return canSignalJobTarget(this.table, this.requireLiveCaller(callerPid), callerPid, jobId)
   }
   /** Signal 0 job probe: authoritative shared directory for directory-backed jobs. */
   canProbeJob(callerPid: number, jobId: number): boolean {
-    return canProbeJobTarget(this.table, this.requireLiveCaller(callerPid), callerPid, jobId);
+    return canProbeJobTarget(this.table, this.requireLiveCaller(callerPid), callerPid, jobId)
   }
   /** A job is controlled by its owner and every live or retained ancestor of that owner. */
   canWaitJob(callerPid: number, jobId: number): boolean {
-    return canWaitJobTarget(this.table, callerPid, jobId);
+    return canWaitJobTarget(this.table, callerPid, jobId)
   }
   private requireWaitJob(callerPid: number, jobId: number) {
-    const job = this.table.job(jobId);
+    const job = this.table.job(jobId)
     if (!job)
       throw new ProcessError(
         this.table.wasJob(jobId) ? ProcessErrno.CHILD : ProcessErrno.SRCH,
         `unknown or reaped job ${jobId}`,
-      );
+      )
     if (!this.canWaitJob(callerPid, jobId))
-      throw new ProcessError(63, `job ${jobId} is outside the caller's owner chain`);
-    return job;
+      throw new ProcessError(63, `job ${jobId} is outside the caller's owner chain`)
+    return job
   }
   private jobIsEmpty(job: ProcessJob, internal = false): boolean {
     try {
@@ -276,8 +276,8 @@ export class ProcessSupervisor {
         !Array.from(this.jobReadiness).every((check) => check(job.id)) ||
         job.pendingMembers !== 0
       )
-        return false;
-      return this.table.confirmJobOutcome(job.id) !== null;
+        return false
+      return this.table.confirmJobOutcome(job.id) !== null
     } catch (error) {
       // A blocked worker can claim the shared job immediately after safe publication.
       // Public waiters see CHILD; internal wake/cleanup bookkeeping must not fail for it.
@@ -286,69 +286,69 @@ export class ProcessSupervisor {
         error instanceof ProcessError &&
         (error.errno === ProcessErrno.CHILD || error.errno === ProcessErrno.SRCH)
       )
-        return false;
-      throw error;
+        return false
+      throw error
     }
   }
   /** Controller adapters include accepted reservations not yet admitted to the local table. */
   registerJobReadiness(check: (job: number) => boolean): () => void {
-    this.jobReadiness.add(check);
+    this.jobReadiness.add(check)
     return () => {
-      this.jobReadiness.delete(check);
-    };
+      this.jobReadiness.delete(check)
+    }
   }
   /** A shared controller atomically claims consumption before any local records are removed. */
   registerJobReapClaim(claim: (job: number) => boolean): () => void {
-    this.jobReapClaims.add(claim);
+    this.jobReapClaims.add(claim)
     return () => {
-      this.jobReapClaims.delete(claim);
-    };
+      this.jobReapClaims.delete(claim)
+    }
   }
   /** Shared adapters observe retained child authority or atomically claim its collection. */
   registerChildAccess(check: (pid: number, consume: boolean) => boolean): () => void {
-    this.childAccess.add(check);
+    this.childAccess.add(check)
     return () => {
-      this.childAccess.delete(check);
-    };
+      this.childAccess.delete(check)
+    }
   }
   onJobReap(listener: (job: number) => void): () => void {
-    this.jobReapListeners.add(listener);
+    this.jobReapListeners.add(listener)
     return () => {
-      this.jobReapListeners.delete(listener);
-    };
+      this.jobReapListeners.delete(listener)
+    }
   }
   jobEmpty(callerPid: number, jobId: number): boolean {
-    const job = this.requireWaitJob(callerPid, jobId);
-    return this.jobIsEmpty(job);
+    const job = this.requireWaitJob(callerPid, jobId)
+    return this.jobIsEmpty(job)
   }
   registerJobWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
     if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
-      throw new TypeError("job wake must be one shared int32");
-    this.requireWaitJob(callerPid, jobId);
-    return this.retirement.registerJobWake(jobId, wake);
+      throw new TypeError("job wake must be one shared int32")
+    this.requireWaitJob(callerPid, jobId)
+    return this.retirement.registerJobWake(jobId, wake)
   }
   registerJobCleanupWake(callerPid: number, jobId: number, wake: Int32Array): () => void {
     if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
-      throw new TypeError("cleanup wake must be one shared int32");
-    this.requireWaitJob(callerPid, jobId);
-    return this.retirement.registerCleanupWake(jobId, wake);
+      throw new TypeError("cleanup wake must be one shared int32")
+    this.requireWaitJob(callerPid, jobId)
+    return this.retirement.registerCleanupWake(jobId, wake)
   }
   createRoot(options: RootProcessOptions = {}): number {
-    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    this.options.assertProgramsCoherent?.();
+    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed")
+    this.options.assertProgramsCoherent?.()
     if (
       options.job !== undefined &&
       this.table.job(options.job)?.jobLifetime === JobLifetime.CALLER_FATAL
     )
-      throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs");
-    const initialCwd = options.cwd;
-    const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd);
-    const pid = options.pid ?? this.table.identities.pid();
-    this.table.checkPid(pid, options.outcome);
+      throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs")
+    const initialCwd = options.cwd
+    const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd)
+    const pid = options.pid ?? this.table.identities.pid()
+    this.table.checkPid(pid, options.outcome)
     const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(options),
       outcome = outcomeWord(options.outcome),
-      signalState = createSignalState(options.signalState);
-    const observation = admitProcessObservation(pid, outcome, options.observation);
+      signalState = createSignalState(options.signalState)
+    const observation = admitProcessObservation(pid, outcome, options.observation)
     // Explicit root ids may share an existing job, as with an externally reserved guest root.
     const job =
       options.job !== undefined && this.table.job(options.job)
@@ -368,7 +368,7 @@ export class ProcessSupervisor {
               : undefined,
             JobLifetime.INDEPENDENT,
             pid,
-          );
+          )
     this.table.insert(
       buildRootRecord(
         pid,
@@ -379,17 +379,17 @@ export class ProcessSupervisor {
         observation,
       ),
       options.outcome instanceof OutcomeCell,
-    );
-    this.retirement.trackConsumer(this.table.require(pid));
-    this.retirement.clearLogicalFatal(pid);
-    return pid;
+    )
+    this.retirement.trackConsumer(this.table.require(pid))
+    this.retirement.clearLogicalFatal(pid)
+    return pid
   }
   reserveSpawn(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation = {}): number {
-    this.options.assertProgramsCoherent?.();
+    this.options.assertProgramsCoherent?.()
     try {
-      return this.reserveProcess(parentPid, spec, reservation, false);
+      return this.reserveProcess(parentPid, spec, reservation, false)
     } catch (error) {
-      throw spawnError(error);
+      throw spawnError(error)
     }
   }
   /** Controller-only adoption of a spawn accepted before lazy supervisor activation.
@@ -403,17 +403,17 @@ export class ProcessSupervisor {
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
     finalization?: {
-      readonly finalizer: SpawnFinalizer;
-      readonly confirmDirect: () => void | Promise<void>;
-      readonly forkExec?: true;
-      readonly preparedExecutable?: ResolvedExecutable;
+      readonly finalizer: SpawnFinalizer
+      readonly confirmDirect: () => void | Promise<void>
+      readonly forkExec?: true
+      readonly preparedExecutable?: ResolvedExecutable
     },
   ): number {
     try {
-      this.options.assertProgramsCoherent?.();
+      this.options.assertProgramsCoherent?.()
     } catch (error) {
-      finalization?.preparedExecutable?.lease?.release();
-      throw error;
+      finalization?.preparedExecutable?.lease?.release()
+      throw error
     }
     return this.reserveProcess(
       parentPid,
@@ -423,18 +423,18 @@ export class ProcessSupervisor {
       retainedDescriptors,
       jobIdentity,
       finalization,
-    );
+    )
   }
   /** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
   admitPresetRecord(handle: DirectoryHandle) {
-    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    return admitPresetRecordInto(this.table, handle);
+    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed")
+    return admitPresetRecordInto(this.table, handle)
   }
   finalizePresetRecord(record: ProcessRecord, result: ProcessExit, autoReaped = false): void {
-    this.retirement.publishPresetExit(record, result, autoReaped);
+    this.retirement.publishPresetExit(record, result, autoReaped)
   }
   completeDisposedNoWorkerRetirement(pid: number): void {
-    this.retirement.completeDisposedNoWorkerRetirement(pid);
+    this.retirement.completeDisposedNoWorkerRetirement(pid)
   }
   private reserveProcess(
     parentPid: number,
@@ -444,13 +444,13 @@ export class ProcessSupervisor {
     retainedDescriptors?: DescriptorTable,
     jobIdentity?: SharedJobIdentity,
     finalization?: {
-      readonly finalizer: SpawnFinalizer;
-      readonly confirmDirect: () => void | Promise<void>;
-      readonly forkExec?: true;
-      readonly preparedExecutable?: ResolvedExecutable;
+      readonly finalizer: SpawnFinalizer
+      readonly confirmDirect: () => void | Promise<void>
+      readonly forkExec?: true
+      readonly preparedExecutable?: ResolvedExecutable
     },
   ): number {
-    const preparedLease = new ExecutableLeaseHolder(finalization?.preparedExecutable?.lease);
+    const preparedLease = new ExecutableLeaseHolder(finalization?.preparedExecutable?.lease)
     try {
       return this.reserveProcessOwned(
         parentPid,
@@ -461,9 +461,9 @@ export class ProcessSupervisor {
         jobIdentity,
         finalization,
         preparedLease,
-      );
+      )
     } finally {
-      preparedLease.release();
+      preparedLease.release()
     }
   }
   private reserveProcessOwned(
@@ -475,47 +475,47 @@ export class ProcessSupervisor {
     jobIdentity: SharedJobIdentity | undefined,
     finalization:
       | {
-          readonly finalizer: SpawnFinalizer;
-          readonly confirmDirect: () => void | Promise<void>;
-          readonly forkExec?: true;
-          readonly preparedExecutable?: ResolvedExecutable;
+          readonly finalizer: SpawnFinalizer
+          readonly confirmDirect: () => void | Promise<void>
+          readonly forkExec?: true
+          readonly preparedExecutable?: ResolvedExecutable
         }
       | undefined,
     preparedLease: ExecutableLeaseHolder,
   ): number {
-    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    const selector = spec.job;
-    const requestedLifetime = spec.jobLifetime;
-    const jobLifetime = checkedJobLifetime(selector, requestedLifetime);
-    const processKind = checkedProcessKind(spec.processKind);
+    if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed")
+    const selector = spec.job
+    const requestedLifetime = spec.jobLifetime
+    const jobLifetime = checkedJobLifetime(selector, requestedLifetime)
+    const processKind = checkedProcessKind(spec.processKind)
     if (!admitted && reservation.processIdentity !== undefined)
-      throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity");
+      throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity")
     if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
-      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging");
+      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging")
     const capturedIdentity = admitted
       ? checkAdmittedIdentity(parentPid, spec, reservation)
-      : undefined;
-    const parent = this.table.get(parentPid);
-    const parentImage = parent?.image;
-    this.checkSpawnParent(parentPid, parent, processKind, admitted, retainedDescriptors);
-    const parentDescriptors = retainedDescriptors ?? parent!.image.descriptors;
+      : undefined
+    const parent = this.table.get(parentPid)
+    const parentImage = parent?.image
+    this.checkSpawnParent(parentPid, parent, processKind, admitted, retainedDescriptors)
+    const parentDescriptors = retainedDescriptors ?? parent!.image.descriptors
     if (!Number.isInteger(selector) || selector < -1)
-      throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
-    validateSpawnFdBindings(spec.fds, parentDescriptors);
+      throw new ProcessError(ProcessErrno.INVAL, "invalid job selection")
+    validateSpawnFdBindings(spec.fds, parentDescriptors)
     const request = snapshot(
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
-    );
+    )
     const { interrupt, requestedSignal, jobStop, jobStopAck, outcome, signalState } =
-      prepareReservedControls(reservation, spec, admitted, parent);
+      prepareReservedControls(reservation, spec, admitted, parent)
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
-      : checkedCgroup(ownCgroup(spec));
-    const pid = reservation.pid ?? this.table.identities.pid();
-    const processIdentity = spawnIdentity(pid, processKind, parent, capturedIdentity);
-    this.table.checkPid(pid, admitted ? reservation.outcome : undefined);
-    const observation = admitProcessObservation(pid, outcome, reservation.observation);
+      : checkedCgroup(ownCgroup(spec))
+    const pid = reservation.pid ?? this.table.identities.pid()
+    const processIdentity = spawnIdentity(pid, processKind, parent, capturedIdentity)
+    this.table.checkPid(pid, admitted ? reservation.outcome : undefined)
+    const observation = admitProcessObservation(pid, outcome, reservation.observation)
     const { job, createdJob } = this.resolveSpawnJob(
       parentPid,
       parent,
@@ -523,30 +523,30 @@ export class ProcessSupervisor {
       jobLifetime,
       reservation,
       jobIdentity,
-    );
-    this.checkJobAdmission(job, admitted);
-    const descriptors = new DescriptorTable();
-    const revocations = new Set<() => void>();
+    )
+    this.checkJobAdmission(job, admitted)
+    const descriptors = new DescriptorTable()
+    const revocations = new Set<() => void>()
     try {
-      inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
-      this.checkThreadPublication(parent, parentImage, processKind, admitted);
+      inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations)
+      this.checkThreadPublication(parent, parentImage, processKind, admitted)
       const image = createProcessImage(
         FIRST_IMAGE_GENERATION,
         request.cwd,
         descriptors,
         request,
         revocations,
-      );
-      if (finalization?.forkExec) image.forkExec = true;
+      )
+      if (finalization?.forkExec) image.forkExec = true
       if (finalization?.preparedExecutable)
-        image.preparedExecutable = finalization.preparedExecutable;
+        image.preparedExecutable = finalization.preparedExecutable
       const commandPrograms = resolveSpawnCommandPrograms(
         parent,
         parentPid,
         reservation.rootPid,
         request,
         this.options.commandPrograms,
-      );
+      )
       this.table.insert(
         {
           pid,
@@ -579,22 +579,22 @@ export class ProcessSupervisor {
           waiters: new Set(),
         },
         admitted,
-      );
+      )
       // Table now owns `image.preparedExecutable` (and its lease) through launch or revokeImage.
-      preparedLease.take();
-      const inserted = this.table.require(pid);
-      this.retirement.trackConsumer(inserted);
-      if (processKind === "process") this.retirement.clearLogicalFatal(processIdentity.pid);
+      preparedLease.take()
+      const inserted = this.table.require(pid)
+      this.retirement.trackConsumer(inserted)
+      if (processKind === "process") this.retirement.clearLogicalFatal(processIdentity.pid)
       else {
-        const fatal = this.retirement.fatalLogicalSignal(processIdentity.pid);
-        if (fatal !== undefined) terminateSignal(inserted, fatal);
+        const fatal = this.retirement.fatalLogicalSignal(processIdentity.pid)
+        if (fatal !== undefined) terminateSignal(inserted, fatal)
       }
     } catch (error) {
-      this.disposeDescriptors(descriptors);
-      if (createdJob) this.table.removeEmptyJob(job);
-      throw error;
+      this.disposeDescriptors(descriptors)
+      if (createdJob) this.table.removeEmptyJob(job)
+      throw error
     }
-    return pid;
+    return pid
   }
   private resolveSpawnJob(
     parentPid: number,
@@ -604,8 +604,8 @@ export class ProcessSupervisor {
     reservation: SpawnReservation,
     jobIdentity?: SharedJobIdentity,
   ): { job: number; createdJob: boolean } {
-    const rootPid = reservation.rootPid ?? parent?.rootPid;
-    const job = reservation.job ?? (selector > 0 ? selector : undefined);
+    const rootPid = reservation.rootPid ?? parent?.rootPid
+    const job = reservation.job ?? (selector > 0 ? selector : undefined)
     if (job === undefined) {
       const group = this.table.createJob(
         parentPid,
@@ -614,9 +614,9 @@ export class ProcessSupervisor {
         undefined,
         jobLifetime,
         rootPid,
-      );
-      group.controlParent = reservation.controlParent ?? parentPid;
-      return { job: group.id, createdJob: true };
+      )
+      group.controlParent = reservation.controlParent ?? parentPid
+      return { job: group.id, createdJob: true }
     }
     if (jobIdentity) {
       return adoptSharedJob(
@@ -628,13 +628,13 @@ export class ProcessSupervisor {
         selector === 0,
         jobLifetime,
         jobIdentity,
-      );
+      )
     }
-    if (this.table.job(job)) return { job, createdJob: false };
+    if (this.table.job(job)) return { job, createdJob: false }
     if (reservation.job === undefined)
-      throw new ProcessError(ProcessErrno.SRCH, `unknown job ${job}`);
-    this.table.createJob(parentPid, selector === 0, job, undefined, jobLifetime, rootPid);
-    return { job, createdJob: true };
+      throw new ProcessError(ProcessErrno.SRCH, `unknown job ${job}`)
+    this.table.createJob(parentPid, selector === 0, job, undefined, jobLifetime, rootPid)
+    return { job, createdJob: true }
   }
   private checkSpawnParent(
     parentPid: number,
@@ -645,16 +645,16 @@ export class ProcessSupervisor {
   ): void {
     // Accepted transfers keep their captured ancestry after their creator is collected.
     if (!parent && (!admitted || !retained))
-      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${parentPid}`);
-    if (admitted) return;
+      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${parentPid}`)
+    if (admitted) return
     if (
       parent!.result ||
       parent!.revoked ||
       parent!.signal === Signal.SIGKILL ||
       readOutcome(parent!.outcome)
     )
-      throw new ProcessError(ProcessErrno.SRCH, "parent process has exited or is being killed");
-    if (kind === "thread") this.checkThreadImage(parent!, parent!.image);
+      throw new ProcessError(ProcessErrno.SRCH, "parent process has exited or is being killed")
+    if (kind === "thread") this.checkThreadImage(parent!, parent!.image)
   }
   private checkThreadPublication(
     parent: ProcessRecord | undefined,
@@ -662,7 +662,7 @@ export class ProcessSupervisor {
     kind: ProcessKind,
     admitted: boolean,
   ): void {
-    if (admitted || kind !== "thread") return;
+    if (admitted || kind !== "thread") return
     if (
       this.table.get(parent!.pid) !== parent ||
       parent!.image !== image ||
@@ -670,71 +670,71 @@ export class ProcessSupervisor {
       parent!.revoked ||
       readOutcome(parent!.outcome)
     )
-      throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
-    this.checkThreadImage(parent!, image!);
+      throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current")
+    this.checkThreadImage(parent!, image!)
   }
   private checkThreadImage(parent: ProcessRecord, image: ProcessImage): void {
     if (image.phase !== ImagePhase.CURRENT)
-      throw new ProcessError(ProcessErrno.SRCH, "spawning image is retiring");
-    if (parent.observation.kind !== NodeKinds.DIRECTORY) return;
+      throw new ProcessError(ProcessErrno.SRCH, "spawning image is retiring")
+    if (parent.observation.kind !== NodeKinds.DIRECTORY) return
     if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
-      throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed");
+      throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed")
   }
   private checkJobAdmission(job: number, admitted: boolean): void {
-    if (admitted) return;
+    if (admitted) return
     if (this.table.job(job)?.lifetimeState === JobLifetimeState.CLOSING)
-      throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
+      throw new ProcessError(ProcessErrno.CHILD, "owned job is closing")
   }
   /** Idempotent: a reservation's starter and the asynchronous activation stub may both request start. */
   start(pid: number): Promise<void> {
-    const record = this.table.get(pid);
-    if (!record || record.image.request === null) return Promise.resolve();
-    if (record.image.starting) return record.image.starting;
-    if (record.result || record.revoked) return Promise.resolve();
-    const settled = readOutcome(record.outcome);
+    const record = this.table.get(pid)
+    if (!record || record.image.request === null) return Promise.resolve()
+    if (record.image.starting) return record.image.starting
+    if (record.result || record.revoked) return Promise.resolve()
+    const settled = readOutcome(record.outcome)
     if (settled) {
-      this.retirement.finish(pid, settled);
-      return Promise.resolve();
+      this.retirement.finish(pid, settled)
+      return Promise.resolve()
     }
     if (record.processKind === "thread") {
-      const fatal = this.retirement.fatalLogicalSignal(record.processIdentity.pid);
+      const fatal = this.retirement.fatalLogicalSignal(record.processIdentity.pid)
       if (fatal !== undefined) {
-        terminateSignal(record, fatal);
+        terminateSignal(record, fatal)
         this.retirement.finish(
           pid,
           readOutcome(record.outcome) ?? { kind: ProcessExitKind.SIGNALED, code: fatal },
-        );
-        return Promise.resolve();
+        )
+        return Promise.resolve()
       }
     }
     try {
-      this.options.assertProgramsCoherent?.();
+      this.options.assertProgramsCoherent?.()
     } catch (error) {
-      this.failStart(pid, error);
-      return Promise.resolve();
+      this.failStart(pid, error)
+      return Promise.resolve()
     }
-    record.state = "starting";
-    record.image.starting = this.launch(record);
-    return record.image.starting;
+    record.state = "starting"
+    record.image.starting = this.launch(record)
+    return record.image.starting
   }
   private async launch(record: ProcessRecord): Promise<void> {
-    const image = record.image;
-    const prepared = image.preparedExecutable;
-    image.preparedExecutable = undefined;
-    let leaseHolder = new ExecutableLeaseHolder(prepared?.lease);
-    const abort = new AbortController();
+    const image = record.image
+    const prepared = image.preparedExecutable
+    image.preparedExecutable = undefined
+    let leaseHolder = new ExecutableLeaseHolder(prepared?.lease)
+    const abort = new AbortController()
     const stopAbort = this.registerImageRevocation(record, image, () => {
       abort.abort(
         new ProcessError(ProcessErrno.SRCH, "process exited before executable admission completed"),
-      );
-    });
+      )
+    })
     try {
-      this.options.assertProgramsCoherent?.();
+      this.options.assertProgramsCoherent?.()
       if (image.forkExec && !prepared) {
         throw new ProcessError(
           ProcessErrno.SRCH,
           "committed fork-exec receipt is missing its prepared executable",
-        );
+        )
       }
       const executable =
         prepared ??
@@ -742,31 +742,31 @@ export class ProcessSupervisor {
           image.request!.executable,
           image.request!.unresolvedCwd ? null : image.request!.cwd,
           () => {
-            this.options.assertProgramsCoherent?.();
+            this.options.assertProgramsCoherent?.()
             if (record.result || record.revoked || readOutcome(record.outcome))
-              throw new Error("process exited before executable admission completed");
+              throw new Error("process exited before executable admission completed")
           },
           image.request!.argv,
           record.commandPrograms ?? this.options.commandPrograms?.(record.rootPid),
           image.request!.searchPath,
           image.request!.cwdContext,
           { signal: abort.signal },
-        ));
-      if (!prepared && executable.lease) leaseHolder = new ExecutableLeaseHolder(executable.lease);
-      if (record.result || record.revoked || !this.imageActive(record, image)) return;
-      const settled = readOutcome(record.outcome);
+        ))
+      if (!prepared && executable.lease) leaseHolder = new ExecutableLeaseHolder(executable.lease)
+      if (record.result || record.revoked || !this.imageActive(record, image)) return
+      const settled = readOutcome(record.outcome)
       if (settled) {
-        this.retirement.finish(record.pid, settled);
-        return;
+        this.retirement.finish(record.pid, settled)
+        return
       }
-      this.options.assertProgramsCoherent?.();
-      image.executableLease = leaseHolder.take();
-      await this.launchResolved(record, image, executable);
+      this.options.assertProgramsCoherent?.()
+      image.executableLease = leaseHolder.take()
+      await this.launchResolved(record, image, executable)
     } catch (error) {
-      if (this.imageActive(record, image)) this.imageFailure(record, image, error);
+      if (this.imageActive(record, image)) this.imageFailure(record, image, error)
     } finally {
-      stopAbort();
-      leaseHolder.release();
+      stopAbort()
+      leaseHolder.release()
     }
   }
   private async launchResolved(
@@ -775,23 +775,23 @@ export class ProcessSupervisor {
     executable: ResolvedExecutable,
   ): Promise<void> {
     try {
-      const context = this.imageLifecycle(record, image, executable);
-      let acquired!: () => void;
+      const context = this.imageLifecycle(record, image, executable)
+      let acquired!: () => void
       image.acquiring = new Promise<void>((resolve) => {
-        acquired = resolve;
-      });
+        acquired = resolve
+      })
       try {
-        image.handle = await this.launchExecutable(context, executable);
+        image.handle = await this.launchExecutable(context, executable)
       } finally {
-        image.acquiring = undefined;
-        acquired();
+        image.acquiring = undefined
+        acquired()
       }
-      if (record.result) this.retirement.stopHandle(record);
-      else if (!record.revoked) record.state = "running";
+      if (record.result) this.retirement.stopHandle(record)
+      else if (!record.revoked) record.state = "running"
     } catch (error) {
       if (image.nativeAcquisition.kind === "invoked" && !image.handle)
-        image.nativeAcquisition = { kind: "failed", error };
-      if (this.imageActive(record, image)) this.imageFailure(record, image, error);
+        image.nativeAcquisition = { kind: "failed", error }
+      if (this.imageActive(record, image)) this.imageFailure(record, image, error)
     }
   }
   private imageLifecycle(
@@ -800,7 +800,7 @@ export class ProcessSupervisor {
     executable: ResolvedExecutable,
   ): ProcessLifecycle {
     if (record.observation.kind === ObservationSourceKind.DIRECTORY_PRESET)
-      throw new TypeError("preset-outcome record cannot launch an image");
+      throw new TypeError("preset-outcome record cannot launch an image")
     return {
       generation: image.generation,
       pid: record.pid,
@@ -824,38 +824,33 @@ export class ProcessSupervisor {
         this.started(record.pid),
       exit: (code) => {
         if (image.phase === ImagePhase.CURRENT && this.imageActive(record, image))
-          this.exit(record.pid, code);
+          this.exit(record.pid, code)
       },
       fail: (error) => this.failImage(record, image, error),
       startFailed: (error) => {
-        if (this.imageActive(record, image)) this.imageFailure(record, image, error);
+        if (this.imageActive(record, image)) this.imageFailure(record, image, error)
       },
       defaultSignal: (signal) => {
-        if (this.imageActive(record, image)) this.defaultSignal(record.pid, signal);
+        if (this.imageActive(record, image)) this.defaultSignal(record.pid, signal)
       },
       registerRevocation: (hook) => this.registerImageRevocation(record, image, hook),
-    };
+    }
   }
   private imageFailure(record: ProcessRecord, image: ProcessImage, error: unknown): void {
     if (image.generation === 1 && image.phase === ImagePhase.CURRENT)
-      this.failStart(record.pid, error);
-    else this.failImage(record, image, error);
+      this.failStart(record.pid, error)
+    else this.failImage(record, image, error)
   }
   private failImage(record: ProcessRecord, image: ProcessImage, error: unknown): void {
-    if (!this.imageActive(record, image) || record.revoked) return;
-    const selected = readOutcome(record.outcome);
+    if (!this.imageActive(record, image) || record.revoked) return
+    const selected = readOutcome(record.outcome)
     if (selected?.kind === ProcessExitKind.SIGNALED) {
-      this.retirement.finish(record.pid, selected);
-      return;
+      this.retirement.finish(record.pid, selected)
+      return
     }
     if (image.generation > 1 || image.phase === ImagePhase.RETIRING)
-      this.options.replacementFailed?.(record.pid, error);
-    this.retirement.finish(
-      record.pid,
-      { kind: ProcessExitKind.EXITED, code: 126 },
-      undefined,
-      true,
-    );
+      this.options.replacementFailed?.(record.pid, error)
+    this.retirement.finish(record.pid, { kind: ProcessExitKind.EXITED, code: 126 }, undefined, true)
   }
   /**
    * Reserve the replacement of `pid`'s current image for one exec, before its staging first
@@ -865,46 +860,46 @@ export class ProcessSupervisor {
    * Returns the release for a staging that did not begin.
    */
   stageReplacement(pid: number, settled: Promise<void>): () => void {
-    const record = this.accessOwner(pid);
+    const record = this.accessOwner(pid)
     if (record.staging || record.replacement)
-      throw new ProcessError(ProcessErrno.NOTSUP, "process image is already being replaced");
-    const image = (record.staging = record.image);
-    retainReplacementCleanup(record, settled);
+      throw new ProcessError(ProcessErrno.NOTSUP, "process image is already being replaced")
+    const image = (record.staging = record.image)
+    retainReplacementCleanup(record, settled)
     return () => {
-      if (record.staging === image) record.staging = undefined;
-    };
+      if (record.staging === image) record.staging = undefined
+    }
   }
   beginReplacement(
     pid: number,
     staged: {
-      request: ExecRequest;
-      descriptors: DescriptorTable;
-      complete(result: number, error?: unknown): void;
-      install(): void;
-      discard(descriptors: DescriptorTable): void | Promise<void>;
+      request: ExecRequest
+      descriptors: DescriptorTable
+      complete(result: number, error?: unknown): void
+      install(): void
+      discard(descriptors: DescriptorTable): void | Promise<void>
     },
   ): ProcessReplacement {
-    this.options.assertProgramsCoherent?.();
-    const record = this.accessOwner(pid);
+    this.options.assertProgramsCoherent?.()
+    const record = this.accessOwner(pid)
     if (record.processKind === "thread" || this.retirement.hasProcessSibling(pid))
-      throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
+      throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
     if (!this.options.stopImage || record.image.phase !== ImagePhase.CURRENT || record.replacement)
-      throw new ProcessError(ProcessErrno.NOTSUP, "process image cannot be replaced");
+      throw new ProcessError(ProcessErrno.NOTSUP, "process image cannot be replaced")
     // Only the exec that reserved this exact image hands its staged holds to a replacement.
     if (record.staging !== record.image)
-      throw new ProcessError(ProcessErrno.SRCH, "exec staging is not for the current image");
-    record.staging = undefined;
-    const image = record.image;
-    let discarded: Promise<void> | undefined;
-    let transferred = false;
-    const abort = new AbortController();
-    let replacementLease: ExecutableLeaseHandle | undefined;
+      throw new ProcessError(ProcessErrno.SRCH, "exec staging is not for the current image")
+    record.staging = undefined
+    const image = record.image
+    let discarded: Promise<void> | undefined
+    let transferred = false
+    const abort = new AbortController()
+    let replacementLease: ExecutableLeaseHandle | undefined
     const releaseReplacementLease = () => {
-      abort.abort(new ProcessError(ProcessErrno.SRCH, "replacement cancelled"));
-      const held = replacementLease;
-      replacementLease = undefined;
-      held?.release();
-    };
+      abort.abort(new ProcessError(ProcessErrno.SRCH, "replacement cancelled"))
+      const held = replacementLease
+      replacementLease = undefined
+      held?.release()
+    }
     const replacement: ProcessReplacement = {
       image,
       request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
@@ -912,49 +907,49 @@ export class ProcessSupervisor {
       state: { phase: "resolving" },
       complete: staged.complete,
       install: (successor) => {
-        staged.install();
-        if (!this.replacementActive(record, replacement)) return false;
-        successor.executableLease = replacementLease;
-        replacementLease = undefined;
-        record.image = successor;
-        transferred = true;
-        return true;
+        staged.install()
+        if (!this.replacementActive(record, replacement)) return false
+        successor.executableLease = replacementLease
+        replacementLease = undefined
+        record.image = successor
+        transferred = true
+        return true
       },
       discard: () => {
-        if (transferred) return Promise.resolve();
-        return (discarded ??= Promise.resolve().then(() => staged.discard(staged.descriptors)));
+        if (transferred) return Promise.resolve()
+        return (discarded ??= Promise.resolve().then(() => staged.discard(staged.descriptors)))
       },
       releaseLease: releaseReplacementLease,
       cancel: async (error = new ProcessError(ProcessErrno.SRCH, "replacement cancelled")) => {
-        if (replacement.state.phase === "done") return;
-        releaseReplacementLease();
-        if (replacement.state.phase === "resolving") replacement.admission?.rollback();
-        replacement.state = { phase: "cancelled" };
-        const discarding = replacement.discard();
+        if (replacement.state.phase === "done") return
+        releaseReplacementLease()
+        if (replacement.state.phase === "resolving") replacement.admission?.rollback()
+        replacement.state = { phase: "cancelled" }
+        const discarding = replacement.discard()
         // A discard that fails while the source lives stays owed to the source's retirement.
-        retainReplacementCleanup(record, discarding);
+        retainReplacementCleanup(record, discarding)
         try {
-          await discarding;
+          await discarding
         } finally {
           staged.complete(
             -(error instanceof ProcessError
               ? error.errno
               : startFailureErrno(startFailure(error).error)),
             error,
-          );
-          if (record.replacement === replacement) record.replacement = undefined;
+          )
+          if (record.replacement === replacement) record.replacement = undefined
         }
       },
-    };
-    record.replacement = replacement;
+    }
+    record.replacement = replacement
     void this.resolveReplacement(record, replacement, abort.signal, (lease) => {
       if (replacement.state.phase === "cancelled" || !this.replacementActive(record, replacement)) {
-        lease?.release();
-        return;
+        lease?.release()
+        return
       }
-      replacementLease = lease;
-    }).catch((error) => this.report(error));
-    return replacement;
+      replacementLease = lease
+    }).catch((error) => this.report(error))
+    return replacement
   }
   private replacementActive(record: ProcessRecord, replacement: ProcessReplacement): boolean {
     return (
@@ -964,7 +959,7 @@ export class ProcessSupervisor {
       !readOutcome(record.outcome) &&
       record.replacement === replacement &&
       replacement.state.phase !== "cancelled"
-    );
+    )
   }
   private async resolveReplacement(
     record: ProcessRecord,
@@ -974,10 +969,10 @@ export class ProcessSupervisor {
   ): Promise<void> {
     const active = () => {
       if (!this.replacementActive(record, replacement))
-        throw new ProcessError(ProcessErrno.SRCH, "process exited during replacement");
-    };
+        throw new ProcessError(ProcessErrno.SRCH, "process exited during replacement")
+    }
     try {
-      active();
+      active()
       const resolved = await this.options.registry.resolve(
         replacement.request.executable,
         replacement.request.unresolvedCwd ? null : replacement.request.cwd,
@@ -987,145 +982,145 @@ export class ProcessSupervisor {
         undefined,
         replacement.request.cwdContext,
         { signal: abortSignal },
-      );
-      adoptLease(resolved.lease);
-      active();
+      )
+      adoptLease(resolved.lease)
+      active()
       if (record.processKind === "thread")
-        throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
+        throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
       replacement.admission = this.options.commitReplacement?.(
         record.pid,
         replacement.image.generation,
         resolved,
-      );
+      )
       // The owner closes this generation first. Earlier thread intents have published
       // their row; later intents cannot pass their final image-admission check.
       if (this.retirement.hasProcessSibling(record.pid))
-        throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
+        throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
       // Irrevocable: once exec-commit begins, cancellation must not reopen source admission.
-      replacement.admission = undefined;
-      const signal = await this.commitExecSignals(record, replacement.image.generation);
-      if (signal) this.defaultSignal(record.pid, signal);
-      active();
-      replacement.image.phase = ImagePhase.RETIRING;
-      replacement.state = { phase: "committed", resolved };
-      replacement.complete(0);
+      replacement.admission = undefined
+      const signal = await this.commitExecSignals(record, replacement.image.generation)
+      if (signal) this.defaultSignal(record.pid, signal)
+      active()
+      replacement.image.phase = ImagePhase.RETIRING
+      replacement.state = { phase: "committed", resolved }
+      replacement.complete(0)
     } catch (error) {
-      await replacement.cancel(error);
-      this.adoptReplacementOutcome(record);
+      await replacement.cancel(error)
+      this.adoptReplacementOutcome(record)
     }
   }
   private async commitExecSignals(record: ProcessRecord, generation: number): Promise<number> {
-    if (!this.options.commitExec) return commitStandaloneExecSignals(record);
+    if (!this.options.commitExec) return commitStandaloneExecSignals(record)
     try {
-      return await this.options.commitExec(record.pid, generation);
+      return await this.options.commitExec(record.pid, generation)
     } catch (error) {
       // Lost acknowledgement: keep the image fence closed and end the process via SIGKILL.
-      if (!record.revoked && !readOutcome(record.outcome)) this.recordKill(record);
-      throw error;
+      if (!record.revoked && !readOutcome(record.outcome)) this.recordKill(record)
+      throw error
     }
   }
   private adoptReplacementOutcome(record: ProcessRecord): void {
-    if (record.revoked || this.table.get(record.pid) !== record) return;
-    const selected = readOutcome(record.outcome);
-    if (selected) this.retirement.finish(record.pid, selected);
+    if (record.revoked || this.table.get(record.pid) !== record) return
+    const selected = readOutcome(record.outcome)
+    if (selected) this.retirement.finish(record.pid, selected)
   }
   async acknowledgeReplacement(pid: number, generation: number): Promise<void> {
-    const record = this.table.get(pid);
-    const replacement = record?.replacement;
+    const record = this.table.get(pid)
+    const replacement = record?.replacement
     if (
       !record ||
       !replacement ||
       replacement.state.phase !== "committed" ||
       replacement.image.generation !== generation
     )
-      return;
-    const image = replacement.image;
-    const resolved = replacement.state.resolved;
+      return
+    const image = replacement.image
+    const resolved = replacement.state.resolved
     try {
-      await this.stopReplacementImage(record, replacement);
+      await this.stopReplacementImage(record, replacement)
       if (!this.replacementActive(record, replacement)) {
-        replacement.releaseLease();
-        this.adoptReplacementOutcome(record);
-        return;
+        replacement.releaseLease()
+        this.adoptReplacementOutcome(record)
+        return
       }
       const successor = createProcessImage(
         image.generation + 1,
         replacement.request.cwd,
         replacement.descriptors,
         replacement.request,
-      );
-      replacement.state = { phase: "launching" };
+      )
+      replacement.state = { phase: "launching" }
       if (!replacement.install(successor)) {
-        await replacement.cancel();
-        this.adoptReplacementOutcome(record);
-        return;
+        await replacement.cancel()
+        this.adoptReplacementOutcome(record)
+        return
       }
-      image.phase = ImagePhase.RETIRED;
-      replacement.state = { phase: "done" };
-      record.replacement = undefined;
-      successor.starting = this.launchResolved(record, successor, resolved);
-      await successor.starting;
+      image.phase = ImagePhase.RETIRED
+      replacement.state = { phase: "done" }
+      record.replacement = undefined
+      successor.starting = this.launchResolved(record, successor, resolved)
+      await successor.starting
     } catch (error) {
-      await replacement.cancel(error);
-      this.options.replacementFailed?.(pid, error);
-      this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code: 126 }, undefined, true);
+      await replacement.cancel(error)
+      this.options.replacementFailed?.(pid, error)
+      this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code: 126 }, undefined, true)
     }
   }
   private stopReplacementImage(
     record: ProcessRecord,
     replacement: ProcessReplacement,
   ): Promise<void> {
-    const image = replacement.image;
-    if (image.stopping) return image.stopping;
+    const image = replacement.image
+    if (image.stopping) return image.stopping
     const stop = async () => {
-      this.revokeImage(image);
-      if (this.options.commandPrograms?.(record.rootPid)) image.descriptors.dispose();
-      else this.disposeDescriptors(image.descriptors);
+      this.revokeImage(image)
+      if (this.options.commandPrograms?.(record.rootPid)) image.descriptors.dispose()
+      else this.disposeDescriptors(image.descriptors)
       await this.options.stopImage!(record.pid, image.generation, () =>
         this.replacementActive(record, replacement),
-      );
+      )
       // The image owner joins the exact accepted adapter handle as well as its native resources.
-      image.handle = undefined;
-    };
+      image.handle = undefined
+    }
     image.stopping = (image.acquiring ? image.acquiring.then(stop) : stop()).catch((error) => {
-      image.phase = ImagePhase.FAILED;
-      throw error;
-    });
-    return image.stopping;
+      image.phase = ImagePhase.FAILED
+      throw error
+    })
+    return image.stopping
   }
   private imageActive(record: ProcessRecord, image: ProcessImage): boolean {
     const active =
       this.table.get(record.pid) === record &&
       record.image === image &&
-      (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING);
-    if (!active) this.options.staleImage?.(record.pid, image.generation);
-    return active;
+      (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING)
+    if (!active) this.options.staleImage?.(record.pid, image.generation)
+    return active
   }
   registerCurrentImageRevocation(pid: number, hook: () => void): () => void {
-    const record = this.table.require(pid);
-    return this.registerImageRevocation(record, record.image, hook);
+    const record = this.table.require(pid)
+    return this.registerImageRevocation(record, record.image, hook)
   }
   private registerImageRevocation(
     record: ProcessRecord,
     image: ProcessImage,
     hook: () => void,
   ): () => void {
-    if (!this.imageActive(record, image) || record.revoked) this.safely(hook);
-    else image.revocations.add(hook);
+    if (!this.imageActive(record, image) || record.revoked) this.safely(hook)
+    else image.revocations.add(hook)
     return () => {
-      image.revocations.delete(hook);
-    };
+      image.revocations.delete(hook)
+    }
   }
   private revokeImage(image: ProcessImage, onError?: (error: unknown) => void): void {
-    const hooks = Array.from(image.revocations);
-    image.revocations.clear();
-    for (const hook of hooks) this.safely(hook, onError);
-    const prepared = image.preparedExecutable;
-    image.preparedExecutable = undefined;
-    if (prepared?.lease) this.safely(() => prepared.lease!.release(), onError);
-    const lease = image.executableLease;
-    image.executableLease = undefined;
-    if (lease) this.safely(() => lease.release(), onError);
+    const hooks = Array.from(image.revocations)
+    image.revocations.clear()
+    for (const hook of hooks) this.safely(hook, onError)
+    const prepared = image.preparedExecutable
+    image.preparedExecutable = undefined
+    if (prepared?.lease) this.safely(() => prepared.lease!.release(), onError)
+    const lease = image.executableLease
+    image.executableLease = undefined
+    if (lease) this.safely(() => lease.release(), onError)
   }
   private launchExecutable(
     context: ProcessLifecycle,
@@ -1133,16 +1128,16 @@ export class ProcessSupervisor {
   ): ProcessHandle | Promise<ProcessHandle> {
     if (executable.kind === "command") {
       if (!this.options.launchCommand)
-        throw new ExecutableFormatError("Host commands are unavailable in this supervisor");
-      const record = this.table.require(context.pid);
-      record.image.nativeAcquisition = { kind: "invoked" };
-      record.finalizer?.markLive();
-      return this.options.launchCommand({ ...context, command: executable });
+        throw new ExecutableFormatError("Host commands are unavailable in this supervisor")
+      const record = this.table.require(context.pid)
+      record.image.nativeAcquisition = { kind: "invoked" }
+      record.finalizer?.markLive()
+      return this.options.launchCommand({ ...context, command: executable })
     }
-    const record = this.table.require(context.pid);
-    record.image.nativeAcquisition = { kind: "invoked" };
-    record.image.execution = executable.execution;
-    record.finalizer?.markLive();
+    const record = this.table.require(context.pid)
+    record.image.nativeAcquisition = { kind: "invoked" }
+    record.image.execution = executable.execution
+    record.finalizer?.markLive()
     return this.options.launch({
       ...context,
       module: executable.module,
@@ -1150,139 +1145,138 @@ export class ProcessSupervisor {
       ...(executable.execution ? { execution: executable.execution } : {}),
       ...(executable.interpreter ? { interpreter: executable.interpreter } : {}),
       interruptible: executable.interruptible,
-    });
+    })
   }
   /** Launch handles do not prove entry; the executing host calls this at its entry boundary. */
   started(pid: number): boolean {
-    const record = this.table.require(pid);
-    if (record.revoked || !markStarted(record.outcome)) return false;
-    record.state = "running";
-    if (record.observation.kind === NodeKinds.DIRECTORY)
-      wakeDirectory(record.observation.directory);
-    this.retirement.notifyStart(pid);
-    return true;
+    const record = this.table.require(pid)
+    if (record.revoked || !markStarted(record.outcome)) return false
+    record.state = "running"
+    if (record.observation.kind === NodeKinds.DIRECTORY) wakeDirectory(record.observation.directory)
+    this.retirement.notifyStart(pid)
+    return true
   }
   startStatus(parentPid: number, pid: number): number {
     try {
-      return startStatus(this.child(parentPid, pid).outcome);
+      return startStatus(this.child(parentPid, pid).outcome)
     } catch (error) {
       if (
         error instanceof ProcessError &&
         (error.errno === ProcessErrno.SRCH || error.errno === ProcessErrno.CHILD)
       )
-        throw new ProcessError(ProcessErrno.CHILD, "not a retained child process");
-      throw error;
+        throw new ProcessError(ProcessErrno.CHILD, "not a retained child process")
+      throw error
     }
   }
   spawnDiagnostic(parentPid: number, pid: number): string | null {
-    this.cwd(parentPid);
+    this.cwd(parentPid)
     try {
-      return readStartDiagnostic(this.child(parentPid, pid).outcome);
+      return readStartDiagnostic(this.child(parentPid, pid).outcome)
     } catch (error) {
       if (error instanceof ProcessError && error.errno === ProcessErrno.SRCH)
-        throw new ProcessError(ProcessErrno.CHILD, "not a retained child process");
-      throw error;
+        throw new ProcessError(ProcessErrno.CHILD, "not a retained child process")
+      throw error
     }
   }
   registerChildStartWake(parentPid: number, pid: number, wake: Int32Array): () => void {
     if (!isInt32Array(wake) || !isSharedArrayBuffer(wake.buffer) || wake.length !== 1)
-      throw new TypeError("startup wake must be one shared int32");
-    this.child(parentPid, pid);
-    return this.retirement.registerStartWake(pid, wake);
+      throw new TypeError("startup wake must be one shared int32")
+    this.child(parentPid, pid)
+    return this.retirement.registerStartWake(pid, wake)
   }
   failStart(pid: number, error: unknown): void {
-    this.retirement.finish(pid, startFailure(error), error);
+    this.retirement.finish(pid, startFailure(error), error)
   }
   exit(pid: number, code: number): void {
     if (!Number.isInteger(code))
-      throw new ProcessError(ProcessErrno.INVAL, "exit code must be an integer");
-    this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code });
+      throw new ProcessError(ProcessErrno.INVAL, "exit code must be an integer")
+    this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code })
   }
   /** Default signals terminate immediately; registered handlers receive shared pending delivery. */
   kill(pid: number, signal: number): void {
     const sig = checkedKillSignal(signal),
-      record = this.table.require(pid);
+      record = this.table.require(pid)
     if (sig === 0) {
       if (!isLiveDirectoryRecord(record))
-        throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-      return;
+        throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`)
+      return
     }
-    if (record.result) return;
+    if (record.result) return
     if (record.revoked) {
       if (!isLiveDirectoryRecord(record))
-        throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-      return;
+        throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`)
+      return
     }
     if (
       sig !== Signal.SIGKILL &&
       record.outcome instanceof OutcomeCell &&
       this.options.deliverSignal
     )
-      return this.options.deliverSignal(pid, sig);
-    this.recordSignal(record, sig);
+      return this.options.deliverSignal(pid, sig)
+    this.recordSignal(record, sig)
     if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-      this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL });
+      this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL })
   }
   /** Observe a request already published by the owner or guest. Never redeliver a
    * catchable interrupt the guest may have consumed before this host notification arrived.
    */
   observeSignal(pid: number, signal: number, onRevocationFailure?: (error: unknown) => void): void {
-    checkedSignalNumber(signal);
-    const record = this.table.require(pid);
+    checkedSignalNumber(signal)
+    const record = this.table.require(pid)
     if (!record.result && !record.revoked) {
-      const requested = controlLoad(record.requestedSignal, 0);
-      if (requested === Signal.SIGKILL) this.recordKill(record);
-      else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
+      const requested = controlLoad(record.requestedSignal, 0)
+      if (requested === Signal.SIGKILL) this.recordKill(record)
+      else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested
       if (record.signal === Signal.SIGKILL || readOutcome(record.outcome))
-        this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL });
+        this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL })
     }
     if (record.revocationFailure && onRevocationFailure)
-      onRevocationFailure(record.revocationFailure.error);
+      onRevocationFailure(record.revocationFailure.error)
   }
   private recordKill(record: ProcessRecord): void {
-    this.recordSignal(record, Signal.SIGKILL);
+    this.recordSignal(record, Signal.SIGKILL)
   }
   private recordSignal(
     record: ProcessRecord,
     signal: number,
     localSignal = this.retirement.isLocalSignalScope(record),
   ): void {
-    recordSupervisorSignal(record, signal, localSignal);
+    recordSupervisorSignal(record, signal, localSignal)
   }
   /** Explicit guest default action. A random trap after a handled signal is not a signal exit. */
   defaultSignal(pid: number, signal?: number): void {
-    const record = this.table.get(pid);
-    if (!record || record.result || record.revoked) return;
+    const record = this.table.get(pid)
+    if (!record || record.result || record.revoked) return
     const winner = claimSupervisorDefaultSignal(
       record,
       signal,
       this.retirement.isLocalSignalScope(record),
-    );
-    if (winner) this.retirement.finish(pid, winner);
+    )
+    if (winner) this.retirement.finish(pid, winner)
   }
   killJob(jobId: number, signal: number): void {
-    const sig = checkedKillSignal(signal);
-    const job = this.table.job(jobId);
-    if (!job) throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
+    const sig = checkedKillSignal(signal)
+    const job = this.table.job(jobId)
+    if (!job) throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`)
     if (sig === 0) {
       if (!isLiveDirectoryJob(this.table, jobId))
-        throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
-      return;
+        throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`)
+      return
     }
     // New background jobs are independent, even when their parent belongs to this job.
-    const targets = Array.from(job.members, (pid) => this.table.require(pid));
+    const targets = Array.from(job.members, (pid) => this.table.require(pid))
     const directoryBacked =
-      job.shared || targets.some((record) => record.outcome instanceof OutcomeCell);
+      job.shared || targets.some((record) => record.outcome instanceof OutcomeCell)
     if (!this.disposed && directoryBacked && this.options.deliverJobSignal)
-      return this.options.deliverJobSignal(jobId, sig);
-    for (const record of targets) this.recordJobTarget(record, sig);
-    for (const record of targets) this.finishJobTarget(record);
+      return this.options.deliverJobSignal(jobId, sig)
+    for (const record of targets) this.recordJobTarget(record, sig)
+    for (const record of targets) this.finishJobTarget(record)
   }
   private recordJobTarget(record: ProcessRecord, signal: number): void {
     try {
-      this.recordSignal(record, signal, false);
+      this.recordSignal(record, signal, false)
     } catch (error) {
-      if (!isMissingRecordError(error)) throw error;
+      if (!isMissingRecordError(error)) throw error
     }
   }
   private finishJobTarget(record: ProcessRecord): void {
@@ -1294,47 +1288,47 @@ export class ProcessSupervisor {
         this.retirement.finish(record.pid, {
           kind: ProcessExitKind.SIGNALED,
           code: Signal.SIGKILL,
-        });
+        })
       }
     } catch (error) {
-      if (!isMissingRecordError(error)) throw error;
+      if (!isMissingRecordError(error)) throw error
     }
   }
   /** Observation for readiness polling; only wait/reap consumes a child. */
   childExited(parentPid: number, pid: number): boolean {
-    return this.child(parentPid, pid).result !== null;
+    return this.child(parentPid, pid).result !== null
   }
   childStopped(parentPid: number, pid: number): boolean {
-    return hasWaitStopEvent(this.child(parentPid, pid).outcome);
+    return hasWaitStopEvent(this.child(parentPid, pid).outcome)
   }
   childContinued(parentPid: number, pid: number): boolean {
-    return hasWaitContEvent(this.child(parentPid, pid).outcome);
+    return hasWaitContEvent(this.child(parentPid, pid).outcome)
   }
   releaseStartStatus(parentPid: number, _pid: number): number {
-    this.table.require(parentPid);
-    return 0;
+    this.table.require(parentPid)
+    return 0
   }
   registerWaitWake(parentPid: number, wake: Int32Array): () => void {
-    this.table.require(parentPid);
+    this.table.require(parentPid)
     return this.onChildExit((event) => {
-      if (event.parentPid !== parentPid) return;
-      Atomics.add(wake, 0, 1);
-      Atomics.notify(wake, 0);
-    });
+      if (event.parentPid !== parentPid) return
+      Atomics.add(wake, 0, 1)
+      Atomics.notify(wake, 0)
+    })
   }
   waitid(parentPid: number, idtype: number, id: number, options: number): WaitIdResult | null {
-    const parent = this.table.require(parentPid);
+    const parent = this.table.require(parentPid)
     return waitIdSupervisor(
       {
         records: Array.from(this.table.values()),
         parentRecord: parent,
         checkChildAccess: (pid) => {
           try {
-            this.checkChildAccess(pid, false);
-            return true;
+            this.checkChildAccess(pid, false)
+            return true
           } catch (error) {
-            if (error instanceof ProcessError && error.errno === ProcessErrno.CHILD) return false;
-            throw error;
+            if (error instanceof ProcessError && error.errno === ProcessErrno.CHILD) return false
+            throw error
           }
         },
         reap: (pid) => this.reap(parentPid, pid),
@@ -1343,110 +1337,110 @@ export class ProcessSupervisor {
       idtype,
       id,
       options,
-    );
+    )
   }
-  wait(parentPid: number, pid: number): ProcessExit | null;
-  wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
+  wait(parentPid: number, pid: number): ProcessExit | null
+  wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null
   wait(parentPid: number, pid: number, flags = 0): ProcessWaitResult | null {
-    const checked = checkedWaitFlags(flags);
-    const record = this.child(parentPid, pid);
-    if (record.result) return this.reap(parentPid, pid);
-    if (checked !== 0) return claimWaitEvent(record.outcome, checked);
-    return null;
+    const checked = checkedWaitFlags(flags)
+    const record = this.child(parentPid, pid)
+    if (record.result) return this.reap(parentPid, pid)
+    if (checked !== 0) return claimWaitEvent(record.outcome, checked)
+    return null
   }
   /** Returns and reaps a completed job, retaining the leader's typed outcome even if it was reaped separately. */
   waitJob(parentPid: number, jobId: number): ProcessExit | null {
-    const job = this.requireWaitJob(parentPid, jobId);
-    if (!this.jobIsEmpty(job)) return null;
-    return this.reapJob(parentPid, jobId);
+    const job = this.requireWaitJob(parentPid, jobId)
+    if (!this.jobIsEmpty(job)) return null
+    return this.reapJob(parentPid, jobId)
   }
   reapJob(parentPid: number, jobId: number): ProcessExit {
-    const job = this.requireWaitJob(parentPid, jobId);
+    const job = this.requireWaitJob(parentPid, jobId)
     if (!this.jobIsEmpty(job))
-      throw new ProcessError(ProcessErrno.AGAIN, "job has not become empty");
-    const result = job.leaderResult;
-    if (!result) throw new ProcessError(ProcessErrno.CHILD, "job leader has no final outcome");
+      throw new ProcessError(ProcessErrno.AGAIN, "job has not become empty")
+    const result = job.leaderResult
+    if (!result) throw new ProcessError(ProcessErrno.CHILD, "job leader has no final outcome")
     for (const claim of this.jobReapClaims) {
       if (!claim(jobId))
-        throw new ProcessError(ProcessErrno.CHILD, "job was already reaped by another observer");
+        throw new ProcessError(ProcessErrno.CHILD, "job was already reaped by another observer")
     }
-    this.retireJobMetadata(jobId);
-    return result;
+    this.retireJobMetadata(jobId)
+    return result
   }
   /** The shared consuming claim is authoritative even when its worker never posts a receipt. */
   reconcileCollectedJob(jobId: number): void {
-    const job = this.table.job(jobId);
+    const job = this.table.job(jobId)
     if (job && job.pendingMembers === 0 && this.table.jobClaimed(jobId))
-      this.retireJobMetadata(jobId);
+      this.retireJobMetadata(jobId)
   }
   private retireJobMetadata(jobId: number): void {
-    const job = this.table.job(jobId);
+    const job = this.table.job(jobId)
     for (const record of Array.from(this.table.values()))
-      if (record.job === jobId) this.table.remove(record.pid);
-    this.table.removeJob(jobId);
-    for (const listener of Array.from(this.jobReapListeners)) this.safely(() => listener(jobId));
-    this.retirement.collectJob(jobId, job);
+      if (record.job === jobId) this.table.remove(record.pid)
+    this.table.removeJob(jobId)
+    for (const listener of Array.from(this.jobReapListeners)) this.safely(() => listener(jobId))
+    this.retirement.collectJob(jobId, job)
   }
   waitForExit(parentPid: number, pid: number): Promise<ProcessExit> {
-    const record = this.child(parentPid, pid);
-    if (record.result) return Promise.resolve(record.result);
-    return new Promise((resolve) => record.waiters.add(resolve));
+    const record = this.child(parentPid, pid)
+    if (record.result) return Promise.resolve(record.result)
+    return new Promise((resolve) => record.waiters.add(resolve))
   }
   reap(parentPid: number, pid: number): ProcessExit {
-    const record = this.child(parentPid, pid);
-    if (!record.result) throw new ProcessError(ProcessErrno.AGAIN, "child has not exited");
-    this.checkChildAccess(pid, true);
-    this.table.remove(pid);
-    return record.result;
+    const record = this.child(parentPid, pid)
+    if (!record.result) throw new ProcessError(ProcessErrno.AGAIN, "child has not exited")
+    this.checkChildAccess(pid, true)
+    this.table.remove(pid)
+    return record.result
   }
   private child(parentPid: number, pid: number): ProcessRecord {
-    const record = this.table.get(pid);
+    const record = this.table.get(pid)
     if (!record || record.parentPid !== parentPid)
-      throw new ProcessError(ProcessErrno.CHILD, `process ${pid} is not a child of ${parentPid}`);
-    this.checkChildAccess(pid, false);
-    return record;
+      throw new ProcessError(ProcessErrno.CHILD, `process ${pid} is not a child of ${parentPid}`)
+    this.checkChildAccess(pid, false)
+    return record
   }
   private checkChildAccess(pid: number, consume: boolean): void {
     for (const check of this.childAccess) {
-      if (check(pid, consume)) continue;
-      this.table.remove(pid);
-      throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
+      if (check(pid, consume)) continue
+      this.table.remove(pid)
+      throw new ProcessError(ProcessErrno.CHILD, "child was already collected")
     }
   }
   onChildExit(listener: (event: ChildExitEvent) => void): () => void {
-    return this.retirement.onChildExit(listener);
+    return this.retirement.onChildExit(listener)
   }
   onProcessQuiescent(listener: (event: ChildExitEvent) => void | Promise<void>): () => void {
-    return this.retirement.onProcessQuiescent(listener);
+    return this.retirement.onProcessQuiescent(listener)
   }
   /** Require `dependency` to fulfill before `pid`'s exit publishes to any observer. */
   registerProcessQuiescence(pid: number, dependency: Promise<void>): void {
-    this.retirement.registerProcessQuiescence(pid, dependency);
+    this.retirement.registerProcessQuiescence(pid, dependency)
   }
   registerRevocation(pid: number, hook: () => void): () => void {
-    const record = this.table.get(pid);
-    if (!record || record.revoked) this.safely(hook);
-    else record.revocations.add(hook);
+    const record = this.table.get(pid)
+    if (!record || record.revoked) this.safely(hook)
+    else record.revocations.add(hook)
     return () => {
-      record?.revocations.delete(hook);
-    };
+      record?.revocations.delete(hook)
+    }
   }
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.retirement.cancelStartupDrains();
+    if (this.disposed) return
+    this.disposed = true
+    this.retirement.cancelStartupDrains()
     disposeSupervisorTable(
       this.table,
       (record) => this.recordKill(record),
       (pid) =>
         this.retirement.finish(pid, { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL }),
       (error) => this.report(error),
-    );
-    this.retirement.clearLogicalListeners();
-    this.jobReadiness.clear();
-    this.jobReapListeners.clear();
-    this.jobReapClaims.clear();
-    this.childAccess.clear();
+    )
+    this.retirement.clearLogicalListeners()
+    this.jobReadiness.clear()
+    this.jobReapListeners.clear()
+    this.jobReapClaims.clear()
+    this.childAccess.clear()
   }
   private disposeDescriptors(
     descriptors: DescriptorTable,
@@ -1455,23 +1449,23 @@ export class ProcessSupervisor {
     // dispose drains every entry before reporting release errors. These errors are diagnostics,
     // not transient work: report once and continue to the explicit host quiescence fence.
     try {
-      descriptors.dispose();
+      descriptors.dispose()
     } catch (error) {
-      if (onError) onError(error);
-      else this.report(error);
+      if (onError) onError(error)
+      else this.report(error)
     }
   }
   private safely(operation: () => void, onError?: (error: unknown) => void): void {
     try {
-      operation();
+      operation()
     } catch (error) {
-      onError?.(error);
-      this.report(error);
+      onError?.(error)
+      this.report(error)
     }
   }
   private report(error: unknown): void {
     try {
-      this.options.onError?.(error);
+      this.options.onError?.(error)
     } catch {
       /* diagnostics must not break teardown */
     }

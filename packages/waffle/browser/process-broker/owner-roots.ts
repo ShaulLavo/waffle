@@ -1,134 +1,134 @@
-import { bytes } from "../../memory/reservations.js";
-import { controlLoad } from "../../proc/control.js";
+import { bytes } from "../../memory/reservations.js"
+import { controlLoad } from "../../proc/control.js"
 import {
   armedDirectoryStampUnits,
   findDirectoryProcess,
   releaseDirectoryStampUnit,
   type DirectoryHandle,
   type DirectoryStampUnit,
-} from "../../proc/directory.js";
-import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
-import type { NetworkEgress } from "../net/outbound.js";
-import type { SocketLaneManager } from "./socket-lanes.js";
-import type { ForkPrecommitCache } from "./fork-precommit.js";
-import type { TtyTransferRecord } from "../../proc/tty/controller.js";
+} from "../../proc/directory.js"
+import type { PipeNoticeDisposition } from "../../proc/owner/service.js"
+import type { NetworkEgress } from "../net/outbound.js"
+import type { SocketLaneManager } from "./socket-lanes.js"
+import type { ForkPrecommitCache } from "./fork-precommit.js"
+import type { TtyTransferRecord } from "../../proc/tty/controller.js"
 import type {
   PipeEndpointHandle,
   PipePublicationRegistry,
   PipeReservation,
   PipeSharedHandle,
-} from "../../proc/pipes.js";
+} from "../../proc/pipes.js"
 import {
   ProcessErrno,
   ProcessError,
   type ProcessExit,
   type SpawnRequest,
-} from "../../proc/types.js";
-import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
-import type { SpawnReceipt } from "../../proc/worker-broker.js";
+} from "../../proc/types.js"
+import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js"
+import type { SpawnReceipt } from "../../proc/worker-broker.js"
 import {
   ownerAttachmentPort,
   workerProcessDirectoryId,
   workerProcessState,
   type WorkerProcessTransport,
-} from "../../proc/worker-client.js";
-import type { OwnerRequestArea } from "../../proc/owner/lane.js";
-import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js";
-import type { ThreadParkHold } from "./thread-park.js";
-import { filesystemIdentity } from "./descriptor-transport.js";
+} from "../../proc/worker-client.js"
+import type { OwnerRequestArea } from "../../proc/owner/lane.js"
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
+import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js"
+import type { ThreadParkHold } from "./thread-park.js"
+import { filesystemIdentity } from "./descriptor-transport.js"
 import {
   ImageHolder,
   ProcessOwnerHost,
   type OwnerSignalNotice,
   type OwnerSignalResult,
   type ProcessOwnerChannel,
-} from "./process-owner.js";
-import { SpawnReceipts } from "./spawn-receipts.js";
-import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js";
-import type { SpawnAttachment } from "../../proc/owner/attachment.js";
+} from "./process-owner.js"
+import { SpawnReceipts } from "./spawn-receipts.js"
+import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js"
+import type { SpawnAttachment } from "../../proc/owner/attachment.js"
 
 /** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
-type HostOwnerChannel = ProcessOwnerChannel;
+type HostOwnerChannel = ProcessOwnerChannel
 /** A command root's host spawn, published on its image's owner channel. */
-export type HostSpawn = (owner: HostOwnerChannel) => Promise<number>;
+export type HostSpawn = (owner: HostOwnerChannel) => Promise<number>
 
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
-  readonly options: BrowserProcessBrokerOptions;
+  readonly options: BrowserProcessBrokerOptions
   /** Proves the owner Worker's exit through these locks instead of the host's own. */
-  readonly ownerLocks?: LockManager;
-  suspended(): boolean;
+  readonly ownerLocks?: LockManager
+  suspended(): boolean
   /** True once the page registered `pid`. */
-  registered(pid: number): boolean;
+  registered(pid: number): boolean
   /** The outbound record of the accepted image `sourceImage`; none when the page has no such image. */
-  sourceEgress(sourceImage: number): NetworkEgress | undefined;
+  sourceEgress(sourceImage: number): NetworkEgress | undefined
   /** A registered child takes the record its spawn captured. */
-  holdEgress(pid: number, record: NetworkEgress | undefined): void;
+  holdEgress(pid: number, record: NetworkEgress | undefined): void
   /** The owner settled the image `imageKey`; its spawn-source record goes. */
-  releaseEgress(imageKey: number): void;
-  executableName(parentPid: number, executable: string): string;
+  releaseEgress(imageKey: number): void
+  executableName(parentPid: number, executable: string): string
   /** The page's canonical pipe attach point, under the root `rootPid`. */
-  attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean };
+  attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean }
   /** A synthetic file's offset cell a guest of root `rootPid` posted for the kernel to relay. */
-  postCursor(rootPid: number, cursorId: unknown, cell: unknown): void;
+  postCursor(rootPid: number, cursorId: unknown, cell: unknown): void
   /** The kernel refused the slot cursor `cursorId` was posted for. */
-  withdrawCursor(cursorId: unknown): void;
+  withdrawCursor(cursorId: unknown): void
   /** An image of root `rootPid` had a counted notice dispatched, or its join released. */
-  attachmentsNoticed(rootPid: number): void;
+  attachmentsNoticed(rootPid: number): void
   /** The child's endpoint for an owner reservation; `release` drops an unbound one. */
-  bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
-  releasePipe(reservation: PipeReservation): void;
+  bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle
+  releasePipe(reservation: PipeReservation): void
   /** The page's pipe registry of the served root `rootPid`. */
-  pipeRegistry(rootPid: number): PipePublicationRegistry | undefined;
+  pipeRegistry(rootPid: number): PipePublicationRegistry | undefined
   /** The image's `settlePorts` step, by owner image key. */
-  settlePorts(key: number): void;
+  settlePorts(key: number): void
   /** Precommit `FORK_EXEC` target cache owned by the broker. */
-  readonly forkPrecommit?: ForkPrecommitCache;
+  readonly forkPrecommit?: ForkPrecommitCache
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
-  rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>;
+  rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void>
   /** Allocate/stage/forget per-Worker 4-byte park holds across pre-attached spawned VFS lanes. */
-  allocateThreadPark?(pid: number): ThreadParkHold;
-  stageThreadPark?(laneId: number, hold: ThreadParkHold): void;
-  forgetStagedThreadPark?(laneId: number): void;
+  allocateThreadPark?(pid: number): ThreadParkHold
+  stageThreadPark?(laneId: number, hold: ThreadParkHold): void
+  forgetStagedThreadPark?(laneId: number): void
   /** See `SpawnReceiptsHost.handedOut`. */
-  handedOut(transport: WorkerProcessTransport): boolean;
+  handedOut(transport: WorkerProcessTransport): boolean
   /** Page-side 16-byte lifetime SAB allocation & charge tracking. */
-  allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer;
-  releaseLifetime(lifetime: SharedArrayBuffer): void;
-  discard(token: unknown): void;
+  allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer
+  releaseLifetime(lifetime: SharedArrayBuffer): void
+  discard(token: unknown): void
   /** Retire owner-side process state (pipe registry enrollment and TTY mapping) for a refused spawn. */
-  collectProcess(pid: number, directory: string): void;
+  collectProcess(pid: number, directory: string): void
   admitPresetOutcome(
     handle: DirectoryHandle,
     outcome: ProcessExit,
     stamp: DirectoryStampUnit,
     untrack: () => void,
     open: () => boolean,
-  ): Promise<void>;
-  retryGroupSeals(): void;
-  unendedGroups(): number;
+  ): Promise<void>
+  retryGroupSeals(): void
+  unendedGroups(): number
   admit(
     transport: WorkerProcessTransport,
     request: SpawnRequest,
     receipt: SpawnReceipt,
-  ): Promise<void>;
+  ): Promise<void>
   /** Reconcile host revocation and observation after an owner-delivered signal. */
   signalNotice(
     directoryId: string | undefined,
     pids: readonly number[],
     fatalPids: readonly number[],
     signal: number,
-  ): void;
+  ): void
   /** Transport for `pid`, if admitted. */
-  transportFor(pid: number): WorkerProcessTransport | undefined;
+  transportFor(pid: number): WorkerProcessTransport | undefined
   /** Revoke host resources and wake waiters for a fatally signaled process. */
-  revokeFatal(pid: number, directoryId: string): void;
+  revokeFatal(pid: number, directoryId: string): void
   /** Broker socket-lane manager for Phase 1 fork fence/resume synchronization (I7). */
-  socketLanes?(): Pick<SocketLaneManager, "fenceForkContext" | "resumeForkContext">;
-  report(error: unknown): void;
+  socketLanes?(): Pick<SocketLaneManager, "fenceForkContext" | "resumeForkContext">
+  report(error: unknown): void
   /** Tear the process layer down completely, as runtime disposal does. */
-  dispose(): Promise<void>;
+  dispose(): Promise<void>
 }
 
 /**
@@ -136,50 +136,50 @@ export interface OwnerRootsHost {
  * payloads, and the adopted roots and root images it serves.
  */
 export class OwnerRoots {
-  readonly host: ProcessOwnerHost;
-  readonly receipts: SpawnReceipts;
+  readonly host: ProcessOwnerHost
+  readonly receipts: SpawnReceipts
   /** Adopted roots the process owner serves, by root pid. */
   private readonly roots = new Map<
     number,
     {
-      readonly key: number;
-      readonly template: FilesystemIdentity;
-      readonly transport: WorkerProcessTransport;
+      readonly key: number
+      readonly template: FilesystemIdentity
+      readonly transport: WorkerProcessTransport
     }
-  >();
-  private readonly rootKeyToPid = new Map<number, number>();
-  private readonly templates = new Map<number, FilesystemIdentity>();
+  >()
+  private readonly rootKeyToPid = new Map<number, number>()
+  private readonly templates = new Map<number, FilesystemIdentity>()
   /** Roots awaiting an enrollment and unreceived-witness sweep after owner stop + lane fence. */
   private readonly pendingSweeps = new Map<
     number,
     {
-      readonly registry: PipePublicationRegistry | undefined;
-      readonly transport: WorkerProcessTransport;
-      readonly received: ReadonlySet<number>;
+      readonly registry: PipePublicationRegistry | undefined
+      readonly transport: WorkerProcessTransport
+      readonly received: ReadonlySet<number>
     }
-  >();
-  private readonly sweptRoots = new Set<number>();
-  private fenceReported = false;
+  >()
+  private readonly sweptRoots = new Set<number>()
+  private fenceReported = false
   /** Runtime-root and command-root images, registered once per root. */
   /**
    * Request areas charged when a root was admitted, by root pid, until its image is registered
    * on them or the root is released.
    */
-  private readonly areas = new Map<number, OwnerRequestArea>();
+  private readonly areas = new Map<number, OwnerRequestArea>()
   private readonly images = new Map<
     number,
     { readonly key: number; readonly channel: ProcessOwnerChannel }
-  >();
+  >()
   /** Owner-minted TTY transfer holds mapped to their root key until released or root retires. */
-  private readonly ttyTransferRoots = new Map<number, number>();
-  private failure?: unknown;
-  private disposal?: Promise<void>;
-  private disposalFenced = false;
+  private readonly ttyTransferRoots = new Map<number, number>()
+  private failure?: unknown
+  private disposal?: Promise<void>
+  private disposalFenced = false
   /** Settles with the fault once the process layer it tore down has stopped. */
-  private readonly faultTeardown = Promise.withResolvers<unknown>();
+  private readonly faultTeardown = Promise.withResolvers<unknown>()
 
   constructor(private readonly broker: OwnerRootsHost) {
-    const { options } = broker;
+    const { options } = broker
     this.receipts = new SpawnReceipts({
       filesystem: options.filesystem,
       template: (root) => this.templates.get(root),
@@ -203,8 +203,8 @@ export class OwnerRoots {
       releasePipe: (reservation) => broker.releasePipe(reservation),
       trackTtyTransfers: (root, ids) => this.trackTtyTransfers(root, ids),
       releaseTtyTransfer: (root, transferId) => {
-        this.host.releaseTtyTransfer(root, transferId);
-        this.ttyTransferRoots.delete(transferId);
+        this.host.releaseTtyTransfer(root, transferId)
+        this.ttyTransferRoots.delete(transferId)
       },
       rollback: (pid, staged) => broker.rollbackSpawn(pid, staged),
       ...(broker.allocateThreadPark
@@ -225,8 +225,8 @@ export class OwnerRoots {
       evictPreparedReservation: (sourceImage, reservationPid) =>
         broker.forkPrecommit?.evictReservation(sourceImage, reservationPid),
       report: (error) => broker.report(error),
-    });
-    const filesystem = options.filesystem;
+    })
+    const filesystem = options.filesystem
     this.host = new ProcessOwnerHost({
       ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
       ...(broker.ownerLocks ? { lifetimeLocks: broker.ownerLocks } : {}),
@@ -254,12 +254,12 @@ export class OwnerRoots {
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       kernelStopped: () => {
-        this.sweepPending();
-        broker.retryGroupSeals();
+        this.sweepPending()
+        broker.retryGroupSeals()
       },
       ownerStopped: () => {
-        this.sweepPending();
-        broker.retryGroupSeals();
+        this.sweepPending()
+        broker.retryGroupSeals()
       },
       launch: (payload) => this.receipts.receive(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
@@ -280,26 +280,26 @@ export class OwnerRoots {
       onRefused: (key, id) => broker.forkPrecommit?.evictOnRequest(key, id),
       onForkDisposed: (key, pid) => broker.forkPrecommit?.evictReservation(key, pid),
       onImageSettled: (key) => {
-        broker.forkPrecommit?.evictImage(key);
-        broker.releaseEgress(key);
+        broker.forkPrecommit?.evictImage(key)
+        broker.releaseEgress(key)
       },
       report: (error) => broker.report(error),
       fault: (error) => this.enterFault(error),
-    });
+    })
   }
 
   /** The owner's key for the adopted root `rootPid`, if the owner serves it. */
   rootKey(rootPid: number): number | undefined {
-    return this.roots.get(rootPid)?.key;
+    return this.roots.get(rootPid)?.key
   }
 
   /** The owner's image key for a root image `pid`, if registered. */
   imageKey(pid: number): number | undefined {
-    return this.images.get(pid)?.key;
+    return this.images.get(pid)?.key
   }
 
   trackTtyTransfers(rootKey: number, transferIds: readonly number[]): void {
-    for (const id of transferIds) this.ttyTransferRoots.set(id, rootKey);
+    for (const id of transferIds) this.ttyTransferRoots.set(id, rootKey)
   }
 
   async retainTtyTransfer(
@@ -307,18 +307,18 @@ export class OwnerRoots {
     imageKey: number,
     endpointId: number,
   ): Promise<TtyTransferRecord> {
-    const root = this.roots.get(rootPid);
-    if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
-    const transfer = await this.host.retainTtyTransfer(root.key, imageKey, endpointId);
-    this.ttyTransferRoots.set(transfer.transferId, root.key);
-    return transfer;
+    const root = this.roots.get(rootPid)
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired")
+    const transfer = await this.host.retainTtyTransfer(root.key, imageKey, endpointId)
+    this.ttyTransferRoots.set(transfer.transferId, root.key)
+    return transfer
   }
 
   releaseTtyTransfer(transferId: number): void {
-    const rootKey = this.ttyTransferRoots.get(transferId);
-    if (rootKey === undefined) return;
-    this.ttyTransferRoots.delete(transferId);
-    this.host.releaseTtyTransfer(rootKey, transferId);
+    const rootKey = this.ttyTransferRoots.get(transferId)
+    if (rootKey === undefined) return
+    this.ttyTransferRoots.delete(transferId)
+    this.host.releaseTtyTransfer(rootKey, transferId)
   }
 
   private notifyNoWorkerMemberStop(
@@ -326,8 +326,8 @@ export class OwnerRoots {
     logicalPid: number,
     state: NonNullable<ReturnType<typeof findDirectoryProcess>>,
   ): void {
-    const generation = Math.abs(controlLoad(state.imageAdmission, 0));
-    if (generation > 0) this.host.notifyMemberStopped(rootKey, logicalPid, state.pid, generation);
+    const generation = Math.abs(controlLoad(state.imageAdmission, 0))
+    if (generation > 0) this.host.notifyMemberStopped(rootKey, logicalPid, state.pid, generation)
   }
 
   notifyProcessExit(
@@ -336,79 +336,79 @@ export class OwnerRoots {
     rootTransport: WorkerProcessTransport,
     hasLaunchedWorker = false,
   ): void {
-    const root = this.roots.get(rootPid);
-    if (!root) return;
+    const root = this.roots.get(rootPid)
+    if (!root) return
     try {
-      const state = findDirectoryProcess(rootTransport, pid);
-      if (!state) return;
-      const logicalPid = state.processIdentity.pid;
+      const state = findDirectoryProcess(rootTransport, pid)
+      if (!state) return
+      const logicalPid = state.processIdentity.pid
       if (!hasLaunchedWorker && state.parentPid !== 0) {
-        this.notifyNoWorkerMemberStop(root.key, logicalPid, state);
+        this.notifyNoWorkerMemberStop(root.key, logicalPid, state)
       }
-      if (state.processKind === "thread") return;
-      const sid = controlLoad(state.membership, 1);
-      if (sid === logicalPid) this.host.notifyTtySessionLeaderExit(root.key, logicalPid);
-      this.host.notifyTtyProcessExit(root.key, logicalPid);
+      if (state.processKind === "thread") return
+      const sid = controlLoad(state.membership, 1)
+      if (sid === logicalPid) this.host.notifyTtySessionLeaderExit(root.key, logicalPid)
+      this.host.notifyTtyProcessExit(root.key, logicalPid)
     } catch {
       /* Already collected or owner retired. */
     }
   }
 
   async commitExec(pid: number, generation: number): Promise<number> {
-    const transport = this.broker.transportFor(pid);
-    if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone");
-    const root = this.roots.get(workerProcessState(transport).rootPid);
-    if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
-    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation);
-    if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport));
-    return fatal;
+    const transport = this.broker.transportFor(pid)
+    if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone")
+    const root = this.roots.get(workerProcessState(transport).rootPid)
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired")
+    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation)
+    if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport))
+    return fatal
   }
 
   signalPid(rootPid: number, pid: number, signal: number): Promise<OwnerSignalResult> {
-    const root = this.roots.get(rootPid);
+    const root = this.roots.get(rootPid)
     if (!root)
-      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
-    return this.host.signalPid(root.key, pid, signal);
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"))
+    return this.host.signalPid(root.key, pid, signal)
   }
 
   signalJob(rootPid: number, job: number, signal: number): Promise<OwnerSignalResult> {
-    const root = this.roots.get(rootPid);
+    const root = this.roots.get(rootPid)
     if (!root)
-      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"));
-    return this.host.signalJob(root.key, job, signal);
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process owner root is retired"))
+    return this.host.signalJob(root.key, job, signal)
   }
 
   private handleSignalNotice(notice: OwnerSignalNotice): void {
-    const rootPid = this.rootKeyToPid.get(notice.root);
+    const rootPid = this.rootKeyToPid.get(notice.root)
     if (rootPid === undefined) {
       if (notice.fatalPids.length > 0)
-        throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
-      return;
+        throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired")
+      return
     }
-    const root = this.roots.get(rootPid);
+    const root = this.roots.get(rootPid)
     this.broker.signalNotice(
       root ? workerProcessDirectoryId(root.transport) : undefined,
       notice.pids,
       notice.fatalPids,
       notice.signal,
-    );
+    )
   }
 
   /** A canonical attach under a root the owner serves reaches that root's directory. */
   pipeRegistered(rootPid: number, pipe: PipeSharedHandle): void {
-    const root = this.rootKey(rootPid);
-    if (root !== undefined) this.host.pipeRegistered(root, pipe);
+    const root = this.rootKey(rootPid)
+    if (root !== undefined) this.host.pipeRegistered(root, pipe)
   }
 
   pipeRetired(rootPid: number, id: string): void {
-    const root = this.rootKey(rootPid);
-    if (root !== undefined) this.host.pipeRetired(root, id);
+    const root = this.rootKey(rootPid)
+    if (root !== undefined) this.host.pipeRetired(root, id)
   }
 
   private attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition {
     return this.broker.attachPipe(handle as PipeEndpointHandle, rootPid).closed
       ? "closed"
-      : "accepted";
+      : "accepted"
   }
 
   /**
@@ -420,14 +420,14 @@ export class OwnerRoots {
       payload.sourceImage,
       payload.id,
       payload.attachment,
-    );
-    this.host.retainAttachmentBacking(payload.transport, attachment);
-    return attachment;
+    )
+    this.host.retainAttachmentBacking(payload.transport, attachment)
+    return attachment
   }
 
   retryStop(): void {
-    this.host.retryStop();
-    this.sweepPending();
+    this.host.retryStop()
+    this.sweepPending()
   }
 
   /**
@@ -436,32 +436,32 @@ export class OwnerRoots {
    * stop so a later successful retry still sweeps them.
    */
   async fenceAndSweep(): Promise<void> {
-    this.capturePendingSweeps();
+    this.capturePendingSweeps()
     try {
-      await this.host.fenceAuthorityLane();
+      await this.host.fenceAuthorityLane()
     } catch (fenceError) {
       if (!this.fenceReported) {
-        this.fenceReported = true;
-        this.broker.report(fenceError);
+        this.fenceReported = true
+        this.broker.report(fenceError)
       }
     }
-    this.sweepPending();
+    this.sweepPending()
   }
 
   dispose(teardown: () => Promise<void>): Promise<void> {
-    if (this.disposal) return this.disposal;
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    this.disposal = promise;
+    if (this.disposal) return this.disposal
+    const { promise, resolve, reject } = Promise.withResolvers<void>()
+    this.disposal = promise
     const fail = (error: unknown) => {
-      if (this.host.stopFailure) this.disposal = undefined;
-      reject(error);
-    };
-    const earlierFailure = this.host.stopFailure;
-    const pending = teardown();
+      if (this.host.stopFailure) this.disposal = undefined
+      reject(error)
+    }
+    const earlierFailure = this.host.stopFailure
+    const pending = teardown()
     // Suspension may already have retried an owner that faulted before disposal.
-    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.retryStop();
-    void pending.then(() => this.finishDisposal(resolve, fail), fail);
-    return promise;
+    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.retryStop()
+    void pending.then(() => this.finishDisposal(resolve, fail), fail)
+    return promise
   }
 
   /**
@@ -469,34 +469,34 @@ export class OwnerRoots {
    * owner Worker exit and the kernel fence are proven.
    */
   get provenClosed(): boolean {
-    return this.disposalFenced && this.host.ownerStopped && this.host.kernelFenced;
+    return this.disposalFenced && this.host.ownerStopped && this.host.kernelFenced
   }
 
   private async finishDisposal(resolve: () => void, fail: (error: unknown) => void): Promise<void> {
     try {
-      await this.fenceAndSweep();
-      this.disposalFenced = true;
-      this.broker.retryGroupSeals();
-      const failure = this.host.stopFailure;
+      await this.fenceAndSweep()
+      this.disposalFenced = true
+      this.broker.retryGroupSeals()
+      const failure = this.host.stopFailure
       if (failure) {
-        this.releaseAll();
-        fail(new AggregateError([failure.error], "Process broker cleanup failed"));
-        return;
+        this.releaseAll()
+        fail(new AggregateError([failure.error], "Process broker cleanup failed"))
+        return
       }
       if (this.broker.unendedGroups() > 0 && !this.host.ownerStopped) {
-        await this.host.ownerExitProof;
-        this.sweepPending();
-        this.broker.retryGroupSeals();
+        await this.host.ownerExitProof
+        this.sweepPending()
+        this.broker.retryGroupSeals()
       }
-      this.releaseAll();
+      this.releaseAll()
       if (this.broker.unendedGroups() > 0 && this.host.kernelFenced) {
-        fail(new Error("Memory groups remain unended after process owner exit"));
-        return;
+        fail(new Error("Memory groups remain unended after process owner exit"))
+        return
       }
-      resolve();
+      resolve()
     } catch (error) {
-      this.releaseAll();
-      fail(error);
+      this.releaseAll()
+      fail(error)
     }
   }
 
@@ -506,40 +506,40 @@ export class OwnerRoots {
    * failed install returns the area.
    */
   async reserveArea(pid: number, install: () => Promise<void> | void): Promise<void> {
-    if (this.areas.has(pid)) throw new Error(`Process ${pid} already has a controller`);
-    this.areas.set(pid, this.host.allocateArea());
+    if (this.areas.has(pid)) throw new Error(`Process ${pid} already has a controller`)
+    this.areas.set(pid, this.host.allocateArea())
     try {
-      await install();
+      await install()
     } catch (error) {
-      this.dropArea(pid);
-      throw error;
+      this.dropArea(pid)
+      throw error
     }
   }
 
   /** Return an area no image was registered on. */
   dropArea(pid: number): void {
-    const area = this.areas.get(pid);
-    this.areas.delete(pid);
-    if (area) this.host.releaseArea(area);
+    const area = this.areas.get(pid)
+    this.areas.delete(pid)
+    if (area) this.host.releaseArea(area)
   }
 
   private takeArea(pid: number): OwnerRequestArea {
-    const area = this.areas.get(pid);
-    if (!area) throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
-    this.areas.delete(pid);
-    return area;
+    const area = this.areas.get(pid)
+    if (!area) throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root")
+    this.areas.delete(pid)
+    return area
   }
 
   registerRoot(transport: WorkerProcessTransport): void {
-    const template = filesystemIdentity(transport);
-    const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
+    const template = filesystemIdentity(transport)
+    const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } }
     if (data?.ttyTable?.buffer) {
-      this.broker.options.filesystem.setTtyTable?.(template.contextKey, data.ttyTable.buffer);
+      this.broker.options.filesystem.setTtyTable?.(template.contextKey, data.ttyTable.buffer)
     }
-    const key = this.host.registerRoot(transport, template);
-    this.roots.set(transport.pid, { key, template, transport });
-    this.rootKeyToPid.set(key, transport.pid);
-    this.templates.set(key, template);
+    const key = this.host.registerRoot(transport, template)
+    this.roots.set(transport.pid, { key, template, transport })
+    this.rootKeyToPid.set(key, transport.pid)
+    this.templates.set(key, template)
   }
 
   /**
@@ -547,30 +547,30 @@ export class OwnerRoots {
    * that lane with `commandSpawn`. It cannot fail on allocation.
    */
   registerCommandImage(transport: WorkerProcessTransport): void {
-    const root = this.roots.get(transport.pid)!;
-    const area = this.takeArea(transport.pid);
+    const root = this.roots.get(transport.pid)!
+    const area = this.takeArea(transport.pid)
     this.images.set(
       transport.pid,
       this.host.registerImage(root.key, transport, root.template, ImageHolder.COMMAND, area),
-    );
+    )
   }
 
   /** The owner channel of an adopted root's image, registered on first use. */
   channel(pid: number, transport: WorkerProcessTransport | undefined): ProcessOwnerChannel {
-    const existing = this.images.get(pid);
-    if (existing?.channel) return existing.channel;
-    const root = this.roots.get(pid);
+    const existing = this.images.get(pid)
+    if (existing?.channel) return existing.channel
+    const root = this.roots.get(pid)
     if (!root || !transport || existing)
-      throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root");
+      throw new ProcessError(ProcessErrno.SRCH, "process is not an adopted runtime root")
     const image = this.host.registerImage(
       root.key,
       transport,
       root.template,
       ImageHolder.EMBEDDER,
       this.takeArea(pid),
-    );
-    this.images.set(pid, image);
-    return image.channel;
+    )
+    this.images.set(pid, image)
+    return image.channel
   }
 
   /** A command root's own image channel; its pipe notices go on its attachment port. */
@@ -579,10 +579,10 @@ export class OwnerRoots {
    * since a lane publication can overtake any control message.
    */
   commandPipeNotice(pid: number): (handle: PipeEndpointHandle) => void {
-    const image = this.images.get(pid);
-    if (!image) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
-    const attachments = ownerAttachmentPort(image.channel);
-    return (handle) => attachments.postPipe(handle);
+    const image = this.images.get(pid)
+    if (!image) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted")
+    const attachments = ownerAttachmentPort(image.channel)
+    return (handle) => attachments.postPipe(handle)
   }
 
   /**
@@ -591,16 +591,16 @@ export class OwnerRoots {
    * or the image's retirement.
    */
   commandSpawn(pid: number, spawn: HostSpawn): Promise<number> {
-    const image = this.images.get(pid);
+    const image = this.images.get(pid)
     if (!image)
-      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
-    return this.host.hostSpawn(image.key, () => spawn(image.channel));
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"))
+    return this.host.hostSpawn(image.key, () => spawn(image.channel))
   }
 
   private requireRootKey(pid: number): number {
-    const root = this.roots.get(pid);
-    if (!root) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
-    return root.key;
+    const root = this.roots.get(pid)
+    if (!root) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted")
+    return root.key
   }
 
   hostTtyOpen(
@@ -608,11 +608,11 @@ export class OwnerRoots {
     cols: number,
     rows: number,
   ): Promise<{ readonly slot: number; readonly generation: number; readonly endpointId: number }> {
-    return this.host.hostTtyOpen(this.requireRootKey(pid), cols, rows);
+    return this.host.hostTtyOpen(this.requireRootKey(pid), cols, rows)
   }
 
   hostTtyWrite(pid: number, endpointId: number, bytes: Uint8Array): Promise<number> {
-    return this.host.hostTtyWrite(this.requireRootKey(pid), endpointId, bytes);
+    return this.host.hostTtyWrite(this.requireRootKey(pid), endpointId, bytes)
   }
 
   hostTtyRead(
@@ -620,25 +620,25 @@ export class OwnerRoots {
     endpointId: number,
     maxBytes: number,
   ): {
-    readonly id: number;
-    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>;
+    readonly id: number
+    readonly promise: Promise<{ readonly bytes: Uint8Array; readonly eof: boolean }>
   } {
-    return this.host.hostTtyRead(this.requireRootKey(pid), endpointId, maxBytes);
+    return this.host.hostTtyRead(this.requireRootKey(pid), endpointId, maxBytes)
   }
 
   hostTtyReadCancel(pid: number, id: number): void {
-    const root = this.roots.get(pid);
-    if (root) this.host.hostTtyReadCancel(root.key, id);
+    const root = this.roots.get(pid)
+    if (root) this.host.hostTtyReadCancel(root.key, id)
   }
 
   hostTtyResize(pid: number, endpointId: number, cols: number, rows: number): void {
-    const root = this.roots.get(pid);
-    if (root) this.host.hostTtyResize(root.key, endpointId, cols, rows);
+    const root = this.roots.get(pid)
+    if (root) this.host.hostTtyResize(root.key, endpointId, cols, rows)
   }
 
   hostTtyClose(pid: number, endpointId: number): void {
-    const root = this.roots.get(pid);
-    if (root) this.host.hostTtyClose(root.key, endpointId);
+    const root = this.roots.get(pid)
+    if (root) this.host.hostTtyClose(root.key, endpointId)
   }
 
   /**
@@ -650,13 +650,13 @@ export class OwnerRoots {
     handle: DirectoryHandle,
     retire = false,
   ): Promise<{ readonly pid: number; readonly job: number; readonly autoReaped: boolean }> | null {
-    if (this.failure !== undefined || this.disposal) return null;
-    const directoryId = workerProcessDirectoryId(handle);
+    if (this.failure !== undefined || this.disposal) return null
+    const directoryId = workerProcessDirectoryId(handle)
     for (const root of this.roots.values()) {
-      if (workerProcessDirectoryId(root.transport) !== directoryId) continue;
-      return this.host.confirmProcess(root.key, handle.slot, handle.pid, retire);
+      if (workerProcessDirectoryId(root.transport) !== directoryId) continue
+      return this.host.confirmProcess(root.key, handle.slot, handle.pid, retire)
     }
-    return null;
+    return null
   }
 
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
@@ -664,18 +664,18 @@ export class OwnerRoots {
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
     extra?: {
-      readonly parkLane?: SharedArrayBuffer;
-      readonly onAccepted?: () => void;
-      readonly onSettled?: (proven: boolean) => void;
+      readonly parkLane?: SharedArrayBuffer
+      readonly onAccepted?: () => void
+      readonly onSettled?: (proven: boolean) => void
     },
   ) {
-    const root = this.roots.get(workerProcessState(transport).rootPid);
-    if (!root || this.failure !== undefined) return undefined;
+    const root = this.roots.get(workerProcessState(transport).rootPid)
+    if (!root || this.failure !== undefined) return undefined
     const rootData = root.transport.data as {
-      readonly ttyTable?: { readonly buffer: SharedArrayBuffer };
-    };
+      readonly ttyTable?: { readonly buffer: SharedArrayBuffer }
+    }
     if (rootData?.ttyTable?.buffer) {
-      this.broker.options.filesystem.setTtyTable?.(filesystem.contextKey, rootData.ttyTable.buffer);
+      this.broker.options.filesystem.setTtyTable?.(filesystem.contextKey, rootData.ttyTable.buffer)
     }
     const registered = this.host.registerImage(
       root.key,
@@ -684,42 +684,42 @@ export class OwnerRoots {
       ImageHolder.GUEST,
       undefined,
       extra,
-    );
+    )
     for (const resource of transport.resources) {
       if (isWorkerTtyDescriptorToken(resource) && resource.transferId !== undefined) {
-        this.ttyTransferRoots.delete(resource.transferId);
+        this.ttyTransferRoots.delete(resource.transferId)
       }
     }
-    return registered;
+    return registered
   }
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
   release(pid: number): Promise<boolean> {
-    this.dropArea(pid);
-    const root = this.roots.get(pid);
-    if (!root) return Promise.resolve(false);
-    const image = this.images.get(pid);
-    this.images.delete(pid);
-    this.roots.delete(pid);
-    this.rootKeyToPid.delete(root.key);
-    this.templates.delete(root.key);
+    this.dropArea(pid)
+    const root = this.roots.get(pid)
+    if (!root) return Promise.resolve(false)
+    const image = this.images.get(pid)
+    this.images.delete(pid)
+    this.roots.delete(pid)
+    this.rootKeyToPid.delete(root.key)
+    this.templates.delete(root.key)
     for (const [transferId, ownerRoot] of this.ttyTransferRoots) {
-      if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
+      if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId)
     }
-    this.broker.options.filesystem.setTtyTable?.(root.template.contextKey, null);
-    this.receipts.forgetRoot(root.key);
+    this.broker.options.filesystem.setTtyTable?.(root.template.contextKey, null)
+    this.receipts.forgetRoot(root.key)
     try {
-      if (image) this.host.retireImage(image.key);
-      return this.host.releaseRoot(root.key);
+      if (image) this.host.retireImage(image.key)
+      return this.host.releaseRoot(root.key)
     } catch (error) {
       // Suspension closes registration traffic. The host retains the Worker's backing.
-      if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error);
-      return Promise.resolve(false);
+      if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error)
+      return Promise.resolve(false)
     }
   }
 
   private releaseAll(): void {
-    for (const pid of this.roots.keys()) void this.release(pid);
+    for (const pid of this.roots.keys()) void this.release(pid)
   }
 
   /**
@@ -728,12 +728,12 @@ export class OwnerRoots {
    * directory sees it without subscribing to anything.
    */
   fault(): { readonly error: unknown } | undefined {
-    return this.failure === undefined ? undefined : { error: this.failure };
+    return this.failure === undefined ? undefined : { error: this.failure }
   }
 
   /** Settles once the latched fault has torn the process layer down. Await only after `fault()`. */
   faultSettled(): Promise<unknown> {
-    return this.faultTeardown.promise;
+    return this.faultTeardown.promise
   }
 
   /**
@@ -750,22 +750,22 @@ export class OwnerRoots {
         this.pendingSweeps.has(rootPid) ||
         !this.host.rootMayBeServed(root.key)
       )
-        continue;
+        continue
       this.pendingSweeps.set(rootPid, {
         registry: this.broker.pipeRegistry(rootPid),
         transport: root.transport,
         received: new Set(this.receipts.receivedPids(root.key)),
-      });
+      })
     }
   }
 
   private sweepPending(): void {
     // Both proofs must hold: the owner is proven stopped and its authority lane is fenced.
-    if (!this.host.kernelFenced || !this.host.ownerStopped) return;
+    if (!this.host.kernelFenced || !this.host.ownerStopped) return
     for (const [rootPid, pending] of this.pendingSweeps) {
-      this.pendingSweeps.delete(rootPid);
-      this.sweptRoots.add(rootPid);
-      this.sweepRoot(rootPid, pending.registry, pending.transport, pending.received);
+      this.pendingSweeps.delete(rootPid)
+      this.sweptRoots.add(rootPid)
+      this.sweepRoot(rootPid, pending.registry, pending.transport, pending.received)
     }
   }
 
@@ -781,17 +781,17 @@ export class OwnerRoots {
         !received.has(unit.pid) &&
         !this.receipts.knows(unit.pid) &&
         !this.broker.registered(unit.pid),
-    );
-    const unreceivedPids = new Set(unreceived.map((unit) => unit.pid));
-    const failedPids = new Set<number>();
+    )
+    const unreceivedPids = new Set(unreceived.map((unit) => unit.pid))
+    const failedPids = new Set<number>()
     if (registry) {
       for (const pid of registry.enrolledPids()) {
         if (!this.sweepEnrollment(registry, rootPid, transport, pid, unreceivedPids))
-          failedPids.add(pid);
+          failedPids.add(pid)
       }
     }
     for (const unit of unreceived) {
-      if (!failedPids.has(unit.pid)) releaseDirectoryStampUnit(unit);
+      if (!failedPids.has(unit.pid)) releaseDirectoryStampUnit(unit)
     }
   }
 
@@ -799,17 +799,17 @@ export class OwnerRoots {
   execTtyHooks(images: () => { ownerImageKey(pid: number): number | undefined }) {
     return {
       retainTransfer: (source: WorkerProcessTransport, endpointId: number) => {
-        const state = workerProcessState(source);
-        const imageKey = images().ownerImageKey(source.pid) ?? this.imageKey(source.pid);
+        const state = workerProcessState(source)
+        const imageKey = images().ownerImageKey(source.pid) ?? this.imageKey(source.pid)
         if (imageKey === undefined) {
           return Promise.reject(
             new ProcessError(ProcessErrno.SRCH, "exec source image is not registered"),
-          );
+          )
         }
-        return this.retainTtyTransfer(state.rootPid, imageKey, endpointId);
+        return this.retainTtyTransfer(state.rootPid, imageKey, endpointId)
       },
       releaseTransfer: (transferId: number) => this.releaseTtyTransfer(transferId),
-    };
+    }
   }
 
   private sweepEnrollment(
@@ -824,14 +824,14 @@ export class OwnerRoots {
       this.receipts.knows(pid) ||
       (!unreceivedPids.has(pid) && findDirectoryProcess(transport, pid) !== undefined)
     )
-      return true;
+      return true
     try {
-      registry.revoke(pid);
-      registry.collectProcess(pid);
-      return true;
+      registry.revoke(pid)
+      registry.collectProcess(pid)
+      return true
     } catch (error) {
-      this.broker.report(error);
-      return false;
+      this.broker.report(error)
+      return false
     }
   }
 
@@ -842,20 +842,20 @@ export class OwnerRoots {
    * identity, report the fault, and forget every root the dead owner served.
    */
   private enterFault(error: unknown): void {
-    this.failure = error;
+    this.failure = error
     void (async () => {
-      await this.fenceAndSweep();
-      await this.receipts.fence(true).catch((failure: unknown) => this.broker.report(failure));
-      this.disposalFenced = true;
-      this.broker.retryGroupSeals();
-      const teardown = this.broker.dispose();
-      this.broker.report(error);
-      await teardown.catch((failure: unknown) => this.broker.report(failure));
+      await this.fenceAndSweep()
+      await this.receipts.fence(true).catch((failure: unknown) => this.broker.report(failure))
+      this.disposalFenced = true
+      this.broker.retryGroupSeals()
+      const teardown = this.broker.dispose()
+      this.broker.report(error)
+      await teardown.catch((failure: unknown) => this.broker.report(failure))
     })()
       .catch((teardown: unknown) => this.broker.report(teardown))
       .finally(() => {
-        this.releaseAll();
-        this.faultTeardown.resolve(error);
-      });
+        this.releaseAll()
+        this.faultTeardown.resolve(error)
+      })
   }
 }

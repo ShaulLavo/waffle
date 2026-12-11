@@ -1,63 +1,63 @@
 // Row harness. A row has a stable ID (the ledger names rows by ID), runs
 // under a hang cap, records its observed carrier and evidence, and leaves no server, target or
 // socket behind.
-import { test } from "bun:test";
-import { appendFileSync, writeSync } from "node:fs";
-import { stopAll, type RunningServer } from "../launcher.ts";
-import { nativeRole } from "./role.ts";
-import type { Carrier, Diagnostics } from "../contract.ts";
-import { asError, describe } from "./describe.ts";
-import { currentOwner, pendingWaits, runOwned, waitFor, type Owner } from "./ownership.ts";
-import { closeTargets, type Target } from "./targets.ts";
-import { terminateAll } from "./websocket.ts";
+import { test } from "bun:test"
+import { appendFileSync, writeSync } from "node:fs"
+import { stopAll, type RunningServer } from "../launcher.ts"
+import { nativeRole } from "./role.ts"
+import type { Carrier, Diagnostics } from "../contract.ts"
+import { asError, describe } from "./describe.ts"
+import { currentOwner, pendingWaits, runOwned, waitFor, type Owner } from "./ownership.ts"
+import { closeTargets, type Target } from "./targets.ts"
+import { terminateAll } from "./websocket.ts"
 
 export interface RowContext {
-  readonly id: string;
+  readonly id: string
   /** Records the carrier the row actually used. WebTransport rows force that carrier. */
-  carrier(value: Carrier): void;
+  carrier(value: Carrier): void
   /** Adds named evidence to the row's record. */
-  evidence(key: string, value: unknown): void;
+  evidence(key: string, value: unknown): void
 }
 
 /** Each cleanup's cap; one that runs longer ends the process. */
-const CLEANUP_MS = Number(process.env.CONFORMANCE_CLEANUP_MS ?? 20_000);
-if (!(CLEANUP_MS > 0)) throw new RangeError("CONFORMANCE_CLEANUP_MS must be a positive number");
+const CLEANUP_MS = Number(process.env.CONFORMANCE_CLEANUP_MS ?? 20_000)
+if (!(CLEANUP_MS > 0)) throw new RangeError("CONFORMANCE_CLEANUP_MS must be a positive number")
 /**
  * Bun's own per-test timeout, set out of reach: if it fired, Bun would start the next row while
  * this one's teardown still ran. The body's cap and each cleanup's cap end the process instead.
  */
-const BUN_TIMEOUT_MS = 86_400_000;
-const listed = process.env.CONFORMANCE_LIST_IDS;
+const BUN_TIMEOUT_MS = 86_400_000
+const listed = process.env.CONFORMANCE_LIST_IDS
 
 /**
  * `hosted` (default; relay:check and hosted CI) runs every protocol and teardown row with small
  * trial counts. `qualification` (test:conformance:qualification) adds the long load rows, the live
  * bench control and the full trial count.
  */
-export const PROFILE = process.env.CONFORMANCE_PROFILE ?? "hosted";
+export const PROFILE = process.env.CONFORMANCE_PROFILE ?? "hosted"
 if (PROFILE !== "hosted" && PROFILE !== "qualification")
-  throw new TypeError("CONFORMANCE_PROFILE is hosted or qualification");
+  throw new TypeError("CONFORMANCE_PROFILE is hosted or qualification")
 
 /** Fast close-integrity trials per row: CONFORMANCE_TRIALS, else 10 to qualify and 2 hosted. */
 export const TRIALS = Number(
   process.env.CONFORMANCE_TRIALS ?? (PROFILE === "qualification" ? 10 : 2),
-);
+)
 if (!(Number.isInteger(TRIALS) && TRIALS > 0))
-  throw new RangeError("CONFORMANCE_TRIALS must be a positive integer");
+  throw new RangeError("CONFORMANCE_TRIALS must be a positive integer")
 
 interface RowOwner extends Owner {
-  readonly cleanups: (() => unknown)[];
+  readonly cleanups: (() => unknown)[]
 }
 
 interface ActiveRow {
-  readonly id: string;
-  readonly owner: RowOwner;
+  readonly id: string
+  readonly owner: RowOwner
   /** Set once the row's result line is appended. */
-  published: boolean;
+  published: boolean
 }
 
 /** The row whose body, teardown or result is in progress. Rows run one at a time. */
-let active: ActiveRow | undefined;
+let active: ActiveRow | undefined
 
 /**
  * Registers cleanup for something the row created that the harness does not track (pages, client
@@ -65,10 +65,10 @@ let active: ActiveRow | undefined;
  * an anomaly and ends the process.
  */
 export function onTeardown(cleanup: () => unknown): void {
-  const owner = currentOwner() as RowOwner | undefined;
-  if (!owner) throw new Error("onTeardown outside a row");
-  if (owner.closed) owner.late("cleanup registered after the row ended");
-  owner.cleanups.push(cleanup);
+  const owner = currentOwner() as RowOwner | undefined
+  if (!owner) throw new Error("onTeardown outside a row")
+  if (owner.closed) owner.late("cleanup registered after the row ended")
+  owner.cleanups.push(cleanup)
 }
 
 /**
@@ -87,79 +87,79 @@ export function row(
   options: { readonly qualification?: boolean } = {},
 ): void {
   if (listed) {
-    appendFileSync(listed, id + "\n");
-    test.skip(`[${id}] ${title}`, () => {});
-    return;
+    appendFileSync(listed, id + "\n")
+    test.skip(`[${id}] ${title}`, () => {})
+    return
   }
   if (options.qualification && PROFILE !== "qualification") {
-    test.skip(`[${id}] ${title} (qualification profile only)`, () => {});
-    return;
+    test.skip(`[${id}] ${title} (qualification profile only)`, () => {})
+    return
   }
-  test(`[${id}] ${title}`, () => run(id, body, ms), BUN_TIMEOUT_MS);
+  test(`[${id}] ${title}`, () => run(id, body, ms), BUN_TIMEOUT_MS)
 }
 
-type Settled = { readonly error?: Error; readonly stalled?: true };
+type Settled = { readonly error?: Error; readonly stalled?: true }
 
 /** Runs `fn` under a cap, catching a synchronous throw and a rejection alike. Never throws. */
 async function attempt(fn: () => unknown, ms: number): Promise<Settled> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined
   const cap = new Promise<Settled>((resolve) => {
-    timer = setTimeout(() => resolve({ stalled: true }), ms);
-  });
+    timer = setTimeout(() => resolve({ stalled: true }), ms)
+  })
   const settled = (async (): Promise<Settled> => {
     try {
-      await fn();
-      return {};
+      await fn()
+      return {}
     } catch (error) {
-      return { error: asError(error) };
+      return { error: asError(error) }
     }
-  })();
+  })()
   try {
-    return await Promise.race([settled, cap]);
+    return await Promise.race([settled, cap])
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }
 
-const TIMED_OUT = Symbol("row timed out");
+const TIMED_OUT = Symbol("row timed out")
 
 async function run(id: string, body: (context: RowContext) => Promise<void>, ms: number) {
-  const evidence: Record<string, unknown> = {};
-  const carriers = new Set<Carrier>();
-  const started = performance.now();
+  const evidence: Record<string, unknown> = {}
+  const carriers = new Set<Carrier>()
+  const started = performance.now()
   // Failure is a list, never inferred from the thrown value: `throw false` fails the row.
-  const errors: Error[] = [];
+  const errors: Error[] = []
   const owner: RowOwner = {
     id,
     closed: false,
     cleanups: [],
     late: (what) => fatal(`row ${id}: ${what}`),
-  };
-  active = { id, owner, published: false };
+  }
+  active = { id, owner, published: false }
   const context: RowContext = {
     id,
     carrier: (value) => carriers.add(value),
     evidence: (key, value) => {
-      evidence[key] = value;
+      evidence[key] = value
     },
-  };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
-    timer = setTimeout(() => resolve(TIMED_OUT), ms);
-  });
-  try {
-    const outcome = await Promise.race([runOwned(owner, () => body(context)), deadline]);
-    if (outcome === TIMED_OUT) fatal(`row ${id} hit its ${ms} ms hang cap${waiting(owner)}`);
-    if (!carriers.size) throw new Error(`row ${id} recorded no carrier`);
-  } catch (error) {
-    errors.push(asError(error));
-  } finally {
-    clearTimeout(timer);
   }
-  owner.closed = true;
-  const leaked = await teardown(owner);
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), ms)
+  })
+  try {
+    const outcome = await Promise.race([runOwned(owner, () => body(context)), deadline])
+    if (outcome === TIMED_OUT) fatal(`row ${id} hit its ${ms} ms hang cap${waiting(owner)}`)
+    if (!carriers.size) throw new Error(`row ${id} recorded no carrier`)
+  } catch (error) {
+    errors.push(asError(error))
+  } finally {
+    clearTimeout(timer)
+  }
+  owner.closed = true
+  const leaked = await teardown(owner)
   if (leaked.sockets || leaked.servers.length)
-    errors.push(new Error(`row ${id} left resources running: ${JSON.stringify(leaked)}`));
+    errors.push(new Error(`row ${id} left resources running: ${JSON.stringify(leaked)}`))
   // Serializing evidence may call back into the harness (a toJSON registering cleanup); the row
   // stays active until its line is appended, so such a call ends the process with this row failed.
   // A result that cannot be serialized or written fails the row: a requested record is evidence.
@@ -170,18 +170,18 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     ms: Math.round(performance.now() - started),
     evidence,
     outcome: errors.length ? "fail" : "pass",
-  });
-  if (written) errors.push(written);
-  active.published = true;
-  active = undefined;
-  if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, `row ${id}: ${errors.length} failures`);
+  })
+  if (written) errors.push(written)
+  active.published = true
+  active = undefined
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, `row ${id}: ${errors.length} failures`)
 }
 
 /** The harness awaits `owner` was blocked on, for the hang cap's FATAL line. */
 function waiting(owner: Owner): string {
-  const pending = pendingWaits(owner);
-  return pending.length ? `; waiting on ${pending.join(", ")}` : "";
+  const pending = pendingWaits(owner)
+  return pending.length ? `; waiting on ${pending.join(", ")}` : ""
 }
 
 /**
@@ -191,23 +191,23 @@ function waiting(owner: Owner): string {
  */
 async function teardown(owner: RowOwner) {
   const step = async (what: string, fn: () => unknown) => {
-    const settled = await attempt(fn, CLEANUP_MS);
-    if (settled.stalled) fatal(`row ${owner.id}: ${what} did not settle within ${CLEANUP_MS} ms`);
-    if (settled.error) fatal(`row ${owner.id}: ${what} failed: ${describe(settled.error)}`);
-  };
+    const settled = await attempt(fn, CLEANUP_MS)
+    if (settled.stalled) fatal(`row ${owner.id}: ${what} did not settle within ${CLEANUP_MS} ms`)
+    if (settled.error) fatal(`row ${owner.id}: ${what} failed: ${describe(settled.error)}`)
+  }
   // One at a time: later cleanup may use what earlier entries created (client state in a page).
   for (let cleanup = owner.cleanups.pop(); cleanup; cleanup = owner.cleanups.pop())
-    await step("a cleanup", cleanup);
-  const sockets = terminateAll(owner);
-  let servers: string[] = [];
+    await step("a cleanup", cleanup)
+  const sockets = terminateAll(owner)
+  let servers: string[] = []
   await step("stopping servers", async () => {
-    servers = await stopAll(owner);
-  });
-  await step("closing targets", () => closeTargets(owner));
-  return { sockets, servers };
+    servers = await stopAll(owner)
+  })
+  await step("closing targets", () => closeTargets(owner))
+  return { sockets, servers }
 }
 
-let ending = false;
+let ending = false
 
 /**
  * The only way a run ends early. Any anomaly (a row past its hang cap, a cleanup that fails or
@@ -218,34 +218,34 @@ let ending = false;
  */
 export function fatal(reason: string): never {
   if (!ending) {
-    ending = true;
+    ending = true
     try {
-      writeSync(2, `FATAL ${reason}\n`);
+      writeSync(2, `FATAL ${reason}\n`)
     } catch {}
-    const row = active && !active.published ? active : undefined;
-    if (row) appendLine(fatalLine(row.id, reason));
+    const row = active && !active.published ? active : undefined
+    if (row) appendLine(fatalLine(row.id, reason))
   }
-  process.exit(1);
+  process.exit(1)
 }
 
 /** The failing result of a row ended by `fatal`, with no evidence: nothing here can call back. */
 function fatalLine(id: string, reason: string): string {
   try {
-    return JSON.stringify({ row: id, outcome: "fail", fatal: reason });
+    return JSON.stringify({ row: id, outcome: "fail", fatal: reason })
   } catch {
-    return '{"row":"unknown","outcome":"fail","fatal":"unformattable"}';
+    return '{"row":"unknown","outcome":"fail","fatal":"unformattable"}'
   }
 }
 
 /** Appends one line to the results file, if there is one. Returns the failure; never throws. */
 function appendLine(line: string): Error | undefined {
-  const file = process.env.CONFORMANCE_RESULTS;
-  if (!file) return undefined;
+  const file = process.env.CONFORMANCE_RESULTS
+  if (!file) return undefined
   try {
-    appendFileSync(file, line + "\n");
-    return undefined;
+    appendFileSync(file, line + "\n")
+    return undefined
   } catch (error) {
-    return asError(error);
+    return asError(error)
   }
 }
 
@@ -255,24 +255,24 @@ function appendLine(line: string): Error | undefined {
  * could not be written), or undefined. `fatal` ignores write failures: the process ends anyway.
  */
 function writeResult(value: Record<string, unknown>): Error | undefined {
-  let line: string;
-  let failure: Error | undefined;
+  let line: string
+  let failure: Error | undefined
   try {
-    line = JSON.stringify(value);
+    line = JSON.stringify(value)
   } catch (error) {
     failure = new Error(
       `row ${String(value.row)}: evidence is not serializable: ${describe(error)}`,
-    );
+    )
     line = JSON.stringify({
       ...value,
       evidence: `unserializable: ${describe(error)}`,
       outcome: "fail",
-    });
+    })
   }
-  const unwritten = appendLine(line);
+  const unwritten = appendLine(line)
   if (unwritten)
-    return new Error(`row ${String(value.row)}: result not written: ${describe(unwritten)}`);
-  return failure;
+    return new Error(`row ${String(value.row)}: result not written: ${describe(unwritten)}`)
+  return failure
 }
 
 /** Validate the diagnostic counter before credit arithmetic at a delivery barrier. */
@@ -280,9 +280,9 @@ export function assertTargetReadBytes(targetReadBytes: number, received: number)
   if (!Number.isSafeInteger(targetReadBytes) || targetReadBytes < 0)
     throw new Error(
       `Invalid targetReadBytes ${targetReadBytes}: expected a nonnegative safe integer`,
-    );
+    )
   if (targetReadBytes < received)
-    throw new Error(`targetReadBytes ${targetReadBytes} is below ${received} delivered bytes`);
+    throw new Error(`targetReadBytes ${targetReadBytes} is below ${received} delivered bytes`)
 }
 
 /** A3: no active streams, sessions or leases on the server, and every target socket closed. */
@@ -299,25 +299,25 @@ export async function expectClean(
       snapshot.flows.length === 0,
     ms,
     "server cleanup (A3)",
-  );
-  for (const entry of targets) await entry.settled(entry.accepted.length, ms);
-  return value;
+  )
+  for (const entry of targets) await entry.settled(entry.accepted.length, ms)
+  return value
 }
 
 /** Fails unless `promise` settles within `ms`. A row's hang cap names it by `label`. */
 export function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return waitFor(label, async () => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       return await Promise.race([
         promise,
         new Promise<never>((_, reject) => {
-          const late = () => reject(new Error(`${label} did not settle within ${ms} ms`));
-          timer = setTimeout(late, ms);
+          const late = () => reject(new Error(`${label} did not settle within ${ms} ms`))
+          timer = setTimeout(late, ms)
         }),
-      ]);
+      ])
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timer)
     }
-  });
+  })
 }

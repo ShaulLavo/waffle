@@ -1,41 +1,41 @@
-import { expect, test } from "bun:test";
-import { relative, resolve } from "node:path";
+import { expect, test } from "bun:test"
+import { relative, resolve } from "node:path"
 
-const root = resolve(import.meta.dir, "..");
+const root = resolve(import.meta.dir, "..")
 
 // Modules that a split browser build loads before any dynamic import runs.
 async function eagerInputs(entry: string): Promise<Set<string>> {
-  const entryPath = resolve(root, entry);
+  const entryPath = resolve(root, entry)
   const built = await Bun.build({
     entrypoints: [entryPath],
     target: "browser",
     format: "esm",
     splitting: true,
     metafile: true,
-  });
-  expect(built.success).toBe(true);
-  if (!built.metafile) throw new Error(`missing metadata for ${entry}`);
-  const outputs = built.metafile.outputs;
+  })
+  expect(built.success).toBe(true)
+  if (!built.metafile) throw new Error(`missing metadata for ${entry}`)
+  const outputs = built.metafile.outputs
   const start = Object.keys(outputs).find((key) => {
-    const source = outputs[key]?.entryPoint;
-    return source !== undefined && resolve(source) === entryPath;
-  });
-  if (start === undefined) throw new Error(`missing entry output for ${entry}`);
-  const seen = new Set<string>();
-  const queue = [start];
+    const source = outputs[key]?.entryPoint
+    return source !== undefined && resolve(source) === entryPath
+  })
+  if (start === undefined) throw new Error(`missing entry output for ${entry}`)
+  const seen = new Set<string>()
+  const queue = [start]
   while (queue.length > 0) {
-    const key = queue.shift()!;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const key = queue.shift()!
+    if (seen.has(key)) continue
+    seen.add(key)
     for (const next of outputs[key]?.imports ?? [])
       if (next.kind === "import-statement" && outputs[next.path] !== undefined)
-        queue.push(next.path);
+        queue.push(next.path)
   }
-  const inputs = new Set<string>();
+  const inputs = new Set<string>()
   for (const key of seen)
     for (const input of Object.keys(outputs[key]?.inputs ?? {}))
-      inputs.add(relative(root, resolve(input)));
-  return inputs;
+      inputs.add(relative(root, resolve(input)))
+  return inputs
 }
 
 // The VFS kernel, its drivers and its transport dispatcher run only inside the filesystem
@@ -50,24 +50,24 @@ const filesystemWorkerOnly = [
   "vfs/transport/kernel-dispatcher.ts",
   "vfs/transport/kernel-ops-wasi.ts",
   "vfs/worker/kernel-worker.ts",
-];
+]
 
 for (const entry of ["index.ts", "runtime.ts", "browser/worker.ts"]) {
   test(`${entry} loads no filesystem-worker module eagerly`, async () => {
-    const inputs = await eagerInputs(entry);
-    expect(inputs.has("vfs/transport/guest-client.ts")).toBe(true);
-    for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(false);
-  });
+    const inputs = await eagerInputs(entry)
+    expect(inputs.has("vfs/transport/guest-client.ts")).toBe(true)
+    for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(false)
+  })
 }
 
 test("the filesystem worker itself still loads every filesystem-worker module", async () => {
-  const inputs = await eagerInputs("browser/fs-worker.ts");
-  for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(true);
-});
+  const inputs = await eagerInputs("browser/fs-worker.ts")
+  for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(true)
+})
 
 test("workspace administration is independent of runtime and keeps storage engines lazy", async () => {
-  const entry = "workspaces.ts";
-  const eager = await eagerInputs(entry);
+  const entry = "workspaces.ts"
+  const eager = await eagerInputs(entry)
   // Catalog operations only need metadata and storage coordination.
   for (const path of [
     "vfs/engine.ts",
@@ -78,13 +78,13 @@ test("workspace administration is independent of runtime and keeps storage engin
     "vfs/transport/kernel-dispatcher.ts",
     "vfs/worker/kernel-worker.ts",
   ])
-    expect(eager.has(path), path).toBe(false);
+    expect(eager.has(path), path).toBe(false)
   const built = await Bun.build({
     entrypoints: [resolve(root, entry)],
     target: "browser",
     metafile: true,
-  });
-  if (!built.success || !built.metafile) throw new Error("Could not build the workspace entry");
-  const modules = Object.keys(built.metafile.inputs).map((path) => relative(root, resolve(path)));
-  expect(modules).not.toContain("runtime.ts");
-});
+  })
+  if (!built.success || !built.metafile) throw new Error("Could not build the workspace entry")
+  const modules = Object.keys(built.metafile.inputs).map((path) => relative(root, resolve(path)))
+  expect(modules).not.toContain("runtime.ts")
+})

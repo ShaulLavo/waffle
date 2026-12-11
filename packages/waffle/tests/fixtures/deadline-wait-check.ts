@@ -1,25 +1,25 @@
-import type { NotificationWaitSet } from "../../browser/notification-wait.js";
+import type { NotificationWaitSet } from "../../browser/notification-wait.js"
 
 /** One native `Atomics.wait` made by the runtime, as seen by `record-atomics-wait.ts`. */
 export interface RecordedWait {
-  timeout: number;
-  returnedAt: number;
+  timeout: number
+  returnedAt: number
 }
 
-type Sample = ReturnType<NotificationWaitSet["sample"]>;
+type Sample = ReturnType<NotificationWaitSet["sample"]>
 
 /**
  * One `NotificationWaitSet.wait(observed, deadline)` call: the native waits it made, plus what the
  * guest saw right after it returned (a fresh sample and the set's disposal flag).
  */
 export interface DeadlineCall {
-  startedAt: number;
-  observed: Sample;
-  result: ReturnType<NotificationWaitSet["wait"]>;
-  returnedAt: number;
-  after: Sample;
-  disposed: boolean;
-  waits: readonly RecordedWait[];
+  startedAt: number
+  observed: Sample
+  result: ReturnType<NotificationWaitSet["wait"]>
+  returnedAt: number
+  after: Sample
+  disposed: boolean
+  waits: readonly RecordedWait[]
 }
 
 /**
@@ -35,30 +35,30 @@ export interface DeadlineCall {
  */
 export function deadlineFailure(deadline: number, calls: readonly DeadlineCall[]): string | null {
   for (const call of calls) {
-    const failure = callFailure(deadline, call);
-    if (failure) return failure;
+    const failure = callFailure(deadline, call)
+    if (failure) return failure
   }
-  return null;
+  return null
 }
 
 function callFailure(deadline: number, call: DeadlineCall): string | null {
   if (call.waits.length === 0 && !skippedPark(deadline, call))
-    return `deadline wait returned "${call.result}" without parking`;
-  let known = call.startedAt;
+    return `deadline wait returned "${call.result}" without parking`
+  let known = call.startedAt
   for (const wait of call.waits) {
     // NaN and Infinity both park until notified, so neither may pass the bound.
     if (!Number.isFinite(wait.timeout) || wait.timeout < 0)
-      return "deadline wait requested a non-finite or negative timeout";
-    if (wait.timeout > deadline - known) return "absolute deadline restarted after an early wake";
-    known = wait.returnedAt;
+      return "deadline wait requested a non-finite or negative timeout"
+    if (wait.timeout > deadline - known) return "absolute deadline restarted after an early wake"
+    known = wait.returnedAt
   }
-  return null;
+  return null
 }
 
 function skippedPark(deadline: number, call: DeadlineCall): boolean {
-  if (call.result === "not-equal") return sampleChanged(call.observed, call.after);
-  if (call.result === "closed") return call.disposed;
-  return call.result === "timed-out" && call.returnedAt >= deadline;
+  if (call.result === "not-equal") return sampleChanged(call.observed, call.after)
+  if (call.result === "closed") return call.disposed
+  return call.result === "timed-out" && call.returnedAt >= deadline
 }
 
 function sampleChanged(before: Sample, after: Sample): boolean {
@@ -67,5 +67,5 @@ function sampleChanged(before: Sample, after: Sample): boolean {
     before.filesystem !== after.filesystem ||
     before.network !== after.network ||
     before.process !== after.process
-  );
+  )
 }

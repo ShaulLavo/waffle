@@ -1,9 +1,9 @@
-import { CURSOR_CELL_BYTES } from "../../core/virtual-cursor.js";
-import { NoticeWaits, type NoticeWaitsHost } from "./notice-waits.js";
+import { CURSOR_CELL_BYTES } from "../../core/virtual-cursor.js"
+import { NoticeWaits, type NoticeWaitsHost } from "./notice-waits.js"
 
 interface PostedCursor {
-  readonly rootPid: number;
-  readonly cell: SharedArrayBuffer;
+  readonly rootPid: number
+  readonly cell: SharedArrayBuffer
 }
 
 /**
@@ -22,32 +22,32 @@ interface PostedCursor {
  * is kept as any post is, and goes with its own root.
  */
 export class ServedCursors {
-  readonly #posted = new Map<string, PostedCursor>();
+  readonly #posted = new Map<string, PostedCursor>()
   /** Ids the kernel released before their posts arrived. */
-  readonly #releasedEarly = new Set<string>();
-  readonly #notices: NoticeWaits;
+  readonly #releasedEarly = new Set<string>()
+  readonly #notices: NoticeWaits
 
   constructor(private readonly host: NoticeWaitsHost) {
-    this.#notices = new NoticeWaits(host);
+    this.#notices = new NoticeWaits(host)
   }
 
   /** Cells the page holds now. */
   get size(): number {
-    return this.#posted.size;
+    return this.#posted.size
   }
 
   /** Ids released before their posts arrived that the page still remembers. */
   get releasedEarly(): number {
-    return this.#releasedEarly.size;
+    return this.#releasedEarly.size
   }
 
   /** A guest of root `rootPid` posted `cell` as cursor `cursorId`. The first post of an id wins. */
   post(rootPid: number, cursorId: unknown, cell: unknown): void {
-    if (typeof cursorId !== "string" || this.#posted.has(cursorId)) return;
-    if (!(cell instanceof SharedArrayBuffer) || cell.byteLength !== CURSOR_CELL_BYTES) return;
-    if (this.#releasedEarly.delete(cursorId)) return;
-    this.#posted.set(cursorId, { rootPid, cell });
-    this.#notices.arrived(cursorId);
+    if (typeof cursorId !== "string" || this.#posted.has(cursorId)) return
+    if (!(cell instanceof SharedArrayBuffer) || cell.byteLength !== CURSOR_CELL_BYTES) return
+    if (this.#releasedEarly.delete(cursorId)) return
+    this.#posted.set(cursorId, { rootPid, cell })
+    this.#notices.arrived(cursorId)
   }
 
   /**
@@ -55,11 +55,11 @@ export class ServedCursors {
    * description goes first, when the post can no longer arrive, or when another root posted it.
    */
   async cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
-    const rootPid = this.host.rootOf(installer);
-    if (!this.#posted.has(cursorId)) await this.#notices.until(cursorId, rootPid);
-    const posted = this.#posted.get(cursorId);
-    const foreign = rootPid !== undefined && posted?.rootPid !== rootPid;
-    return foreign ? undefined : posted?.cell;
+    const rootPid = this.host.rootOf(installer)
+    if (!this.#posted.has(cursorId)) await this.#notices.until(cursorId, rootPid)
+    const posted = this.#posted.get(cursorId)
+    const foreign = rootPid !== undefined && posted?.rootPid !== rootPid
+    return foreign ? undefined : posted?.cell
   }
 
   /**
@@ -67,7 +67,7 @@ export class ServedCursors {
    * root, or of an unknown one, whose post can no longer arrive is answered `undefined`.
    */
   noticed(rootPid: number): void {
-    this.#notices.noticed(rootPid);
+    this.#notices.noticed(rootPid)
   }
 
   /**
@@ -76,13 +76,13 @@ export class ServedCursors {
    * still on its way.
    */
   released(cursorId: string): void {
-    if (!this.#posted.delete(cursorId)) this.#releasedEarly.add(cursorId);
-    this.#notices.arrived(cursorId);
+    if (!this.#posted.delete(cursorId)) this.#releasedEarly.add(cursorId)
+    this.#notices.arrived(cursorId)
   }
 
   /** The kernel refused the slot `cursorId` was posted for; the post came first on the same port. */
   withdrawn(cursorId: unknown): void {
-    if (typeof cursorId === "string") this.#posted.delete(cursorId);
+    if (typeof cursorId === "string") this.#posted.delete(cursorId)
   }
 
   /**
@@ -91,8 +91,8 @@ export class ServedCursors {
    */
   rootRetired(rootPid: number): void {
     for (const [cursorId, posted] of this.#posted) {
-      if (posted.rootPid === rootPid) this.#posted.delete(cursorId);
+      if (posted.rootPid === rootPid) this.#posted.delete(cursorId)
     }
-    this.#releasedEarly.clear();
+    this.#releasedEarly.clear()
   }
 }

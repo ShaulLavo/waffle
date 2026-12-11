@@ -3,11 +3,11 @@ import {
   directoryState,
   isCollectedProcess,
   type DirectoryHandle,
-} from "../directory.js";
-import { arrayAppend } from "../intrinsics.ts";
-import { readOutcome, readOutcomeLocalSignal, type OutcomeWord } from "../outcome.js";
-import { terminateSignal } from "../signals.js";
-import type { ProcessKind } from "../types.js";
+} from "../directory.js"
+import { arrayAppend } from "../intrinsics.ts"
+import { readOutcome, readOutcomeLocalSignal, type OutcomeWord } from "../outcome.js"
+import { terminateSignal } from "../signals.js"
+import type { ProcessKind } from "../types.js"
 
 /** True when another live logical member (optionally restricted to `"process"` leaders) exists. */
 export function hasLiveDirectoryLeader(
@@ -16,17 +16,17 @@ export function hasLiveDirectoryLeader(
   excludePid: number,
   onlyLeader = true,
 ): boolean {
-  const members = directoryLogicalMembers(directory, logicalPid);
+  const members = directoryLogicalMembers(directory, logicalPid)
   for (let index = 0; index < members.length; index++) {
-    const member = members[index]!;
-    if (member.pid === excludePid || (onlyLeader && member.processKind !== "process")) continue;
+    const member = members[index]!
+    if (member.pid === excludePid || (onlyLeader && member.processKind !== "process")) continue
     try {
-      if (readOutcome(member.signals.outcome) === null) return true;
+      if (readOutcome(member.signals.outcome) === null) return true
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      if (!isCollectedProcess(error)) throw error
     }
   }
-  return false;
+  return false
 }
 
 /** Terminate live logical siblings unless `self` is a thread with an atomic row-local signal. */
@@ -36,30 +36,30 @@ export function terminateDirectorySiblings(
   selfKind: ProcessKind,
   signal: number,
 ): number[] {
-  let selfOutcome: OutcomeWord;
+  let selfOutcome: OutcomeWord
   try {
-    selfOutcome = directoryState(self).signals.outcome;
+    selfOutcome = directoryState(self).signals.outcome
   } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return [];
+    if (!isCollectedProcess(error)) throw error
+    return []
   }
   try {
-    if (selfKind === "thread" && readOutcomeLocalSignal(selfOutcome)) return [];
+    if (selfKind === "thread" && readOutcomeLocalSignal(selfOutcome)) return []
   } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return [];
+    if (!isCollectedProcess(error)) throw error
+    return []
   }
-  const members = directoryLogicalMembers(self.directory, logicalPid);
-  const signaled: number[] = [];
+  const members = directoryLogicalMembers(self.directory, logicalPid)
+  const signaled: number[] = []
   for (let index = 0; index < members.length; index++) {
-    const member = members[index]!;
-    if (member.pid === self.pid) continue;
+    const member = members[index]!
+    if (member.pid === self.pid) continue
     try {
-      if (readOutcome(member.signals.outcome) !== null) continue;
-      if (terminateSignal(member.signals, signal)) arrayAppend(signaled, member.pid);
+      if (readOutcome(member.signals.outcome) !== null) continue
+      if (terminateSignal(member.signals, signal)) arrayAppend(signaled, member.pid)
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
+      if (!isCollectedProcess(error)) throw error
     }
   }
-  return signaled;
+  return signaled
 }

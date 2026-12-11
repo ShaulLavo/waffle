@@ -1,10 +1,10 @@
-import { expect, test } from "bun:test";
-import { resolve } from "node:path";
-import { scanAuthorityProject } from "../tooling/private-authority.ts";
-import { liveTransportConstructorLines } from "../tooling/typescript-source.ts";
+import { expect, test } from "bun:test"
+import { resolve } from "node:path"
+import { scanAuthorityProject } from "../tooling/private-authority.ts"
+import { liveTransportConstructorLines } from "../tooling/typescript-source.ts"
 
-const root = resolve(import.meta.dir, "..");
-const fixture = "tests/fixtures/private-authority-cases.ts";
+const root = resolve(import.meta.dir, "..")
+const fixture = "tests/fixtures/private-authority-cases.ts"
 
 const probes = [
   [
@@ -67,59 +67,59 @@ const probes = [
     "function namedDeclaration(stream: Stream) { function callback() { return stream; } callback.bind(null); }",
   ],
   ["templateKey", "function templateKey() { self[`postMessage`](0); }"],
-] as const;
+] as const
 
 async function scanProbe(source: string) {
-  const path = resolve(root, fixture);
-  const original = await Bun.file(path).text();
+  const path = resolve(root, fixture)
+  const original = await Bun.file(path).text()
   return scanAuthorityProject(root, [fixture], false, (file) =>
     file === path ? original + "\n" + source : undefined,
-  );
+  )
 }
 
 test("compiler transport and capture regressions", async () => {
   const local =
-    "function safeNamedDeclaration() { function callback(stream: Stream) { return stream; } callback.bind(null); }";
+    "function safeNamedDeclaration() { function callback(stream: Stream) { return stream; } callback.bind(null); }"
   const source = probes
     .map<string>(([, probe]) => probe)
     .concat(local)
-    .join("\n");
-  const findings = await scanProbe(source);
-  const scopes = findings.map((finding) => finding.scope);
+    .join("\n")
+  const findings = await scanProbe(source)
+  const scopes = findings.map((finding) => finding.scope)
   expect(
     probes
       .filter(([scope]) =>
         scopes.some((actual) => actual === scope || actual.startsWith(scope + ".")),
       )
       .map(([scope]) => scope),
-  ).toEqual(probes.map(([scope]) => scope));
-  expect(scopes).not.toContain("safeNamedDeclaration");
+  ).toEqual(probes.map(([scope]) => scope))
+  expect(scopes).not.toContain("safeNamedDeclaration")
   expect(findings.filter((finding) => finding.scope.startsWith("privateBytes"))).toEqual([
     expect.objectContaining({ rule: "mutable-getter", expression: "this.#bytes.buffer" }),
-  ]);
+  ])
   expect(findings.filter((finding) => finding.scope === "optionalPort")).toEqual([
     expect.objectContaining({ rule: "authority-global", expression: "port?.postMessage(0)" }),
-  ]);
-}, 20_000);
+  ])
+}, 20_000)
 
 test("an erased ambient declaration leaves the live global send", async () => {
   const findings = await scanProbe(
     "declare function postMessage(value: number): void; function declaredGlobal() { postMessage(0); }",
-  );
+  )
   expect(findings).toContainEqual(
     expect.objectContaining({
       scope: "declaredGlobal",
       rule: "authority-global",
       expression: "postMessage(0)",
     }),
-  );
-}, 20_000);
+  )
+}, 20_000)
 
 test("the transport scan resolves a const alias imported from another module", async () => {
-  const path = resolve(root, fixture);
-  const alias = resolve(root, "tests/fixtures/intrinsics.ts");
-  const original = await Bun.file(path).text();
-  const aliasSource = await Bun.file(alias).text();
+  const path = resolve(root, fixture)
+  const alias = resolve(root, "tests/fixtures/intrinsics.ts")
+  const original = await Bun.file(path).text()
+  const aliasSource = await Bun.file(alias).text()
   const overlays = new Map([
     [
       path,
@@ -127,21 +127,21 @@ test("the transport scan resolves a const alias imported from another module", a
         '\nimport { liveSend } from "./intrinsics.ts"; function importedLiveSend() { liveSend(0); }\n',
     ],
     [alias, aliasSource + "\nexport const liveSend = globalThis.postMessage;\n"],
-  ]);
-  const findings = await scanAuthorityProject(root, [fixture], false, (file) => overlays.get(file));
+  ])
+  const findings = await scanAuthorityProject(root, [fixture], false, (file) => overlays.get(file))
   expect(findings).toContainEqual(
     expect.objectContaining({
       scope: "importedLiveSend",
       rule: "authority-global",
       expression: "liveSend(0)",
     }),
-  );
-}, 20_000);
+  )
+}, 20_000)
 
 test("the transport scan resolves a namespace member through a re-export", async () => {
-  const path = resolve(root, fixture);
-  const reexport = resolve(root, "tests/fixtures/intrinsics.ts");
-  const origin = resolve(root, "tests/fixtures/shared-memory-platform.ts");
+  const path = resolve(root, fixture)
+  const reexport = resolve(root, "tests/fixtures/intrinsics.ts")
+  const origin = resolve(root, "tests/fixtures/shared-memory-platform.ts")
   const overlays = new Map([
     [
       path,
@@ -157,15 +157,15 @@ test("the transport scan resolves a namespace member through a re-export", async
       origin,
       (await Bun.file(origin).text()) + "\nexport const liveSend = globalThis.postMessage;\n",
     ],
-  ]);
-  const findings = await scanAuthorityProject(root, [fixture], false, (file) => overlays.get(file));
+  ])
+  const findings = await scanAuthorityProject(root, [fixture], false, (file) => overlays.get(file))
   expect(findings.filter((finding) => finding.scope === "namespaceSend")).toEqual([
     expect.objectContaining({ rule: "authority-global", expression: "bridge.liveSend(0)" }),
-  ]);
+  ])
   expect(findings.filter((finding) => finding.scope === "nestedNamespaceSend")).toEqual([
     expect.objectContaining({ rule: "authority-global", expression: "bridge.nested.liveSend(0)" }),
-  ]);
-}, 20_000);
+  ])
+}, 20_000)
 
 test("qualified MessageChannel construction uses the ambient constructor", () => {
   expect(
@@ -173,11 +173,11 @@ test("qualified MessageChannel construction uses the ambient constructor", () =>
       "new globalThis.self.MessageChannel();",
       "packages/waffle/browser/shared-fs.ts",
     ),
-  ).toEqual([1]);
+  ).toEqual([1])
   expect(
     liveTransportConstructorLines(
       "export {}; class MessageChannel {} new MessageChannel();",
       "packages/waffle/browser/shared-fs.ts",
     ),
-  ).toEqual([]);
-});
+  ).toEqual([])
+})

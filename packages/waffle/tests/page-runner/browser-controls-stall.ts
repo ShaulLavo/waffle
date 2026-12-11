@@ -1,9 +1,9 @@
-import { onTestFinished } from "bun:test";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { onTestFinished } from "bun:test"
+import { closeSync, existsSync, openSync } from "node:fs"
 
 interface StalledChild {
-  readonly exited: Promise<number>;
-  kill(signal?: NodeJS.Signals): void;
+  readonly exited: Promise<number>
+  kill(signal?: NodeJS.Signals): void
 }
 
 /**
@@ -15,67 +15,67 @@ interface StalledChild {
  * and waits for every spawned process tree to exit, so the next test never starts beside one.
  */
 export class StallSession {
-  private finished = false;
+  private finished = false
 
   get ended(): boolean {
-    return this.finished;
+    return this.finished
   }
-  private writer: number | undefined;
-  private readonly children: StalledChild[] = [];
+  private writer: number | undefined
+  private readonly children: StalledChild[] = []
 
   constructor(private readonly capMs: number) {}
 
   /** Throws once the test has ended, so a timed-out body never starts another control. */
   check(): void {
-    if (this.finished) throw new Error("Stalled test already ended");
+    if (this.finished) throw new Error("Stalled test already ended")
   }
 
   /** Makes the stall pipe beside `resultPath` and returns the control's environment. */
   open(resultPath: string): Record<string, string> {
-    this.check();
-    const pipe = `${resultPath}.stall-pipe`;
-    const made = Bun.spawnSync(["mkfifo", pipe]);
-    if (!made.success) throw new Error(`mkfifo failed: ${made.stderr.toString()}`);
+    this.check()
+    const pipe = `${resultPath}.stall-pipe`
+    const made = Bun.spawnSync(["mkfifo", pipe])
+    if (!made.success) throw new Error(`mkfifo failed: ${made.stderr.toString()}`)
     // Opening read-write never blocks; this descriptor is the pipe's only writer.
-    this.writer = openSync(pipe, "r+");
-    return { BROWSER_CONTROLS_STALL_FIFO: pipe };
+    this.writer = openSync(pipe, "r+")
+    return { BROWSER_CONTROLS_STALL_FIFO: pipe }
   }
 
   /** Registers the stalled process tree's root, spawned right after `open`, for `finish`. */
   track(child: StalledChild): void {
-    this.children.push(child);
+    this.children.push(child)
   }
 
   release(): void {
-    if (this.writer === undefined) return;
-    closeSync(this.writer);
-    this.writer = undefined;
+    if (this.writer === undefined) return
+    closeSync(this.writer)
+    this.writer = undefined
   }
 
   /** Holds the stall until `ms` after the checkpoint, or until the stalled process tree exits. */
   async hold(resultPath: string, ms: number, exited: Promise<unknown>): Promise<void> {
-    let gone = false;
+    let gone = false
     const exit = exited.then(
       () => {
-        gone = true;
+        gone = true
       },
       () => {
-        gone = true;
+        gone = true
       },
-    );
+    )
     try {
-      const stop = () => gone || this.writer === undefined;
+      const stop = () => gone || this.writer === undefined
       if (await reachedCheckpoint(resultPath, stop, this.capMs))
-        await Promise.race([Bun.sleep(ms), exit]);
+        await Promise.race([Bun.sleep(ms), exit])
     } finally {
-      this.release();
+      this.release()
     }
   }
 
   async finish(): Promise<void> {
-    this.finished = true;
-    this.release();
-    await Promise.all(this.children.map((child) => reap(child, this.capMs)));
+    this.finished = true
+    this.release()
+    await Promise.all(this.children.map((child) => reap(child, this.capMs)))
   }
 }
 
@@ -85,14 +85,14 @@ async function reachedCheckpoint(
   stop: () => boolean,
   capMs: number,
 ): Promise<boolean> {
-  const marker = `${resultPath}.controls.json.stalled-pid`;
-  const start = performance.now();
+  const marker = `${resultPath}.controls.json.stalled-pid`
+  const start = performance.now()
   while (!existsSync(marker)) {
-    if (stop()) return false;
-    if (performance.now() - start > capMs) throw new Error("Control process never stalled");
-    await Bun.sleep(5);
+    if (stop()) return false
+    if (performance.now() - start > capMs) throw new Error("Control process never stalled")
+    await Bun.sleep(5)
   }
-  return true;
+  return true
 }
 
 /** A hang cap, not a speed check: a released tree exits promptly; one that doesn't is killed. */
@@ -100,10 +100,10 @@ async function reap(child: StalledChild, capMs: number): Promise<void> {
   const exited = await Promise.race([
     child.exited.then(() => true),
     Bun.sleep(capMs).then(() => false),
-  ]);
-  if (exited) return;
-  child.kill("SIGKILL");
-  await child.exited;
+  ])
+  if (exited) return
+  child.kill("SIGKILL")
+  await child.exited
 }
 
 /**
@@ -117,10 +117,10 @@ export function stalledTest(
   body: (session: StallSession) => Promise<void>,
 ): () => Promise<void> {
   return () => {
-    const session = new StallSession(capMs);
-    onTestFinished(() => session.finish());
+    const session = new StallSession(capMs)
+    onTestFinished(() => session.finish())
     return body(session).catch((error: unknown) => {
-      if (!session.ended) throw error;
-    });
-  };
+      if (!session.ended) throw error
+    })
+  }
 }

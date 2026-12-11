@@ -1,12 +1,12 @@
-import type { PipeSharedHandle } from "../../proc/pipes.js";
+import type { PipeSharedHandle } from "../../proc/pipes.js"
 import {
   HeldEndpointKind,
   type EndpointHoldHooks,
   type EndpointRetirement,
-} from "../kernel/endpoint-holds.js";
-import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
-import type { PageRequests } from "./page-request.js";
-import { PipeRingEventType, TerminalEventType, type KernelEventSink } from "./protocol.js";
+} from "../kernel/endpoint-holds.js"
+import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js"
+import type { PageRequests } from "./page-request.js"
+import { PipeRingEventType, TerminalEventType, type KernelEventSink } from "./protocol.js"
 
 /**
  * The fs kernel's endpoint holds. Once the page serves the kernel's endpoint requests, lanes hand
@@ -16,9 +16,9 @@ import { PipeRingEventType, TerminalEventType, type KernelEventSink } from "./pr
  * hold goes back through the page to the process owner that keeps it.
  */
 export class KernelEndpointHolds implements EndpointHoldHooks {
-  private served = false;
-  private relay: Promise<PipeRingRelay> | undefined;
-  private loaded: PipeRingRelay | undefined;
+  private served = false
+  private relay: Promise<PipeRingRelay> | undefined
+  private loaded: PipeRingRelay | undefined
 
   constructor(
     private readonly emit: () => KernelEventSink | undefined,
@@ -28,50 +28,50 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
 
   /** The page serves the kernel's endpoint requests from now. */
   serve(): void {
-    this.served = true;
+    this.served = true
   }
 
   holdsEndpoints(): boolean {
-    return this.served && this.active();
+    return this.served && this.active()
   }
 
   retire(retirement: EndpointRetirement): void {
     if (retirement.kind === HeldEndpointKind.TERMINAL) {
-      const { endpointId, installer } = retirement;
+      const { endpointId, installer } = retirement
       retirement.unpinned
         .then(() => this.emit()?.({ type: TerminalEventType.RELEASED, endpointId, installer }))
-        .catch((error: unknown) => this.fault(error));
-      return;
+        .catch((error: unknown) => this.fault(error))
+      return
     }
     this.server()
       .then((relay) => relay.retire(retirement))
-      .catch((error: unknown) => this.fault(error));
+      .catch((error: unknown) => this.fault(error))
   }
 
   ended(descriptionId: bigint): void {
-    this.loaded?.ended(descriptionId);
+    this.loaded?.ended(descriptionId)
   }
 
   /** The pipe relay, loaded on first use. */
   server(): Promise<PipeRingRelay> {
     this.relay ??= import("./pipe-ring-relay.js").then(({ PipeRingRelay }) => {
-      this.loaded = new PipeRingRelay(this.source());
-      return this.loaded;
-    });
-    return this.relay;
+      this.loaded = new PipeRingRelay(this.source())
+      return this.loaded
+    })
+    return this.relay
   }
 
   /** A release that cannot happen leaks a ring reference or a terminal hold: the page reports it. */
   private fault(error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    this.emit()?.({ type: PipeRingEventType.FAULT, message });
+    const message = error instanceof Error ? error.message : String(error)
+    this.emit()?.({ type: PipeRingEventType.FAULT, message })
   }
 
   private source(): PipeRingSource {
     return {
       map: (pipeId, installer) => this.request(pipeId, installer),
       unmap: (pipeId) => this.emit()?.({ type: PipeRingEventType.RELEASED, pipeId }),
-    };
+    }
   }
 
   private request(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined> {
@@ -80,6 +80,6 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
       pipeId,
       installer,
       request,
-    }));
+    }))
   }
 }

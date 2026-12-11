@@ -1,14 +1,14 @@
-import { createRuntime } from "@waffle-os/runtime";
-import { DnsWorld, pageDnsTransport } from "../../waffle/tests/dns-world.ts";
-import { pageTransport, UdpEgressWorld } from "../../waffle/tests/udp-egress-world.ts";
-import { runNetworkCases } from "./network-cases.ts";
+import { createRuntime } from "@waffle-os/runtime"
+import { DnsWorld, pageDnsTransport } from "../../waffle/tests/dns-world.ts"
+import { pageTransport, UdpEgressWorld } from "../../waffle/tests/udp-egress-world.ts"
+import { runNetworkCases } from "./network-cases.ts"
 
 Reflect.set(
   globalThis,
   "pythonNetworkResult",
   (async () => {
-    const dns = new DnsWorld(pageDnsTransport());
-    const udp = new UdpEgressWorld(pageTransport());
+    const dns = new DnsWorld(pageDnsTransport())
+    const udp = new UdpEgressWorld(pageTransport())
     const runtime = createRuntime({
       workers: {
         fs: "/waffle-dist/browser/fs-worker.js",
@@ -16,9 +16,9 @@ Reflect.set(
         processOwner: "/waffle-dist/browser/process-owner-worker.js",
       },
       filesystem: { storage: "memory" },
-    });
+    })
     try {
-      await udp.start();
+      await udp.start()
       return await runNetworkCases(
         runtime,
         {
@@ -28,12 +28,12 @@ Reflect.set(
         },
         dns,
         udp,
-      );
+      )
     } finally {
-      await runtime.dispose();
-      udp.dispose();
-      dns.dispose();
-      document.body.dataset.disposed = String(runtime.disposed);
+      await runtime.dispose()
+      udp.dispose()
+      dns.dispose()
+      document.body.dataset.disposed = String(runtime.disposed)
     }
   })(),
-);
+)
