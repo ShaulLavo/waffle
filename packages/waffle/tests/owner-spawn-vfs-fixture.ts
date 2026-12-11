@@ -22,7 +22,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import type { VfsEngine } from "../vfs/engine.js";
-import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
@@ -34,6 +34,7 @@ import { swapGlobalWorker } from "./helpers/global-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 import { SignalClaim } from "../proc/signals.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
 const guestModule = new WebAssembly.Module(moduleBytes);
@@ -236,7 +237,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   const supervisor = await broker.ready();
   const kernel = host.kernel;
   const hooks = hookKernelRequests(kernel);
-  const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
+  const processTable = Reflect.get(kernel, "processTable") as FsContextTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
   const kernelLanes = Reflect.get(
     Reflect.get(kernel, "supervisor") as LaneSupervisor,
@@ -284,7 +285,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
 
   /** A guest image spawned by the root and running. */
   async function source(): Promise<OwnerVfsImage> {
-    const pid = await rootClient.spawnAsync(root.pid, guestRequest());
+    const pid = await publishHostSpawn(rootClient, root.pid, guestRequest());
     await flush();
     return image(pid);
   }

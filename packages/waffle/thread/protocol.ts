@@ -1,4 +1,4 @@
-import type { FileStat } from "../core/filesystem.ts";
+import type { FilestatFields } from "../core/wasi/filestat.ts";
 
 import { objectFreeze } from "../proc/intrinsics/core.ts";
 
@@ -48,6 +48,10 @@ export interface ThreadDescriptorStat {
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
 }
+/** An inode's stat, with the Preview 1 filetype the service worked out as the main thread does. */
+interface ThreadInodeStat extends FilestatFields {
+  readonly inodeType: number;
+}
 /** The stat of a descriptor with no inode: a pipe, terminal or socket stream. */
 interface ThreadStreamStat {
   /** Preview 1 filetype. */
@@ -59,6 +63,6 @@ export const ThreadResultKind = objectFreeze({ OK: "ok", ERROR: "error" } as con
 export type ThreadResult =
   | {
       kind: typeof ThreadResultKind.OK;
-      value: number | bigint | FileStat | ThreadDescriptorStat | ThreadStreamStat;
+      value: number | bigint | ThreadInodeStat | ThreadDescriptorStat | ThreadStreamStat;
     }
   | { kind: typeof ThreadResultKind.ERROR; errno: number };

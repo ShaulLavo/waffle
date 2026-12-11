@@ -8,6 +8,7 @@ import {
 } from "../proc/worker-client.js";
 import type { MemoryGroupHandle, MemoryGroupSnapshot } from "../group/state.js";
 import { prepareLinkPlan, type LinkedWorkerRequest } from "../link/index.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -167,7 +168,7 @@ async function harness() {
   const supervisor: RuntimeSupervisor = await service.ready();
   await runtime.filesystem.mkdirp("/tmp");
   const launch = async (role: string, cwd = "/", worker?: unknown): Promise<number> => {
-    const pid = await client.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(client, root.pid, {
       executable: "/member",
       argv: [role],
       env: {},

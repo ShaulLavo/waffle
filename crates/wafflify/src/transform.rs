@@ -3,8 +3,12 @@
 //! The pass scans and admits the input, computes the closure over `wafflify.suspend`, emits
 //! every closure function with sites, then writes the module again with:
 //! - the suspend import removed and its calls pointed at the generated leaf;
-//! - the generated functions (leaf, root wrapper, ABI exports, arena chunk management, record
-//!   and layout helpers) appended after the module's own;
+//! - each closure function's normal body in its place;
+//! - the generated functions appended after the module's own, in this order: the rewind copies
+//!   (a split copy's slot holds its restore prologue), the leaf, root wrapper, ABI exports,
+//!   arena chunk management, record and layout helpers, the split copies' resume bodies, the
+//!   functions outlined from restore prologues and resume bodies, and last the functions
+//!   outlined from normal bodies;
 //! - the pass's globals appended after the module's own;
 //! - `_start` exported as the root wrapper, and the ABI exports added;
 //! - the name section rebuilt with the new indices and the generated names.
@@ -15,6 +19,8 @@ use crate::abi;
 use crate::admit::{Admission, Rejection, Rule, Side};
 use crate::closure::{Closure, Refinement};
 use crate::emit::{self, Copies, Remap, Rewind};
+use crate::functions::FunctionMap;
+use crate::hints::{self, BRANCH_HINT_SECTION, FunctionHints};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
@@ -23,10 +29,9 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use wasm_encoder::Encode;
 use wasm_encoder::reencode::Reencode;
 use wasm_encoder::{
-    BranchHint, BranchHints, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
+    BranchHint, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
     ElementSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
     GlobalSection, GlobalType, ImportSection, IndirectNameMap, MemorySection, NameMap, NameSection,
     TableSection, TagSection, TypeSection,
@@ -35,9 +40,6 @@ use wasmparser::{
     CompositeInnerType, ExternalKind, FuncValidatorAllocations, Name, Parser, Payload, TypeRef,
     ValType, Validator, WasmFeatures,
 };
-
-/// The custom section that carries branch hints; the pass replaces any the input has.
-const BRANCH_HINT_SECTION: &str = "metadata.code.branch_hint";
 
 /// The largest function body, in encoded bytes, that JavaScriptCore compiles with its optimizing
 /// tier (`maximumOMGCandidateCost`). A larger body runs unoptimized in Safari for the life of the
@@ -50,13 +52,23 @@ pub const OPTIMIZING_TIER_MAX_BODY_BYTES: u32 = 100_000;
 /// differently.
 pub const SPLIT_COPIES_ABOVE: u32 = 96_000;
 
-#[derive(Clone, Copy, Debug)]
+/// The default outline threshold: a normal body or a split copy's resume body over this many
+/// emitted bytes is outlined until it and every function outlined from it are at most this size,
+/// and a restore prologue over it calls restore functions, all under
+/// [`OPTIMIZING_TIER_MAX_BODY_BYTES`] with the same margin as [`SPLIT_COPIES_ABOVE`].
+pub const OUTLINE_ABOVE: u32 = 96_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransformOptions {
     pub levers: Levers,
     /// Split every rewind copy whose emitted body is over this many bytes into a restore
     /// prologue, in the copy's slot, and a resume body that takes the frame's locals as
     /// parameters. Zero splits every copy.
     pub split_copies_above: u32,
+    /// Outline runs of a normal body or a split copy's resume body into functions of their own
+    /// while it is over this many bytes, and split a restore prologue over it into restore
+    /// functions. Zero outlines every run it can.
+    pub outline_above: u32,
 }
 
 impl Default for TransformOptions {
@@ -64,6 +76,7 @@ impl Default for TransformOptions {
         TransformOptions {
             levers: Levers::default(),
             split_copies_above: SPLIT_COPIES_ABOVE,
+            outline_above: OUTLINE_ABOVE,
         }
     }
 }
@@ -191,14 +204,38 @@ pub struct TransformStats {
     pub split_copies: u32,
     pub resume_base: u32,
     pub resume_bytes: usize,
-    /// The largest body on the rewind path (a copy, a restore prologue or a resume body), and how
-    /// many such bodies are over [`OPTIMIZING_TIER_MAX_BODY_BYTES`].
+    /// Functions outlined from prologues and resume bodies (they follow the resume bodies), and
+    /// their encoded bytes.
+    pub outlined_functions: u32,
+    pub outlined_bytes: usize,
+    /// Functions outlined from normal bodies (they follow those), and their encoded bytes.
+    pub normal_outlined_functions: u32,
+    pub normal_outlined_bytes: usize,
+    /// The largest body on the rewind path (a copy, a restore prologue, a resume body or a
+    /// function outlined from one), and how many such bodies are over
+    /// [`OPTIMIZING_TIER_MAX_BODY_BYTES`].
     pub largest_rewind_body_bytes: usize,
     pub rewind_bodies_over_cutoff: u32,
+    /// The same for the normal path: every defined function's body and the functions outlined
+    /// from normal bodies; and how many input bodies were over the cutoff.
+    pub largest_normal_body_bytes: usize,
+    pub normal_bodies_over_cutoff: u32,
+    pub input_bodies_over_cutoff: u32,
+    /// Bodies over the cutoff that the rules allow none to be: one on the rewind path, a
+    /// function outlined from a normal body, or a normal body whose input body was under it.
+    pub cutoff_breaches: u32,
+    /// Bodies over the cutoff in functions with more than 1,000 values (the most an engine
+    /// accepts as a function's parameters), which are neither split nor outlined.
+    pub wide_bodies_over_cutoff: u32,
 }
 
 pub struct Transformed {
+    /// The module, with its branch-hint section.
     pub bytes: Vec<u8>,
+    /// The same hints as a list, for a pass that moves code after this one.
+    pub hints: Vec<FunctionHints>,
+    /// Where each defined function and rewind copy came from.
+    pub functions: FunctionMap,
     pub stats: TransformStats,
 }
 
@@ -334,25 +371,94 @@ fn root_of(module: &Module<'_>, facts: &Facts<'_>) -> Option<u32> {
 /// The transformed code of every defined function.
 struct Code {
     section: CodeSection,
-    /// Rewind copies with their type indices, by ordinal.
-    copies: Vec<(u32, Function)>,
-    /// Resume bodies with their type indices, from `stats.resume_base`.
-    resumes: Vec<(u32, Function)>,
-    /// The input function of each resume body, in order.
-    resumed: Vec<u32>,
-    hints: BranchHints,
+    /// Rewind copies, encoded, with their type indices, by ordinal.
+    copies: Vec<Typed<Vec<u8>>>,
+    placed: Placed,
+    hints: Vec<FunctionHints>,
     stats: TransformStats,
 }
 
-/// Split copies while emission runs: each prologue waits for its resume body's index, which
-/// follows every function the pass generates.
+/// A generated function's type index and body.
+type Typed<B> = (u32, B);
+
+/// Bodies whose calls wait for indices that follow every function the pass generates: split
+/// copies' prologues and resume bodies, the functions outlined from a function's bodies, and so
+/// every normal body, which may call them.
 #[derive(Default)]
-struct Splits {
-    /// The prologue and its slot in the copies.
-    prologues: Vec<(usize, emit::Prologue)>,
-    /// The resume body's type, body and hints.
-    resumes: Vec<(u32, Function, Vec<BranchHint>)>,
+struct Pending {
+    /// Every defined function's body, by position, its group of normal-path outlined functions,
+    /// and whether the body may be over the optimizing tier's cutoff.
+    normal: Vec<(emit::Patched, Option<usize>, Allowance)>,
+    /// Each prologue's slot in the copies, the prologue, and its function's rewind-path group.
+    prologues: Vec<(usize, emit::Prologue, Option<usize>)>,
+    /// Each resume body's function, type and body, and its function's rewind-path group.
+    resumes: Vec<(u32, Typed<emit::Patched>, Option<usize>)>,
+    /// Per function with outlined functions on the rewind path, then per function with them on
+    /// the normal path: the function, its first such function's number, and the functions.
+    groups: [Vec<Group>; 2],
+}
+
+/// A function's outlined functions on one path: the function, the first one's number, and the
+/// functions in number order.
+type Group = (u32, u32, Vec<Typed<emit::Patched>>);
+
+/// Which of a function's bodies may be over [`OPTIMIZING_TIER_MAX_BODY_BYTES`]. Any other body
+/// over it breaks the cutoff rules: no body on the rewind path and no outlined function is over
+/// it, and no normal body crosses it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Allowance {
+    /// None of them.
+    None,
+    /// The normal body, whose input body was already over the cutoff.
+    Input,
+    /// All of them: the function has more values than
+    /// [`outline::MAX_FUNCTION_VALUES`](crate::outline::MAX_FUNCTION_VALUES), too many to pass
+    /// to a function the pass outlines, so it is neither split nor outlined.
+    Wide,
+}
+
+impl Allowance {
+    /// A normal body's allowance, from its input body's size and its function's width.
+    fn normal(input_bytes: usize, wide: bool) -> Allowance {
+        if wide {
+            return Allowance::Wide;
+        }
+        if over_cutoff(input_bytes) {
+            return Allowance::Input;
+        }
+        Allowance::None
+    }
+
+    /// A whole rewind copy's allowance, from its function's width.
+    fn rewind(wide: bool) -> Allowance {
+        if wide {
+            return Allowance::Wide;
+        }
+        Allowance::None
+    }
+
+    /// Counts a body over the cutoff on `path` as exempt or as a breach.
+    fn count(self, stats: &mut TransformStats, path: usize) {
+        match (self, path) {
+            (Allowance::Wide, _) => stats.wide_bodies_over_cutoff += 1,
+            (Allowance::Input, NORMAL) => {}
+            _ => stats.cutoff_breaches += 1,
+        }
+    }
+}
+
+/// [`Pending::groups`] by path.
+const REWIND: usize = 0;
+const NORMAL: usize = 1;
+
+/// The resume bodies and outlined functions, placed after every other function.
+struct Placed {
+    /// Resume bodies, then outlined functions, encoded, from `stats.resume_base`.
+    bodies: Vec<Typed<Vec<u8>>>,
+    /// The input function of each resume body.
     resumed: Vec<u32>,
+    /// The input function and number of each outlined function, the rewind path's first.
+    outlined: Vec<(u32, u32)>,
 }
 
 /// A pass bug while emitting one function's code, worded like admission's rejections.
@@ -370,14 +476,13 @@ fn emit_code(
     remap: &mut Remap,
     copies: &Copies,
     admission: &mut Admission,
-    split_above: u32,
+    thresholds: emit::Thresholds,
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
-    let mut section = CodeSection::new();
-    let mut hints = BranchHints::new();
-    let mut copy_bodies: Vec<(u32, Function)> = Vec::new();
+    let mut hints = Vec::new();
+    let mut copy_bodies: Vec<Typed<Vec<u8>>> = Vec::new();
     let mut copy_hints: Vec<(u32, Vec<BranchHint>)> = Vec::new();
-    let mut splits = Splits::default();
+    let mut pending = Pending::default();
     let mut stats = TransformStats {
         closure_functions: closure.len(),
         ..TransformStats::default()
@@ -385,18 +490,30 @@ fn emit_code(
     let mut allocations = FuncValidatorAllocations::default();
     let imported = module.imported_functions();
     let bodies = core::mem::take(&mut module.bodies);
-    for (position, pending) in bodies.into_iter().enumerate() {
+    for (position, pending_body) in bodies.into_iter().enumerate() {
         let function = imported + position as u32;
-        let body = pending.body.clone();
+        let body = pending_body.body.clone();
+        let range = body.range();
+        let input_bytes = (range.end - range.start) as usize;
+        stats.input_bodies_over_cutoff += u32::from(over_cutoff(input_bytes));
         if !closure.contains(function) {
-            allocations = ir::validate(pending, allocations, admission, function, &module.types)?;
-            remap.parse_function_body(&mut section, body)?;
+            allocations = ir::validate(
+                pending_body,
+                allocations,
+                admission,
+                function,
+                &module.types,
+            )?;
+            let allowance = Allowance::normal(input_bytes, false);
+            pending
+                .normal
+                .push((reencoded(remap, &body)?, None, allowance));
             continue;
         }
         let (ir, returned) = ir::build(
             module,
             closure,
-            pending,
+            pending_body,
             allocations,
             admission,
             budget,
@@ -405,31 +522,48 @@ fn emit_code(
         allocations = returned;
         let emitted = if admission.is_admitted() {
             let ordinal = copies.ordinal[&function];
-            emit::function(&ir, shared, remap, copies, ordinal, split_above)
+            emit::function(&ir, shared, remap, copies, ordinal, thresholds)
                 .map_err(|error| emit_error(module, function, error))?
         } else {
             None
         };
         let ty = module.function_types[function as usize];
-        let Some(emitted) = emitted else {
-            remap.parse_function_body(&mut section, body)?;
-            copy_bodies.push((ty, unreachable_body()));
+        let Some(mut emitted) = emitted else {
+            let allowance = Allowance::normal(input_bytes, false);
+            pending
+                .normal
+                .push((reencoded(remap, &body)?, None, allowance));
+            let copy = unreachable_body();
+            measure_rewind_body(&mut stats, copy.len(), Allowance::None);
+            copy_bodies.push((ty, copy));
             continue;
         };
+        let mut outlined = Vec::new();
+        for function in core::mem::take(&mut emitted.outlined) {
+            let ty = shared.types.index(&function.params, &function.results)?;
+            outlined.push((ty, function.body));
+        }
+        let normal_outlined = outlined.split_off(emitted.rewind_outlined as usize);
+        let rewind_group = pending.group(REWIND, (function, 0), outlined);
+        let normal_group =
+            pending.group(NORMAL, (function, emitted.rewind_outlined), normal_outlined);
         match emitted.rewind {
             Rewind::Whole(copy, hints) => {
                 stats.copy_body_bytes += copy.byte_len();
                 stats.branch_hints += hints.len() as u32;
                 copy_hints.push((copies.base + copies.ordinal[&function], hints));
-                copy_bodies.push((ty, copy));
+                let allowance = Allowance::rewind(emitted.wide);
+                measure_rewind_body(&mut stats, copy.byte_len(), allowance);
+                copy_bodies.push((ty, copy.into_raw_body()));
             }
             Rewind::Split(split) => {
                 let resume_type = shared.types.index(&split.params, &ir.results)?;
-                splits.prologues.push((copy_bodies.len(), split.prologue));
-                splits
+                pending
+                    .prologues
+                    .push((copy_bodies.len(), split.prologue, rewind_group));
+                pending
                     .resumes
-                    .push((resume_type, split.resume, split.hints));
-                splits.resumed.push(function);
+                    .push((function, (resume_type, split.resume), rewind_group));
                 copy_bodies.push((ty, unreachable_body()));
             }
         }
@@ -448,76 +582,192 @@ fn emit_code(
             .count() as u32;
         stats.checks += emitted.checks;
         stats.max_record_bytes = stats.max_record_bytes.max(record);
-        let range = body.range();
-        stats.original_body_bytes += (range.end - range.start) as usize;
-        stats.transformed_body_bytes += emitted.function.byte_len();
-        stats.branch_hints += emitted.hints.len() as u32;
-        section.function(&emitted.function);
-        hints.function_hints(remap.function(function), emitted.hints);
+        stats.original_body_bytes += input_bytes;
+        let normal_hints = core::mem::take(&mut emitted.function.hints);
+        stats.branch_hints += normal_hints.len() as u32;
+        push_hints(&mut hints, remap.function(function), normal_hints);
+        let allowance = Allowance::normal(input_bytes, emitted.wide);
+        pending
+            .normal
+            .push((emitted.function, normal_group, allowance));
     }
     // Every layout exists by now, so the resume bodies' indices are known.
-    let resume_base = shared.functions.layouts + 2 * shared.layouts.len() as u32;
-    let resumed = core::mem::take(&mut splits.resumed);
-    let resumes = place_resumes(
-        splits,
+    let resume_base = shared.after_layouts();
+    let mut section = CodeSection::new();
+    let placed = place(
+        pending,
         resume_base,
-        &mut copy_bodies,
+        (&mut section, &mut copy_bodies),
         &mut copy_hints,
         &mut stats,
     );
+    copy_hints.sort_by_key(|(index, _)| *index);
     for (index, function_hints) in copy_hints {
-        hints.function_hints(index, function_hints);
+        push_hints(&mut hints, index, function_hints);
     }
     Ok(Code {
         section,
         copies: copy_bodies,
-        resumes,
-        resumed,
+        placed,
         hints,
         stats,
     })
 }
 
-/// Places the resume bodies from `resume_base`, after every other function: finishes each
-/// prologue's call into its copy slot and returns the resume bodies with their type indices.
-fn place_resumes(
-    splits: Splits,
+/// Records one function's hints: functions come in increasing index order.
+fn push_hints(list: &mut Vec<FunctionHints>, function: u32, hints: Vec<BranchHint>) {
+    list.push(FunctionHints { function, hints });
+}
+
+impl Pending {
+    /// Adds a function's outlined functions on one path, numbered from `first`, and returns
+    /// their group.
+    fn group(
+        &mut self,
+        path: usize,
+        (function, first): (u32, u32),
+        outlined: Vec<Typed<emit::Patched>>,
+    ) -> Option<usize> {
+        if outlined.is_empty() {
+            return None;
+        }
+        self.groups[path].push((function, first, outlined));
+        Some(self.groups[path].len() - 1)
+    }
+}
+
+/// An input body as it is, through the index remap.
+fn reencoded(
+    remap: &mut Remap,
+    body: &wasmparser::FunctionBody<'_>,
+) -> Result<emit::Patched, TransformError> {
+    let mut function = remap.new_function_with_parsed_locals(body)?;
+    let mut reader = body.get_operators_reader()?;
+    while !reader.eof() {
+        function.instruction(&remap.parse_instruction(&mut reader)?);
+    }
+    Ok(emit::Patched {
+        body: function,
+        hints: Vec::new(),
+        calls: Vec::new(),
+    })
+}
+
+/// Places the resume bodies from `resume_base`, after every other function, then each
+/// function's outlined functions, and finishes every body that calls them: the normal bodies
+/// into the code section, the prologues into their copy slots.
+fn place(
+    pending: Pending,
     resume_base: u32,
-    copy_bodies: &mut [(u32, Function)],
+    (section, copy_bodies): (&mut CodeSection, &mut [Typed<Vec<u8>>]),
     copy_hints: &mut Vec<(u32, Vec<BranchHint>)>,
     stats: &mut TransformStats,
-) -> Vec<(u32, Function)> {
-    for (index, (slot, prologue)) in (resume_base..).zip(splits.prologues) {
-        let prologue = prologue.finish(index);
-        stats.copy_body_bytes += prologue.byte_len();
-        copy_bodies[slot].1 = prologue;
+) -> Placed {
+    // Per path and group: what a call of number `n` adds `n` to.
+    let mut first: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    let mut next = resume_base + pending.resumes.len() as u32;
+    for path in [REWIND, NORMAL] {
+        for (_, number, outlined) in &pending.groups[path] {
+            first[path].push(next - number);
+            next += outlined.len() as u32;
+        }
     }
-    let mut resumes = Vec::new();
-    for (index, (ty, body, hints)) in (resume_base..).zip(splits.resumes) {
-        stats.resume_bytes += body.byte_len();
-        stats.branch_hints += hints.len() as u32;
-        copy_hints.push((index, hints));
-        resumes.push((ty, body));
+    let first_of = |path: usize, group: Option<usize>| group.map_or(0, |group| first[path][group]);
+    for (normal, group, allowance) in pending.normal {
+        let bytes = normal.finish(first_of(NORMAL, group));
+        stats.transformed_body_bytes += bytes.len();
+        measure_normal_body(stats, bytes.len(), allowance);
+        section.raw(&bytes);
     }
-    stats.split_copies = resumes.len() as u32;
+    for (resume, (slot, prologue, group)) in (resume_base..).zip(pending.prologues) {
+        let bytes = prologue.finish(resume, first_of(REWIND, group));
+        stats.copy_body_bytes += bytes.len();
+        measure_rewind_body(stats, bytes.len(), Allowance::None);
+        copy_bodies[slot].1 = bytes;
+    }
+    let mut placed = Placed {
+        bodies: Vec::new(),
+        resumed: Vec::new(),
+        outlined: Vec::new(),
+    };
+    for (index, (function, (ty, body), group)) in (resume_base..).zip(pending.resumes) {
+        stats.resume_bytes += body.body.byte_len();
+        let bytes = finish(body, (index, first_of(REWIND, group)), copy_hints, stats);
+        measure_rewind_body(stats, bytes.len(), Allowance::None);
+        placed.bodies.push((ty, bytes));
+        placed.resumed.push(function);
+    }
+    for (path, groups) in pending.groups.into_iter().enumerate() {
+        for ((function, number, outlined), first) in groups.into_iter().zip(&first[path]) {
+            for (number, (ty, body)) in (number..).zip(outlined) {
+                let index = first + number;
+                let bytes = finish(body, (index, *first), copy_hints, stats);
+                place_outlined(stats, path, bytes.len());
+                placed.bodies.push((ty, bytes));
+                placed.outlined.push((function, number));
+            }
+        }
+    }
+    stats.split_copies = placed.resumed.len() as u32;
     stats.resume_base = resume_base;
-    resumes
+    placed
+}
+
+/// Counts an outlined function on its path.
+fn place_outlined(stats: &mut TransformStats, path: usize, bytes: usize) {
+    if path == REWIND {
+        stats.outlined_functions += 1;
+        stats.outlined_bytes += bytes;
+        measure_rewind_body(stats, bytes, Allowance::None);
+        return;
+    }
+    stats.normal_outlined_functions += 1;
+    stats.normal_outlined_bytes += bytes;
+    measure_normal_body(stats, bytes, Allowance::None);
+}
+
+/// A resume body or outlined function at `index`, with its calls of its function's outlined
+/// functions naming them from `first`.
+fn finish(
+    mut body: emit::Patched,
+    (index, first): (u32, u32),
+    copy_hints: &mut Vec<(u32, Vec<BranchHint>)>,
+    stats: &mut TransformStats,
+) -> Vec<u8> {
+    let hints = core::mem::take(&mut body.hints);
+    stats.branch_hints += hints.len() as u32;
+    copy_hints.push((index, hints));
+    body.finish(first)
+}
+
+pub(crate) fn over_cutoff(bytes: usize) -> bool {
+    bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize
+}
+
+/// Records one normal-path body's size against the optimizing tier's cutoff.
+fn measure_normal_body(stats: &mut TransformStats, bytes: usize, allowance: Allowance) {
+    stats.largest_normal_body_bytes = stats.largest_normal_body_bytes.max(bytes);
+    if over_cutoff(bytes) {
+        stats.normal_bodies_over_cutoff += 1;
+        allowance.count(stats, NORMAL);
+    }
 }
 
 /// Records one rewind-path body's size against the optimizing tier's cutoff.
-fn measure_rewind_body(stats: &mut TransformStats, bytes: usize) {
+fn measure_rewind_body(stats: &mut TransformStats, bytes: usize, allowance: Allowance) {
     stats.largest_rewind_body_bytes = stats.largest_rewind_body_bytes.max(bytes);
-    if bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize {
+    if over_cutoff(bytes) {
         stats.rewind_bodies_over_cutoff += 1;
+        allowance.count(stats, REWIND);
     }
 }
 
 /// The copy of a closure function that has no live site: it is never on a captured stack.
-fn unreachable_body() -> Function {
+fn unreachable_body() -> Vec<u8> {
     let mut body = Function::new([]);
     body.instruction(&wasm_encoder::Instruction::Unreachable);
     body.instruction(&wasm_encoder::Instruction::End);
-    body
+    body.into_raw_body()
 }
 
 /// Rewind copies, by ordinal: every defined closure function, in index order.
@@ -538,12 +788,17 @@ fn copies_of(module: &Module<'_>, closure: &Closure, base: u32, table: u32) -> C
 /// The generated functions, in index order, with their type indices.
 struct Generated {
     types: Vec<u32>,
-    bodies: Vec<Function>,
+    /// Encoded bodies.
+    bodies: Vec<Vec<u8>>,
 }
 
 impl Generated {
     fn push(&mut self, ty: u32, body: Function) -> usize {
-        let bytes = body.byte_len();
+        self.push_encoded(ty, body.into_raw_body())
+    }
+
+    fn push_encoded(&mut self, ty: u32, body: Vec<u8>) -> usize {
+        let bytes = body.len();
         self.types.push(ty);
         self.bodies.push(body);
         bytes
@@ -554,8 +809,8 @@ fn generate(
     module: &Module<'_>,
     shared: &mut Shared,
     root: (u32, u32, Option<u32>),
-    copies: Vec<(u32, Function)>,
-    resumes: Vec<(u32, Function)>,
+    copies: Vec<Typed<Vec<u8>>>,
+    resumes: Vec<Typed<Vec<u8>>>,
     saved_globals: &[(u32, ValType)],
     stats: &mut TransformStats,
 ) -> Result<Generated, RuntimeError> {
@@ -565,10 +820,9 @@ fn generate(
         bodies: Vec::new(),
     };
     let (root_input, root_output, root_copy) = root;
+    let copy_count = copies.len();
     for (ty, body) in copies {
-        let bytes = generated.push(ty, body);
-        stats.copy_bytes += bytes;
-        measure_rewind_body(stats, bytes);
+        stats.copy_bytes += generated.push_encoded(ty, body);
     }
     let (params, results) = ir::callee_signature(module, module::Callee::Direct(root_input));
     let root_type = module.function_types[root_input as usize];
@@ -634,9 +888,14 @@ fn generate(
         stats.layout_helper_bytes += generated.push(restore, restore_body);
     }
     stats.layouts = layouts.len() as u32;
+    // The generated functions start with the copies, then the leaf.
+    let placed = shared.functions.leaf + (generated.bodies.len() - copy_count) as u32;
+    if placed != stats.resume_base {
+        let called = stats.resume_base;
+        return Err(RuntimeError::ResumeIndex { called, placed });
+    }
     for (ty, body) in resumes {
-        let bytes = generated.push(ty, body);
-        measure_rewind_body(stats, bytes);
+        generated.push_encoded(ty, body);
     }
     Ok(generated)
 }
@@ -673,7 +932,10 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         &mut remap,
         &copies,
         &mut admission,
-        options.split_copies_above,
+        emit::Thresholds {
+            split_above: options.split_copies_above,
+            outline_above: options.outline_above,
+        },
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
     let image_bytes = runtime::record_bytes(&globals_image)?;
@@ -697,13 +959,19 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
                 .map(|ordinal| copies.base + ordinal),
         ),
         core::mem::take(&mut code.copies),
-        core::mem::take(&mut code.resumes),
+        core::mem::take(&mut code.placed.bodies),
         &facts.saved_globals,
         &mut code.stats,
     )?;
     for body in &generated.bodies {
-        code.section.function(body);
+        code.section.raw(body);
     }
+    let resumed = (
+        code.stats.resume_base,
+        &code.placed.resumed[..],
+        &code.placed.outlined[..],
+    );
+    let sources = function_map(&module, &remap, &copies, resumed);
     let writer = Writer {
         module: &module,
         facts: &facts,
@@ -711,7 +979,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         remap,
         generated: &generated,
         copies: &copies,
-        resumed: (code.stats.resume_base, &code.resumed),
+        resumed,
         copies_table: code.stats.indirect_sites > 0,
         root: functions.root,
         out: wasm_encoder::Module::new(),
@@ -723,25 +991,48 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let output = writer.write(bytes, code.section, &code.hints)?;
     verify(&output)?;
     let mut stats = code.stats;
-    stats.branch_hint_bytes = encoded_len(&code.hints);
+    stats.branch_hint_bytes = hints::encoded_len(&code.hints);
     stats.input_bytes = bytes.len();
     stats.output_bytes = output.len();
     stats.input_code_bytes = module.code_section.end as usize - module.code_section.start as usize;
     stats.output_code_bytes = code_section_bytes(&output);
     Ok(Transformed {
         bytes: output,
+        hints: code.hints,
+        functions: sources,
         stats,
     })
 }
 
-/// The encoded size of the branch-hint section, or zero when the pass writes none.
-fn encoded_len(hints: &BranchHints) -> usize {
-    if hints.is_empty() {
-        return 0;
+/// Each defined function at its new index, then each rewind copy, each resume body and each
+/// outlined function, mapped to its source.
+fn function_map(
+    module: &Module<'_>,
+    remap: &Remap,
+    copies: &Copies,
+    (resume_base, resumed, outlined): (u32, &[u32], &[(u32, u32)]),
+) -> FunctionMap {
+    let mut map = FunctionMap::default();
+    for function in module.imported_functions()..module.function_count() {
+        map.push(remap.function(function), function);
     }
-    let mut sink = Vec::new();
-    hints.encode(&mut sink);
-    sink.len()
+    let mut copied: Vec<(u32, u32)> = copies
+        .ordinal
+        .iter()
+        .map(|(function, ordinal)| (copies.base + ordinal, *function))
+        .collect();
+    copied.sort_unstable();
+    for (copy, function) in copied {
+        map.push(copy, function);
+    }
+    for (resume, function) in (resume_base..).zip(resumed) {
+        map.push(resume, *function);
+    }
+    let outlined_base = resume_base + resumed.len() as u32;
+    for (index, (function, _)) in (outlined_base..).zip(outlined) {
+        map.push(index, *function);
+    }
+    map
 }
 
 fn code_section_bytes(bytes: &[u8]) -> usize {
@@ -796,8 +1087,9 @@ struct Writer<'w, 'a> {
     remap: Remap,
     generated: &'w Generated,
     copies: &'w Copies,
-    /// The first resume body's index, and the input function of each resume body.
-    resumed: (u32, &'w [u32]),
+    /// The first resume body's index, the input function of each resume body, and the input
+    /// function and region of each outlined function after them.
+    resumed: (u32, &'w [u32], &'w [(u32, u32)]),
     /// Whether any copy rewinds through an indirect site, so the copies table is written.
     copies_table: bool,
     root: u32,
@@ -816,7 +1108,7 @@ impl Writer<'_, '_> {
         mut self,
         bytes: &[u8],
         code: CodeSection,
-        hints: &BranchHints,
+        hints: &[FunctionHints],
     ) -> Result<Vec<u8>, TransformError> {
         let mut code = Some(code);
         for payload in Parser::new(0).parse_all(bytes) {
@@ -881,7 +1173,7 @@ impl Writer<'_, '_> {
                     self.before(Order::Code)?;
                     if let Some(code) = code.take() {
                         if !hints.is_empty() {
-                            self.out.section(hints);
+                            self.out.section(&hints::section(hints));
                         }
                         self.out.section(&code);
                     }
@@ -1093,14 +1385,21 @@ impl Writer<'_, '_> {
                 functions.push((self.copies.base + ordinal, copy));
             }
         }
-        let (resume_base, resumed) = self.resumed;
+        let (resume_base, resumed, outlined) = self.resumed;
         for (index, function) in (resume_base..).zip(resumed) {
             if let Some(name) = self.module.names.get(function) {
                 functions.push((index, format!("{name}{}", runtime::RESUME_BODY_SUFFIX)));
             }
         }
+        let outlined_base = resume_base + resumed.len() as u32;
+        for (index, (function, region)) in (outlined_base..).zip(outlined) {
+            if let Some(name) = self.module.names.get(function) {
+                let suffix = runtime::OUTLINED_SUFFIX;
+                functions.push((index, format!("{name}{suffix}{region}")));
+            }
+        }
         for layout in 0..self.shared.layouts.len() as u32 {
-            let save = fixed.layouts + 2 * layout;
+            let save = fixed.layout_helper(layout);
             functions.push((save, format!("{}{layout}", runtime::SAVE_HELPER_PREFIX)));
             functions.push((
                 save + 1,

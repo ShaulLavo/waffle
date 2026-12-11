@@ -31,6 +31,10 @@ Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
 
+Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` and the terminals, is a
+character device, as on Linux: `stat`, `fstat` and the directory entry report Preview 1 filetype 2
+(`CHARACTER_DEVICE`), which libc reports as `S_IFCHR` and `DT_CHR`.
+
 With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
 directories. Once created, those directories remain if opening or attaching the disk fails, as
 they would after `mkdir -p` followed by a failed mount.

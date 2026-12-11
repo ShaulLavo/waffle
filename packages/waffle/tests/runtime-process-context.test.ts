@@ -68,6 +68,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 let runtime: Runtime | undefined;
@@ -237,7 +238,7 @@ async function runChild(
     postMessage: (message) => notices.push(message),
     processOwner: service.processOwner(root),
   });
-  const child = await client.spawnAsync(root, {
+  const child = await publishHostSpawn(client, root, {
     processKind,
     executable: "/app",
     argv: [],

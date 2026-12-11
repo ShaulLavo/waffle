@@ -8,8 +8,12 @@ import {
   RIGHT_PATH_FILESTAT_GET,
   RIGHTS_ALL,
 } from "../core/rights.js";
+import { createNullDevice } from "../core/devices.js";
 import { Wasi } from "../core/wasi.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
+import { filetype } from "../core/wasi/filestat.js";
+import { FT_CHAR } from "../core/wasi/preview1-flags.js";
+import { allocateTtyTable } from "../proc/tty/table.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { PathStat } from "../vfs/types.js";
 import { pathStatToFileStat } from "../vfs/wasi/errno-map.js";
@@ -39,6 +43,10 @@ const EROFS = 69;
 const ENOTCAPABLE = 76;
 const PATH = 1024;
 const STAT = 4096;
+/** The extended filestat: the Preview 1 record, four u32 words, u64 blocks and u64 rdev. */
+const EXT_BYTES = 96;
+/** Extended filestat flag: the rdev word carries a character device's number. */
+const FILESTAT_EXT_RDEV = 16;
 const MACHINE_ID = "0123456789abcdef0123456789abcdef";
 
 const extModule = guestModule("runtime_fs", [
@@ -91,6 +99,7 @@ function createExtHarness(
     uid: view().getUint32(STAT + 72, true),
     gid: view().getUint32(STAT + 76, true),
     blocks: view().getBigUint64(STAT + 80, true),
+    rdev: view().getBigUint64(STAT + 88, true),
   });
   const fdExtRaw = guestFunction(instance, "fd_filestat_ext");
   const pathExtRaw = guestFunction(instance, "path_filestat_ext");
@@ -105,11 +114,11 @@ function createExtHarness(
     pathExtRaw,
     pathAccessRaw,
     writePath,
-    pathExt(name: string, flags = FOLLOW, dirfd = 3, bufLen = 88) {
+    pathExt(name: string, flags = FOLLOW, dirfd = 3, bufLen = EXT_BYTES) {
       const errno = pathExtRaw(dirfd, flags, PATH, writePath(name), STAT, bufLen);
       return { errno, stat: errno === 0 ? readExt() : undefined };
     },
-    fdExt(fd: number, bufLen = 88) {
+    fdExt(fd: number, bufLen = EXT_BYTES) {
       const errno = fdExtRaw(fd, STAT, bufLen);
       return { errno, stat: errno === 0 ? readExt() : undefined };
     },
@@ -153,14 +162,14 @@ test("old-profile raw Wasm importing removed *_filestat_get_ext is refused at in
   );
 });
 
-test("fd_filestat_ext and path_filestat_ext write 88 bytes and reject buf_len !== 88 untouched", () => {
+test("fd_filestat_ext and path_filestat_ext write 96 bytes and reject any other buf_len untouched", () => {
   const fs = new TestVfs();
   cleanup.push(() => fs.close());
   fs.writeFile("/sample", new Uint8Array(12), 0o644);
   const harness = createExtHarness(fs);
   const sentinel = new Uint8Array(128).fill(0xa5);
 
-  for (const badLen of [0, 64, 80, 87, 89, 96, -1]) {
+  for (const badLen of [0, 64, 80, 88, 95, 97, -1]) {
     for (const fd of [3, 999]) {
       harness.mem().set(sentinel, STAT);
       expect(harness.fdExt(fd, badLen).errno).toBe(EINVAL);
@@ -173,19 +182,19 @@ test("fd_filestat_ext and path_filestat_ext write 88 bytes and reject buf_len !=
   }
 
   harness.mem().set(sentinel, STAT);
-  const okPath = harness.pathExt("sample", FOLLOW, 3, 88);
+  const okPath = harness.pathExt("sample", FOLLOW, 3, EXT_BYTES);
   expect(okPath.errno).toBe(0);
   expect(okPath.stat).toMatchObject({ flags: 7, mode: 0o644, blocks: 8n });
-  expect(Array.from(harness.mem().subarray(STAT + 88, STAT + 128))).toEqual(
-    Array.from(sentinel.subarray(88)),
+  expect(Array.from(harness.mem().subarray(STAT + EXT_BYTES, STAT + 128))).toEqual(
+    Array.from(sentinel.subarray(EXT_BYTES)),
   );
 
   harness.mem().set(sentinel, STAT);
-  const okFd = harness.fdExt(3, 88);
+  const okFd = harness.fdExt(3, EXT_BYTES);
   expect(okFd.errno).toBe(0);
   expect(okFd.stat).toMatchObject({ filetype: 3, flags: 7, blocks: 0n });
-  expect(Array.from(harness.mem().subarray(STAT + 88, STAT + 128))).toEqual(
-    Array.from(sentinel.subarray(88)),
+  expect(Array.from(harness.mem().subarray(STAT + EXT_BYTES, STAT + 128))).toEqual(
+    Array.from(sentinel.subarray(EXT_BYTES)),
   );
 });
 
@@ -217,16 +226,17 @@ describe.each(["tmpfs", "diskfs"] as const)("st_blocks parity on %s", (backend) 
     }
     expect(harness.pathExt("sub").stat).toMatchObject({ filetype: 3, flags: 7, blocks: 0n });
     expect(harness.pathExt("sym", 0).stat).toMatchObject({ filetype: 7, flags: 7, blocks: 0n });
-    // Inode-less stream (stdout) leaves FILESTAT_EXT_BLOCKS unset.
-    expect(harness.fdExt(1).stat).toMatchObject({ flags: 0, blocks: 0n });
+    // The inode-less stdout terminal leaves FILESTAT_EXT_BLOCKS unset and sets only its number.
+    expect(harness.fdExt(1).stat).toMatchObject({ flags: FILESTAT_EXT_RDEV, blocks: 0n });
   });
 });
 
 test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
-  const deviceStat = pathStatToFileStat(syntheticPathStat("device", 4096n));
+  const deviceStat = pathStatToFileStat({ ...syntheticPathStat("device", 4096n), rdev: 0x105n });
   const fifoStat = pathStatToFileStat(syntheticPathStat("fifo", 4096n));
   const fileStat = pathStatToFileStat(syntheticPathStat("file", 4096n));
-  expect(deviceStat).toMatchObject({ kind: "file", blocks: 0n });
+  expect(deviceStat).toMatchObject({ kind: "file", rdev: 0x105n, blocks: 0n });
+  expect(filetype(deviceStat)).toBe(FT_CHAR);
   expect(fifoStat).toMatchObject({ kind: "fifo", blocks: 0n });
   expect(fileStat).toMatchObject({ kind: "file", blocks: 8n });
 
@@ -243,7 +253,13 @@ test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
     },
   });
   const harness = createExtHarness(wrapped);
-  expect(harness.pathExt("devnode").stat).toMatchObject({ filetype: 4, flags: 7, blocks: 0n });
+  // A device is a character device, as on Linux, and carries its number.
+  expect(harness.pathExt("devnode").stat).toMatchObject({
+    filetype: 2,
+    flags: 7 | FILESTAT_EXT_RDEV,
+    blocks: 0n,
+    rdev: 0x105n,
+  });
   // Preview 1 has no FIFO filetype: filetype 0 with FILESTAT_EXT_FIFO (bit 3) set.
   expect(harness.pathExt("fifonode").stat).toMatchObject({ filetype: 0, flags: 15, blocks: 0n });
 });
@@ -264,8 +280,80 @@ test("fd_filestat_ext reports a pipe descriptor as a FIFO, as Linux's fstat does
   );
   // filetype 0 with FILESTAT_EXT_FIFO (bit 3) and no inode fields, so libc reports S_IFIFO.
   expect(harness.fdExt(pipe).stat).toMatchObject({ filetype: 0, flags: 8, mode: 0, blocks: 0n });
-  // A stream that is not a pipe, such as stdout here, is not a FIFO.
-  expect(harness.fdExt(1).stat).toMatchObject({ flags: 0 });
+  // A stream that is not a pipe, such as the stdout terminal here, is not a FIFO.
+  expect(harness.fdExt(1).stat).toMatchObject({ flags: FILESTAT_EXT_RDEV });
+});
+
+test("every devfs device stats as a character device with its own number", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() });
+  cleanup.push(() => fs.close());
+  const harness = createExtHarness(fs);
+  // devfs serves devices, the stdio and fd links and the pts directory, never a regular file, so
+  // every entry that is neither a link nor a directory is a device. One without a number would
+  // stat as a regular file here instead of quietly losing its type.
+  const entries = fs.readdir(fs.preopen("/dev"));
+  const devices = entries.filter((entry) => entry.kind !== "symlink" && entry.kind !== "directory");
+  expect(devices.length).toBeGreaterThanOrEqual(7);
+  const numbers = new Set<bigint>();
+  for (const { name } of devices) {
+    const stat = harness.pathExt(`dev/${name}`).stat;
+    expect([name, stat?.filetype, (stat?.flags ?? 0) & FILESTAT_EXT_RDEV]).toEqual([
+      name,
+      FT_CHAR,
+      FILESTAT_EXT_RDEV,
+    ]);
+    expect([name, stat!.rdev > 0n]).toEqual([name, true]);
+    numbers.add(stat!.rdev);
+  }
+  // No two devices share a number, so none can be taken for another.
+  expect(numbers.size).toBe(devices.length);
+});
+
+test("the extended filestat reports each character device's Linux number, so stdout is not /dev/null", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() });
+  cleanup.push(() => fs.close());
+  fs.writeFile("/file", "x");
+  const harness = createExtHarness(fs);
+  const rdev = (stat: { flags: number; rdev: bigint } | undefined) =>
+    stat && (stat.flags & FILESTAT_EXT_RDEV) !== 0 ? stat.rdev : undefined;
+  // Linux's numbers (Documentation/admin-guide/devices.txt) in the dev_t layout libc decodes.
+  const linux = [
+    ["null", 0x103n],
+    ["zero", 0x105n],
+    ["full", 0x107n],
+    ["random", 0x108n],
+    ["urandom", 0x109n],
+    ["tty", 0x500n],
+    ["ptmx", 0x502n],
+  ] as const;
+  for (const [name, number] of linux) {
+    expect([name, rdev(harness.pathExt(`dev/${name}`).stat)]).toEqual([name, number]);
+  }
+  // GNU cmp goes quiet when stdout is the same character device as /dev/null. The page's own
+  // terminal is the console, 5:1, never 1:3.
+  expect(rdev(harness.fdExt(1).stat)).toBe(0x501n);
+  // The null device a guest without devfs opens is still 1:3.
+  const bareNull = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n);
+  expect(rdev(harness.fdExt(bareNull).stat)).toBe(0x103n);
+  // A regular file has no device number.
+  expect(harness.pathExt("file").stat).toMatchObject({ rdev: 0n });
+  expect(rdev(harness.pathExt("file").stat)).toBeUndefined();
+});
+
+test("an opened /dev/zero reports 1:5 through its descriptor", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() });
+  cleanup.push(() => fs.close());
+  const host = createPathOpenHost(fs);
+  cleanup.push(() => host.wasi.descriptors.dispose());
+  installLibcProfile(host.wasi);
+  const instance = new WebAssembly.Instance(extModule, host.wasi.imports(extModule));
+  const opened = host.openRaw(3, "dev/zero");
+  expect(opened.errno).toBe(0);
+  cleanup.push(() => void host.close(opened.fd));
+  expect(guestFunction(instance, "fd_filestat_ext")(opened.fd, STAT, EXT_BYTES)).toBe(0);
+  const view = new DataView(host.memory.buffer);
+  expect(view.getUint32(STAT + 64, true) & FILESTAT_EXT_RDEV).toBe(FILESTAT_EXT_RDEV);
+  expect(view.getBigUint64(STAT + 88, true)).toBe(0x105n);
 });
 
 test("runtime_fs.path_access validates descriptors, arguments, modes, and ancestor search", () => {

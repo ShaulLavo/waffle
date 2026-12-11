@@ -8,7 +8,12 @@ export const GPU_LIMITS = Object.freeze({
   decodeValues: 65536,
 });
 
-export { GPU_ERRNO, GPU_TERMINAL } from "../display/protocol.js";
+export {
+  GPU_CONNECTION_LIMIT,
+  GPU_ERRNO,
+  GPU_SURFACE_LIMIT,
+  GPU_TERMINAL,
+} from "../display/protocol.js";
 export type ConnectionState =
   | { readonly kind: "ready" }
   | {

@@ -1,6 +1,7 @@
 import { encodeBytePath } from "../vfs/bytes.js";
+import { DevfsDriver } from "../vfs/devfs.js";
 import { VfsEngine } from "../vfs/engine.js";
-import { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { FsContextTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
@@ -96,6 +97,7 @@ async function start(message: HostStart) {
     gid: 1000,
   });
   await engine.mount({ at: "/", driver, type: "tmpfs" });
+  await engine.mount({ at: "/dev", driver: new DevfsDriver(), createMountPoint: true });
   const file = await engine.openPath(
     encodeBytePath("/file"),
     { access: "write", create: true, exclusive: true, mode: 0o600 },
@@ -110,7 +112,7 @@ async function start(message: HostStart) {
   driver.holdNextWrite = message.mode === "growth";
   const supervisor = new LaneSupervisor();
   dispatcher = new VfsKernelDispatcher(engine, supervisor, {
-    processTable: new KernelProcessTable(engine),
+    processTable: new FsContextTable(engine),
     useWaitAsyncDoorbell: true,
   });
   const admitted = supervisor.registerExternalLane(message.laneId, message.sab);

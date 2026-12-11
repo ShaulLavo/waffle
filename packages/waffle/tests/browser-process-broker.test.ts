@@ -70,6 +70,8 @@ import {
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { startChild } from "./support/spawn.js";
 
 function chargedRegistry(
   reservations: RuntimeReservations,
@@ -155,7 +157,7 @@ async function commitChild(
 ) {
   attachOwner(broker, client);
   owner.hold();
-  const pid = await client.spawnAsync(client.pid, { ...fixtureRequest, ...request });
+  const pid = await publishHostSpawn(client, client.pid, { ...fixtureRequest, ...request });
   const payload = owner.workers.at(-1)!.payloads.get(pid)!;
   return { pid, payload, transport: payload.transport };
 }
@@ -1906,7 +1908,7 @@ for (const activation of ["lazy", "eager"] as const)
         );
         processOwner.hold();
         const childPid = await bounded(
-          parent.client.spawnAsync(parentPid, spawn("descendant", parent.client.job, 1)),
+          publishHostSpawn(parent.client, parentPid, spawn("descendant", parent.client.job, 1)),
         );
         const payload = processOwner.workers.at(-1)!.payloads.get(childPid)!;
         const { reservation } = payload.transport.resources[0] as {
@@ -2303,7 +2305,7 @@ for (const controllerStop of [false, true])
     try {
       const root = await broker.adoptRoot({ memory: [] }),
         supervisor = await broker.ready();
-      const pid = supervisor.spawn(root, {
+      const pid = startChild(supervisor, root, {
         executable: "external",
         argv: [],
         env: {},
@@ -2869,7 +2871,7 @@ for (const activation of ["lazy", "eager"] as const)
             ),
           ),
           job = bun.abi.imports.job_of!(0);
-        const childPid = await bun.client.spawnAsync(bunPid, request(job)),
+        const childPid = await publishHostSpawn(bun.client, bunPid, request(job)),
           childNotice = owner.payloads.get(childPid)!;
         const child = makeClient(childNotice.transport as WorkerProcessTransport);
         const admit = async () => {
@@ -3111,7 +3113,7 @@ async function admissionFixture(
   // The owner commits the child; its launch payload waits between the owner and the page.
   owner.hold();
   const pid = await bounded(
-    client.spawnAsync(client.pid, {
+    publishHostSpawn(client, client.pid, {
       executable: "admission",
       argv: [],
       env: {},

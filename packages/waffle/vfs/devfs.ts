@@ -12,7 +12,6 @@ import {
   type InodeId,
   type InodeRecord,
   type LookupResult,
-  type NodeKind,
   type ParentLink,
   type PreparedMutation,
   type ReadlinkResult,
@@ -22,7 +21,7 @@ import {
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { SyntheticName } from "../core/synthetic-names.js";
-import { TtyDeviceKind } from "../core/filesystem.js";
+import { DeviceNumber, ptsDeviceNumber, TtyDeviceKind } from "../core/filesystem.js";
 
 const utf8Encoder = new TextEncoder();
 const MAX_CRYPTO_CHUNK = 65_536;
@@ -45,15 +44,28 @@ const ByteDevice = {
   ZERO: "zero",
 } as const;
 
-interface StaticDevEntry {
+/**
+ * A devfs node's type. A device always carries its id and its number, so its stat (which goes by
+ * `rdev`) and its directory entry (which goes by `kind`) both call it a character device.
+ */
+type DevNode =
+  | { readonly kind: typeof NodeKinds.DIRECTORY }
+  | {
+      readonly kind: typeof NodeKinds.DEVICE;
+      readonly deviceId: string;
+      /** The device's Linux number. */
+      readonly rdev: bigint;
+    };
+
+const DIRECTORY_NODE: DevNode = { kind: NodeKinds.DIRECTORY };
+
+type StaticDevEntry = DevNode & {
   readonly nameBytes: Uint8Array;
   readonly ino: InodeId;
-  readonly kind: NodeKind;
   readonly mode: number;
   readonly nlink: bigint;
-  readonly deviceId: string | undefined;
   readonly versionTag: string;
-}
+};
 
 const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
@@ -63,6 +75,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: ByteDevice.FULL,
+    rdev: DeviceNumber.FULL,
     versionTag: "dev:full",
   },
   {
@@ -72,6 +85,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: SyntheticName.NULL,
+    rdev: DeviceNumber.NULL,
     versionTag: "dev:null",
   },
   {
@@ -81,6 +95,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: TtyDeviceKind.PTMX,
+    rdev: DeviceNumber.PTMX,
     versionTag: "dev:ptmx",
   },
   {
@@ -89,7 +104,6 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     kind: NodeKinds.DIRECTORY,
     mode: 0o755,
     nlink: 2n,
-    deviceId: undefined,
     versionTag: "dev:pts",
   },
   {
@@ -99,6 +113,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: ByteDevice.RANDOM,
+    rdev: DeviceNumber.RANDOM,
     versionTag: "dev:random",
   },
   {
@@ -108,6 +123,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: TtyDeviceKind.TTY,
+    rdev: DeviceNumber.TTY,
     versionTag: "dev:tty",
   },
   {
@@ -117,6 +133,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: ByteDevice.URANDOM,
+    rdev: DeviceNumber.URANDOM,
     versionTag: "dev:urandom",
   },
   {
@@ -126,6 +143,7 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     mode: 0o666,
     nlink: 1n,
     deviceId: ByteDevice.ZERO,
+    rdev: DeviceNumber.ZERO,
     versionTag: "dev:zero",
   },
 ];
@@ -241,11 +259,9 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   async getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord> {
-    if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
+    if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, DIRECTORY_NODE, 0o755, 0, 0, 3n, 1n);
     const def = STATIC_BY_INO.get(inode);
-    if (def) {
-      return this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId);
-    }
+    if (def) return this.staticRecord(def);
     const pts = decodePtsIno(inode);
     if (pts) return this.getattrPts(context, inode, pts);
     throw new VfsErrnoError(Errno.ENOENT, "Unknown device inode");
@@ -263,13 +279,16 @@ export class DevfsDriver implements FilesystemDriver {
     return {
       inode: this.makeRecord(
         ino,
-        "device",
+        {
+          kind: NodeKinds.DEVICE,
+          deviceId: `pts:${slot}:${info.generation}`,
+          rdev: ptsDeviceNumber(slot),
+        },
         info.mode,
         info.uid,
         info.gid,
         1n,
         gen,
-        `pts:${slot}:${info.generation}`,
       ),
       entryVersion: `dev:pts:${slot}:${info.generation}`,
     };
@@ -284,13 +303,16 @@ export class DevfsDriver implements FilesystemDriver {
     }
     return this.makeRecord(
       inode,
-      "device",
+      {
+        kind: NodeKinds.DEVICE,
+        deviceId: `pts:${pts.ptsId}:${info.generation}`,
+        rdev: ptsDeviceNumber(pts.ptsId),
+      },
       info.mode,
       info.uid,
       info.gid,
       1n,
       pts.generation,
-      `pts:${pts.ptsId}:${info.generation}`,
     );
   }
 
@@ -388,28 +410,28 @@ export class DevfsDriver implements FilesystemDriver {
   private lookupRoot(name: Uint8Array): LookupResult | undefined {
     for (const def of STATIC_ROOT_ENTRIES) {
       if (!bytesEqual(name, def.nameBytes)) continue;
-      return {
-        inode: this.makeRecord(def.ino, def.kind, def.mode, 0, 0, def.nlink, 1n, def.deviceId),
-        entryVersion: def.versionTag,
-      };
+      return { inode: this.staticRecord(def), entryVersion: def.versionTag };
     }
     return undefined;
   }
 
+  private staticRecord(def: StaticDevEntry): InodeRecord {
+    return this.makeRecord(def.ino, def, def.mode, 0, 0, def.nlink, 1n);
+  }
+
   private makeRecord(
     ino: InodeId,
-    kind: NodeKind,
+    node: DevNode,
     mode: number,
     uid: number,
     gid: number,
     nlink: bigint,
     generation: bigint,
-    deviceId?: string,
   ): InodeRecord {
     return {
       ino,
       dev: this.devId,
-      kind,
+      kind: node.kind,
       mode,
       uid,
       gid,
@@ -425,7 +447,7 @@ export class DevfsDriver implements FilesystemDriver {
       dirRevision: 1n,
       inodeSealed: true,
       treeSealed: true,
-      ...(deviceId !== undefined ? { deviceId } : {}),
+      ...(node.kind === NodeKinds.DEVICE ? { deviceId: node.deviceId, rdev: node.rdev } : {}),
     };
   }
 }

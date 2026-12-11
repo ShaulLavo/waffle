@@ -8,6 +8,7 @@
  */
 
 import {
+  WASM_FATAL_IMPORT,
   WASM_MEMORY_NAME,
   WasiThreads,
   WasmForkImport,
@@ -47,7 +48,6 @@ const WASM_TYPE_FUNC = 0x60;
 /** Memory limits flags of a shared memory with a maximum (the threads proposal's only shared form). */
 const WASM_LIMITS_SHARED_WITH_MAXIMUM = 0x03;
 const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00] as const;
-const WASM_FATAL_IMPORT = "__waffle_fatal";
 const START_EXPORT = "_start";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

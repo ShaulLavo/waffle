@@ -26,6 +26,7 @@ export {
   type SharedMemorySnapshot,
 } from "../memory/index.js";
 export { type RootProcessOptions } from "../proc/supervisor.js";
+export { publishHostSpawn } from "../proc/owner/host-spawn.js";
 export { createProcessIdentity } from "../browser/process-context.js";
 export {
   createNotificationBridge,
