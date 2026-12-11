@@ -32,8 +32,8 @@ function track<T>(value: T, dispose: (item: T) => Promise<void> | void): T {
   return value
 }
 
-const CHILD_TASK = { taskPid: 2, parentTaskPid: 1 }
-const PEER_TASK = { taskPid: 3, parentTaskPid: 1 }
+const CHILD_TASK = { taskPid: 2 }
+const PEER_TASK = { taskPid: 3 }
 
 async function openSharedFilePair(path: string, content: string, append = false) {
   const rootIdentity = createTestVfsIdentity()

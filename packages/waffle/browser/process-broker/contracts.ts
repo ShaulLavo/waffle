@@ -13,6 +13,7 @@ import type { ProcessObservationTransfer } from "../../proc/observation.js"
 import type { ExecutableRegistry } from "../../proc/registry.js"
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js"
 import type { ProcessTable } from "../../proc/table.js"
+import type { ImageRecord } from "../../vfs/kernel/image-record.js"
 import type { TaskBinding } from "../../vfs/kernel/task-binding.js"
 import type {
   ChildExitEvent,
@@ -57,6 +58,8 @@ export interface SpawnedFilesystem {
   readonly parentContextKey: number
   /** The owner task the child runs for: a record the attach creates carries it. */
   readonly task: TaskBinding
+  /** The program a record the attach creates runs, for `/proc`; absent, it keeps the parent's. */
+  readonly image?: ImageRecord
   readonly parentCaller: FilesystemIdentity["caller"]
   /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
   readonly retiresChildContextKey?: bigint
@@ -90,6 +93,11 @@ export interface SpawnLane {
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection
   /**
+   * The process on `identity` resolved its image: `/proc` shows `argv` as its command line and
+   * `exePath`, the file it leased, as its `exe`. Fire-and-forget, after the image is staged.
+   */
+  publishImage?(identity: FilesystemIdentity, argv: readonly string[], exePath?: string): void
+  /**
    * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
    * attach its lane. A rejection has already undone every step, or rejects with
    * `RollbackError` when that undo failed.
@@ -102,16 +110,29 @@ export interface ProcessFilesystem {
     park?: ParkKernelHold,
     /** The successor fd each kept fd lands at (`0..n-1` when absent). */
     targets?: readonly number[],
+    /** The program the successor runs; absent, it keeps the source's. */
+    image?: ImageRecord,
   ): Promise<StagedSuccessor>
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.
    * Returns transactional commit/rollback callbacks so failed adoption restores the exact retained
    * directory inode or discards a speculative process record.
    */
-  initProcessCwd?(
+  initProcessCwd(
     identity: FilesystemIdentity,
     cwd: string,
+    /**
+     * The image of the program the root runs, which `/proc` names for it and for the children it
+     * forks. The kernel applies it when the adoption commits.
+     */
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>
+  /**
+   * Map process root `root`'s directory read-only for `/proc`, or drop it with `null`. A drop
+   * resolves once the kernel no longer maps the buffer: it acknowledged the drop, or its exit is
+   * proven. A kernel lost without that proof never resolves it, so the directory stays charged.
+   */
+  setProcessDirectory?(root: number, directory: SharedArrayBuffer | null): Promise<void>
   /** Bind or clear the shared `TtyTable` for an adopted root's `/dev/pts/N` lookups. */
   setTtyTable?(pid: number, buffer: SharedArrayBuffer | null): void
   /**
@@ -240,10 +261,21 @@ export interface RootMemoryGroupMember {
   /** The embedder proved its root worker physically stopped. Idempotent. */
   stopped(): void
 }
+/** A program as an embedder names it: the executable it runs and its argv. */
+export interface ProgramRequest {
+  readonly executable: string
+  readonly argv: readonly string[]
+}
+
 export interface RuntimeRootOptions {
   readonly memory: readonly MemoryDeclaration[] | "group"
   readonly signalDelegation?: SignalDelegation
   filesystem?: FilesystemIdentity
+  /**
+   * The program the embedder runs as this root, named in `/proc` for the root and for the
+   * children it forks. A root that runs no guest of its own, such as a command root, has none.
+   */
+  readonly program?: ProgramRequest
   acknowledged?(): boolean
   /** Takes every terminal byte of this root's processes, in order. Exclusive with tryOutput. */
   output?(fd: 1 | 2, data: Uint8Array): void

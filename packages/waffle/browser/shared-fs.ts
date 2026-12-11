@@ -85,6 +85,7 @@ import {
 } from "../vfs/types.js"
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js"
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js"
+import type { ImageRecord } from "../vfs/kernel/image-record.js"
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js"
 import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js"
 import {
@@ -367,6 +368,8 @@ export class SharedFilesystem {
   private shuttingDown = false
   private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n
   private readonly stampedTtyTables = new WeakSet<SharedArrayBuffer>()
+  /** Process directories the kernel maps for `/proc`, by root. */
+  private readonly processDirectories = new Map<number, SharedArrayBuffer>()
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -850,6 +853,28 @@ export class SharedFilesystem {
     return { ...identity, port: channel.port2, attachGeneration }
   }
 
+  /**
+   * Map or drop a process root's directory for `/proc`. A drop resolves once the kernel no longer
+   * maps the buffer: it acknowledged the drop, or its exit is proven. Until then the buffer stays
+   * referenced here. An embedder `workers.fs` Worker reaches it, so it is exposed as it is posted.
+   */
+  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    const exited = this.kernelRetirement.promise
+    if (this.disposed) return directory ? Promise.resolve() : exited
+    if (directory) {
+      this.processDirectories.set(root, directory)
+      if (this.embedderKernel) this.reservations?.expose(directory)
+    }
+    const dropped = directory ? undefined : this.processDirectories.get(root)
+    // A stopped or lost kernel rejects the call, yet may still map the buffer until its exit is
+    // proven, so only a failed call waits for that proof.
+    const answered = this.host.setProcessDirectory(root, directory).catch(() => exited)
+    return answered.then(() => {
+      if (dropped && this.processDirectories.get(root) === dropped)
+        this.processDirectories.delete(root)
+    })
+  }
+
   setTtyTable(context: number, buffer: SharedArrayBuffer | null): void {
     if (this.disposed) return
     if (buffer && !this.stampedTtyTables.has(buffer)) {
@@ -862,11 +887,12 @@ export class SharedFilesystem {
   initProcessCwd(
     identity: VfsIdentity,
     cwd: string,
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       return Promise.reject(new FilesystemError(11, "Filesystem is revoked or disposed"))
     }
-    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed)
+    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, image)
   }
 
   /**
@@ -881,6 +907,7 @@ export class SharedFilesystem {
     keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
     targets?: readonly number[],
+    image?: ImageRecord,
   ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       park?.release()
@@ -927,6 +954,7 @@ export class SharedFilesystem {
             keptFds,
             keptIncarnations,
             targets,
+            image,
           )
         : []
       attaching = true
@@ -946,6 +974,7 @@ export class SharedFilesystem {
         undefined,
         cwd,
         parkSab,
+        image,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
       const publish = () =>
@@ -1032,6 +1061,7 @@ export class SharedFilesystem {
         child.retiresChildContextKey,
         child.cwd,
         parkSab,
+        child.image,
         child.task,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
@@ -1208,6 +1238,11 @@ export class SharedFilesystem {
 
   fork(): VfsConnection {
     return this.connect(this.createIdentity())
+  }
+
+  publishImage(identity: VfsIdentity, argv: readonly string[], exePath?: string): void {
+    if (this.disposed || isVfsIdentityRevoked(identity)) return
+    void this.track(this.host.publishImage(identity.contextKey, argv, exePath)).catch(() => {})
   }
 
   revoke(identity: VfsIdentity): void {

@@ -7,6 +7,7 @@ import {
   type ProcessExit,
   type RuntimeSupervisor,
   publishHostSpawn,
+  Signal,
 } from "@waffle-os/runtime/adapter/host"
 import {
   DescriptorTable,
@@ -188,6 +189,14 @@ function expectExit(exit: ProcessExit, code: number) {
   )
 }
 
+/** A signal's default action ended the process; its wait status is 128 plus the signal. */
+function expectSignaled(exit: ProcessExit, signal: number) {
+  assert(
+    exit.kind === "signaled" && exit.code === signal && exit.status === 128 + signal,
+    `Unexpected process exit: ${JSON.stringify(exit)}`,
+  )
+}
+
 function normalizedEnv(env: Record<string, string>) {
   return JSON.stringify(Object.entries(env).sort(([left], [right]) => left.localeCompare(right)))
 }
@@ -272,7 +281,7 @@ class Session implements FamilyAcceptanceSession {
     await this.flush()
     await this.service.admitted(child)
     return {
-      interrupt: () => this.service.kill(child, 2),
+      interrupt: () => this.service.kill(child, Signal.SIGINT),
       exit: this.supervisor
         .waitForExit(this.pid, child)
         .then(async (exit) => {
@@ -379,7 +388,7 @@ class Session implements FamilyAcceptanceSession {
 
   async dispose() {
     try {
-      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, 9)))
+      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, Signal.SIGKILL)))
       this.children.clear()
     } finally {
       this.descriptors.dispose()
@@ -523,12 +532,40 @@ async function runCases(session: FamilyAcceptanceSession, cases: readonly Family
     if (error) errors.push(error)
     else completed.push(acceptanceCase.name)
   }
-  if (errors.length)
-    throw new AggregateError(
-      errors,
-      `Family acceptance failures; completed ${completed.length}/${cases.length}`,
-    )
-  return completed
+  if (!errors.length) return completed
+  throw failureReport(
+    `Family acceptance failures; completed ${completed.length}/${cases.length}`,
+    errors,
+  )
+}
+
+/**
+ * An `AggregateError` whose message lists each failure and its causes, so a reporter that prints
+ * only the message or stack, such as the browser page's JSON, still shows why each one failed.
+ */
+function failureReport(header: string, errors: readonly unknown[]): AggregateError {
+  const lines = [header].concat(errors.map((error) => describeFailure(error, "  ")))
+  return new AggregateError(errors, lines.join("\n"))
+}
+
+/** One failure with its causes. An `AggregateError` contributes its first line and its members. */
+function describeFailure(error: unknown, indent: string): string {
+  if (error instanceof AggregateError) {
+    const members = error.errors.map((member) => describeFailure(member, indent + "  "))
+    return [indent + error.message.split("\n", 1)[0]].concat(members).join("\n")
+  }
+  if (!(error instanceof Error)) return indent + describeValue(error)
+  if (error.cause === undefined) return indent + (error.stack ?? `${error.name}: ${error.message}`)
+  return `${indent}${error.message}:\n${describeFailure(error.cause, indent + "  ")}`
+}
+
+function describeValue(value: unknown): string {
+  if (typeof value === "string") return value
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
 }
 
 export async function runFamilyAcceptance(options: FamilyAcceptanceOptions): Promise<string[]> {
@@ -543,19 +580,35 @@ export async function withProgramAcceptance<Result>(
   options: ProgramAcceptanceOptions,
   run: (session: FamilyAcceptanceSession) => Promise<Result>,
 ): Promise<Result> {
-  const { session, installation } = await createInstalledSession(options)
+  const installed = await createInstalledSession(options)
+  const outcome = await run(installed.session).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
+  const cleanup = await disposeAcceptance(installed).then(
+    () => undefined,
+    (error: unknown) => ({ error }),
+  )
+  // A cleanup failure never hides the run's own report: both reach the caller.
+  if (!outcome.ok && cleanup)
+    throw failureReport("Family acceptance failed, and so did its cleanup", [
+      outcome.error,
+      cleanup.error,
+    ])
+  if (!outcome.ok) throw outcome.error
+  if (cleanup) throw cleanup.error
+  return outcome.value
+}
+
+async function disposeAcceptance({ session, installation }: InstalledSession) {
   try {
-    return await run(session)
+    await session.dispose()
+    assert(
+      session.descriptors.inheritable().length === 0,
+      "Acceptance descriptors survived disposal",
+    )
   } finally {
-    try {
-      await session.dispose()
-      assert(
-        session.descriptors.inheritable().length === 0,
-        "Acceptance descriptors survived disposal",
-      )
-    } finally {
-      await installation.dispose()
-    }
+    await installation.dispose()
   }
 }
 
@@ -678,7 +731,8 @@ async function interruption(session: FamilyAcceptanceSession) {
     const running = await session.spawn(request(["cat"], "/", [{ child: 0, parent: stdin }]))
     await session.waitForOutput("first\n")
     await running.interrupt()
-    expectExit(await running.exit, 130)
+    // cat leaves SIGINT at its default action, so the signal ends it.
+    expectSignaled(await running.exit, Signal.SIGINT)
   } finally {
     writer.close?.()
   }
@@ -700,7 +754,42 @@ export const familyAcceptanceCases: readonly FamilyAcceptanceCase[] = [
     run: envDescriptors,
   },
   { name: "cat interrupted on an open pipe", family: "coreutils", run: interruption },
+  {
+    name: "/proc/self names each program from the owner's rows",
+    family: "coreutils",
+    run: procSelf,
+  },
 ]
+
+/**
+ * Real programs read their own `/proc/self`: `cat` its status, also after `env` execs it, `ls -l`
+ * its descriptors and its executable link, and `find -printf %l` the same link through `readlink`.
+ */
+async function procSelf(session: FamilyAcceptanceSession) {
+  const status = await session.exec(request(["cat", "/proc/self/status"]))
+  expectExit(status.exit, 0)
+  const text = decoder.decode(status.stdout)
+  assert(text.startsWith("Name:\tcat\nState:\tR (running)\n"), `cat status: ${text}`)
+  const pid = /^Pid:\t(\d+)$/m.exec(text)?.[1]
+  assert(pid && text.includes(`Tgid:\t${pid}\n`), `cat status pid: ${text}`)
+  // `env` execs `cat`, so the same pid now names the program it became.
+  const execd = await session.exec(request(["env", "cat", "/proc/self/status"]))
+  expectExit(execd.exit, 0)
+  const execdText = decoder.decode(execd.stdout)
+  assert(execdText.startsWith("Name:\tcat\n"), `env exec cat status: ${execdText}`)
+  const link = await session.exec(request(["find", "/proc/self/exe", "-printf", "%l\\n"]))
+  expectExit(link.exit, 0)
+  expectBytes(link.stdout, "/usr/bin/find\n", "find readlink /proc/self/exe")
+  const exe = await session.exec(request(["ls", "-l", "/proc/self/exe"]))
+  expectExit(exe.exit, 0)
+  const exeLine = decoder.decode(exe.stdout)
+  assert(exeLine.trimEnd().endsWith("/proc/self/exe -> /usr/bin/ls"), `ls -l exe: ${exeLine}`)
+  const fds = await session.exec(request(["ls", "-l", "/proc/self/fd"]))
+  expectExit(fds.exit, 0)
+  const listing = decoder.decode(fds.stdout)
+  for (const fd of [0, 1, 2])
+    assert(new RegExp(` ${fd} -> `).test(listing), `ls -l /proc/self/fd lacks ${fd}: ${listing}`)
+}
 
 async function ordinaryCooperative(session: FamilyAcceptanceSession) {
   await session.filesystem.writeFile("/family-lines", "alpha\nbeta\n")
@@ -726,21 +815,13 @@ async function which(session: FamilyAcceptanceSession) {
   await whichThroughSymlink(session)
 }
 
+// The page's main thread cannot block, so the links go through the asynchronous rooted API.
 async function seedSymlinks(runtime: Runtime, links: readonly (readonly [string, string])[]) {
-  const files = new FilesystemClient(
-    runtime.filesystem.connect(runtime.filesystem.createIdentity()),
-  )
+  const root = await runtime.filesystem.root("/")
   try {
-    const root = files.preopen("/")
-    files.retain(root)
-    for (const [path, target] of links) {
-      const destination = files.resolve(root, path.slice(1))
-      assert(typeof destination === "object", `Cannot resolve symlink path: ${path}`)
-      const status = files.symlink(destination, target)
-      assert(status === 0, `Cannot create symlink: ${path}`)
-    }
+    for (const [path, target] of links) await root.symlink(target, path.slice(1))
   } finally {
-    files.dispose()
+    await root.close()
   }
 }
 

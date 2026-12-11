@@ -16,6 +16,7 @@ import type { WorkspaceBusy } from "../diskfs/workspace-lock.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js"
 import { objectFreeze } from "../../proc/intrinsics/core.js"
+import type { ImageRecord } from "../kernel/image-record.js"
 import type { TaskBinding } from "../kernel/task-binding.js"
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED"
@@ -191,10 +192,12 @@ export const KernelRequestType = objectFreeze({
   ROLLBACK_PROCESS_CWD: "rollbackProcessCwd",
   DETACH_LANE: "detachLane",
   SET_TTY_TABLE: "setTtyTable",
+  SET_PROCESS_DIRECTORY: "setProcessDirectory",
   EXIT_PROCESS: "exitProcess",
   SPAWN_FDS: "spawnFds",
   ATTACH_SPAWNED_LANE: "attachSpawnedLane",
   PUBLISH_PROCESS: "publishProcess",
+  PUBLISH_IMAGE: "publishImage",
   ATTACH_AUTHORITY_LANE: "attachAuthorityLane",
   FENCE_SPAWN_LANE: "fenceSpawnLane",
   STAT: "stat",
@@ -306,6 +309,8 @@ export type KernelWorkerRequest =
       readonly context: number
       readonly caller?: CallerContext
       readonly cwd: string
+      /** The image of the program the root runs, applied when the adoption commits. */
+      readonly image?: ImageRecord
     }
   | {
       readonly id: number
@@ -335,20 +340,27 @@ export type KernelWorkerRequest =
       readonly context: number
       readonly retiresChildContextKey?: bigint
     }
-  /** Clone `fds` of live `sourceContext` into a new staged record pending under the sending port. */
+  /**
+   * Clone `fds` of live `sourceContext` into a new staged record pending under the sending port.
+   * The page's clone is always an exec successor, which keeps its source's task. A spawn names
+   * its child's task over the authority lane or, with no fds to clone, on the page's attach.
+   */
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.SPAWN_FDS
       readonly sourceContext: number
       readonly childContext: number
-      /** Absent: the child is the source's exec successor and keeps its task. */
-      readonly task?: TaskBinding
+      /** The program the child runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord
       readonly fds: readonly number[]
       readonly expectedIncarnations?: readonly number[]
       /** The child fd each clone lands at; `0..n-1` in request order when absent. */
       readonly targets?: readonly number[]
     }
-  /** Attach a spawned lane: `adopt` a pending record, or `create` one for a context never used. */
+  /**
+   * Attach a spawned lane: `adopt` the pending record a spawn or exec staged, or `create` one for
+   * a context never used: a spawned child's, which runs for `task`, or an exec successor's.
+   */
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.ATTACH_SPAWNED_LANE
@@ -360,6 +372,8 @@ export type KernelWorkerRequest =
       readonly sourceContext: number
       /** The task a `create` record runs for; absent, it is the source's exec successor. */
       readonly task?: TaskBinding
+      /** The program a `create` record runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord
       readonly parentCaller: CallerContext
       readonly generation?: number
       readonly slotTable?: SharedArrayBuffer
@@ -371,6 +385,21 @@ export type KernelWorkerRequest =
       readonly id: number
       readonly type: typeof KernelRequestType.PUBLISH_PROCESS
       readonly context: number
+    }
+  /** Map a process root's directory read-only for `/proc`, or drop it with `null`. */
+  | {
+      readonly id: number
+      readonly type: typeof KernelRequestType.SET_PROCESS_DIRECTORY
+      readonly root: number
+      readonly directory: SharedArrayBuffer | null
+    }
+  /** The page resolved a context's image: the argv it runs and the file it leased. */
+  | {
+      readonly id: number
+      readonly type: typeof KernelRequestType.PUBLISH_IMAGE
+      readonly context: number
+      readonly argv: readonly string[]
+      readonly exePath?: string
     }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
   | {

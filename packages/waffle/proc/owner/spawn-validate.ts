@@ -43,6 +43,13 @@ function checkedString(value: unknown): string {
   return value
 }
 
+/** A program name or argument, which a C string holds: no NUL byte. */
+function checkedProgramString(value: unknown): string {
+  const text = checkedString(value)
+  if (text.includes("\0")) throw fail(ProcessErrno.INVAL, "a program name or argument holds a NUL")
+  return text
+}
+
 function checkedMode(value: unknown): PipeDirection {
   if (value !== PipeDirection.READ && value !== PipeDirection.WRITE) throw malformed()
   return value
@@ -324,8 +331,8 @@ type ReceivedSpawnRequest = Omit<OwnerSpawnRequest, "launchData"> & {
 /** The requester is untrusted: accept only the documented shape, as a copy the owner owns. */
 export function checkedRequest(raw: unknown): OwnerSpawnRequest {
   const request = raw as ReceivedSpawnRequest
-  if (!request || typeof request !== "object" || typeof request.executable !== "string")
-    throw malformed()
+  if (!request || typeof request !== "object") throw malformed()
+  const executable = checkedProgramString(request.executable)
   const exactDescriptors = checkedOptionalBool(request.exactDescriptors)
   const observeStart = checkedOptionalBool(request.observeStart)
   const fds = copiedArray(request.fds, checkedFd)
@@ -333,7 +340,7 @@ export function checkedRequest(raw: unknown): OwnerSpawnRequest {
     throw fail(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds")
   const signalMask = checkedOptionalStageRights(request.signalMask)
   const signalDefault = checkedOptionalStageRights(request.signalDefault)
-  const searchPath = checkedSearchPath(request.searchPath, request.executable)
+  const searchPath = checkedSearchPath(request.searchPath, executable)
   const resources = copiedArray(request.resources, checkedResource)
   const stageActions =
     request.stageActions === undefined
@@ -355,9 +362,9 @@ export function checkedRequest(raw: unknown): OwnerSpawnRequest {
   const hostPrograms =
     request.hostPrograms === undefined ? undefined : checkedHostPrograms(request.hostPrograms)
   return {
-    executable: request.executable,
+    executable,
     ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
-    argv: copiedArray(request.argv, checkedString),
+    argv: copiedArray(request.argv, checkedProgramString),
     env: checkedEnv(request.env),
     cwd: request.cwd,
     job: request.job,

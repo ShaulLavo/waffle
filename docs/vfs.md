@@ -259,5 +259,76 @@ them, and a physical file at the same path replaces the synthetic one. A memory 
 to choose the value, or to serve it from a persistent root. The rules are in
 [Host ABI](host-abi.md#synthetic-etc-files).
 
+## `/proc`
+
+`/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
+and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
+directory holds `cmdline`, `status`, `fd/` and, once the program is known, `exe`. `/proc` reads
+the process owner's rows directly, so a process appears as soon as its row is live and leaves when
+its parent reaps it.
+
+`status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
+the process's row. The state is one of:
+
+| State | Meaning |
+| --- | --- |
+| `R (running)` | The process is running. |
+| `S (sleeping)` | A job-control stop is pending: the process is stopping but not every thread has stopped yet. |
+| `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
+| `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
+
+A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
+publishes a state only when it changes the process, not on every blocking call. `/proc` lists
+processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
+thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
+directory holds only `status`, which keeps its name and ids until its parent reaps it. A
+`cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
+
+A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
+across `exec`. A file opened before the process is reaped answers later reads with `ESRCH`, and
+looking up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`.
+Across an `exec`, `/proc` keeps showing the old program until the new image binds its context.
+Each read captures the row, renders it and checks that the row did not change meanwhile; if it
+did, the read renders once more from a fresh capture, so one read never mixes two states of the
+process.
+
+A spawned child's row goes live when the process owner commits the spawn, a moment before the
+page attaches the child and records the program it asked for. In that window the child shows its
+parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's
+image between `clone` and `execve`. A fork child that exits without exec shows its parent's name
+and ids the same way, as a zombie. A child whose parent has exited is not listed until the attach,
+and a file opened in the window answers `ESRCH` if the parent exits before the attach: the only
+case where a live pid does. A new root is not listed until the owner binds its context. A read
+never waits for the attach. Once recorded, the program shows this way:
+
+- `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
+  `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
+  as `\n` and a backslash as `\\`, so a name cannot start a line of its own; other bytes print
+  as they are.
+- `cmdline` holds argv, each argument ending in a NUL byte. Once the program resolves, it holds
+  the argv the program runs with. For a `#!` script that is the interpreter, its argument and the
+  script path.
+- `exe` appears when the program resolves, just before it starts, and links to the file the
+  program was loaded from. For a `#!` script that is the interpreter's file. A registered program
+  or host command loaded from no file, with no VFS lease, has no `exe`.
+
+Until the program resolves, `readlink /proc/<pid>/exe` fails with `ENOENT` and `cmdline` holds
+the argv the spawn asked for, much as a Linux child shows its parent's image between `fork` and
+`execve`. The resolved record replaces the requested one whole, so a reader that sees `exe` also
+sees the resolved `cmdline`. Only the page that runs the process replaces it: `/proc` is
+read-only, and no request a guest can send changes another process's record or its own.
+
+An embedder that runs its own guest as a root names that program with
+`adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
+then show that name and argv until they exec. A root that runs no guest of its own, such as a
+command root, names none. `executable` must be a string and `argv` an array of strings, none
+holding a NUL byte; otherwise the adoption fails with `EINVAL` before anything is admitted. The
+name takes effect only when the adoption completes, so a failed adoption leaves no name behind, and
+a process that already runs a program keeps its own.
+
+`cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
+`ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program
+itself still receives its whole argv.
+
 See also [Persist the filesystem](guides/persist-the-filesystem.md),
 [Committed filesystem watches](filesystem-watch.md) and [Startup observation](runtime-startup.md).

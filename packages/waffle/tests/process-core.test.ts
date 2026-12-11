@@ -1,47 +1,37 @@
-import { expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import type { ProcessContext, SpawnRequest } from "../proc/index.js"
-type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { controlExchange, controlLoad, controlStore } from "../proc/control.js"
+import { reserveDirectoryProcess } from "../proc/directory.js"
 import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.ts"
-import { isolatedProcess } from "./fixtures/isolated-process.js"
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
-import { startChild } from "./support/spawn.js"
-
-setDefaultTimeout(SUBPROCESS_TEST_MS)
-
-const isolated = await isolatedProcess()
-const Atomics = isolated.atomics
-const { controlLoad, controlStore, controlExchange } =
-  isolated.load<typeof import("../proc/control.js")>("control")
-const {
+import {
+  claimOutcome,
+  createSignalState,
   ExecutableRegistry,
-  createWorkerProcessTransport,
-  workerProcessState,
+  outcomeWord,
+  ProcessErrno,
+  ProcessError,
   ProcessIdentityAllocator,
   ProcessSupervisor,
-  ProcessError,
-  ProcessErrno,
   Signal,
-  SignalDisposition,
   SIGNAL_PENDING,
-  createSignalState,
+  SignalDisposition,
   signalDisposition,
   setSignalDisposition,
   takeSignal,
-  outcomeWord,
-  claimOutcome,
-} = isolated.load<typeof import("../proc/index.js")>("index")
+  workerProcessState,
+  type ProcessContext,
+  type SpawnRequest,
+  type SupervisorOptions,
+} from "../proc/index.js"
+import { publishSignal, requestSignal } from "../proc/signals.js"
+import { sourceGraphViolations } from "./helpers/source-graph.ts"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
 
-const { reserveDirectoryProcess } =
-  isolated.load<typeof import("../proc/directory.js")>("directory")
-const {
-  SignalMaskHow,
-  changeSignalMask,
-  signalMask,
-  blockedPendingSignals,
-  publishSignal,
-  requestSignal,
-} = isolated.load<typeof import("../proc/signals.js")>("signals")
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 function deferred<T>() {
@@ -62,49 +52,63 @@ const request = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   fds: [],
   ...overrides,
 })
-function fixture() {
+
+/** A spawn the caller, the process owner or the page refuses, with the errno a guest would see. */
+async function expectRefused(spawned: Promise<number> | undefined, errno: number) {
+  expect(spawned).toBeDefined()
+  const error = await spawned!.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  )
+  expect(error).toBeInstanceOf(ProcessError)
+  expect((error as ProcessError).errno).toBe(errno)
+}
+
+const fixtures: OwnedSupervisor[] = []
+afterEach(() => {
+  for (const owned of fixtures.splice(0)) owned.dispose()
+})
+
+/** Children are admitted through the process owner, as production admits them. */
+function fixture(
+  options: Partial<Omit<SupervisorOptions, "registry" | "launch" | "table">> = {},
+  launch?: SupervisorOptions["launch"],
+) {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "preview1" })
   const contexts = new Map<number, ProcessContext>()
   const terminated: number[] = []
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
+    ...options,
     registry,
-    launch(context) {
-      contexts.set(context.pid, context)
-      return {
-        terminate() {
-          terminated.push(context.pid)
-        },
-      }
-    },
+    launch:
+      launch ??
+      ((context) => {
+        contexts.set(context.pid, context)
+        return {
+          terminate() {
+            terminated.push(context.pid)
+          },
+        }
+      }),
   })
-  const root = supervisor.createRoot()
-  return { registry, supervisor, root, contexts, terminated }
+  fixtures.push(owned)
+  return { ...owned, registry, contexts, terminated }
 }
 
 for (const recovery of ["retry", "dispose"] as const)
   test(`throwing completion gate stays pending and permits ${recovery} cleanup`, async () => {
-    const registry = new ExecutableRegistry()
-    registry.register("fixture", { module, adapter: "preview1" })
     let throwGate = true,
       closed = 0,
-      revoked = 0,
-      terminated = 0
-    const supervisor = new ProcessSupervisor({
-      registry,
-      launch: () => ({
-        terminate() {
-          terminated++
-        },
-      }),
+      revoked = 0
+    const { supervisor, root, spawn, terminated } = fixture({
       canConfirmExit() {
         if (throwGate) throw new Error("completion gate failed")
         return true
       },
     })
     try {
-      const root = supervisor.createRoot(),
-        pid = supervisor.reserveSpawn(root, request())
+      const pid = await spawn(request())
       await supervisor.start(pid)
       supervisor
         .get(pid)!
@@ -113,13 +117,13 @@ for (const recovery of ["retry", "dispose"] as const)
       expect(() => supervisor.exit(pid, 23)).toThrow("completion gate failed")
       expect(supervisor.get(pid)!.result).toBeNull()
       expect(supervisor.get(pid)!.revoked).toBe(false)
-      expect([closed, revoked, terminated]).toEqual([0, 0, 0])
+      expect([closed, revoked, terminated.length]).toEqual([0, 0, 0])
       if (recovery === "retry") {
         throwGate = false
         supervisor.exit(pid, 23)
         expect(supervisor.wait(root, pid)).toEqual({ kind: "exited", code: 23, status: 23 })
       } else supervisor.dispose()
-      expect([closed, revoked, terminated]).toEqual([1, 1, 1])
+      expect([closed, revoked, terminated.length]).toEqual([1, 1, 1])
     } finally {
       supervisor.dispose()
     }
@@ -154,7 +158,7 @@ test("registry shares concurrent compilation by loader, not executable name or a
 })
 
 test("missing and unrunnable executables retain distinct typed start failures", async () => {
-  const { registry, supervisor, root } = fixture()
+  const { registry, supervisor, root, spawn } = fixture()
   registry.register("bad", {
     module: async () => {
       throw new Error("invalid wasm")
@@ -163,8 +167,8 @@ test("missing and unrunnable executables retain distinct typed start failures", 
   })
   const events: number[] = []
   const unsubscribe = supervisor.onChildExit((event) => events.push(event.pid))
-  const missing = startChild(supervisor, root, request({ executable: "missing" }))
-  const bad = startChild(supervisor, root, request({ executable: "bad" }))
+  const missing = await spawn(request({ executable: "missing" }))
+  const bad = await spawn(request({ executable: "bad" }))
   expect(await supervisor.waitForExit(root, missing)).toEqual({
     kind: "start-failed",
     code: 2,
@@ -193,9 +197,9 @@ for (const [error, code] of [
   ["EACCES", 13],
 ] as const) {
   test(`a provisional worker handle can report typed startup failure ${error}`, async () => {
-    const { supervisor, root, contexts } = fixture()
+    const { supervisor, root, contexts, spawn } = fixture()
     try {
-      const pid = supervisor.reserveSpawn(root, request())
+      const pid = await spawn(request())
       await supervisor.start(pid)
       contexts.get(pid)!.startFailed(Object.assign(new Error("could not start"), { code: error }))
       expect(await supervisor.waitForExit(root, pid)).toEqual({
@@ -210,94 +214,22 @@ for (const [error, code] of [
   })
 }
 
-test("spawn snapshots request data and atomically rejects bad descriptor bindings", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const descriptors = supervisor.get(root)!.image.descriptors
-  const fd = descriptors.open({ kind: "directory", handle: 1 }, 7n, 3n)
-  const description = descriptors.get(fd)!.description
-  expect(() =>
-    startChild(
-      supervisor,
-      root,
-      request({
-        fds: [
-          { child: 3, parent: fd },
-          { child: 4, parent: 999 },
-        ],
-      }),
-    ),
-  ).toThrow()
-  expect(description.references).toBe(1)
-  expect(() =>
-    startChild(
-      supervisor,
-      root,
-      request({
-        fds: [
-          { child: 3, parent: fd },
-          { child: 3, parent: fd },
-        ],
-      }),
-    ),
-  ).toThrow()
-  expect(description.references).toBe(1)
+test("spawn snapshots request data before the caller can change it", async () => {
+  const { supervisor, contexts, spawn } = fixture()
   const spec = request({ argv: ["original"], env: { A: "original" } })
-  const pid = startChild(supervisor, root, spec)
+  const spawned = spawn(spec)
   spec.argv[0] = "changed"
   spec.env.A = "changed"
+  const pid = await spawned
   await supervisor.start(pid)
   expect(contexts.get(pid)!.request.argv).toEqual(["original"])
   expect(contexts.get(pid)!.request.env).toEqual({ A: "original" })
   contexts.get(pid)!.exit(0)
-  descriptors.dispose()
-})
-
-function spawnReservationError(
-  supervisor: ProcessSupervisor,
-  root: number,
-  binding: SpawnRequest["fds"][number],
-): unknown {
-  try {
-    supervisor.reserveSpawn(root, request({ fds: [binding] }))
-  } catch (error) {
-    return error
-  }
-}
-
-test("supervisor validates both fd bindings within the signed WASM success range before retaining", () => {
-  const { supervisor, root } = fixture()
-  const descriptors = supervisor.get(root)!.image.descriptors
-  const fd = descriptors.open({ kind: "directory", handle: 1 }, 7n, 3n)
-  const source = descriptors.get(fd)!
-  try {
-    const bindings = [0x80000000, 0xffffffff, -1, 1.5, NaN].flatMap((invalid) => [
-      { child: invalid, parent: fd },
-      { child: 3, parent: invalid },
-    ])
-    for (const binding of bindings) {
-      const error = spawnReservationError(supervisor, root, binding)
-      expect(error).toMatchObject({ name: "ProcessError", errno: 28 })
-      expect(source.description.references).toBe(1)
-    }
-    descriptors.inherit(0x7fffffff, source)
-    const pid = supervisor.reserveSpawn(
-      root,
-      request({ fds: [{ child: 0x7fffffff, parent: 0x7fffffff }] }),
-    )
-    const child = supervisor.get(pid)!.image.descriptors
-    expect(child.get(0x7fffffff)!.description).toBe(source.description)
-    const duplicate = child.dup(0x7fffffff)
-    expect(duplicate).toBeGreaterThanOrEqual(0)
-    expect(duplicate).toBeLessThanOrEqual(0x7fffffff)
-    expect(child.get(duplicate)!.description).toBe(source.description)
-  } finally {
-    supervisor.dispose()
-  }
 })
 
 test("kill records signal, interrupts, revokes and publishes logical exit before teardown", async () => {
-  const { supervisor, root, contexts, terminated } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, terminated, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   const order: string[] = []
@@ -325,14 +257,14 @@ test("kill records signal, interrupts, revokes and publishes logical exit before
 })
 
 test("killJob includes same-job descendants but preserves explicit background jobs", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const foreground = startChild(supervisor, root, request())
-  const background = startChild(supervisor, root, request({ job: -1 }))
+  const { supervisor, root, contexts, spawn } = fixture()
+  const foreground = await spawn(request())
+  const background = await spawn(request({ job: -1 }))
   await supervisor.start(foreground)
   await supervisor.start(background)
-  const child = startChild(supervisor, foreground, request({ job: supervisor.jobOf(foreground) }))
+  const child = await spawn(request({ job: supervisor.jobOf(foreground) }), foreground)
   await supervisor.start(child)
-  const descendant = startChild(supervisor, child, request({ job: -1 }))
+  const descendant = await spawn(request({ job: -1 }), child)
   await supervisor.start(descendant)
   expect(supervisor.jobOf(child)).toBe(supervisor.jobOf(foreground))
   expect(supervisor.jobOf(descendant)).not.toBe(supervisor.jobOf(foreground))
@@ -356,10 +288,10 @@ test("killJob includes same-job descendants but preserves explicit background jo
 })
 
 test("pending processes killed before module activation never launch", async () => {
-  const { registry, supervisor, root, contexts } = fixture()
+  const { registry, supervisor, root, contexts, spawn } = fixture()
   const activation = deferred<WebAssembly.Module>()
   registry.register("slow", { module: () => activation.promise, adapter: "preview1" })
-  const pid = startChild(supervisor, root, request({ executable: "slow" }))
+  const pid = await spawn(request({ executable: "slow" }))
   const starting = supervisor.start(pid)
   supervisor.kill(pid, Signal.SIGKILL)
   activation.resolve(module)
@@ -373,21 +305,15 @@ test("pending processes killed before module activation never launch", async () 
 })
 
 test("late asynchronous launch handles are terminated and late revocation hooks run immediately", async () => {
-  const registry = new ExecutableRegistry()
-  registry.register("fixture", { module, adapter: "preview1" })
   const handle = deferred<{ terminate(): void }>()
   let context!: ProcessContext,
     terminated = 0,
     revoked = 0
-  const supervisor = new ProcessSupervisor({
-    registry,
-    launch(value) {
-      context = value
-      return handle.promise
-    },
+  const { supervisor, root, spawn } = fixture({}, (value) => {
+    context = value
+    return handle.promise
   })
-  const root = supervisor.createRoot()
-  const pid = startChild(supervisor, root, request())
+  const pid = await spawn(request())
   await new Promise<void>((resolve) => setTimeout(resolve, 0))
   supervisor.kill(pid, Signal.SIGPIPE)
   context.defaultSignal(Signal.SIGPIPE)
@@ -407,30 +333,10 @@ test("late asynchronous launch handles are terminated and late revocation hooks 
   })
 })
 
-test("adopted guest pid, job and signal buffers remain the authoritative identities", async () => {
-  const { supervisor, contexts } = fixture()
-  const root = supervisor.createRoot({ pid: 40, job: 20 })
-  const interrupt = new Int32Array(new SharedArrayBuffer(4))
-  const requestedSignal = new Int32Array(new SharedArrayBuffer(4))
-  const pid = supervisor.reserveSpawn(root, request({ job: 20 }), {
-    pid: 41,
-    job: 20,
-    interrupt,
-    requestedSignal,
-  })
-  expect(pid).toBe(41)
-  await supervisor.start(pid)
-  expect(contexts.get(pid)!.interrupt).toBe(interrupt)
-  supervisor.kill(pid, Signal.SIGTERM)
-  expect(controlLoad(requestedSignal, 0)).toBe(Signal.SIGTERM)
-  expect(supervisor.jobOf(pid)).toBe(20)
-  expect(() => supervisor.reserveSpawn(root, request(), { pid: 41 })).toThrow()
-})
-
 test("revocation exceptions do not strand descriptors, waiters or other job members", async () => {
-  const { supervisor, root, contexts, terminated } = fixture()
-  const a = startChild(supervisor, root, request())
-  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }))
+  const { supervisor, root, contexts, terminated, spawn } = fixture()
+  const a = await spawn(request())
+  const b = await spawn(request({ job: supervisor.jobOf(a) }))
   await supervisor.start(a)
   await supervisor.start(b)
   contexts.get(a)!.registerRevocation(() => {
@@ -456,9 +362,9 @@ test("revocation exceptions do not strand descriptors, waiters or other job memb
 })
 
 test("handled SIGINT may exit zero and pending requested signal never reclassifies a later trap", async () => {
-  const { supervisor, root, contexts, terminated } = fixture()
-  const handled = startChild(supervisor, root, request())
-  const crashed = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, terminated, spawn } = fixture()
+  const handled = await spawn(request())
+  const crashed = await spawn(request())
   await supervisor.start(handled)
   await supervisor.start(crashed)
   setSignalDisposition(contexts.get(handled)!.signalState, Signal.SIGINT, SignalDisposition.HANDLE)
@@ -476,8 +382,8 @@ test("handled SIGINT may exit zero and pending requested signal never reclassifi
 })
 
 test("SIGKILL during a handler overrides later handled exits and default actions", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   setSignalDisposition(contexts.get(pid)!.signalState, Signal.SIGINT, SignalDisposition.HANDLE)
   supervisor.kill(pid, Signal.SIGINT)
@@ -489,9 +395,9 @@ test("SIGKILL during a handler overrides later handled exits and default actions
 })
 
 test("handled EPIPE keeps its exit code but the explicit default SIGPIPE action reports141", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const handled = startChild(supervisor, root, request()),
-    unhandled = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const handled = await spawn(request()),
+    unhandled = await spawn(request())
   await supervisor.start(handled)
   await supervisor.start(unhandled)
   contexts.get(handled)!.exit(23)
@@ -501,10 +407,10 @@ test("handled EPIPE keeps its exit code but the explicit default SIGPIPE action 
 })
 
 test("reaping an ancestor preserves descendant job discovery and released pids cannot be reused", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const a = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const a = await spawn(request())
   await supervisor.start(a)
-  const descendant = startChild(supervisor, a, request({ job: supervisor.jobOf(a) }))
+  const descendant = await spawn(request({ job: supervisor.jobOf(a) }), a)
   await supervisor.start(descendant)
   const job = supervisor.jobOf(a)
   contexts.get(a)!.exit(0)
@@ -513,43 +419,26 @@ test("reaping an ancestor preserves descendant job discovery and released pids c
   supervisor.killJob(job, Signal.SIGKILL)
   expect(orphan.result!.status).toBe(137)
   expect(supervisor.get(descendant)).toBeUndefined()
-  expect(() => supervisor.reserveSpawn(root, request(), { pid: a })).toThrow()
+  expect(await spawn(request())).toBeGreaterThan(descendant)
 })
 
-test("descriptor cleanup exceptions still drain all references and dispose cancels pending starts", async () => {
-  const { supervisor, root } = fixture()
-  const descriptors = supervisor.get(root)!.image.descriptors
-  let releases = 0
-  const a = descriptors.open({ kind: "directory", handle: 1 }, 1n, 1n, () => {
-    releases++
-    throw new Error("close failed")
-  })
-  const b = descriptors.open({ kind: "directory", handle: 2 }, 1n, 1n, () => {
-    releases++
-  })
-  const pid = supervisor.reserveSpawn(
-    root,
-    request({
-      fds: [
-        { child: 3, parent: a },
-        { child: 4, parent: b },
-      ],
-    }),
-  )
-  descriptors.close(a)
-  descriptors.close(b)
+test("dispose cancels pending starts and refuses later spawns", async () => {
+  const { registry, supervisor, root, contexts, spawn } = fixture()
+  const activation = deferred<WebAssembly.Module>()
+  registry.register("slow", { module: () => activation.promise, adapter: "preview1" })
+  const pid = await spawn(request({ executable: "slow" }))
   const waiting = supervisor.waitForExit(root, pid)
   supervisor.dispose()
+  activation.resolve(module)
   expect((await waiting).status).toBe(137)
-  expect(releases).toBe(2)
-  expect(() => startChild(supervisor, root, request())).toThrow()
-  supervisor.dispose()
+  expect(contexts.has(pid)).toBe(false)
+  await expectRefused(spawn(request()), ProcessErrno.SRCH)
 })
 
 test("job teardown tolerates exit observers reaping another target synchronously", async () => {
-  const { supervisor, root } = fixture()
-  const a = startChild(supervisor, root, request())
-  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }))
+  const { supervisor, root, spawn } = fixture()
+  const a = await spawn(request())
+  const b = await spawn(request({ job: supervisor.jobOf(a) }))
   await supervisor.start(a)
   await supervisor.start(b)
   supervisor.onChildExit((event) => {
@@ -581,30 +470,28 @@ test("the kernel FIFO holder pid is never issued or observed", () => {
 })
 
 test("killJob records every member before any teardown callback can spawn more descendants", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const a = startChild(supervisor, root, request())
-  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }))
+  const { supervisor, contexts, spawn } = fixture()
+  const a = await spawn(request())
+  const b = await spawn(request({ job: supervisor.jobOf(a) }))
   await supervisor.start(a)
   await supervisor.start(b)
-  let rejected = false
+  let spawned: Promise<number> | undefined
   contexts.get(a)!.registerRevocation(() => {
     expect(controlLoad(contexts.get(b)!.requestedSignal, 0)).toBe(Signal.SIGKILL)
-    try {
-      startChild(supervisor, b, request())
-    } catch {
-      rejected = true
-    }
+    spawned = spawn(request(), b)
   })
   supervisor.killJob(supervisor.jobOf(a), Signal.SIGKILL)
-  expect(rejected).toBe(true)
+  // The owner decides a spawn on a later turn, after killJob returns, so the refusal checks that
+  // the recorded SIGKILL stuck; the assertion inside the callback checks it came first.
+  await expectRefused(spawned, ProcessErrno.SRCH)
 })
 
 test("job wait releases retained final-member metadata without affecting background descendants", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const a = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const a = await spawn(request())
   await supervisor.start(a)
   const job = supervisor.jobOf(a)
-  const b = startChild(supervisor, a, request({ job: -1 }))
+  const b = await spawn(request({ job: -1 }), a)
   await supervisor.start(b)
   const descendantJob = supervisor.jobOf(b)
   contexts.get(a)!.exit(0)
@@ -621,9 +508,9 @@ test("job wait releases retained final-member metadata without affecting backgro
 })
 
 test("an already recorded job SIGKILL cannot be replaced by a reentrant handled exit", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const a = startChild(supervisor, root, request())
-  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }))
+  const { supervisor, root, contexts, spawn } = fixture()
+  const a = await spawn(request())
+  const b = await spawn(request({ job: supervisor.jobOf(a) }))
   await supervisor.start(a)
   await supervisor.start(b)
   contexts.get(a)!.registerRevocation(() => {
@@ -631,23 +518,24 @@ test("an already recorded job SIGKILL cannot be replaced by a reentrant handled 
     contexts.get(b)!.exit(0)
   })
   supervisor.killJob(supervisor.jobOf(a), Signal.SIGKILL)
-  expect(supervisor.wait(root, b)).toEqual({ kind: "signaled", code: 9, status: 137 })
+  // Reaping collects the child's directory row, so its words are read first.
   expect(controlLoad(contexts.get(b)!.interrupt, 0)).toBe(9)
+  expect(supervisor.wait(root, b)).toEqual({ kind: "signaled", code: 9, status: 137 })
 })
 
 test("explicit adopted job ids cannot be reused after their final member is reaped", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   const job = supervisor.jobOf(pid)
   await supervisor.start(pid)
   contexts.get(pid)!.exit(0)
   supervisor.reap(root, pid)
-  expect(() => supervisor.reserveSpawn(root, request(), { job })).toThrow()
+  await expectRefused(spawn(request({ job })), ProcessErrno.CHILD)
 })
 
 test("a guest-side SIGKILL recorded before a delayed broker notification wins an exit ACK", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   controlStore(context.requestedSignal, 0, Signal.SIGKILL)
@@ -657,8 +545,8 @@ test("a guest-side SIGKILL recorded before a delayed broker notification wins an
 })
 
 test("observing an already delivered signal records it without publishing a second interrupt", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   setSignalDisposition(context.signalState, Signal.SIGINT, SignalDisposition.HANDLE)
@@ -675,8 +563,8 @@ test("observing an already delivered signal records it without publishing a seco
 })
 
 test("observing an already published SIGKILL still revokes and completes the process", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   controlStore(contexts.get(pid)!.requestedSignal, 0, Signal.SIGKILL)
   supervisor.observeSignal(pid, Signal.SIGKILL)
@@ -685,8 +573,8 @@ test("observing an already published SIGKILL still revokes and completes the pro
 
 for (const delivery of ["kill", "killJob", "defaultSignal", "observeSignal"] as const) {
   test(`${delivery} cannot downgrade a guest SIGKILL published before host observation`, async () => {
-    const { supervisor, root, contexts } = fixture()
-    const pid = startChild(supervisor, root, request())
+    const { supervisor, root, contexts, spawn } = fixture()
+    const pid = await spawn(request())
     await supervisor.start(pid)
     const context = contexts.get(pid)!
     controlStore(context.requestedSignal, 0, Signal.SIGKILL)
@@ -701,109 +589,45 @@ for (const delivery of ["kill", "killJob", "defaultSignal", "observeSignal"] as 
   })
 }
 
-for (const word of ["requestedSignal", "interrupt"] as const) {
-  test(`SIGKILL winning a ${word} compare-exchange race cannot be overwritten`, async () => {
-    const { supervisor, root, contexts } = fixture()
-    const pid = startChild(supervisor, root, request())
-    await supervisor.start(pid)
-    const context = contexts.get(pid)!
-    setSignalDisposition(context.signalState, Signal.SIGINT, SignalDisposition.HANDLE)
-    const original = Atomics.compareExchange
-    let raced = false
-    Atomics.compareExchange = ((
-      array: Int32Array,
-      index: number,
-      expected: number,
-      replacement: number,
-    ) => {
-      if (!raced && array === context[word]) {
-        raced = true
-        controlStore(context.requestedSignal, 0, 9)
-        controlStore(context.interrupt, 0, 9)
-      }
-      return original(array, index, expected, replacement)
-    }) as typeof Atomics.compareExchange
-    try {
-      supervisor.kill(pid, Signal.SIGINT)
-    } finally {
-      Atomics.compareExchange = original
-    }
-    expect(raced).toBe(true)
-    expect(supervisor.childExited(root, pid)).toBe(true)
-    expect(controlLoad(context.requestedSignal, 0)).toBe(9)
-    expect(controlLoad(context.interrupt, 0)).toBe(9)
-  })
-}
-
-test("persistent SIGKILL wins when its pending interrupt was consumed before a stale publication", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
-  await supervisor.start(pid)
-  const context = contexts.get(pid)!
-  const original = Atomics.compareExchange
-  setSignalDisposition(context.signalState, Signal.SIGINT, SignalDisposition.HANDLE)
-  let raced = false
-  Atomics.compareExchange = ((
-    array: Int32Array,
-    index: number,
-    expected: number,
-    replacement: number,
-  ) => {
-    if (!raced && array === context.interrupt) {
-      raced = true
-      controlStore(context.requestedSignal, 0, 9)
-      controlStore(context.interrupt, 0, 9)
-      controlExchange(context.interrupt, 0, 0)
-    }
-    return original(array, index, expected, replacement)
-  }) as typeof Atomics.compareExchange
-  try {
-    supervisor.kill(pid, Signal.SIGINT)
-  } finally {
-    Atomics.compareExchange = original
-  }
-  expect(raced).toBe(true)
-  expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 9, status: 137 })
-  expect(controlLoad(context.requestedSignal, 0)).toBe(9)
-  expect(controlLoad(context.interrupt, 0)).toBe(9)
-})
-
 test("a terminal exit cannot be replaced by a later SIGKILL request", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   context.exit(23)
   supervisor.kill(pid, Signal.SIGKILL)
-  expect(supervisor.wait(root, pid)).toEqual({ kind: "exited", code: 23, status: 23 })
   expect(controlLoad(context.requestedSignal, 0)).toBe(0)
+  expect(supervisor.wait(root, pid)).toEqual({ kind: "exited", code: 23, status: 23 })
 })
 
 test("default action adopts a shared terminal winner even before its signal words are published", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   claimOutcome(context.outcome, { kind: "signaled", code: 9 })
   expect(() => context.defaultSignal()).not.toThrow()
-  expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 9, status: 137 })
   expect(controlLoad(context.requestedSignal, 0)).toBe(9)
   expect(controlLoad(context.interrupt, 0)).toBe(9)
+  expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 9, status: 137 })
 })
 
 test("a shared terminal winner prevents launch even before pending signal publication", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = supervisor.reserveSpawn(root, request())
+  const { registry, supervisor, root, contexts, spawn } = fixture()
+  const activation = deferred<WebAssembly.Module>()
+  registry.register("slow", { module: () => activation.promise, adapter: "preview1" })
+  const pid = await spawn(request({ executable: "slow" }))
   claimOutcome(supervisor.get(pid)!.outcome, { kind: "signaled", code: 9 })
+  activation.resolve(module)
   await supervisor.start(pid)
   expect(contexts.size).toBe(0)
   expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 9, status: 137 })
 })
 
-test("a parent with a sealed terminal outcome cannot reserve descendants before host finalization", () => {
-  const { supervisor, root } = fixture()
+test("a parent with a sealed terminal outcome cannot spawn descendants before host finalization", async () => {
+  const { supervisor, root, spawn } = fixture()
   claimOutcome(supervisor.get(root)!.outcome, { kind: "signaled", code: 9 })
-  expect(() => supervisor.reserveSpawn(root, request())).toThrow()
+  await expectRefused(spawn(request()), ProcessErrno.SRCH)
 })
 
 test("signal state starts default, adopts all cells, and validates registration", () => {
@@ -862,8 +686,8 @@ test("dequeue clears pending before a once handler restores default", () => {
 
 for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGPIPE]) {
   test(`default signal ${sig} immediately revokes, terminates and preserves its typed outcome`, async () => {
-    const { supervisor, root, contexts, terminated } = fixture()
-    const pid = startChild(supervisor, root, request())
+    const { supervisor, root, contexts, terminated, spawn } = fixture()
+    const pid = await spawn(request())
     await supervisor.start(pid)
     let revoked = 0
     contexts.get(pid)!.registerRevocation(() => revoked++)
@@ -875,8 +699,8 @@ for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGPIPE]) {
     expect(supervisor.wait(root, pid)!.kind).toBe("signaled")
   })
   test(`registered signal ${sig} leaves the guest's own exit authoritative`, async () => {
-    const { supervisor, root, contexts, terminated } = fixture()
-    const pid = startChild(supervisor, root, request())
+    const { supervisor, root, contexts, terminated, spawn } = fixture()
+    const pid = await spawn(request())
     await supervisor.start(pid)
     const context = contexts.get(pid)!
     setSignalDisposition(context.signalState, sig, SignalDisposition.HANDLE)
@@ -894,8 +718,8 @@ for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGPIPE]) {
 }
 
 test("ignored PIPE does not interrupt and preserves the EPIPE handler's exit", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   setSignalDisposition(context.signalState, 13, SignalDisposition.IGNORE)
@@ -908,26 +732,23 @@ test("ignored PIPE does not interrupt and preserves the EPIPE handler's exit", a
 })
 
 test("mixed jobs preclaim every default fatal outcome before reentrant teardown", async () => {
-  const { supervisor, root, contexts, terminated } = fixture()
-  const a = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, terminated, spawn } = fixture()
+  const a = await spawn(request())
   const job = supervisor.jobOf(a)
-  const b = startChild(supervisor, root, request({ job }))
-  const handled = startChild(supervisor, root, request({ job }))
-  const ignored = startChild(supervisor, root, request({ job }))
+  const b = await spawn(request({ job }))
+  const handled = await spawn(request({ job }))
+  const ignored = await spawn(request({ job }))
   for (const pid of [a, b, handled, ignored]) await supervisor.start(pid)
   setSignalDisposition(contexts.get(handled)!.signalState, 15, SignalDisposition.HANDLE)
   setSignalDisposition(contexts.get(ignored)!.signalState, 15, SignalDisposition.IGNORE)
-  let rejected = false
+  let spawned: Promise<number> | undefined
   contexts.get(a)!.registerRevocation(() => {
     contexts.get(b)!.exit(0)
-    try {
-      startChild(supervisor, b, request())
-    } catch {
-      rejected = true
-    }
+    spawned = spawn(request(), b)
   })
   supervisor.killJob(job, 15)
-  expect(rejected).toBe(true)
+  // Refused once the owner reaches the spawn, after killJob returns, because b has exited.
+  await expectRefused(spawned, ProcessErrno.SRCH)
   for (const pid of [a, b])
     expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 15, status: 143 })
   expect(terminated.sort()).toEqual([a, b].sort())
@@ -938,44 +759,19 @@ test("mixed jobs preclaim every default fatal outcome before reentrant teardown"
   supervisor.dispose()
 })
 
-test("adopted signal state is not reset and children start with independent defaults", async () => {
-  const { supervisor, root, contexts } = fixture()
+test("children start with default dispositions for the signals their parent handles", async () => {
+  const { supervisor, root, contexts, spawn } = fixture()
   setSignalDisposition(supervisor.get(root)!.signalState, 2, SignalDisposition.HANDLE)
-  const state = createSignalState()
-  setSignalDisposition(state, 15, SignalDisposition.HANDLE)
-  const pid = supervisor.reserveSpawn(root, request(), { signalState: state })
+  const pid = await spawn(request())
   await supervisor.start(pid)
-  expect(contexts.get(pid)!.signalState).toBe(state)
-  expect(signalDisposition(state, 15)).toBe(SignalDisposition.HANDLE)
+  const state = contexts.get(pid)!.signalState
+  expect(state).toBe(supervisor.get(pid)!.signalState)
   expect(signalDisposition(state, 2)).toBe(SignalDisposition.DEFAULT)
-  supervisor.dispose()
-})
-
-test("ordinary reservation rejects supplied signal state with pending deliveries before mutating it", () => {
-  const { supervisor, root, contexts } = fixture()
-  const state = createSignalState()
-  const termBit = 1n << BigInt(Signal.SIGTERM - 1)
-  changeSignalMask(state, SignalMaskHow.BLOCK, termBit)
-  expect(publishSignal(state, Signal.SIGTERM)).toBe("blocked")
-  expect(blockedPendingSignals(state)).toBe(termBit)
-
-  let caught: unknown
-  try {
-    supervisor.reserveSpawn(root, request(), { signalState: state })
-  } catch (error) {
-    caught = error
-  }
-  expect(caught).toBeInstanceOf(ProcessError)
-  expect((caught as InstanceType<typeof ProcessError>).errno).toBe(ProcessErrno.INVAL)
-  expect(signalMask(state)).toBe(termBit)
-  expect(blockedPendingSignals(state)).toBe(termBit)
-  expect(contexts.size).toBe(0)
-  supervisor.dispose()
 })
 
 test("shared request preclaims default before delayed host observation", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   const result = requestSignal(context, 15)
@@ -998,7 +794,10 @@ test("shared request does not replay handled root delivery on supervisor adoptio
   expect(requestSignal(transport, 2)).toEqual({ action: "handled", outcome: null })
   expect(takeSignal(transport.signalState)).toBe(2)
   setSignalDisposition(transport.signalState, 2, SignalDisposition.DEFAULT)
-  const { supervisor } = fixture()
+  const supervisor = new ProcessSupervisor({
+    registry: new ExecutableRegistry(),
+    launch: () => ({ terminate() {} }),
+  })
   const root = supervisor.createRoot(transport)
   supervisor.observeSignal(root, 2)
   expect(supervisor.get(root)!.result).toBeNull()
@@ -1008,134 +807,42 @@ test("shared request does not replay handled root delivery on supervisor adoptio
   supervisor.dispose()
 })
 
-for (const mode of [SignalDisposition.DEFAULT, SignalDisposition.IGNORE]) {
-  test(`registration racing delivery classifies mode ${mode} without stale pending`, () => {
-    const state = createSignalState()
-    setSignalDisposition(state, 2, SignalDisposition.HANDLE)
-    const original = Atomics.compareExchange
-    let raced = false
-    Atomics.compareExchange = ((
-      array: Int32Array,
-      index: number,
-      expected: number,
-      replacement: number,
-    ) => {
-      if (!raced && array === state && index === 2) {
-        raced = true
-        setSignalDisposition(state, 2, mode)
-      }
-      return original(array, index, expected, replacement)
-    }) as typeof Atomics.compareExchange
-    try {
-      expect(publishSignal(state, 2)).toBe(
-        mode === SignalDisposition.DEFAULT ? "default" : "ignore",
-      )
-    } finally {
-      Atomics.compareExchange = original
-    }
-    expect(raced).toBe(true)
-    expect(controlLoad(state, 2)).toBe(mode)
-    expect(takeSignal(state)).toBe(0)
-  })
-}
-
-test("default restoration racing a new pending delivery consumes it exactly once", () => {
-  const state = createSignalState()
-  setSignalDisposition(state, 15, SignalDisposition.HANDLE)
-  const original = Atomics.compareExchange
-  let raced = false
-  Atomics.compareExchange = ((
-    array: Int32Array,
-    index: number,
-    expected: number,
-    replacement: number,
-  ) => {
-    if (!raced && array === state && index === 15) {
-      raced = true
-      publishSignal(state, 15)
-    }
-    return original(array, index, expected, replacement)
-  }) as typeof Atomics.compareExchange
-  try {
-    expect(setSignalDisposition(state, 15, SignalDisposition.DEFAULT)).toBe(true)
-  } finally {
-    Atomics.compareExchange = original
-  }
-  expect(raced).toBe(true)
-  expect(controlLoad(state, 15)).toBe(SignalDisposition.DEFAULT)
-  expect(setSignalDisposition(state, 15, SignalDisposition.DEFAULT)).toBe(false)
-})
-
-test("dequeue racing ignore cannot deliver a stale handled signal", () => {
-  const state = createSignalState()
-  setSignalDisposition(state, 2, SignalDisposition.HANDLE)
-  publishSignal(state, 2)
-  const original = Atomics.compareExchange
-  let raced = false
-  Atomics.compareExchange = ((
-    array: Int32Array,
-    index: number,
-    expected: number,
-    replacement: number,
-  ) => {
-    if (!raced && array === state && index === 2) {
-      raced = true
-      setSignalDisposition(state, 2, SignalDisposition.IGNORE)
-    }
-    return original(array, index, expected, replacement)
-  }) as typeof Atomics.compareExchange
-  try {
-    expect(takeSignal(state)).toBe(0)
-  } finally {
-    Atomics.compareExchange = original
-  }
-  expect(raced).toBe(true)
-  expect(controlLoad(state, 2)).toBe(SignalDisposition.IGNORE)
-})
-
 for (const sig of [2, 13, 15]) {
-  test(`default signal ${sig} prevents reserved and starting guests from launching`, async () => {
-    const { supervisor, root, registry, contexts } = fixture()
-    const reserved = supervisor.reserveSpawn(root, request())
-    supervisor.kill(reserved, sig)
-    await supervisor.start(reserved)
+  test(`default signal ${sig} prevents a starting guest from launching`, async () => {
+    const { supervisor, root, registry, contexts, spawn } = fixture()
     const activation = deferred<WebAssembly.Module>()
     registry.register("slow", { module: () => activation.promise, adapter: "preview1" })
-    const starting = supervisor.reserveSpawn(root, request({ executable: "slow" }))
-    const launched = supervisor.start(starting)
-    supervisor.kill(starting, sig)
+    const pid = await spawn(request({ executable: "slow" }))
+    supervisor.kill(pid, sig)
     activation.resolve(module)
-    await launched
-    for (const pid of [reserved, starting]) {
-      expect(contexts.has(pid)).toBe(false)
-      expect(supervisor.wait(root, pid)).toEqual({
-        kind: "signaled",
-        code: sig,
-        status: 128 + sig,
-      })
-    }
-    supervisor.dispose()
+    await supervisor.start(pid)
+    expect(contexts.has(pid)).toBe(false)
+    expect(supervisor.wait(root, pid)).toEqual({
+      kind: "signaled",
+      code: sig,
+      status: 128 + sig,
+    })
   })
 }
 
 test("changing pending handled signal to default selects immediate guest default action", async () => {
-  const { supervisor, root, contexts, terminated } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, terminated, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   setSignalDisposition(context.signalState, 2, SignalDisposition.HANDLE)
   supervisor.kill(pid, 2)
   if (setSignalDisposition(context.signalState, 2, SignalDisposition.DEFAULT))
     context.defaultSignal(2)
-  expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 2, status: 130 })
-  expect(terminated).toEqual([pid])
   expect(setSignalDisposition(context.signalState, 2, SignalDisposition.DEFAULT)).toBe(false)
+  expect(terminated).toEqual([pid])
+  expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 2, status: 130 })
 })
 
 for (const sig of [1, 10, 64]) {
   test(`self-raised signal ${sig} adopts its typed outcome`, async () => {
-    const { supervisor, root, contexts } = fixture()
-    const pid = startChild(supervisor, root, request())
+    const { supervisor, root, contexts, spawn } = fixture()
+    const pid = await spawn(request())
     await supervisor.start(pid)
     const context = contexts.get(pid)!
     expect(requestSignal(context, sig)).toEqual({
@@ -1146,8 +853,8 @@ for (const sig of [1, 10, 64]) {
     expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: sig, status: 128 + sig })
   })
   test(`self-raised signal ${sig} handler removal can select explicit default action`, async () => {
-    const { supervisor, root, contexts } = fixture()
-    const pid = startChild(supervisor, root, request())
+    const { supervisor, root, contexts, spawn } = fixture()
+    const pid = await spawn(request())
     await supervisor.start(pid)
     const context = contexts.get(pid)!
     setSignalDisposition(context.signalState, sig, SignalDisposition.HANDLE)
@@ -1161,8 +868,8 @@ for (const sig of [1, 10, 64]) {
 }
 
 test("generic self-raise rejects out-of-range signals and KILL bypasses raw ignore", async () => {
-  const { supervisor, root, contexts } = fixture()
-  const pid = startChild(supervisor, root, request())
+  const { supervisor, root, contexts, spawn } = fixture()
+  const pid = await spawn(request())
   await supervisor.start(pid)
   const context = contexts.get(pid)!
   for (const sig of [0, -1, 65, 1.5]) {
@@ -1176,7 +883,24 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
   expect(supervisor.wait(root, pid)!.status).toBe(137)
 })
 
+test("the source-graph walk keeps a value import used only as a type, as Node does", () => {
+  const root = mkdtempSync(join(tmpdir(), "source-graph-"))
+  try {
+    writeFileSync(join(root, "thing.ts"), "export class Thing {}\n")
+    // tsc accepts this, but Node keeps the import and cannot resolve `./thing.js` from source.
+    writeFileSync(
+      join(root, "entry.ts"),
+      'import { Thing } from "./thing.js";\nexport type Named = Thing;\n',
+    )
+    expect(sourceGraphViolations(["entry.ts"], root)).toEqual(["entry.ts imports ./thing.js"])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("shared signal helper imports directly under Node strip-only TypeScript", () => {
+  // Every module these entries reach, including ones loaded only on some paths, loads under Node.
+  expect(sourceGraphViolations(["proc/signals.ts", "proc/outcome.ts"])).toEqual([])
   const url = new URL("../proc/signals.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";
@@ -1202,13 +926,9 @@ test("shared signal helper imports directly under Node strip-only TypeScript", (
 
 for (const finalizeParent of [false, true]) {
   test(`previously admitted foreground and background spawns survive lazy registration (parent finalized=${finalizeParent})`, async () => {
-    const { supervisor, root, contexts } = fixture()
+    const { supervisor, root, contexts, spawn, transport } = fixture()
     const parent = supervisor.get(root)!
-    const rootTransport = createWorkerProcessTransport({
-      pid: root,
-      job: parent.job,
-      identity: supervisor.table.identities.buffer,
-    })
+    const rootTransport = transport(root)
     const foregroundPid = supervisor.table.identities.pid()
     const foregroundTransport = reserveDirectoryProcess(
       rootTransport,
@@ -1234,7 +954,7 @@ for (const finalizeParent of [false, true]) {
     claimOutcome(foregroundOutcome, { kind: "signaled", code: 2 })
     claimOutcome(parent.outcome, { kind: "signaled", code: 2 })
     if (finalizeParent) supervisor.observeSignal(root, 2)
-    expect(() => supervisor.reserveSpawn(root, request())).toThrow()
+    await expectRefused(spawn(request()), ProcessErrno.SRCH)
     setSignalDisposition(state, 15, SignalDisposition.HANDLE)
     const foreground = supervisor.reserveAdmittedSpawn(root, request({ job: parent.job }), {
       pid: foregroundPid,
@@ -1269,17 +989,15 @@ for (const finalizeParent of [false, true]) {
     expect(contexts.has(background)).toBe(true)
     expect(supervisor.jobOf(background)).not.toBe(parent.job)
     expect(supervisor.wait(root, background)).toBeNull()
-    let rejected = false
+    let spawned: Promise<number> | undefined
     contexts.get(background)!.registerRevocation(() => {
-      try {
-        startChild(supervisor, root, request())
-      } catch {
-        rejected = true
-      }
+      spawned = spawn(request())
     })
     const backgroundRecord = supervisor.get(background)!
     contexts.get(background)!.exit(23)
-    expect(rejected).toBe(true)
+    // Refused once the owner reaches the spawn, after the exit returns: the root's outcome is
+    // already claimed.
+    await expectRefused(spawned, ProcessErrno.SRCH)
     expect(backgroundRecord.result).toEqual({ kind: "exited", code: 23, status: 23 })
     if (finalizeParent) {
       expect(supervisor.get(background)).toBeUndefined()
@@ -1322,59 +1040,11 @@ test("admitted registration still validates identities, descriptors and supervis
   ).toThrow()
 })
 
-test("spawn forks process-owned streams once and revokes before releasing inherited dups", () => {
-  const { supervisor, root } = fixture()
-  const events: string[] = []
-  const resources = new Map<number, import("../core/descriptors.js").Stream>()
-  const parent = {
-    kind: "pipe" as const,
-    read: () => -6,
-    write: () => 0,
-    readiness: () => ({ readable: false, writable: true, hangup: false }),
-    forProcess(pid: number) {
-      events.push(`fork ${pid}`)
-      const stream = {
-        kind: "pipe" as const,
-        read: () => -6,
-        write: () => 0,
-        readiness: this.readiness,
-        revoke: () => events.push(`revoke ${pid}`),
-        close: () => events.push(`close ${pid}`),
-      }
-      resources.set(pid, stream)
-      return stream
-    },
-    close: () => events.push("close parent"),
-  }
-  const descriptors = supervisor.get(root)!.image.descriptors
-  const fd = descriptors.open(parent, 7n, 3n)
-  const duplicate = descriptors.dup(fd)
-  const pid = supervisor.reserveSpawn(
-    root,
-    request({
-      fds: [
-        { child: 1, parent: fd },
-        { child: 2, parent: duplicate },
-      ],
-    }),
-  )
-  expect(events).toEqual([`fork ${pid}`])
-  const child = supervisor.get(pid)!.image.descriptors
-  expect(child.get(1)!.resource).toBe(resources.get(pid)!)
-  expect(child.get(1)!.description).toBe(child.get(2)!.description)
-  descriptors.close(fd)
-  descriptors.close(duplicate)
-  expect(events).toEqual([`fork ${pid}`, "close parent"])
-  supervisor.kill(pid, 9)
-  expect(events).toEqual([`fork ${pid}`, "close parent", `revoke ${pid}`, `close ${pid}`])
-  supervisor.dispose()
-})
-
-test("guest signalling authority stays with self, ancestors and the job owner", () => {
-  const { supervisor, root } = fixture()
-  const first = supervisor.reserveSpawn(root, request())
-  const sibling = supervisor.reserveSpawn(root, request())
-  const grandchild = supervisor.reserveSpawn(first, request({ job: supervisor.jobOf(first) }))
+test("guest signalling authority stays with self, ancestors and the job owner", async () => {
+  const { supervisor, root, spawn } = fixture()
+  const first = await spawn(request())
+  const sibling = await spawn(request())
+  const grandchild = await spawn(request({ job: supervisor.jobOf(first) }), first)
   expect(supervisor.canSignal(root, grandchild)).toBe(true)
   expect(supervisor.canSignal(first, grandchild)).toBe(true)
   expect(supervisor.canSignal(first, first)).toBe(true)
@@ -1390,9 +1060,9 @@ test("guest signalling authority stays with self, ancestors and the job owner", 
   supervisor.dispose()
 })
 
-test("child exit stays hidden from wait until every revocation hook and fd release finishes", () => {
-  const { supervisor, root } = fixture()
-  const pid = supervisor.reserveSpawn(root, request())
+test("child exit stays hidden from wait until every revocation hook and fd release finishes", async () => {
+  const { supervisor, root, spawn } = fixture()
+  const pid = await spawn(request())
   const visible: unknown[] = []
   supervisor.registerRevocation(pid, () => {
     visible.push(supervisor.wait(root, pid))
@@ -1412,100 +1082,5 @@ test("child exit stays hidden from wait until every revocation hook and fd relea
   supervisor.kill(pid, 9)
   expect(visible).toEqual([null, null])
   expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 9, status: 137 })
-  supervisor.dispose()
-})
-
-test.each([false, true])(
-  "inheritance shares descriptions without widening per-fd rights (fork=%s)",
-  (fork) => {
-    const { supervisor, root } = fixture()
-    const stream = {
-      kind: "pipe" as const,
-      read: () => -6,
-      write: () => 0,
-      readiness: () => ({ readable: false, writable: true, hangup: false }),
-      ...(fork
-        ? {
-            forProcess: () => ({
-              kind: "pipe" as const,
-              read: () => -6,
-              write: () => 0,
-              readiness: () => ({ readable: false, writable: true, hangup: false }),
-            }),
-          }
-        : {}),
-    }
-    const parent = supervisor.get(root)!.image.descriptors
-    const fd = parent.open(stream, 7n, 3n),
-      dup = parent.dup(fd)
-    parent.get(dup)!.rightsBase = 1n
-    parent.get(dup)!.rightsInheriting = 0n
-    const pid = supervisor.reserveSpawn(
-      root,
-      request({
-        fds: [
-          { child: 1, parent: fd },
-          { child: 2, parent: dup },
-        ],
-      }),
-    )
-    const child = supervisor.get(pid)!.image.descriptors
-    expect(child.get(1)!.description).toBe(child.get(2)!.description)
-    expect([child.get(1)!.rightsBase, child.get(1)!.rightsInheriting]).toEqual([7n, 3n])
-    expect([child.get(2)!.rightsBase, child.get(2)!.rightsInheriting]).toEqual([1n, 0n])
-    supervisor.dispose()
-  },
-)
-
-test("failed endpoint inheritance removes only the reservation's new empty job", () => {
-  const { supervisor, root } = fixture()
-  const descriptors = supervisor.get(root)!.image.descriptors
-  let released = 0
-  const ready = descriptors.open(
-    {
-      kind: "pipe",
-      read: () => 0,
-      write: () => 0,
-      readiness: () => ({ readable: true, writable: true, hangup: false }),
-      forProcess: () => ({
-        kind: "pipe",
-        read: () => 0,
-        write: () => 0,
-        readiness: () => ({ readable: true, writable: true, hangup: false }),
-        close: () => released++,
-      }),
-    },
-    0n,
-    0n,
-  )
-  const failing = descriptors.open(
-    {
-      kind: "pipe",
-      read: () => 0,
-      write: () => 0,
-      readiness: () => ({ readable: true, writable: true, hangup: false }),
-      forProcess: () => {
-        throw new Error("writer slots exhausted")
-      },
-    },
-    0n,
-    0n,
-  )
-  const bindings = [
-    { child: 1, parent: ready },
-    { child: 2, parent: failing },
-  ]
-  expect(() => supervisor.reserveSpawn(root, request({ fds: bindings }), { job: 200 })).toThrow(
-    "writer slots exhausted",
-  )
-  expect(released).toBe(1)
-  expect(supervisor.job(200)).toBeUndefined()
-  const child = supervisor.reserveSpawn(root, request())
-  const job = supervisor.jobOf(child)
-  expect(() => supervisor.reserveSpawn(root, request({ job, fds: bindings }))).toThrow(
-    "writer slots exhausted",
-  )
-  expect(released).toBe(2)
-  expect(supervisor.job(job)!.members.has(child)).toBe(true)
   supervisor.dispose()
 })

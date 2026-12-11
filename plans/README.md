@@ -23,7 +23,6 @@ Approved, scheduled later (owner, 2026-11-16): [A live shell on the landing page
 
 Approved, scheduled later: [Right-size shared-memory defaults](reservation-defaults-later.md), moved from `docs/` after the VFS kernel cutover.
 
-
 Approved (2026-12-05): [Git stash follow-ups](git-stash.md), one fix PR each, compared with native Git.
 
 Approved (2026-12-10): [FIFO file type in Rust std programs](rust-std-fifo-filetype.md), so `ls -l`, `ls -F` and `find -type p` see FIFOs.
@@ -31,6 +30,8 @@ Approved (2026-12-10): [FIFO file type in Rust std programs](rust-std-fifo-filet
 Approved (2026-12-10): [FIFO ends across processes](fifo-ends-across-processes.md), so exec, spawn and fork carry a FIFO end; until then only the opening process can use one.
 
 Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd_fdstat_get` reports devices as character devices from every thread and process, plus the `/dev/full` empty write and device `lseek`.
+
+Approved (2026-12-11): [Packed workload in the browser](packed-workload-browser.md), serving the process-owner Worker and opening redirected files without blocking the page.
 
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 

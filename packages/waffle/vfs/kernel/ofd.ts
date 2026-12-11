@@ -45,6 +45,7 @@ import {
 } from "./endpoint-resource.js"
 import { boundEndpointGrant } from "./endpoint-grant.js"
 import { OfdResourceKind } from "./ofd-resource-kind.js"
+import { FD_FLAG_CLOEXEC } from "../fcntl-fd-flags.js"
 import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js"
 import {
   EndpointHolds,
@@ -105,7 +106,6 @@ export function openRightsForAccess(
   return rights
 }
 
-export const FD_FLAG_CLOEXEC = 1
 const STATUS_FLAG_RDONLY = 0x0
 const STATUS_FLAG_WRONLY = 0x1
 const STATUS_FLAG_RDWR = 0x2

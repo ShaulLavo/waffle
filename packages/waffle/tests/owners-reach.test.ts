@@ -13,6 +13,7 @@ import productionKnipConfig, {
   buildProductionKnipConfig,
   runProductionKnip,
 } from "../tooling/owners/knip-production.ts"
+import { eagerFiles } from "../tooling/owners/graph.ts"
 import { packageRoot, productionFiles } from "../tooling/owners/map.ts"
 import {
   analyzeReachability,
@@ -629,4 +630,49 @@ describe("production reachability discovery reports", () => {
     },
     { timeout: SUBPROCESS_HANG_CAP_MS },
   )
+})
+
+test("eagerFiles follows exactly the imports a module loads before any dynamic import", async () => {
+  const leaf = (name: string) => `export const ${name} = 1\nexport type ${name}Type = number\n`
+  const files: Record<string, string> = {
+    "entry.ts": [
+      'import type { typeOnlyType } from "./type-only.js"',
+      'import { type inlineTypeType } from "./inline-type.js"',
+      'export type { exportTypeType } from "./export-type.js"',
+      'import { type mixedType, mixed } from "./mixed.js"',
+      'import "./side-effect.js"',
+      'export * from "./star.js"',
+      'export { named } from "./named.js"',
+      'export type ImportType = import("./import-type.js").importTypeType',
+      'export const later = () => import("./dynamic.js")',
+      `export const worker = () => new Worker(new ${"URL"}("./worker.js", import.meta.url))`,
+      "export const used: mixedType = mixed",
+      "export type Unused = typeOnlyType | inlineTypeType",
+    ].join("\n"),
+  }
+  for (const name of [
+    "type-only",
+    "inline-type",
+    "export-type",
+    "mixed",
+    "side-effect",
+    "star",
+    "named",
+    "import-type",
+    "dynamic",
+    "worker",
+  ])
+    files[`${name}.ts`] = leaf(name.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase()))
+  await withTempFixture(files, (root) => {
+    const eager = eagerFiles(["entry.ts"], root)
+    expect(Array.from(eager.keys()).sort()).toEqual([
+      "entry.ts",
+      "mixed.ts",
+      "named.ts",
+      "side-effect.ts",
+      "star.ts",
+    ])
+    expect(eager.get("entry.ts")).toBeUndefined()
+    expect(eager.get("star.ts")).toBe("entry.ts")
+  })
 })

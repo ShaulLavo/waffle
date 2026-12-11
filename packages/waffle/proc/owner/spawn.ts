@@ -9,6 +9,7 @@ import type {
   StagePreopenSpec,
   StageVfsEntry,
 } from "../../vfs/kernel/process-table.js"
+import { requestedImage } from "../../vfs/kernel/image-record.js"
 import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js"
 import { controlLoad } from "../control.js"
 import {
@@ -188,7 +189,7 @@ export interface OwnerSpawnLaunchPayload {
   readonly attachment: boolean
   readonly request: SpawnRequest
   readonly contextKey: number
-  /** Whether SPAWN_FDS created the child's kernel record, so the page adopts it. */
+  /** Whether SPAWN_FDS or STAGE_CONTEXT created the child's kernel record, so the page adopts it. */
   readonly cloned: boolean
   readonly parentContextKey: number
   readonly parentCaller: CallerContext
@@ -352,7 +353,9 @@ export async function runStagePhase(
       // A fork child keeps every descriptor; a spawn only the ones it names.
       forkChild === undefined ? stageHeldFds(prepared) : undefined,
     )
-  } else if (prepared.kernelFds.length) {
+  } else if (prepared.kernelFds.length > 0) {
+    // A child with no kernel fds to clone costs the spawn no kernel trip: the page creates its
+    // record, with its image, when it attaches the child's lane.
     out.cloned = await cloneKernelFds(image, prepared, host.kernel)
   }
   await host.barrier?.("cloned")
@@ -498,7 +501,7 @@ function stageKernelContext(
       ? { parentContextKey: forkChild.childContextKey }
       : { parentContext: image.contextKey }),
     childContext: prepared.contextKey,
-    ...(forkChild ? {} : { task: spawnTask(image, prepared) }),
+    ...(forkChild ? {} : { task: spawnTask(prepared) }),
     sameTask: forkChild !== undefined,
     dropCloexec: true,
     actions,
@@ -509,6 +512,7 @@ function stageKernelContext(
     ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
     includeCwd,
     ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
+    image: requestedImage(prepared.request.executable, prepared.request.argv),
   })
 }
 
@@ -522,15 +526,16 @@ function cloneKernelFds(
     image.contextKey,
     prepared.contextKey,
     prepared.kernelFds,
-    spawnTask(image, prepared),
+    spawnTask(prepared),
     prepared.kernelIncarnations,
     slotTargets(prepared.bindings, prepared.kernelResources),
+    requestedImage(prepared.request.executable, prepared.request.argv),
   )
 }
 
-/** The task a spawned child's filesystem context runs for: its own pid, under its parent's. */
-function spawnTask(image: OwnerImage, prepared: PreparedSpawn): TaskBinding {
-  return { taskPid: prepared.pid, parentTaskPid: image.handle.pid }
+/** The task a spawned child's filesystem context runs for: its own pid. */
+function spawnTask(prepared: PreparedSpawn): TaskBinding {
+  return { taskPid: prepared.pid }
 }
 
 /**
@@ -1383,6 +1388,7 @@ function commit(
       prepared.processKind,
       membership,
       {
+        contextKey: prepared.contextKey,
         armWitness: true,
         onArmed,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),

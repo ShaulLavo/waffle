@@ -430,6 +430,9 @@ export class ProcessOwnerHost {
       type: OwnerControlType.ROOT,
       key,
       directory: transport.directory,
+      slot: transport.slot,
+      pid: transport.pid,
+      contextKey: filesystem.contextKey,
       identity: transport.identity,
       pipeRegistry: registry,
       ...(data.ttyTable ? { ttyTable: data.ttyTable.buffer } : {}),
@@ -442,7 +445,13 @@ export class ProcessOwnerHost {
   }
 
   /** Irrevocable exec-commit for a fenced generation on `root`. Resolves to the fatal signal, or 0. */
-  commitExec(root: number, slot: number, pid: number, generation: number): Promise<number> {
+  commitExec(
+    root: number,
+    slot: number,
+    pid: number,
+    generation: number,
+    contextKey: number,
+  ): Promise<number> {
     return this.requestControl(this.pendingExecCommits, root, (id) => ({
       type: OwnerControlType.EXEC_COMMIT,
       id,
@@ -450,6 +459,7 @@ export class ProcessOwnerHost {
       slot,
       pid,
       generation,
+      contextKey,
     }))
   }
 

@@ -18,6 +18,7 @@ console.log(
       entry: resolve(root, "tools/family-browser-app.ts"),
       assets,
       fsWorker: resolve(root, "packages/waffle/browser/fs-worker.ts"),
+      processOwnerWorker: resolve(root, "packages/waffle/browser/process-owner-worker.ts"),
       preview1Worker: resolve(root, "packages/waffle/browser/preview1-worker.ts"),
       engine: "chromium",
     }),
