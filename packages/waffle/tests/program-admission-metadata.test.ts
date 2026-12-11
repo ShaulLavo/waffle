@@ -1,10 +1,6 @@
 import { expect, test } from "bun:test"
-import {
-  ExecutableRegistry,
-  ProcessSupervisor,
-  type ProcessContext,
-  type SpawnRequest,
-} from "../proc"
+import { ExecutableRegistry, type ProcessContext, type SpawnRequest } from "../proc"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request = (executable: string): SpawnRequest => ({
@@ -95,23 +91,20 @@ test("independent supervisors receive admission metadata from their shared progr
   registry.register("cooperative", { module, adapter: "preview1", interruptible: false })
   registry.register("quickjs", { module, adapter: "bun:quickjs" })
   registry.register("jsc", { module, adapter: "bun:jsc" })
-  const supervisors: ProcessSupervisor[] = []
+  const owned: OwnedSupervisor[] = []
   try {
     for (let index = 0; index < 2; index++) {
       const contexts: ProcessContext[] = []
-      const supervisor = new ProcessSupervisor({
+      const supervisor = ownedSupervisor({
         registry,
         launch(context) {
           contexts.push(context)
           return { terminate() {} }
         },
       })
-      supervisors.push(supervisor)
-      const root = supervisor.createRoot()
-      for (const name of ["source", "cooperative", "quickjs", "jsc"]) {
-        const pid = supervisor.reserveSpawn(root, request(name))
-        await supervisor.start(pid)
-      }
+      owned.push(supervisor)
+      for (const name of ["source", "cooperative", "quickjs", "jsc"])
+        await supervisor.supervisor.start(await supervisor.spawn(request(name)))
       expect(
         contexts.map((context) => ({
           name: context.request.executable,
@@ -126,6 +119,6 @@ test("independent supervisors receive admission metadata from their shared progr
       ])
     }
   } finally {
-    for (const supervisor of supervisors) supervisor.dispose()
+    for (const supervisor of owned) supervisor.dispose()
   }
 })

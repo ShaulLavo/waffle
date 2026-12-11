@@ -6,6 +6,7 @@ import { VfsOwnerLostError } from "../../vfs/transport/lane-layout.js"
 import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js"
 import { startApp } from "./app-launch.js"
 import { supervisedHost } from "../support/process-host.js"
+import { inProcessOwner } from "../owner-page-helpers.js"
 import { successorAfterRelease } from "./kept-page-startup.js"
 import { kernelWorkerClass } from "./runtime-kernel-worker.js"
 
@@ -232,10 +233,10 @@ async function launch(
   const kernel = silentKernel(silent, () => {
     heldAtStop ??= pageHeld()
   }, ["/app"])
-  const host = supervisedHost(processHost())
+  const host = supervisedHost()
   const runtime: Runtime = createRuntime({
     filesystem: { storage: "memory", shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS },
-    workers: { fs: kernel.worker },
+    workers: { fs: kernel.worker, processOwner: inProcessOwner().source },
     processHost: host.processHost,
   })
   await runtime.filesystem.ready()

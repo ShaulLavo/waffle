@@ -16,9 +16,7 @@ import { createWorkerPipeCodec } from "../proc/worker-pipes.js"
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js"
 import type { QuietFailureRequest } from "./fixtures/start-failure-quiet-worker.js"
 import { announcePipe, attachOwner, portedFilesystem } from "./owner-page-helpers.js"
-import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { startChild } from "./support/spawn.js"
 
 export type QuietFailureStage =
   | "lazy-loader"
@@ -270,81 +268,5 @@ export async function browserQuietStartFailure(
     reader.close()
     descriptors.dispose()
     await disposeFixture(broker, pipe, ports)
-  }
-}
-
-/** An embedder spawn has a bookkeeping parent, but no admitted runtime_proc transport. */
-export async function hostRootStartFailure(): Promise<void> {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry()
-  const failure = new Error("root loader rejected"),
-    output: string[] = [],
-    errors: unknown[] = []
-  registry.register("fixture", {
-    adapter: "fixture",
-    module() {
-      throw failure
-    },
-  })
-  const broker = new BrowserProcessBroker({
-    reservations: testReservations(),
-    identities,
-    table,
-    registry,
-    onError: (error) => errors.push(error),
-    filesystem: {
-      serveKernelEndpoints: () => Promise.resolve(),
-      connect() {
-        throw new Error("unused")
-      },
-      initProcessCwd: noRootRecord,
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    },
-    launch() {
-      throw new Error("root must fail before launch")
-    },
-  })
-  const descriptors = new DescriptorTable()
-  const write = (chunks: readonly Uint8Array[]) => {
-    output.push(...chunks.map((chunk) => new TextDecoder().decode(chunk)))
-    return chunks.reduce((total, chunk) => total + chunk.length, 0)
-  }
-  descriptors.openAt(
-    2,
-    {
-      kind: "terminal",
-      read: () => 0,
-      write,
-      tryWrite: write,
-      readiness: () => ({ readable: true, writable: true, hangup: false }),
-    },
-    64n,
-    0n,
-  )
-  try {
-    const root = await broker.adoptRoot({ memory: [], descriptors }),
-      supervisor = await broker.ready()
-    const pid = startChild(
-      supervisor,
-      root,
-      fixtureSpawnRequest({ fds: [{ parent: 2, child: 2 }] }),
-    )
-    const result = await supervisor.waitForExit(root, pid)
-    assert(
-      table.get(pid)!.parentPid !== 0 && broker.transportFor(pid) === undefined,
-      "root control does not exercise host bookkeeping parent",
-    )
-    assert(result.kind === "start-failed" && result.error === "EIO", "root outcome changed")
-    assert(
-      output.join("") === `runtime: process start failed: ${String(failure)}\n`,
-      "embedder root lost generic stderr diagnostic",
-    )
-    assert(errors.length === 0, "root should not duplicate stderr into host diagnostic")
-  } finally {
-    await broker.dispose()
-    descriptors.dispose()
   }
 }

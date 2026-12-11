@@ -1,7 +1,6 @@
 import { controlLoad } from "../proc/control.js"
 import { rewriteInterrupts } from "../interrupt/rewriter"
 import { ExecutableRegistry } from "../proc/registry"
-import { ProcessSupervisor } from "../proc/supervisor"
 import { outcomeWord, readOutcome } from "../proc/outcome"
 import {
   interruptFixtureMemory,
@@ -12,6 +11,7 @@ import {
 } from "./fixtures/interrupt-browser-loops"
 import type { InterruptWorkerRequest } from "./fixtures/interrupt-browser-worker"
 import { runInterruptBenchmarks } from "./interrupt-browser-benchmark"
+import { ownedSupervisor } from "./support/owned-supervisor"
 
 import {
   cleanInterruptWorkers,
@@ -91,7 +91,7 @@ export async function cancellation(
     workerError = "",
     terminateRequests = 0,
     messageRescue = -1
-  const supervisor = new ProcessSupervisor({
+  const harness = ownedSupervisor({
     registry,
     launch(context) {
       owned.worker.onmessage = ({ data }) => {
@@ -133,16 +133,16 @@ export async function cancellation(
       }
     },
   })
-  const root = supervisor.createRoot()
-  const pid = supervisor.reserveSpawn(root, {
-    executable: "interrupt-fixture",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  const { supervisor, root } = harness
   try {
+    const pid = await harness.spawn({
+      executable: "interrupt-fixture",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+    })
     await supervisor.start(pid)
     await until(
       () => !!workerError || (running && Atomics.load(words, InterruptWord.heartbeat) !== 0),
@@ -203,7 +203,7 @@ export async function cancellation(
     }
   } finally {
     await releaseInterruptWorker(owned)
-    supervisor.dispose()
+    harness.dispose()
   }
 }
 
