@@ -143,7 +143,9 @@ const PIPE_KIND = 1
 
 /** Read the first byte at the shared offset, then write it to a captured destination. */
 function readAndEcho(output: number) {
-  return compileWat("read-and-echo", `(module
+  return compileWat(
+    "read-and-echo",
+    `(module
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
@@ -153,22 +155,42 @@ function readAndEcho(output: number) {
       (if (i32.ne (call $kind (i32.const ${output})) (i32.const ${PIPE_KIND})) (then unreachable))
       ${iovec(MAIN_IOV, BUFFER, 1)}
       (if (call $read (i32.const ${INHERITED}) (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT})) (then unreachable))
-      (call $exit (call $write (i32.const ${output}) (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT})))))`)
+      (call $exit (call $write (i32.const ${output}) (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT})))))`,
+  )
 }
 
 async function exactSpawn(output: number) {
-  const source = await threaded([
-    bytes(PATHS, "inherited"),
-    keep(0, openCreating(PATHS, "inherited".length, RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SEEK, MAIN_FD)),
-    bytes(BUFFER, "xy"),
-    iovec(MAIN_IOV, BUFFER, 2),
-    keep(1, `(call $fd_pwrite ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i64.const 0) (i32.const ${MAIN_COUNT}))`),
-    output === MOVED_STDERR ? keep(2, `(call $fd_renumber (i32.const 2) (i32.const ${output}))`) : "",
-    spawnThread(),
-    awaitWord(DONE),
-    iovec(MAIN_IOV, READ_BUFFER, 1),
-    keep(5, `(call $fd_read ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT}))`),
-  ].join("\n"), spawnAndWait(CHILD, 3, true))
+  const source = await threaded(
+    [
+      bytes(PATHS, "inherited"),
+      keep(
+        0,
+        openCreating(
+          PATHS,
+          "inherited".length,
+          RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SEEK,
+          MAIN_FD,
+        ),
+      ),
+      bytes(BUFFER, "xy"),
+      iovec(MAIN_IOV, BUFFER, 2),
+      keep(
+        1,
+        `(call $fd_pwrite ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i64.const 0) (i32.const ${MAIN_COUNT}))`,
+      ),
+      output === MOVED_STDERR
+        ? keep(2, `(call $fd_renumber (i32.const 2) (i32.const ${output}))`)
+        : "",
+      spawnThread(),
+      awaitWord(DONE),
+      iovec(MAIN_IOV, READ_BUFFER, 1),
+      keep(
+        5,
+        `(call $fd_read ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT}))`,
+      ),
+    ].join("\n"),
+    spawnAndWait(CHILD, 3, true),
+  )
   const command = await guests.start(source, [{ path: CHILD, source: () => readAndEcho(output) }])
   const result = await guests.program.settled(command)
   expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
@@ -180,10 +202,18 @@ async function exactSpawn(output: number) {
   return [result.stdout, result.stderr].map(({ bytes }) => new TextDecoder().decode(bytes))
 }
 
-test("a sibling's exact spawn preserves default stdio and the file offset shared with main", async () => {
-  expect(await exactSpawn(1)).toEqual(["x", ""])
-}, TEST_CAP_MS)
+test(
+  "a sibling's exact spawn preserves default stdio and the file offset shared with main",
+  async () => {
+    expect(await exactSpawn(1)).toEqual(["x", ""])
+  },
+  TEST_CAP_MS,
+)
 
-test("a sibling's exact spawn keeps a moved stderr as a pipe to the original destination", async () => {
-  expect(await exactSpawn(MOVED_STDERR)).toEqual(["", "x"])
-}, TEST_CAP_MS)
+test(
+  "a sibling's exact spawn keeps a moved stderr as a pipe to the original destination",
+  async () => {
+    expect(await exactSpawn(MOVED_STDERR)).toEqual(["", "x"])
+  },
+  TEST_CAP_MS,
+)

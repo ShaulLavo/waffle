@@ -6,7 +6,13 @@ import { registerEgressProgram } from "./egress-page-programs.js"
 import { compileWat } from "./fixtures/preview1-runtime.js"
 import { TEST_CAP_MS } from "./fixtures/relay-lanes.js"
 import {
-  answer, awaitWord, DONE, keep, loaded, spawnThread, threaded,
+  answer,
+  awaitWord,
+  DONE,
+  keep,
+  loaded,
+  spawnThread,
+  threaded,
 } from "./fixtures/sibling-guests.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { ThreadImageWorkers } from "./threads-runtime-images.js"
@@ -30,11 +36,14 @@ const connect = `
   (local.set $i (call $connect ${loaded(FD)} (i32.const ${ADDRESS}) (i32.const 7)))`
 
 async function child() {
-  return compileWat("network-child", `(module
+  return compileWat(
+    "network-child",
+    `(module
     ${NET}
     (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
     (memory (export "memory") 1)
-    (func (export "_start") (local $i i32) ${connect} (call $proc_exit (local.get $i))))`)
+    (func (export "_start") (local $i i32) ${connect} (call $proc_exit (local.get $i))))`,
+  )
 }
 
 function connector(calls: NetOutboundTarget[]): NetworkEgress {
@@ -69,16 +78,24 @@ async function run(thread: string) {
   }
 }
 
-test("a sibling connects through the same outbound grant as main", async () => {
-  const { calls, images } = await run(connect + keep(1, "(local.get $i)"))
-  expect(images.word(answer(1))).toBe(0)
-  expect(calls).toEqual([TARGET, TARGET])
-}, TEST_CAP_MS)
+test(
+  "a sibling connects through the same outbound grant as main",
+  async () => {
+    const { calls, images } = await run(connect + keep(1, "(local.get $i)"))
+    expect(images.word(answer(1))).toBe(0)
+    expect(calls).toEqual([TARGET, TARGET])
+  },
+  TEST_CAP_MS,
+)
 
-test("a child spawned by a sibling inherits the process's outbound grant", async () => {
-  const { calls, images } = await run(spawnAndWait(CHILD, 1))
-  expect(images.word(answer(1))).toBeGreaterThan(0)
-  expect(images.word(answer(2))).toBe(0)
-  expect(images.word(CHILD_STATUS)).toBe(0)
-  expect(calls).toEqual([TARGET, TARGET])
-}, TEST_CAP_MS)
+test(
+  "a child spawned by a sibling inherits the process's outbound grant",
+  async () => {
+    const { calls, images } = await run(spawnAndWait(CHILD, 1))
+    expect(images.word(answer(1))).toBeGreaterThan(0)
+    expect(images.word(answer(2))).toBe(0)
+    expect(images.word(CHILD_STATUS)).toBe(0)
+    expect(calls).toEqual([TARGET, TARGET])
+  },
+  TEST_CAP_MS,
+)

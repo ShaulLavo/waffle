@@ -1305,7 +1305,9 @@ export class ProcessImages {
       if (!threads?.size)
         return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
       // The identity is already revoked. Quiescing it also detaches every sibling's port.
-      const settled = Array.from(threads.values(), ({ workerImage }) => workerImage.settleBootstrap())
+      const settled = Array.from(threads.values(), ({ workerImage }) =>
+        workerImage.settleBootstrap(),
+      )
       return (child.quiescence = Promise.all(settled).then(() =>
         this.options.filesystem.quiesce(child.filesystem),
       ))

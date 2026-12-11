@@ -110,7 +110,10 @@ test(
         written: 0,
       })
       for (const op of [RelayLaneOp.SPAWN, RelayLaneOp.EXEC])
-        expect(await b.run<ProcessAttempt>(op, fd, { legacy: true })).toEqual({ errno: ENOTSUP, posted: 0 })
+        expect(await b.run<ProcessAttempt>(op, fd, { legacy: true })).toEqual({
+          errno: ENOTSUP,
+          posted: 0,
+        })
     })
   },
   TEST_CAP_MS,

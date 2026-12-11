@@ -50,11 +50,15 @@ await runIsolatedPages({
     const found: string[] = []
     // Kill at the first post carrying the sibling's ports, before the image runs guest code.
     const sibling = await page.evaluate(async () => {
-      const fixture: typeof import("./threads-runtime-browser.js") = await import("/threads.js" as string)
+      const fixture: typeof import("./threads-runtime-browser.js") = await import(
+        "/threads.js" as string
+      )
       return fixture.runThreadsRuntime("kill-start")
     })
     let leaked = await liveAfterRetirement(page)
-    console.log(JSON.stringify({ engine, case: "SIGKILL after sibling post", liveGuestWorkers: leaked }))
+    console.log(
+      JSON.stringify({ engine, case: "SIGKILL after sibling post", liveGuestWorkers: leaked }),
+    )
     if (sibling.threadImages !== 1 || leaked) found.push("posted sibling did not retire")
     for (const { name, signal, code } of cases) {
       const options: FastExitOptions = { runs, concurrency, pageBusyMs, signal }

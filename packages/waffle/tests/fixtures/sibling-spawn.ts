@@ -8,7 +8,11 @@ export const CHILD_STATUS = WAIT + 8
 /** Spawn from a sibling and record the returned pid and waitid result in adjacent answers. */
 export function spawnAndWait(child: string, slot: number, exact = false): string {
   const request = JSON.stringify({
-    executable: child, argv: [child], env: {}, cwd: "/", job: -1,
+    executable: child,
+    argv: [child],
+    env: {},
+    cwd: "/",
+    job: -1,
     ...(exact ? { exactDescriptors: true, observeStart: true } : { fds: [] }),
   })
   const pid = loaded(answer(slot))

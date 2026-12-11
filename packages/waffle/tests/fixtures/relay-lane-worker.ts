@@ -7,7 +7,10 @@ import {
 } from "../../core/descriptors.js"
 import type { EndpointRelay } from "../../core/relay/endpoint.js"
 import type { TerminalOutputConnection } from "../../browser/terminal-output.js"
-import { createRuntimeTerminalCodec, installRuntimeTerminals } from "../../browser/runtime-terminals.js"
+import {
+  createRuntimeTerminalCodec,
+  installRuntimeTerminals,
+} from "../../browser/runtime-terminals.js"
 import { processBindingOptions } from "../../browser/worker/process-bindings.js"
 import { hostOutputWriter } from "../../browser/worker/stdio.js"
 import {

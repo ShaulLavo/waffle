@@ -4,12 +4,7 @@ import { allocateSharedControl } from "../memory/control.js"
 // reports the exact prefix it accepted, and each root holds at most one budget of bytes. Every
 // record carries the next value of one word all of the root's images map, so the page delivers
 // a write that happened before another one first, whichever buffers they went to.
-import {
-  DeviceEndpoint,
-  deviceEndpoint,
-  type Readiness,
-  type Stream,
-} from "../core/descriptors.js"
+import { DeviceEndpoint, deviceEndpoint, type Readiness, type Stream } from "../core/descriptors.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { runtimeTerminalUnit } from "../core/slot-kind.js"
 import {

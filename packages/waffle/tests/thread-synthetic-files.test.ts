@@ -282,30 +282,40 @@ test("a thread and main move one offset on a synthetic /etc file", async () => {
   expect([MAIN_FILESTAT, MAIN_FILESTAT + 8, MAIN_FILESTAT + 16].map(word)).toEqual([6, 15, 17])
 })
 
-test("main reads a synthetic file after its opener returns with a queued cursor", async () => {
-  const pending = new PendingCursor()
-  try {
-    const source = await threaded(
-      [
-        bytes(PATHS, HOSTS_PATH),
-        awaitWord(READY),
-        spawnThread(),
-        awaitWord(MAIN_READY),
-        iovec(THREAD_IOV, READ_BUFFER, HOSTS_PREFIX),
-        keep(1, `(call $fd_read ${loaded(MAIN_FD)} (i32.const ${THREAD_IOV}) (i32.const 1) (i32.const ${THREAD_COUNT}))`),
-      ].join("\n"),
-      [keep(0, openHosts(MAIN_FD)), awaitWord(GO)].join("\n"),
-    )
-    const command = await guests.start(source)
-    guests.workers.interceptAttachments = pending.intercept
-    await eventually(() => guests.workers.memories.size, 1)
-    guests.workers.signal(READY)
-    await pending.releaseOnStop(guests.workers, GO)
-    guests.workers.signal(MAIN_READY)
-    expect((await guests.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
-    expect(answers(2)).toEqual([0, 0])
-    expect(textAt(READ_BUFFER, word(THREAD_COUNT))).toBe(HOSTS.slice(0, HOSTS_PREFIX))
-  } finally {
-    pending.close()
-  }
-}, TEST_CAP_MS)
+test(
+  "main reads a synthetic file after its opener returns with a queued cursor",
+  async () => {
+    const pending = new PendingCursor()
+    try {
+      const source = await threaded(
+        [
+          bytes(PATHS, HOSTS_PATH),
+          awaitWord(READY),
+          spawnThread(),
+          awaitWord(MAIN_READY),
+          iovec(THREAD_IOV, READ_BUFFER, HOSTS_PREFIX),
+          keep(
+            1,
+            `(call $fd_read ${loaded(MAIN_FD)} (i32.const ${THREAD_IOV}) (i32.const 1) (i32.const ${THREAD_COUNT}))`,
+          ),
+        ].join("\n"),
+        [keep(0, openHosts(MAIN_FD)), awaitWord(GO)].join("\n"),
+      )
+      const command = await guests.start(source)
+      guests.workers.interceptAttachments = pending.intercept
+      await eventually(() => guests.workers.memories.size, 1)
+      guests.workers.signal(READY)
+      await pending.releaseOnStop(guests.workers, GO)
+      guests.workers.signal(MAIN_READY)
+      expect((await guests.program.settled(command)).exit).toMatchObject({
+        kind: "exited",
+        code: 0,
+      })
+      expect(answers(2)).toEqual([0, 0])
+      expect(textAt(READ_BUFFER, word(THREAD_COUNT))).toBe(HOSTS.slice(0, HOSTS_PREFIX))
+    } finally {
+      pending.close()
+    }
+  },
+  TEST_CAP_MS,
+)

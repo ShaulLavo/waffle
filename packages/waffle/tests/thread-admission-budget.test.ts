@@ -5,10 +5,24 @@ import {
   CONTROL_GRANT_BYTES,
   CONTROL_GRANT_STATE_BYTES,
 } from "../memory/control.js"
-import { bytes, declareSharedMemoryPlatform, pageSharedMemoryLedger } from "../memory/reservations.js"
+import {
+  bytes,
+  declareSharedMemoryPlatform,
+  pageSharedMemoryLedger,
+} from "../memory/reservations.js"
 import { collectGarbage } from "./collect-garbage.js"
 import { eventually, TEST_CAP_MS } from "./fixtures/relay-lanes.js"
-import { awaitWord, DONE, GO, keep, answer, MAIN_READY, READY, set, threaded } from "./fixtures/sibling-guests.js"
+import {
+  awaitWord,
+  DONE,
+  GO,
+  keep,
+  answer,
+  MAIN_READY,
+  READY,
+  set,
+  threaded,
+} from "./fixtures/sibling-guests.js"
 import { ThreadedProgram } from "./fixtures/threaded-program.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { ThreadImageWorkers } from "./threads-runtime-images.js"
@@ -46,34 +60,52 @@ async function leaveAvailable(headroom: number) {
   return pad
 }
 
-test("a refused main grant preserves ENOMEM and retires the unposted backing", async () => {
-  const runtime = await install("")
-  const pad = await leaveAvailable(BACKING + CONTROL_GRANT_BYTES / 2)
-  const earlier = new Set(runtime.sharedMemory.snapshot().sharedGuests.map(({ id }) => id))
-  const command = runtime.spawn("/bin/threaded", [])
-  expect((await command.result).exit).toMatchObject({ kind: "start-failed", error: "ENOMEM" })
-  await program.settled(command)
-  const backing = runtime.sharedMemory.snapshot().sharedGuests.find(({ id }) => !earlier.has(id))
-  expect(backing).toMatchObject({ chargedBytes: BACKING, phase: "awaiting-collection", fence: "passed" })
-  expect(pad.byteLength).toBeGreaterThan(0)
-}, TEST_CAP_MS)
+test(
+  "a refused main grant preserves ENOMEM and retires the unposted backing",
+  async () => {
+    const runtime = await install("")
+    const pad = await leaveAvailable(BACKING + CONTROL_GRANT_BYTES / 2)
+    const earlier = new Set(runtime.sharedMemory.snapshot().sharedGuests.map(({ id }) => id))
+    const command = runtime.spawn("/bin/threaded", [])
+    expect((await command.result).exit).toMatchObject({ kind: "start-failed", error: "ENOMEM" })
+    await program.settled(command)
+    const backing = runtime.sharedMemory.snapshot().sharedGuests.find(({ id }) => !earlier.has(id))
+    expect(backing).toMatchObject({
+      chargedBytes: BACKING,
+      phase: "awaiting-collection",
+      fence: "passed",
+    })
+    expect(pad.byteLength).toBeGreaterThan(0)
+  },
+  TEST_CAP_MS,
+)
 
-test("a refused sibling control word returns its grant and aborts the alias", async () => {
-  const images = new ThreadImageWorkers()
-  images.install()
-  const runtime = await install(
-    [set(READY), awaitWord(GO), keep(0, "(call $thread_spawn (i32.const 0))"), set(MAIN_READY), awaitWord(DONE)].join("\n"),
-  )
-  const command = runtime.spawn("/bin/threaded", [])
-  await eventually(() => images.memories.size === 1 && images.word(READY) === 1, true)
-  // The ticket fits exactly. Its first image word does not.
-  const pad = await leaveAvailable(GRANT)
-  images.signal(GO)
-  await eventually(() => images.word(MAIN_READY), 1)
-  const remaining = runtime.sharedMemory.snapshot().availableBytes
-  images.signal(DONE)
-  expect(images.word(answer(0))).toBe(-EAGAIN)
-  expect(remaining).toBeGreaterThanOrEqual(GRANT)
-  expect((await program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
-  expect(pad.byteLength).toBeGreaterThan(0)
-}, TEST_CAP_MS)
+test(
+  "a refused sibling control word returns its grant and aborts the alias",
+  async () => {
+    const images = new ThreadImageWorkers()
+    images.install()
+    const runtime = await install(
+      [
+        set(READY),
+        awaitWord(GO),
+        keep(0, "(call $thread_spawn (i32.const 0))"),
+        set(MAIN_READY),
+        awaitWord(DONE),
+      ].join("\n"),
+    )
+    const command = runtime.spawn("/bin/threaded", [])
+    await eventually(() => images.memories.size === 1 && images.word(READY) === 1, true)
+    // The ticket fits exactly. Its first image word does not.
+    const pad = await leaveAvailable(GRANT)
+    images.signal(GO)
+    await eventually(() => images.word(MAIN_READY), 1)
+    const remaining = runtime.sharedMemory.snapshot().availableBytes
+    images.signal(DONE)
+    expect(images.word(answer(0))).toBe(-EAGAIN)
+    expect(remaining).toBeGreaterThanOrEqual(GRANT)
+    expect((await program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
+    expect(pad.byteLength).toBeGreaterThan(0)
+  },
+  TEST_CAP_MS,
+)
