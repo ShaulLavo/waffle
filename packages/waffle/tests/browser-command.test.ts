@@ -17,6 +17,7 @@ import {
   scratchRootMaxBytes,
   SHORT_TEMPORARY_DIRECTORY,
   SUITE_TMPDIR_LAYOUT,
+  SUPERVISOR_TMP_PREFIX,
 } from "../testing/browser-tmpdir.ts"
 
 const linuxTest = process.platform === "linux" ? test : test.skip
@@ -347,7 +348,7 @@ linuxTest(
   "the browser supervisor takes only a root its suites' deepest TMPDIR fits under",
   async () => {
     // `<root>/wb-XXXXXX` plus a control's `/x/w-XXXXXX` must fit the 48-byte browser limit.
-    const budget = scratchRootMaxBytes("wb-", SUITE_TMPDIR_LAYOUT)
+    const budget = scratchRootMaxBytes(SUPERVISOR_TMP_PREFIX, SUITE_TMPDIR_LAYOUT)
     expect(budget).toBe(27)
     const probe = mkdtempSync(join(realpathSync(SHORT_TEMPORARY_DIRECTORY), "wc-budget-"))
     const rootOf = (bytes: number) => {

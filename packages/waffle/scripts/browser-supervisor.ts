@@ -6,11 +6,10 @@ import {
   checkBrowserTmpdir,
   scratchTemplate,
   SUITE_TMPDIR_LAYOUT,
+  SUPERVISOR_TMP_PREFIX,
 } from "../testing/browser-tmpdir.ts"
 import { ProcessHandle } from "../testing/pidfd.ts"
 
-/** The prefix of the scratch this supervisor owns, which is also its suite's default TMPDIR. */
-const SUPERVISOR_TMP_PREFIX = "wb-"
 const PR_SET_CHILD_SUBREAPER = 36
 const WNOHANG = 1
 const libc = dlopen("libc.so.6", {

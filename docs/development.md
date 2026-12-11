@@ -177,7 +177,7 @@ NETWORK_SCRATCH_ROOT=/absolute/scratch/root bun packages/waffle/tests/network-br
 [Run the complete network command](network-browser-runner.md) describes owned phase evidence, interruption, the native entry, and its explicit per-target carrier policy.
 
 For just the relay cases, run `packages/waffle/tests/network-relay-browser-runner.ts` with the same engines.
-Use a physically short scratch root, at most 36 bytes, so browser profile socket paths fit.
+Use a scratch root of at most 39 bytes, so each runner's browser TMPDIR fits.
 The fixture uses the same native release binary on all engines. Set `WAFFLE_RELAY_SERVER_BIN` to a
 prepared binary, or let the test runner build one with the relay package's `server:build` producer.
 Chromium and Firefox enable WebTransport. WebKit and iOS Safari use the WebSocket listener.

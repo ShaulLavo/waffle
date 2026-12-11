@@ -25,6 +25,12 @@ export const SHORT_TEMPORARY_DIRECTORY = "/tmp"
  */
 export const SUITE_TMPDIR_LAYOUT = `/x${RUNNER_TMPDIR_LAYOUT}`
 
+/** The prefix of the scratch the browser supervisor makes under its root and hands to its suites. */
+export const SUPERVISOR_TMP_PREFIX = "wb-"
+
+/** The path from the browser supervisor's root down to its suites' deepest browser TMPDIR. */
+export const SUPERVISED_TMPDIR_LAYOUT = `/${SUPERVISOR_TMP_PREFIX}${MKDTEMP_SUFFIX}${SUITE_TMPDIR_LAYOUT}`
+
 /**
  * The longest real path a scratch root may have when a directory is made under it with
  * `mkdtemp(<root>/<prefix>)`, which adds a separator, the prefix and six random characters, and

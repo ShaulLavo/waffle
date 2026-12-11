@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { testCap } from "../subprocess-caps.ts"
 import { type StallSession, stalledTest } from "./browser-controls-stall.js"
-import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
+import { scratchTemplate, SUPERVISED_TMPDIR_LAYOUT } from "../../testing/browser-tmpdir.js"
 
 const runner = join(import.meta.dir, "browser-controls-runner.ts")
 
@@ -91,7 +91,8 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
 
 async function temporary(run: (root: string) => Promise<void>) {
   const root = await mkdtemp(
-    scratchTemplate("w-bc-test-", { layout: `/scratch${RUNNER_TMPDIR_LAYOUT}` }),
+    // The supervised runs put the real supervisor's scratch under `<root>/scratch`.
+    scratchTemplate("wbc-", { layout: `/scratch${SUPERVISED_TMPDIR_LAYOUT}` }),
   )
   try {
     await run(root)
