@@ -4,6 +4,8 @@ import {
   afterNativePromise,
   atomicsAdd,
   atomicsLoad,
+  atomicsStore,
+  Int32ArrayConstructor,
   atomicsNotify,
   atomicsWaitAsync,
   scheduleTimeout,
@@ -28,6 +30,8 @@ import {
   type NewConn,
   OK,
   READ_COUNT_BYTES,
+  READ_DISCARDED,
+  advanceReadCount,
   TCP_PENDING,
   type PeerAddr,
   type SocketAddr,
@@ -374,7 +378,7 @@ export class NetHost {
   }
 
   /** Up to cap buffered bytes, zero at EOF, or a protocol error code. */
-  read(handle: number, cap: number): Uint8Array | number {
+  read(handle: number, cap: number, alreadyRead = 0): Uint8Array | number {
     this.drain()
     const h = this.handles.get(handle)
     if (h?.kind !== "conn" && h?.kind !== FETCH) return BADF
@@ -385,13 +389,14 @@ export class NetHost {
       if (h.kind === FETCH) this.send({ type: NetRequestType.ACK, id: handle, bytes: chunk.length })
       else if (h.pipe !== null) this.news()
       else if (this.options.shared) {
-        if (h.readCount) Atomics.add(h.readCount, 0, chunk.length)
-        this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: chunk.length })
+        this.returnCredit(handle, h, chunk.length)
       }
       return chunk
     }
     if (h.error) return this.fail(h.error)
-    if (h.kind === "conn" && h.pendingError) return this.fail(takePendingError(h, h.pendingError))
+    // A partial vectored read returns its bytes and leaves the reset for the next call.
+    if (h.kind === "conn" && h.pendingError)
+      return alreadyRead ? 0 : this.fail(takePendingError(h, h.pendingError))
     return h.ended ? 0 : AGAIN
   }
 
@@ -470,6 +475,16 @@ export class NetHost {
     return this.call({ type: NetRequestType.TCP_READY, id: handle })[0] !== 0
   }
 
+  /** Publish consumption before releasing credit. Once a byte is dropped, no read can follow. */
+  private returnCredit(id: number, h: ConnHandle, bytes: number): void {
+    const cell = h.readCount
+    if (cell && bytes) {
+      const count = h.readEnded ? READ_DISCARDED : advanceReadCount(atomicsLoad(cell, 0), bytes)
+      atomicsStore(cell, 0, count)
+    }
+    this.send({ type: NetRequestType.TCP_READ, id, bytes })
+  }
+
   /** Local SHUT_RD discards present and future bytes while releasing helper receive credit. */
   shutdownRead(handle: number): number {
     this.drain()
@@ -479,8 +494,7 @@ export class NetHost {
     h.readEnded = true
     const bytes = h.chunks.reduce((size, chunk) => size + chunk.length, 0)
     h.chunks = []
-    if (bytes && this.options.shared)
-      this.send({ type: NetRequestType.TCP_READ, id: handle, bytes })
+    if (bytes && this.options.shared) this.returnCredit(handle, h, bytes)
     this.news()
     return OK
   }
@@ -810,13 +824,13 @@ export class NetHost {
 
   private connectShared(target: Omit<PeerAddr, "port">, port: number): number {
     const id = this.nextHandle++
-    const readCount = new Int32Array(allocateSharedControl(READ_COUNT_BYTES))
+    const read = allocateSharedControl(READ_COUNT_BYTES)
     const [status, local] = this.call({
       type: NetRequestType.TCP_CONNECT,
       id,
       host: target.address,
       port,
-      read: readCount.buffer,
+      read,
     })
     if (status < 0) return this.fail(this.tcpError(status))
     this.handles.set(id, {
@@ -828,7 +842,7 @@ export class NetHost {
       chunks: [],
       ended: false,
       error: null,
-      readCount,
+      readCount: new Int32ArrayConstructor(read),
     })
     return id
   }
@@ -849,19 +863,24 @@ export class NetHost {
     this.drain()
     const h = this.handles.get(listener)
     if (h?.kind !== "listener") return BADF
-    const conn = h.pending.shift()
+    const conn = h.pending[0]
     if (conn === undefined) return AGAIN
     const state = this.unaccepted.get(conn)
-    if (!state) return AGAIN
+    if (!state) {
+      h.pending.shift()
+      return AGAIN
+    }
+    // An allocation failure leaves the connection available to the next accept.
+    const type = NetRequestType.TCP_ACCEPT
+    if (this.options.shared && state.pipe === null && state.local.family !== UNIX_FAMILY) {
+      const read = allocateSharedControl(READ_COUNT_BYTES)
+      const [status] = this.call({ type, id: conn, listener, read })
+      if (status < 0) return this.fail(this.tcpError(status))
+      state.readCount = new Int32ArrayConstructor(read)
+    } else this.send({ type, id: conn, listener })
+    h.pending.shift()
     this.unaccepted.delete(conn)
     this.handles.set(conn, state)
-    // Only a loopback TCP connection's close compares what the guest read.
-    if (!this.options.shared || state.pipe !== null || state.local.family === UNIX_FAMILY) {
-      this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener })
-      return conn
-    }
-    state.readCount = new Int32Array(allocateSharedControl(READ_COUNT_BYTES))
-    this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener, read: state.readCount.buffer })
     return conn
   }
 
@@ -930,8 +949,7 @@ export class NetHost {
     }
     if (kind === Kind.Head && h.kind === FETCH) h.head = payload
     else if (kind === Kind.Data) {
-      if (h.kind === "conn" && h.readEnded)
-        this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: payload.length })
+      if (h.kind === "conn" && h.readEnded) this.returnCredit(handle, h, payload.length)
       else h.chunks.push(payload)
     } else if (kind === Kind.End) h.ended = true
     else if (kind === Kind.Error) this.onError(h, JSON.parse(decoder.decode(payload)) as NetError)

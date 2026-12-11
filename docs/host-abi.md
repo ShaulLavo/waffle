@@ -1869,16 +1869,24 @@ connector; helper disposal cancels every connector stream.
 The helper limits unread inbound bytes and unsettled outbound writes to 1 MiB per direction. A
 `tcp-read` acknowledgement releases inbound credit; `Kind.Writable` releases a blocked writer.
 Target EOF is `Kind.End` and does not prevent guest writes. Shutdown closes only the local write
-side, while full close closes the write side gracefully and cancels reads. A loopback TCP
-connection's `tcp-connect` or `tcp-accept` carries `read`, a 4-byte `SharedArrayBuffer` the host
-adds each read's byte count to, wrapping as an Int32, before the read returns; bytes dropped
-after a read shutdown are not added. A connection that closes, or whose helper is disposed,
-while that count trails the bytes delivered resets its peer in place of the FIN, as `tcp_close`
-does for bytes never read. The shared count decides it, so a read whose `tcp-read` never reached
-the helper, as when the guest exits at once, still counts. A
-`Kind.Error` on an established connection, such as the peer's reset, is reported once by the next
-`read` or `write`, as Linux reports a pending socket error. It shuts both directions: reads then
-return the queued bytes and end, and writes fail `EPIPE`.
+side, while full close closes the write side gracefully and cancels reads.
+
+### Loopback TCP close
+
+Shared hosts pass a four-byte `read` cell with `tcp-connect` and `tcp-accept`. The guest's control
+grant pays for it. Both requests wait for the helper to register the cell before the guest can
+read. The guest publishes the number of bytes it read before returning each read. The helper
+compares that count with the bytes it delivered, even if the guest exits before the last
+`tcp-read` credit reaches the helper.
+
+Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller than a full turn.
+Once `SHUT_RD` drops a byte, the guest stores −1 permanently. Returning credit for discarded
+bytes can then let the sender run through any number of turns without hiding an unread byte.
+
+An explicit close or helper disposal with unread bytes resets the peer, as Linux's `tcp_close`
+does. A reset on an established connection leaves queued bytes available. The next read after
+those bytes or the next write reports the error once. Later reads reach EOF and writes fail
+with `EPIPE`.
 
 ### Preview 1 launch sockets
 

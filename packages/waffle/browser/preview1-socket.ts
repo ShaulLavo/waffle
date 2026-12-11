@@ -80,13 +80,6 @@ class SocketStream implements Stream {
     if (typeof detail === "number") return -EBADF
     return -errno(errorCode(JSON.parse(detail)))
   }
-  /**
-   * A read that copied bytes stops at a pending error and leaves it for the next call, as
-   * Linux's `tcp_recvmsg` does: the host reports it only once.
-   */
-  private errorPending(): boolean {
-    return this.host.socketState(this.handle).error !== undefined
-  }
   protected io(operation: () => number, blocking: boolean): number {
     for (;;) {
       this.checkActive()
@@ -97,7 +90,7 @@ class SocketStream implements Stream {
       this.wait(word, observed)
     }
   }
-  tryRead(chunks: readonly Uint8Array[]): number {
+  tryRead(chunks: readonly Uint8Array[], copied = 0): number {
     if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     let total = 0
@@ -105,8 +98,7 @@ class SocketStream implements Stream {
       const chunk = chunks[i]!
       const length = typedArrayLength(chunk)
       if (!length) continue
-      if (total > 0 && this.errorPending()) break
-      const data = this.host.read(this.handle, length)
+      const data = this.host.read(this.handle, length, copied + total)
       if (typeof data === "number") return total || this.result(data)
       typedArraySet(chunk, data)
       total += typedArrayLength(data)
@@ -140,10 +132,7 @@ class SocketStream implements Stream {
     let total = 0
     while (total < typedArrayLength(chunk)) {
       const remaining = typedArraySubarray(chunk, total)
-      const count = this.io(
-        () => (copied + total > 0 && this.errorPending() ? 0 : this.tryRead([remaining])),
-        blocking,
-      )
+      const count = this.io(() => this.tryRead([remaining], copied + total), blocking)
       if (count <= 0) return total || count
       total += count
     }

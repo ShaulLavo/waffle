@@ -96,12 +96,15 @@ export interface PeerAddr {
   family: IpFamily
 }
 
-/**
- * Bytes of a loopback TCP connection's read count: one Int32 the guest adds the bytes it read to
- * before the read returns, wrapping as the helper's count of delivered bytes does. A close with
- * the two apart resets the peer, so a read whose `tcp-read` credit never arrived still counts.
- */
+/** The guest is the sole writer. SHUT_RD can return credit forever without reading again. */
 export const READ_COUNT_BYTES = Int32Array.BYTES_PER_ELEMENT
+export const READ_DISCARDED = -1
+const READ_COUNT_MASK = 0x7fff_ffff
+
+/** Until the first discard, the 1 MiB receive window bounds the gap across any wrap. */
+export function advanceReadCount(count: number, bytes: number): number {
+  return (count + bytes) & READ_COUNT_MASK
+}
 
 /** The `family` of a Unix socket address. */
 export const UNIX_FAMILY = "Unix"
@@ -131,6 +134,13 @@ export type TcpCommand =
       /** A loopback connection's read count, `READ_COUNT_BYTES` long. */
       read?: SharedArrayBuffer
     }
+  | {
+      type: typeof NetRequestType.TCP_ACCEPT
+      id: number
+      listener: number
+      /** Register the shared TCP read count before the guest can read and exit. */
+      read: SharedArrayBuffer
+    }
   | { type: typeof NetRequestType.TCP_WRITE; id: number; data: Uint8Array }
   /** Descriptor-only readiness query; reply status is 1 when writable, 0 while blocked. */
   | { type: typeof NetRequestType.TCP_READY; id: number }
@@ -150,13 +160,8 @@ export type NetRequest =
       options: NetLookupOptions
     }
   | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
-  | {
-      type: typeof NetRequestType.TCP_ACCEPT
-      id: number
-      listener: number
-      /** The accepted connection's read count, `READ_COUNT_BYTES` long. */
-      read?: SharedArrayBuffer
-    }
+  /** Unix and standalone hosts only notify the listener to release backlog credit. */
+  | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }
   | { type: typeof NetRequestType.SHUTDOWN; id: number }
   | {
       type: typeof FETCH

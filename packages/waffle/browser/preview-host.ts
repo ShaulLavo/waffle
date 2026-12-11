@@ -524,18 +524,25 @@ async function sendBody(
   ready: (acknowledge: () => void) => void,
 ): Promise<void> {
   if (!reader) return
+  // One error handler per response. A reset releases the current pull so read() reports the
+  // error, including if it happened just before we installed that pull. FIN still needs credit.
+  let failed = false
+  let resume = () => {}
+  void reader.closed.catch(() => {
+    failed = true
+    resume()
+  })
   for (;;) {
     signal.throwIfAborted()
     const chunk = await reader.read()
     signal.throwIfAborted()
     if (chunk.done) return
     const pulled = new Promise<void>((resolve) => {
+      resume = resolve
       ready(resolve)
     })
     exchange.postMessage({ type: PreviewFrame.Data, chunk: chunk.value }, [chunk.value.buffer])
-    // A response that fails while the consumer holds its credit, as when the server resets,
-    // ends the wait with its error. One that closes still waits for the pull.
-    await Promise.race([pulled, reader.closed.then(() => pulled)])
+    if (!failed) await pulled
   }
 }
 

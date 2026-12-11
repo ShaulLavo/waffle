@@ -31,6 +31,7 @@ import {
   TCP_PENDING,
   type SocketAddr,
   READ_COUNT_BYTES,
+  advanceReadCount,
   type TcpRequest,
   UNIX_FAMILY,
 } from "./protocol.js"
@@ -240,11 +241,8 @@ export class NetHelper {
         if (!this.claimed(req.id)) this.listen(req.id, req.port, req.host)
         return
       case NetRequestType.TCP_ACCEPT:
-        if (this.pending.get(req.listener)?.delete(req.id)) {
-          const account = this.reads.get(req.id)
-          if (account) account.read = readCountCell(req.read)
+        if (this.pending.get(req.listener)?.delete(req.id))
           this.pathBacklog.get(req.listener)?.wake(1)
-        }
         return
       case NetRequestType.TCP_READ:
         this.sockets.get(req.id)?.consumed(req.bytes)
@@ -678,13 +676,11 @@ export class NetHelper {
     return ERROR
   }
 
-  private socketSink(id: number) {
+  private socketSink(id: number, account?: ReadAccount) {
     let sending = Promise.resolve()
     return {
       data: (bytes: Uint8Array) => {
-        const account = this.reads.get(id)
-        // Wrapping as the guest's Int32 read count does.
-        if (account) account.delivered = (account.delivered + bytes.byteLength) | 0
+        if (account) account.delivered = advanceReadCount(account.delivered, bytes.byteLength)
         sending = sending.then(() => this.writeChunks(id, bytes))
       },
       end: () => {
@@ -713,10 +709,11 @@ export class NetHelper {
   ): void {
     const conn = this.nextConn++
     this.sockets.set(conn, socket)
-    if (peer.family !== UNIX_FAMILY) this.reads.set(conn, { delivered: 0 })
+    const account = peer.family === UNIX_FAMILY ? undefined : { delivered: 0 }
+    if (account) this.reads.set(conn, account)
     this.pending.get(listener)?.add(conn)
     void this.ring.write(listener, Kind.Conn, json({ conn, peer, local } satisfies NewConn))
-    socket.receive(this.socketSink(conn))
+    socket.receive(this.socketSink(conn, account))
   }
 
   private tcp(req: TcpRequest): void {
@@ -938,6 +935,14 @@ export class NetHelper {
   }
 
   private executeTcp(req: Exclude<TcpRequest, UnixRequest>): [number, number] {
+    if (req.type === NetRequestType.TCP_ACCEPT) {
+      const account = this.reads.get(req.id)
+      const read = readCountCell(req.read)
+      if (!account || !read || !this.pending.get(req.listener)?.delete(req.id))
+        return [TCP_INVALID, 0]
+      account.read = read
+      return [OK, 0]
+    }
     if (req.type === NetRequestType.TCP_READY) {
       const socket = this.sockets.get(req.id) ?? this.outbound.get(req.id)
       if (socket) return [Number(socket.writableNow()), 0]
@@ -961,11 +966,12 @@ export class NetHelper {
     if (!this.live()) return [ERROR, 0]
     const loopback = tcpAddress(req.host)
     if (loopback) {
-      const connected = this.namespace.connect(req.port, this.socketSink(req.id), req.host)
+      const account = { delivered: 0, read: readCountCell(req.read) }
+      const connected = this.namespace.connect(req.port, this.socketSink(req.id, account), req.host)
       if (typeof connected === "number")
         return [connected === BACKLOG_FULL ? TCP_REFUSED : connected, 0]
       this.sockets.set(req.id, connected.socket)
-      this.reads.set(req.id, { delivered: 0, read: readCountCell(req.read) })
+      this.reads.set(req.id, account)
       return [0, connected.port]
     }
     if (!this.connectRequest) return [UNSUPPORTED, 0]
@@ -1382,7 +1388,9 @@ function snapshotRequest(req: NetRequest): NetRequest {
     case NetRequestType.WRITE:
       return { type, id, data: req.data }
     case NetRequestType.TCP_ACCEPT:
-      return { type, id, listener: req.listener, read: req.read }
+      if ("reply" in req)
+        return { type, id, listener: req.listener, read: req.read, reply: req.reply }
+      return { type, id, listener: req.listener }
     case NetRequestType.ACK:
     case NetRequestType.TCP_READ:
       return { type, id, bytes: req.bytes }

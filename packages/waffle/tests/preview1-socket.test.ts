@@ -327,11 +327,12 @@ test("a target reset reaches sock_recv once, after the queued bytes, as Linux's 
   const guest = await socketGuest({ connect: async () => stream.stream })
   try {
     await replyThenReset(guest, stream)
-    // The read fills its first iovec exactly and leaves the reset for the next call.
-    await guest.write(0, words(128, 5, 256, 16))
-    expect(await guest.call("sock_recv", 3, 0, 2, 0, 32, 36)).toBe(0)
+    // Drain the queued reply across iovecs and leave the reset for the next call.
+    await guest.write(0, words(128, 2, 256, 3, 384, 16))
+    expect(await guest.call("sock_recv", 3, 0, 3, 0, 32, 36)).toBe(0)
     expect(uint(await guest.read(32, 4))).toBe(5)
-    expect(await guest.read(128, 5)).toEqual(bytes("reply"))
+    expect(await guest.read(128, 2)).toEqual(bytes("re"))
+    expect(await guest.read(256, 3)).toEqual(bytes("ply"))
     expect(await recv(guest)).toEqual({ errno: ERRNO_CONNRESET, data: new Uint8Array() })
     expect(await recv(guest)).toEqual({ errno: 0, data: new Uint8Array() })
     await iovec(guest, bytes("x"))
