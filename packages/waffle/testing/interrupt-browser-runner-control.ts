@@ -50,3 +50,16 @@ export async function finishInterruptCleanup<T>(
     await persist()
   }
 }
+/** Opens a closeable browser resource unless teardown has started. A resource that finishes
+ * opening after teardown began is closed here, because teardown has already looked for it.
+ */
+export async function openUnlessTornDown<T extends { close(): Promise<void> }>(
+  tornDown: () => boolean,
+  open: () => Promise<T>,
+): Promise<T> {
+  if (tornDown()) throw new Error("Browser launch requested during teardown")
+  const opened = await open()
+  if (!tornDown()) return opened
+  await opened.close()
+  throw new Error("Browser launch completed during teardown")
+}
