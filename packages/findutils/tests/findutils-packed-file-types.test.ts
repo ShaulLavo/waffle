@@ -66,6 +66,24 @@ async function verifySpecialFileTypes(session: FamilyAcceptanceSession) {
   assert.deepEqual(await found(session, ["-xtype", "p"]), [FIFO, LINK])
   // -L follows the link, so the walk itself sees a FIFO behind it.
   assert.deepEqual(await found(session, ["-type", "p"], ["-L"]), [FIFO, LINK])
+  // %y is the entry's own type and %Y the type behind a link, as in GNU find.
+  assert.deepEqual(await found(session, ["-printf", "%y %Y %p\\n"]), [
+    `f f ${DIR}/file`,
+    `l p ${LINK}`,
+    `p p ${FIFO}`,
+    `s s ${SOCKET}`,
+  ])
+  // Preview 1 cannot name a device either, so -type c needs the same fallback.
+  const devices = await run(session, "/usr/bin/find", [
+    "find",
+    "/dev",
+    "-maxdepth",
+    "1",
+    "-type",
+    "c",
+  ])
+  const listed = devices.split("\n")
+  for (const device of ["/dev/null", "/dev/zero"]) assert.ok(listed.includes(device), devices)
 }
 
 test("packed find tells FIFOs and Unix sockets apart from unknown files", async () => {

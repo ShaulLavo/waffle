@@ -34,7 +34,7 @@ function makerWat(directory: string): string {
   const fifo = `${relative}/${SpecialFile.FIFO}`
   const link = `${relative}/${SpecialFile.LINK}`
   // The `runtime_net` Unix address: the domain byte, then the path.
-  const address = `\u0003${directory}/${SpecialFile.SOCKET}`
+  const address = `${String.fromCharCode(UNIX_DOMAIN)}${directory}/${SpecialFile.SOCKET}`
   return `
   (module
     (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))

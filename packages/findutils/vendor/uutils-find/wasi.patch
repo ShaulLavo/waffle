@@ -31,7 +31,7 @@
  faccess = "0.2.4"
  nix = { version = "0.31", features = ["fs", "user"] }
  onig = { version = "6.5", default-features = false }
-@@ -31,104 +23,8 @@
+@@ -31,104 +23,6 @@
  itertools = "0.15.0"
  thiserror = "2.0.12"
  
@@ -40,9 +40,7 @@
 -# unification until uucore does it itself.
  [target.'cfg(target_os = "wasi")'.dependencies]
 -rustix = { version = "1.1.4", default-features = false, features = ["std"] }
-+libc = "0.2"
-+rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
- 
+-
 -[dev-dependencies]
 -criterion = { version = "4.7.0", package = "codspeed-criterion-compat" }
 -assert_cmd = "2"
@@ -138,7 +136,8 @@
 -large_types_passed_by_value = "allow"
 -# Disable for now, we have a few occurrences
 -# panic = "warn"
-+[workspace]
++libc = "0.2"
++rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -5,9 +5,6 @@
@@ -292,7 +291,26 @@
                      .with_stdout_errors(config.stdout_errors.clone())
 --- a/src/find/matchers/entry.rs
 +++ b/src/find/matchers/entry.rs
-@@ -82,6 +82,28 @@
+@@ -48,6 +48,18 @@
+     pub fn is_symlink(self) -> bool {
+         self == Self::Symlink
+     }
++
++    /// The type of the file at `path`, from `std`'s `file_type`, which followed a final symbolic
++    /// link when `follow` is set. On WASI, a type `std` cannot name is read from libc's `stat`.
++    #[cfg_attr(not(target_os = "wasi"), allow(unused_variables))]
++    pub fn of(file_type: fs::FileType, path: &Path, follow: bool) -> Self {
++        let converted = Self::from(file_type);
++        #[cfg(target_os = "wasi")]
++        if converted == Self::Unknown {
++            return special_file_type(path, follow);
++        }
++        converted
++    }
+ }
+ 
+ impl From<fs::FileType> for FileType {
+@@ -82,6 +94,28 @@
      }
  }
  
@@ -301,7 +319,7 @@
 +/// `stat` reads the type from the host and reports it in `st_mode`. rustix has no FIFO or socket
 +/// `FileType` on WASI, so the mode is classified with libc's constants.
 +#[cfg(target_os = "wasi")]
-+pub fn special_file_type(path: &Path, follow: bool) -> FileType {
++fn special_file_type(path: &Path, follow: bool) -> FileType {
 +    use libc::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
 +
 +    let stat = if follow {
@@ -321,37 +339,81 @@
  /// An error encountered while walking a file system.
  #[derive(Clone, Debug)]
  pub struct WalkError {
-@@ -314,12 +336,17 @@
+@@ -203,6 +237,8 @@
+     follow: Follow,
+     /// Cached metadata.
+     meta: OnceCell<Result<Metadata, WalkError>>,
++    /// Cached file type, so an entry `std` cannot classify is stat'd once.
++    file_type: OnceCell<FileType>,
+ }
+ 
+ impl WalkEntry {
+@@ -212,6 +248,7 @@
+             inner: Entry::Explicit(path.into(), depth),
+             follow,
+             meta: OnceCell::new(),
++            file_type: OnceCell::new(),
+         }
+     }
+ 
+@@ -233,6 +270,7 @@
+                         inner: Entry::WalkDir(entry),
+                         follow,
+                         meta: OnceCell::new(),
++                        file_type: OnceCell::new(),
+                     }
+                 };
+                 Ok(ret)
+@@ -245,6 +283,7 @@
+                             inner: Entry::Explicit(path.into(), depth),
+                             follow: Follow::Never,
+                             meta: Ok(meta).into(),
++                            file_type: OnceCell::new(),
+                         });
+                     }
+                 }
+@@ -314,12 +353,12 @@
  
      /// Get the file type of this entry.
      pub fn file_type(&self) -> FileType {
 -        match &self.inner {
-+        let file_type = match &self.inner {
-             Entry::Explicit(_, _) => self
-                 .metadata()
-                 .map_or(FileType::Unknown, |m| m.file_type().into()),
-             Entry::WalkDir(ent) => ent.file_type().into(),
-+        };
-+        #[cfg(target_os = "wasi")]
-+        if file_type == FileType::Unknown {
-+            return special_file_type(self.path(), self.follow());
-         }
-+        file_type
+-            Entry::Explicit(_, _) => self
+-                .metadata()
+-                .map_or(FileType::Unknown, |m| m.file_type().into()),
+-            Entry::WalkDir(ent) => ent.file_type().into(),
+-        }
++        *self.file_type.get_or_init(|| match &self.inner {
++            Entry::Explicit(_, _) => self.metadata().map_or(FileType::Unknown, |m| {
++                FileType::of(m.file_type(), self.path(), self.follow())
++            }),
++            Entry::WalkDir(ent) => FileType::of(ent.file_type(), self.path(), self.follow()),
++        })
      }
  
      /// Check whether this entry is a symbolic link, regardless of whether links
+--- a/src/find/matchers/printf.rs
++++ b/src/find/matchers/printf.rs
+@@ -571,7 +571,11 @@
+         FormatDirective::Type { follow_links } => if file_info.path_is_symlink() {
+             if *follow_links {
+                 match file_info.path().metadata().map_err(WalkError::from) {
+-                    Ok(meta) => format_non_link_file_type(meta.file_type().into()),
++                    Ok(meta) => format_non_link_file_type(FileType::of(
++                        meta.file_type(),
++                        file_info.path(),
++                        true,
++                    )),
+                     Err(e) if e.is_not_found() => 'N',
+                     Err(e) if e.is_loop() => 'L',
+                     Err(_) => '?',
 --- a/src/find/matchers/type_matcher.rs
 +++ b/src/find/matchers/type_matcher.rs
-@@ -96,6 +96,12 @@
-                 }
-             })
-             .unwrap_or(FileType::Unknown);
-+        #[cfg(target_os = "wasi")]
-+        let file_type = if file_type == FileType::Unknown {
-+            super::entry::special_file_type(file_info.path(), follow == Follow::Always)
-+        } else {
-+            file_type
-+        };
+@@ -87,7 +87,7 @@
  
-         self.file_type.contains(&file_type)
-     }
+         let file_type = follow
+             .metadata(file_info)
+-            .map(|m| m.file_type().into())
++            .map(|m| FileType::of(m.file_type(), file_info.path(), follow == Follow::Always))
+             .or_else(|e| {
+                 if e.is_loop() {
+                     Ok(FileType::Symlink)
