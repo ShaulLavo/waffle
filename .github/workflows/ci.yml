@@ -278,6 +278,11 @@ jobs:
               - "packages/grep/src/index.ts"
               - "packages/ripgrep/src/index.ts"
               - "packages/sed/src/index.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -400,6 +405,15 @@ jobs:
               - "packages/findutils/src/index.ts"
               - "packages/grep/src/index.ts"
               - "packages/ripgrep/src/index.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
+              - "packages/findutils/provenance/bash/tests/helpers/find-cases.ts"
+              - "packages/coreutils/fixtures/cut-tr.json"
+              - "packages/grep/tests/fixtures/grep-usage-cases.json"
+              - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -459,6 +473,11 @@ jobs:
               - "packages/grep/src/index.ts"
               - "packages/ripgrep/src/index.ts"
               - "packages/sed/src/index.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -510,6 +529,13 @@ jobs:
               - "packages/coreutils/src/index.ts"
               - "packages/findutils/src/index.ts"
               - "packages/sed/src/index.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
+              - "packages/findutils/provenance/bash/tests/helpers/find-cases.ts"
+              - "packages/coreutils/fixtures/cut-tr.json"
               - "tools/search-wasi.test.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
@@ -2663,6 +2689,13 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
+      - name: Run the family acceptance against the packed tarballs
+        if: needs.artifacts.outputs.coreutils == 'true' && needs.artifacts.outputs.findutils == 'true' && needs.artifacts.outputs.search == 'true' && needs.artifacts.outputs.sed == 'true'
+        env:
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run programs:pack
+          bun run programs:packed
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:

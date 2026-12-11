@@ -1963,6 +1963,28 @@ test("staged family indexes and prepared receipts are checked whenever their inp
     expect(selected("python_browser", path), path).toBe(true)
 })
 
+test("the packed family acceptance runs whenever its driver, base or a packed family changes", () => {
+  const families = ["coreutils", "findutils", "search", "sed"]
+  const step = programsSteps.find(
+    (entry) => entry.name === "Run the family acceptance against the packed tarballs",
+  )
+  expect(step?.if).toBe(
+    families.map((name) => `needs.artifacts.outputs.${name} == 'true'`).join(" && "),
+  )
+  expect(String(step?.run ?? "")).toContain("bun run programs:pack")
+  expect(String(step?.run ?? "")).toContain("bun run programs:packed")
+  // The driver's browser workload loads the release tooling on demand; CI runs only the default
+  // path, whose static graph starts at these entries.
+  const driver = ["tools/family-packed.ts", "packages/base/package.json"].concat(
+    importClosure(["tools/family-packed-app.ts", "tools/search-packed-programs.ts"]),
+  )
+  for (const name of families) {
+    for (const path of driver.filter((entry) => !entry.startsWith("packages/waffle/"))) {
+      expect(selected(name, path), `${name}: ${path}`).toBe(true)
+    }
+  }
+})
+
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",
@@ -3072,6 +3094,8 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
+    // Data files such as JSON fixtures are inputs, not modules with imports of their own.
+    if (!/\.[cm]?[jt]s$/.test(real)) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
