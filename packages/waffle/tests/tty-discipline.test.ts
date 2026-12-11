@@ -396,14 +396,19 @@ describe("TTY line discipline — strict byte-order ingress, OPOST, raw VMIN/VTI
     expect(d.fionreadBytes).toBe(0)
     expect(d.pendingOutputBytes).toBe(0)
 
-    // Master close -> slave drains remaining records, then returns EIO; slave writes -1 (EIO)
-    d.writeMaster(enc.encode("last\n"))
-    d.masterOpen = false
+    // Master close hangs the slave up: a new read ends with 0 bytes, a read parked across the
+    // close takes a queued record, the discard drops the rest so a parked read then fails EIO,
+    // and a slave write is -1 (EIO).
+    d.writeMaster(enc.encode("last\nrest\n"))
+    d.onMasterClose()
     expect(d.slaveReadiness().hangup).toBe(true)
-    const drained = d.readSlave(16)
-    expect(drained.kind).toBe("data")
-    if (drained.kind === "data") expect(dec.decode(drained.bytes)).toBe("last\n")
-    expect(d.readSlave(16)).toEqual({ kind: "eio" })
+    expect(d.readSlave(16)).toEqual({ kind: "data", bytes: new Uint8Array(0), signals: [] })
+    const parked = d.readHungUpSlave(16)
+    expect(parked.kind).toBe("data")
+    if (parked.kind === "data") expect(dec.decode(parked.bytes)).toBe("last\n")
+    d.discardSlaveInput()
+    expect(d.fionreadBytes).toBe(0)
+    expect(d.readHungUpSlave(16)).toEqual({ kind: "eio" })
     expect(d.writeSlave(enc.encode("x"))).toBe(-1)
 
     // Verify ingress cap is respected in raw mode

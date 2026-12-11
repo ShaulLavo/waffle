@@ -166,6 +166,18 @@ export const portablePosixModeCases = {
     "read-old 1 d",
     "write-no-reader -1 EPIPE",
   ],
+  "pty-hangup-read": [
+    "canonical-pending-read 0",
+    "canonical-read-again 0",
+    "canonical-write -1 EIO",
+    "canonical-empty-read 0",
+    "canonical-nonblocking-read 0",
+    "raw-pending-read 0",
+    "raw-read-again 0",
+    "raw-write -1 EIO",
+    "raw-empty-read 0",
+    "raw-nonblocking-read 0",
+  ],
   "create-slash": [
     "mkdir-file-slash -1 EEXIST",
     "mkdir-fifo-slash -1 EEXIST",

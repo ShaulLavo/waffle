@@ -702,6 +702,42 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     controller.dispose()
   })
 
+  test("a raw read parked across the master's close keeps its bytes; later slave reads end with 0", () => {
+    const { controller } = makeController()
+    const c = makeCaller()
+    const m = controller.openPtmx(c, 0)
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0))
+    const s = controller.openPeerByMaster(c, m.endpointId, 0)
+    const t = createDefaultTermios()
+    t.lflag &= ~(TermiosLFlag.ICANON | TermiosLFlag.ECHO)
+    t.cc[TermiosCC.VMIN] = 5
+    t.cc[TermiosCC.VTIME] = 0
+    const tb = new Uint8Array(TERMIOS_BYTES)
+    encodeTermios(t, tb)
+    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb)
+
+    const parked = makeParkHarness()
+    expect(controller.read(c, s.endpointId, 16, false, parked.park)).toEqual({ kind: "parked" })
+    controller.write(c, m.endpointId, enc.encode("ab"), true)
+    expect(parked.completed).toBeUndefined()
+    controller.closeHold(c.imageKey, m.endpointId)
+    expect(parked.completed?.result).toBe(2)
+    expect(dec.decode(parked.completed?.payload)).toBe("ab")
+
+    const late = makeParkHarness()
+    expect(controller.read(c, s.endpointId, 16, false, late.park)).toEqual({
+      kind: "done",
+      result: 0,
+      payload: new Uint8Array(0),
+    })
+    expect(controller.read(c, s.endpointId, 16, true)).toEqual({
+      kind: "done",
+      result: 0,
+      payload: new Uint8Array(0),
+    })
+    controller.dispose()
+  })
+
   test("TCSADRAIN & TCSAFLUSH park until master drains pending output, then apply atomically", () => {
     const { controller } = makeController()
     const c = makeCaller()

@@ -20,7 +20,7 @@ import {
   type WriteWaiter,
 } from "./waiters.js"
 import { ProcessError, Signal } from "../types.js"
-import { TtyDiscipline } from "./discipline.js"
+import { TtyDiscipline, type TtyReadOutcome } from "./discipline.js"
 import {
   decodeTermios,
   decodeWinsize,
@@ -739,9 +739,9 @@ export class TtyController {
         ? entry.pair.discipline.readMaster(maxBytes)
         : entry.pair.discipline.readSlave(maxBytes, false, nonBlock)
 
+    // Only a master read ends in EIO; a hung-up slave reads end-of-file.
     if (immediate.kind === "eio") {
-      if (!keepOpenOnSlaveHup || entry.role !== TtyRole.MASTER)
-        return { kind: "done", result: -EIO }
+      if (!keepOpenOnSlaveHup) return { kind: "done", result: -EIO }
       if (!entry.pair.discipline.masterOpen) return { kind: "done", result: 0 }
     }
     if (immediate.kind === "data") {
@@ -1449,10 +1449,7 @@ export class TtyController {
     if (!waiter.park.tryClaim()) return this.dropOrFailWaiter(waiter)
     this.clearWaiterTimer(waiter)
     waiter.settled = true
-    const outcome =
-      waiter.role === TtyRole.MASTER
-        ? pair.discipline.readMaster(waiter.maxBytes)
-        : pair.discipline.readSlave(waiter.maxBytes, waiter.timerExpired, false)
+    const outcome = this.readForWaiter(pair.discipline, waiter)
     if (outcome.kind === "eio") {
       waiter.park.complete(waiter.keepOpenOnSlaveHup ? 0 : -EIO)
       return "removed"
@@ -1479,6 +1476,12 @@ export class TtyController {
     waiter.lastTermiosEpoch = d.termiosEpoch
     waiter.lastInputResetEpoch = d.inputResetEpoch
     waiter.lastInputEpoch = d.inputEpoch
+  }
+
+  private readForWaiter(discipline: TtyDiscipline, waiter: ReadWaiter): TtyReadOutcome {
+    if (waiter.role === TtyRole.MASTER) return discipline.readMaster(waiter.maxBytes)
+    if (!discipline.masterOpen) return discipline.readHungUpSlave(waiter.maxBytes)
+    return discipline.readSlave(waiter.maxBytes, waiter.timerExpired, false)
   }
 
   private isReadWaiterReady(pair: TtyPair, waiter: ReadWaiter): boolean {
@@ -1598,6 +1601,7 @@ export class TtyController {
       }
     }
     this.wakeWaiters(pair)
+    pair.discipline.discardSlaveInput()
     this.publish(pair)
   }
 
