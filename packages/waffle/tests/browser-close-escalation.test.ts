@@ -20,6 +20,7 @@ import {
 } from "../testing/browser-processes.ts"
 import {
   closeBrowserResources,
+  fencedOrphanWait,
   stopBrowserResource,
   type BrowserResourceOwner,
   type OrphanWait,
@@ -802,14 +803,28 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
   })
   test("the caller's deadline caps the exit wait", async () => {
     const { tree } = orphanTree([running], { inExit: [4242] })
-    const deadline = performance.now() + 400
+    const deadline = performance.now() + 2000
     const { owner, failure } = orphanFailure(tree, { graceMs: 100, exitingMs: 60_000, deadline })
     const message = (await failure).message
     const waited = Number(/did not finish exiting within (\d+) ms/.exec(message)?.[1])
     expect(waited).toBeGreaterThan(100)
-    expect(waited).toBeLessThanOrEqual(400)
+    expect(waited).toBeLessThanOrEqual(2000)
     expect(owner.stopped).toBe(false)
   })
+  test("a fence set after the stop began still caps its exit wait", async () => {
+    // A cleanup that starts while an earlier stop is already waiting sets its fence later.
+    const { tree } = orphanTree([running], { inExit: [4242] })
+    let fence = Infinity
+    const wait = fencedOrphanWait(() => fence, { graceMs: 100, exitingMs: 60_000 })
+    const { owner, failure } = orphanFailure(tree, wait)
+    await Bun.sleep(150)
+    fence = performance.now() + 2000
+    const message = (await failure).message
+    const waited = Number(/did not finish exiting within (\d+) ms/.exec(message)?.[1])
+    expect(waited).toBeGreaterThan(100)
+    expect(waited).toBeLessThan(60_000)
+    expect(owner.stopped).toBe(false)
+  }, 15_000)
   test("a poll still running when the grace ends is the exit wait's first round", async () => {
     // The watch's quiet rounds prove the group empty only when its polls do not overlap.
     const slow = async (): Promise<GroupExitRound> => {

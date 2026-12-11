@@ -222,10 +222,26 @@ export type OrphanWait = {
    * is already in exit; `ORPHAN_EXITING_MS` by default.
    */
   readonly exitingMs?: number
-  /** A `performance.now()` time no part of the wait passes, such as a cleanup fence. */
+  /**
+   * A `performance.now()` time no part of the wait passes, such as a cleanup fence. The wait reads
+   * it each time it checks a deadline, so a fence set after the stop began still holds it.
+   */
   readonly deadline?: number
   /** Ends the wait early, as the caller's own deadline or an interruption does. */
   readonly signal?: AbortSignal
+}
+
+/** `wait`, reading its deadline from `deadline()` each time the wait checks it. */
+export function fencedOrphanWait(
+  deadline: () => number,
+  wait: Omit<OrphanWait, "deadline"> = {},
+): OrphanWait {
+  return {
+    ...wait,
+    get deadline() {
+      return deadline()
+    },
+  }
 }
 
 /**
@@ -276,22 +292,22 @@ function sequential(watch: GroupExit): () => Promise<GroupExitRound> {
  */
 async function watchUntil(
   next: () => Promise<GroupExitRound>,
-  deadline: number,
+  deadline: () => number,
   { signal, unsettled }: { signal: AbortSignal | undefined; unsettled: Error },
   left: readonly number[],
 ): Promise<{ settled: boolean; running: readonly number[] }> {
   let running = left
   for (;;) {
-    const round = await beforeDeadline(next, deadline, signal).catch((error: unknown) => {
+    const round = await beforeDeadline(next, deadline(), signal).catch((error: unknown) => {
       throw new Error(`Process browser orphan inventory failed: ${String(error)}`, {
         cause: unsettled,
       })
     })
     if (!round) return { settled: false, running }
-    if (round.value.settled && performance.now() < deadline && !signal?.aborted)
+    if (round.value.settled && performance.now() < deadline() && !signal?.aborted)
       return { settled: true, running }
     running = round.value.running
-    if (!(await beforeDeadline(() => Bun.sleep(ORPHAN_POLL_MS), deadline, signal)))
+    if (!(await beforeDeadline(() => Bun.sleep(ORPHAN_POLL_MS), deadline(), signal)))
       return { settled: false, running }
   }
 }
@@ -322,35 +338,33 @@ async function awaitOrphans(
   processes: BrowserProcessTree,
   unproven: UnprovenGroupError,
   unsettled: Error,
-  {
-    graceMs = ORPHAN_EXIT_MS,
-    exitingMs = ORPHAN_EXITING_MS,
-    deadline = Infinity,
-    signal,
-  }: OrphanWait,
+  wait: OrphanWait,
 ): Promise<void> {
+  const { graceMs = ORPHAN_EXIT_MS, exitingMs = ORPHAN_EXITING_MS, signal } = wait
   const started = performance.now()
+  const fence = () => wait.deadline ?? Infinity
+  const graceEnd = () => Math.min(started + graceMs, fence())
+  const exitEnd = () => Math.min(started + exitingMs, fence())
   const next = sequential(processes.exitWatch())
   const bounds = { signal, unsettled }
   const failed = { processes, unproven, unsettled, signal }
-  const grace = await watchUntil(next, Math.min(started + graceMs, deadline), bounds, unproven.live)
+  const grace = await watchUntil(next, graceEnd, bounds, unproven.live)
   if (grace.settled) return recovered(unproven)
-  const exitEnd = Math.min(started + exitingMs, deadline)
   const extend =
     !signal?.aborted &&
-    exitEnd > performance.now() &&
-    (await allInExit(processes, grace.running, exitEnd, signal))
+    exitEnd() > performance.now() &&
+    (await allInExit(processes, grace.running, exitEnd(), signal))
   if (!extend)
     return orphansFailed(failed, grace.running, {
       phase: `${graceMs} ms grace`,
       timedOut: `Process browser orphans did not exit within ${graceMs} ms`,
     })
-  const exitMs = Math.round(exitEnd - started)
   console.error(
-    `Process browser orphans ${grace.running.join(", ") || "none"} are already exiting after the ${graceMs} ms grace; waiting until ${exitMs} ms`,
+    `Process browser orphans ${grace.running.join(", ") || "none"} are already exiting after the ${graceMs} ms grace; waiting until ${Math.round(exitEnd() - started)} ms`,
   )
   const exit = await watchUntil(next, exitEnd, bounds, grace.running)
   if (exit.settled) return recovered(unproven)
+  const exitMs = Math.round(exitEnd() - started)
   return orphansFailed(failed, exit.running, {
     phase: `${exitMs} ms exit wait`,
     timedOut: `Process browser orphans did not finish exiting within ${exitMs} ms`,

@@ -14,6 +14,7 @@ import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js"
 import { browserLaunchTimeoutMs } from "./browser-timeouts.js"
 import { launchTracked } from "./browser-processes.js"
 import {
+  fencedOrphanWait,
   stopBrowserResource,
   type BrowserResourceOwner,
   type OrphanWait,
@@ -34,7 +35,7 @@ const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000
 const CLEANUP_FENCE_MS = 60_000
 /**
  * The end of the fence an orphan wait leaves for the rest of cleanup: the failed wait's process
- * listing, the server stop and the scratch removal.
+ * listing, the server stop and the report of the scratch it then retains.
  */
 const CLEANUP_FENCE_RESERVE_MS = 5000
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
@@ -125,6 +126,13 @@ export class BrowserRunnerLifecycle {
   /** Ends teardown's wait for a browser's orphaned processes: aborted by an interruption or by
    * the signal `close()` was given. */
   private readonly teardown = new AbortController()
+  /**
+   * How teardown waits for a browser's orphaned processes. The wait reads `deadline` as it runs,
+   * so a stop that began before cleanup is still held to the fence cleanup sets later.
+   */
+  private readonly orphans: OrphanWait = fencedOrphanWait(() => this.fenceDeadline, {
+    signal: this.teardown.signal,
+  })
   private interrupted = () => {
     if (this.controllerInterruption) return
     this.controllerInterruption = true
@@ -462,9 +470,6 @@ export class BrowserRunnerLifecycle {
       if (this.interruption === "standalone")
         for (const signal of SIGNALS) process.removeListener(signal, this.interrupted)
     }
-  }
-  private get orphans(): OrphanWait {
-    return { deadline: this.fenceDeadline, signal: this.teardown.signal }
   }
   /** Stops every owned resource. `signal` ends the wait for a browser's orphaned processes. */
   close(signal?: AbortSignal): Promise<void> {
