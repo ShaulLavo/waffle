@@ -262,7 +262,8 @@ test("an association failure becomes the pending error and drops what was commit
     const ep = udp(table)
     expect(send(ep, "denied", refused.egress)).toBe(0)
     await settle()
-    expect(ep.readiness()).toMatchObject({ readable: true, error: true })
+    // datagram_poll: the pending error reports ERR without making the socket readable.
+    expect(ep.readiness()).toMatchObject({ readable: false, error: true })
     expect(ep.takeSoError()).toBe(EACCES)
 
     // A later send opens a fresh association with the caller's record.

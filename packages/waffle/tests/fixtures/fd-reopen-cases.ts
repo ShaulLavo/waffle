@@ -350,7 +350,7 @@ test("inode open failures keep positive errno and leave output and bytes untouch
   }
   const descriptors = () => {
     let count = 0
-    f.wasi.descriptors.forEach(() => count++)
+    f.wasi.descriptors.visitEntries(() => count++)
     return count
   }
   const open = descriptors()

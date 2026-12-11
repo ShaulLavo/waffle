@@ -63,6 +63,13 @@ store. It still checks and records everything the rewrite path does:
 Any mismatch, a malformed receipt, or a receipt from another tool revision is `ENOEXEC`.
 Prepared bytes can't be prepared again, so a receipt from another revision names the rebuild.
 
+Registration copies the receipt and freezes the copy, so a page that changes its receipt object
+afterwards doesn't change what the loader checks. Registration only copies it: a receipt that
+isn't plain data, such as one holding a function, is a `TypeError` when the program is
+registered, while a receipt with a wrong shape is `ENOEXEC` when the program loads. This keeps
+the load path the one place that reads a receipt, at the cost of reporting a malformed receipt
+on first exec rather than at registration.
+
 A receipt pins the bytes, the way a subresource integrity hash does, but it does not prove they
 are the tool's output: that is the page's claim. The import check shows the instrumentation
 imports are there, not that the checkpoints are. A prepared module stays interruptible, so the
@@ -265,12 +272,30 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   while the slave's output waits, `OUT` while its input has room, with or without a slave, and
   `HUP` once the last slave closed. A slave whose master closed is `IN | OUT | ERR | HUP`, as
   `hung_up_tty_poll` reports it. The terminal table sets this state in `Readiness.poll`.
+- A stream socket, kernel or Preview 1 host, reports its whole state as Linux's `tcp_poll` and
+  `unix_poll` compute it. It is `IN` while bytes wait or once its receives are shut, by the peer's
+  FIN, a reset or `SHUT_RD`; `OUT` while it can send; `HUP` once both directions are shut; and
+  `ERR` while an error waits for `SO_ERROR` or a read. A TCP socket is also `OUT` once its sends
+  are shut, by `SHUT_WR` or a reset, where a Unix stream socket stays `OUT` only while its send
+  buffer has room. A Unix stream peer's close shuts both directions, and resets the survivor with
+  `ECONNRESET` when the closing end left bytes unread. A loopback TCP close resets the peer in
+  place of its FIN, as `tcp_close` does, when the closing end left bytes unread or set `SO_LINGER`
+  to zero seconds, and a listener's close, TCP or Unix, resets the connections it never accepted.
+  The reset leaves `ECONNRESET` pending: a read reports it once, after any queued bytes, then end
+  of file, and a TCP write reports it once, then fails with `EPIPE`. Once the peer's FIN had
+  arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
+  Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
+  shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
+  open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
+  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
+  A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
+  can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
+  make it `IN`, as `datagram_poll` reports.
 - Any other stream reports the subscribed direction only: `IN` when readable for a read
   subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
-  `OUT`. A socket is hung up once both directions are shut, and its hangup reports only to a read
-  subscription. A socket differs from Linux's `tcp_poll` in three states: an error reports `ERR`
-  alone, where Linux adds `IN | OUT | HUP`; a socket that shut its own writes stops reporting `OUT`,
-  where Linux keeps it; and a hung-up socket reports no `OUT`.
+  `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
+  `EPIPE` and `ERR` for any other error.
 
 Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
 `docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
@@ -1936,7 +1961,7 @@ Accept validates flags and the entire output span before consuming a connection 
 socket descriptor. Errors leave the output and pending accept unchanged. Listener read, write and
 shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
-Closing the last listener reference closes queued unaccepted connections but preserves accepted
+Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close
 rules. Revocation interrupts a blocking accept through the existing worker liveness check.
 
@@ -1959,6 +1984,8 @@ Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 
 synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
 The 96-byte extended filestat, which adds a character device's number, requires
 `waffleHostInterface` 7.
+Prepared programs from wafflify revision 3, whose compact captures and grouped region stubs
+change `process()` output, require `waffleHostInterface` 8.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe

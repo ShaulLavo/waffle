@@ -1,0 +1,22 @@
+name: Wafflify CLI
+description: Build the native wafflify CLI once from a cached release target and export WAFFLIFY_EXECUTABLE for program staging
+runs:
+  using: composite
+  steps:
+    # The target is keyed on the crates' sources; a changed source rebuilds incrementally from the
+    # last target. Staged program caches key on the tool and rewriter revisions instead.
+    - uses: actions/cache@v4
+      id: target
+      with:
+        path: ${{ runner.temp }}/wafflify-target
+        key: wafflify-cli-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/Cargo.toml', 'crates/wafflify/**', 'crates/wafflify-cli/**') }}
+        restore-keys: wafflify-cli-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-
+    - name: Build the wafflify CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+        start=$(date +%s)
+        cargo build --locked --release -p wafflify-cli --manifest-path crates/Cargo.toml --target-dir "$RUNNER_TEMP/wafflify-target"
+        test -x "$RUNNER_TEMP/wafflify-target/release/wafflify"
+        echo "WAFFLIFY_EXECUTABLE=$RUNNER_TEMP/wafflify-target/release/wafflify" >> "$GITHUB_ENV"
+        echo "wafflify CLI: target cache hit=${{ steps.target.outputs.cache-hit }}, build $(( $(date +%s) - start ))s"

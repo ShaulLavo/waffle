@@ -25,9 +25,9 @@ import {
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts"
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts"
-import { rewriteInterrupts } from "../../waffle/interrupt/rewriter.ts"
 import lock from "../sources.lock.json" with { type: "json" }
 import { emitGitWasiNotices, emitSourceLockCopy } from "./notices.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 export const gitWasiPackageRoot = resolve(import.meta.dirname, "..")
 export const monorepoRoot = resolve(gitWasiPackageRoot, "../..")
@@ -328,7 +328,6 @@ function defaultVerifyWasiGit(wasmPath: string, sdk: string): void {
     commandCwd: "shared",
     forkProfile: "required",
   })
-  rewriteInterrupts(readFileSync(wasmPath))
 }
 
 export async function buildNativeOracle(): Promise<string> {
@@ -492,11 +491,13 @@ export function stageGitWasi(built: Awaited<ReturnType<typeof buildWasiGit>>) {
       forkProfile: "required",
     },
     undefined,
-    process.env.WASM_OPT ? { optimizerExecutable: process.env.WASM_OPT } : {},
+    {
+      prepare: wafflifyPreparation,
+      ...(process.env.WASM_OPT ? { optimizerExecutable: process.env.WASM_OPT } : {}),
+    },
   )
   const raw = readFileSync(built.guest)
-  const stripped = readFileSync(destination)
-  rewriteInterrupts(stripped)
+  const final = readFileSync(destination)
   const brotli = readFileSync(`${destination}.br`)
   const gzip = readFileSync(`${destination}.gz`)
   const receipt = {
@@ -513,7 +514,7 @@ export function stageGitWasi(built: Awaited<ReturnType<typeof buildWasiGit>>) {
     processObjectSha256: sha256Hex(readFileSync(built.processObject)),
     forkObjectSha256: sha256Hex(readFileSync(built.forkObject)),
     raw: { bytes: raw.length, sha256: sha256Hex(raw) },
-    stripped: { bytes: stripped.length, sha256: sha256Hex(stripped) },
+    final: { bytes: final.length, sha256: sha256Hex(final) },
     brotli: { bytes: brotli.length, sha256: sha256Hex(brotli) },
     gzip: { bytes: gzip.length, sha256: sha256Hex(gzip) },
     operation: derivation.operation,

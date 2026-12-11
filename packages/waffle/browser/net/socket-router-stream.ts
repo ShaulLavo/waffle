@@ -101,7 +101,7 @@ async function sendLoop(
     if (lane.detached) return doneReply(ECANCELED)
     if (isOpCancelled(lane, control)) return restartReply(timed)
     if (timed && performance.now() >= deadline) return doneReply(EAGAIN)
-    const pendingErr = ep.takeSoError()
+    const pendingErr = ep.takeSendError()
     if (pendingErr !== 0) return doneReply(pendingErr)
     if (ep.state === SocketState.Connecting) {
       if (nonBlock) return doneReply(EAGAIN)

@@ -12,7 +12,7 @@ import { wasiCat } from "./fixtures/wasi-cat.js"
 const decoder = new TextDecoder()
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 function makeRuntime(): Runtime {

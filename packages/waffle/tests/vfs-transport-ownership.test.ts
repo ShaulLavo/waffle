@@ -858,7 +858,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
             slotStates[slot] = st
             removalLog.push(`slot${slot}:${st}`)
           },
-          listExtentIds: async () => Array.from(extents).sort((a, b) => a - b),
+          listExtentIds: async () => Array.from(extents).toSorted((a, b) => a - b),
           removeExtent: async (extId) => {
             // Invariant: BOTH meta slots MUST be DELETING before ANY extent is removed!
             expect(slotStates).toEqual(["deleting", "deleting"])

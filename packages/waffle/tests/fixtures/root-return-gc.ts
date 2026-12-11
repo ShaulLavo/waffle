@@ -110,8 +110,9 @@ for (const nativeFirst of [false, true]) {
         const { references, observer, stopHelper } = await returnRoot(f, nativeFirst, helper)
         await collect(references)
         assert.equal(observer.read().kind, helper ? "selected" : "terminated")
-        stopHelper?.()
+        const helperStopped = stopHelper?.()
         assert.deepEqual(observer.read(), { kind: "terminated" })
+        await helperStopped
         await f.broker.dispose()
         assert.equal(f.calls, 0, "acknowledgement must not invoke physical stop again")
       } finally {

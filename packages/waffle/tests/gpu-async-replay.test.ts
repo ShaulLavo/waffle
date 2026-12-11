@@ -443,7 +443,7 @@ test("metadata uses prototype getters, actual adapter and granted device sets", 
     expect(replies).toHaveLength(7)
     const decoded = replies.map((reply) => {
       const output = rig.copy(mappedHandle(reply), Number(reply.fields.length))
-      return new WireReader(output).type(`struct.query_${reply.fields.opcode}`)
+      return new WireReader(output).type(`struct.query_${Number(reply.fields.opcode)}`)
     })
     expect(decoded[0]).toMatchObject({
       returned: 1,

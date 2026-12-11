@@ -157,7 +157,7 @@ test("concurrent wakers claim each pending watch once", async () => {
   request.port.close()
   const shared = createGroupMember(request, { checkActive() {} })
   try {
-    for (let index = 0; index < 40; index++) expect(shared.imports.futex_watch!(64, 0, 0)).toBe(0)
+    for (let index = 0; index < 40; index++) expect(shared.imports.futex_watch(64, 0, 0)).toBe(0)
     const entry = new URL("./fixtures/memory-group-wake-worker.ts", import.meta.url).href
     const workers = [new Worker(entry), new Worker(entry)]
     const totals = await Promise.all(

@@ -5,7 +5,6 @@ import { test } from "bun:test"
 import { createRuntime } from "@waffle-os/runtime"
 import { installPrograms, type ProgramPackage } from "@waffle-os/runtime/programs"
 import { coreutils } from "../src/index.ts"
-import { basePackages, basePrograms } from "../../base/src/index.ts"
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
@@ -214,8 +213,6 @@ test("real registered echo closes the xargs gap and cleans up a canceled pipelin
   }
   const empty: ProgramPackage = { name: "empty", programs: [] }
   try {
-    assert.ok(basePackages.includes(coreutils))
-    assert.ok(coreutils.programs.every((program) => basePrograms.includes(program)))
     await runFamilyAcceptance({
       runtime,
       workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url),

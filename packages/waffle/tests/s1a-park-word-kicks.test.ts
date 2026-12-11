@@ -103,7 +103,7 @@ const cleanups: (() => void | Promise<void>)[] = []
 const ignoreError = () => {}
 
 afterEach(async () => {
-  for (const step of cleanups.splice(0).reverse()) await step()
+  for (const step of cleanups.splice(0).toReversed()) await step()
 })
 
 async function waitUntil(check: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
@@ -1438,7 +1438,8 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
       },
     )
     expect(hold.isReleased).toBe(false)
-    host.retireImage(key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(key)
     expect(hold.isReleased).toBe(true)
   })
 
@@ -1513,7 +1514,8 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const origStop = host.stopOwnedWorker.bind(host)
     host.stopOwnedWorker = () => {
       try {
-        origStop()
+        // The replacement's own rejection is the outcome under test, not the real stop's.
+        void Promise.resolve(origStop()).catch(() => {})
       } catch {
         /* ignore */
       }

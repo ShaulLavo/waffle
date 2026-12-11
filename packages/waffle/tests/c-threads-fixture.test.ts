@@ -23,7 +23,10 @@ import { assertExactImports } from "../scripts/fixture-sysroot.ts"
 import { inspectCThreadFixture } from "./c-threads-fixture-inspect.ts"
 import { SubprocessBudget } from "./owned-subprocess.ts"
 
-const scratchRoot = process.env.C_THREADS_SCRATCH_ROOT || tmpdir()
+const configuredScratch = process.env.C_THREADS_SCRATCH_ROOT
+// An unset or empty variable falls back to the platform default.
+const scratchRoot =
+  configuredScratch === undefined || configuredScratch === "" ? tmpdir() : configuredScratch
 const source = readFileSync(new URL("./fixtures/threads-c.c", import.meta.url), "utf8")
 
 const minimalSharedMemory = new Uint8Array([

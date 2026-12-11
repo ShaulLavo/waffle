@@ -31,9 +31,13 @@ export type SharedMemoryRefusal =
     }
 export class SharedMemoryAdmissionError extends ProcessError {
   readonly code = "ENOMEM"
-  constructor(readonly refusal: SharedMemoryRefusal) {
+  readonly refusal: SharedMemoryRefusal
+  // An explicit field, not a parameter property: repository tools load this module under Node's
+  // type stripping (tools/runtime-source.ts).
+  constructor(refusal: SharedMemoryRefusal) {
     super(ProcessErrno.NOMEM, describeRefusal(refusal))
     this.name = "SharedMemoryAdmissionError"
+    this.refusal = refusal
   }
 }
 function describeRefusal(refusal: SharedMemoryRefusal): string {

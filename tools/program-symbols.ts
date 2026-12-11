@@ -74,6 +74,12 @@ function isUnshared(bytes: Uint8Array): bytes is Uint8Array<ArrayBuffer> {
   return bytes.buffer instanceof ArrayBuffer
 }
 
+/** A program's function imports and definitions, which a symbol sidecar's names index. */
+export interface ProgramFunctionLayout {
+  readonly importedFunctions: number
+  readonly definitions: number
+}
+
 /** Original function imports and definitions, read from the module's own sections. */
 export function programFunctionLayout(bytes: Uint8Array) {
   assert.ok(isUnshared(bytes), "Program bytes must not be shared memory")
@@ -156,19 +162,19 @@ function isName(value: unknown) {
   return value === null || (typeof value === "string" && value.length > 0)
 }
 
-/** Check a sidecar against the stripped bytes and named identity its receipt declares. */
+/** Checks a sidecar against the stripped bytes it names: their identity and function layout,
+ * which a step after stripping records when the published bytes are not the stripped ones. */
 export function validateProgramSymbols(
   symbolBytes: Uint8Array,
-  stripped: Uint8Array,
+  source: ProgramIdentity,
+  layout: ProgramFunctionLayout,
   named: ProgramIdentity,
 ): ProgramSymbols {
   const value: unknown = JSON.parse(decoder.decode(symbolBytes))
   assert.ok(isRecord(value), "Program symbols must be an object")
   assert.equal(value.version, programSymbolsVersion, "Unsupported program symbols version")
-  const source = identityOf(stripped)
   assert.deepEqual(value.source, source, "Program symbols source identity")
   assert.deepEqual(value.named, named, "Program symbols named identity")
-  const layout = programFunctionLayout(stripped)
   assert.equal(value.importedFunctions, layout.importedFunctions, "Program symbols import count")
   assert.ok(Array.isArray(value.names) && value.names.every(isName), "Invalid program symbols")
   assert.equal(value.names.length, layout.definitions, "Program symbols definition count")

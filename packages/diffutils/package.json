@@ -28,6 +28,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-diffutils.ts",
     "test": "node scripts/test-diffutils.ts",
@@ -48,5 +51,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

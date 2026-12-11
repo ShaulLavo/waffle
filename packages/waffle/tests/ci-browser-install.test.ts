@@ -195,12 +195,12 @@ test("every workflow apt-get install runs right after the main-archive action", 
   let installs = 0
   for (const name of jobs) {
     const steps = jobSteps(name)
-    steps.forEach((step, index) => {
-      if (typeof step.run !== "string" || !step.run.includes("apt-get install")) return
+    for (const [index, step] of steps.entries()) {
+      if (typeof step.run !== "string" || !step.run.includes("apt-get install")) continue
       installs++
       expect(steps[index - 1]?.uses).toBe(archiveAction)
       expect(steps[index - 1]?.if).toBe(step.if)
-    })
+    }
   }
   expect(installs).toBeGreaterThan(0)
 })

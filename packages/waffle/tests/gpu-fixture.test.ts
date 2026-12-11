@@ -28,7 +28,7 @@ const packageRoot = resolve(import.meta.dir, "..")
 const scratchRoot = process.env.GPU_SCRATCH_ROOT ?? tmpdir()
 const fixtureDirectory = process.env.GPU_FIXTURE_DIR
 const sdk = process.env.WASI_SDK_PATH
-const compiled = Boolean(fixtureDirectory || sdk)
+const compiled = Boolean(fixtureDirectory) || Boolean(sdk)
 let scratch: string
 let artifactDirectory: string
 let wasm: Uint8Array<ArrayBuffer>

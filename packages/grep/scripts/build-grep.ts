@@ -13,6 +13,7 @@ import {
   wasiTarget,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 export const packageRoot = resolve(import.meta.dirname, "..")
 export const workspaceRoot = resolve(packageRoot, "../..")
@@ -230,6 +231,8 @@ export function stageGrep(sdk?: string) {
     guest,
     destinations,
     sdk ? { sdk, commandCwd: "shared" } : { commandCwd: "shared" },
+    undefined,
+    { prepare: wafflifyPreparation },
   )
 }
 
@@ -254,7 +257,7 @@ export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {
     const derivation = stageGrep(built.sdk)
     const output = resolve(packageRoot, "dist/grep.wasm")
     const raw = readFileSync(built.guest)
-    const stripped = readFileSync(output)
+    const final = readFileSync(output)
     const compressed = readFileSync(`${output}.br`)
     const gzip = readFileSync(`${output}.gz`)
     const receipt = {
@@ -264,7 +267,7 @@ export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {
       libcRecipeIdentity: built.identity,
       libcSha256: sha256(readFileSync(resolve(built.sysroot, "lib/wasm32-wasip1/libc.a"))),
       raw: { bytes: raw.length, sha256: sha256(raw) },
-      stripped: { bytes: stripped.length, sha256: sha256(stripped) },
+      final: { bytes: final.length, sha256: sha256(final) },
       brotli: { bytes: compressed.length, sha256: sha256(compressed) },
       gzip: { bytes: gzip.length, sha256: sha256(gzip) },
       operation: derivation.operation,

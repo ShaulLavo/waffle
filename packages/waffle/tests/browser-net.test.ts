@@ -308,3 +308,56 @@ test("stopping a worker rejects a file update blocked behind a full ring", async
     await pending
   }
 })
+
+test("a raw connection whose sink receipt fails ends instead of leaving the rejection unhandled", async () => {
+  const { NetHelper, NetNamespace } = await import("../browser/net/helper")
+  const { Kind } = await import("../browser/net/protocol")
+  const sab = createRing()
+  const reader = new RingReader(sab)
+  const namespace = await NetNamespace.create()
+  const helper = new NetHelper(sab, noFetch, {}, namespace)
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  const errors: string[] = []
+  const errored = Promise.withResolvers<void>()
+  let deliveries = 0
+  try {
+    helper.handle({ type: "listen", id: 1, port: 3000, host: "localhost" })
+    const connection = helper.connect(3000, {
+      data: () => {
+        deliveries++
+        return Promise.reject(new Error("sink closed"))
+      },
+      end: () => {},
+      error: (message) => {
+        errors.push(message)
+        errored.resolve()
+      },
+    })
+    expect(connection).not.toBeNull()
+    const conn = JSON.parse(decode((await records(reader))[0]!.payload)).conn
+    helper.handle({ type: "write", id: conn, data: encode("first") })
+    await errored.promise
+    expect(errors).toEqual(["Error: sink closed"])
+    const ended = await records(reader)
+    expect(ended.map((record) => [record.handle, record.kind])).toEqual([[conn, Kind.End]])
+    helper.handle({ type: "write", id: conn, data: encode("after the end") })
+    expect(deliveries).toBe(1)
+    expect(unhandled).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
+    helper.dispose()
+    namespace.dispose()
+  }
+})
+
+/** The next records the helper writes, waiting for the async ring writes to land. */
+async function records(reader: RingReader): Promise<ReturnType<RingReader["drain"]>> {
+  for (let attempt = 0; attempt < 5000; attempt++) {
+    const drained = reader.drain()
+    if (drained.length > 0) return drained
+    await Bun.sleep(1)
+  }
+  throw new Error("The helper wrote no ring records")
+}

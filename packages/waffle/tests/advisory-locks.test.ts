@@ -181,7 +181,9 @@ function openFile(
   const root = client.preopen("/")
   const resolved = client.resolve(root, path, true, true)
   if (typeof resolved === "number" || resolved.node === undefined)
-    throw new Error(`failed to resolve ${path}: ${String(resolved)}`)
+    throw new Error(
+      `failed to resolve ${path}: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+    )
   const handle = resolved.node
   client.retain(handle)
   const resource = { kind: "file" as const, handle, append: false, fdflags: 0 }

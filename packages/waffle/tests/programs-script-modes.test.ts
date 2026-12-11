@@ -9,7 +9,7 @@ import {
   type GuestLauncher,
   type ProgramPackage,
 } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js"
 import { DiskfsDriver } from "../vfs/diskfs/engine.js"
 import { VfsEngine } from "../vfs/engine.js"
@@ -25,7 +25,7 @@ const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 async function caught(pending: Promise<unknown>): Promise<unknown> {

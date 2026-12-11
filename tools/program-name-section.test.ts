@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { dirname, resolve } from "node:path"
@@ -16,6 +17,7 @@ import { pathToFileURL } from "node:url"
 import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts"
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
 import { stageProgram, stripWasmNames } from "./program-build-tools.ts"
+import { wafflifyPreparation } from "./program-wafflify.ts"
 
 const header = [0, 97, 115, 109, 1, 0, 0, 0]
 const named = Uint8Array.from(header.concat([5, 5, 1, 1, 1, 128, 32], [0, 5, 4, 110, 97, 109, 101]))
@@ -32,6 +34,9 @@ function sourceFixture(context: TestContext) {
     "tools/program-locales/selection.ts",
     "tools/program-locales/patch.ts",
     "tools/program-locales/sources.json",
+    "tools/program-wafflify.ts",
+    "tools/runtime-source.ts",
+    "tools/wasm-function-imports.ts",
     "packages/coreutils/scripts/build-family.ts",
     "packages/coreutils/scripts/build-config.ts",
     "packages/coreutils/scripts/programs.ts",
@@ -47,6 +52,9 @@ function sourceFixture(context: TestContext) {
     mkdirSync(dirname(target), { recursive: true })
     copyFileSync(resolve(repository, name), target)
   }
+  // The preparing step loads the runtime's receipt parser and builds the CLI from the crates.
+  for (const name of ["packages/waffle", "crates"])
+    symlinkSync(resolve(repository, name), resolve(root, name))
   execFileSync("git", ["init", "--quiet"], { cwd: root })
   execFileSync("git", ["add", "."], { cwd: root })
   execFileSync(
@@ -99,9 +107,10 @@ function sharedCommandCwdGuest(): Uint8Array {
     "__wasilibc_set_initial_cwd",
     "__main_void",
   ]
-  const imports = [1].concat(encodeText("runtime_proc"), encodeText("cwd"), [0, 0])
+  // runtime_proc.cwd has its real (i32, i32) -> i32 type, which the preparing step checks.
+  const imports = [1].concat(encodeText("runtime_proc"), encodeText("cwd"), [0, 1])
   const startBody = [0, 0x10, 2, 0x10, 3, 0x10, 5, 0x0b]
-  const hookBody = [0, 0x10, 0, 0x10, 4, 0x0b]
+  const hookBody = [0, 0x41, 0, 0x41, 0, 0x10, 0, 0x1a, 0x10, 4, 0x0b]
   const bodies = [
     encodeU32(startBody.length).concat(startBody),
     encodeU32(hookBody.length).concat(hookBody),
@@ -112,7 +121,7 @@ function sharedCommandCwdGuest(): Uint8Array {
   const nameEntries = names.flatMap((name, index) => encodeU32(index + 1).concat(encodeText(name)))
   return Uint8Array.from(
     header.concat(
-      encodeSection(1, [1, 0x60, 0, 0]),
+      encodeSection(1, [2, 0x60, 0, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
       encodeSection(2, imports),
       encodeSection(3, encodeU32(names.length).concat(names.map(() => 0))),
       encodeSection(5, [1, 1, 1].concat(encodeU32(4096))),
@@ -306,6 +315,7 @@ function programFixture(
         bytes,
         undefined,
         opted ? readFileSync(sidecar) : undefined,
+        wafflifyPreparation,
       )
       assert.deepEqual(metadata.input, programBytesIdentity(inputBytes))
     }

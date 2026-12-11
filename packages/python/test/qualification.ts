@@ -3,7 +3,7 @@ import type { GuestLauncher } from "@waffle-os/runtime/programs"
 import assert from "../../../tools/test-assert.ts"
 import { createProgramTestRoot } from "../../../tools/program-test-root.ts"
 import { installPython } from "@waffle-os/python/install"
-import { PYTHON_ARGV0 } from "@waffle-os/python"
+import { PYTHON_ARGV0, PYTHON_PREPARED } from "@waffle-os/python"
 import { cases, sources } from "./cases.ts"
 import type { PublicUsageCase } from "./cases.ts"
 import { qualifyPublicUsage } from "./public-usage.ts"
@@ -50,7 +50,7 @@ export async function qualifyPython(
   let installation: Awaited<ReturnType<typeof installPython>> | undefined
   let root: Awaited<ReturnType<typeof createProgramTestRoot>> | undefined
   try {
-    installation = await installPython(runtime, { ...options, launcher })
+    installation = await installPython(runtime, { ...options, prepared: PYTHON_PREPARED, launcher })
     assert.equal(requests.length, 0, "Python installation eagerly fetched assets")
     assert.equal(launches.length, 0, "Python installation launched a process")
     await runtime.filesystem.writeFile("/caller-data", "preserve me")

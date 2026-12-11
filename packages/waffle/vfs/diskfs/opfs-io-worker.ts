@@ -519,7 +519,8 @@ export class OpfsIoWorkerEngine {
   }
 
   private flushTouchedExtents(): void {
-    const touched = Array.from(this.touchedExtents).sort((a, b) => a - b)
+    const touched = Array.from(this.touchedExtents)
+    touched.sort((a, b) => a - b)
     for (const extId of touched) {
       const existing = this.extentHandles.get(extId)
       if (!existing || !existing.dirty) continue
@@ -649,7 +650,8 @@ export function installOpfsIoWorker(scope: {
       | { readonly type?: string; readonly port?: MessagePort }
       | null
     if (msg?.type === WorkerLifetimeType.HOLD && "arm" in msg) {
-      reportWorkerLifetime(msg, (reply) => scope.postMessage?.(reply))
+      // The reply is plain strings posted to this worker's own scope, which cannot throw.
+      void reportWorkerLifetime(msg, (reply) => scope.postMessage?.(reply))
       return
     }
     if (msg?.type === "attach-port" && "port" in msg && msg.port) {

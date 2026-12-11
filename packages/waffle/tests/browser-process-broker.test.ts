@@ -56,7 +56,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js"
 import {
-  PipeEndpoint,
+  type PipeEndpoint,
   PipeErrno,
   PipePublicationRegistry,
   type PipeReservation,
@@ -2130,6 +2130,73 @@ for (const completion of [
   })
 }
 
+test("disposal observes every fence when a child controller's quiesce throws synchronously", async () => {
+  const failure = new Error("synchronous adapter fence failure")
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  const channels: MessagePort[] = []
+  class FakeWorker {
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onerror: ((event: ErrorEvent) => void) | null = null
+    postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+      claimBootstrap(request.runtimeProcess)
+    }
+    terminate() {}
+  }
+  const restoreWorker = swapGlobalWorker(FakeWorker)
+  const disarm = onAbandonedTest(() => {
+    for (const port of channels) port.close()
+  })
+  const { identities, table, registry } = interruptibleFixtureProcesses()
+  const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table,
+    registry,
+    onError() {},
+    filesystem: spawnableFilesystem({
+      connect(identity) {
+        const { client, server } = connectFilesystemIdentity(identity)
+        channels.push(client.port, server.port)
+        return client
+      },
+      revoke() {},
+      reap() {},
+      quiesce: async () => {},
+    }),
+    launch(context) {
+      broker.registerController(context.pid, {
+        quiesce() {
+          throw failure
+        },
+      })
+      return broker.launchWorker(context, {
+        worker: "http://localhost/fixture-worker.js",
+        cleanup() {},
+        onMessage() {},
+        request: { module: context.module, args: context.request.argv, env: context.request.env },
+      })
+    },
+  })
+  const { root, messages, descriptors, client } = pipeClientFixture(identities)
+  try {
+    await broker.adoptRuntimeRoot(root, { memory: [] })
+    await startFixtureChild({ broker, parent: client, messages })
+    descriptors.dispose()
+    await expect(bounded(broker.dispose())).rejects.toBe(failure)
+    // Unhandled rejections are reported after the microtask queue drains.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(unhandled).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
+    for (const port of channels) port.close()
+    restoreWorker()
+    disarm()
+  }
+})
+
 // Suspension revokes a generic guest's filesystem itself; this guest has no notification bridge.
 for (const [ending, started] of [
   ["killed", false],
@@ -2563,7 +2630,7 @@ for (const settlement of ["resolve", "reject"] as const)
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
       if (settlement === "resolve") {
         expect(events[0]).toBe("revoke")
-        expect(events.slice(1).sort()).toEqual(["stop", "terminate"])
+        expect(events.slice(1).toSorted()).toEqual(["stop", "terminate"])
         expect(disposed).toBe(false)
         expect(registeredControllers(broker).has(pid)).toBe(true)
       }

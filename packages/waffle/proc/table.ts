@@ -3,12 +3,12 @@ import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js"
 import type { ExecutableLeaseHandle, ResolvedExecutable } from "./registry.js"
 import type { ControlCells } from "./control.js"
 import { type OutcomeWord, OutcomeCell, outcomeWord, readOutcome } from "./outcome.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { objectFreeze } from "./intrinsics.ts"
 import { ProcessIdentityAllocator } from "./identity.js"
 
 import {
-  CommandPrograms,
+  type CommandPrograms,
   ProcessErrno,
   ProcessError,
   type ProcessExit,
@@ -359,7 +359,7 @@ export class ProcessTable {
       record.parentPid === 0 ? record.pid : this.records.get(record.parentPid)?.rootPid
 
     this.records.set(record.pid, record)
-    if (job.leaderPid === undefined) job.leaderPid = record.pid
+    job.leaderPid ??= record.pid
     job.members.add(record.pid)
     job.pendingMembers++
   }

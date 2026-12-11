@@ -548,7 +548,9 @@ export class Wasi {
 
   /** Names of the preview1 functions this shim implements. */
   static implemented(): string[] {
-    return Object.keys(Wasi.prototype.functions()).sort()
+    const names = Object.keys(Wasi.prototype.functions())
+    names.sort()
+    return names
   }
 
   private guardSuppliedImport(
@@ -1041,11 +1043,12 @@ export class Wasi {
     const fill = (list: Uint8Array[], ptrs: number, buf: number) => {
       const view = this.view()
       const mem = this.bytes()
-      list.forEach((item, i) => {
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!
         view.setUint32(ptrs + i * GuestPointer.Bytes, buf, true)
         mem.set(item, buf)
         buf += item.length
-      })
+      }
       return SUCCESS
     }
 

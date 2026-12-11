@@ -26,7 +26,7 @@ let cleaning: Promise<void> | undefined
 function cleanup(): Promise<void> {
   return (cleaning ??= (async () => {
     const errors = await closeBrowserResources(contexts, browsers)
-    server?.stop(true)
+    await server?.stop(true)
     if (scratch && browsers.size === 0) await rm(scratch, { recursive: true, force: true })
     if (errors.length) throw new AggregateError(errors, "notification browser cleanup")
   })())

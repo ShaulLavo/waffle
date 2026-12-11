@@ -237,7 +237,8 @@ export function installFrameworkBootstrap(config: Configuration): void {
         throw new Error("Document not drained at cutoff")
       state.retired = true
       releaseIdentity()
-      reporter.stop()
+      // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+      void reporter.stop()
       retired.resolve()
       return true
     },

@@ -83,7 +83,7 @@ import { ownedSupervisor } from "./support/owned-supervisor.js"
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 const testCodec = {

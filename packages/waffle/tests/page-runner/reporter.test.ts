@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { Reporter } from "../../testing/page-runner/reporter.js"
 import { heartbeatBudgetMs, record } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 /** Hang cap, not a speed check: the fixture is a fresh Bun process. */
 const fixtureCapMs = 30_000
 /** Builds a Reporter with `page` as `window` for its construction only, the one place it reads it. */
@@ -19,7 +20,7 @@ function reporterFor(...args: ConstructorParameters<typeof Reporter>): Reporter 
   return pageReporter({}, ...args)
 }
 function acknowledge(init: RequestInit): Response {
-  const body: unknown = JSON.parse(String(init.body))
+  const body: unknown = JSON.parse(bodyText(init))
   if (!record(body)) throw new Error("Missing report")
   return Response.json({ ackedThrough: body.seq })
 }
@@ -52,7 +53,7 @@ test("reporter retries identical sequence and body after lost acknowledgement", 
   const reporter = reporterFor(
     "r",
     async (_url, init) => {
-      bodies.push(String(init.body))
+      bodies.push(bodyText(init))
       if (bodies.length === 1) throw new Error("Acknowledgement lost after acceptance")
       return acknowledge(init)
     },
@@ -83,7 +84,8 @@ test("heartbeat is independent of a blocked report and permits only one request 
     expect(reports).toBe(1)
     expect(beats).toBe(1)
   } finally {
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
     release()
     await pending
   }
@@ -132,7 +134,7 @@ test("heartbeat holds one physical parse after abort and reports one sticky fail
   const failures: unknown[] = []
   const reporter = reporterFor("run", async (_url, init) => {
     beats++
-    const body: unknown = JSON.parse(String(init.body))
+    const body: unknown = JSON.parse(bodyText(init))
     if (record(body)) failures.push(body.failure)
     const response = Response.json({ kind: "cancelled" })
     const read = response.text.bind(response)
@@ -152,7 +154,8 @@ test("heartbeat holds one physical parse after abort and reports one sticky fail
     expect(beats).toBe(1)
     expect(failures).toEqual(["capacity"])
   } finally {
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
     gate.resolve()
     await Bun.sleep(0)
   }

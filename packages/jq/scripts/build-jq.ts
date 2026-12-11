@@ -40,6 +40,7 @@ import {
   workspaceRoot,
 } from "./build-config.ts"
 import { generateJqNotices } from "./notices.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 export { packageRoot, source, sourceLock, workspaceRoot } from "./build-config.ts"
 
@@ -242,7 +243,13 @@ export function stageJq(guest = guestBinary, distDirectory = resolve(packageRoot
   mkdirSync(distDirectory, { recursive: true })
   const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true })
   const destination = resolve(distDirectory, "jq.wasm")
-  const derivation = stageProgram(guest, destination, { sdk: config.sdk, commandCwd: "shared" })
+  const derivation = stageProgram(
+    guest,
+    destination,
+    { sdk: config.sdk, commandCwd: "shared" },
+    undefined,
+    { prepare: wafflifyPreparation },
+  )
   const sizes = {
     schemaVersion: 1,
     upstreamVersion: sourceLock.upstream.version,

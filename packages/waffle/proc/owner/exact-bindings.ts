@@ -1,6 +1,6 @@
 import {
-  DescriptorTable,
-  OpenDescription,
+  type DescriptorTable,
+  type OpenDescription,
   descriptorKernelFd,
   isKernelSocket,
   descriptorSlotAccess,

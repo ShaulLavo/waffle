@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { Readiness } from "../core/descriptors.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { PollEvent } from "../core/wasi/poll-event.js"
+import { ECONNRESET } from "../core/control/errno.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import {
   EBADF,
@@ -80,11 +81,16 @@ describe("poll_oneoff's poll state", () => {
     expect(pollState(NodeKinds.SOCKET, 0n, EVENTTYPE_FD_WRITE, socket)).toBe(POLLOUT)
   })
 
-  test("a stream's own state and an error take precedence", () => {
+  test("a stream's own state takes precedence, and an error without one reports alone", () => {
     const own = ready({ readable: true, writable: true, poll: POLLHUP })
     expect(pollState(NodeKinds.TERMINAL, 0n, EVENTTYPE_FD_READ, own)).toBe(POLLHUP)
+    // A socket with a pending error reports its whole state, the error as POLLERR.
+    const pending = ready({ error: ECONNRESET, poll: POLLIN | POLLOUT | POLLERR | POLLHUP })
+    expect(pollState(NodeKinds.SOCKET, 0n, EVENTTYPE_FD_WRITE, pending)).toBe(
+      POLLIN | POLLOUT | POLLERR | POLLHUP,
+    )
     const failed = (error: number) =>
-      pollState(NodeKinds.TERMINAL, 0n, EVENTTYPE_FD_READ, ready({ error, poll: POLLIN }))
+      pollState(NodeKinds.TERMINAL, 0n, EVENTTYPE_FD_READ, ready({ error }))
     expect(failed(EBADF)).toBe(POLLNVAL)
     expect(failed(EPIPE)).toBe(POLLHUP)
     expect(failed(EIO)).toBe(POLLERR)

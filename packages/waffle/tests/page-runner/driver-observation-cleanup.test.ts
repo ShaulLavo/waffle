@@ -56,7 +56,9 @@ for (const reason of [undefined, null, false, 0, ""]) {
       {
         observations: new Map([["owned", ledger]]),
         async fetch(input, init) {
-          commands.push(`${init?.method} ${new URL(String(input)).pathname}`)
+          commands.push(
+            `${init?.method} ${new URL(input instanceof Request ? input.url : input).pathname}`,
+          )
           return Response.json({ value: null })
         },
       },
@@ -126,7 +128,9 @@ test("a synchronous observation stop failure still stops every later Safari obse
     {
       observations: syncFailingObservations(stopped),
       async fetch(input, init) {
-        commands.push(`${init?.method} ${new URL(String(input)).pathname}`)
+        commands.push(
+          `${init?.method} ${new URL(input instanceof Request ? input.url : input).pathname}`,
+        )
         return Response.json({ value: null })
       },
     },
@@ -148,7 +152,7 @@ test("Safari start validates the launched session like any created session", asy
     {
       launcher: async () => "http://127.0.0.1:1",
       fetch: async (input, init) => {
-        const path = new URL(String(input)).pathname
+        const path = new URL(input instanceof Request ? input.url : input).pathname
         if (init?.method === "POST" && path === "/session")
           return Response.json({
             value: {
@@ -207,7 +211,9 @@ test("an observation failure that cannot be serialized still leaves Safari clean
     {
       observations,
       async fetch(input, init) {
-        commands.push(`${init?.method} ${new URL(String(input)).pathname}`)
+        commands.push(
+          `${init?.method} ${new URL(input instanceof Request ? input.url : input).pathname}`,
+        )
         return Response.json({ value: null })
       },
     },

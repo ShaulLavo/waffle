@@ -16,6 +16,7 @@ import {
 import { readProgramLocaleProof } from "../../../tools/program-locales/prepare.ts"
 import { verifyWasiGuest } from "../../../tools/program-build-tools.ts"
 import { verificationOptions } from "./programs.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 const input = process.env.ECHO_XARGS_ARTIFACT
 assert.ok(input, "same-run qualified xargs artifact required")
@@ -28,7 +29,7 @@ const derivation: unknown = JSON.parse(
   readFileSync(resolve(workspaceRoot, "packages/coreutils/dist/echo-program.json"), "utf8"),
 )
 const symbols = readFileSync(resolve(workspaceRoot, "packages/coreutils/dist/echo-symbols.json"))
-validateProgramDerivation(derivation, finalized, undefined, symbols)
+validateProgramDerivation(derivation, finalized, undefined, symbols, wafflifyPreparation)
 assert.ok(derivation && typeof derivation === "object" && "input" in derivation)
 assert.deepEqual(derivation.input, programBytesIdentity(bytes))
 

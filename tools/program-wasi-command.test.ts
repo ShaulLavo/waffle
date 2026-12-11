@@ -1,9 +1,12 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { basename, resolve } from "node:path"
 import { test } from "node:test"
+import * as wasmFormat from "../packages/waffle/memory/wasm-format.ts"
 import { wasiBuildConfiguration, wasiSysrootCommand } from "./program-build-tools.ts"
+import { preparedFixture } from "./program-derivation-fixture.ts"
+import { wasmFunctionImports } from "./wasm-function-imports.ts"
 import {
   commandProcessImports,
   ENOSYS,
@@ -170,20 +173,33 @@ int main(void) {
       "-o",
       program,
     ])
-    const work = resolve(scratch, "work")
-    mkdirSync(work)
-    // The harness runs on Node's WASI, which Bun's test runner does not provide.
-    execFileSync("node", [
-      "--disable-warning=ExperimentalWarning",
-      harness,
-      "--cwd",
-      "/work",
-      "--dir",
-      `/work=${work}`,
-      "--",
-      program,
-    ])
-    assert.equal(readFileSync(resolve(work, "f"), "utf8"), "he!")
+    // Family packages ship prepared programs, whose interrupt checkpoints import
+    // runtime_proc.__waffle_fatal; the harness runs both forms.
+    const prepared = resolve(scratch, "fs-prepared.wasm")
+    const { bytes } = preparedFixture(readFileSync(program))
+    assert.ok(
+      wasmFunctionImports(bytes, wasmFormat).some(
+        (entry) => entry.module === RUNTIME_PROC && entry.name === wasmFormat.WASM_FATAL_IMPORT,
+      ),
+      "expected the prepared program to import the interrupt checkpoint",
+    )
+    writeFileSync(prepared, bytes)
+    for (const guest of [program, prepared]) {
+      const work = resolve(scratch, `work-${basename(guest, ".wasm")}`)
+      mkdirSync(work)
+      // The harness runs on Node's WASI, which Bun's test runner does not provide.
+      execFileSync("node", [
+        "--disable-warning=ExperimentalWarning",
+        harness,
+        "--cwd",
+        "/work",
+        "--dir",
+        `/work=${work}`,
+        "--",
+        guest,
+      ])
+      assert.equal(readFileSync(resolve(work, "f"), "utf8"), "he!", guest)
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
