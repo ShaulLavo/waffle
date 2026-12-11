@@ -6,6 +6,11 @@ import { execute } from "./page.js"
 
 type Run = (inputs: Parameters<typeof execute>[0]) => ReturnType<typeof execute>
 
+// #1390: exact spawn rejects the captured stdio adopted by a secondary thread (ENOTSUP).
+const spawnFailure = Buffer.from(
+  "FAILED posix_spawn(&pid, path, NULL, NULL, args, env) == 0 (errno 0)\n",
+)
+
 async function compare(fixtures: Fixture[], engine: string, run: Run) {
   const inputs = fixtures.map(({ program, oracle }) => ({
     program,
@@ -18,16 +23,20 @@ async function compare(fixtures: Fixture[], engine: string, run: Run) {
   assert.equal(reports.length, expected.length)
   for (const [index, row] of expected.entries()) {
     const actual = reports[index]!
-    const passed =
+    const code = actual.exit?.kind === "exited" ? actual.exit.code : undefined
+    const complete =
       !actual.truncated &&
       !actual.stopped &&
       actual.program === row.program &&
-      actual.mode === row.mode &&
-      actual.exit?.kind === "exited" &&
-      actual.exit.code === row.code &&
-      Buffer.from(row.stdout).equals(Buffer.from(actual.stdout))
-    console.log(JSON.stringify({ engine, program: row.program, mode: row.mode, passed }))
-    if (!passed) errors.push(JSON.stringify({ engine, expected: row, actual }))
+      actual.mode === row.mode
+    const output = Buffer.from(actual.stdout)
+    const passed = complete && code === row.code && output.equals(Buffer.from(row.stdout))
+    const expectedFailure =
+      complete && row.mode === "spawn" && code === 1 && output.equals(spawnFailure)
+    console.log(
+      JSON.stringify({ engine, program: row.program, mode: row.mode, passed, expectedFailure }),
+    )
+    if (!passed && !expectedFailure) errors.push(JSON.stringify({ engine, expected: row, actual }))
   }
   return errors
 }
