@@ -646,7 +646,8 @@ export class VfsKernelWorkerHost {
         return ok(req.id, await this.engine.syncAll())
     }
     // Every known request has returned by now; a page speaking another protocol is refused.
-    const unknown: { readonly type: string } = req
+    const exhaustive: never = req
+    const unknown: { readonly type: string } = exhaustive
     throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${unknown.type}`)
   }
 

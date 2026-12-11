@@ -22,6 +22,8 @@ import {
   type PosixBoundSocketPath,
   type PosixSocketKey,
 } from "./protocol.js"
+import { NodeKinds } from "../../core/node-kinds.js"
+import { OfdResourceKind } from "../kernel/ofd.js"
 
 const SOCKET_SCOPE_REQUESTS = [
   KernelRequestType.OPEN_DIR_HANDLE,
@@ -41,8 +43,6 @@ export type SocketScopeRequest = KernelRequestOf<(typeof SOCKET_SCOPE_REQUESTS)[
 
 /** The directory-handle, socket-scope and POSIX socket-path requests `SocketScopes` answers. */
 export const isSocketScopeRequest = kernelRequestGuard(SOCKET_SCOPE_REQUESTS)
-import { NodeKinds } from "../../core/node-kinds.js"
-import { OfdResourceKind } from "../kernel/ofd.js"
 
 interface RetainedDirEntry {
   /** Bound to the directory inode, so renames never redirect it. */
