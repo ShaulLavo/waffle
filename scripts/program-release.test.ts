@@ -16,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import {
   assertGuestsReached,
   auditPackedImports,
@@ -670,6 +670,31 @@ describe("refusals", () => {
     expect(() =>
       auditPackedImports(root, { name: "waffle-c", exports: "./src/missing.ts" }),
     ).toThrow(/not packed/);
+    // A package-private `#` import resolves through the package's imports map and is audited.
+    mkdirSync(resolve(root, "dist"), { recursive: true });
+    writeFileSync(
+      resolve(root, "src/index.ts"),
+      'import { prepared } from "#prepared/x";\nexport const y = prepared;\n',
+    );
+    const internal = {
+      name: "waffle-c",
+      exports: { ".": "./src/index.ts" },
+      imports: { "#prepared/*": "./dist/*-prepared.ts" },
+    };
+    expect(() => auditPackedImports(root, internal)).toThrow(/unpacked module: #prepared\/x/);
+    writeFileSync(resolve(root, "dist/x-prepared.ts"), 'import "left-pad";\nexport const prepared = 1;\n');
+    expect(() => auditPackedImports(root, internal)).toThrow(/x-prepared\.ts imports undeclared left-pad/);
+    writeFileSync(resolve(root, "dist/x-prepared.ts"), "export const prepared = 1;\n");
+    expect(auditPackedImports(root, internal).files.map((file) => relative(root, file)).toSorted()).toEqual([
+      "dist/x-prepared.ts",
+      "src/index.ts",
+    ]);
+    expect(() => auditPackedImports(root, { ...internal, imports: {} })).toThrow(
+      /#prepared\/x, which the package's imports map does not name/,
+    );
+    expect(() =>
+      auditPackedImports(root, { ...internal, imports: { "#prepared/*": "../*-prepared.ts" } }),
+    ).toThrow(/escapes the package/);
     const cycle = resolve(scratch, "cycle");
     for (const [directory, dependency] of [
       ["p", "waffle-q"],

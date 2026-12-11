@@ -150,13 +150,13 @@ test(
     const receipt: unknown = JSON.parse(read("dist/tar.sizes.json"));
     assert.ok(receipt && typeof receipt === "object");
     assert.ok(
-      "raw" in receipt && "stripped" in receipt && "brotli" in receipt && "gzip" in receipt,
+      "raw" in receipt && "final" in receipt && "brotli" in receipt && "gzip" in receipt,
     );
     assert.ok(receipt.raw && typeof receipt.raw === "object" && "sha256" in receipt.raw);
     assert.ok(
-      receipt.stripped && typeof receipt.stripped === "object" && "sha256" in receipt.stripped,
+      receipt.final && typeof receipt.final === "object" && "sha256" in receipt.final,
     );
-    assert.equal(sha256(bytes), receipt.stripped.sha256);
+    assert.equal(sha256(bytes), receipt.final.sha256);
     assert.ok("patchSha256" in receipt && receipt.patchSha256 === lock.patch.sha256);
     assert.ok(
       "libarchiveArchiveSha256" in receipt &&

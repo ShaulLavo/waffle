@@ -4,8 +4,17 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { stageProgram, stripWasmNames } from "./program-build-tools.ts";
-import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
-import { definitionNames, programSymbolsReference } from "./program-symbols.ts";
+import {
+  programBytesIdentity,
+  validateProgramDerivation,
+  type ProgramPreparation,
+  type ProgramStepOperation,
+} from "./program-derivation.ts";
+import {
+  definitionNames,
+  programFunctionLayout,
+  programSymbolsReference,
+} from "./program-symbols.ts";
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts";
 import {
   exportedFunctions,
@@ -459,4 +468,113 @@ test("the name reader keeps duplicates by definition index and rejects malformed
   ];
   for (const [description, bytes, pattern] of malformed)
     assert.throws(() => definitionNames(bytes), pattern, description);
+});
+
+// A step after stripping that appends one custom section, so its output differs from its input
+// while the function layout the symbols name stays the stripped program's.
+const testStepKind = "append-test-section";
+const testSectionName = Array.from(new TextEncoder().encode("test-step"));
+const testStep: ProgramPreparation = {
+  kind: testStepKind,
+  prepare(stripped) {
+    const payload = [testSectionName.length].concat(testSectionName);
+    const bytes = Uint8Array.from(Array.from(stripped).concat([0, payload.length], payload));
+    const operation: ProgramStepOperation = {
+      operation: testStepKind,
+      input: programBytesIdentity(stripped),
+      output: programBytesIdentity(bytes),
+    };
+    return { bytes, operation };
+  },
+  validate(_operation, finalBytes) {
+    return programFunctionLayout(finalBytes);
+  },
+  companion: {
+    suffix: "-step.txt",
+    render: (base, operation) => `${base} ${operation.output.sha256}\n`,
+  },
+};
+
+function steppedFixture(run: (directory: string, source: string, output: string) => void) {
+  symbolFixture((directory, source) => run(directory, source, resolve(directory, "echo.wasm")));
+}
+
+test("a derivation ends at the strip, or at exactly one step that the validator names", () => {
+  steppedFixture((directory, source, output) => {
+    const plain = stageProgram(source, resolve(directory, "plain.wasm"));
+    const plainBytes = readFileSync(resolve(directory, "plain.wasm"));
+    assert.equal(plain.operations.length, 2);
+    validateProgramDerivation(plain, plainBytes);
+    assert.throws(
+      () => validateProgramDerivation(plain, plainBytes, undefined, undefined, testStep),
+      /Expected optimize, strip, then append-test-section chain/,
+    );
+
+    const receipt = stageProgram(source, output, {}, undefined, { prepare: testStep });
+    const bytes = readFileSync(output);
+    const [optimized, strip, step] = receipt.operations;
+    assert.ok(optimized && strip && step);
+    assert.deepEqual(strip.output, plain.output, "the step runs on the stripped program");
+    assert.deepEqual(step.input, strip.output);
+    assert.deepEqual(step.output, receipt.output);
+    assert.notDeepEqual(receipt.output, plain.output);
+    validateProgramDerivation(receipt, bytes, undefined, undefined, testStep);
+    assert.equal(
+      readFileSync(resolve(directory, "echo-step.txt"), "utf8"),
+      `echo ${receipt.output.sha256}\n`,
+    );
+
+    const refused: readonly [string, unknown, ProgramPreparation | undefined, RegExp][] = [
+      ["a step without its validator", receipt, undefined, /Expected optimize then strip chain/],
+      [
+        "two steps",
+        { ...receipt, operations: [optimized, strip, step, step] },
+        testStep,
+        /append-test-section chain/,
+      ],
+      [
+        "another step kind",
+        { ...receipt, operations: [optimized, strip, { ...step, operation: "other" }] },
+        testStep,
+        /Expected a append-test-section operation/,
+      ],
+      [
+        "a step that does not start at the strip",
+        { ...receipt, operations: [optimized, strip, { ...step, input: optimized.output }] },
+        testStep,
+        /Strip\/append-test-section chain differs/,
+      ],
+      [
+        "a step that does not end at the final bytes",
+        { ...receipt, operations: [optimized, strip, { ...step, output: strip.output }] },
+        testStep,
+        /append-test-section\/final chain differs/,
+      ],
+      [
+        "a strip that ends at the final bytes with a step after it",
+        { ...receipt, operations: [optimized, { ...strip, output: receipt.output }, step] },
+        testStep,
+        /chain differs/,
+      ],
+    ];
+    for (const [description, value, preparation, pattern] of refused)
+      assert.throws(
+        () => validateProgramDerivation(value, bytes, undefined, undefined, preparation),
+        pattern,
+        description,
+      );
+  });
+});
+
+test("a stepped program's symbols name the stripped bytes", () => {
+  steppedFixture((_directory, source, output) => {
+    const receipt = stageProgram(source, output, {}, undefined, {
+      prepare: testStep,
+      emitSymbols: true,
+    });
+    const sidecar = readFileSync(symbolPaths(output)[0]!);
+    validateProgramDerivation(receipt, readFileSync(output), undefined, sidecar, testStep);
+    const parsed = JSON.parse(sidecar.toString());
+    assert.deepEqual(parsed.source, receipt.operations[1]?.output);
+  });
 });

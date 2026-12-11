@@ -37,6 +37,7 @@ import {
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import { wasiLibcNotices } from "../../../tools/program-notices.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 const root = resolve(import.meta.dirname, "..");
 export const repositoryRoot = resolve(root, "../..");
@@ -298,6 +299,7 @@ export function stagePythonArtifact(source: string, output: string, sdk?: string
     resolve(output, "python.wasm"),
     verification,
     resolve(source, "python-build.json"),
+    { prepare: wafflifyPreparation },
   );
   cpSync(resolve(source, "python-files"), tree, {
     recursive: true,

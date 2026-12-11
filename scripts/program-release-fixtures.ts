@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +16,12 @@ import { stageProgram } from "../tools/program-build-tools.ts";
 import { noticeFile, wasiLibcNotices } from "../tools/program-notices.ts";
 import { programBytesIdentity, transformationProvenance } from "../tools/program-derivation.ts";
 import { programSymbolsReference } from "../tools/program-symbols.ts";
+import { preparingStepInputs } from "../tools/program-source-archive.ts";
+import {
+  preparedReceiptOf,
+  preparedReference,
+  wafflifyPreparation,
+} from "../tools/program-wafflify.ts";
 import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts";
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts";
 import { buildNodeModules } from "../packages/waffle/build.ts";
@@ -56,7 +63,16 @@ const sharedRepoFiles = [
   "packages/waffle/tooling/host-interface.ts",
   "packages/waffle/LICENSE",
   "packages/waffle/LICENSES",
-];
+].concat(preparingRepoFiles());
+
+/** What the preparing step loads, derived from it as the source archive derives it. */
+function preparingRepoFiles(): string[] {
+  const inputs = preparingStepInputs((path) => {
+    const full = resolve(repository, path);
+    return existsSync(full) && statSync(full).isFile() ? readFileSync(full) : undefined;
+  });
+  return inputs.files.concat(inputs.workspace, inputs.members);
+}
 
 interface StagedStandInBytes {
   readonly wasm: Buffer;
@@ -87,7 +103,7 @@ function stagedStandIn(emitSymbols: boolean): StagedStandInBytes {
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(input, cappedWasiFixture);
     process.env.WAFFLE_NAMED_PROGRAMS_DIR = namedDir;
-    stageProgram(input, dest, {}, undefined, { emitSymbols });
+    stageProgram(input, dest, {}, undefined, { emitSymbols, prepare: wafflifyPreparation });
     const staged: StagedStandInBytes = {
       wasm: readFileSync(dest),
       gzip: readFileSync(`${dest}.gz`),
@@ -230,8 +246,10 @@ function writeArtifacts(packageRoot: string) {
   for (const file of files) {
     const path = resolve(packageRoot, file);
     mkdirSync(dirname(path), { recursive: true });
-    // Staging writes derivations, compressed companions and declared symbol sidecars beside their guests.
-    if (/-(?:program\.json|symbols\.json|symbols\.ts)$|\.wasm\.(?:gz|br)$/.test(file)) continue;
+    // Staging writes derivations, prepared receipts, compressed companions and declared symbol
+    // sidecars beside their guests.
+    if (/-(?:program\.json|prepared\.ts|symbols\.json|symbols\.ts)$|\.wasm\.(?:gz|br)$/.test(file))
+      continue;
     if (!file.endsWith(".wasm")) {
       writeFileSync(path, standInNotice(file));
       continue;
@@ -244,6 +262,10 @@ function writeArtifacts(packageRoot: string) {
     writeFileSync(`${path}.gz`, staged.gzip);
     writeFileSync(`${path}.br`, staged.brotli);
     writeFileSync(resolve(dir, `${base}-program.json`), staged.receipt);
+    writeFileSync(
+      resolve(dir, `${base}-prepared.ts`),
+      preparedReference(base, preparedReceiptOf(JSON.parse(staged.receipt.toString()))),
+    );
     if (staged.symbols !== undefined) {
       writeFileSync(resolve(dir, `${base}-symbols.json`), staged.symbols);
       writeFileSync(

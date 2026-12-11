@@ -38,6 +38,7 @@ import {
 import { pythonSource, regularFiles, sha256, verifyPythonSource } from "./python-source.ts";
 import { auditWaffleSource } from "./waffle-source.ts";
 import { cappedWasiFixture } from "./wasi-artifact-fixture.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 function wasmInteger(value: number): number[] {
   const bytes: number[] = [];
@@ -425,6 +426,8 @@ test("a validated artifact stages without building and rejects legacy or altered
     JSON.parse(readFileSync(resolve(staged, "python-program.json"), "utf8")),
     finalBytes,
     readFileSync(resolve(output, "python-build.json")),
+    undefined,
+    wafflifyPreparation,
   );
   for (const path of regularFiles(output).filter((name) => name !== "python.wasm"))
     assert.deepEqual(

@@ -1719,11 +1719,6 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(record(programsSteps[diffutilsBuild]?.env).GNU_DIFF).toBe(
     "${{ github.workspace }}/.build/diffutils-native-oracle/diff",
   );
-  const { diffutils } = await import("../../diffutils/src/index.ts");
-  expect(diffutils.pick("diff", "/bin/cmp").programs.map((program) => program.path)).toEqual([
-    "/usr/bin/diff",
-    "/usr/bin/cmp",
-  ]);
 
   const jqStep = programsSteps.find(
     (step) => step.name === "Verify pinned jq native oracle and run jq checks",

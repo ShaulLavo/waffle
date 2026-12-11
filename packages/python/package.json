@@ -24,6 +24,9 @@
     "./payload": "./src/python-payload.ts",
     "./install": "./src/install.ts"
   },
+  "imports": {
+    "#prepared/*": "./assets/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-python.ts",
     "stage:assets": "node scripts/stage-assets.ts",

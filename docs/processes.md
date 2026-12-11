@@ -60,7 +60,7 @@ Waffle supports Linux signal numbers 1 to 31 and 34 to 64, including job-control
 
 Because browsers cannot preempt a synchronous WebAssembly loop from outside the worker, Waffle solves interruption in two layers:
 
-1. **Binary interrupt rewriting.** For programs registered from Wasm source bytes (including everything in `@waffle-os/base` and opt-in packages), Waffle rewrites loops and call boundaries (including through standard Wasm SIMD instructions) to check a shared signal word. Sending `SIGINT` or `SIGKILL` stops CPU-bound code promptly.
+1. **Binary interrupt rewriting.** For programs registered from Wasm source bytes (including everything in `@waffle-os/base` and opt-in packages), Waffle rewrites loops and call boundaries (including through standard Wasm SIMD instructions) to check a shared signal word. Sending `SIGINT` or `SIGKILL` stops CPU-bound code promptly. Packaged programs ship prepared: their build adds the same checks with `wafflify process`, and the loader checks their [receipt](host-abi.md#prepared-programs) instead of rewriting them.
 2. **Two-step fenced kills.** `kill()` immediately sets the process outcome, revokes its descriptors, and fences filesystem operations. Waffle calls `Worker.terminate()` only after the filesystem worker confirms the guest holds no shared-memory lock. Precompiled modules registered with `cooperative: true` skip rewriting and must poll or block on host calls.
 
 ## Pipes and `AF_UNIX` stream sockets

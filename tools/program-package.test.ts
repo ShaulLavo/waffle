@@ -1,4 +1,5 @@
 import { stageProgram } from "./program-build-tools.ts";
+import { wafflifyPreparation } from "./program-wafflify.ts";
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -23,6 +24,9 @@ import {
   verifyProgramTarball,
 } from "./program-package.ts";
 
+// First-party staging: the program is prepared, and its receipt module ships beside it.
+const prepared = { prepare: wafflifyPreparation } as const;
+
 const companionEncoders = [
   [".gz", gzipSync],
   [".br", brotliCompressSync],
@@ -31,7 +35,7 @@ const companionEncoders = [
 function checkProgramCompanions(root: string) {
   const guest = resolve(root, "dist/program.wasm");
   const raw = readFileSync(guest);
-  assert.equal(admitProgramPackage(root).length, 6);
+  assert.equal(admitProgramPackage(root).length, 7);
   for (const [suffix, encode] of companionEncoders) {
     const path = `${guest}${suffix}`;
     const valid = readFileSync(path);
@@ -49,25 +53,26 @@ function checkProgramCompanions(root: string) {
       writeFileSync(path, bytes);
       assert.throws(() => admitProgramPackage(root), Error, `${suffix} ${description}`);
       writeFileSync(path, valid);
-      assert.equal(admitProgramPackage(root).length, 6);
+      assert.equal(admitProgramPackage(root).length, 7);
     }
   }
   const gzip = readFileSync(`${guest}.gz`);
   const brotli = readFileSync(`${guest}.br`);
   rmSync(`${guest}.gz`);
   const partial = admitProgramPackage(root);
-  assert.equal(partial.length, 5);
+  assert.equal(partial.length, 6);
   assert.equal(partial.includes("dist/program.wasm.gz"), false);
   rmSync(`${guest}.br`);
   assert.deepEqual(admitProgramPackage(root), [
     "dist/program.wasm",
     "dist/program-program.json",
+    "dist/program-prepared.ts",
     "dist/NOTICES.txt",
     "dist/payload.bin",
   ]);
   writeFileSync(`${guest}.gz`, gzip);
   writeFileSync(`${guest}.br`, brotli);
-  assert.equal(admitProgramPackage(root).length, 6);
+  assert.equal(admitProgramPackage(root).length, 7);
 }
 
 test("pack rejects absent guests and notices, and verifies actual archive closure", () => {
@@ -91,6 +96,7 @@ test("pack rejects absent guests and notices, and verifies actual archive closur
         files: [
           "dist/program.wasm",
           "dist/program-program.json",
+          "dist/program-prepared.ts",
           "dist/NOTICES.txt",
           "dist/payload.bin",
         ],
@@ -100,7 +106,7 @@ test("pack rejects absent guests and notices, and verifies actual archive closur
     mkdirSync(resolve(root, "dist"));
     const input = resolve(root, "input.wasm");
     writeFileSync(input, cappedWasiFixture);
-    stageProgram(input, resolve(root, "dist/program.wasm"));
+    stageProgram(input, resolve(root, "dist/program.wasm"), {}, undefined, prepared);
     assert.throws(() => packProgramPackage(root), /ENOENT/);
     writeFileSync(resolve(root, "dist/NOTICES.txt"), `fixture license\n${wasiLibcNotices()}`);
     writeFileSync(resolve(root, "dist/payload.bin"), new Uint8Array(1024 * 1024 + 1));
@@ -145,12 +151,17 @@ test("pack refuses a Wasm program whose notices lack wasi-libc, as diffutils onc
       files: ["dist"],
     }),
   );
-  const files = ["dist/diff.wasm", "dist/diff-program.json", "dist/THIRD_PARTY_NOTICES.txt"];
+  const files = [
+    "dist/diff.wasm",
+    "dist/diff-program.json",
+    "dist/diff-prepared.ts",
+    "dist/THIRD_PARTY_NOTICES.txt",
+  ];
   writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
   mkdirSync(resolve(root, "dist"));
   const input = resolve(root, "input.wasm");
   writeFileSync(input, cappedWasiFixture);
-  stageProgram(input, resolve(root, "dist/diff.wasm"));
+  stageProgram(input, resolve(root, "dist/diff.wasm"), {}, undefined, prepared);
   // The notice diffutils generated before it included wasi-libc: GNU's alone.
   const diffutils = resolve(import.meta.dirname, "../packages/diffutils");
   const lock = JSON.parse(readFileSync(resolve(diffutils, "sources.lock.json"), "utf8"));
@@ -259,7 +270,12 @@ test("Python packing binds its derivation to original producer and final interpr
   writeFileSync(
     resolve(root, "package-artifacts.json"),
     JSON.stringify({
-      files: ["assets/python.wasm", "assets/python-build.json", "assets/python-program.json"],
+      files: [
+        "assets/python.wasm",
+        "assets/python-build.json",
+        "assets/python-program.json",
+        "assets/python-prepared.ts",
+      ],
     }),
   );
   writeFileSync(resolve(assets, "python-build.json"), producer);
@@ -270,12 +286,13 @@ test("Python packing binds its derivation to original producer and final interpr
     resolve(assets, "python.wasm"),
     {},
     resolve(assets, "python-build.json"),
+    prepared,
   );
   const output = readFileSync(resolve(assets, "python.wasm"));
   const receipt = resolve(assets, "python-program.json");
   const writeReceipt = (value: unknown) => writeFileSync(receipt, JSON.stringify(value));
   writeReceipt(derivation);
-  assert.equal(admitProgramPackage(root).length, 5);
+  assert.equal(admitProgramPackage(root).length, 6);
   const invalid = [
     {},
     { ...derivation, operation: "unknown" },
@@ -299,7 +316,7 @@ test("Python packing binds its derivation to original producer and final interpr
   writeFileSync(resolve(assets, "python-build.json"), Buffer.concat([producer, Buffer.from(" ")]));
   assert.throws(() => admitProgramPackage(root), /Original producer receipt hash/);
   writeFileSync(resolve(assets, "python-build.json"), producer);
-  assert.equal(admitProgramPackage(root).length, 5);
+  assert.equal(admitProgramPackage(root).length, 6);
   assert.deepEqual(readFileSync(resolve(assets, "python-build.json")), producer);
 });
 
@@ -317,13 +334,41 @@ test("package artifact recipes declare a derivation for every Wasm asset", () =>
     for (const file of files) {
       assert.ok(typeof file === "string");
       if (!file.endsWith(".wasm")) continue;
-      const derivation = file.replace(/\.wasm$/, "-program.json");
-      assert.ok(
-        files.includes(derivation),
-        `${entry.name}: missing declared derivation ${derivation}`,
-      );
+      for (const suffix of ["-program.json", "-prepared.ts"]) {
+        const declared: string = file.replace(/\.wasm$/, suffix);
+        assert.ok(files.includes(declared), `${entry.name}: missing declared ${declared}`);
+      }
     }
   }
+});
+
+test("admission refuses a first-party program staged without preparation or its receipt module", (context) => {
+  const parent = resolve(import.meta.dirname, "../.build");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(resolve(parent, "unprepared-admission-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(resolve(root, "dist"));
+  const input = resolve(root, "input.wasm");
+  const output = resolve(root, "dist/program.wasm");
+  const reference = resolve(root, "dist/program-prepared.ts");
+  writeFileSync(input, cappedWasiFixture);
+  const files = ["dist/program.wasm", "dist/program-program.json", "dist/program-prepared.ts"];
+  writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
+  stageProgram(input, output, {}, undefined, prepared);
+  const module = readFileSync(reference, "utf8");
+  assert.deepEqual(admitProgramPackage(root), files.concat(["dist/program.wasm.gz", "dist/program.wasm.br"]));
+  writeFileSync(reference, module.replace(/"sha256": "[a-f0-9]{64}"/, `"sha256": "${"0".repeat(64)}"`));
+  assert.throws(() => admitProgramPackage(root), /Prepared receipt reference differs/);
+  writeFileSync(
+    resolve(root, "package-artifacts.json"),
+    JSON.stringify({ files: files.slice(0, 2) }),
+  );
+  assert.throws(() => admitProgramPackage(root), /Missing declared prepared receipt/);
+  writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
+  // Staged by the published tooling alone: optimize then strip, which a first-party family refuses.
+  stageProgram(input, output);
+  writeFileSync(reference, module);
+  assert.throws(() => admitProgramPackage(root), /Expected optimize, strip, then wafflify-process chain/);
 });
 
 test("declared companions are validated once and remain required", () => {
@@ -335,8 +380,13 @@ test("declared companions are validated once and remain required", () => {
     const input = resolve(root, "input.wasm");
     const output = resolve(root, "dist/program.wasm");
     writeFileSync(input, cappedWasiFixture);
-    stageProgram(input, output);
-    const files = ["dist/program.wasm", "dist/program-program.json", "dist/program.wasm.br"];
+    stageProgram(input, output, {}, undefined, prepared);
+    const files = [
+      "dist/program.wasm",
+      "dist/program-program.json",
+      "dist/program-prepared.ts",
+      "dist/program.wasm.br",
+    ];
     writeFileSync(resolve(root, "package-artifacts.json"), JSON.stringify({ files }));
     assert.deepEqual(admitProgramPackage(root), files.concat(["dist/program.wasm.gz"]));
     writeFileSync(`${output}.br`, brotliCompressSync(cappedWasiFixture));
@@ -363,9 +413,9 @@ test("a declared sidecar must ship, match its receipt and reference, and never s
   const sidecar = resolve(root, "dist/echo-symbols.json");
   const reference = resolve(root, "dist/echo-symbols.ts");
   writeFileSync(input, namedWasiFixture(["_start", "outer"]));
-  const declared = ["dist/echo.wasm", "dist/echo-program.json"];
+  const declared = ["dist/echo.wasm", "dist/echo-program.json", "dist/echo-prepared.ts"];
   const opted = declared.concat(["dist/echo-symbols.json", "dist/echo-symbols.ts"]);
-  const receipt = stageProgram(input, output, {}, undefined, { emitSymbols: true });
+  const receipt = stageProgram(input, output, {}, undefined, { emitSymbols: true, ...prepared });
   symbolPackage(root, opted);
   assert.deepEqual(
     admitProgramPackage(root),
@@ -418,7 +468,7 @@ test("a declared sidecar must ship, match its receipt and reference, and never s
   assert.throws(() => admitProgramPackage(root), /not declared: dist\/echo-symbols\.ts\.gz/);
   rmSync(`${reference}.gz`);
 
-  stageProgram(input, output);
+  stageProgram(input, output, {}, undefined, prepared);
   writeFileSync(sidecar, bytes);
   writeFileSync(reference, module);
   symbolPackage(root, opted);
@@ -452,7 +502,10 @@ test("a packed archive carries no symbol file that admission did not bind", (con
   mkdirSync(resolve(root, "extra"));
   const input = resolve(root, "input.wasm");
   writeFileSync(input, namedWasiFixture(["_start", "outer"]));
-  stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, { emitSymbols: true });
+  stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, {
+    emitSymbols: true,
+    ...prepared,
+  });
   writeFileSync(resolve(root, "dist/THIRD_PARTY_NOTICES.txt"), wasiLibcNotices());
   writeFileSync(
     resolve(root, "package.json"),
@@ -467,6 +520,7 @@ test("a packed archive carries no symbol file that admission did not bind", (con
   symbolPackage(root, [
     "dist/echo.wasm",
     "dist/echo-program.json",
+    "dist/echo-prepared.ts",
     "dist/echo-symbols.json",
     "dist/echo-symbols.ts",
   ]);
@@ -541,7 +595,7 @@ test("optional leaf staging leaves compression to the shared final-output helper
   for (const recipe of ["jq/scripts/build-jq.ts", "diffutils/scripts/build-diffutils.ts"]) {
     const source = readFileSync(new URL(`../packages/${recipe}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /brotliCompressSync|gzipSync/);
-    assert.equal(Array.from(source.matchAll(/stageProgram\(guest, destination(?:,|\))/g)).length, 1);
+    assert.equal(Array.from(source.matchAll(/stageProgram\(\s*guest,\s*destination,/g)).length, 1);
   }
 });
 for (const retiredName of ["fd_filestat_get_ext", "path_filestat_get_ext"] as const) {
@@ -577,10 +631,14 @@ test("admitProgramPackage with requireCompanions rejects missing .gz or .br and 
     mkdirSync(resolve(root, "dist"));
     const input = resolve(root, "input.wasm");
     writeFileSync(input, namedWasiFixture(["_start", "outer"]));
-    stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, { emitSymbols: true });
+    stageProgram(input, resolve(root, "dist/echo.wasm"), {}, undefined, {
+    emitSymbols: true,
+    ...prepared,
+  });
     const files = [
       "dist/echo.wasm",
       "dist/echo-program.json",
+      "dist/echo-prepared.ts",
       "dist/echo-symbols.json",
       "dist/echo-symbols.ts",
     ];

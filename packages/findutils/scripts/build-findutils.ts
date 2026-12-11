@@ -14,6 +14,7 @@ import {
   programLocaleCargoCommand,
 } from "../../../tools/program-locales/prepare.ts";
 import { verifyXargsSource } from "./xargs-source.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 export const packageRoot = resolve(import.meta.dirname, "..");
 export const workspaceRoot = resolve(packageRoot, "../..");
@@ -82,7 +83,13 @@ export function stageFindutils() {
       resolve(packageRoot, directory, `${name}.wasm`),
     );
     for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-    stageProgram(resolve(releaseDirectory, `${name}.wasm`), destinations, { commandCwd: "shared" });
+    stageProgram(
+      resolve(releaseDirectory, `${name}.wasm`),
+      destinations,
+      { commandCwd: "shared" },
+      undefined,
+      { prepare: wafflifyPreparation },
+    );
   }
 }
 

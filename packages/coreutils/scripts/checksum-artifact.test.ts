@@ -14,6 +14,7 @@ import {
   programOptimizationPolicy,
   programOptimizer,
 } from "../../../tools/program-optimize.ts";
+import { unchangedProcessOperation } from "../../../tools/program-derivation-fixture.ts";
 
 test("checksum readback refuses a caller-owned directory before reads or removal", () => {
   const root = mkdtempSync(resolve(tmpdir(), "checksum-readback-"));
@@ -69,6 +70,7 @@ function strippedProgramFixture(
             },
           },
           { operation: "strip-wasm-name-sections", input: original, output },
+          unchangedProcessOperation(final),
         ],
         output,
       }),

@@ -32,6 +32,7 @@ import {
 } from "../../../tools/wasi-command-startup-inventory.ts";
 import { packageRoot, releaseDirectory, workspaceRoot } from "../scripts/build-config.ts";
 import { coreutilsNames, symbolPrograms } from "../scripts/programs.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 const decoder = new TextDecoder();
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
@@ -104,7 +105,7 @@ function verifyPackedAssets(installedRoot: string, expectedRoot: string): void {
     const symbols = symbolPrograms.has(name)
       ? readFileSync(resolve(installedRoot, "dist", `${name}-symbols.json`))
       : undefined;
-    validateProgramDerivation(receipt, packedBytes, undefined, symbols);
+    validateProgramDerivation(receipt, packedBytes, undefined, symbols, wafflifyPreparation);
     assert.ok(
       gunzipSync(readFileSync(`${wasmPath}.gz`)).equals(packedBytes),
       `Packed ${name}.wasm.gz readback mismatch`,

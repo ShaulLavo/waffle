@@ -22,6 +22,7 @@ import {
   programLocaleCargoCommand,
 } from "../../../tools/program-locales/prepare.ts";
 import { verifySedSource } from "./sed-source.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 export type Execute = (
   command: string,
@@ -82,7 +83,9 @@ export function stageSed() {
     resolve(packageRoot, directory, "sed.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  stageProgram(guest, destinations, { commandCwd: "shared" });
+  stageProgram(guest, destinations, { commandCwd: "shared" }, undefined, {
+    prepare: wafflifyPreparation,
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

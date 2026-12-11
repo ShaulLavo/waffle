@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts";
+import { wafflifyCacheIdentity } from "../../../tools/program-wafflify.ts";
 import {
   effectiveBuildEnv,
   extractProgramsProducerRecipe,
@@ -51,7 +52,7 @@ export interface CoreutilsStagedKeyOptions {
 }
 
 const producerStepPattern =
-  /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i;
+  /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wafflify-cli|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i;
 
 const requiredProducerAnchors = [
   "setup-tools",
@@ -76,6 +77,7 @@ export const coreutilsStagedTrackedInputPaths = [
   ".github/actions/setup-tools",
   ".github/actions/rust-build-cache",
   ".github/actions/wasi-libc-cache",
+  ".github/actions/wafflify-cli",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/scripts/wasi-libc.json",
   "tools/tar-gz.ts",
@@ -87,6 +89,8 @@ export const coreutilsStagedTrackedInputPaths = [
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
+  "tools/program-wafflify.ts",
+  "tools/runtime-source.ts",
   "tools/program-package.ts",
   "tools/staged-cache-primitives.ts",
   "tools/staged-cache-snapshot.ts",
@@ -163,6 +167,7 @@ export function coreutilsStagedCacheKey(options: CoreutilsStagedKeyOptions = {})
     },
     workflowProducer: extractCoreutilsProducerRecipe(workflowText),
     toolchains: options.toolchains ?? measureLiveToolchains(root, env),
+    wafflify: wafflifyCacheIdentity(),
     effectiveEnv: effectiveBuildEnv(env),
     files: options.fileHashes ?? hashTrackedInputs(root, coreutilsStagedTrackedInputPaths, "Coreutils"),
   };

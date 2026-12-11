@@ -2,8 +2,10 @@
   "files": [
     "dist/find.wasm",
     "dist/find-program.json",
+    "dist/find-prepared.ts",
     "dist/xargs.wasm",
     "dist/xargs-program.json",
+    "dist/xargs-prepared.ts",
     "dist/THIRD_PARTY_NOTICES.txt"
   ]
 }

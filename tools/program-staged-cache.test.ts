@@ -30,6 +30,8 @@ import {
   restoreProgramSnapshot,
   verifyProgramSnapshot,
 } from "./program-staged-cache.ts";
+import { unchangedProcessOperation } from "./program-derivation-fixture.ts";
+import { preparedReceiptOf, preparedReference } from "./program-wafflify.ts";
 import { sha256, stagedProgramFamilies, type StagedProgramFamily } from "./staged-cache-snapshot.ts";
 
 // Minimal valid WebAssembly module without a name section (`\0asm\x01\0\0\0`).
@@ -76,6 +78,7 @@ function makeReceipt(rawBytes: Uint8Array, finalBytes: Uint8Array) {
         input: outputId,
         output: outputId,
       },
+      unchangedProcessOperation(finalBytes),
     ],
   };
 }
@@ -105,7 +108,15 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
       resolve(distDir, `${program.name}-program.json`),
       JSON.stringify(receipt, null, 2) + "\n",
     );
-    artifactFiles.push(`dist/${program.name}.wasm`, `dist/${program.name}-program.json`);
+    writeFileSync(
+      resolve(distDir, `${program.name}-prepared.ts`),
+      preparedReference(program.name, preparedReceiptOf(receipt)),
+    );
+    artifactFiles.push(
+      `dist/${program.name}.wasm`,
+      `dist/${program.name}-program.json`,
+      `dist/${program.name}-prepared.ts`,
+    );
   }
   if (family === "tar" || family === "awk" || family === "git-wasi") {
     const sizesName = family === "git-wasi" ? "git.sizes.json" : `${family}.sizes.json`;

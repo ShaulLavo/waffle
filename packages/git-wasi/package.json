@@ -26,6 +26,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-git-wasi.ts",
     "build:native": "node scripts/build-git-wasi.ts --native",

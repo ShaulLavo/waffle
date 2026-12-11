@@ -21,6 +21,8 @@ import {
   programBytesIdentity,
   transformationProvenance,
   validateProgramDerivation,
+  type ProgramPreparation,
+  type ProgramStepOperation,
 } from "./program-derivation.ts";
 import {
   programSymbols,
@@ -535,6 +537,8 @@ export interface StageProgramOptions {
   readonly optimizerExecutable?: string;
   /** Also publish `<name>-symbols.json` and its `<name>-symbols.ts` reference module. */
   readonly emitSymbols?: boolean;
+  /** A step after name stripping whose output is published instead of the stripped bytes. */
+  readonly prepare?: ProgramPreparation;
 }
 
 type BytesIdentity = ReturnType<typeof programBytesIdentity>;
@@ -586,10 +590,12 @@ export function stageProgram(
       { executable: options.optimizerExecutable },
     );
     const named = readFileSync(candidate);
-    const bytes = stripWasmNames(named);
-    const output = programBytesIdentity(bytes);
+    const stripped = stripWasmNames(named);
     // Names exist only in the candidate deleted below, so the sidecar is read here or never.
-    const symbols = options.emitSymbols ? programSymbols(named, bytes) : undefined;
+    const symbols = options.emitSymbols ? programSymbols(named, stripped) : undefined;
+    const step = options.prepare?.prepare(stripped);
+    const bytes = step?.bytes ?? stripped;
+    const output = programBytesIdentity(bytes);
     const receipt = {
       operation: "optimize-and-strip-program",
       transformer: transformationProvenance(),
@@ -599,7 +605,12 @@ export function stageProgram(
       input: optimization.input,
       operations: [
         optimization,
-        { operation: "strip-wasm-name-sections", input: optimization.output, output },
+        {
+          operation: "strip-wasm-name-sections",
+          input: optimization.output,
+          output: programBytesIdentity(stripped),
+        },
+        ...(step ? [step.operation] : []),
       ],
       output,
       ...symbolsReceipt(optimization.output, symbols),
@@ -609,8 +620,13 @@ export function stageProgram(
       bytes,
       producerReceipt === undefined ? undefined : readFileSync(producerReceipt),
       symbols,
+      options.prepare,
     );
-    const outputs = { ...compressedProgramOutputs(bytes), symbols };
+    const outputs = {
+      ...compressedProgramOutputs(bytes),
+      symbols,
+      companion: step && companionOutput(options.prepare, step.operation),
+    };
     const namedDirectory = process.env.WAFFLE_NAMED_PROGRAMS_DIR;
     if (namedDirectory) {
       const filename = `${basename(first, ".wasm")}-named.wasm`;
@@ -654,9 +670,35 @@ function publishSymbols(scratch: string, destination: string, symbols?: Uint8Arr
   renameSync(module, reference);
 }
 
+interface CompanionOutput {
+  readonly suffix: string;
+  readonly render: (base: string) => string;
+}
+
+function companionOutput(
+  preparation: ProgramPreparation | undefined,
+  operation: ProgramStepOperation,
+): CompanionOutput | undefined {
+  const companion = preparation?.companion;
+  if (!companion) return undefined;
+  return { suffix: companion.suffix, render: (base) => companion.render(base, operation) };
+}
+
+/** Writes the step's companion beside the program, named after it. */
+function publishCompanion(scratch: string, destination: string, companion?: CompanionOutput) {
+  if (!companion) return;
+  const base = basename(destination, ".wasm");
+  const staged = resolve(scratch, "program-companion");
+  writeFileSync(staged, companion.render(base));
+  renameSync(staged, resolve(dirname(destination), `${base}${companion.suffix}`));
+}
+
 function publishProgram(
   destination: string,
-  outputs: ReturnType<typeof compressedProgramOutputs> & { symbols?: Uint8Array },
+  outputs: ReturnType<typeof compressedProgramOutputs> & {
+    symbols?: Uint8Array;
+    companion?: CompanionOutput;
+  },
   receipt: unknown,
 ) {
   const scratch = mkdtempSync(resolve(dirname(destination), ".program-publish-"));
@@ -670,6 +712,7 @@ function publishProgram(
     writeFileSync(brotli, outputs.brotli);
     writeFileSync(metadata, JSON.stringify(receipt, null, 2) + "\n");
     publishSymbols(scratch, destination, outputs.symbols);
+    publishCompanion(scratch, destination, outputs.companion);
     renameSync(
       metadata,
       resolve(dirname(destination), `${basename(destination, ".wasm")}-program.json`),

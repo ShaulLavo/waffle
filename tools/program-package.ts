@@ -15,6 +15,12 @@ import { basename, dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts";
+import {
+  preparedModuleSuffix,
+  preparedReceiptOf,
+  preparedReference,
+  wafflifyPreparation,
+} from "./program-wafflify.ts";
 import { assertNoRetiredRuntimeFsImports, stripWasmNames } from "./program-build-tools.ts";
 import { programSymbolsReference } from "./program-symbols.ts";
 import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts";
@@ -169,6 +175,23 @@ function admitProgramSymbols(
   };
 }
 
+/** The package index imports each program's receipt from the generated module beside it, which
+ * must be exactly the receipt the validated derivation records. */
+function admitPreparedReference(
+  root: string,
+  files: readonly string[],
+  wasm: string,
+  derivation: Record<string, unknown>,
+) {
+  const reference = wasm.replace(/\.wasm$/, preparedModuleSuffix);
+  assert.ok(files.includes(reference), `Missing declared prepared receipt: ${reference}`);
+  assert.equal(
+    requiredFile(root, reference).toString(),
+    preparedReference(basename(wasm, ".wasm"), preparedReceiptOf(derivation)),
+    `Prepared receipt reference differs: ${reference}`,
+  );
+}
+
 /** Admission consumes prepared artifacts only; it never builds or fetches them. */
 export function admitProgramPackage(root: string, options: AdmitProgramOptions = {}): string[] {
   return admitProgram(root, options).files;
@@ -240,9 +263,10 @@ function admitProgram(
       name === "assets/python.wasm" ? requiredFile(root, "assets/python-build.json") : undefined;
     const receipt = record(JSON.parse(requiredFile(root, sidecar).toString()));
     const symbols = admitProgramSymbols(root, files, name, receipt, (symbolBytes) =>
-      validateProgramDerivation(receipt, bytes, producer, symbolBytes),
+      validateProgramDerivation(receipt, bytes, producer, symbolBytes, wafflifyPreparation),
     );
     for (const symbol of symbols.names.concat(symbols.companions)) boundSymbols.add(symbol);
+    admitPreparedReference(root, files, name, receipt);
     const discovered = admitProgramCompanions(root, name, bytes, requireCompanions).concat(
       symbols.companions,
     );

@@ -63,6 +63,13 @@ store. It still checks and records everything the rewrite path does:
 Any mismatch, a malformed receipt, or a receipt from another tool revision is `ENOEXEC`.
 Prepared bytes can't be prepared again, so a receipt from another revision names the rebuild.
 
+Registration copies the receipt and freezes the copy, so a page that changes its receipt object
+afterwards doesn't change what the loader checks. Registration only copies it: a receipt that
+isn't plain data, such as one holding a function, is a `TypeError` when the program is
+registered, while a receipt with a wrong shape is `ENOEXEC` when the program loads. This keeps
+the load path the one place that reads a receipt, at the cost of reporting a malformed receipt
+on first exec rather than at registration.
+
 A receipt pins the bytes, the way a subresource integrity hash does, but it does not prove they
 are the tool's output: that is the page's claim. The import check shows the instrumentation
 imports are there, not that the checkpoints are. A prepared module stays interruptible, so the

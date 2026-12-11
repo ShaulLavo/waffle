@@ -2,6 +2,7 @@
   "files": [
     "dist/git.wasm",
     "dist/git-program.json",
+    "dist/git-prepared.ts",
     "dist/git.wasm.gz",
     "dist/git.wasm.br",
     "dist/git.sizes.json",

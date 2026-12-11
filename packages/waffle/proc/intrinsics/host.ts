@@ -105,7 +105,7 @@ export function stringSlice(value: string, start: number, end: number): string {
 }
 export function encodeUtf8Prefix(text: string, capacity: number): Uint8Array {
   const bytes = new Uint8ArrayConstructor(capacity);
-  const result = apply(utf8EncodeInto, utf8Encoder, [text, bytes]) as TextEncoderEncodeIntoResult;
+  const result = apply(utf8EncodeInto, utf8Encoder, [text, bytes]) as ReturnType<TextEncoder["encodeInto"]>;
   return new Uint8ArrayConstructor(typedArrayBuffer(bytes), 0, result.written);
 }
 export function decodeUtf8(bytes: Uint8Array): string {

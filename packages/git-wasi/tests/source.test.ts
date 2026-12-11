@@ -114,8 +114,8 @@ test(
     const bytes = readFileSync(wasmPath);
     const receipt = JSON.parse(readPkg("dist/git.sizes.json")) as Record<string, unknown>;
     const raw = receipt.raw as { sha256: string; bytes: number };
-    const stripped = receipt.stripped as { sha256: string; bytes: number };
-    assert.equal(sha256Hex(bytes), stripped.sha256);
+    const final = receipt.final as { sha256: string; bytes: number };
+    assert.equal(sha256Hex(bytes), final.sha256);
     assert.equal(receipt.gitCommit, lock.upstream.git.commit);
     assert.deepEqual(receipt.patches, []);
     const derivation = JSON.parse(readPkg("dist/git-program.json")) as {

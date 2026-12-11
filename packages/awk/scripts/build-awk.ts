@@ -14,6 +14,7 @@ import {
 import { familyRecipe, packageRoot, releaseDirectory, scratchRoot } from "./build-config.ts";
 import { generateNotices } from "./notices.ts";
 import { sourceLock } from "./source-lock.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 const files = [
   "awkgram.tab.c",
@@ -131,9 +132,15 @@ function stage(guest: string): void {
   mkdirSync(directory, { recursive: true });
   const output = resolve(directory, "awk.wasm");
   const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
-  const derivation = stageProgram(guest, output, { sdk: config.sdk, commandCwd: "shared" });
+  const derivation = stageProgram(
+    guest,
+    output,
+    { sdk: config.sdk, commandCwd: "shared" },
+    undefined,
+    { prepare: wafflifyPreparation },
+  );
   const raw = readFileSync(guest);
-  const stripped = readFileSync(output);
+  const final = readFileSync(output);
   const compressed = readFileSync(`${output}.br`);
   const gzip = readFileSync(`${output}.gz`);
   const receipt = {
@@ -145,7 +152,7 @@ function stage(guest: string): void {
     libcSha256: sha256(readFileSync(resolve(config.sysroot, "lib/wasm32-wasip1/libc.a"))),
     libsetjmpSha256: sha256(readFileSync(resolve(config.sysroot, "lib/wasm32-wasip1/libsetjmp.a"))),
     raw: { bytes: raw.length, sha256: sha256(raw) },
-    stripped: { bytes: stripped.length, sha256: sha256(stripped) },
+    final: { bytes: final.length, sha256: sha256(final) },
     brotli: { bytes: compressed.length, sha256: sha256(compressed) },
     gzip: { bytes: gzip.length, sha256: sha256(gzip) },
     operation: derivation.operation,

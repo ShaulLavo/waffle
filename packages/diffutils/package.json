@@ -28,6 +28,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-diffutils.ts",
     "test": "node scripts/test-diffutils.ts",

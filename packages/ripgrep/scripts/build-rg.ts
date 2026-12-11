@@ -17,6 +17,7 @@ import {
 import { familyRecipe, packageRoot, releaseDirectory, targetDirectory } from "./build-config.ts";
 import { ripgrepNotices } from "./rg-notices.ts";
 import { patchRipgrepSource } from "./rg-source.ts";
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
 
 const revision = "6892bc2b7efe5909cbbeec8f757ed2c4c76b1d30";
 const archiveSha256 = "bc5a3bc1c3d58a192a3c4731c6f2aa159e74b007ce6200d7f6ef05d8fb4e000e";
@@ -124,7 +125,9 @@ export async function stageRipgrep() {
     resolve(packageRoot, directory, "rg.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  stageProgram(guest, destinations, { commandCwd: "shared" });
+  stageProgram(guest, destinations, { commandCwd: "shared" }, undefined, {
+    prepare: wafflifyPreparation,
+  });
   await writeRipgrepNotices();
 }
 
