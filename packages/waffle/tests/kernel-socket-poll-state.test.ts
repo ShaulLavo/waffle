@@ -30,7 +30,7 @@ async function withSocketTable(run: (table: KernelSocketTable) => Promise<void> 
 
 function stream(table: KernelSocketTable): KernelSocketEndpoint {
   const endpoint = table.createSocket(NetDomain.INET4, NetType.STREAM, 0)
-  if (typeof endpoint === "number") throw new Error(`socket failed: ${endpoint}`)
+  if (!(endpoint instanceof KernelSocketEndpoint)) throw new Error(`socket: ${endpoint.error}`)
   return endpoint
 }
 
@@ -85,7 +85,7 @@ test("a Unix stream peer's close shuts both directions, where its write shutdown
   await withSocketTable((table) => {
     const pair = (): readonly [KernelSocketEndpoint, KernelSocketEndpoint] => {
       const created = table.createSocketPair(NetDomain.UNIX, NetType.STREAM, 0)
-      if (typeof created === "number") throw new Error(`socketpair failed: ${created}`)
+      if ("error" in created) throw new Error(`socketpair: ${created.error}`)
       return created
     }
     const [writer, reader] = pair()
@@ -103,7 +103,7 @@ test("a Unix stream peer's close shuts both directions, where its write shutdown
 test("a reset shuts both directions with ECONNRESET pending until SO_ERROR is read", async () => {
   await withSocketTable((table) => {
     const { client } = connectedPair(table)
-    client.createLoopbackSink().reset()
+    client.createLoopbackSink().reset?.()
     expect(state(client)).toBe(POLLIN | POLLOUT | POLLERR | POLLHUP)
     expect(client.takeSoError()).toBe(ECONNRESET)
     expect(state(client)).toBe(POLLIN | POLLOUT | POLLHUP)
