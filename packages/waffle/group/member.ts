@@ -82,7 +82,7 @@ export interface GroupMemberHooks {
 }
 
 /** The runtime_shm import namespace a member image links against. */
-export interface GroupImports {
+interface GroupImports {
   group_grow(pages: number): number
   shm_create(len: number, align: number, out: number): number
   shm_attach(handle: number, out: number): number
