@@ -3,7 +3,7 @@
 Each entry identifies an active workaround, the environments that needed it, and the evidence
 required to remove it. Versions identify recorded runs. Unmeasured environments have unknown
 scope. Linux Playwright WebKit, shipped macOS Safari, iOS Simulator Safari, and physical iPhone
-results are separate. [Tracking issue](https://github.com/ShaulLavo/waffle/issues/303).
+results are separate. [Tracking issue](https://github.com/waffle-computer/kernel/issues/303).
 
 **Reproduced** means a recorded run observed the behavior. A browser defect requires an isolated
 control. **Suspected** marks a proposed explanation awaiting proof. **Reported** means an upstream
@@ -25,7 +25,7 @@ while the underlying behavior persists.
   Chromium 156 and Firefox 157. The Linux distribution and exact versions for those two controls
   are unknown. Scope on macOS Safari, iOS Simulator Safari, and physical iPhone is unknown.
   [Reproduction and engine revision](browser-runtime.md#serial-guest-watch-notification-stall),
-  [relay fix](https://github.com/ShaulLavo/waffle/pull/375), and
+  [relay fix](https://github.com/waffle-computer/kernel/pull/375), and
   [handoff runner](../packages/waffle/tests/notification-race-browser-runner.ts).
 - **Cost.** Up to three reusable blocking wait Workers per guest, started only once the guest
   parks in a notification wait and waiting only while it stays parked. A guest that never
@@ -219,7 +219,7 @@ while the underlying behavior persists.
   versus growable shared-buffer measurements, resident memory, and a physical iPhone result
   for the filesystem change are unknown. The durable internal results are under
   `/work/reports/goals/iphone-memory-ceiling/` in `probes/RESULT.md` and
-  `runtime-audit/RESULT.md`. [Waffle change and test evidence](https://github.com/ShaulLavo/waffle/pull/461)
+  `runtime-audit/RESULT.md`. [Waffle change and test evidence](https://github.com/waffle-computer/kernel/pull/461)
   and [empty-tree and blocked-guest controls](../packages/waffle/tests/filesystem-lazy-backing.test.ts).
 - **Cost.** A Worker missing a new segment uses the owner request path until it receives the
   attachment. A synchronously blocked Worker can continue on that path.
@@ -237,9 +237,9 @@ while the underlying behavior persists.
 - **Evidence.** Compatibility behavior. Bun Worker controls grow real shared Wasm memory
   from another agent and compare fixed views with kept growable ones. The unshared
   `grow(0)` control proves detachment at unchanged length. It covers a different case
-  from the [receiving-worker hypothesis in issue 306](https://github.com/ShaulLavo/waffle/issues/306).
+  from the [receiving-worker hypothesis in issue 306](https://github.com/waffle-computer/kernel/issues/306).
   The browser versions and OS that lacked conversion or threw are unknown, as is the scope
-  of that hypothesis in Waffle. [Kept-view change and results](https://github.com/ShaulLavo/waffle/pull/528),
+  of that hypothesis in Waffle. [Kept-view change and results](https://github.com/waffle-computer/kernel/pull/528),
   [view tests](../packages/waffle/tests/memory-views.test.ts), and
   [other-agent growth control](../packages/waffle/tests/fixtures/stable-memory-reader.ts).
 - **Cost.** A buffer getter for each fixed read. The cached byte view and DataView also check
@@ -259,14 +259,14 @@ while the underlying behavior persists.
   the provisional page being cancelled before the document request was reported.
   The routed control passed 2,500 navigations.
   Reported as WebKit 325840 with a proposed upstream fix. Actual macOS and iOS Safari scope
-  is unknown. [Waffle results](https://github.com/ShaulLavo/waffle/pull/374),
+  is unknown. [Waffle results](https://github.com/waffle-computer/kernel/pull/374),
   [WebKit report](https://bugs.webkit.org/show_bug.cgi?id=325840), and
   [upstream patch](https://github.com/WebKit/WebKit/pull/75569).
 - **Route follow-up.** PR 572 replaced a predicate that made Playwright intercept every
   request. Two hosted bootstrap controls failed while an arrival reply coincided with
   route removal. The exact Playwright failure mechanism remains suspected. The unchanged
   control failed to reproduce it in 275 local runs. The exact-URL route is the Waffle
-  correction. [Route change](https://github.com/ShaulLavo/waffle/pull/572) and
+  correction. [Route change](https://github.com/waffle-computer/kernel/pull/572) and
   [serial CI evidence](ci-flakes.md#webkit-drops-in-the-browser-serial-job-2026-11-11-to-2026-11-21).
 - **Cost.** One intercepted document request. Playwright temporarily disables HTTP caching
   while the route is installed.
@@ -278,9 +278,9 @@ while the underlying behavior persists.
 
 ## Reservation and thread qualification
 
-[Named workload qualification (#284)](https://github.com/ShaulLavo/waffle/issues/284) owns broader
+[Named workload qualification (#284)](https://github.com/waffle-computer/kernel/issues/284) owns broader
 workload and device measurements. See the [thread runner](../docs/threads-runtime-runner.md)
 and [reservation measurements](reservation-defaults-later.md) for the respective scope.
-[Waffle PR 272](https://github.com/ShaulLavo/waffle/pull/272) is closed as superseded.
+[Waffle PR 272](https://github.com/waffle-computer/kernel/pull/272) is closed as superseded.
 Omitted `sharedMemory` still selects the unbounded default on every engine, with no browser
 classification or startup probe.

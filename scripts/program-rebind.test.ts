@@ -1,5 +1,5 @@
 import runtimeManifest from "../packages/waffle/package.json" with { type: "json" }
-import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -32,11 +32,13 @@ import { wasiLibcNotices } from "../tools/program-notices.ts"
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
+  ensurePinnedUpstreamPayloads,
   formatSourceSums,
   wasmBuildToolsAt,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   type CorrespondingSourceManifest,
+  type UpstreamPayloadInput,
 } from "../tools/program-source-archive.ts"
 
 const mitFixtureLicense =
@@ -56,6 +58,39 @@ const sourceRuntimeUrl =
   "https://github.com/waffle-computer/kernel/releases/download/waffle-v0.0.105/waffle-os-runtime-0.0.105.tgz"
 const targetRuntimeUrl = runtimeReleaseUrl("0.0.106")
 let scratch = ""
+let wasmUpstreamPayloads: readonly UpstreamPayloadInput[] = []
+
+/**
+ * A fixture package that ships Wasm carries the pinned wasi-libc source and sysroot in its
+ * corresponding-source archive. Resolve them once from the real pin: verified cache hits, or a
+ * hash-checked download on an empty cache.
+ */
+async function pinnedWasmUpstreamPayloads(): Promise<UpstreamPayloadInput[]> {
+  const root = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-upstream-"))
+  try {
+    const pin = "packages/waffle/scripts/wasi-libc.json"
+    mkdirSync(resolve(root, dirname(pin)), { recursive: true })
+    cpSync(resolve(repository, pin), resolve(root, pin))
+    mkdirSync(resolve(root, "packages/child"), { recursive: true })
+    writeFileSync(
+      resolve(root, "packages/child/package-artifacts.json"),
+      JSON.stringify({ files: ["dist/tool.wasm"] }) + "\n",
+    )
+    git(root, ["init", "-q"])
+    commit(root, "wasm upstream payloads")
+    return await ensurePinnedUpstreamPayloads(
+      root,
+      git(root, ["rev-parse", "HEAD"]),
+      "packages/child",
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+beforeAll(async () => {
+  wasmUpstreamPayloads = await pinnedWasmUpstreamPayloads()
+}, 300_000)
 
 function sha256(path: string) {
   return createHash("sha256").update(readFileSync(path)).digest("hex")
@@ -335,6 +370,7 @@ function createFixture(
       artifacts: item.artifacts,
       destinationDir: schema === 3 ? assets : sourceProofDir,
       assetBase: sourceAssetBase,
+      upstreamPayloads: item.artifacts.length > 0 ? wasmUpstreamPayloads : [],
     })
     proofPackages[item.name] = { spdx, correspondingSource }
     orderedSources.push(correspondingSource)

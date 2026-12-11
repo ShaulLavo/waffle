@@ -5,7 +5,7 @@ import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vf
 import { ProcessABI } from "../proc/abi.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
-import { checkedProcessCwd, type SpawnRequest } from "../proc/types.js"
+import { checkedProcessCwd, ProcessErrno, type SpawnRequest } from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { createOwnerHarness } from "./owner-harness.js"
@@ -19,6 +19,7 @@ import {
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { SignalClaim } from "../proc/signals.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { ownedSupervisor } from "./support/owned-supervisor.js"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -59,7 +60,7 @@ function fixture(cwd = "/tmp/spec") {
 function request(cwd: string): SpawnRequest {
   return { executable: "fixture", argv: [], env: { PWD: "/different" }, cwd, job: 0, fds: [] }
 }
-test("cwd reports exact UTF-8 root/child snapshots without reading PWD", () => {
+test("cwd reports the exact UTF-8 root snapshot without reading PWD", () => {
   const f = fixture("/tmp/日本/🧇//./spec")
   const expected = encoder.encode(f.options.cwd)
   f.options.cwd = "/changed"
@@ -71,11 +72,6 @@ test("cwd reports exact UTF-8 root/child snapshots without reading PWD", () => {
   expect(root.imports.cwd!(16, expected.length)).toBe(expected.length)
   expect(bytes.slice(16, 16 + expected.length)).toEqual(expected)
   expect(bytes[16 + expected.length]).toBe(0xa5)
-  const spec = request("/child/cwd")
-  const child = f.supervisor.reserveSpawn(f.pid, spec)
-  spec.cwd = "/mutated"
-  expect(f.abi(child).imports.cwd!(128, 32)).toBe(10)
-  expect(new TextDecoder().decode(bytes.slice(128, 138))).toBe("/child/cwd")
   expect(f.supervisor.cwd(f.pid)).toBe("/tmp/日本/🧇//./spec")
 })
 test("cwd validates the whole output span on query, short-buffer and write paths", () => {
@@ -108,13 +104,20 @@ test("cwd acquires current memory after growth and rechecks caller liveness befo
   expect(query(0, 0)).toBe(-71)
 })
 for (const cwd of ["", "relative", "/bad\0path", "/bad\ud800", "/bad\udc00", null])
-  test(`invalid process cwd is rejected before root/child admission: ${JSON.stringify(cwd)}`, () => {
+  test(`invalid process cwd is rejected before root/child admission: ${JSON.stringify(cwd)}`, async () => {
     expect(() => checkedProcessCwd(cwd)).toThrow()
     if (typeof cwd !== "string") return
     const f = fixture()
     expect(() => f.supervisor.createRoot({ cwd })).toThrow()
-    expect(() => f.supervisor.reserveSpawn(f.pid, request(cwd))).toThrow()
     expect(() => createWorkerProcessTransport({ cwd })).toThrow()
+    const registry = new ExecutableRegistry()
+    registry.register("fixture", { module, adapter: "fixture" })
+    const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+    cleanups.push(() => owned.dispose())
+    await expect(owned.publish(request(cwd))).rejects.toMatchObject({ errno: ProcessErrno.INVAL })
+    expect(Array.from(owned.supervisor.table.values(), (record) => record.pid)).toEqual([
+      owned.root,
+    ])
   })
 test("root cwd defaults explicitly to /", () => {
   const f = fixture()
@@ -166,6 +169,9 @@ test("shared worker root and spawned child retain their own cwd through broker a
   })
   expect(child.cwd(pid)).toBe("/worker/child")
   expect(f.supervisor.cwd(pid)).toBe("/worker/child")
+  // The page's own service answers the child's cwd from the admitted record, not from PWD.
+  expect(f.abi(pid).imports.cwd!(128, 32)).toBe(13)
+  expect(new TextDecoder().decode(new Uint8Array(f.memory.buffer, 128, 13))).toBe("/worker/child")
   const childABI = new ProcessABI({
     processIdentity: child.processIdentity,
     memory: f.memory,

@@ -557,20 +557,14 @@ export class BrowserProcessBroker {
           if (transport && !this.images.acknowledged(event.pid))
             this.options.filesystem.revoke(filesystemIdentity(transport))
           void (async () => {
-            try {
-              this.controllers.get(event.pid)?.exited?.(event)
-            } finally {
-              // Notification failures cannot skip failed-start cleanup. Report them only
-              // after the same fenced physical stop used by successful notifications.
-              const stopping = this.images.stopFor(event.pid)
-              if (stopping) await stopping
-              else {
-                await this.launches.pendingLaunches.get(event.pid)?.settled
-                if (!this.launches.isActive(event.pid)) await this.controllers.stop(event.pid)
-              }
-              this.observationOwners.get(event.pid)?.close()
-              this.retireRoots()
+            const stopping = this.images.stopFor(event.pid)
+            if (stopping) await stopping
+            else {
+              await this.launches.pendingLaunches.get(event.pid)?.settled
+              if (!this.launches.isActive(event.pid)) await this.controllers.stop(event.pid)
             }
+            this.observationOwners.get(event.pid)?.close()
+            this.retireRoots()
           })().catch((error) => this.report(error))
         })
         supervisor.onProcessQuiescent((event) => {

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShaulLavo/waffle/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/ShaulLavo/waffle/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/waffle-computer/kernel/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/waffle-computer/kernel/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://www.npmjs.com/package/@waffle-os/runtime"><img alt="npm version" src="https://img.shields.io/npm/v/@waffle-os/runtime"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>

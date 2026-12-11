@@ -246,9 +246,9 @@ toolingTest(
       join(otherFilesystem ?? f.scratch, "waffle-libc-cross-scratch-"),
     )
     const crossOutput = join(f.root, "cross-sysroot")
-    if (otherFilesystem !== undefined)
-      expect(statSync(crossScratch).dev).not.toBe(statSync(f.root).dev)
     try {
+      if (otherFilesystem !== undefined)
+        expect(statSync(crossScratch).dev).not.toBe(statSync(f.root).dev)
       const tarEntries = wasiSysrootOutputs()
         .map((rel) => ({
           path: `sysroot/${rel}`,

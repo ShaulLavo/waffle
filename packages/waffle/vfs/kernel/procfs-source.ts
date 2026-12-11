@@ -1,4 +1,5 @@
-import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js"
+import type { ProcfsHooks } from "../procfs.js"
+import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
 import type { FsContext, FsContextTable } from "./process-table.js"
 import { NO_TASK } from "./task-binding.js"
@@ -14,6 +15,8 @@ export interface ProcIdentity {
   readonly comm: Uint8Array
   readonly uid: number
   readonly gid: number
+  /** The process's start time, in kernel-clock milliseconds since boot. */
+  readonly started: number
 }
 
 /** Where a row's files come from: a live context, a kept identity, or neither. */
@@ -125,6 +128,7 @@ export class ProcfsSource implements ProcfsHooks {
       gid: identity?.gid ?? 0,
       image: BigInt(view.version),
       comm: identity?.comm ?? EMPTY_BYTES,
+      started: identity?.started ?? 0,
       cmdline: image?.cmdline ?? EMPTY_BYTES,
       ...(image?.exePath ? { exePath: image.exePath } : {}),
       // A borrowed view names its parent's program, never its parent's descriptors.
@@ -142,7 +146,8 @@ export class ProcfsSource implements ProcfsHooks {
    * What `row` shows: its own context, live or kept past its exit. A row with no record of its
    * own yet shows its parent's, as a Linux child shows its parent's image between `clone` and
    * `execve`: a spawned child before the page attaches its lane, a fork child that exits without
-   * exec. The parent word is written once, at publication, so it names the spawner. With no live
+   * exec. Unlike Linux, that view's start time is its parent's too, until the child's own record
+   * is published. The parent word is written once, at publication, so it names the spawner. With no live
    * parent, such as a root before the owner binds its context, the row is not shown yet.
    */
   private viewOf(
@@ -192,5 +197,10 @@ export class ProcfsSource implements ProcfsHooks {
 }
 
 function identityOf(proc: Readonly<FsContext>): ProcIdentity {
-  return { comm: proc.image?.comm ?? EMPTY_BYTES, uid: proc.caller.uid, gid: proc.caller.gid }
+  return {
+    comm: proc.image?.comm ?? EMPTY_BYTES,
+    uid: proc.caller.uid,
+    gid: proc.caller.gid,
+    started: proc.started,
+  }
 }

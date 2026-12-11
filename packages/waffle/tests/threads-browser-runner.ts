@@ -83,7 +83,6 @@ export async function runThreadBrowsers(
   await runIsolatedPages({
     label: "threads-low-level",
     scratchRoot,
-    scratchPrefix: "wthread-",
     port,
     sources: threadBrowserSources,
     names,

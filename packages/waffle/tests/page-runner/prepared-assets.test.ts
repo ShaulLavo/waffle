@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runPageSuite, type SuiteAdapter } from "@waffle-os/runtime/testing/page-runner"
 import { controlAssets } from "./consumer-controls.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 async function fixture(run: (root: string) => Promise<void>): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prepared-"))
+  const root = await mkdtemp(scratchTemplate("prepared-", { layout: RUNNER_TMPDIR_LAYOUT }))
   try {
     await run(root)
   } finally {

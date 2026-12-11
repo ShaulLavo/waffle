@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm, stat } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   runPageSuite,
@@ -8,6 +7,7 @@ import {
   type FixtureRoute,
 } from "@waffle-os/runtime/testing/page-runner"
 import { FakeDriver } from "./fake-driver.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const id = "fixture"
 function adapter(routes: readonly FixtureRoute[], close = async () => {}): SuiteAdapter<object> {
@@ -21,7 +21,7 @@ function adapter(routes: readonly FixtureRoute[], close = async () => {}): Suite
   }
 }
 async function withRoot(run: (root: string) => Promise<void>) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "fixture-"))
+  const root = await mkdtemp(scratchTemplate("fixture-", { layout: RUNNER_TMPDIR_LAYOUT }))
   try {
     await run(root)
   } finally {

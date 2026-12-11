@@ -18,11 +18,11 @@ Automatic Apple-mobile defaults are not required target behavior. Keep the curre
 contract: omitting `sharedMemory` selects the unbounded default on every browser, without
 reading the user agent. Explicit application declarations remain available.
 
-[PR 272](https://github.com/ShaulLavo/waffle/pull/272) is closed as superseded. Its branch
+[PR 272](https://github.com/waffle-computer/kernel/pull/272) is closed as superseded. Its branch
 `t3/ios-memory-budget` and head `1600eb044c388a2fb9e9df14252c6a58988b392e` are preserved.
 Automatic Apple-mobile defaults were not shipped. Accounting and admission landed separately
-in [PR 339](https://github.com/ShaulLavo/waffle/pull/339), and Runtime thread work landed in
-[PR 340](https://github.com/ShaulLavo/waffle/pull/340).
+in [PR 339](https://github.com/waffle-computer/kernel/pull/339), and Runtime thread work landed in
+[PR 340](https://github.com/waffle-computer/kernel/pull/340).
 
 There is no demonstrated failure caused by omitted `sharedMemory` reserving too much.
 The conditional Nuxt iOS runs consume Waffle 0.0.110, not PR 272 or current main, and do not
@@ -48,7 +48,7 @@ stable duplicate-bundle ownership guard last.
 
 ### A filesystem disposal whose kernel never answers
 
-Status: **Merged in [#1002](https://github.com/ShaulLavo/waffle/pull/1002)**: disposal first ends
+Status: **Merged in [#1002](https://github.com/waffle-computer/kernel/pull/1002)**: disposal first ends
 the kernel's lock waits, watch reads and undecided takeover consent, interrupts parked guest waits at shutdown, then stops a kernel that answers nothing for
 `filesystem.shutdownTimeoutMs` (default 10 s) while a request waits on it. Found in review of #990 (2026-12-05).
 
@@ -64,7 +64,7 @@ the kernel's own takeover and shutdown deadlines.
 
 ### Disposal after a startup aborted by its ownership signal
 
-Status: **Merged in [#1004](https://github.com/ShaulLavo/waffle/pull/1004)**: `drainForDisposal`
+Status: **Merged in [#1004](https://github.com/waffle-computer/kernel/pull/1004)**: `drainForDisposal`
 returns once the filesystem's own disposal began. Found in review of #990 (2026-12-05).
 
 A `workspaceOwnership.signal` that is already aborted stops the filesystem's Workers and frees the
@@ -75,7 +75,7 @@ on `main`.
 
 ### Readiness of a memory startup its ownership signal abandoned
 
-Status: **Merged in [#1006](https://github.com/ShaulLavo/waffle/pull/1006)**: when the signal
+Status: **Merged in [#1006](https://github.com/waffle-computer/kernel/pull/1006)**: when the signal
 abandons an opening startup, `ready()` rejects with its reason as given, and the state reaches
 `failed`. Found while fixing the aborted-startup disposal (2026-12-05).
 
@@ -89,7 +89,7 @@ abandoned, so `ready()` rejects with the abort reason whichever way that race go
 
 ### Codec-construction failure ownership
 
-Status: **Merged in [PR41](https://github.com/ShaulLavo/waffle/pull/41)**. Reproduced on 2026-10-21 against main
+Status: **Merged in [PR41](https://github.com/waffle-computer/kernel/pull/41)**. Reproduced on 2026-10-21 against main
 `15ba700268b6199e22ef61aa0d9464798c0d9562`, with test-only commits `56ae6de` and
 `f55598c`. Missing filesystem metadata produced confirmation `0`, job pending `1`,
 an open writer lifetime, no reader hangup and no launch. The original diagnostic
@@ -118,7 +118,7 @@ Original observations and gate evidence are retained under
 
 ### Rejected duplicates during queued admission
 
-Status: **Merged in [PR41](https://github.com/ShaulLavo/waffle/pull/41)**. The same baseline reproduced synchronous
+Status: **Merged in [PR41](https://github.com/waffle-computer/kernel/pull/41)**. The same baseline reproduced synchronous
 external rejection between `runtimeMessage(spawn, parentPid)` and its first await.
 The duplicate selected SIGKILL, closed the accepted writer, cleared job pending
 membership and prevented launch. Test-only commit `f55598c` preserves the red control.
@@ -164,7 +164,7 @@ remaining storage requirements.
 ### Logical process identity and exec follow-ups
 
 Status: Approved follow-up, non-blocking notes from the independent review of
-[PR 542](https://github.com/ShaulLavo/waffle/pull/542) (merged at `6815eca7`, released in 0.0.140).
+[PR 542](https://github.com/waffle-computer/kernel/pull/542) (merged at `6815eca7`, released in 0.0.140).
 Owner: process-lifecycle track.
 
 - Missing test: no test yet covers the interleaving where a spawning thread's row is
@@ -319,7 +319,7 @@ timeout is not a fix.
 The earlier navigation investigation captured the same successful-notify, lost-settlement
 signature. Its observations and rerunnable diagnostic are retained in
 `/work/reports/wave-20261106/webkit-navigation/GUEST-WATCH.md`. This follow-up is resolved
-by [PR 375](https://github.com/ShaulLavo/waffle/pull/375).
+by [PR 375](https://github.com/waffle-computer/kernel/pull/375).
 
 Approved; implemented in this change. The serial WebKit proof could hang during a quiet
 write even though native notify returned 1. The source counter advanced while the relay's
@@ -431,7 +431,7 @@ and record before and after numbers in the PR.
 
 ## Non-root openat without a filesystem mutation
 
-Status: Approved follow-up, split out of [PR 600](https://github.com/ShaulLavo/waffle/pull/600)
+Status: Approved follow-up, split out of [PR 600](https://github.com/waffle-computer/kernel/pull/600)
 after three independent review rounds exposed publication-mode and custom-backend edge cases.
 Owner: Waffle performance / filesystem track.
 

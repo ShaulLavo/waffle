@@ -1,17 +1,17 @@
 import { expect, test } from "bun:test"
 import { createServer } from "node:http"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PageFrameworkHost } from "../../testing/page-runner/framework-host.js"
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js"
 import { record } from "../../testing/page-runner/protocol.js"
 import { waitUntil } from "./reporting-fixture.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 function ignoreFailure(): void {}
 async function hostFault(origin: "capacity-heartbeat" | "collector"): Promise<void> {
   const root = await mkdtemp(
-    join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-reporting-host-"),
+    scratchTemplate("waffle-reporting-host-", { layout: RUNNER_TMPDIR_LAYOUT }),
   )
   const previous = process.env.STORAGE_SCRATCH_ROOT
   const release = Promise.withResolvers<void>()

@@ -9,7 +9,7 @@ Waffle is source-first TypeScript. Its consumers, `bun-wasm` and `bash-web`, liv
 
 ## Decision
 
-Consumers depend on `github:ShaulLavo/waffle#<full commit sha>` and list `waffle` in Bun's `trustedDependencies`. The install runs `prepare`, which writes the Node entry points under `dist/`. The package stays `private: true`, is not published to npm, and changes only its patch version.
+Consumers depend on `github:waffle-computer/kernel#<full commit sha>` and list `waffle` in Bun's `trustedDependencies`. The install runs `prepare`, which writes the Node entry points under `dist/`. The package stays `private: true`, is not published to npm, and changes only its patch version.
 
 ## Alternatives considered
 

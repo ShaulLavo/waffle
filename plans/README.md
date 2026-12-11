@@ -31,7 +31,7 @@ Approved (2026-12-10): [FIFO ends across processes](fifo-ends-across-processes.m
 
 Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd_fdstat_get` reports devices as character devices from every thread and process, plus the `/dev/full` empty write and device `lseek`.
 
-Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-linux-gaps.md): `readlink` after the reap, `fd/N` mode and size, `exe` size, and a zombie's `fd` listing.
+Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-linux-gaps.md): `readlink` after the reap, `fd/N` mode and size, `exe` size, a zombie's `fd` listing, memory counters, writing `comm`, the controlling terminal, CPU times, thread counts and a fork child's start time.
 
 Approved (2026-12-11): [Packed workload in the browser](packed-workload-browser.md), serving the process-owner Worker and opening redirected files without blocking the page.
 
