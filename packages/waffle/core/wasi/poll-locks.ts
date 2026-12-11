@@ -230,7 +230,7 @@ export function releasePosixHandle(state: WasiState, resource: Resource): void {
 export function releaseUninheritedPosixLocks(state: WasiState, keptFds: ReadonlySet<number>): void {
   state.descriptors.setOnClose(undefined)
   const closedResources: Resource[] = []
-  state.descriptors.forEach((entry, fd) => {
+  state.descriptors.visitEntries((entry, fd) => {
     if (!keptFds.has(fd)) closedResources.push(entry.resource)
   })
   for (let i = 0; i < closedResources.length; i++) {
