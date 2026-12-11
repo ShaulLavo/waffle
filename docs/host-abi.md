@@ -278,8 +278,11 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
-  open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
-  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  open, as a FIN does: its next write succeeds and draws the reset. A TCP send on a socket that
+  never connected, bound and listening ones included, fails with `EPIPE` after any pending error,
+  as `sk_stream_wait_connect` does, where a Unix stream send fails with `ENOTCONN`. A fresh or
+  unconnected socket, neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after
+  a refused connect.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not

@@ -109,7 +109,10 @@ async function sendLoop(
       if (waitRes !== EndpointWake.Changed) return waitRes
       continue
     }
-    if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN)
+    // Linux's tcp_sendmsg fails a socket it never connected with EPIPE (sk_stream_wait_connect),
+    // which signals; unix_stream_sendmsg reports ENOTCONN.
+    if (ep.state !== SocketState.Connected)
+      return doneReply(ep.domain === NET_DOMAIN_UNIX ? ENOTCONN : EPIPE)
     if (payload.byteLength === 0) return doneReply(ep.shutWr ? EPIPE : 0, 0)
     const res = ep.writeBytes(payload)
     if (res.kind === SocketCallResult.Sent) {
