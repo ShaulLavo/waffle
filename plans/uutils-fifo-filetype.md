@@ -40,18 +40,22 @@ The uutils programs stat through `rustix`, which they already depend on. On
 `target_os = "wasi"`, `rustix::fs::lstat` (or `stat` when following links) returns libc's
 `st_mode`. rustix 1.1 has no `FileType::Fifo` or `FileType::Socket` on WASI (its libc backend
 leaves them out, with a TODO to use WASI's `S_IFIFO`), so the programs classify `st_mode & S_IFMT`
-with the `libc` crate's `S_IFIFO`, `S_IFSOCK`, `S_IFCHR` and `S_IFBLK`, which match wasi-libc's.
-uucore already uses `rustix::fs::Stat` for `FileInformation` on wasi.
+with the `S_IFIFO`, `S_IFSOCK`, `S_IFCHR` and `S_IFBLK` constants of the `libc` crate (find) or
+`uucore::fs::mode` (ls), which match wasi-libc's. uucore already uses `rustix::fs::Stat` for
+`FileInformation` on wasi.
 
 Programs stat again only when std's `FileType` is not a file, directory or symlink, so ordinary
-listings cost no extra call.
+listings cost no extra call. The one exception is `ls -l`, which needs every entry's mode for its
+permission string and stats each listed entry once.
 
-1. **uucore** (`src/uucore/src/lib/features/fs.rs`): a wasi branch beside `cfg(unix)` that names the
-   special type of a path, and a wasi `display_permissions` that builds the mode string from that
-   `st_mode` through `display_permissions_unix`, so `ls -l` prints `p`, `s`, `c` and `b` and the real
-   permission bits.
-2. **uu_ls** (`src/uu/ls/src/display.rs`, `colors.rs`): `classify_file` and the color indicators ask
-   uucore's wasi branch for FIFOs and sockets, so `ls -F` adds `|` and `=`.
+1. **uu_ls** (`src/uu/ls/src/display.rs`, `colors.rs`, a new `wasi_mode.rs`): on wasi, the long
+   format builds its string from `st_mode` through uucore's public `display_permissions_unix`, so
+   `ls -l` prints `p`, `s`, `c` and `b` and the real permission bits; `classify_file` and the color
+   indicators stat an entry that is not a file or directory, so `ls -F` adds `|` and `=` and
+   `LS_COLORS` FIFO and socket colors apply. Done in the ls patch.
+2. **uucore**: no change is needed for our build, because `display_permissions_unix` and the
+   `uucore::fs::mode` constants are public on every target. The upstream report still proposes a
+   wasi `display_permissions` in uucore, which would let `uu_ls` keep its single call.
 3. **uutils-find** (`src/find/matchers/entry.rs`, `type_matcher.rs`): on wasi, `WalkEntry::file_type`
    and the `-xtype` matcher stat an entry whose type std reports as unknown, so `-type` and `-xtype`
    match `p`, `s`, `c` and `b`. Done in the find patch.
@@ -64,9 +68,9 @@ adaptations, each with a row and section in `docs/bun-patches.md`:
 - `find`: the vendored `packages/findutils/vendor/uutils-find` carries the `entry.rs` and
   `type_matcher.rs` changes and a wasi-only `libc` dependency, in its existing `wasi.patch` and
   patch row. Done.
-- `ls`: `uu_ls` is an unchanged git dependency today. It moves to a vendored copy with a `wasi.patch`,
-  as `uutils-env` is, or to an owned dependency patch, as the checksum entries are. `uucore`'s change
-  goes the same way. The row records the upstream revision and the change.
+- `ls`: `uu_ls` is vendored at `packages/coreutils/vendor/uutils-ls` with a `wasi.patch` and
+  `provenance.json`, as `uutils-env` is, and `scripts/ls-source.test.ts` checks that the pinned
+  upstream plus the patch is the vendored copy. uucore stays the unchanged git dependency. Done.
 
 When upstream merges them, the uutils pins move and the local copies go.
 

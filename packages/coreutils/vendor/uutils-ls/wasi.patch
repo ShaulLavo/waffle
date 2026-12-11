@@ -1,0 +1,145 @@
+--- a/src/colors.rs
++++ b/src/colors.rs
+@@ -389,7 +389,10 @@
+         } else if file_type.is_dir() {
+             self.indicator_for_directory(path)
+         } else {
+-            self.indicator_for_special_file(*file_type)
++            #[cfg(not(target_os = "wasi"))]
++            return self.indicator_for_special_file(*file_type);
++            #[cfg(target_os = "wasi")]
++            return self.indicator_for_wasi_special_file(path);
+         }
+     }
+ 
+@@ -505,11 +508,24 @@
+         None
+     }
+ 
+-    #[cfg(not(unix))]
++    #[cfg(all(not(unix), not(target_os = "wasi")))]
+     fn indicator_for_special_file(&self, _file_type: fs::FileType) -> Option<Indicator> {
+         None
+     }
+ 
++    #[cfg(target_os = "wasi")]
++    fn indicator_for_wasi_special_file(&self, path: &PathData) -> Option<Indicator> {
++        use uucore::fs::mode::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFSOCK};
++        let indicator = match crate::wasi_mode::special_type(path)? {
++            S_IFIFO => Indicator::FIFO,
++            S_IFSOCK => Indicator::Socket,
++            S_IFBLK => Indicator::BlockDevice,
++            S_IFCHR => Indicator::CharacterDevice,
++            _ => return None,
++        };
++        self.has_indicator_style(indicator).then_some(indicator)
++    }
++
+     #[cfg(unix)]
+     fn needs_file_metadata(&self) -> bool {
+         self.has_indicator_style(Indicator::Setuid)
+--- a/src/display.rs
++++ b/src/display.rs
+@@ -43,10 +43,11 @@
+ use uucore::fsxattr::has_acl;
+ #[cfg(unix)]
+ use uucore::libc::{dev_t, major, minor};
++#[cfg(not(target_os = "wasi"))]
++use uucore::fs::display_permissions;
+ use uucore::{
+     error::UResult,
+     format::human::human_readable,
+-    fs::display_permissions,
+     fsext::metadata_get_time,
+     line_ending::LineEnding,
+     os_str_as_bytes_lossy, os_string_from_vec,
+@@ -965,9 +966,11 @@
+             target_os = "netbsd"
+         ))]
+         let is_acl_set = has_acl(item.path(), item.must_dereference);
+-        state
+-            .display_buf
+-            .extend(display_permissions(md, true).as_bytes());
++        #[cfg(not(target_os = "wasi"))]
++        let permissions = display_permissions(md, true);
++        #[cfg(target_os = "wasi")]
++        let permissions = crate::wasi_mode::permissions(item, md);
++        state.display_buf.extend(permissions.as_bytes());
+         if padding.permissions > PERMISSIONS_WIDTH {
+             state
+                 .display_buf
+@@ -1215,7 +1218,19 @@
+                 None
+             }
+         }
+-        #[cfg(not(unix))]
++        #[cfg(target_os = "wasi")]
++        {
++            use uucore::fs::mode::{S_IFIFO, S_IFSOCK};
++            if file_type.is_file() {
++                return None;
++            }
++            match crate::wasi_mode::special_type(path) {
++                Some(S_IFSOCK) => Some('='),
++                Some(S_IFIFO) => Some('|'),
++                _ => None,
++            }
++        }
++        #[cfg(all(not(unix), not(target_os = "wasi")))]
+         None
+     }
+ }
+--- a/src/ls.rs
++++ b/src/ls.rs
+@@ -46,6 +46,8 @@
+ mod config;
+ mod dired;
+ mod display;
++#[cfg(target_os = "wasi")]
++mod wasi_mode;
+ 
+ pub mod output;
+ pub use config::{Config, options};
+--- /dev/null
++++ b/src/wasi_mode.rs
+@@ -0,0 +1,40 @@
++// This file is part of the uutils coreutils package.
++//
++// For the full copyright and license information, please view the LICENSE
++// file that was distributed with this source code.
++
++//! File types and modes on WASI. Preview 1 has no FIFO filetype, and std's stable API names only
++//! files, directories and symbolic links, so a FIFO, a socket or a device is an unknown type and
++//! `Metadata` carries no mode. libc's `stat` reads both from the host and reports them in
++//! `st_mode`. rustix has no FIFO or socket `FileType` on WASI, so the mode is classified with
++//! uucore's portable `S_IF*` constants.
++
++use std::fs::Metadata;
++
++use uucore::fs::mode::S_IFMT;
++use uucore::fs::{display_permissions, display_permissions_unix};
++
++use crate::PathData;
++
++/// The `st_mode` libc's `stat` reports for `path`, following a final link when ls dereferences it.
++fn mode(path: &PathData) -> Option<u32> {
++    let stat = if path.must_dereference {
++        rustix::fs::stat(path.path())
++    } else {
++        rustix::fs::lstat(path.path())
++    };
++    stat.ok().map(|stat| stat.st_mode)
++}
++
++/// The `S_IF*` type of an entry std reports as neither a file, a directory nor a symbolic link.
++pub(crate) fn special_type(path: &PathData) -> Option<u32> {
++    mode(path).map(|mode| mode & S_IFMT)
++}
++
++/// The long-format type and permission string, from `st_mode` when libc can stat the entry.
++pub(crate) fn permissions(path: &PathData, metadata: &Metadata) -> String {
++    mode(path).map_or_else(
++        || display_permissions(metadata, true),
++        |mode| display_permissions_unix(mode, true),
++    )
++}

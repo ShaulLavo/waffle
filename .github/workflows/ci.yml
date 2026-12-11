@@ -265,6 +265,7 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/special-files-guest.ts"
               - "tools/tsconfig.programs.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
@@ -405,6 +406,7 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/special-files-guest.ts"
               - "tools/tsconfig.programs.json"
               - "packages/coreutils/fixtures/cut-tr.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
@@ -2539,6 +2541,7 @@ jobs:
           archive=$(tail -n 1 <<< "$pack_output")
           bun run --cwd packages/coreutils test:date:wasi
           bun run --cwd packages/coreutils test:nl:wasi
+          bun run --cwd packages/coreutils test:ls:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
       # family_acceptance also selects every base family, so all four are built or restored for
