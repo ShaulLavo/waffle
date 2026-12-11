@@ -42,6 +42,14 @@ tree.
   hooks, `ContentRoot.reusable`, consumers that handle a revision read failing with `ESTALE`, and
   concurrent execs of one non-reusable revision sharing one load. These land with the driver:
   - **Exec after build.** The benchmark includes concurrent execs of one non-reusable program.
+  - **Guest reads under a steady writer.** A guest `read` that finds its revision stale twice in
+    a row before delivering a byte fails `EIO`. With `readPages` checking size and mtime around
+    every read, a host process appending to a log every few milliseconds makes `tail -f` hit
+    that within seconds, although an append never changes the bytes already read. Host fd
+    reads must not reach `EIO` under a steady writer: either serve them through the
+    description's read handle without revision validation, as native `read` does, or validate
+    only that the byte range read is unchanged, so an append is not stale. The driver slice
+    adds a test with a concurrent appender.
   - **Program bindings inside a host mount.** A binding keys on the embedder's host-write receipt
     and runs the registered program, never the file's bytes. If the host rewrites a bound file
     with the same size within the racy window, its identity and version do not change, so the

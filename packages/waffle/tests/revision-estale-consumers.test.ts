@@ -19,6 +19,7 @@ import {
 import { LaneSupervisor } from "../vfs/transport/supervisor.js"
 import { ROOT_CALLER, type CallerContext, type ContentRoot, type InodeId } from "../vfs/types.js"
 import { wasiErrnoFromError } from "../vfs/wasi/errno-map.js"
+import { WALK_ATTEMPTS } from "../vfs/walk-retry.js"
 import { createEngineExecutableRegistry } from "./fixtures/vfs-executable-registry.js"
 import { expectErrno } from "./support/driver-conformance.js"
 
@@ -38,12 +39,18 @@ class StaleTmpfs extends TmpfsDriver {
   freshReads = 0
   pageReads = 0
   captures = 0
+  releases = 0
   vanishing = false
 
   override async captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot> {
     this.captures++
     if (this.vanishing) throw new VfsErrnoError(Errno.ENOENT, "The inode was freed")
     return super.captureRevision(context, inode)
+  }
+
+  override releaseRevision(revision: ContentRoot): void {
+    this.releases++
+    super.releaseRevision(revision)
   }
 
   override async readPages(
@@ -226,9 +233,6 @@ test("an exec aborted during a stale first attempt fails without a second captur
   await root.close()
 })
 
-/** walk-retry's attempts for an inode that keeps vanishing between its lookup and use. */
-const WALK_ATTEMPTS = 8
-
 test("a readFile whose inode keeps vanishing walks WALK_ATTEMPTS times, not once more each", async () => {
   const { driver, root } = await mountStale()
   await writeFile(root, "f", "contents")
@@ -326,24 +330,41 @@ test("a guest read that has delivered bytes ends short when the file changes", a
   await root.close()
 })
 
-test("a guest readFile captures again before its first frame and ends short after", async () => {
+/** Event-loop turns to wait for a reply's stream to be closed after the guest has the reply. */
+const CLOSE_TURNS = 100
+
+/** Wait until every revision `driver` captured is released, or `CLOSE_TURNS` turns pass. */
+async function untilBalanced(driver: StaleTmpfs): Promise<void> {
+  for (let turn = 0; turn < CLOSE_TURNS && driver.captures !== driver.releases; turn++) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+test("a guest readFile captures again before its first frame and fails EIO after", async () => {
   const { driver, engine, root } = await mountStale()
   await writeFile(root, "f", "contents")
   const guest = attachGuest(engine)
   driver.staleReads = 1
   expect(dec.decode((await guest.readFile("/f")).bytes)).toBe("contents")
+  // The stale first attempt's stream was closed before the retry: every capture is released.
+  await untilBalanced(driver)
+  expect(driver.releases).toBe(driver.captures)
   driver.staleReads = 2
   await expectErrno(guest.readFile("/f"), Errno.EIO)
+  await untilBalanced(driver)
+  expect(driver.releases).toBe(driver.captures)
 
+  // A change after the first frame went out fails the whole read, never a prefix of it.
   const bytes = pattern(TWO_FRAMES)
   const big = await root.open("big", { access: "write", create: true, mode: 0o644 })
   await big.write(bytes)
   await big.close()
   driver.freshReads = 1
   driver.staleReads = 1
-  const short = (await guest.readFile("/big")).bytes
-  expect(short.byteLength).toBeGreaterThan(0)
-  expect(short.byteLength).toBeLessThan(TWO_FRAMES)
-  expect(short).toEqual(bytes.subarray(0, short.byteLength))
+  await expectErrno(guest.readFile("/big"), Errno.EIO)
+  await untilBalanced(driver)
+  expect(driver.releases).toBe(driver.captures)
+  // The next read sees the file whole.
+  expect((await guest.readFile("/big")).bytes).toEqual(bytes)
   await root.close()
 })

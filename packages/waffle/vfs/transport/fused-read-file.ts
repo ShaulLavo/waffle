@@ -6,7 +6,7 @@ import { LANE_PAYLOAD_BYTES } from "./lane-layout.js"
 
 // A fused readFile opens one revision of a file and streams it to the guest in lane frames. A
 // local read never fails ESTALE, so a revision that changes under the read is opened again
-// before the first frame goes out and ends the reply short after.
+// before the first frame goes out, and fails the reply EIO after.
 
 export type FusedReadStream = Awaited<ReturnType<VfsEngine["openFusedReadStream"]>>
 
@@ -22,7 +22,8 @@ const FUSED_HEADER_BYTES = 1024
 
 /**
  * Open a fused readFile and read its first chunk before any frame is sent. A local read never
- * fails ESTALE, so a revision that changed under that read is opened once more, and a second
+ * fails ESTALE, so an open or a first chunk that fails it (a revision that changed under the read,
+ * or a fallback snapshot that changed while it was taken) is opened once more, and a second
  * change in a row is a read error.
  */
 export async function openFusedFirstChunk(
@@ -31,8 +32,7 @@ export async function openFusedFirstChunk(
   try {
     return await retryStaleRevision(() => readFusedFirstChunk(open))
   } catch (err) {
-    if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) throw err
-    throw new VfsErrnoError(Errno.EIO, "The file kept changing while it was read")
+    throw keptChanging(err)
   }
 }
 
@@ -50,8 +50,12 @@ async function readFusedFirstChunk(open: () => Promise<FusedReadStream>): Promis
   }
 }
 
-/** Read a later chunk, or end the reply short (0) when the revision changed after frames went out. */
-export async function readFusedChunkOrEnd(
+/**
+ * Read a later chunk. A revision that changed after frames went out fails the reply `EIO`: a
+ * whole-file read cut short would hand the guest a prefix labelled with the whole revision's
+ * version, so it ends with an error, as an interrupted reply does.
+ */
+export async function readFusedChunk(
   stream: FusedReadStream,
   into: Uint8Array,
   offset: number,
@@ -59,7 +63,12 @@ export async function readFusedChunkOrEnd(
   try {
     return await stream.readChunk(into, BigInt(offset))
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ESTALE) return 0
-    throw err
+    throw keptChanging(err)
   }
+}
+
+/** `err`, or `EIO` when it says the revision changed (`ESTALE`): a guest read never sees it. */
+function keptChanging(err: unknown): unknown {
+  if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) return err
+  return new VfsErrnoError(Errno.EIO, "The file kept changing while it was read")
 }

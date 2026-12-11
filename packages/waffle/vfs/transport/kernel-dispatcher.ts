@@ -1,7 +1,7 @@
 import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js"
 import { KickFlag, atomicsWaitAsync } from "../../proc/intrinsics/host.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
-import { openFusedFirstChunk, readFusedChunkOrEnd, type FusedOpening } from "./fused-read-file.js"
+import { openFusedFirstChunk, readFusedChunk, type FusedOpening } from "./fused-read-file.js"
 import type { VfsEngine } from "../engine.js"
 
 import {
@@ -1446,7 +1446,7 @@ export class VfsKernelDispatcher {
     while (fileOff < fileTotal) {
       if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted")
       const want = Math.min(scratch.byteLength, fileTotal - fileOff)
-      const n = await readFusedChunkOrEnd(stream, scratch.subarray(0, want), fileOff)
+      const n = await readFusedChunk(stream, scratch.subarray(0, want), fileOff)
       if (n === 0 || !this.canAdmit(state)) break
       state.view.payload.set(scratch.subarray(0, n), 0)
       fileOff += n

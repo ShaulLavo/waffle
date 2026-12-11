@@ -14,7 +14,7 @@ class VanishedInodeError extends VfsErrnoError {
 }
 
 /** Each retry needs a rename or unlink to land inside a microtask-sized gap, so a few suffice. */
-const WALK_ATTEMPTS = 8
+export const WALK_ATTEMPTS = 8
 
 /** Run a walk-then-use `attempt`, walking again while its inode vanishes before use. */
 export async function retryVanishedInode<T>(attempt: () => Promise<T>): Promise<T> {
