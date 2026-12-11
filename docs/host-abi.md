@@ -409,7 +409,9 @@ names, a stat with the follow flag reports what `fd_filestat_get` reports for th
 following Linux's `/proc/self/fd` links reaches the open file. A stat without the follow flag
 does not reach the descriptor unless a trailing slash follows the name. Because `path_open` checks
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
-open.
+open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
+`fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
+device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -2187,8 +2189,9 @@ from the main thread and from a thread alike.
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
 stream or socket, reports zero words, and flags zero apart from a pipe's bit 3 and a character
-device's bit 4. The rights, lookup flags and errors are those of `fd_filestat_get` and
-`path_filestat_get`.
+device's bit 4. The null device without devfs also sets bit 0 (`FILESTAT_EXT_MODE`) with mode
+`0666`, as devfs's `/dev/null` does. The rights, lookup flags and errors are those of
+`fd_filestat_get` and `path_filestat_get`.
 
 Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gives it, so libc's
 `st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same

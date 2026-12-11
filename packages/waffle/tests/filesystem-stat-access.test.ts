@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import type { FileStat, FileSystem } from "../core/filesystem.js"
+import { DeviceNumber, type FileStat, type FileSystem } from "../core/filesystem.js"
 import {
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
@@ -9,6 +9,7 @@ import {
   RIGHTS_ALL,
 } from "../core/rights.js"
 import { createNullDevice } from "../core/devices.js"
+import { NULL_DEVICE_INODE } from "../core/synthetic-files.js"
 import { Wasi } from "../core/wasi.js"
 import { installLibcProfile } from "../core/wasi/libc-profile.js"
 import { filetype } from "../core/wasi/filestat.js"
@@ -338,6 +339,50 @@ test("the extended filestat reports each character device's Linux number, so std
   // A regular file has no device number.
   expect(harness.pathExt("file").stat).toMatchObject({ rdev: 0n })
   expect(rdev(harness.pathExt("file").stat)).toBeUndefined()
+})
+
+test("stat of /dev/null with no filesystem entry reports what fstat of an opened one does", () => {
+  const fs = new TestVfs()
+  cleanup.push(() => fs.close())
+  // Links to the null device, absolute and relative, which a followed stat resolves to it.
+  const links = [
+    ["absolute", "/dev/null"],
+    ["relative", "dev/null"],
+  ] as const
+  for (const [name, target] of links) {
+    const link = fs.resolve(fs.preopen("/"), name, false)
+    if (typeof link === "number") throw new Error(`resolve errno ${link}`)
+    expect(fs.symlink(link, target)).toBe(0)
+  }
+  const harness = createExtHarness(fs)
+  const ino = () => new DataView(harness.memory.buffer).getBigUint64(STAT + 8, true)
+  const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
+  const fstat = harness.fdExt(opened)
+  expect(fstat.errno).toBe(0)
+  const expected = { ...fstat.stat!, ino: ino() }
+  // A character device numbered 1:3 that everyone may read and write, with one synthetic inode.
+  expect(expected).toMatchObject({
+    filetype: FT_CHAR,
+    size: 0n,
+    mode: 0o666,
+    rdev: DeviceNumber.NULL,
+    ino: BigInt(NULL_DEVICE_INODE),
+  })
+  expect(expected.flags & FILESTAT_EXT_RDEV).toBe(FILESTAT_EXT_RDEV)
+  const spellings = [
+    ["dev/null", FOLLOW],
+    ["dev/null", 0],
+    ["dev/./null", FOLLOW],
+    ["dev/../dev/null", 0],
+    ["absolute", FOLLOW],
+    ["relative", FOLLOW],
+  ] as const
+  for (const [name, flags] of spellings) {
+    const stat = harness.pathExt(name, flags)
+    expect([name, flags, stat.errno]).toEqual([name, flags, 0])
+    expect([name, flags, { ...stat.stat!, ino: ino() }]).toEqual([name, flags, expected])
+  }
+  expect(harness.pathExt("dev/null/").errno).toBe(ENOTDIR)
 })
 
 test("an opened /dev/zero reports 1:5 through its descriptor", () => {
