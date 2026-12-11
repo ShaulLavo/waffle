@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { webkit } from "playwright"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../testing/browser-tmpdir.js"
 
 async function installFailingLauncher(root: string): Promise<void> {
   const executable = webkit.executablePath()
@@ -25,7 +25,7 @@ for (const runner of ["link", "controls"] as const) {
   test.skipIf(process.platform === "win32")(
     `${runner} reports a real Playwright launch failure with bounded native output`,
     async () => {
-      const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wke-"))
+      const root = await mkdtemp(scratchTemplate("wke-", { layout: `/tmp${RUNNER_TMPDIR_LAYOUT}` }))
       const scratch = join(root, "tmp")
       const result = join(root, "controls.json")
       try {

@@ -67,8 +67,7 @@ import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js
 import { inProcessOwner, spawnFromRoot, spawnableFilesystem } from "./owner-page-helpers.js"
 import type { ProcessController } from "../browser/process-broker/contracts.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { settledOwner } from "./support/spawn.ts"
-import { ownedSupervisor } from "./support/owned-supervisor.ts"
+import { ownedSupervisor, threadedOwnedSupervisor } from "./support/owned-supervisor.ts"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { mainImageOwner } from "./fixtures/image-owner.js"
@@ -554,28 +553,33 @@ test("reentrant export cannot rewrite the captured job selector or lifetime", as
     jobLifetime: "caller-fatal",
   })
 })
-test("guest JSON cannot supply another process as lifetime owner", () => {
-  const { supervisor: s, root } = fixture()
-  const other = s.createRoot()
+test("guest JSON cannot supply another process as lifetime owner", async () => {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module, adapter: "fixture" })
+  // The guest's blocking spawn waits on an owner thread, as in a Worker.
+  const f = await threadedOwnedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  cleanups.push(() => f.dispose())
+  const s = f.supervisor,
+    other = s.createRoot()
   const memory = new WebAssembly.Memory({ initial: 1 })
   const bytes = new TextEncoder().encode(
     JSON.stringify({ ...spec(true), ownerPid: other, parentPid: other }),
   )
   new Uint8Array(memory.buffer).set(bytes)
   const abi = new ProcessABI({
-    processIdentity: s.get(root)!.processIdentity,
+    processIdentity: f.client.processIdentity,
     memory,
-    descriptors: s.get(root)!.image.descriptors,
+    descriptors: f.descriptors,
     fs: testFilesystem(),
-    service: s,
-    requestSpawn: settledOwner(s).requestSpawn,
-    wake: new Int32Array(new SharedArrayBuffer(4)),
-    pid: root,
-    signals: s.get(root)!,
+    service: f.client,
+    wake: f.client.wake,
+    pid: f.root,
+    signals: f.client.signals,
   })
   const pid = abi.imports.spawn!(0, bytes.length)
   expect(pid).toBeGreaterThan(0)
-  expect(s.job(s.jobOf(pid))?.ownerPid).toBe(root)
+  await f.owner.admitted(pid)
+  expect(s.job(s.jobOf(pid))?.ownerPid).toBe(f.root)
 })
 test("late acquired handles keep physical retirement pending after ordinary process collection", async () => {
   const handle = Promise.withResolvers<{ terminate(): Promise<void> }>()

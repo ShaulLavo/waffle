@@ -1,8 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { ExecutableRegistry, type Executable } from "../proc/registry.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 import { Signal, type ProcessContext, type SpawnRequest } from "../proc/types.js"
-import { startChild } from "./support/spawn.js"
+import { ownedSupervisor } from "./support/owned-supervisor.js"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request: SpawnRequest = {
@@ -22,7 +21,7 @@ function fixture(loader: Executable["module"]) {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module: loader, adapter: "fixture" })
   const launched: ProcessContext[] = []
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch(context) {
       launched.push(context)
@@ -31,8 +30,17 @@ function fixture(loader: Executable["module"]) {
       return { terminate() {} }
     },
   })
-  cleanups.push(() => supervisor.dispose())
-  return { registry, supervisor, launched, root: supervisor.createRoot() }
+  cleanups.push(() => owned.dispose())
+  const { supervisor, root } = owned
+  /** Spawn through the owner; the page admits the child and starts it. */
+  const spawn = () => owned.spawn(request)
+  /** The child's settled result, collected: exits publish on the broker pump after start. */
+  const settled = async (pid: number) => {
+    await supervisor.start(pid)
+    await supervisor.waitForExit(root, pid)
+    return supervisor.wait(root, pid)
+  }
+  return { registry, supervisor, launched, root, spawn, settled }
 }
 
 test.each(["synchronous", "asynchronous"])(
@@ -41,15 +49,14 @@ test.each(["synchronous", "asynchronous"])(
     const unavailable = new Error("temporary module source unavailable")
     let available = false,
       loads = 0
-    const { supervisor, root, launched } = fixture(() => {
+    const { launched, spawn, settled } = fixture(() => {
       loads++
       if (available) return module
       if (failure === "asynchronous") return Promise.reject(unavailable)
       throw unavailable
     })
-    const first = startChild(supervisor, root, request)
-    await supervisor.start(first)
-    expect(supervisor.wait(root, first)).toEqual({
+    const first = await spawn()
+    expect(await settled(first)).toEqual({
       kind: "start-failed",
       error: "EIO",
       code: 5,
@@ -59,12 +66,10 @@ test.each(["synchronous", "asynchronous"])(
     expect(launched).toHaveLength(0)
 
     available = true
-    const retry = startChild(supervisor, root, request)
-    await supervisor.start(retry)
-    expect(supervisor.wait(root, retry)).toEqual({ kind: "exited", code: 0, status: 0 })
-    const cached = startChild(supervisor, root, request)
-    await supervisor.start(cached)
-    expect(supervisor.wait(root, cached)).toEqual({ kind: "exited", code: 0, status: 0 })
+    const retry = await spawn()
+    expect(await settled(retry)).toEqual({ kind: "exited", code: 0, status: 0 })
+    const cached = await spawn()
+    expect(await settled(cached)).toEqual({ kind: "exited", code: 0, status: 0 })
     expect(loads).toBe(2)
     expect(launched.map((context) => context.module)).toEqual([module, module])
   },
@@ -110,28 +115,24 @@ test("cancelling a retrying process preserves its peer's compilation and success
   const compilation = Promise.withResolvers<WebAssembly.Module>()
   const entered = Promise.withResolvers<void>()
   let loads = 0
-  const { supervisor, root, launched } = fixture(() => {
+  const { supervisor, launched, spawn, settled } = fixture(() => {
     loads++
     if (loads === 1) throw new Error("temporary module source unavailable")
     entered.resolve()
     return compilation.promise
   })
-  const failed = startChild(supervisor, root, request)
-  await supervisor.start(failed)
-  expect(supervisor.wait(root, failed)?.kind).toBe("start-failed")
+  const failed = await spawn()
+  expect((await settled(failed))?.kind).toBe("start-failed")
 
-  const cancelled = startChild(supervisor, root, request),
-    peer = startChild(supervisor, root, request)
-  const starts = Promise.all([supervisor.start(cancelled), supervisor.start(peer)])
+  const cancelled = await spawn(),
+    peer = await spawn()
   await entered.promise
   supervisor.kill(cancelled, Signal.SIGKILL)
   compilation.resolve(module)
-  await starts
-  expect(supervisor.wait(root, cancelled)).toEqual({ kind: "signaled", code: 9, status: 137 })
-  expect(supervisor.wait(root, peer)).toEqual({ kind: "exited", code: 0, status: 0 })
-  const cached = startChild(supervisor, root, request)
-  await supervisor.start(cached)
-  expect(supervisor.wait(root, cached)).toEqual({ kind: "exited", code: 0, status: 0 })
+  expect(await settled(cancelled)).toEqual({ kind: "signaled", code: 9, status: 137 })
+  expect(await settled(peer)).toEqual({ kind: "exited", code: 0, status: 0 })
+  const cached = await spawn()
+  expect(await settled(cached)).toEqual({ kind: "exited", code: 0, status: 0 })
   expect(loads).toBe(2)
   expect(launched.map((context) => context.pid)).toEqual([peer, cached])
 })

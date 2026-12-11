@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
 import { FakeDriver } from "./fake-driver.js"
 import {
   runPageSuite,
   type SuiteAdapter,
   type SuiteCase,
 } from "../../testing/page-runner/suite-host.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 async function queryFixture(query: unknown, inspect?: (url: URL) => Promise<void>, worker = false) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wq-"))
+  const root = await mkdtemp(scratchTemplate("wq-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const urls: URL[] = []
   const item: SuiteCase<Record<string, never>> = {
     id: "query",

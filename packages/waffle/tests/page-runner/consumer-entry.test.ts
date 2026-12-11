@@ -1,7 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { tmpdir } from "node:os"
 import {
   runPageSuite,
   ownedDatabase,
@@ -32,6 +31,7 @@ import {
 } from "../../testing/page-runner/suite-host.js"
 import { SteppedHost } from "./stepped-host.js"
 import type { Body } from "../../testing/page-runner/protocol.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const id = "consumer: default"
 const policy: CollectorPolicy = {
@@ -58,7 +58,7 @@ function adapter(): SuiteAdapter<{ databaseName: string }> {
   }
 }
 async function fixture(run: (root: string) => Promise<void>): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "w1-"))
+  const root = await mkdtemp(scratchTemplate("w1-", { layout: RUNNER_TMPDIR_LAYOUT }))
   try {
     await run(root)
   } finally {

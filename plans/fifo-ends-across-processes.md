@@ -58,15 +58,10 @@ target, against the native oracle.
 
 ## 4. Tests deferred from FIFO open
 
-The paths, rendezvous, abandoned `CREATE`, holder pid and cross-root tests landed in
-`tests/fifo-open-paths.test.ts`, `tests/fifo-cross-root.test.ts` and the process-groups libc guest.
-Two remain:
+The paths, rendezvous, abandoned `CREATE`, holder pid, cross-root and owner-fault tests landed in
+`tests/fifo-open-paths.test.ts`, `tests/fifo-cross-root.test.ts`, `tests/fifo-owner-fault.test.ts`
+and the process-groups libc guest. One remains:
 
-- The owner-fault variant of the cross-root test: an owner fault while a foreign root still holds a
-  retired creator root's FIFO pipe collects the holder row at most once, refunds the charge once and
-  reports no `PipeRingFault`. `tests/process-owner-fault.test.ts` reaches the broker's root
-  registries only by reflection, so the test first needs typed seams there: a fixture filesystem that
-  serves kernel endpoints, and the root's registry.
 - A `mkfifo` utility row. No program package ships a `mkfifo` utility yet, and the `posix-modes`
   `fifo` case covers `mkfifo(3)`. The row lands with the package that adds the utility.
 

@@ -50,7 +50,7 @@ const IOVEC = 64
 const NBYTES = 96
 const DATA = 512
 /** How long a test waits for a lane in another realm before it fails rather than hangs. */
-const HANG_CAP_MS = 10_000
+export const HANG_CAP_MS = 10_000
 /** How long a blocked operation gets to show it is still blocked. */
 const BLOCKED_WINDOW_MS = 100
 const POLL_MS = 5
@@ -633,9 +633,9 @@ export async function abandonFifoCreate(
 ): Promise<{ readonly opened: OpenResult; readonly returnedWhileHeld: boolean }> {
   let returnedWhileHeld = false
   lanes.beforeNextCreate(() => {
-    const answered = Atomics.load(lanes.control, RelayControl.ANSWERED)
+    const served = Atomics.load(lanes.control, RelayControl.SERVED)
     lanes.signalB()
-    const waited = Atomics.wait(lanes.control, RelayControl.ANSWERED, answered, HANG_CAP_MS)
+    const waited = Atomics.wait(lanes.control, RelayControl.SERVED, served, HANG_CAP_MS)
     returnedWhileHeld = waited !== "timed-out"
   })
   const opened = await lanes.b.run<OpenResult>(RelayLaneOp.OPEN, 0, {

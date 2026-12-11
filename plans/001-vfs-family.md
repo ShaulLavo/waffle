@@ -312,7 +312,7 @@ hydrate stale payloads. Initial write set: `packages/waffle/fs/persistent.ts` an
 
 Status: Approved follow-up. Owner: Waffle lane. The WebKit test
 `OPFS qualification native File invalidation reacquires exact bytes` (added in
-[PR 539](https://github.com/ShaulLavo/waffle/pull/539)) failed once in the "browser (serial)"
+[PR 539](https://github.com/waffle-computer/kernel/pull/539)) failed once in the "browser (serial)"
 job of main CI run 43976877773, attempt 1, on `8e86a2a0`, with "read exact bytes after
 modification". Attempt 2 passed. The test checks bytes, not time, so this is a real
 intermittent failure, not runner noise.

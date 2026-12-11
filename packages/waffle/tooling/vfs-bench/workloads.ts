@@ -73,8 +73,8 @@ interface Package {
 }
 
 /**
- * A vite-react `bun install` as the bun-wasm sandbox performs it (kernel trace, 2026-12-03, in
- * /work/reports/vfs-perf/SPEED-DESIGN.md): 476 files and 46.5 MB in 22 packages, sizes from the
+ * A vite-react `bun install` as the bun-wasm sandbox performs it (from a kernel trace taken
+ * 2026-12-03): 476 files and 46.5 MB in 22 packages, sizes from the
  * real tree as a power-of-two histogram (bucket b holds sizes in [2^(b-1), 2^b)) plus the two
  * Wasm bindings, rolldown and lightningcss.
  */

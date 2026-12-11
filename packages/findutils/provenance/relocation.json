@@ -274,9 +274,9 @@
       "oldBlob": "e4f544be8b0a2527378b183212bb8f53ac38a067",
       "oldSha256": "8a0071a9ec8f21250d3d41b79351e730689bfbfb52352070669d27753e11eb90",
       "newPath": "packages/findutils/provenance/bash/sources.lock.json",
-      "newSha256": "8a0071a9ec8f21250d3d41b79351e730689bfbfb52352070669d27753e11eb90",
-      "classification": "unchanged",
-      "reason": null
+      "newSha256": "eeb55b11d6886cb53120e3f576ca3a87b50c94b52988b0e163b3c8710f064daa",
+      "classification": "adapted",
+      "reason": "Waffle repository URL updated; pinned revisions unchanged"
     },
     {
       "oldRepository": "https://github.com/ShaulLavo/bash-web",

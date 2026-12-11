@@ -2,12 +2,12 @@ import { expect, mock, setDefaultTimeout, test } from "bun:test"
 import { spawnSync, type SpawnOptions } from "node:child_process"
 import { fstatSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { nativeEntry } from "../../testing/page-runner/native.js"
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js"
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js"
 import { testCap } from "../subprocess-caps.ts"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 /**
  * Hang caps, not speed checks: the stand-in launcher is a Bun process, which a loaded host can take
@@ -28,8 +28,10 @@ const adapter: SuiteAdapter<null> = {
 }
 
 async function withRoot(run: (root: string) => Promise<void>): Promise<void> {
-  const parent = process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
-  const root = await mkdtemp(join(parent, "wd-log-"))
+  // nativeControl runs the host with `<root>/scratch` as its scratch root.
+  const template = scratchTemplate("wd-log-", { layout: `/scratch${RUNNER_TMPDIR_LAYOUT}` })
+  const parent = dirname(template)
+  const root = await mkdtemp(template)
   try {
     expect(dirname(root)).toBe(resolve(parent))
     await run(root)

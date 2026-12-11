@@ -1,7 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkMemoryGroupResult, memoryGroupAdapter } from "./memory-group-command.js"
 import { checkedMemoryGroupControl } from "./memory-group-controls-runner.js"
@@ -9,6 +8,7 @@ import { FakeDriver, type FakeCommand } from "./fake-driver.js"
 import { runPageSuite } from "../../testing/page-runner/suite-host.js"
 import { retireCommandGroup } from "../../scripts/owned-command.js"
 import { CHILD_LIMIT_MS, testCap } from "../subprocess-caps.ts"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 /**
  * A hang cap, not a speed check: the fake compiler is a shell process a loaded host can take
@@ -56,7 +56,7 @@ test("original disposal assertion accepts retained unsettled debt", () => {
 })
 
 async function host(command: Partial<FakeCommand>) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-host-"))
+  const root = await mkdtemp(scratchTemplate("mg-host-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const driver = new FakeDriver("pass", { list: { ids }, ...command })
   try {
     const resultPath = join(root, "result.json")
@@ -139,7 +139,7 @@ async function invoke(resultPath: string, root: string): Promise<number> {
 test(
   "ios-safari branches before original fixture and desktop allocation",
   async () => {
-    const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cli-"))
+    const root = await mkdtemp(scratchTemplate("mg-cli-", { layout: RUNNER_TMPDIR_LAYOUT }))
 
     try {
       const resultPath = join(root, "result.json")
@@ -179,7 +179,7 @@ async function retireTestProducer(parentFile: string): Promise<void> {
 
 /** Cancels the fixture's compile once the fake compiler starts, `startDelay` seconds in. */
 async function cancelFixtureCompile(startDelay: number): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cancel-"))
+  const root = await mkdtemp(scratchTemplate("mg-cancel-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const sdk = join(root, "sdk")
   const parentFile = join(root, "compiler-parent")
   const finishedFile = join(root, "compiler-finished")
