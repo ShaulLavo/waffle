@@ -45,10 +45,10 @@ import {
   NET_TYPE_STREAM,
 } from "./socket-lane-layout.js"
 import {
+  type LoopbackSocket,
+  type NetNamespace,
   BACKLOG_FULL,
   BacklogWaitQueue,
-  LoopbackSocket,
-  NetNamespace,
   TCP_INVALID,
   TCP_IN_USE,
   TCP_PIPE,

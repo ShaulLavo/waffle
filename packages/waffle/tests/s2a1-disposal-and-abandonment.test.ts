@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { BrowserProcessBroker, createBrokerWith } from "../browser/process-broker.js"
+import { type BrowserProcessBroker, createBrokerWith } from "../browser/process-broker.js"
 import type { ProcessFilesystem } from "../browser/process-broker/contracts.js"
 import type { NativeObservationOwner } from "../browser/process-broker/native-consumers.js"
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js"

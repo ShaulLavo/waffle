@@ -299,6 +299,11 @@ export interface ContentRoot {
   readonly revisionToken: bigint
   /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
   readonly verifiedDigest?: string
+  /**
+   * `false` when `fileIdentity` and `contentVersion` do not prove this revision's bytes, so a
+   * result keyed on them must not be reused for another capture. Absent means `true`.
+   */
+  readonly reusable?: boolean
 }
 
 export interface VfsExecutableProbe {
@@ -309,12 +314,22 @@ export interface VfsExecutableProbe {
   readonly entryVersion: NamespaceVersion
   readonly size: bigint
   readonly verifiedDigest?: string
+  /** As `ContentRoot.reusable`. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
 }
 
 export interface VfsExecutableLease extends VfsExecutableProbe {
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
   release(): Promise<void>
+}
+
+/** How a new open file description may use its inode, fixed at the open. */
+export interface DescriptionAccess {
+  readonly read: boolean
+  readonly write: boolean
+  /** `O_APPEND` at the open; `fcntl(F_SETFL)` can change the description's flag later. */
+  readonly append: boolean
 }
 
 export interface ParentLink {
@@ -481,6 +496,8 @@ export interface AppliedMutation {
  * Canonical driver boundary (Spec Section 3.2).
  * VFS owns traversal, credentials, mounts, OFDs, locks and watch routing;
  * drivers own inode/directory storage and backing I/O.
+ * Drivers are leaves: the engine calls them inside its own serialized mutations and open paths,
+ * so no driver method may call back into the VFS.
  */
 export interface FilesystemDriver {
   readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs"
@@ -534,6 +551,23 @@ export interface FilesystemDriver {
   /** Pin an immutable content snapshot for openRevision / executable leases. */
   captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>
   releaseRevision(revision: ContentRoot): void
+
+  /**
+   * A new open file description of `inode`, of any kind, awaited before the VFS builds it; a
+   * rejection or a synchronous throw fails the open. `access` is the description's access as of
+   * the open. An `O_CREAT` open awaits it inside the engine's namespace mutation.
+   * Descriptions shared by `dup`, fork, spawn or descriptor passing call neither hook, and reads or
+   * writes made outside a description (rooted `readFile`, archive maps) never pass through it.
+   */
+  openDescription?(context: CallerContext, inode: InodeId, access: DescriptionAccess): Promise<void>
+  /**
+   * The final close of a description `openDescription` admitted, with the same `access`. As
+   * Linux's `->release()`, its outcome is ignored: an error it throws is dropped, neither `close`
+   * nor an operation still in flight fails, and the release always completes. It may be async;
+   * the VFS does not await it and drops its rejection too. The VFS has no channel for driver
+   * errors, so a driver that must report close-time failures does so itself.
+   */
+  closeDescription?(inode: InodeId, access: DescriptionAccess): void | Promise<void>
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */
   retainOpen(inode: InodeId): void

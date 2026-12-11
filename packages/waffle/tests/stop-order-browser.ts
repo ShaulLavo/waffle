@@ -133,7 +133,7 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
       // The guest is in its loop once its heartbeat moved twice.
       await until(() => {
         const memory = memories.get(pid)
-        return !!memory && Atomics.load(new Int32Array(memory.buffer), 0) > 2
+        return memory !== undefined && Atomics.load(new Int32Array(memory.buffer), 0) > 2
       }, `heartbeat of ${pid}`)
       const killAt = performance.now()
       const stopped =

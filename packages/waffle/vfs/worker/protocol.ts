@@ -977,6 +977,8 @@ export interface HostExecutableProbe {
   readonly entryVersion: NamespaceVersion
   readonly size: number
   readonly verifiedDigest?: string
+  /** As `ContentRoot.reusable`. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
 }
 

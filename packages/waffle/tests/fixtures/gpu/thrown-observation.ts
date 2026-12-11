@@ -52,7 +52,7 @@ function text(field: PropertyDescriptor | undefined, limit: number): string | un
 }
 function safeErrorField(field: PropertyDescriptor | undefined): boolean {
   return (
-    !!field &&
+    field !== undefined &&
     hasOwn(field, "value") &&
     (field.value === undefined || typeof field.value === "string")
   )

@@ -27,6 +27,8 @@
     "../packages/coreutils/scripts/test-clear.ts",
     "../packages/coreutils/tests/clear-wasi.test.ts",
     "../packages/coreutils/tests/nl-wasi.test.ts",
+    "../packages/coreutils/tests/ls-file-types-wasi.test.ts",
+    "../packages/coreutils/scripts/ls-source.test.ts",
     "../packages/coreutils/scripts/build-nl.ts",
     "../packages/coreutils/scripts/nl-oracle.ts",
     "../packages/coreutils/scripts/nl-source.test.ts",

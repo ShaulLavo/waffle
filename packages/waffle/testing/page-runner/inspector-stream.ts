@@ -2,7 +2,7 @@
 // Protocol keys follow appium-remote-debugger cb98aa87 and WebKit 4c54bb31, not a second browser owner.
 import { createConnection, type Socket } from "node:net"
 import { Frames, frame, isDict, type PlistDict } from "./inspector-plist.js"
-import { HostConsumers } from "./owned-consumers.js"
+import type { HostConsumers } from "./owned-consumers.js"
 import { bounded } from "./driver.js"
 
 export type InspectorEnvelope = { sequence: number; selector: string; argument: PlistDict }

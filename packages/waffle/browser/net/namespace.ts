@@ -272,7 +272,7 @@ export class LoopbackSocket {
   /** A failed socket reports writable so its next write returns the sticky TCP_RESET. */
   writableNow(): boolean {
     if (this.closed) return false
-    return this.failed || !!this.guard(() => this.module.call("net_writable", this.id), 1)
+    return this.failed || Boolean(this.guard(() => this.module.call("net_writable", this.id), 1))
   }
   writable(): Promise<void> {
     if (this.closed || this.writableNow()) return Promise.resolve()

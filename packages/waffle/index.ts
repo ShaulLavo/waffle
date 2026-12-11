@@ -38,6 +38,7 @@ export type {
   BytePath,
   CommitReceipt,
   ContentVersion,
+  DescriptionAccess,
   DirectoryEntry,
   EntryVersion,
   FileIdentity,

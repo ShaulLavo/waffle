@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createRuntime } from "@waffle-os/runtime"
 import { defineProgramPackage } from "@waffle-os/runtime/programs"
-import { DescriptorTable } from "../../core/descriptors.js"
+import type { DescriptorTable } from "../../core/descriptors.js"
 import { createProgramShell } from "./program-shell.js"
 import { wasiCat } from "./wasi-cat.js"
 let attempts = 0

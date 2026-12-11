@@ -207,7 +207,7 @@ function matchesSignature(
   results: readonly number[],
 ): boolean {
   return (
-    !!value &&
+    value !== undefined &&
     value.parameters.length === parameters.length &&
     value.results.length === results.length &&
     value.parameters.every((item, index) => item === parameters[index]) &&

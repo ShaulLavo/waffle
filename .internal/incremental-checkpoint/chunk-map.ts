@@ -42,7 +42,7 @@ export function sameReceipt(left: ExperimentReceipt, right: ExperimentReceipt): 
 
 export function isReceipt(value: unknown): value is ExperimentReceipt {
   return (
-    !!value &&
+    Boolean(value) &&
     typeof value === "object" &&
     "id" in value &&
     typeof value.id === "string" &&
@@ -114,7 +114,7 @@ function isChild(value: unknown): value is [number, Ref] {
 
 function isNode(value: unknown): value is MapNode {
   return (
-    !!value &&
+    Boolean(value) &&
     typeof value === "object" &&
     "children" in value &&
     Array.isArray(value.children) &&
@@ -125,7 +125,7 @@ function isNode(value: unknown): value is MapNode {
 
 function isManifest(value: unknown): value is Manifest {
   return (
-    !!value &&
+    Boolean(value) &&
     typeof value === "object" &&
     "size" in value &&
     typeof value.size === "number" &&

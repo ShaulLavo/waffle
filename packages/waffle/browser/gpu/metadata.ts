@@ -4,7 +4,7 @@ import { outputStruct, utf8CodePointLength, wireNumber, type WireObject } from "
 import { nativeCall, nativeObject, type Dictionary } from "./lowering.js"
 import type { CompletionOwner } from "./completions.js"
 import { GpuLoweringKind, GpuQueryAdapter, GpuWireType } from "./wire-names.js"
-import { GpuCallError, GpuResourceError, ServiceCredit } from "./protocol.js"
+import { type ServiceCredit, GpuCallError, GpuResourceError } from "./protocol.js"
 import { EINVAL } from "../../core/control/errno.js"
 
 const tables: WireTables = gpuStream
