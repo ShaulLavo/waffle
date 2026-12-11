@@ -248,3 +248,97 @@ fn a_misplaced_hint_is_a_pass_bug() {
     let error = interrupt::instrument(&module, &options, &[stray]).unwrap_err();
     assert!(error.reason.contains("no body"), "{error}");
 }
+
+/// A module with no fork whose one body is `nops` `nop`s and a `loop`.
+fn nops(nops: usize) -> Vec<u8> {
+    let body = "nop ".repeat(nops);
+    common::module(&format!(
+        r#"(module (func (export "_start") {body} (loop)))"#
+    ))
+}
+
+/// `process` holds the instrumented module to the transform's cutoff rules: a body that
+/// instrumentation pushes over the cutoff is a breach, and one that was over it already is not.
+#[test]
+fn bodies_instrumentation_pushes_over_the_cutoff_are_breaches() {
+    let cutoff = wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize;
+    // A body of 99,990 bytes: the local count, the `nop`s, the `loop` and the `end`.
+    let crossing = process(&nops(99_985), &ProcessOptions::default()).unwrap();
+    assert!(crossing.fork.is_none());
+    assert!(crossing.largest_body_bytes > cutoff);
+    assert_eq!(crossing.cutoff_breaches, 1);
+    let over = process(&nops(100_100), &ProcessOptions::default()).unwrap();
+    assert!(over.largest_body_bytes > cutoff);
+    assert_eq!(over.cutoff_breaches, 0);
+}
+
+/// The input functions whose bodies the module's branch hint section names.
+fn hinted_functions(module: &[u8]) -> Vec<u32> {
+    let mut functions = Vec::new();
+    for payload in Parser::new(0).parse_all(module) {
+        let Ok(Payload::CustomSection(reader)) = payload else {
+            continue;
+        };
+        let KnownCustom::BranchHints(section) = reader.as_known() else {
+            continue;
+        };
+        for function in section {
+            functions.push(function.unwrap().func);
+        }
+    }
+    functions
+}
+
+/// A fork program whose `$work` body, about 110 KB of statements with a fork every 1,500, is
+/// over the outline threshold.
+fn outlined_work() -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..14_000u32 {
+        if statement % 1500 == 700 {
+            body.push_str("(drop (call $fork))\n");
+        } else {
+            body.push_str(&format!(
+                "(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n"
+            ));
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// With the default thresholds, the transform outlines a normal body over the outline threshold
+/// and hints branches in the functions it outlines; instrumentation moves those hints with their
+/// branches, no body crosses the cutoff, and the program still forks and resumes the same way.
+#[test]
+fn hints_in_outlined_functions_ship_through_process() {
+    let input = outlined_work();
+    let processed = process(&input, &ProcessOptions::default()).unwrap();
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    assert!(fork.normal_outlined_functions > 0, "{fork:?}");
+    assert_eq!(processed.interrupt.branch_hints, fork.branch_hints);
+    assert_eq!(processed.cutoff_breaches, 0);
+    // Functions outlined from normal bodies follow the resume bodies and the functions outlined
+    // from those; instrumentation's one import moves every defined function up by one.
+    let first = fork.resume_base + fork.split_copies + fork.outlined_functions + 1;
+    let outlined = first..first + fork.normal_outlined_functions;
+    let hinted = hinted_functions(&processed.bytes);
+    assert!(
+        hinted.iter().any(|function| outlined.contains(function)),
+        "hinted {hinted:?}, outlined {outlined:?}"
+    );
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let comparison = oracle::compare(&engines, &input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert!(
+        matches!(comparison, oracle::Comparison::Matched { forks } if forks > 0),
+        "{comparison:?}"
+    );
+}

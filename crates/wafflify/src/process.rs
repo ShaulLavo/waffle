@@ -8,7 +8,8 @@
 
 use crate::abi;
 use crate::interrupt::{self, InterruptError, InterruptOptions, InterruptStats};
-use crate::transform::{self, TransformError, TransformOptions, TransformStats};
+use crate::transform::{self, TransformError, TransformOptions, TransformStats, over_cutoff};
+use alloc::vec::Vec;
 use wasmparser::{Parser, Payload};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,10 +36,19 @@ impl core::fmt::Display for ProcessError {
 }
 
 pub struct Processed {
-    pub bytes: alloc::vec::Vec<u8>,
+    pub bytes: Vec<u8>,
     /// What the fork transform did, when the module imports the intrinsic.
     pub fork: Option<TransformStats>,
     pub interrupt: InterruptStats,
+    /// The output's largest function body, in encoded bytes.
+    pub largest_body_bytes: usize,
+    /// Bodies over the optimizing tier's cutoff
+    /// ([`OPTIMIZING_TIER_MAX_BODY_BYTES`](crate::OPTIMIZING_TIER_MAX_BODY_BYTES)) that the
+    /// transform's rules allow none to be: the fork transform's breaches, and every body that
+    /// instrumentation pushes over the cutoff. Instrumentation adds no function, so each body
+    /// keeps the verdict it had before it, and a non-fork module's input bodies over the cutoff
+    /// stay allowed.
+    pub cutoff_breaches: u32,
 }
 
 /// Processes one module.
@@ -46,11 +56,12 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
     if !imports_suspend(bytes) {
         let instrumented = interrupt::instrument(bytes, &options.interrupt, &[])
             .map_err(ProcessError::Interrupt)?;
-        return Ok(Processed {
-            bytes: instrumented.bytes,
-            fork: None,
-            interrupt: instrumented.stats,
-        });
+        return Ok(Processed::measured(
+            bytes,
+            instrumented.bytes,
+            None,
+            instrumented.stats,
+        ));
     }
     let transformed =
         transform::transform(bytes, &options.transform).map_err(ProcessError::Fork)?;
@@ -59,11 +70,55 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
             .map_err(ProcessError::Interrupt)?;
     let mut interrupt = instrumented.stats;
     interrupt.input_bytes = bytes.len();
-    Ok(Processed {
-        bytes: instrumented.bytes,
-        fork: Some(transformed.stats),
+    Ok(Processed::measured(
+        &transformed.bytes,
+        instrumented.bytes,
+        Some(transformed.stats),
         interrupt,
-    })
+    ))
+}
+
+impl Processed {
+    /// Measures the output's bodies against the ones instrumentation read.
+    fn measured(
+        before: &[u8],
+        bytes: Vec<u8>,
+        fork: Option<TransformStats>,
+        interrupt: InterruptStats,
+    ) -> Processed {
+        let before = body_sizes(before);
+        let after = body_sizes(&bytes);
+        let pushed_over = after
+            .iter()
+            .enumerate()
+            .filter(|&(position, &size)| {
+                over_cutoff(size) && !over_cutoff(before.get(position).copied().unwrap_or(0))
+            })
+            .count() as u32;
+        let breaches = fork.as_ref().map_or(0, |stats| stats.cutoff_breaches);
+        Processed {
+            bytes,
+            fork,
+            interrupt,
+            largest_body_bytes: after.iter().copied().max().unwrap_or(0),
+            cutoff_breaches: breaches + pushed_over,
+        }
+    }
+}
+
+/// Every defined function's encoded body size, in code section order, of a module that
+/// validated.
+fn body_sizes(bytes: &[u8]) -> Vec<usize> {
+    Parser::new(0)
+        .parse_all(bytes)
+        .filter_map(|payload| match payload {
+            Ok(Payload::CodeSectionEntry(body)) => {
+                let range = body.range();
+                Some((range.end - range.start) as usize)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether the module imports `wafflify.suspend`. A module that doesn't parse doesn't: the

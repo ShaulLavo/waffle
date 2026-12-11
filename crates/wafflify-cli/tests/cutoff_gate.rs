@@ -30,6 +30,16 @@ fn shielded() -> Vec<u8> {
     .expect("the fixture parses")
 }
 
+/// A module with no fork whose one body is `nops` `nop`s and a `loop`: with 99,985 of them, a
+/// body of 99,990 bytes, under the cutoff until instrumentation adds its checkpoints.
+fn nops(nops: usize) -> Vec<u8> {
+    let body = "nop ".repeat(nops);
+    wat::parse_str(format!(
+        r#"(module (func (export "_start") {body} (loop)))"#
+    ))
+    .expect("the fixture parses")
+}
+
 /// A fresh directory for one test's files.
 fn scratch(name: &str) -> PathBuf {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -81,4 +91,25 @@ fn a_breach_fails_and_writes_nothing_unless_allowed() {
         let written = std::fs::read(&allowed).expect("the allowed module is written");
         assert!(written.starts_with(b"\0asm"));
     }
+}
+
+/// `process` measures the instrumented module: a body that instrumentation pushes over the cutoff
+/// is a breach, though the fork transform never ran.
+#[test]
+fn instrumentation_that_crosses_the_cutoff_fails_process_unless_allowed() {
+    let directory = scratch("instrumentation-cutoff");
+    let input = directory.join("nops.wasm");
+    std::fs::write(&input, nops(99_985)).expect("input written");
+
+    let refused = directory.join("refused.wasm");
+    let (succeeded, stderr) = run("process", &input, &refused, &[]);
+    assert!(!succeeded, "instrumentation's breach must fail process");
+    assert!(stderr.contains("1 bodies over"), "{stderr}");
+    assert!(stderr.contains("--allow-over-cutoff"), "{stderr}");
+    assert!(!refused.exists(), "process must not write a refused module");
+
+    let allowed = directory.join("allowed.wasm");
+    let (succeeded, stderr) = run("process", &input, &allowed, &["--allow-over-cutoff"]);
+    assert!(succeeded, "{stderr}");
+    assert!(allowed.exists());
 }

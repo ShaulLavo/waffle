@@ -737,7 +737,7 @@ fn finish(
     body.finish(first)
 }
 
-fn over_cutoff(bytes: usize) -> bool {
+pub(crate) fn over_cutoff(bytes: usize) -> bool {
     bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize
 }
 

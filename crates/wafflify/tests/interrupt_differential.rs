@@ -3,7 +3,8 @@
 //!
 //! On every module the rewriter accepts, the pass must accept it too and produce the same bytes.
 //! On a module the rewriter refuses by its own rules, the pass must refuse it for the same reason;
-//! only a refusal by the engine's validator, which is the host's, may go unmatched. On fork
+//! only a refusal by the engine's validator, which is the host's, may go unmatched. Where
+//! wasmparser refuses an encoding that an engine accepts, the fixture names both refusals. On fork
 //! modules the pass also writes the fork transform's branch hints, which the rewriter drops; the
 //! comparison removes that one section, and checks that the hints name the input's hinted
 //! branches.
@@ -211,9 +212,12 @@ fn revision_interval_and_signatures_match_typescript() {
 enum Expect {
     Rewritten,
     Refused(&'static str),
+    /// Both refuse it, each for its own reason: the pass for the first, the rewriter for the
+    /// second.
+    RefusedApart(&'static str, &'static str),
 }
 
-use Expect::{Refused, Rewritten};
+use Expect::{Refused, RefusedApart, Rewritten};
 
 const NO_SHARED_MEMORY: &str =
     "supervised threads require one imported shared env.memory with a maximum";
@@ -462,7 +466,7 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
     ),
 ];
 
-/// The validator's refusal: wasmparser and the engine refuse the module before either pass reads it.
+/// The pass's refusal when wasmparser's validator rejects the module.
 const NOT_VALID: &str = "original module is not valid WebAssembly";
 
 /// Bodies whose encoding the text format can't write: a module of one `() -> ()` function with
@@ -470,24 +474,33 @@ const NOT_VALID: &str = "original module is not valid WebAssembly";
 const ENCODED_FIXTURES: &[(&str, &[u8], [Expect; 2])] = &[
     (
         "padded ref.null heap type",
-        // ref.null with func (-16) padded to two bytes, then drop.
+        // ref.null with func (-16) padded to two bytes, then drop. JavaScriptCore validates it and
+        // the rewriter refuses it by its one-byte heap type rule. wasmparser reads only a one-byte
+        // abstract heap type, so it decodes the padding as a negative type index and the pass
+        // reports the module as invalid: a gap in the pass's wording, not in what it accepts.
+        // A supervised thread's rewriter refuses the missing shared memory before it reads code.
         &[0xd0, 0xf0, 0x7f, 0x1a, 0x0b],
-        both(Refused(NOT_VALID)),
+        [
+            RefusedApart(NOT_VALID, REFERENCE_TYPE),
+            RefusedApart(NOT_VALID, NO_SHARED_MEMORY),
+        ],
     ),
+    // JavaScriptCore refuses a padded block type, so the rewriter's engine check refuses these
+    // before its own rules read them.
     (
         "padded empty block type",
         &[0x02, 0xc0, 0x7f, 0x0b, 0x0b],
-        both(Refused(NOT_VALID)),
+        both(RefusedApart(NOT_VALID, NOT_VALID)),
     ),
     (
         "five-byte empty block type",
         &[0x02, 0xc0, 0xff, 0xff, 0xff, 0x7f, 0x0b, 0x0b],
-        both(Refused(NOT_VALID)),
+        both(RefusedApart(NOT_VALID, NOT_VALID)),
     ),
     (
         "padded i32 block type",
         &[0x02, 0xff, 0x7f, 0x41, 0, 0x0b, 0x1a, 0x0b],
-        both(Refused(NOT_VALID)),
+        both(RefusedApart(NOT_VALID, NOT_VALID)),
     ),
     (
         "padded block type index",
@@ -526,6 +539,17 @@ fn same_refusal(
     actual.starts_with(VALIDATOR_REFUSAL) || expected == actual
 }
 
+/// Whether the rewriter refuses `module` for a reason that starts with `reason`.
+fn refused_by_rewriter(
+    rewriter: &mut Rewriter,
+    module: &[u8],
+    options: &InterruptOptions,
+    reason: &str,
+) -> bool {
+    let expected = rewriter.rewrite(module, options).unwrap_err();
+    expected.starts_with(&format!("Cannot instrument WebAssembly: {reason}"))
+}
+
 #[test]
 fn fixtures_match_typescript() {
     let mut rewriter = Rewriter::start();
@@ -551,6 +575,11 @@ fn fixtures_match_typescript() {
                             outcome == Outcome::BothRefused
                                 && reason.starts_with(expected)
                                 && same_refusal(&mut rewriter, &module, &options, reason)
+                        }
+                        (RefusedApart(expected, typescript), Some(reason)) => {
+                            outcome == Outcome::BothRefused
+                                && reason.starts_with(expected)
+                                && refused_by_rewriter(&mut rewriter, &module, &options, typescript)
                         }
                         _ => false,
                     };
