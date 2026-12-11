@@ -8,7 +8,7 @@ Prepare the package normally, then build one external fixture for all browser co
 ```sh
 bun install --frozen-lockfile
 bun run prepare:package
-RUSTUP_HOME=/work/cache/rustup THREAD_FIXTURE_DIR=/absolute/fixture \
+RUSTUP_HOME=/absolute/path/rustup THREAD_FIXTURE_DIR=/absolute/fixture \
   bun packages/waffle/scripts/build-thread-fixture.ts
 THREAD_FIXTURE_DIR=/absolute/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
   bun packages/waffle/tests/threads-runtime-browser-runner.ts chromium firefox webkit

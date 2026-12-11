@@ -35,7 +35,7 @@ import {
 
 function scratchBase(): string {
   const configured =
-    process.env.CLEAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? "/work/tmp"
+    process.env.CLEAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? tmpdir()
   return existsSync(configured) ? configured : tmpdir()
 }
 

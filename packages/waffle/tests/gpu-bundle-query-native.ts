@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import type { Page } from "playwright"
 import { resolve } from "node:path"
@@ -37,7 +38,7 @@ async function invokeControl(page: Page, control: string): Promise<unknown> {
 async function run() {
   const lifecycle = new GpuQualificationLifecycle(90_000)
   try {
-    await lifecycle.init(process.env.TMPDIR ?? "/work/tmp")
+    await lifecycle.init(tmpdir())
     const endpoint = lifecycle.serve(await bundleQueryNativeRoutes())
     console.log(JSON.stringify({ phase: "setup", scratch: lifecycle.scratch, endpoint }))
     const browser = await lifecycle.launch("chromium")

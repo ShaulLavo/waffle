@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -11,7 +12,7 @@ import { TestVfs } from "./vfs-test-fs.ts"
 // The posix-modes C program, built by `bun run test:libc` against the patched sysroot, without
 // Waffle's libc profile, and natively, through real Waffle Workers, a Preview 1 host and Linux.
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES
-const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"
+const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()
 const decoder = new TextDecoder()
 
 async function fixtureModule(file: string): Promise<WebAssembly.Module> {

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { join, resolve, sep } from "node:path"
@@ -39,7 +40,7 @@ if (page === "lookup")
     "lookup needs GIT_BASH_SOURCE and GIT_SHELL_GUEST absolute paths",
   )
 const root = resolve(import.meta.dirname, "..")
-const scratch = await mkdtemp(join(process.env.GIT_SCRATCH ?? "/work/tmp", "git-six-browser-"))
+const scratch = await mkdtemp(join(process.env.GIT_SCRATCH ?? tmpdir(), "git-six-browser-"))
 let server: ReturnType<typeof Bun.serve> | undefined
 let browser: Browser | undefined
 const cleanup = async () => {

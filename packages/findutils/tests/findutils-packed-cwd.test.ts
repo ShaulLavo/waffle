@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
@@ -17,7 +18,7 @@ const workerUrl = new URL("../../waffle/browser/preview1-worker.ts", import.meta
 const decoder = new TextDecoder()
 
 function scratchBase(): string {
-  const base = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? "/work/tmp")
+  const base = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? tmpdir())
   mkdirSync(base, { recursive: true })
   return base
 }
