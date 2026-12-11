@@ -25,6 +25,7 @@ const MAX_STAGE_RIGHTS = 0xffff_ffff_ffff_ffffn
 
 const fail = (errno: number, message: string) => new ProcessError(errno, message)
 const malformed = () => fail(ProcessErrno.INVAL, "malformed spawn request")
+const malformedBinding = () => fail(ProcessErrno.INVAL, "malformed spawn descriptor binding")
 
 /**
  * Copy a cloned array index by index. A structured clone keeps own string-keyed properties,
@@ -87,22 +88,20 @@ function checkedOptionalSlotIncarnation(value: unknown): number | undefined {
 function checkedTtyResource(
   resource: Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }>,
 ): Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }> {
+  if (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE) throw malformed()
+  // Only a slave end may arrive through the controlling terminal or as the host terminal.
+  const slave = resource.role === TtyRole.SLAVE
+  if (resource.viaCtty !== undefined && (typeof resource.viaCtty !== "boolean" || !slave))
+    throw malformed()
+  const hostTerminalSlave = resource.hostTerminalSlave
   if (
-    (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE) ||
-    (resource.viaCtty !== undefined &&
-      (typeof resource.viaCtty !== "boolean" || resource.role !== TtyRole.SLAVE)) ||
-    (resource.hostTerminalSlave !== undefined &&
-      (typeof resource.hostTerminalSlave !== "boolean" ||
-        resource.role !== TtyRole.SLAVE ||
-        resource.viaCtty === true)) ||
-    !Number.isInteger(resource.slot) ||
-    resource.slot < 0 ||
-    !Number.isInteger(resource.generation) ||
-    resource.generation <= 0 ||
-    !Number.isInteger(resource.endpointId) ||
-    resource.endpointId <= 0
+    hostTerminalSlave !== undefined &&
+    (typeof hostTerminalSlave !== "boolean" || !slave || resource.viaCtty === true)
   )
     throw malformed()
+  if (!Number.isInteger(resource.slot) || resource.slot < 0) throw malformed()
+  if (!Number.isInteger(resource.generation) || resource.generation <= 0) throw malformed()
+  if (!Number.isInteger(resource.endpointId) || resource.endpointId <= 0) throw malformed()
   return {
     kind: ResourceKind.TTY,
     slot: resource.slot,
@@ -182,19 +181,15 @@ function checkedFd(value: unknown): DescriptorBinding {
 
 function checkedBinding(value: unknown, resources: number): OwnerWireBinding {
   const binding = value as OwnerWireBinding
-  if (
-    !binding ||
-    !Number.isInteger(binding.fd) ||
-    binding.fd < 0 ||
-    !Number.isInteger(binding.reference) ||
-    binding.reference < 0 ||
-    binding.reference >= resources ||
-    typeof binding.rightsBase !== "bigint" ||
-    typeof binding.rightsInheriting !== "bigint" ||
-    (binding.preopen !== undefined && typeof binding.preopen !== "string") ||
-    (binding.cloexec !== undefined && typeof binding.cloexec !== "boolean")
-  )
-    throw fail(ProcessErrno.INVAL, "malformed spawn descriptor binding")
+  if (!binding || !Number.isInteger(binding.fd) || binding.fd < 0) throw malformedBinding()
+  const reference = binding.reference
+  if (!Number.isInteger(reference) || reference < 0 || reference >= resources)
+    throw malformedBinding()
+  if (typeof binding.rightsBase !== "bigint" || typeof binding.rightsInheriting !== "bigint")
+    throw malformedBinding()
+  if (binding.preopen !== undefined && typeof binding.preopen !== "string") throw malformedBinding()
+  if (binding.cloexec !== undefined && typeof binding.cloexec !== "boolean")
+    throw malformedBinding()
   return {
     fd: binding.fd,
     reference: binding.reference,

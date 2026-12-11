@@ -1724,22 +1724,24 @@ export class ProcessOwnerHost {
 
 /** A queued message that belongs to `root`, one of its images, or one of its pipes. */
 function namesRoot(message: OwnerControlMessage, root: number): boolean {
-  if (message.type === OwnerControlType.ROOT) return message.key === root
-  if (
-    message.type === OwnerControlType.IMAGE ||
-    message.type === OwnerControlType.PIPE_REGISTER ||
-    message.type === OwnerControlType.PIPE_RETIRE ||
-    message.type === OwnerControlType.EXEC_COMMIT ||
-    message.type === OwnerControlType.SIGNAL_PID ||
-    message.type === OwnerControlType.SIGNAL_JOB ||
-    message.type === OwnerControlType.SIGNAL_TARGETS ||
-    message.type === OwnerControlType.TTY_RETAIN_TRANSFER ||
-    message.type === OwnerControlType.TTY_RELEASE_TRANSFER ||
-    message.type === OwnerControlType.TTY_SESSION_LEADER_EXIT ||
-    message.type === OwnerControlType.TTY_PROCESS_EXIT
-  )
-    return message.root === root
-  return false
+  switch (message.type) {
+    case OwnerControlType.ROOT:
+      return message.key === root
+    case OwnerControlType.IMAGE:
+    case OwnerControlType.PIPE_REGISTER:
+    case OwnerControlType.PIPE_RETIRE:
+    case OwnerControlType.EXEC_COMMIT:
+    case OwnerControlType.SIGNAL_PID:
+    case OwnerControlType.SIGNAL_JOB:
+    case OwnerControlType.SIGNAL_TARGETS:
+    case OwnerControlType.TTY_RETAIN_TRANSFER:
+    case OwnerControlType.TTY_RELEASE_TRANSFER:
+    case OwnerControlType.TTY_SESSION_LEADER_EXIT:
+    case OwnerControlType.TTY_PROCESS_EXIT:
+      return message.root === root
+    default:
+      return false
+  }
 }
 
 function namesImage(message: OwnerControlMessage, key: number): boolean {
