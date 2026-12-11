@@ -322,15 +322,20 @@ const nativeComparedFixtures = [
   "libc-pipe-fstat",
   "libc-descriptor-io",
   "libc-socket-poll",
+  "libc-poll-fd-state",
 ] as const
 // The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
 // process object.
 const processComparedFixtures: ReadonlySet<string> = new Set([
   "libc-pipe-fstat",
   "libc-descriptor-io",
+  "libc-poll-fd-state",
 ])
 // The native-compared fixtures that open sockets, so their Waffle build links the sockets object.
-const socketComparedFixtures: ReadonlySet<string> = new Set(["libc-socket-poll"])
+const socketComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-socket-poll",
+  "libc-poll-fd-state",
+])
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj"
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`
