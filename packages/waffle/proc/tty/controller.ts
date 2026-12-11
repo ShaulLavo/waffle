@@ -819,9 +819,12 @@ export class TtyController {
     park?: TtyParkContext,
   ): TtyOpResult {
     const entry = this.requireHeldEndpoint(caller.holder, endpointId)
+    const req = request >>> 0
+    // Linux's hung_up_tty_ioctl: a slave whose master closed refuses every request.
+    if (entry.role === TtyRole.SLAVE && !entry.pair.discipline.masterOpen)
+      throw fail(req === TtyIoctl.TIOCSPGRP ? ENOTTY : EIO, "TTY slave is hung up")
     const stopped = this.checkFirstPassStopped(caller)
     if (stopped) return stopped
-    const req = request >>> 0
     const termiosResult = this.tryIoctlTermios(caller, entry, req, argInt, payload, park)
     if (termiosResult) return termiosResult
     const sessionResult = this.tryIoctlSession(caller, entry, req, argInt)

@@ -738,6 +738,27 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     controller.dispose()
   })
 
+  test("a hung-up slave refuses every ioctl with EIO, and TIOCSPGRP with ENOTTY", () => {
+    const { controller } = makeController()
+    const c = makeCaller()
+    const m = controller.openPtmx(c, 0)
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0))
+    const s = controller.openPeerByMaster(c, m.endpointId, TtyOpenFlag.NOCTTY)
+    controller.closeHold(c.imageKey, m.endpointId)
+    const refusal = (request: number) => {
+      try {
+        controller.ioctl(c, s.endpointId, request, 0, new Uint8Array(TERMIOS_BYTES))
+      } catch (e) {
+        return (e as ProcessError).errno
+      }
+      return 0
+    }
+    expect(refusal(TtyIoctl.TCGETS)).toBe(EIO)
+    expect(refusal(TtyIoctl.TIOCGWINSZ)).toBe(EIO)
+    expect(refusal(TtyIoctl.TIOCSPGRP)).toBe(ENOTTY)
+    controller.dispose()
+  })
+
   test("TCSADRAIN & TCSAFLUSH park until master drains pending output, then apply atomically", () => {
     const { controller } = makeController()
     const c = makeCaller()

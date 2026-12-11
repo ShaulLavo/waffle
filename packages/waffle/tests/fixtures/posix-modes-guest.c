@@ -1,7 +1,7 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
 // per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open, fifo-peers,
-// pty-hangup-read, readdir-types, create-slash and open-slash cases print the same lines
+// pty-hangup, readdir-types, create-slash and open-slash cases print the same lines
 // natively on Linux under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
@@ -86,6 +86,8 @@ static const char *error_name(int error) {
     return "EPERM";
   case EPIPE:
     return "EPIPE";
+  case ENOTTY:
+    return "ENOTTY";
   default:
     return strerror(error);
   }
@@ -704,8 +706,8 @@ static const char *labelled(const char *prefix, const char *name) {
 
 // Once its master closes, a pty slave is hung up, as Linux's tty_vhangup leaves
 // it: input still queued is discarded, every read ends with 0, blocking or not,
-// and a write fails EIO.
-static void pty_hangup_read_mode(const char *prefix, int raw) {
+// a write fails EIO, and so does every ioctl but TIOCSPGRP, which fails ENOTTY.
+static void pty_hangup_mode(const char *prefix, int raw) {
   int slave;
   int master = open_pty_pair(&slave, raw);
   if (write(master, "ab\n", 3) != 3) fail("master write");
@@ -717,6 +719,9 @@ static void pty_hangup_read_mode(const char *prefix, int raw) {
   errno = 0;
   ssize_t written = write(slave, "x", 1);
   printf("%s %zd %s\n", labelled(prefix, "write"), written, error_name(errno));
+  struct termios settings;
+  refused_line(labelled(prefix, "tcgetattr"), tcgetattr(slave, &settings));
+  refused_line(labelled(prefix, "tcsetpgrp"), tcsetpgrp(slave, getpgrp()));
   close(slave);
   master = open_pty_pair(&slave, raw);
   close(master);
@@ -726,9 +731,9 @@ static void pty_hangup_read_mode(const char *prefix, int raw) {
   close(slave);
 }
 
-static void pty_hangup_read_case(void) {
-  pty_hangup_read_mode("canonical", 0);
-  pty_hangup_read_mode("raw", 1);
+static void pty_hangup_case(void) {
+  pty_hangup_mode("canonical", 0);
+  pty_hangup_mode("raw", 1);
 }
 #endif
 
@@ -1251,7 +1256,7 @@ int main(int argc, char **argv) {
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);
   else if (strcmp(mode, "fifo-peers") == 0) fifo_peers_case(dir);
-  else if (strcmp(mode, "pty-hangup-read") == 0) pty_hangup_read_case();
+  else if (strcmp(mode, "pty-hangup") == 0) pty_hangup_case();
   else if (strcmp(mode, "readdir-types") == 0) readdir_types_case(dir);
 #endif
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
