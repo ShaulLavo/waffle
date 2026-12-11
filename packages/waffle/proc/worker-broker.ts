@@ -568,7 +568,7 @@ export class WorkerProcessBroker {
       let authenticated = false
       try {
         authenticated =
-          !!sender &&
+          sender !== undefined &&
           !this.disposed &&
           sender.pid === message.transport.pid &&
           sender.generation === message.transport.generation &&
@@ -749,7 +749,7 @@ export class WorkerProcessBroker {
       const sender = this.get(senderPid ?? transport.pid)
       const live = () =>
         !this.disposed &&
-        !!sender &&
+        sender !== undefined &&
         sender.pid === transport.pid &&
         workerProcessDirectoryId(sender) === workerProcessDirectoryId(transport) &&
         !readOutcome(workerProcessState(sender).signals.outcome)

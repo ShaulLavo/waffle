@@ -251,7 +251,7 @@ export async function browserQuietStartFailure(
     assert(output.length === 0, `Waffle wrote to terminal: ${output.map(String).join()}`)
     assert(reader.tryRead([new Uint8Array(1)]) === 0, "Waffle wrote to child/grandchild pipe")
     assert(
-      errors.length === 1 && errors[0] instanceof Error && !!errors[0].stack,
+      errors.length === 1 && errors[0] instanceof Error && Boolean(errors[0].stack),
       `expected exactly one full host diagnostic: ${errors.map(String).join("; ")}`,
     )
     if (stage === "lazy-loader" || stage === "nested")
