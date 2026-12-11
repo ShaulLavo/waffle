@@ -446,6 +446,16 @@ export class KernelSocketEndpoint {
     return err
   }
 
+  /**
+   * The pending error a send reports before it writes. A TCP send reports it once, as Linux's
+   * sk_stream_error and sk_stream_wait_connect do; a Unix stream send never takes it, leaving it
+   * for the read, as unix_stream_sendmsg does.
+   */
+  takeSendError(): number {
+    if (this.domain === NetDomain.UNIX) return 0
+    return this.takeSoError()
+  }
+
   peekSoError(): number {
     return this.soError
   }
@@ -716,18 +726,6 @@ export class KernelSocketEndpoint {
     this.setSoError(finned ? EPIPE : ECONNRESET)
   }
 
-  /**
-   * A shut or reset socket's send error. Linux's sk_stream_error reports a TCP socket's pending
-   * error once, then `EPIPE`; a Unix stream send fails `EPIPE` and leaves the error pending.
-   */
-  private sendFailure(): number {
-    if (this.domain === NetDomain.UNIX) return EPIPE
-    const pending = this.takeSoError()
-    if (pending === 0) return EPIPE
-    this.notifyChange()
-    return pending
-  }
-
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
   createOutboundSink(shouldAbortConnect?: () => boolean): {
     readonly sink: OutboundSink
@@ -978,8 +976,8 @@ export class KernelSocketEndpoint {
       return { kind: SocketCallResult.Error, errno: EBADF }
     if (this.state !== SocketState.Connected || !this.transport)
       return { kind: SocketCallResult.Error, errno: ENOTCONN }
-    if (this.shutWr || this.peerReset)
-      return { kind: SocketCallResult.Error, errno: this.sendFailure() }
+    // A pending error went first, through takeSendError; a shut or reset socket then fails EPIPE.
+    if (this.shutWr || this.peerReset) return { kind: SocketCallResult.Error, errno: EPIPE }
     // A TCP peer that closed takes the bytes and answers with a reset, as Linux's peer does.
     if (this.peerClosed && this.domain !== NetDomain.UNIX) {
       this.resetByPeer()

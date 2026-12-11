@@ -1938,7 +1938,7 @@ Accept validates flags and the entire output span before consuming a connection 
 socket descriptor. Errors leave the output and pending accept unchanged. Listener read, write and
 shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
-Closing the last listener reference closes queued unaccepted connections but preserves accepted
+Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close
 rules. Revocation interrupts a blocking accept through the existing worker liveness check.
 

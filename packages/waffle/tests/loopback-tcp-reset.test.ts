@@ -52,7 +52,10 @@ function drainedRead(endpoint: KernelSocketEndpoint): number {
   return recvTerminalReply(endpoint, NET_RECV_STOP).errno
 }
 
+/** A send as the socket router makes it: a pending error first, then the write. */
 function send(endpoint: KernelSocketEndpoint) {
+  const pending = endpoint.takeSendError()
+  if (pending !== 0) return { kind: SocketCallResult.Error, errno: pending }
   return endpoint.writeBytes(enc.encode("z"))
 }
 
