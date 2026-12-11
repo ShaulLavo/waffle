@@ -34,7 +34,8 @@ test("reservation includes the last slot before conversion and rejects reentry w
   } finally {
     gate.resolve()
     await Promise.all(prefix)
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
   }
   expect(reporter.observation.ackedThrough).toBe(62)
 })
@@ -75,7 +76,8 @@ test("capacity refusal preserves the healthy prefix and refuses further conversi
   } finally {
     gate.resolve()
     await Promise.all(prefix)
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
   }
   expect(reporter.observation.ackedThrough).toBe(63)
   expect(reporter.observation.failure).toContain("capacity")
@@ -113,7 +115,8 @@ for (const phase of ["fetch", "parse"] as const) {
     } finally {
       gate.resolve()
       await observed
-      reporter.stop()
+      // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+      void reporter.stop()
     }
     await expect(sending).rejects.toThrow("host cancellation")
     expect(reporter.observation.pending).toBe(0)

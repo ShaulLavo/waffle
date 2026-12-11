@@ -67,9 +67,7 @@ function cleanup() {
     },
     {
       name: "listenerStopped",
-      run: () => {
-        server?.stop(true)
-      },
+      run: () => server?.stop(true),
     },
     {
       name: "scratchRemoved",

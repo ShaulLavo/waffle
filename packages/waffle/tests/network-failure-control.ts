@@ -6,21 +6,26 @@ import type { BufferExports } from "../browser/net/network.buffer.js"
 
 let entries = 0,
   factories = 0
-mock.module(fileURLToPath(new URL("../browser/net/network.buffer.js", import.meta.url)), () => ({
-  instantiate(imports: Parameters<typeof original>[0]): BufferExports {
-    factories++
-    return new Proxy(original(imports), {
-      get(target, property, receiver): unknown {
-        const value: unknown = Reflect.get(target, property, receiver)
-        if (typeof value !== "function") return value
-        return (...args: number[]) => {
-          entries++
-          return value(...args)
-        }
-      },
-    })
-  },
-}))
+// The module is not loaded yet, so registering returns nothing to wait for; Bun runs the
+// factory on first import.
+void mock.module(
+  fileURLToPath(new URL("../browser/net/network.buffer.js", import.meta.url)),
+  () => ({
+    instantiate(imports: Parameters<typeof original>[0]): BufferExports {
+      factories++
+      return new Proxy(original(imports), {
+        get(target, property, receiver): unknown {
+          const value: unknown = Reflect.get(target, property, receiver)
+          if (typeof value !== "function") return value
+          return (...args: number[]) => {
+            entries++
+            return value(...args)
+          }
+        },
+      })
+    },
+  }),
+)
 const { NetHelper, NetNamespace } = await import("../browser/net/helper.js")
 const { NetHost } = await import("../browser/net/host.js")
 const { createRing } = await import("../browser/net/ring.js")

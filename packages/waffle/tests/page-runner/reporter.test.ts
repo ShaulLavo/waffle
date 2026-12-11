@@ -83,7 +83,8 @@ test("heartbeat is independent of a blocked report and permits only one request 
     expect(reports).toBe(1)
     expect(beats).toBe(1)
   } finally {
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
     release()
     await pending
   }
@@ -152,7 +153,8 @@ test("heartbeat holds one physical parse after abort and reports one sticky fail
     expect(beats).toBe(1)
     expect(failures).toEqual(["capacity"])
   } finally {
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
     gate.resolve()
     await Bun.sleep(0)
   }

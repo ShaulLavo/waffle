@@ -38,7 +38,10 @@ async function runGate(
   const [stdout, stderr, exit] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
-    child.exited.finally(() => retireCommandGroup(child.pid)),
+    child.exited.then(async (code) => {
+      await retireCommandGroup(child.pid)
+      return code
+    }),
   ])
   checkStopped()
   return { exit, output: stdout + stderr }

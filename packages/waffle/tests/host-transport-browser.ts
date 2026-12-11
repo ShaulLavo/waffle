@@ -42,7 +42,7 @@ async function filesystemLanes(runtime: Runtime, transport: ProcessFilesystem): 
     check(connectSibling && detachSibling && stageSuccessor, "missing filesystem transport")
     const child = childIdentityWithPoisonedSharedBuffer(connection)
     transport.connect(child).port.close()
-    transport.reap(child)
+    await transport.reap(child)
     const sibling = connectSibling(connection)
     sibling.port.close()
     detachSibling(sibling)

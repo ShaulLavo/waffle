@@ -24,7 +24,7 @@ const pageSteps = new LinkPageSteps()
 async function cleanup() {
   const errors: unknown[] = []
   try {
-    server?.stop(true)
+    await server?.stop(true)
   } catch (error) {
     errors.push(error)
   }

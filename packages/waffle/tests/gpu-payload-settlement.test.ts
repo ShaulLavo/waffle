@@ -215,7 +215,7 @@ test("payload terminal observation joins real native settlement with the service
     }
   } finally {
     try {
-      service.dispose()
+      await service.dispose()
     } finally {
       restoreFill()
       disposeReader.mockRestore()

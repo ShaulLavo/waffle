@@ -10,7 +10,7 @@ import { inProcessOwner } from "./owner-page-helpers.ts"
 
 let runtime: Runtime | undefined
 let tables: DescriptorTable[] = []
-let cleanups: Array<() => void> = []
+let cleanups: Array<() => void | Promise<void>> = []
 const originalFetch = globalThis.fetch
 let fetchSpy: Mock<(...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>>
 beforeEach(() => {
@@ -18,7 +18,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
-  for (const cleanup of cleanups) cleanup()
+  for (const cleanup of cleanups) await cleanup()
   await runtime?.dispose()
   runtime = undefined
   for (const table of tables) table.dispose()
@@ -263,7 +263,7 @@ test("removal aborts native fetch while headers are stalled", async () => {
   })
   cleanups.push(() => {
     reply.resolve(new Response())
-    server.stop(true)
+    return server.stop(true)
   })
   fetchSpy.mockImplementation(originalFetch)
   const owner = await create(undefined, new URL("/cat.wasm", server.url))

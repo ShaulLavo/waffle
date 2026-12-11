@@ -116,7 +116,9 @@ function fifo() {
   const open = (access: FifoAccess, nonBlock = false, signal = new AbortController().signal) =>
     table.open(inode(), { access, nonBlock, opener: 1, signal })
   /** The next inode close waits for `until`, as a real close waits on its mount. */
-  const holdNextClose = (until: Promise<void>) => (heldClose = until)
+  const holdNextClose = (until: Promise<void>) => {
+    heldClose = until
+  }
   return { page, table, open, closed: () => closed, holdNextClose }
 }
 
