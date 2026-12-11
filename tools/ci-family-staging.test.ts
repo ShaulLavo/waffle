@@ -142,8 +142,7 @@ function familiesLoaded(files: readonly string[]): Set<string> {
 }
 
 /** Each place a job loads a family index before that family's last staging step. */
-function unstagedLoads(jobName: string): string[] {
-  const steps = list(record(jobs[jobName]).steps)
+function unstagedLoads(jobName: string, steps = list(record(jobs[jobName]).steps)): string[] {
   const names = steps.map((step) => String(step.name ?? ""))
   const staging = stagingSteps[jobName] ?? {}
   return steps.flatMap((step, index) => {
@@ -174,5 +173,26 @@ test("every CI step that loads a family index runs after the family is staged", 
     const names = list(record(jobs[job]).steps).map((step) => String(step.name ?? ""))
     for (const step of Object.values(families)) expect(names, `${job}: ${step}`).toContain(step)
   }
-  expect(Object.keys(jobs).flatMap(unstagedLoads)).toEqual([])
+  expect(Object.keys(jobs).flatMap((job) => unstagedLoads(job))).toEqual([])
+})
+
+const echoTest = "bun test packages/coreutils/tests/echo-wasi.test.ts"
+const programSteps = list(record(jobs.programs).steps)
+
+test("a quoted entry before staging is still a family load", () => {
+  const early = { name: "Early echo", run: 'bun test "packages/coreutils/tests/echo-wasi.test.ts"' }
+  expect(unstagedLoads("programs", [early])).toContain(
+    'programs: "Early echo" loads the coreutils index before it is staged',
+  )
+})
+
+test("a later step can run without the coreutils build or restore", () => {
+  const late = { name: "Late echo", if: "needs.artifacts.outputs.sed == 'true'", run: echoTest }
+  expect(unstagedLoads("programs", programSteps.concat(late))).toContain(
+    'programs: "Late echo" can load coreutils without selecting coreutils',
+  )
+})
+
+test("a missing package script cannot prove a step loads no families", () => {
+  expect(() => launchedFiles("bun run no-such-script", ".")).toThrow("no-such-script")
 })
