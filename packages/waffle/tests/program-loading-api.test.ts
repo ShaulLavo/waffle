@@ -11,12 +11,16 @@ import {
 } from "../programs/index.js"
 import { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
-import { waitStatus } from "../proc/outcome.js"
+import { readOutcome, waitStatus } from "../proc/outcome.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { supervisedHost } from "./support/process-host.ts"
-import { startChild } from "./support/spawn.ts"
+import { BrowserProcessBroker } from "../browser/process-broker.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { findDirectoryProcess } from "../proc/directory/state.js"
+import { pageRootClient } from "./fixtures/page-root-client.js"
+import { inProcessOwner } from "./owner-page-helpers.ts"
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 
@@ -54,6 +58,40 @@ async function rejects(pending: Promise<unknown>): Promise<unknown> {
     },
     (error: unknown) => error,
   )
+}
+/** Workers with an in-process owner whose page deliveries the test can hold. */
+function ownerWorkers(owner: ReturnType<typeof inProcessOwner>): RuntimeOptions["workers"] {
+  return { fs: new URL("../browser/fs-worker.ts", import.meta.url), processOwner: owner.source }
+}
+/** The default broker, collecting its host diagnostics instead of printing them. */
+function reportingHost(reports: unknown[]) {
+  return supervisedHost(
+    (options) => new BrowserProcessBroker({ ...options, onError: (error) => reports.push(error) }),
+  )
+}
+/** A page runtime root whose children spawn through the process owner. */
+async function pageRoot(target: Runtime) {
+  const service = await target.processes()
+  const page = pageRootClient(target)
+  await service.adoptRuntimeRoot(page.root, { memory: [] })
+  const client = page.connect(service)
+  return {
+    pid: page.root.pid,
+    /** The child's pid once the owner commits it; the page admits it separately. */
+    publish: (executable: string) =>
+      publishHostSpawn(client, page.root.pid, {
+        executable,
+        argv: [executable],
+        env: {},
+        cwd: "/",
+        job: 0,
+        fds: [],
+      }),
+    outcome: (pid: number) => {
+      const state = findDirectoryProcess(page.root, pid)
+      return state ? readOutcome(state.signals.outcome) : undefined
+    },
+  }
 }
 function fixture(options: { gate?: Promise<void>; fail?: number } = {}) {
   let attempts = 0
@@ -537,9 +575,12 @@ test("S8: direct handle removal failure latches dirty state, blocks new spawns, 
   })
   const live = fixture()
   let liveContext: Parameters<GuestLauncher>[0] | undefined
-  const host = supervisedHost()
+  const reports: unknown[] = []
+  const host = reportingHost(reports)
+  const processOwner = inProcessOwner()
   const owner = create({
     processHost: host.processHost,
+    workers: ownerWorkers(processOwner),
     programs: {
       onDemand: [broken, live.pkg],
       launcher: (guest) => {
@@ -552,45 +593,32 @@ test("S8: direct handle removal failure latches dirty state, blocks new spawns, 
   await owner.programs.ready
   const service = await owner.processes()
   const supervisor = await host.supervisor(owner)
-  const rootPid = supervisor.createRoot()
-  const livePid = startChild(supervisor, rootPid, {
-    executable: "/bin/cat",
-    argv: ["cat"],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  const root = await pageRoot(owner)
+  const livePid = await root.publish("/bin/cat")
+  await service.admitted(livePid)
   while (!liveContext) await Bun.sleep(1)
-  // Reserve a child BEFORE the dirty latch trips, without starting it yet.
-  const reservedPid = supervisor.reserveSpawn(rootPid, {
-    executable: "/bin/cat",
-    argv: ["cat"],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  // The owner reserves a child BEFORE the dirty latch trips; the page admits it only after.
+  processOwner.hold()
+  const reservedPid = await root.publish("/bin/cat")
   // Direct ProgramHandle.remove() outside add() fails in package dispose().
   expect(await rejects(owner.programs.get("broken")!.remove())).toBe(disposeFailure)
-  // New spawns through the supervisor and roots through the borrowed service reject synchronously.
-  expect(() =>
-    supervisor.reserveSpawn(rootPid, {
-      executable: "/bin/cat",
-      argv: ["cat"],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    }),
-  ).toThrow(ProgramRollbackError)
+  // New roots through the borrowed service reject synchronously.
   expect(() => service.reserveRoot({})).toThrow(ProgramRollbackError)
-  // Pre-latch reservation reaching start() settles cleanly to start-failed.
-  await supervisor.start(reservedPid)
-  expect(await supervisor.wait(rootPid, reservedPid)).toMatchObject({ kind: "start-failed" })
+  // The page refuses the pre-latch reservation at admission: it settles to start-failed.
+  await processOwner.deliver()
+  await service.admitted(reservedPid)
+  expect(root.outcome(reservedPid)).toMatchObject({ kind: "start-failed" })
+  // A spawn after the latch is refused the same way.
+  const latePid = await root.publish("/bin/cat")
+  await service.admitted(latePid)
+  expect(root.outcome(latePid)).toMatchObject({ kind: "start-failed" })
+  expect(reports).toEqual([expect.any(ProgramRollbackError), expect.any(ProgramRollbackError)])
   // Already-running work can still be killed, waited, and disposed.
   supervisor.kill(livePid, 9)
-  expect(await supervisor.wait(rootPid, livePid)).toMatchObject({ kind: "signaled", code: 9 })
+  expect(await supervisor.waitForExit(root.pid, livePid)).toMatchObject({
+    kind: "signaled",
+    code: 9,
+  })
   expect(await rejects(owner.dispose())).toBeInstanceOf(AggregateError)
   runtime = undefined
 })
@@ -608,33 +636,25 @@ test("S8: multi-member add rollback failure throws ProgramRollbackError and fenc
     name: "second-member",
     programs: [{ path: "/usr/bin/second-member", source: async () => wasiCat() }],
   })
-  const host = supervisedHost()
-  const owner = create({ processHost: host.processHost })
+  const reports: unknown[] = []
+  const host = reportingHost(reports)
+  const processOwner = inProcessOwner()
+  const owner = create({ processHost: host.processHost, workers: ownerWorkers(processOwner) })
   await owner.filesystem.writeFile("/usr/bin/second-member", "foreign")
-  const supervisor = await host.supervisor(owner)
-  const rootPid = supervisor.createRoot()
-  const reservedPid = supervisor.reserveSpawn(rootPid, {
-    executable: "/usr/bin/first-member",
-    argv: ["first-member"],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  const service = await owner.processes()
+  const root = await pageRoot(owner)
+  // The owner reserves a child before the rollback latches; the page admits it only after.
+  processOwner.hold()
+  const reservedPid = await root.publish("/usr/bin/first-member")
   const failure = await rejects(owner.programs.onDemand(pkg1, pkg2))
   expect(failure).toBeInstanceOf(ProgramRollbackError)
-  expect(() =>
-    supervisor.reserveSpawn(rootPid, {
-      executable: "/usr/bin/first-member",
-      argv: ["first-member"],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    }),
-  ).toThrow(ProgramRollbackError)
-  await supervisor.start(reservedPid)
-  expect(await supervisor.wait(rootPid, reservedPid)).toMatchObject({ kind: "start-failed" })
+  await processOwner.deliver()
+  await service.admitted(reservedPid)
+  expect(root.outcome(reservedPid)).toMatchObject({ kind: "start-failed" })
+  const latePid = await root.publish("/usr/bin/first-member")
+  await service.admitted(latePid)
+  expect(root.outcome(latePid)).toMatchObject({ kind: "start-failed" })
+  expect(reports).toEqual([expect.any(ProgramRollbackError), expect.any(ProgramRollbackError)])
   expect(await rejects(owner.dispose())).toBeInstanceOf(AggregateError)
   runtime = undefined
 })

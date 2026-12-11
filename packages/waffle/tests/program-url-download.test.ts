@@ -5,6 +5,9 @@ import { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { supervisedHost, type ProcessHostFactory } from "./support/process-host.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { pageRootClient } from "./fixtures/page-root-client.js"
+import { inProcessOwner } from "./owner-page-helpers.ts"
 
 let runtime: Runtime | undefined
 let tables: DescriptorTable[] = []
@@ -29,6 +32,7 @@ async function create(
   maxDownloadBytes?: number,
   url = new URL("https://program.invalid/cat.wasm"),
   processHost?: ProcessHostFactory,
+  processOwner?: () => Worker,
 ) {
   const pkg = defineProgramPackage({
     name: "download",
@@ -42,7 +46,7 @@ async function create(
     ],
   })
   runtime = createRuntime({
-    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url), processOwner },
     filesystem: { storage: "memory" },
     programs: { onDemand: [pkg] },
     processHost,
@@ -357,11 +361,13 @@ test("canceling one execution leaves a joined preload alive", async () => {
     return new Response(fixture.body)
   })
   const host = supervisedHost()
-  const owner = await create(undefined, undefined, host.processHost)
+  const owner = await create(undefined, undefined, host.processHost, inProcessOwner().source)
   const service = await owner.processes()
   const supervisor = await host.supervisor(owner)
-  const root = supervisor.createRoot()
-  const child = supervisor.reserveSpawn(root, {
+  const page = pageRootClient(owner)
+  await service.adoptRuntimeRoot(page.root, { memory: [] })
+  const root = page.root.pid
+  const child = await publishHostSpawn(page.connect(service), root, {
     executable: "/bin/cat",
     argv: ["cat"],
     env: {},
@@ -369,6 +375,7 @@ test("canceling one execution leaves a joined preload alive", async () => {
     job: 0,
     fds: [],
   })
+  await service.admitted(child)
   const start = supervisor.start(child)
   await fixture.reading
   const preload = owner.programs.preload("cat")

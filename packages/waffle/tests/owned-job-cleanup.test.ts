@@ -63,8 +63,8 @@ import {
   isFilesystemKernelFdToken,
 } from "../proc/filesystem-codec.js"
 import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js"
-import { spawnableFilesystem } from "./owner-page-helpers.js"
-import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
+import { inProcessOwner, spawnFromRoot, spawnableFilesystem } from "./owner-page-helpers.js"
+import type { ProcessController } from "../browser/process-broker/contracts.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 import { settledOwner } from "./support/spawn.ts"
 import { ownedSupervisor } from "./support/owned-supervisor.ts"
@@ -79,6 +79,49 @@ function testFilesystem() {
   return fs
 }
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+/** Outcomes, not durations: the cap only turns a hang into a failure. */
+async function until(check: () => boolean): Promise<void> {
+  const deadline = performance.now() + 10_000
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error("condition did not settle")
+    await turn()
+  }
+}
+const unusedCodec: WorkerDescriptorCodec = {
+  export(): never {
+    throw new Error("unused export")
+  },
+  import(): never {
+    throw new Error("unused import")
+  },
+  discard() {},
+}
+/** A page runtime root adopted by `broker`, whose children spawn through the process owner. */
+async function brokerRoot(
+  broker: BrowserProcessBroker,
+  identities: ProcessIdentityAllocator,
+  controller: ProcessController = {},
+) {
+  const transport = createWorkerProcessTransport({
+    pid: identities.pid(),
+    job: identities.job(),
+    identity: identities.buffer,
+  })
+  transport.data = { filesystem: createTestVfsIdentity() }
+  await broker.adoptRuntimeRoot(transport, { memory: [], ...controller })
+  const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
+    transport,
+    descriptors: new DescriptorTable(),
+    codec: unusedCodec,
+    postMessage: () => {},
+    processOwner: broker.processOwner(transport.pid),
+  })
+  return {
+    pid: transport.pid,
+    spawn: (request: SpawnRequest) => spawnFromRoot(broker, client, request),
+  }
+}
 /** The reason `spawned` was refused, or undefined if it succeeded; handled at once. */
 const refusal = (spawned: Promise<number>): Promise<unknown> =>
   spawned.then(
@@ -842,15 +885,17 @@ test("global shutdown retains shared owned dependencies until fences and physica
   expect(findDirectoryJob(f.transport.directory, job)).toBeUndefined()
   expect(Array.from(f.s.table.values())).toEqual([])
 })
-test("browser global shutdown joins failed-launch controller stops and parent handles without a cleanup cycle", async () => {
+test("browser global shutdown joins failed-launch controller stops and the owning root's stop without a cleanup cycle", async () => {
   const identities = new ProcessIdentityAllocator()
   const registry = new ExecutableRegistry()
-  registry.register("owner", { module, adapter: "fixture" })
+  // The page starts the child as it admits it; the rejection waits for its controller.
+  const registered = Promise.withResolvers<void>()
   registry.register("reject", {
     adapter: "fixture",
-    module: () => {
-      throw new Error("module rejected")
-    },
+    module: () =>
+      registered.promise.then(() => {
+        throw new Error("module rejected")
+      }),
   })
   const fence = Promise.withResolvers<void>()
   const childStop = Promise.withResolvers<void>()
@@ -858,27 +903,23 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
   let parentStopping = false,
     childStopping = false
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table: new ProcessTable(identities),
     registry,
     onError() {},
-    filesystem: {
-      serveKernelEndpoints: () => Promise.resolve(),
-      initProcessCwd: noRootRecord,
+    filesystem: spawnableFilesystem({
       connect(): never {
         throw new Error("unused")
       },
       revoke() {},
       reap() {},
       async quiesce() {},
-    },
-    launch: () => ({
-      terminate() {
-        parentStopping = true
-        return ownerStop.promise
-      },
     }),
+    launch() {
+      throw new Error("must not launch a rejected module")
+    },
   })
   cleanups.push(async () => {
     fence.resolve()
@@ -886,11 +927,16 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
     ownerStop.resolve()
     await broker.dispose()
   })
-  const root = await broker.adoptRoot({ memory: [] })
+  // The root is the caller that owns the child's caller-fatal job; its physical stop is the
+  // parent's handle global shutdown must join.
+  const root = await brokerRoot(broker, identities, {
+    stop() {
+      parentStopping = true
+      return ownerStop.promise
+    },
+  })
   const s = await broker.ready()
-  const owner = s.reserveSpawn(root, { ...spec(), executable: "owner" })
-  await s.start(owner)
-  const child = s.reserveSpawn(owner, { ...spec(true), executable: "reject" })
+  const child = await root.spawn({ ...spec(true), executable: "reject" })
   broker.registerController(child, {
     quiesce: () => fence.promise,
     stop() {
@@ -898,8 +944,9 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
       return childStop.promise
     },
   })
+  registered.resolve()
   await s.start(child)
-  const done = s.waitForExit(root, owner)
+  const done = s.waitForExit(0, root.pid)
   let disposed = false
   const disposal = broker.dispose().then(() => {
     disposed = true
@@ -909,7 +956,7 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
   await turn()
   expect(parentStopping).toBe(true)
   expect(childStopping).toBe(true)
-  expect(s.get(owner)?.result).toBeNull()
+  expect(s.get(root.pid)?.result).toBeNull()
   childStop.resolve()
   await turn()
   expect(disposed).toBe(false)
@@ -1391,56 +1438,55 @@ test("a page pump mirrors a shared ordinary disarm into the host job record", as
   expect(f.s.job(job)?.lifetimeState).toBe("disarmed")
   expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull()
 })
-test("the default browser broker console report lists a failed physical stop cause and redacts URL secrets", async () => {
+test("the default browser broker console report lists a failed physical stop as its cleanup cause and redacts URL secrets", async () => {
   const identities = new ProcessIdentityAllocator()
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "fixture" })
   const stopError = new Error(
     "worker refused stop at https://agent:hunter2@stop.example/v1?token=s1#f1",
   )
-  let child = 0
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table: new ProcessTable(identities),
     registry,
-    filesystem: {
-      serveKernelEndpoints: () => Promise.resolve(),
-      initProcessCwd: noRootRecord,
+    filesystem: spawnableFilesystem({
       connect(): never {
         throw new Error("unused")
       },
       revoke() {},
       reap() {},
       async quiesce() {},
-    },
-    launch: (context) => ({
-      terminate() {
-        if (context.pid === child) return Promise.reject(stopError)
-      },
+    }),
+    launch: () => ({
+      terminate: () => Promise.reject(stopError),
     }),
   })
   const spy = spyOn(console, "error").mockImplementation(() => {})
-  try {
-    const root = await broker.adoptRoot({ memory: [] })
-    const s = await broker.ready()
-    const owner = s.reserveSpawn(root, spec())
-    await s.start(owner)
-    child = s.reserveSpawn(owner, spec(true))
-    await s.start(child)
-    s.kill(owner, 9)
-    await turn()
-    await turn()
-    const report = spy.mock.calls.find(
-      (args) =>
-        args.length === 1 &&
-        typeof args[0] === "string" &&
-        args[0].includes("process physical retirement failed"),
+  const reported = (text: string) =>
+    spy.mock.calls.find(
+      (args) => args.length === 1 && typeof args[0] === "string" && args[0].includes(text),
     )?.[0] as string | undefined
-    expect(report).toBeDefined()
-    expect(report).toContain(
-      "caused by Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
-    )
+  const redacted =
+    "Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]"
+  try {
+    const root = await brokerRoot(broker, identities)
+    const s = await broker.ready()
+    const child = await root.spawn(spec())
+    await s.start(child)
+    s.kill(child, 9)
+    // The failed stop is reported at once, then listed as the cause of the broker's cleanup failure.
+    await until(() => reported("worker refused stop") !== undefined)
+    expect(reported("worker refused stop")).toContain(redacted)
+    expect(
+      await broker.dispose().then(
+        () => undefined,
+        (error: unknown) => error,
+      ),
+    ).toBeInstanceOf(AggregateError)
+    await until(() => reported("Process broker cleanup failed") !== undefined)
+    expect(reported("Process broker cleanup failed")).toContain(`  - ${redacted}`)
     const serializedCalls = spy.mock.calls.map((args) => args.map(String).join(" "))
     expect(serializedCalls.length).toBeGreaterThan(0)
     for (const line of serializedCalls) {

@@ -31,7 +31,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js"
-import { ProcessErrno, type SpawnRequest } from "../proc/types.js"
+import { ProcessErrno, type ProcessExit, type SpawnRequest } from "../proc/types.js"
 import {
   attachOwner,
   guestChannel,
@@ -66,7 +66,6 @@ import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js"
 import { mainImageOwner } from "./fixtures/image-owner.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { startChild } from "./support/spawn.js"
 
 function chargedRegistry(
   reservations: RuntimeReservations,
@@ -173,19 +172,38 @@ async function admitChild(broker: BrowserProcessBroker, owner: InProcessOwner, p
   await owner.deliver()
   await broker.admitted(pid)
 }
-async function reserveFixtureChild(broker: BrowserProcessBroker, executable: string) {
-  const root = await broker.adoptRoot({ memory: [] })
+/**
+ * Spawn `executable` from an adopted page root through the in-process owner. The page starts the
+ * child as it admits it, so a test that acts before the start settles gates the fixture's module.
+ */
+async function ownerFixtureChild(
+  broker: BrowserProcessBroker,
+  identities: ProcessIdentityAllocator,
+  executable: string,
+  argv: string[] = [],
+) {
+  const { root, notices, client } = adoptedRootClientFixture(identities, 8)
+  await broker.adoptRuntimeRoot(root, { memory: [] })
+  attachOwner(broker, client)
+  const pid = await spawnFromRoot(broker, client, { executable, argv })
   const supervisor = await broker.ready()
-  const pid = supervisor.reserveSpawn(root, {
-    executable,
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  })
-  return { root, supervisor, pid }
+  const job = supervisor.jobOf(pid)
+  /** The root collects the child's background job once it is empty, as a page embedder does. */
+  const reap = async () => {
+    let result: ProcessExit | null = null
+    await until(() => (result = client.waitJob(root.pid, job)) !== null)
+    while (notices.length) await broker.runtimeMessage(notices.shift()!, root.pid)
+    return result!
+  }
+  return { root: root.pid, supervisor, pid, reap }
 }
+
+/** A registry module factory that settles with `outcome` only once the test opens it. */
+function gatedModule(outcome: () => WebAssembly.Module) {
+  const gate = Promise.withResolvers<void>()
+  return { module: () => gate.promise.then(outcome), open: () => gate.resolve() }
+}
+const emptyModule = () => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 
 function pipeClientFixture(identities: ProcessIdentityAllocator) {
   const root = createWorkerProcessTransport({
@@ -922,103 +940,50 @@ test("a pending admission lease retains a completed root until released exactly 
   }
 })
 
-test("a direct root retains its controller while immutable-root descendants outlive compressed ancestry", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities)
-  let retired = 0
+test("a long-running runtime root does not retain settled child filesystem fences", async () => {
+  const { identities, table, registry } = interruptibleFixtureProcesses()
   const broker = new BrowserProcessBroker({
     processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
-    registry: new ExecutableRegistry(),
+    registry,
     filesystem: unusedFilesystem(),
-    launch() {
-      throw new Error("unused")
-    },
-  })
-  try {
-    const root = await broker.adoptRoot(
-      { memory: [] },
-      {
-        retired() {
-          retired++
-        },
-      },
-    )
-    const supervisor = await broker.ready()
-    const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] }
-    const child = supervisor.reserveSpawn(root, request),
-      grandchild = supervisor.reserveSpawn(child, request)
-    await broker.rootExit(root, 0)
-    expect(table.parentOf(child)).toBe(0)
-    expect(table.get(child)?.rootPid).toBe(root)
-    expect(table.get(grandchild)?.rootPid).toBe(root)
-    expect(retired).toBe(0)
-    expect(registeredControllers(broker).has(root)).toBe(true)
-    const childExit = supervisor.waitForExit(root, child)
-    supervisor.exit(child, 1)
-    await childExit
-    expect(table.parentOf(grandchild)).toBe(0)
-    expect(retired).toBe(0)
-    const grandchildExit = supervisor.waitForExit(child, grandchild)
-    supervisor.exit(grandchild, 2)
-    await grandchildExit
-    expect(retired).toBe(1)
-    expect(registeredControllers(broker).has(root)).toBe(false)
-  } finally {
-    await broker.dispose()
-  }
-})
-
-test("a long-running direct root does not retain settled child filesystem fences", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities)
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table,
-    registry: new ExecutableRegistry(),
-    filesystem: unusedFilesystem(),
-    launch() {
-      throw new Error("unused")
-    },
+    launch: () => ({ terminate() {} }),
   })
   const fences = Reflect.get(broker, "fences") as Map<number, Promise<void>>
   let fence: Promise<void>
   const controller = { quiesce: () => fence }
   let release: (() => void) | undefined
+  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 8)
   try {
-    const root = await broker.adoptRoot({ memory: [] }),
-      supervisor = await broker.ready()
+    await broker.adoptRuntimeRoot(root, { memory: [] })
+    attachOwner(broker, client)
+    const supervisor = await broker.ready()
     for (let iteration = 0; iteration < 64; iteration++) {
-      const child = supervisor.reserveSpawn(root, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      })
-      const job = table.get(child)!.job
+      // Joining the root's job lets each individual wait recycle the child's directory slot.
+      const child = await spawnFromRoot(broker, client, { job: client.job })
+      await supervisor.start(child)
       fence = new Promise<void>((resolve) => {
         release = resolve
       })
       broker.registerController(child, controller)
-      const completion = supervisor.waitForExit(root, child)
+      const completion = supervisor.waitForExit(root.pid, child)
       supervisor.exit(child, 0)
       expect(fences.has(child)).toBe(true)
       expect(table.get(child)?.result).toBeNull()
       release!()
       await completion
-      supervisor.reap(root, child)
-      broker.releaseLegacyJob(job)
+      let reaped: ProcessExit | null = null
+      await until(() => (reaped = client.wait(root.pid, child)) !== null)
+      expect(reaped).toMatchObject({ kind: "exited", code: 0 })
+      while (notices.length) await broker.runtimeMessage(notices.shift()!, root.pid)
       expect(fences.size).toBe(0)
     }
-    expect(table.get(root)?.result).toBeNull()
+    expect(table.get(root.pid)?.result).toBeNull()
   } finally {
     release?.()
+    descriptors.dispose()
     await broker.dispose()
   }
 })
@@ -1470,20 +1435,19 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
     }
   })
 
-for (const diagnostic of ["inherited", "controller"] as const)
-  test(`startup failures write ${diagnostic} diagnostics before closing inherited stderr`, async () => {
+for (const diagnostic of ["host", "controller"] as const)
+  test(`an admitted child's startup failure reaches the ${diagnostic} before its inherited stderr closes`, async () => {
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities),
       registry = new ExecutableRegistry()
     const failure = new Error("fixture compiler refused this source")
-    registry.register("fixture", {
-      adapter: "fixture",
-      module() {
-        throw failure
-      },
+    const compiler = gatedModule(() => {
+      throw failure
     })
+    registry.register("fixture", { adapter: "fixture", module: compiler.module })
     const events: string[] = [],
       output: string[] = [],
+      reports: unknown[] = [],
       source = new DescriptorTable()
     const broker = new BrowserProcessBroker({
       processOwnerWorker: inProcessOwner().source,
@@ -1492,21 +1456,18 @@ for (const diagnostic of ["inherited", "controller"] as const)
       table,
       registry,
       filesystem: unusedFilesystem(),
+      onError(error) {
+        events.push("report")
+        reports.push(error)
+      },
       launch() {
         throw new Error("must not launch failed source")
       },
     })
     try {
-      const rootPid = await broker.adoptRoot({ memory: [] }),
-        supervisor = await broker.ready()
-      const pid = supervisor.reserveSpawn(rootPid, {
-        executable: "fixture",
-        argv: ["fixture"],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      })
+      const { supervisor, pid } = await ownerFixtureChild(broker, identities, "fixture", [
+        "fixture",
+      ])
       const fd = source.open(
         {
           kind: "terminal",
@@ -1538,19 +1499,25 @@ for (const diagnostic of ["inherited", "controller"] as const)
         }
         broker.registerController(pid, controller)
       }
+      const record = supervisor.get(pid)!
+      compiler.open()
       await supervisor.start(pid)
-      expect(supervisor.get(pid)?.result).toMatchObject({
+      await until(() => record.result !== null)
+      expect(record.result).toMatchObject({
         kind: "start-failed",
         code: 5,
         error: "EIO",
         status: null,
       })
-      expect(output).toHaveLength(1)
-      expect(output[0]).toContain(failure.message)
-      expect(events).toEqual([
-        diagnostic === "controller" ? "controller-diagnostic" : "diagnostic",
-        "closed",
-      ])
+      // The parent consumes START_FAILED; the full diagnostic stays on the host, never on fd 2.
+      expect(reports).toEqual([failure])
+      if (diagnostic === "controller") expect(output).toEqual([String(failure)])
+      else expect(output).toEqual([])
+      expect(events).toEqual(
+        diagnostic === "controller"
+          ? ["report", "controller-diagnostic", "closed"]
+          : ["report", "closed"],
+      )
     } finally {
       source.dispose()
       await broker.dispose()
@@ -1561,12 +1528,10 @@ test("broker disposal does not await a controller startup diagnostic that never 
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities),
     registry = new ExecutableRegistry()
-  registry.register("fixture", {
-    adapter: "fixture",
-    module() {
-      throw new Error("fixture compiler failed")
-    },
+  const compiler = gatedModule(() => {
+    throw new Error("fixture compiler failed")
   })
+  registry.register("fixture", { adapter: "fixture", module: compiler.module })
   let active!: () => boolean,
     closed = 0,
     stopped = 0
@@ -1584,7 +1549,7 @@ test("broker disposal does not await a controller startup diagnostic that never 
     },
   })
   try {
-    const { supervisor, pid } = await reserveFixtureChild(broker, "fixture")
+    const { supervisor, pid } = await ownerFixtureChild(broker, identities, "fixture")
     supervisor.get(pid)!.image.descriptors.open(
       {
         kind: "terminal",
@@ -1607,6 +1572,7 @@ test("broker disposal does not await a controller startup diagnostic that never 
         stopped++
       },
     })
+    compiler.open()
     await supervisor.start(pid)
     expect(active()).toBe(true)
     await broker.dispose()
@@ -1614,8 +1580,10 @@ test("broker disposal does not await a controller startup diagnostic that never 
     expect(closed).toBe(1)
     expect(stopped).toBe(1)
     expect(Array.from(table.values())).toHaveLength(0)
-    expect(errors).toHaveLength(1)
-    expect(errors[0]).toMatchObject({ errno: ProcessErrno.CANCELED })
+    expect(errors).toMatchObject([
+      { message: "fixture compiler failed" },
+      { errno: ProcessErrno.CANCELED },
+    ])
   } finally {
     await broker.dispose()
   }
@@ -2293,19 +2261,10 @@ for (const controllerStop of [false, true])
     })
     let disposal: Promise<void> | undefined
     try {
-      const root = await broker.adoptRoot({ memory: [] }),
-        supervisor = await broker.ready()
-      const pid = startChild(supervisor, root, {
-        executable: "external",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      })
+      const { supervisor, pid } = await ownerFixtureChild(broker, identities, "external")
       await supervisor.start(pid)
       context.exit(0)
-      expect(events).toContain("terminate")
+      await until(() => events.includes("terminate"))
       expect(events).not.toContain("retired")
       let disposed = false
       disposal = broker.dispose().then(() => {
@@ -2328,11 +2287,12 @@ test("a controller registered before module rejection fences and settles physica
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities),
     registry = new ExecutableRegistry()
+  const rejected = gatedModule(() => {
+    throw new Error("module rejected")
+  })
   registry.register("rejected", {
     adapter: "external",
-    async module() {
-      throw new Error("module rejected")
-    },
+    module: rejected.module,
     interruptible: true,
   })
   const events: string[] = []
@@ -2357,7 +2317,7 @@ test("a controller registered before module rejection fences and settles physica
     },
   })
   try {
-    const { root, supervisor, pid } = await reserveFixtureChild(broker, "rejected")
+    const { root, supervisor, pid } = await ownerFixtureChild(broker, identities, "rejected")
     broker.registerController(pid, {
       revoke() {
         events.push("revoke")
@@ -2374,17 +2334,21 @@ test("a controller registered before module rejection fences and settles physica
         events.push("retired")
       },
     })
+    rejected.open()
     await supervisor.start(pid)
     expect(events).toEqual(["revoke", "fence"])
-    expect(supervisor.get(pid)!.result).toBeNull()
+    const record = supervisor.get(pid)!
+    expect(record.result).toBeNull()
     release()
-    await new Promise<void>((resolve) => setTimeout(resolve, 0))
-    expect(supervisor.get(pid)!.result?.kind).toBe("start-failed")
+    await until(() => events.includes("stop"))
+    // The outcome is selected, but an admitted child's exit publishes only after its physical stop.
+    expect(readOutcome(record.outcome)?.kind).toBe("start-failed")
+    expect(record.result).toBeNull()
     expect(supervisor.jobCleanupReady(root, supervisor.jobOf(pid))).toBe(false)
     expect(events).toEqual(["revoke", "fence", "stop"])
     expect(registeredControllers(broker).has(pid)).toBe(true)
     releaseStop()
-    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect((await supervisor.waitForExit(root, pid)).kind).toBe("start-failed")
     expect(supervisor.jobCleanupReady(root, supervisor.jobOf(pid))).toBe(true)
     expect(events).toEqual(["revoke", "fence", "stop", "retired"])
     expect(registeredControllers(broker).has(pid)).toBe(false)
@@ -2485,7 +2449,7 @@ test("a pending external launcher retains authority until its late rejection wit
   })
   let starting: Promise<void> | undefined
   try {
-    const { supervisor, pid } = await reserveFixtureChild(broker, "pending")
+    const { supervisor, pid } = await ownerFixtureChild(broker, identities, "pending")
     broker.registerController(pid, {
       revoke() {
         events.push("revoke")
@@ -2511,83 +2475,6 @@ test("a pending external launcher retains authority until its late rejection wit
     rejectLaunch(new Error("test cleanup"))
     await starting
     await expect(broker.dispose()).rejects.toBeInstanceOf(AggregateError)
-  }
-})
-
-test("a throwing exited notification still settles failed-start cleanup before reporting its error", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry()
-  registry.register("rejected", {
-    adapter: "external",
-    async module() {
-      throw new Error("module rejected")
-    },
-    interruptible: true,
-  })
-  const failure = new Error("exited notification failed"),
-    errors: unknown[] = [],
-    events: string[] = []
-  let release!: () => void, releaseStop!: () => void
-  const fence = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const physical = new Promise<void>((resolve) => {
-    releaseStop = resolve
-  })
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table,
-    registry,
-    onError(error) {
-      errors.push(error)
-      events.push("error")
-    },
-    filesystem: unusedFilesystem(),
-    launch() {
-      throw new Error("must not launch")
-    },
-  })
-  try {
-    const { supervisor, pid } = await reserveFixtureChild(broker, "rejected")
-    broker.registerController(pid, {
-      revoke() {
-        events.push("revoke")
-      },
-      quiesce() {
-        events.push("fence")
-        return fence
-      },
-      exited() {
-        events.push("exited")
-        throw failure
-      },
-      stop() {
-        events.push("stop")
-        return physical
-      },
-      retired() {
-        events.push("retired")
-      },
-    })
-    await supervisor.start(pid)
-    expect(events).toEqual(["revoke", "fence"])
-    release()
-    await new Promise<void>((resolve) => setTimeout(resolve, 0))
-    expect(supervisor.get(pid)!.result?.kind).toBe("start-failed")
-    expect(events).toEqual(["revoke", "fence", "exited", "stop"])
-    expect(errors).toEqual([])
-    releaseStop()
-    await new Promise<void>((resolve) => setTimeout(resolve, 0))
-    expect(events).toEqual(["revoke", "fence", "exited", "stop", "retired", "error"])
-    expect(errors).toEqual([failure])
-    expect(registeredControllers(broker).has(pid)).toBe(false)
-  } finally {
-    release()
-    releaseStop()
-    await broker.dispose()
   }
 })
 
@@ -2636,7 +2523,7 @@ for (const settlement of ["resolve", "reject"] as const)
     })
     let starting: Promise<void> | undefined, disposal: Promise<void> | undefined
     try {
-      const { supervisor, pid } = await reserveFixtureChild(broker, "pending")
+      const { supervisor, pid } = await ownerFixtureChild(broker, identities, "pending")
       broker.registerController(pid, {
         revoke() {
           events.push("revoke")
@@ -2697,9 +2584,10 @@ for (const exitAt of ["after launch", "during launch", "launch throws"] as const
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities),
       registry = new ExecutableRegistry()
+    const external = gatedModule(emptyModule)
     registry.register("external", {
       adapter: "external",
-      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+      module: external.module,
       interruptible: true,
     })
     const failure = new Error("exited notification failed"),
@@ -2733,7 +2621,7 @@ for (const exitAt of ["after launch", "during launch", "launch throws"] as const
       },
     })
     try {
-      const { supervisor, pid } = await reserveFixtureChild(broker, "external")
+      const { supervisor, pid } = await ownerFixtureChild(broker, identities, "external")
       broker.registerController(pid, {
         exited() {
           events.push("exited")
@@ -2750,25 +2638,25 @@ for (const exitAt of ["after launch", "during launch", "launch throws"] as const
           events.push("retired")
         },
       })
+      external.open()
       await supervisor.start(pid)
       if (exitAt === "after launch") context.exit(0)
-      await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      expect(events).toEqual(["exited", exitAt === "launch throws" ? "stop" : "terminate"])
-      expect(errors).toEqual([])
+      const physicalStop = exitAt === "launch throws" ? "stop" : "terminate"
+      await until(() => events.includes(physicalStop))
+      // A failed start first reports the admitted child's diagnostic to the host.
+      const reported = exitAt === "after launch" ? [] : ["error"]
+      expect(events).toEqual(reported.concat(["exited", physicalStop]))
+      expect(errors).toHaveLength(reported.length)
       release()
-      await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      const expected = [
-        "exited",
-        exitAt === "launch throws" ? "stop" : "terminate",
-        "retired",
-        "error",
-      ]
+      const expected = reported.concat(["exited", physicalStop, "retired", "error"])
       if (exitAt === "launch throws") expected.push("error")
+      await until(() => events.length === expected.length)
       expect(events).toEqual(expected)
-      expect(errors[0]).toBe(failure)
+      const late = errors.slice(reported.length)
+      expect(late[0]).toBe(failure)
       if (exitAt === "launch throws")
-        expect(errors[1]).toMatchObject({ message: "launcher threw after selecting failure" })
-      else expect(errors).toEqual([failure])
+        expect(late[1]).toMatchObject({ message: "launcher threw after selecting failure" })
+      else expect(late).toEqual([failure])
     } finally {
       release()
       if (exitAt === "launch throws")
@@ -2944,64 +2832,6 @@ test("ignored broker notifications preserve the last actually delivered signal f
     expect(record.signal).toBe(2)
     supervisor.defaultSignal(pid)
     expect(readOutcome(record.outcome)).toMatchObject({ kind: "signaled", code: 2 })
-  } finally {
-    await broker.dispose()
-  }
-})
-
-test("startup diagnostics reject write-only stderr without calling its blocking method", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry()
-  registry.register("fixture", {
-    adapter: "fixture",
-    module() {
-      throw new Error("setup failed")
-    },
-  })
-  const errors: unknown[] = []
-  let writes = 0,
-    closes = 0
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table,
-    registry,
-    onError: (error) => errors.push(error),
-    filesystem: unusedFilesystem(),
-    launch() {
-      throw new Error("unreachable launch")
-    },
-  })
-  try {
-    const { root, supervisor, pid } = await reserveFixtureChild(broker, "fixture")
-    supervisor.get(pid)!.image.descriptors.openAt(
-      2,
-      {
-        kind: "terminal",
-        read: () => 0,
-        write() {
-          writes++
-          throw new Error("blocking method called")
-        },
-        close() {
-          closes++
-        },
-        readiness: () => ({ readable: false, writable: true, hangup: false }),
-      },
-      0n,
-      0n,
-    )
-    await supervisor.start(pid)
-    expect(writes).toBe(0)
-    expect(closes).toBe(1)
-    expect(errors).toHaveLength(1)
-    expect(errors[0]).toMatchObject({ errno: ProcessErrno.NOTSUP })
-    expect(await supervisor.waitForExit(root, pid)).toMatchObject({
-      kind: "start-failed",
-      error: "EIO",
-    })
   } finally {
     await broker.dispose()
   }
@@ -3509,11 +3339,11 @@ for (const threaded of [false, true]) {
         }),
     })
     try {
-      const { root, supervisor, pid } = await reserveFixtureChild(broker, "fixture")
+      const { supervisor, pid, reap } = await ownerFixtureChild(broker, identities, "fixture")
       await supervisor.start(pid)
-      expect((await supervisor.waitForExit(root, pid)).kind).toBe("start-failed")
+      expect((await reap()).kind).toBe("start-failed")
       expect(releases).toBe(1)
-      expect(broker.workerMemory()).toEqual([])
+      await until(() => broker.workerMemory().length === 0)
     } finally {
       await broker.dispose()
       channel.port1.close()
@@ -3686,9 +3516,10 @@ for (const mode of [
     const identities = new ProcessIdentityAllocator()
     const registry = new ExecutableRegistry()
     const host = mode.startsWith("host-")
+    const admission = gatedModule(emptyModule)
     registry.register("fixture", {
       adapter: "external",
-      module: new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
+      module: admission.module,
       execution: host
         ? {
             kind: "host",
@@ -3756,7 +3587,7 @@ for (const mode of [
       0n,
     )
     try {
-      const { root, supervisor, pid } = await reserveFixtureChild(broker, "fixture")
+      const { root, supervisor, pid } = await ownerFixtureChild(broker, identities, "fixture")
       const stopAuxiliary = () => {
         auxiliaryStops++
       }
@@ -3776,9 +3607,12 @@ for (const mode of [
       const observation = supervisor.get(pid)!.observation
       if (observation.kind === "directory-preset") throw new Error("unexpected preset observation")
       const observer = captureProcessObserver(observation)
+      admission.open()
       await supervisor.start(pid)
       expect((await supervisor.waitForExit(root, pid)).kind).toBe("start-failed")
-      expect(output).toEqual([`runtime: process start failed: ${String(failure)}\n`])
+      // The parent consumes START_FAILED; the full diagnostic stays on the host, never on fd 2.
+      expect(output).toEqual([])
+      expect(reports).toContain(failure)
       if (mode === "owned-start-failure" || mode === "owned-body-failure") {
         await broker.dispose()
         expect(observer.read()).toEqual({ kind: "terminated" })
@@ -3795,7 +3629,7 @@ for (const mode of [
         expect(consumerLive).toBe(true)
         expect(reports).toContain(failure)
       }
-      expect(output).toHaveLength(1)
+      expect(output).toEqual([])
       expect(auxiliaryStops).toBe(host || mode === "throw-with-auxiliary-controller" ? 1 : 0)
       expect(controllerLaunches).toBe(0)
     } finally {
@@ -3816,10 +3650,8 @@ for (const cleanup of [
     const identities = new ProcessIdentityAllocator(),
       registry = new ExecutableRegistry(),
       filesystem = createFilesystemIdentity()
-    registry.register("fixture", {
-      adapter: "external",
-      module: new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
-    })
+    const admission = gatedModule(emptyModule)
+    registry.register("fixture", { adapter: "external", module: admission.module })
     const failure = new Error("original setup failure after acquisition"),
       cleanupFailure = new Error("distinct cleanup failure"),
       adapterFence = Promise.withResolvers<void>(),
@@ -3868,12 +3700,13 @@ for (const cleanup of [
     }
     let disposal: Promise<void> | undefined
     try {
-      const { supervisor, pid } = await reserveFixtureChild(broker, "fixture")
+      const { supervisor, pid } = await ownerFixtureChild(broker, identities, "fixture")
       broker.registerController(pid, controller)
       const { captureProcessObserver } = await import("../proc/observation.ts")
       const observation = supervisor.get(pid)!.observation
       if (observation.kind === "directory-preset") throw new Error("unexpected preset observation")
       const observer = captureProcessObserver(observation)
+      admission.open()
       await supervisor.start(pid)
       await fencing.promise
       expect(observer.read()).toMatchObject({ kind: "selected", result: { kind: "start-failed" } })

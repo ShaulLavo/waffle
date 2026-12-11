@@ -1,5 +1,6 @@
 import { createRuntime, type Runtime, type RuntimeOptions } from "../../runtime.js"
-import { ProcessSupervisor } from "../../proc/supervisor.js"
+import { BrowserProcessBroker } from "../../browser/process-broker.js"
+import { inProcessOwner } from "../owner-page-helpers.js"
 import { startApp } from "./app-launch.js"
 import { supervisedHost, type SupervisedHost } from "../support/process-host.js"
 import { kernelWorkerClass } from "./runtime-kernel-worker.js"
@@ -25,6 +26,32 @@ function failureFor(kind: string): unknown {
   }
 }
 
+/** The disposal's rejection keeps the original failure first, and alone when nothing else failed. */
+function carriesFailure(
+  mode: string,
+  reason: unknown,
+  failure: unknown,
+  siblingFailure: unknown,
+): boolean {
+  if (mode === "multiple")
+    return (
+      reason instanceof AggregateError &&
+      reason.errors.length === 2 &&
+      Object.is(reason.errors[0], failure) &&
+      Object.is(reason.errors[1], siblingFailure)
+    )
+  if (mode !== "adapter" && mode !== "late") return Object.is(reason, failure)
+  // The process broker owns the adapter's physical stop, so its own disposal fails with it.
+  const cleanup = reason instanceof AggregateError ? reason.errors[1] : undefined
+  return (
+    reason instanceof AggregateError &&
+    reason.errors.length === 2 &&
+    Object.is(reason.errors[0], failure) &&
+    cleanup instanceof AggregateError &&
+    cleanup.errors.every((error) => Object.is(error, failure))
+  )
+}
+
 async function observe(pending: Promise<void>) {
   return pending.then(
     () => ({ status: "fulfilled" as const }),
@@ -34,26 +61,19 @@ async function observe(pending: Promise<void>) {
 
 function hostFactory(
   events: string[],
+  reports: unknown[],
   hostJoin: Promise<void>,
   started: () => void,
 ): NonNullable<RuntimeOptions["processHost"]> {
-  return (options) => {
-    const supervisor = new ProcessSupervisor({
-      registry: options.registry,
-      table: options.table,
-      launch: options.launch,
-    })
-    return {
-      ready: async () => supervisor,
-      suspend: () => supervisor.dispose(),
-      quiesce: async () => {},
-      dispose() {
-        events.push("host:stop")
-        started()
-        return hostJoin
-      },
-    } as Awaited<ReturnType<NonNullable<RuntimeOptions["processHost"]>>>
+  /** The page's broker, whose own disposal also joins `hostJoin`. */
+  class JoinedBroker extends BrowserProcessBroker {
+    override dispose(): Promise<void> {
+      events.push("host:stop")
+      started()
+      return super.dispose().then(() => hostJoin)
+    }
   }
+  return (options) => new JoinedBroker({ ...options, onError: (error) => reports.push(error) })
 }
 
 async function launchAdapter(
@@ -99,11 +119,12 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
   const siblingStarted = Promise.withResolvers<void>()
   const siblingFailure = new Error("sibling stop failed")
   const hostJoin = mode === "host" ? originalStop.promise : Promise.resolve()
+  const reports: unknown[] = []
   const host = supervisedHost(
-    hostFactory(events, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
+    hostFactory(events, reports, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
   )
   const runtime = createRuntime({
-    workers: { fs: "https://example.test/fs.js" },
+    workers: { fs: "https://example.test/fs.js", processOwner: inProcessOwner().source },
     filesystem: { storage: "memory" },
     processHost: host.processHost,
   })
@@ -189,12 +210,7 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
     rejected: settled.status === "rejected",
     sameFailure:
       settled.status === "rejected" &&
-      (mode === "multiple"
-        ? settled.reason instanceof AggregateError &&
-          settled.reason.errors.length === 2 &&
-          Object.is(settled.reason.errors[0], failure) &&
-          Object.is(settled.reason.errors[1], siblingFailure)
-        : Object.is(settled.reason, failure)),
+      carriesFailure(mode, settled.reason, failure, siblingFailure),
     sameRejection:
       settled.status === "rejected" &&
       repeated.status === "rejected" &&
@@ -204,6 +220,13 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
     guardHeld,
     sameToken,
     events,
+    // The broker reports an adapter's failed physical stop, then its own cleanup failure.
+    reports: reports.map((report) => {
+      if (Object.is(report, failure)) return "failure"
+      if (report instanceof AggregateError && report.errors.every((error) => error === failure))
+        return "cleanup"
+      return "other"
+    }),
   }
 }
 

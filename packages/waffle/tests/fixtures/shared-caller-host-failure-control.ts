@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
 import { createRuntime } from "../../runtime.js"
 import { captureProcessObserver } from "../../proc/observation.js"
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js"
 import { supervisedHost } from "../support/process-host.js"
+import { inProcessOwner } from "../owner-page-helpers.js"
+import { pageRootClient } from "./page-root-client.js"
 
 const NativeWorker = globalThis.Worker
 const workers: Worker[] = []
@@ -13,7 +16,10 @@ globalThis.Worker = class extends NativeWorker {
 }
 const host = supervisedHost()
 const runtime = createRuntime({
-  workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
+  workers: {
+    fs: new URL("../../browser/fs-worker.ts", import.meta.url),
+    processOwner: inProcessOwner().source,
+  },
   filesystem: {
     storage: "memory",
   },
@@ -36,16 +42,23 @@ try {
     if (process.argv[2] === "reject") return Promise.reject(failure)
     throw failure
   })
+  // The page starts the child as it admits it; the module waits until its controller is registered.
+  const registered = Promise.withResolvers<void>()
   runtime.registerProgram("/host", {
     adapter: "host",
     cooperative: true,
-    module: new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
+    module: () =>
+      registered.promise.then(
+        () => new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
+      ),
   })
   await runtime.filesystem.writeFile("/host", "registered", { mode: 0o755 })
   const service = await runtime.processes()
   const supervisor = await host.supervisor(runtime)
-  const root = supervisor.createRoot()
-  const pid = supervisor.reserveSpawn(root, {
+  const page = pageRootClient(runtime)
+  await service.adoptRuntimeRoot(page.root, { memory: [] })
+  const root = page.root.pid
+  const pid = await publishHostSpawn(page.connect(service), root, {
     executable: "/host",
     argv: [],
     env: {},
@@ -53,6 +66,7 @@ try {
     job: -1,
     fds: [],
   })
+  await service.admitted(pid)
   service.registerController(pid, {
     filesystem: runtime.filesystem.createIdentity(),
     launch() {
@@ -66,6 +80,7 @@ try {
   const observation = supervisor.get(pid)!.observation
   if (observation.kind === "directory-preset") throw new Error("unexpected preset observation")
   const observer = captureProcessObserver(observation)
+  registered.resolve()
   await supervisor.start(pid)
   const exit = await supervisor.waitForExit(root, pid)
   let disposalRejected = false

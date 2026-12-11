@@ -5,14 +5,19 @@ import type {
 } from "../browser/net/listeners.js"
 import { createRing } from "../browser/net/ring.js"
 import { createRuntime, type RuntimeNetwork } from "../index.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 import { supervisedHost } from "./support/process-host.js"
+import { pageRootClient } from "./fixtures/page-root-client.js"
 import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js"
 
 const firstPort = 32140
 const secondPort = 32141
 const manualPort = 32142
 const host = supervisedHost()
-const runtime = createRuntime({ workers: { fs: "/network-fs.js" }, processHost: host.processHost })
+const runtime = createRuntime({
+  workers: { fs: "/network-fs.js", processOwner: "/process-owner-worker.js" },
+  processHost: host.processHost,
+})
 const network = runtime.network()
 const guests = new Set<ReturnType<typeof networkGuest>>()
 const channel = new BroadcastChannel("listener-test")
@@ -145,9 +150,13 @@ async function jobLifecycle() {
     cooperative: true,
   })
   const supervisor = await host.supervisor(runtime)
-  const root = supervisor.createRoot()
+  const service = await runtime.processes()
+  const page = pageRootClient(runtime)
+  await service.adoptRuntimeRoot(page.root, { memory: [] })
+  const client = page.connect(service)
+  const root = page.root.pid
   async function start() {
-    const pid = supervisor.reserveSpawn(root, {
+    const pid = await publishHostSpawn(client, root, {
       executable: "/listener-test",
       argv: [],
       env: {},
@@ -155,6 +164,7 @@ async function jobLifecycle() {
       job: 0,
       fds: [],
     })
+    await service.admitted(pid)
     await supervisor.start(pid)
     const process = supervisor.get(pid)
     check(process && task, "Server process failed to start")
