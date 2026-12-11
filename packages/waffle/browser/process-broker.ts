@@ -441,6 +441,8 @@ export class BrowserProcessBroker {
         kernelEndpointServer(
           this.served,
           this.images.kernelPipes,
+          this.pipes,
+          (context) => this.images.rootPidForContextKey(context),
           (endpointId, installer) => this.owners.host.releaseTtyHold(installer, endpointId),
           (error) => this.report(error),
         ),
@@ -620,6 +622,8 @@ export class BrowserProcessBroker {
       this.rootDirectories.forgetTransport(pid)
       this.terminalOutputs.retire(pid)
       this.served.cursors.rootRetired(pid)
+      // Before the registry lookup ends: the holder row keeps the registry it was enrolled in.
+      this.images.kernelPipes.rootRetired(pid)
       this.rootDirectories.forgetRegistry(pid)
       this.releaseAcquiredProcess(pid)
       try {

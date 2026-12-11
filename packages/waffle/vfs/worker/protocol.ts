@@ -269,9 +269,10 @@ export type KernelWorkerRequest =
     }
   | {
       /**
-       * The page's one answer to the kernel's request `request` (a pipe ring's or a cursor's
-       * `REQUEST`). It comes as a request of its own, not on a one-shot reply port: Firefox fails
-       * to deliver a `SharedArrayBuffer` posted on a port its sender closes in the same task.
+       * The page's one answer to the kernel's request `request` (a pipe ring's `REQUEST` or
+       * `CREATE`, or a cursor's `REQUEST`). It comes as a request of its own, not on a one-shot
+       * reply port: Firefox fails to deliver a `SharedArrayBuffer` posted on a port its sender
+       * closes in the same task.
        */
       readonly id: number
       readonly type: typeof KernelRequestType.ANSWER_PAGE_REQUEST
@@ -796,6 +797,7 @@ export const PipeRingEventType = objectFreeze({
   REQUEST: "pipe-ring-request",
   RELEASED: "pipe-ring-released",
   FAULT: "pipe-ring-fault",
+  CREATE: "pipe-ring-create",
 } as const)
 type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventType]
 
@@ -817,6 +819,19 @@ interface HostPipeRingRequestNotification {
 interface HostPipeRingReleasedNotification {
   readonly type: typeof PipeRingEventType.RELEASED
   readonly pipeId: string
+}
+
+/**
+ * The kernel needs a new FIFO pipe for an opener in fs context `opener`. The page creates it under
+ * the kernel FIFO holder row of that context's root, charges it to the root's process directory,
+ * and answers its `PipeSharedHandle`, or `undefined` when the root is not adopted, as
+ * `ANSWER_PAGE_REQUEST` for `request`. The
+ * kernel maps the pipe from then until `RELEASED`.
+ */
+interface HostPipeRingCreateNotification {
+  readonly type: typeof PipeRingEventType.CREATE
+  readonly opener: number
+  readonly request: number
 }
 
 /** The kernel could not release a pipe ring reference it holds; the page reports it. */
@@ -886,6 +901,7 @@ export type KernelWorkerNotification =
   | HostPipeRingRequestNotification
   | HostPipeRingReleasedNotification
   | HostPipeRingFaultNotification
+  | HostPipeRingCreateNotification
   | HostCursorRequestNotification
   | HostCursorReleasedNotification
   | HostTerminalReleasedNotification

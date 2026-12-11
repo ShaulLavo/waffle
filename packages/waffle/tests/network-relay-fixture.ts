@@ -28,6 +28,8 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   const received = { echo: 0, ssl: 0 }
   /** Target connections that received payload bytes: every one must log its open and close. */
   const exchanges = { echo: 0, ssl: 0 }
+  /** Every connection the targets accepted, with or without bytes: each ends in one log event. */
+  const accepted = { echo: 0, ssl: 0 }
   let relay: RunningServer | undefined
   let starting: Promise<RelayBrowserConfig> | undefined
   let config: RelayBrowserConfig | undefined
@@ -39,6 +41,7 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   }
   const echo = createServer({ allowHalfOpen: true }, (socket) => {
     own(socket)
+    accepted.echo += 1
     let sawData = false
     echoBytes(socket, (count) => {
       if (!sawData && count > 0) {
@@ -50,6 +53,7 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   })
   const ssl = createServer({ allowHalfOpen: true }, (socket) => {
     own(socket)
+    accepted.ssl += 1
     let sawData = false
     let request = Buffer.alloc(0)
     socket.on("data", (chunk: Buffer) => {
@@ -134,12 +138,13 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
     async idle(signal?: AbortSignal): Promise<Response> {
       // The relay writes its log lines from a separate queue, so idle diagnostics do not mean its
       // open and close lines have arrived. Idle also waits until every target exchange that carried
-      // bytes has both its open and close logged, and every logged open has its close.
+      // bytes has both its open and close logged, every logged open has its close, and every
+      // connection a target accepted, even one that carried no bytes, has its close or denial.
       await waitFor(
         async () =>
           sockets.size === 0 &&
           (await relay?.diagnostics())?.activeStreams === 0 &&
-          logged(relay?.logs ?? [], exchanges, received),
+          logged(relay?.logs ?? [], { exchanges, received, accepted }),
         "relay and target disposal",
         signal,
       )
@@ -187,15 +192,34 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
   }
 }
 
+/** What the fixture's targets saw, counted per target. */
+interface TargetCounts {
+  /** Connections that carried payload bytes. */
+  readonly exchanges: { readonly echo: number; readonly ssl: number }
+  /** Payload bytes received. */
+  readonly received: { readonly echo: number; readonly ssl: number }
+  /** Every accepted connection. */
+  readonly accepted: { readonly echo: number; readonly ssl: number }
+}
+
+/** The one denial the relay logs after it has dialed the target: the reply deadline passed. */
+const POST_DIAL_DENIAL = "target-timeout"
+
 /**
- * Whether every logged open has its close, and every target exchange that carried payload bytes
- * has both its open and a matching non-zero close logged. Unaccepted dials log zero bytes (and no
- * open), and post-dial refusals send zero bytes and log `denied` rather than `close`.
+ * Whether every logged open has its close, every target exchange that carried payload bytes has
+ * both its open and a matching non-zero close logged, and every accepted target connection has a
+ * terminal event: a `close` or a post-dial `denied` naming its destination. Unaccepted dials log a
+ * zero-byte close (and no open), and post-dial refusals send zero bytes and log `denied` rather
+ * than `close`.
+ *
+ * The terminal-event count is a lower bound. A target cannot see relay stream ids, so a zero-byte
+ * close from a dial the target never accepted can stand in for an accepted connection's event that
+ * has not arrived yet. Pre-dial denials are not counted. A test that mixes unaccepted dials with
+ * zero-byte accepted connections to one host waits for its own terminal line.
  */
 function logged(
   logs: readonly LogEvent[],
-  exchanges: { echo: number; ssl: number },
-  received: { echo: number; ssl: number },
+  { exchanges, received, accepted }: TargetCounts,
 ): boolean {
   const opens = new Set(logs.flatMap((entry) => (entry.event === "open" ? [String(entry.id)] : [])))
   const closes = logs.flatMap((entry) => (entry.event === "close" ? [entry] : []))
@@ -211,6 +235,13 @@ function logged(
     )
     const bytes = matched.reduce((sum, entry) => sum + entry.receivedBytes, 0)
     if (matched.length < exchanges[key] || bytes < received[key]) return false
+    const ended = logs.filter(
+      (entry) =>
+        (entry.event === "close" ||
+          (entry.event === "denied" && entry.reason === POST_DIAL_DENIAL)) &&
+        entry.destination?.host === host,
+    )
+    if (ended.length < accepted[key]) return false
   }
   return true
 }

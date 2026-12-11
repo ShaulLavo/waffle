@@ -1,5 +1,6 @@
 import { bytes } from "../../memory/reservations.js"
 import { controlLoad } from "../../proc/control.js"
+import { KERNEL_FIFO_HOLDER_PID } from "../../proc/identity.ts"
 import {
   armedDirectoryStampUnits,
   findDirectoryProcess,
@@ -849,8 +850,10 @@ export class OwnerRoots {
     pid: number,
     unreceivedPids: ReadonlySet<number>,
   ): boolean {
+    // The kernel FIFO holder row outlives the root for foreign openers; its ledger collects it.
     if (
       pid === rootPid ||
+      pid === KERNEL_FIFO_HOLDER_PID ||
       this.receipts.knows(pid) ||
       (!unreceivedPids.has(pid) && findDirectoryProcess(transport, pid) !== undefined)
     )

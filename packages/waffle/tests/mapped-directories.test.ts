@@ -6,7 +6,8 @@ import {
 } from "../browser/process-broker/mapped-directories.js"
 import type { NoticeWaitsHost } from "../browser/process-broker/notice-waits.js"
 import { ServedAttachments } from "../browser/process-broker/served-attachments.js"
-import { PipeController } from "../proc/pipes.js"
+import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.ts"
+import { PipeController, PipePublicationRegistry } from "../proc/pipes.js"
 import { WorkerPipeBroker } from "../proc/worker-pipes.js"
 
 /** No root of the pipe tests here has a notice in flight, and no installer's root is known. */
@@ -48,14 +49,41 @@ test("a stop that proves nothing leaves its directory possibly mapped", async ()
 const ROOT_PID = 7
 const ROOT_DIRECTORY = "root"
 
-/** The ledger with one adopted root, `ROOT_PID`, whose directory is `ROOT_DIRECTORY`. */
+/** A root's pipe registry that counts its holder row's enrolments and collections. */
+class CountingRegistry extends PipePublicationRegistry {
+  readonly holderCalls: string[] = []
+  override registerProcess(pid: number): void {
+    if (pid === KERNEL_FIFO_HOLDER_PID) this.holderCalls.push("register")
+    super.registerProcess(pid)
+  }
+  override collectProcess(pid: number): void {
+    if (pid === KERNEL_FIFO_HOLDER_PID) this.holderCalls.push("collect")
+    super.collectProcess(pid)
+  }
+}
+
+/**
+ * The ledger with one adopted root, `ROOT_PID`, whose directory is `ROOT_DIRECTORY` and whose
+ * pipe registry is `registry`, until `retire` drops the root as `ProcessBroker.retireRoots` does.
+ */
 function kernelLedger() {
   const directories = new MappedDirectories()
-  const kernel = new KernelMappedPipes(directories, (rootPid) =>
-    rootPid === ROOT_PID ? ROOT_DIRECTORY : undefined,
+  const registry = new CountingRegistry()
+  let adopted = true
+  const kernel = new KernelMappedPipes(
+    directories,
+    (rootPid) => (adopted && rootPid === ROOT_PID ? ROOT_DIRECTORY : undefined),
+    (rootPid) => (adopted && rootPid === ROOT_PID ? registry : undefined),
   )
-  return { directories, kernel }
+  const retire = () => {
+    kernel.rootRetired(ROOT_PID)
+    adopted = false
+  }
+  return { directories, kernel, registry, retire }
 }
+
+/** The live process with fs context `context` belongs to `ROOT_PID`. */
+const rootOfContext = (context: number) => (context === ROOT_PID ? ROOT_PID : undefined)
 
 /** Whether `directories` reports `directory` unmapped after the pending turns ran. */
 async function settledUnmap(
@@ -79,6 +107,7 @@ function attachedPipe(root?: number, host = ARRIVED) {
   const id = controller.sharedHandle().id
   return {
     served: new ServedAttachments(pipes, host),
+    pipes,
     id,
     dispose() {
       reader.close()
@@ -111,8 +140,13 @@ test("the page's pipe-ring server charges a pipe the kernel maps to the pipe's r
   const pipe = attachedPipe(ROOT_PID)
   const errors: unknown[] = []
   try {
-    const server = kernelEndpointServer(pipe.served, kernel, noTerminals, (error) =>
-      errors.push(error),
+    const server = kernelEndpointServer(
+      pipe.served,
+      kernel,
+      pipe.pipes,
+      rootOfContext,
+      noTerminals,
+      (error) => errors.push(error),
     )
     expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id)
     const refund = await settledUnmap(directories, ROOT_DIRECTORY)
@@ -134,8 +168,13 @@ test("a pipe the kernel maps with no adopted root is served and reported", async
     const pipe = attachedPipe(root)
     const errors: unknown[] = []
     try {
-      const server = kernelEndpointServer(pipe.served, kernel, noTerminals, (error) =>
-        errors.push(error),
+      const server = kernelEndpointServer(
+        pipe.served,
+        kernel,
+        pipe.pipes,
+        rootOfContext,
+        noTerminals,
+        (error) => errors.push(error),
       )
       // Served even so, or the ring reference the kernel maps it to release would leak.
       expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id)
@@ -148,6 +187,80 @@ test("a pipe the kernel maps with no adopted root is served and reported", async
   }
 })
 
+/** The page's server over a broker that makes kernel FIFO pipes for `ROOT_PID`. */
+function fifoServer() {
+  const ledger = kernelLedger()
+  const pipes = new WorkerPipeBroker({ relay: "manual" })
+  const errors: unknown[] = []
+  const server = kernelEndpointServer(
+    new ServedAttachments(pipes, ARRIVED),
+    ledger.kernel,
+    pipes,
+    rootOfContext,
+    noTerminals,
+    (error) => errors.push(error),
+  )
+  return { ...ledger, pipes, server, errors }
+}
+
+test("a FIFO pipe is made under the root's holder row and charged until the kernel lets it go", async () => {
+  const { directories, registry, pipes, server, errors } = fifoServer()
+  const first = server.create(ROOT_PID)!
+  expect(registry.enrolledPids()).toContain(KERNEL_FIFO_HOLDER_PID)
+  expect(pipes.sharedHandle(first.id)?.id).toBe(first.id)
+  const refund = await settledUnmap(directories, ROOT_DIRECTORY)
+  expect(refund.unmapped()).toBeUndefined()
+  // Let go before any end was admitted: the page disposes the pipe and refunds the charge.
+  server.unmap(first.id)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(refund.unmapped()).toBe(true)
+  expect(pipes.size).toBe(0)
+  // The next FIFO pipe reuses the row: it is never enrolled again while the root is adopted.
+  const second = server.create(ROOT_PID)!
+  server.unmap(second.id)
+  expect(registry.holderCalls).toEqual(["register"])
+  expect(registry.isRevoked(KERNEL_FIFO_HOLDER_PID)).toBe(false)
+  expect(errors).toEqual([])
+  pipes.dispose()
+})
+
+test("a FIFO pipe needs an adopted root", () => {
+  const { registry, pipes, server, retire } = fifoServer()
+  expect(server.create(ROOT_PID + 1)).toBeUndefined()
+  retire()
+  expect(server.create(ROOT_PID)).toBeUndefined()
+  expect(registry.holderCalls).toEqual([])
+  expect(pipes.size).toBe(0)
+})
+
+test("a retired root's holder row is collected once, after its last FIFO pipe and before the refund", async () => {
+  const { directories, registry, server, retire, pipes } = fifoServer()
+  const pipe = server.create(ROOT_PID)!
+  retire()
+  // A foreign opener still holds the pipe: the row stays, and so does the charge.
+  expect(registry.holderCalls).toEqual(["register"])
+  expect(registry.isRevoked(KERNEL_FIFO_HOLDER_PID)).toBe(false)
+  let collectedAtRefund: readonly string[] | undefined
+  void directories.unmapped(ROOT_DIRECTORY).then(() => {
+    collectedAtRefund = Array.from(registry.holderCalls)
+  })
+  server.unmap(pipe.id)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(collectedAtRefund).toEqual(["register", "collect"])
+  server.unmap(pipe.id)
+  expect(registry.holderCalls).toEqual(["register", "collect"])
+  pipes.dispose()
+})
+
+test("a root that retires with no FIFO pipe left collects its holder row at once", () => {
+  const { registry, server, retire, pipes } = fifoServer()
+  server.unmap(server.create(ROOT_PID)!.id)
+  retire()
+  expect(registry.holderCalls).toEqual(["register", "collect"])
+  expect(registry.enrolledPids()).not.toContain(KERNEL_FIFO_HOLDER_PID)
+  pipes.dispose()
+})
+
 test("a pipe is served only to an installer of the root it was attached for", async () => {
   // The installer's process lives under `ROOT_PID`, and nothing is in flight.
   const host: NoticeWaitsHost = { rootOf: () => ROOT_PID, noticesArrived: () => true }
@@ -155,7 +268,14 @@ test("a pipe is served only to an installer of the root it was attached for", as
     const { kernel } = kernelLedger()
     const pipe = attachedPipe(root, host)
     try {
-      const server = kernelEndpointServer(pipe.served, kernel, noTerminals, () => {})
+      const server = kernelEndpointServer(
+        pipe.served,
+        kernel,
+        pipe.pipes,
+        rootOfContext,
+        noTerminals,
+        () => {},
+      )
       const mapped = await server.map(pipe.id, INSTALLER)
       // Another root's pipe is unknown to this installer; a rootless one belongs to no root.
       expect(mapped?.id).toBe(root === ROOT_PID + 1 ? undefined : pipe.id)

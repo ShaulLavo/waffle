@@ -536,7 +536,7 @@ export class RootDirectories {
 function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
   if (value instanceof TaggedCells) return value
   if (isInt32Array(value)) return value
-  return new Int32Array(value ?? allocateSharedControl(4))
+  return new Int32Array(value ?? allocateSharedControl(Int32Array.BYTES_PER_ELEMENT))
 }
 
 /**

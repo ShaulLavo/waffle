@@ -1,5 +1,5 @@
-import { directoryState } from "../directory.js"
-import { atomicsLoad, atomicsWaitAsyncFor, Int32ArrayConstructor } from "../intrinsics.ts"
+import { directoryState, directoryWake } from "../directory.js"
+import { atomicsLoad, atomicsWaitAsyncFor } from "../intrinsics.ts"
 import { readOutcome } from "../outcome.js"
 import { ProcessErrno, ProcessError } from "../types.js"
 import type { OwnerLaneView } from "./lane.js"
@@ -89,7 +89,7 @@ export class NamedPipeFence {
   }
 
   private async waitFor(image: OwnerImage, wait: ActiveWait, announced: number): Promise<void> {
-    const wake = new Int32ArrayConstructor(image.handle.directory, 4, 1)
+    const wake = directoryWake(image.handle.directory)
     for (;;) {
       // Sample before every terminal check, so one published after it fails the arm.
       const sample = atomicsLoad(wake, 0)

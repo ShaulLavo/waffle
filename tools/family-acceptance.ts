@@ -581,7 +581,8 @@ export async function withProgramAcceptance<Result>(
   run: (session: FamilyAcceptanceSession) => Promise<Result>,
 ): Promise<Result> {
   const installed = await createInstalledSession(options)
-  const outcome = await run(installed.session).then(
+  // Promise.try settles a callback that throws before it returns a promise, so cleanup still runs.
+  const outcome = await Promise.try(run, installed.session).then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error }),
   )

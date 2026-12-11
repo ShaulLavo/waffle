@@ -3,6 +3,7 @@ import {
   bytesEqual,
   compareBytes,
   concatBytes,
+  copyBytesFrom,
   parseDecimalUint,
 } from "./bytes.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js"
@@ -97,6 +98,8 @@ interface ProcBinding {
 
 /** The files a zombie keeps; its image, descriptors and directories are gone. */
 const ZOMBIE_TAGS: ReadonlySet<ProcTag> = new Set(["dir", "status"])
+/** What a zombie's other files render once its image is gone. */
+const EMPTY = new Uint8Array(0)
 
 /** Bijective stateless packing of (pid, fd, tag) into an InodeId (zero map growth). */
 function encodeProcIno(pid: number, tag: ProcTag, fd: number): InodeId {
@@ -191,18 +194,18 @@ export class ProcfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset")
+    return copyBytesFrom(await this.renderFile(_context, inode), offset, into)
+  }
+
+  /** One whole render of a `/proc/<pid>` file; an open file description keeps it (`seq_file`). */
+  async renderFile(_context: CallerContext, inode: InodeId): Promise<Uint8Array> {
     const binding = this.requireBinding(inode)
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
     const proc = this.hooks.getProcess(binding.pid)
     if (!proc) throw new VfsErrnoError(Errno.ESRCH, "Process does not exist")
     // A file opened before the exit reads empty, as Linux's cmdline does once the image is gone.
-    if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return 0
-    const bytes = this.materializeFile(proc, binding.tag)
-    if (offset >= BigInt(bytes.byteLength) || into.byteLength === 0) return 0
-    const start = Number(offset)
-    const count = Math.min(into.byteLength, bytes.byteLength - start)
-    into.set(bytes.subarray(start, start + count), 0)
-    return count
+    if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return EMPTY
+    return this.materializeFile(proc, binding.tag)
   }
 
   async readDirectory(

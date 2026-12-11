@@ -1,10 +1,5 @@
-import {
-  PipeEndpoint,
-  pipeSharedHandle,
-  SharedPipe,
-  type PipeEndpointHandle,
-  type PipeReservation,
-} from "../proc/pipes.js"
+import { PipeEndpoint, type PipeEndpointHandle, type PipeReservation } from "../proc/pipes.js"
+import { pipeSharedHandle, SharedPipe } from "../proc/pipe/shared-pipe.js"
 import type { BrowserProcessBroker } from "../browser/process-broker.js"
 import { RollbackError } from "../browser/rollback-error.js"
 import type {

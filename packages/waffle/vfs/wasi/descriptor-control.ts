@@ -335,6 +335,7 @@ export function createVfsDescriptorControl(
           relay: description.relay,
           directoryWake: description.directoryWake,
           viaCtty: description.viaCtty,
+          kernelStatus: description.kernelStatus,
         }
       }),
     closeSlot: (fd) => {

@@ -129,6 +129,10 @@ export async function failFirstWorkerImport(
     awaitWorkerLifetime,
     FilesystemClient: class {
       connection = request.filesystem
+      // The first import fails before any descriptor is adopted.
+      relayedEndpoints() {
+        return Promise.resolve(() => {})
+      }
       dispose() {
         request.filesystem.port.close()
       }
