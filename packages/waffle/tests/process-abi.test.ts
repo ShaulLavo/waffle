@@ -1251,7 +1251,7 @@ for (const mode of ["signal", "signal-before-hint", "child"] as const) {
             if (published) return
             published = true
             if (mode !== "child") f.supervisor.kill(f.pid, 2)
-            else claimOutcome(childOutcome, { kind: ProcessExitKind.EXITED, code: 23, status: 23 })
+            else claimOutcome(childOutcome, { kind: ProcessExitKind.EXITED, code: 23 })
           } else resolve(message)
         })
       })
