@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "bun:test"
 import type { FamilyAcceptanceSession } from "../../../tools/family-acceptance.ts"
-import { compileWat } from "../../waffle/tests/fixtures/stop-runtime.ts"
+import { compileWat } from "../../waffle/tests/fixtures/preview1-runtime.ts"
 import { withPackedFindutils } from "./packed-findutils.ts"
 
 // find classifies FIFOs and Unix sockets on Waffle. Preview 1 has no FIFO filetype, so the
@@ -129,9 +129,22 @@ async function verifySpecialFileTypes(session: FamilyAcceptanceSession) {
   for (const device of ["/dev/null", "/dev/zero"]) assert.ok(listed.includes(device), devices)
 }
 
-test("packed find tells FIFOs and Unix sockets apart from unknown files", async () => {
+/**
+ * Every mount root is inode 1 of its own filesystem, so only the device tells `/tmp` from `/`,
+ * `/dev`, `/proc` or `/run`. find's `-samefile` compares device and inode.
+ */
+async function verifyMountRootIdentity(session: FamilyAcceptanceSession) {
+  const argv = ["find", "/", "-maxdepth", "1", "-samefile", "/tmp"]
+  assert.equal(await run(session, "/usr/bin/find", argv), "/tmp\n")
+}
+
+test("packed find tells special files apart, and mount roots apart by their device", async () => {
   const maker = await compileWat("make-special-files.wat", makerWat)
-  await withPackedFindutils("file-types", verifySpecialFileTypes, [
+  const verify = async (session: FamilyAcceptanceSession) => {
+    await verifySpecialFileTypes(session)
+    await verifyMountRootIdentity(session)
+  }
+  await withPackedFindutils("file-types", verify, [
     { name: "special-files", programs: [{ path: MAKER, source: async () => maker }] },
   ])
 }, 90_000)

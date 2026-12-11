@@ -24,7 +24,7 @@ import { createWorkerProcessTransport, workerProcessState } from "../proc/worker
 import type { WorkerPipeDescriptorToken } from "../proc/worker-pipes.js"
 import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts"
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js"
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 import { TestVfs } from "./vfs-test-fs.js"
 
 const cleanup: (() => void | Promise<void>)[] = []
@@ -860,7 +860,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       compileWat("pure-shared-cpu-loop.wat", loopWat),
       compileWat("pure-shared-cpu-parent.wat", parentWat),
     ])
-    const runtime = createStopRuntime()
+    const runtime = createPreview1Runtime()
     cleanup.push(() => runtime.dispose())
 
     runtime.registerAdapter("shared-cpu", (context, service) =>
@@ -1160,7 +1160,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       compileWat("wait-job-waiter.wat", waiterWat),
       compileWat("wait-job-gp.wat", gpWat),
     ])
-    const runtime = createStopRuntime()
+    const runtime = createPreview1Runtime()
     cleanup.push(() => runtime.dispose())
     await runtime.filesystem.writeFile("/bin/gc", gcBytes, { mode: 0o755 })
     await runtime.filesystem.writeFile("/bin/waiter", waiterBytes, { mode: 0o755 })

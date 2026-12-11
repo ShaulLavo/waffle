@@ -507,6 +507,14 @@ export interface FilesystemDriver {
     offset: bigint,
     into: Uint8Array,
   ): Promise<number>
+  /**
+   * Up to `limit` entries of a directory, in a total order over names that the driver fixes (tmpfs
+   * compares name bytes; diskfs compares length, then bytes). A page starts strictly after
+   * `cursor.afterName` in that order, or at the first entry when it is absent. Across one listing,
+   * every entry present for its whole duration is returned exactly once. An entry added, removed
+   * or renamed while the listing runs may or may not appear, so a snapshot and a live read both
+   * conform.
+   */
   readDirectory(
     context: CallerContext,
     inode: InodeId,

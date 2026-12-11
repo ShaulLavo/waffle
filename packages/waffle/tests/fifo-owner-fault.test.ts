@@ -8,7 +8,7 @@ import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.js"
 import { PipePublicationRegistry, type PipeSharedHandle } from "../proc/pipes.js"
 import { createRuntime, type Runtime } from "../runtime.js"
-import { compileWat } from "./fixtures/stop-runtime.js"
+import { compileWat } from "./fixtures/preview1-runtime.js"
 import { inProcessOwner } from "./owner-page-helpers.js"
 
 // An owner fault while two roots hold one FIFO pipe through the real fs kernel. Root C makes the
