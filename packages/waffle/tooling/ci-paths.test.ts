@@ -2291,6 +2291,8 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(selected("sed", "tools/program-wasi-command.ts")).toBe(true)
   expect(selected("sed", "tools/program-notices.ts")).toBe(true)
   expect(selected("findutils", "tools/program-wasi-command.ts")).toBe(true)
+  expect(selected("findutils", "tools/special-files-guest.ts")).toBe(true)
+  expect(selected("coreutils", "tools/special-files-guest.ts")).toBe(true)
   expect(selected("findutils", "tools/program-package.ts")).toBe(true)
   expect(selected("findutils", "tools/program-notices.ts")).toBe(true)
 
@@ -2479,6 +2481,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
     'archive=$(tail -n 1 <<< "$pack_output")',
     "bun run --cwd packages/coreutils test:date:wasi",
     "bun run --cwd packages/coreutils test:nl:wasi",
+    "bun run --cwd packages/coreutils test:ls:wasi",
     'CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi',
     'COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi',
   ])

@@ -50,7 +50,7 @@
     "programs:prepare": "bun run --cwd packages/git prepare:package && bun run --cwd packages/gh prepare:package",
     "programs:check": "bun run programs:prepare && bun run --cwd packages/waffle tsc -p ../../tools/tsconfig.programs.json",
     "programs:check-prepared": "bun run --cwd packages/waffle tsc -p ../../tools/tsconfig.prepared.json",
-    "programs:integration": "bun test tools/family-integration.test.ts tools/family-metadata.test.ts packages/coreutils/tests/nl-wasi.test.ts packages/coreutils/tests/date-wasi.test.ts packages/coreutils/tests/checksums-wasi.test.ts packages/coreutils/tests/utilities-wasi.test.ts packages/coreutils/tests/coreutils-cwd-wasi.test.ts",
+    "programs:integration": "bun test tools/family-integration.test.ts tools/family-metadata.test.ts packages/coreutils/tests/nl-wasi.test.ts packages/coreutils/tests/date-wasi.test.ts packages/coreutils/tests/checksums-wasi.test.ts packages/coreutils/tests/utilities-wasi.test.ts packages/coreutils/tests/coreutils-cwd-wasi.test.ts packages/coreutils/tests/ls-file-types-wasi.test.ts",
     "programs:browser": "bun tools/family-browser.ts",
     "programs:packed": "bun tools/family-packed.ts",
     "programs:gh": "bun run --cwd packages/gh typecheck && bun run --cwd packages/gh test && bun run --cwd packages/gh build && bun run --cwd packages/gh prepack && bun run --cwd packages/gh pack",

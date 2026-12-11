@@ -274,6 +274,7 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/special-files-guest.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -444,6 +445,7 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/special-files-guest.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -2466,7 +2468,7 @@ jobs:
             .build/findutils
             .build/coreutils
             .build/program-locales
-          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/coreutils/vendor/uutils-ls/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-
       - name: Verify and restore staged findutils snapshot
         if: needs.artifacts.outputs.xargs_or_echo == 'true' && steps.findutils-staged.outputs.cache-hit == 'true'
@@ -2678,6 +2680,7 @@ jobs:
           archive=$(tail -n 1 <<< "$pack_output")
           bun run --cwd packages/coreutils test:date:wasi
           bun run --cwd packages/coreutils test:nl:wasi
+          bun run --cwd packages/coreutils test:ls:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
       # family_acceptance also selects every base family, so all four are built or restored for
