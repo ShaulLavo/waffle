@@ -27,11 +27,11 @@ Approved (2026-12-05): [Git stash follow-ups](git-stash.md), one fix PR each, co
 
 Approved (2026-12-10, revised 2026-12-11): [FIFO and socket file types in uutils programs](uutils-fifo-filetype.md), so `ls -l`, `ls -F`, `find -type p` and `find -type s` see FIFOs and sockets.
 
-Approved (2026-12-10): [FIFO ends across processes](fifo-ends-across-processes.md), so exec, spawn and fork carry a FIFO end; until then only the opening process can use one.
+Approved (2026-12-10, revised 2026-12-11): [FIFO ends across processes](fifo-ends-across-processes.md): exec, spawn and fork carry a FIFO end; `addopen` close-first, real-program tests and the browser runs remain.
 
 Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd_fdstat_get` reports devices as character devices from every thread and process, plus the `/dev/full` empty write and device `lseek`.
 
-Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-linux-gaps.md): `readlink` after the reap, `fd/N` mode and size, `exe` size, a zombie's `fd` listing, memory counters, writing `comm`, the controlling terminal, CPU times, thread counts and a fork child's start time.
+Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-linux-gaps.md): `readlink` after the reap, `fd/N` mode and size, `exe` size, a zombie's `fd` listing, memory counters, writing `comm`, the controlling terminal, CPU times, thread counts, a fork child's start time, and the machine-wide files' memory, release, CPU count and CPU details.
 
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 

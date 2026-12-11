@@ -48,6 +48,18 @@ impl FileType {
     pub fn is_symlink(self) -> bool {
         self == Self::Symlink
     }
+
+    /// The type of the file at `path`, from `std`'s `file_type`, which followed a final symbolic
+    /// link when `follow` is set. On WASI, a type `std` cannot name is read from libc's `stat`.
+    #[cfg_attr(not(target_os = "wasi"), allow(unused_variables))]
+    pub fn of(file_type: fs::FileType, path: &Path, follow: bool) -> Self {
+        let converted = Self::from(file_type);
+        #[cfg(target_os = "wasi")]
+        if converted == Self::Unknown {
+            return special_file_type(path, follow);
+        }
+        converted
+    }
 }
 
 impl From<fs::FileType> for FileType {
@@ -79,6 +91,28 @@ impl From<fs::FileType> for FileType {
         }
 
         Self::Unknown
+    }
+}
+
+/// The type of a file that is not a regular file, directory or symbolic link. WASI Preview 1 has
+/// no FIFO filetype, so `std` cannot tell a FIFO, socket or device from an unknown file. libc's
+/// `stat` reads the type from the host and reports it in `st_mode`. rustix has no FIFO or socket
+/// `FileType` on WASI, so the mode is classified with libc's constants.
+#[cfg(target_os = "wasi")]
+fn special_file_type(path: &Path, follow: bool) -> FileType {
+    use libc::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
+
+    let stat = if follow {
+        rustix::fs::stat(path)
+    } else {
+        rustix::fs::lstat(path)
+    };
+    match stat.map(|stat| stat.st_mode & S_IFMT) {
+        Ok(S_IFIFO) => FileType::Fifo,
+        Ok(S_IFSOCK) => FileType::Socket,
+        Ok(S_IFCHR) => FileType::CharDevice,
+        Ok(S_IFBLK) => FileType::BlockDevice,
+        _ => FileType::Unknown,
     }
 }
 
@@ -203,6 +237,8 @@ pub struct WalkEntry {
     follow: Follow,
     /// Cached metadata.
     meta: OnceCell<Result<Metadata, WalkError>>,
+    /// Cached file type, so an entry `std` cannot classify is stat'd once.
+    file_type: OnceCell<FileType>,
 }
 
 impl WalkEntry {
@@ -212,6 +248,7 @@ impl WalkEntry {
             inner: Entry::Explicit(path.into(), depth),
             follow,
             meta: OnceCell::new(),
+            file_type: OnceCell::new(),
         }
     }
 
@@ -233,6 +270,7 @@ impl WalkEntry {
                         inner: Entry::WalkDir(entry),
                         follow,
                         meta: OnceCell::new(),
+                        file_type: OnceCell::new(),
                     }
                 };
                 Ok(ret)
@@ -245,6 +283,7 @@ impl WalkEntry {
                             inner: Entry::Explicit(path.into(), depth),
                             follow: Follow::Never,
                             meta: Ok(meta).into(),
+                            file_type: OnceCell::new(),
                         });
                     }
                 }
@@ -314,12 +353,12 @@ impl WalkEntry {
 
     /// Get the file type of this entry.
     pub fn file_type(&self) -> FileType {
-        match &self.inner {
-            Entry::Explicit(_, _) => self
-                .metadata()
-                .map_or(FileType::Unknown, |m| m.file_type().into()),
-            Entry::WalkDir(ent) => ent.file_type().into(),
-        }
+        *self.file_type.get_or_init(|| match &self.inner {
+            Entry::Explicit(_, _) => self.metadata().map_or(FileType::Unknown, |m| {
+                FileType::of(m.file_type(), self.path(), self.follow())
+            }),
+            Entry::WalkDir(ent) => FileType::of(ent.file_type(), self.path(), self.follow()),
+        })
     }
 
     /// Check whether this entry is a symbolic link, regardless of whether links

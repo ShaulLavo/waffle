@@ -82,6 +82,10 @@ export class ProcfsSource implements ProcfsHooks {
     })
   }
 
+  lastPid(): number {
+    return this.contexts.lastTaskPid()
+  }
+
   selfPid(caller: CallerContext): number | undefined {
     const proc = this.contexts.getProcess(caller.contextKey)
     return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
