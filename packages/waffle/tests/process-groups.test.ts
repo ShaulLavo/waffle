@@ -48,6 +48,7 @@ import {
 import type { FakeKernel } from "./fixtures/authority-lane.js";
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { startChild } from "./support/spawn.js";
 
 const SIGUSR1 = 10;
 const SIGTERM = 15;
@@ -1011,7 +1012,7 @@ test("pending group signal taking fatal default later retires sibling threads, r
   });
   cleanup.push(() => supervisor.dispose());
   const supRoot = supervisor.createRoot();
-  const supMain = supervisor.spawn(supRoot, {
+  const supMain = startChild(supervisor, supRoot, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1020,7 +1021,7 @@ test("pending group signal taking fatal default later retires sibling threads, r
     fds: [],
   });
   await supervisor.start(supMain);
-  const supThread = supervisor.spawn(supMain, {
+  const supThread = startChild(supervisor, supMain, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1110,7 +1111,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   const supRoot = supervisor.createRoot();
 
   // Case 1: leader published ordinary exit 0, but its output-drain acknowledgement is held.
-  const main = supervisor.spawn(supRoot, {
+  const main = startChild(supervisor, supRoot, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1120,7 +1121,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   });
   heldLeader = main;
   await supervisor.start(main);
-  const threadA = supervisor.spawn(main, {
+  const threadA = startChild(supervisor, main, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1129,7 +1130,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
     processKind: "thread",
     fds: [],
   });
-  const threadB = supervisor.spawn(main, {
+  const threadB = startChild(supervisor, main, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1169,7 +1170,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   expect(supervisor.get(main)?.result).toMatchObject({ kind: "exited", code: 0 });
 
   // Case 2: genuinely live leader negative control — thread fatal default spares leader and peer.
-  const liveMain = supervisor.spawn(supRoot, {
+  const liveMain = startChild(supervisor, supRoot, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1178,7 +1179,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
     fds: [],
   });
   await supervisor.start(liveMain);
-  const liveThreadA = supervisor.spawn(liveMain, {
+  const liveThreadA = startChild(supervisor, liveMain, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1187,7 +1188,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
     processKind: "thread",
     fds: [],
   });
-  const liveThreadB = supervisor.spawn(liveMain, {
+  const liveThreadB = startChild(supervisor, liveMain, {
     executable: "/bin/worker",
     argv: ["/bin/worker"],
     env: {},
@@ -1239,10 +1240,10 @@ test("row-local thread kill does not poison later thread starts after leader exi
   cleanup.push(() => supervisor.dispose());
   const supRoot = supervisor.createRoot();
 
-  const main = supervisor.spawn(supRoot, workerSpawnSpec());
+  const main = startChild(supervisor, supRoot, workerSpawnSpec());
   await supervisor.start(main);
-  const threadA = supervisor.spawn(main, workerSpawnSpec("thread"));
-  const threadB = supervisor.spawn(main, workerSpawnSpec("thread"));
+  const threadA = startChild(supervisor, main, workerSpawnSpec("thread"));
+  const threadB = startChild(supervisor, main, workerSpawnSpec("thread"));
   await supervisor.start(threadA);
   await supervisor.start(threadB);
 
@@ -1252,7 +1253,7 @@ test("row-local thread kill does not poison later thread starts after leader exi
 
   // Main then exits normally; threadB spawning threadC must launch normally.
   supervisor.exit(main, 0);
-  const threadC = supervisor.spawn(threadB, workerSpawnSpec("thread"));
+  const threadC = startChild(supervisor, threadB, workerSpawnSpec("thread"));
   await supervisor.start(threadC);
   expect(launched).toContain(threadC);
   expect(readOutcome(supervisor.get(threadC)!.outcome)).toBeNull();
@@ -1274,7 +1275,7 @@ test("row-local thread kill does not poison later thread starts after leader exi
 
   // Reaping the final retired record of a fatally-terminated leader prunes its fatal entry
   // immediately without waiting for another reservation or supervisor disposal.
-  const doomed = supervisor.spawn(supRoot, workerSpawnSpec());
+  const doomed = startChild(supervisor, supRoot, workerSpawnSpec());
   await supervisor.start(doomed);
   const doomedJob = supervisor.jobOf(doomed);
   supervisor.kill(doomed, SIGKILL);

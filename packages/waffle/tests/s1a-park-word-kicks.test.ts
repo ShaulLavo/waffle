@@ -243,9 +243,6 @@ function makeSpawnStopFixture(
     service: {
       pid: transport.pid,
       wake: state.wake,
-      spawn: () => {
-        throw new Error("unused");
-      },
       requestSpawn: hooks.requestSpawn,
     } as never,
   });

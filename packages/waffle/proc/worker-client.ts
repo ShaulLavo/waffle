@@ -476,7 +476,7 @@ export class WorkerProcessClient {
     atomicsStore(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.CANCELLED);
     this.execAccessCells = undefined;
   }
-  /** Blocking spawn for a caller that may wait on its process wake. */
+  /** Blocking spawn through the process owner, for a caller that may wait on its process wake. */
   spawn(parentPid: number, request: SpawnRequest): number {
     try {
       const ticket = this.requestSpawn(parentPid, request);

@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NODE_HOST_CASES, NODE_HOST_LIBC_FIXTURES } from "../tests/node-host/cases.ts";
+import { workerOracleFixtureArgs } from "./test-wasi-libc.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -3330,7 +3331,8 @@ test("test:libc runs the pinned libc oracle fixtures under Node after the browse
     "packages/waffle/tests/fixtures/libc-pipe-fstat.expected",
   ])
     expect(selected("libc", path), path).toBe(true);
-  // tooling/test-wasi-libc.ts passes its browser list; the Node run refuses any other list.
-  const libcTool = readFileSync(new URL("./test-wasi-libc.ts", import.meta.url), "utf8");
-  expect(libcTool).toContain('join(repo, "tests/node-host/conformance.ts"), "--libc", fixtures');
+  // test:libc passes the browser engines and Node the same list, and the Node run refuses any other.
+  expect(workerOracleFixtureArgs()).toEqual(
+    NODE_HOST_LIBC_FIXTURES.flatMap((name) => ["--fixture", name]),
+  );
 });
