@@ -30,6 +30,7 @@ import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.j
 import type { VfsIdentity } from "../vfs/runtime-bridge.js"
 import { mainImageOwner } from "./fixtures/image-owner.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { emptyWasm } from "./interrupt-admitted-fixture.ts"
 import { ownedSupervisor } from "./support/owned-supervisor.ts"
 
 const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
@@ -41,8 +42,6 @@ const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequ
   fds: [],
   ...overrides,
 })
-
-const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 
 const unusedCodec = {
   export() {
@@ -68,7 +67,7 @@ function signalSnapshot(signals: SignalTransport) {
 /** Children are admitted through the process owner and launch no guest. */
 function createSupervisorFixture() {
   const registry = new ExecutableRegistry()
-  registry.register("fixture", { module: emptyModule, adapter: "preview1" })
+  registry.register("fixture", { module: new WebAssembly.Module(emptyWasm()), adapter: "preview1" })
   const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
   const { supervisor } = owned
   const fs = testFilesystem()

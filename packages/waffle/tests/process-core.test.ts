@@ -7,6 +7,8 @@ import {
   createSignalState,
   ExecutableRegistry,
   outcomeWord,
+  ProcessErrno,
+  ProcessError,
   ProcessIdentityAllocator,
   ProcessSupervisor,
   Signal,
@@ -45,6 +47,17 @@ const request = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   fds: [],
   ...overrides,
 })
+
+/** A spawn the caller, the process owner or the page refuses, with the errno a guest would see. */
+async function expectRefused(spawned: Promise<number> | undefined, errno: number) {
+  expect(spawned).toBeDefined()
+  const error = await spawned!.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  )
+  expect(error).toBeInstanceOf(ProcessError)
+  expect((error as ProcessError).errno).toBe(errno)
+}
 
 const fixtures: OwnedSupervisor[] = []
 afterEach(() => {
@@ -414,7 +427,7 @@ test("dispose cancels pending starts and refuses later spawns", async () => {
   activation.resolve(module)
   expect((await waiting).status).toBe(137)
   expect(contexts.has(pid)).toBe(false)
-  await expect(spawn(request())).rejects.toThrow()
+  await expectRefused(spawn(request()), ProcessErrno.SRCH)
 })
 
 test("job teardown tolerates exit observers reaping another target synchronously", async () => {
@@ -452,7 +465,9 @@ test("killJob records every member before any teardown callback can spawn more d
     spawned = spawn(request(), b)
   })
   supervisor.killJob(supervisor.jobOf(a), Signal.SIGKILL)
-  await expect(spawned!).rejects.toThrow()
+  // The owner decides a spawn on a later turn, after killJob returns, so the refusal checks that
+  // the recorded SIGKILL stuck; the assertion inside the callback checks it came first.
+  await expectRefused(spawned, ProcessErrno.SRCH)
 })
 
 test("job wait releases retained final-member metadata without affecting background descendants", async () => {
@@ -499,7 +514,7 @@ test("explicit adopted job ids cannot be reused after their final member is reap
   await supervisor.start(pid)
   contexts.get(pid)!.exit(0)
   supervisor.reap(root, pid)
-  await expect(spawn(request({ job }))).rejects.toThrow()
+  await expectRefused(spawn(request({ job })), ProcessErrno.CHILD)
 })
 
 test("a guest-side SIGKILL recorded before a delayed broker notification wins an exit ACK", async () => {
@@ -596,7 +611,7 @@ test("a shared terminal winner prevents launch even before pending signal public
 test("a parent with a sealed terminal outcome cannot spawn descendants before host finalization", async () => {
   const { supervisor, root, spawn } = fixture()
   claimOutcome(supervisor.get(root)!.outcome, { kind: "signaled", code: 9 })
-  await expect(spawn(request())).rejects.toThrow()
+  await expectRefused(spawn(request()), ProcessErrno.SRCH)
 })
 
 test("signal state starts default, adopts all cells, and validates registration", () => {
@@ -716,7 +731,8 @@ test("mixed jobs preclaim every default fatal outcome before reentrant teardown"
     spawned = spawn(request(), b)
   })
   supervisor.killJob(job, 15)
-  await expect(spawned!).rejects.toThrow()
+  // Refused once the owner reaches the spawn, after killJob returns, because b has exited.
+  await expectRefused(spawned, ProcessErrno.SRCH)
   for (const pid of [a, b])
     expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 15, status: 143 })
   expect(terminated.sort()).toEqual([a, b].sort())
@@ -905,7 +921,7 @@ for (const finalizeParent of [false, true]) {
     claimOutcome(foregroundOutcome, { kind: "signaled", code: 2 })
     claimOutcome(parent.outcome, { kind: "signaled", code: 2 })
     if (finalizeParent) supervisor.observeSignal(root, 2)
-    await expect(spawn(request())).rejects.toThrow()
+    await expectRefused(spawn(request()), ProcessErrno.SRCH)
     setSignalDisposition(state, 15, SignalDisposition.HANDLE)
     const foreground = supervisor.reserveAdmittedSpawn(root, request({ job: parent.job }), {
       pid: foregroundPid,
@@ -946,7 +962,9 @@ for (const finalizeParent of [false, true]) {
     })
     const backgroundRecord = supervisor.get(background)!
     contexts.get(background)!.exit(23)
-    await expect(spawned!).rejects.toThrow()
+    // Refused once the owner reaches the spawn, after the exit returns: the root's outcome is
+    // already claimed.
+    await expectRefused(spawned, ProcessErrno.SRCH)
     expect(backgroundRecord.result).toEqual({ kind: "exited", code: 23, status: 23 })
     if (finalizeParent) {
       expect(supervisor.get(background)).toBeUndefined()
