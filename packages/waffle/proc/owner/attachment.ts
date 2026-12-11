@@ -71,6 +71,12 @@ export type WireResource =
       readonly kernelFd: number
       readonly slotIncarnation?: number
     }
+  /** A kernel-backed endpoint by its slot, such as a pipe end another lane holds the ring of. */
+  | {
+      readonly kind: typeof ResourceKind.ENDPOINT
+      readonly kernelFd: number
+      readonly slotIncarnation?: number
+    }
   | ({ readonly kind: typeof ResourceKind.PIPE } & WirePipe)
   | {
       readonly kind: typeof ResourceKind.TTY
@@ -102,9 +108,14 @@ export type CommittedResource =
       readonly kernelFd: number
     }
   | { readonly kind: typeof ResourceKind.SOCKET; readonly kernelFd: number }
+  | { readonly kind: typeof ResourceKind.ENDPOINT; readonly kernelFd: number }
   | {
       readonly kind: typeof ResourceKind.VFS_STAGED
-      readonly resource: "file" | "directory" | "socket"
+      readonly resource:
+        | "file"
+        | "directory"
+        | typeof ResourceKind.SOCKET
+        | typeof ResourceKind.ENDPOINT
       readonly kernelFd: number
     }
   | { readonly kind: typeof ResourceKind.NULL_DEVICE_STAGED; readonly fdflags: number }
@@ -135,6 +146,28 @@ export type CommittedResource =
   | { readonly kind: typeof ResourceKind.UNTRANSFERABLE; readonly reason: UntransferableReason }
   /** Original resource slot dropped by close-on-exec or file actions; consumes its attachment entry. */
   | { readonly kind: typeof ResourceKind.DROPPED }
+
+/** A resource the child takes as one of its own kernel slots, which the owner clones for it. */
+export type KernelSlotResource<R extends { readonly kind: string }> = Extract<
+  R,
+  {
+    readonly kind:
+      | typeof ResourceKind.VFS
+      | typeof ResourceKind.SOCKET
+      | typeof ResourceKind.ENDPOINT
+  }
+>
+
+/**
+ * Whether `resource` travels as a kernel slot the owner clones into the child: a file or
+ * directory, a kernel socket, or a kernel-backed endpoint. They share one path through staging.
+ */
+export function isKernelSlotResource<R extends { readonly kind: string }>(
+  resource: R | undefined,
+): resource is KernelSlotResource<R> {
+  const kind = resource?.kind
+  return kind === ResourceKind.VFS || kind === ResourceKind.SOCKET || kind === ResourceKind.ENDPOINT
+}
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
@@ -231,6 +264,7 @@ export function requestNeedsAttachment(request: {
     if (
       resource?.kind !== ResourceKind.PLAIN &&
       resource?.kind !== NodeKinds.SOCKET &&
+      resource?.kind !== ResourceKind.ENDPOINT &&
       resource?.kind !== ResourceKind.UNTRANSFERABLE
     )
       return true
@@ -336,6 +370,7 @@ function isSharedBuiltInKind(kind: unknown): boolean {
   return (
     kind === "filesystem" ||
     kind === NodeKinds.SOCKET ||
+    kind === ResourceKind.ENDPOINT ||
     kind === NodeKinds.PIPE ||
     kind === ResourceKind.TTY ||
     kind === ResourceKind.SYNTHETIC_FILE
@@ -426,13 +461,13 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       },
     }
   }
-  if (kind === NodeKinds.SOCKET) {
-    const sock = token as { kernelFd: number; slotIncarnation?: number }
+  if (kind === NodeKinds.SOCKET || kind === ResourceKind.ENDPOINT) {
+    const slot = token as { kernelFd: number; slotIncarnation?: number }
     return {
       resource: {
-        kind: NodeKinds.SOCKET,
-        kernelFd: sock.kernelFd,
-        ...(sock.slotIncarnation !== undefined ? { slotIncarnation: sock.slotIncarnation } : {}),
+        kind,
+        kernelFd: slot.kernelFd,
+        ...(slot.slotIncarnation !== undefined ? { slotIncarnation: slot.slotIncarnation } : {}),
       },
       entry: null,
     }
@@ -557,12 +592,7 @@ function countAttachedResources(committed: readonly CommittedResource[]): {
 
 function appendSynthesizedResource(tokens: unknown[], resource: CommittedResource): boolean {
   if (resource.kind === ResourceKind.VFS_STAGED) {
-    arrayAppend(
-      tokens,
-      resource.resource === NodeKinds.SOCKET
-        ? { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
-        : { kind: "filesystem", resource: resource.resource, kernelFd: resource.kernelFd },
-    )
+    arrayAppend(tokens, stagedSlotToken(resource.resource, resource.kernelFd))
     return true
   }
   if (resource.kind === ResourceKind.NULL_DEVICE_STAGED) {
@@ -580,6 +610,17 @@ function appendSynthesizedResource(tokens: unknown[], resource: CommittedResourc
     return true
   }
   return false
+}
+
+/** The child's token for a kernel slot staging left at `kernelFd`. */
+function stagedSlotToken(
+  resource: Extract<CommittedResource, { kind: typeof ResourceKind.VFS_STAGED }>["resource"],
+  kernelFd: number,
+): unknown {
+  if (resource === NodeKinds.SOCKET || resource === ResourceKind.ENDPOINT) {
+    return { kind: resource, kernelFd }
+  }
+  return { kind: "filesystem", resource, kernelFd }
 }
 
 function remapBindingReferences(bindings: { reference: number }[], remap: readonly number[]): void {
@@ -678,9 +719,9 @@ function joinResource(
   if (resource.kind === ResourceKind.UNTRANSFERABLE) {
     throw malformed("malformed launch attachment: unexpected untransferable resource")
   }
-  if (resource.kind === NodeKinds.SOCKET) {
+  if (resource.kind === NodeKinds.SOCKET || resource.kind === ResourceKind.ENDPOINT) {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry")
-    return { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
+    return { kind: resource.kind, kernelFd: resource.kernelFd }
   }
   if (resource.kind === ResourceKind.VFS) {
     const vfs = requireEntry(entry, ResourceKind.VFS)

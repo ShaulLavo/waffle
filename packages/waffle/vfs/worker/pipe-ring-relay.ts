@@ -32,8 +32,12 @@ export interface PipeRingSource {
 interface PipeTargetEnd {
   readonly ring: PipeRing
   readonly direction: PipeDirection
-  /** The end's description (`CanonicalOfd.id`), a user of the pipe's mapping. */
-  readonly descriptionId: bigint
+  /**
+   * The user of the pipe's mapping the target relays for: a table's hold of the end
+   * (`HeldPipeRing.holdId`), or a FIFO's node. A parent and the child it spawned share the end's
+   * description but hold it apart, so one's last close never unmaps the other's.
+   */
+  readonly user: bigint
 }
 
 /** An end a lane installed, whose pipe is mapped on first use. */
@@ -44,8 +48,8 @@ export interface InstalledPipeTarget extends PipeTargetEnd {
 }
 
 /**
- * An end of a pipe adopted for `descriptionId` (a FIFO's node), never mapped on use: once that
- * user ended, the target fails closed.
+ * An end of a pipe adopted for `user` (a FIFO's node), never mapped on use: once that user ended,
+ * the target fails closed.
  */
 interface AdoptedPipeTarget extends PipeTargetEnd {
   readonly adopted: true
@@ -75,16 +79,17 @@ class PipeRingFault extends Error {
 
 interface MappedPipe {
   readonly pipe: Promise<SharedPipe | undefined>
-  /** Descriptions that may still relay through or release by this mapping. */
+  /** Holds and FIFO nodes that may still relay through or release by this mapping. */
   readonly users: Set<bigint>
 }
 
 /**
  * The kernel's side of the endpoint relay: it maps the pipes whose rings it holds for lanes,
- * moves bytes for a lane whose realm cannot map them, and releases a retired end's reference. A
- * pipe is mapped on first need and unmapped once no held description that touched it remains. The
- * page checks the installer of each map it is asked for, so descriptions that name a pipe the
- * kernel already maps share that mapping, and a refused map is asked again.
+ * moves bytes for a lane whose realm cannot map them, reserves a spawn child's or exec successor's
+ * own reference, and releases a retired end's reference. A pipe is mapped on first need and
+ * unmapped once no hold that touched it remains. The page checks the installer of each map it is
+ * asked for, so holds that name a pipe the kernel already maps share that mapping, and a refused
+ * map is asked again.
  */
 export class PipeRingRelay {
   private readonly pipes = new Map<string, MappedPipe>()
@@ -105,7 +110,7 @@ export class PipeRingRelay {
     count: number,
     reply: Uint8Array,
   ): Promise<RelayReply> {
-    const pipe = await (target.adopted ? this.adopted(target.descriptionId) : this.use(target))
+    const pipe = await (target.adopted ? this.adopted(target.user) : this.use(target))
     if (!pipe) throw new VfsErrnoError(Errno.ENOTSUP, "The pipe is not served to the kernel")
     const writerOpen = target.adopted ? target.writerOpen : undefined
     return transfer(pipe.view(pipeReservation(target)), op, request, count, reply, writerOpen)
@@ -117,6 +122,33 @@ export class PipeRingRelay {
    */
   retire(retirement: PipeEndRetirement): Promise<void> {
     return this.release(retirement)
+  }
+
+  /**
+   * One more reference on `source`'s pipe for process `pid`, in `source`'s direction, for the new
+   * hold `user`: map the pipe under `source`'s installer, then reserve. `user` then shares the
+   * mapping until it ends. Rejects with the kernel's errno when the page does not serve the pipe
+   * or `pid` cannot reserve on it, ending `user` first.
+   */
+  async reserve(
+    source: Omit<InstalledPipeTarget, "user">,
+    pid: number,
+    user: bigint,
+  ): Promise<Omit<PipeRing, "directoryWake">> {
+    try {
+      const pipe = await this.use({ ...source, user })
+      if (!pipe) throw new VfsErrnoError(Errno.ENOTSUP, "The pipe is not served to the kernel")
+      const reservation = pipe.reserve(pid, source.direction)
+      return {
+        pipeId: reservation.pipeId,
+        pid: reservation.pid,
+        slot: reservation.slot,
+        incarnation: reservation.incarnation,
+      }
+    } catch (error) {
+      this.ended(user)
+      throw reserveError(error)
+    }
   }
 
   /**
@@ -155,13 +187,13 @@ export class PipeRingRelay {
     )
   }
 
-  /** The kernel no longer holds description `descriptionId`'s ring. */
-  ended(descriptionId: bigint): void {
-    const pipeId = this.users.get(descriptionId)
+  /** The kernel no longer holds `user`'s ring. */
+  ended(user: bigint): void {
+    const pipeId = this.users.get(user)
     if (pipeId === undefined) return
-    this.users.delete(descriptionId)
+    this.users.delete(user)
     const mapped = this.pipes.get(pipeId)
-    mapped?.users.delete(descriptionId)
+    mapped?.users.delete(user)
     if (!mapped || mapped.users.size > 0) return
     this.pipes.delete(pipeId)
     this.source.unmap(pipeId)
@@ -169,32 +201,28 @@ export class PipeRingRelay {
 
   private async release(retirement: PipeEndRetirement): Promise<void> {
     try {
-      const pipe = await this.use(retirement)
+      const pipe = await this.use({ ...retirement, user: retirement.holdId })
       if (!pipe) throw new PipeRingFault(retirement.ring.pipeId)
       await retirement.unpinned
       pipe.release(pipeReservation(retirement))
     } finally {
-      this.ended(retirement.descriptionId)
+      this.ended(retirement.holdId)
     }
   }
 
-  private use({
-    ring,
-    descriptionId,
-    installer,
-  }: InstalledPipeTarget): Promise<SharedPipe | undefined> {
+  private use({ ring, user, installer }: InstalledPipeTarget): Promise<SharedPipe | undefined> {
     const pipeId = ring.pipeId
     const mapped = this.pipes.get(pipeId) ?? this.map(pipeId, installer)
-    mapped.users.add(descriptionId)
-    this.users.set(descriptionId, pipeId)
+    mapped.users.add(user)
+    this.users.set(user, pipeId)
     return mapped.pipe
   }
 
   /**
    * Ask the page for pipe `pipeId` on behalf of `installer`. A mapping it serves is shared by every
-   * description that names the pipe until the last one ends. A refusal answers only the
-   * descriptions already waiting on it and is not kept: the page refuses an installer, not a
-   * pipe, so the next description that names the pipe asks again.
+   * hold that names the pipe until the last one ends. A refusal answers only the holds already
+   * waiting on it and is not kept: the page refuses an installer, not a pipe, so the next hold
+   * that names the pipe asks again.
    */
   private map(pipeId: string, installer: number): MappedPipe {
     const users = new Set<bigint>()
@@ -208,11 +236,11 @@ export class PipeRingRelay {
     return mapped
   }
 
-  /** Forget the refused mapping whose descriptions are `users`, if it is still the current one. */
+  /** Forget the refused mapping whose holds are `users`, if it is still the current one. */
   private refused(pipeId: string, users: Set<bigint>): void {
     if (this.pipes.get(pipeId)?.users !== users) return
     this.pipes.delete(pipeId)
-    for (const descriptionId of users) this.users.delete(descriptionId)
+    for (const user of users) this.users.delete(user)
   }
 }
 
@@ -306,6 +334,17 @@ const KERNEL_ERRNO: Readonly<Record<number, ErrnoCode>> = {
 function kernelError(error: unknown): unknown {
   if (!(error instanceof ProcessError)) return error
   return new VfsErrnoError(KERNEL_ERRNO[error.errno] ?? Errno.EIO, error.message)
+}
+
+/**
+ * A refused reservation as the kernel's errno: a pipe-layer refusal by its own errno, and a pid
+ * the pipe no longer admits (revoked, or a malformed one) as `EBADF`, as the process owner refuses
+ * a spawn's pipe end it cannot reserve for the child.
+ */
+function reserveError(error: unknown): unknown {
+  if (error instanceof VfsErrnoError || error instanceof ProcessError) return kernelError(error)
+  const message = error instanceof Error ? error.message : String(error)
+  return new VfsErrnoError(Errno.EBADF, message)
 }
 
 function fifoReservation(reservation: PipeReservation): FifoReservation {

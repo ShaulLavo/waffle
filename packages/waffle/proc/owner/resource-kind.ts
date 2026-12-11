@@ -1,4 +1,5 @@
 import { NodeKinds } from "../../core/node-kinds.ts"
+import { ENDPOINT_RESOURCE } from "../../core/slot-kind.ts"
 import { SyntheticKind } from "../../core/synthetic-names.ts"
 import { objectFreeze } from "../intrinsics/core.ts"
 
@@ -9,6 +10,8 @@ import { objectFreeze } from "../intrinsics/core.ts"
 export const ResourceKind = objectFreeze({
   VFS: "vfs",
   SOCKET: NodeKinds.SOCKET,
+  /** A kernel-backed endpoint carried by its kernel slot, such as another lane's pipe end. */
+  ENDPOINT: ENDPOINT_RESOURCE,
   PIPE: NodeKinds.PIPE,
   TTY: "tty",
   /** A synthetic `/etc` file (core/synthetic-files.ts). */
