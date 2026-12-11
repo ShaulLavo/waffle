@@ -47,7 +47,7 @@ test("idle does not wait for a close after a post-dial denial with no transferre
     const response = await fixture.idle()
     expect(response.ok).toBe(true)
     expect(fixture.logs()).toEqual([
-      expect.objectContaining({ event: "denied", code: "header_timeout" }),
+      expect.objectContaining({ event: "denied", reason: "target-timeout" }),
     ])
   } finally {
     await fixture.close()

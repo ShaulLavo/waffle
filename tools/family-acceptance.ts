@@ -281,7 +281,7 @@ class Session implements FamilyAcceptanceSession {
     await this.flush()
     await this.service.admitted(child)
     return {
-      interrupt: () => this.service.kill(child, 2),
+      interrupt: () => this.service.kill(child, Signal.SIGINT),
       exit: this.supervisor
         .waitForExit(this.pid, child)
         .then(async (exit) => {
@@ -388,7 +388,7 @@ class Session implements FamilyAcceptanceSession {
 
   async dispose() {
     try {
-      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, 9)))
+      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, Signal.SIGKILL)))
       this.children.clear()
     } finally {
       this.descriptors.dispose()
