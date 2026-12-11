@@ -1,15 +1,15 @@
-import type { LinkPlanSource } from "../../link/index.js";
-import { leb, text, section } from "./publication-wasm.js";
+import type { LinkPlanSource } from "../../link/index.js"
+import { leb, text, section } from "./publication-wasm.js"
 
-const list = (items: number[][]) => leb(items.length).concat(items.flat());
+const list = (items: number[][]) => leb(items.length).concat(items.flat())
 const signature = (args: number[], returns: number[] = []) =>
-  [0x60].concat(leb(args.length), args, leb(returns.length), returns);
-const imported = (name: string, kind: number[]) => text("env").concat(text(name), kind);
+  [0x60].concat(leb(args.length), args, leb(returns.length), returns)
+const imported = (name: string, kind: number[]) => text("env").concat(text(name), kind)
 const exported = (name: string, kind: number, index: number) =>
-  text(name).concat([kind], leb(index));
-const instructions = (ops: number[]) => leb(ops.length + 2).concat([0], ops, [0x0b]);
+  text(name).concat([kind], leb(index))
+const instructions = (ops: number[]) => leb(ops.length + 2).concat([0], ops, [0x0b])
 const wasm = (parts: number[][]) =>
-  Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0].concat(parts.flat()));
+  Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0].concat(parts.flat()))
 
 /** Original ordinary core plus a side whose imported f resolves through its own typed relay. */
 export function relayProgram(): LinkPlanSource {
@@ -32,7 +32,7 @@ export function relayProgram(): LinkPlanSource {
       ]),
     ),
     section(10, list([instructions([0x41, 0x80, 8]), instructions([])])),
-  ]);
+  ])
   const side = wasm([
     section(0, text("dylink.0").concat([1, 4, 0, 0, 1, 0])),
     section(1, list([signature([]), signature([0x7f], [0x7f])])),
@@ -59,7 +59,7 @@ export function relayProgram(): LinkPlanSource {
         instructions([]),
       ]),
     ),
-  ]);
+  ])
   const member = (id: string, source: Uint8Array, initialize: string[]) => ({
     id,
     source,
@@ -67,10 +67,10 @@ export function relayProgram(): LinkPlanSource {
     checkpoint: { module: "env", name: "check" },
     initializeMemory: [],
     initialize,
-  });
+  })
   return {
     core: member("core", core, []),
     libraries: [member("self", side, ["init"])],
     reserve: "reserve",
-  };
+  }
 }

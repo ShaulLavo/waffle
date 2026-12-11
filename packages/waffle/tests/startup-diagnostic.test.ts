@@ -1,5 +1,5 @@
-import { test } from "bun:test";
-import { browserStartupDiagnostic } from "./startup-diagnostic-browser.js";
+import { test } from "bun:test"
+import { browserStartupDiagnostic } from "./startup-diagnostic-browser.js"
 
 test(
   "real bootstrap startup failure reports once to host after ordered acknowledgement",
@@ -8,7 +8,7 @@ test(
       new URL("./fixtures/startup-diagnostic-worker.ts", import.meta.url).href,
     ),
   15_000,
-);
+)
 
 for (const mode of ["stalled", "closed", "dispose"] as const)
   test(
@@ -19,7 +19,7 @@ for (const mode of ["stalled", "closed", "dispose"] as const)
         mode,
       ),
     15_000,
-  );
+  )
 
 test(
   "startup diagnostic capability never delays EOF from a running normal child",
@@ -29,7 +29,7 @@ test(
       "normal",
     ),
   15_000,
-);
+)
 
 test(
   "executor completion cannot duplicate broker-owned startup diagnostics",
@@ -40,4 +40,4 @@ test(
       true,
     ),
   15_000,
-);
+)

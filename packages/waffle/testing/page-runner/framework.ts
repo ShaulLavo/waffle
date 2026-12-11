@@ -1,5 +1,5 @@
-import { PageFrameworkHost } from "./framework-host.js";
-import type { FrameworkHost, FrameworkOptions } from "./framework-types.js";
+import { PageFrameworkHost } from "./framework-host.js"
+import type { FrameworkHost, FrameworkOptions } from "./framework-types.js"
 export type {
   CollectorObservation,
   CollectorDelivery,
@@ -27,11 +27,11 @@ export type {
   FrameworkTask,
   FrameworkUpdate,
   FrameworkGeometry,
-} from "./framework-types.js";
+} from "./framework-types.js"
 export function createFrameworkHost(options: FrameworkOptions): FrameworkHost {
-  return new PageFrameworkHost(options);
+  return new PageFrameworkHost(options)
 }
 /** Loopback HTTP control only. Never qualifies a native browser or an executed file. */
 export function createFrameworkControl(options: FrameworkOptions, endpoint: string): FrameworkHost {
-  return new PageFrameworkHost(options, endpoint);
+  return new PageFrameworkHost(options, endpoint)
 }

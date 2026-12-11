@@ -1,10 +1,10 @@
-import { join, resolve } from "node:path";
-import { verifiedFixture } from "../../scripts/build-memory-group-fixture.js";
-import { runOwned } from "../../scripts/owned-command.js";
-import { browserBundle } from "../../testing/browser-runner-lifecycle.js";
-import { commandPageBundle, type CommandRequest } from "./command-suites.js";
-import { record, strings } from "../../testing/page-runner/protocol.js";
-import type { SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+import { join, resolve } from "node:path"
+import { verifiedFixture } from "../../scripts/build-memory-group-fixture.js"
+import { runOwned } from "../../scripts/owned-command.js"
+import { browserBundle } from "../../testing/browser-runner-lifecycle.js"
+import { commandPageBundle, type CommandRequest } from "./command-suites.js"
+import { record, strings } from "../../testing/page-runner/protocol.js"
+import type { SuiteAdapter } from "../../testing/page-runner/suite-host.js"
 
 export function checkMemoryGroupResult(report: unknown): void {
   if (
@@ -15,20 +15,20 @@ export function checkMemoryGroupResult(report: unknown): void {
   )
     throw new Error(
       `disposal released the page with unsettled group debt: ${record(report) ? report.disposal : report}`,
-    );
+    )
 }
 
 const request: CommandRequest = {
   entry: "/memory-group-browser.js",
   exportName: "memoryGroupBrowser",
   args: [],
-};
-const id = "memory-group: memoryGroupBrowser";
+}
+const id = "memory-group: memoryGroupBrowser"
 const sources = {
   "/memory-group-browser.js": "memory-group-browser.ts",
   "/memory-group-worker.js": "fixtures/memory-group-worker.ts",
   "/fs-worker.js": "../browser/fs-worker.ts",
-};
+}
 
 export const memoryGroupAdapter: SuiteAdapter<CommandRequest> = {
   suite: "memory-group",
@@ -37,16 +37,16 @@ export const memoryGroupAdapter: SuiteAdapter<CommandRequest> = {
     requireResult: true,
     listIds(value) {
       if (!record(value) || Object.keys(value).length !== 1 || !strings(value.ids))
-        throw new Error("Invalid memory group command inventory");
-      return value.ids;
+        throw new Error("Invalid memory group command inventory")
+      return value.ids
     },
     check: (_id, result) => checkMemoryGroupResult(result),
   },
   async assets({ scratch, signal }) {
-    signal.throwIfAborted();
-    let directory = process.env.MEMORY_GROUP_FIXTURE_DIR;
+    signal.throwIfAborted()
+    let directory = process.env.MEMORY_GROUP_FIXTURE_DIR
     if (!directory) {
-      directory = join(scratch, "fixture");
+      directory = join(scratch, "fixture")
       await runOwned(
         [
           process.execPath,
@@ -54,20 +54,20 @@ export const memoryGroupAdapter: SuiteAdapter<CommandRequest> = {
           directory,
         ],
         { cwd: resolve(import.meta.dir, "../.."), env: process.env, signal },
-      );
+      )
     }
-    signal.throwIfAborted();
+    signal.throwIfAborted()
     const assets: Record<string, Blob | string> = {
       "/page.js": await commandPageBundle({ ...request, id }),
       "/memory-group-member.wasm": new Blob([new Uint8Array(verifiedFixture(directory))], {
         type: "application/wasm",
       }),
-    };
-    for (const [path, source] of Object.entries(sources)) {
-      signal.throwIfAborted();
-      assets[path] = await browserBundle(resolve(import.meta.dir, "..", source));
     }
-    return assets;
+    for (const [path, source] of Object.entries(sources)) {
+      signal.throwIfAborted()
+      assets[path] = await browserBundle(resolve(import.meta.dir, "..", source))
+    }
+    return assets
   },
   // The normal browser matrix bounds the entire original command at 600 seconds.
   budgets: () => ({
@@ -77,4 +77,4 @@ export const memoryGroupAdapter: SuiteAdapter<CommandRequest> = {
     group: 600_000,
     run: 600_000,
   }),
-};
+}

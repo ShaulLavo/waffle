@@ -1,6 +1,6 @@
-import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs";
-import { prepared as diffPrepared } from "#prepared/diff";
-import { prepared as cmpPrepared } from "#prepared/cmp";
+import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs"
+import { prepared as diffPrepared } from "#prepared/diff"
+import { prepared as cmpPrepared } from "#prepared/cmp"
 
 export const diffutils: ProgramCatalog = defineProgramPackage({
   name: "diffutils",
@@ -18,4 +18,4 @@ export const diffutils: ProgramCatalog = defineProgramPackage({
       prepared: cmpPrepared,
     },
   ],
-});
+})

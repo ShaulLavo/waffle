@@ -1,5 +1,5 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { prepared as tarPrepared } from "#prepared/tar";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { prepared as tarPrepared } from "#prepared/tar"
 
 /** Optional upstream libarchive bsdtar with built-in gzip and capability-scoped mode handling. */
 export const tar = defineProgramPackage({
@@ -12,4 +12,4 @@ export const tar = defineProgramPackage({
       prepared: tarPrepared,
     },
   ],
-});
+})

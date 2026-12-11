@@ -6,4 +6,4 @@
  * or activating desktop service stalled a launch for that long. A test browser has no use for the
  * session, and without a bus those libraries fall back to local defaults.
  */
-export const NO_SESSION_BUS = "unix:path=/dev/null/no-session-bus";
+export const NO_SESSION_BUS = "unix:path=/dev/null/no-session-bus"

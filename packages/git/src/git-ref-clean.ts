@@ -13,15 +13,15 @@
 
 /** `refname_disposition` 4 and 5: ASCII controls, DEL, space, ~ ^ : ? [ \ and * outside a refspec
  * pattern. Git stops at NUL; a JavaScript string can hold one, and it is refused too. */
-const refused = /[\x00-\x20\x7f~^:?*[\\]/g;
+const refused = /[\x00-\x20\x7f~^:?*[\\]/g
 /** Returned when nothing of the name survives, such as for "", "." or "@". */
-const fallback = "unnamed";
+const fallback = "unnamed"
 
 export function cleanRefName(name: string): string {
-  if (typeof name !== "string") throw new TypeError("A ref name must be a string");
-  const sanitized = name.split("/").map(sanitizeComponent).filter(Boolean).join("/");
-  const trimmed = sanitized.replace(/^[-./]+/, "").replace(/(?:\.lock|[./])+$/, "");
-  return trimmed === "" || trimmed === "@" ? fallback : trimmed;
+  if (typeof name !== "string") throw new TypeError("A ref name must be a string")
+  const sanitized = name.split("/").map(sanitizeComponent).filter(Boolean).join("/")
+  const trimmed = sanitized.replace(/^[-./]+/, "").replace(/(?:\.lock|[./])+$/, "")
+  return trimmed === "" || trimmed === "@" ? fallback : trimmed
 }
 
 function sanitizeComponent(component: string): string {
@@ -30,7 +30,7 @@ function sanitizeComponent(component: string): string {
     .replace(/\.{2,}/g, ".")
     .replaceAll("@{", "@-")
     .replace(/^\./, "-")
-    .replace(/(?:\.lock)+$/, "");
+    .replace(/(?:\.lock)+$/, "")
 }
 
-export default { clean: cleanRefName };
+export default { clean: cleanRefName }

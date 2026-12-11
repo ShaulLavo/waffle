@@ -1,5 +1,5 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { prepared as grepPrepared } from "#prepared/grep";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { prepared as grepPrepared } from "#prepared/grep"
 
 export const grep = defineProgramPackage({
   name: "grep",
@@ -11,4 +11,4 @@ export const grep = defineProgramPackage({
       prepared: grepPrepared,
     },
   ],
-});
+})

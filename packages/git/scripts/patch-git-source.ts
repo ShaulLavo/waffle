@@ -1,5 +1,5 @@
-import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import assert from "node:assert/strict"
+import { createHash, randomBytes } from "node:crypto"
 import {
   existsSync,
   mkdirSync,
@@ -13,12 +13,12 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
-} from "node:fs";
-import { basename, dirname, join, posix, relative, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+} from "node:fs"
+import { basename, dirname, join, posix, relative, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { fileURLToPath } from "node:url"
 
-const original = "  return staleness\n}";
+const original = "  return staleness\n}"
 const replacement = `  // Waffle: full precision, so a same-sized rewrite within one second differs.
   return staleness ||
     e.mtimeNanoseconds !== s.mtimeNanoseconds ||
@@ -137,7 +137,7 @@ async function indexIdentity(bytes) {
   if (!bytes || bytes.length < 20) return null
   const tail = Buffer.from(bytes.subarray(bytes.length - 20)).toString('hex');
   return /^0+$/.test(tail) ? \`bytes:\${await shasum(bytes)}\` : tail
-}`;
+}`
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
         map: async function (filepath, [entry]) {
@@ -148,7 +148,7 @@ const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
             await fs.write(path, content, { mode });
           }
           return true
-        },`;
+        },`
 const completeMerge = `        trees: [TREE({ ref: ourOid }), TREE({ ref: results.oid })],
         map: async function (filepath, [before, entry]) {
           const path = \`\${dir}/\${filepath}\`;
@@ -164,30 +164,30 @@ const completeMerge = `        trees: [TREE({ ref: ourOid }), TREE({ ref: result
           if (conflict) return true
           index.insert({ filepath, oid: await entry.oid(), stats: await fs.lstat(path), replace: true });
           return true
-        },`;
+        },`
 
 const missingAbortPath = `              }
             : undefined
         }
 
-        if (unmodified) return false`;
+        if (unmodified) return false`
 const preservedAbortPath = `              }
             : (await workdir?.type()) === 'blob' || (await index?.type()) === 'blob'
               ? { path, type: 'remove' }
               : false
         }
 
-        if (unmodified) return false`;
+        if (unmodified) return false`
 const missingAbortRemoval = `          if (!entry) {
             await fs.rmdir(\`\${dir}/\${entry.path}\`, { recursive: true });
             index.delete({ filepath: entry.path });
             continue
-          }`;
+          }`
 const completeAbortRemoval = `          if (entry.type === 'remove') {
             await fs.rm(\`\${dir}/\${entry.path}\`);
             index.delete({ filepath: entry.path });
             continue
-          }`;
+          }`
 
 /**
  * Upstream decodes tree and index names with a lossy UTF-8 decoder, so a raw byte becomes
@@ -1762,16 +1762,16 @@ const extractSectionLine = line => {
         oids.add(text.slice(0, 40).toLowerCase());
       }`,
   },
-];
+]
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`; a hunk
  * with `files` exists only in those files. */
 interface SourceHunk {
-  readonly pristine: string;
-  readonly patched: string;
-  readonly core?: boolean;
+  readonly pristine: string
+  readonly patched: string
+  readonly core?: boolean
   /** The only files the hunk applies to, for text that exists in one build alone. */
-  readonly only?: readonly string[];
+  readonly only?: readonly string[]
 }
 
 /**
@@ -1868,7 +1868,7 @@ const racyHunks: SourceHunk[] = [
                   refreshed._verified = true;
                   refreshed.mode = stage.mode;`,
   },
-];
+]
 /**
  * Native `add_index_entry` (read-cache.c) refuses an index where one path is both a file and a
  * directory. With `ADD_CACHE_OK_TO_REPLACE`, which `add`, `reset -- <path>` and `unpack_trees`
@@ -1913,7 +1913,11 @@ const replacingCallers: SourceHunk[] = (
       "oid,\n      replace: true,",
     ],
     // A merge's clean entries: unpack_trees.
-    [`index.insert({ filepath, oid: r.mergeResult.oid, stage: 0 });`, "stage: 0 }", "stage: 0, replace: true }"],
+    [
+      `index.insert({ filepath, oid: r.mergeResult.oid, stage: 0 });`,
+      "stage: 0 }",
+      "stage: 0, replace: true }",
+    ],
     // `reset -- <path>`: native update_index_from_diff.
     [
       `        if (oid) {
@@ -1926,7 +1930,7 @@ const replacingCallers: SourceHunk[] = (
   pristine,
   patched: pristine.replace(from, to),
   core,
-}));
+}))
 
 /**
  * Upstream's library `stash` apply walks each pair of stash commits and, pass by pass, writes the
@@ -2316,7 +2320,7 @@ async function writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved }) {
 }`,
     core: true,
   },
-];
+]
 
 /**
  * Native history walks treat a commit listed in `.git/shallow` as having no parents
@@ -2429,7 +2433,7 @@ async function packIndexObjects(fs, cache, filename) {
     // Search through the list of oids in the packfile`,
     core: true,
   },
-];
+]
 
 /**
  * Native merge-ort records the tree of a conflicted merge's result, conflict markers included,
@@ -2460,7 +2464,7 @@ const mergeStateHunks: SourceHunk[] = [
   return results.oid`,
     core: true,
   },
-];
+]
 
 const fileDirectoryHunks: SourceHunk[] = [
   {
@@ -2538,7 +2542,7 @@ const fileDirectoryHunks: SourceHunk[] = [
   }
 `,
   },
-];
+]
 
 /**
  * What `stash push` and every checkout need to leave the work tree as native Git does, and the
@@ -2815,7 +2819,7 @@ const checkoutParityHunks: SourceHunk[] = [
     patched: `  // Waffle: only the owner's execute bit, as native ce_permissions decides.
   if (permissions & 0o100) {`,
   },
-];
+]
 
 /**
  * Native `write_loose_object` (`odb/source-loose.c`, Git v2.56.0) writes a temporary file beside
@@ -2918,7 +2922,7 @@ async function createExclusive(fs, directory, temporary) {
     })`,
     core: true,
   },
-];
+]
 
 /**
  * A read commit keeps its object's bytes, so `log --format` prints a subject from the bytes the
@@ -2953,7 +2957,7 @@ const commitBytesHunks: SourceHunk[] = [
     // Waffle: the commit object's bytes.
     bytes: object,`,
   },
-];
+]
 const hunks = rawPathHunks.concat(
   racyHunks,
   mergeStateHunks,
@@ -2964,13 +2968,13 @@ const hunks = rawPathHunks.concat(
   historyHunks,
   looseObjectHunks,
   commitBytesHunks,
-);
+)
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
-  if (hunk.only) return hunk.only.includes(file) ? 1 : 0;
-  if (file.startsWith("models/")) return 0;
-  return hunk.core && file.startsWith("managers/") ? 0 : 1;
+  if (hunk.only) return hunk.only.includes(file) ? 1 : 0
+  if (file.startsWith("models/")) return 0
+  return hunk.core && file.startsWith("managers/") ? 0 : 1
 }
 
 const sources = [
@@ -2980,18 +2984,18 @@ const sources = [
   ["managers/index.cjs", "2a282925897c59d23742b31f743735f877d00c6991348c265a9fc0c8c6c9229f"],
   ["models/index.js", "861f4111e5fcf21d57f77e4197669302fceae4f701deeb88065057d795376514"],
   ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
-];
-const mergeLabel = "ourName: abbreviateRef(ours),";
-const headLabel = 'ourName: "HEAD",';
-const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
-const binaryAbort = "const content = entry.content;";
-const browserBuffer = "import { Buffer } from 'buffer';\n";
+]
+const mergeLabel = "ourName: abbreviateRef(ours),"
+const headLabel = 'ourName: "HEAD",'
+const decodedAbort = "const content = new TextDecoder().decode(entry.content);"
+const binaryAbort = "const content = entry.content;"
+const browserBuffer = "import { Buffer } from 'buffer';\n"
 
 /** The unpatched upstream manifest (module type, `sideEffects`, dependencies), with its SHA-256
  * digest. */
 const unchanged = [
   ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
-];
+]
 
 /**
  * The patched copies, one directory per content digest. The install is only read: Bun's global
@@ -3000,19 +3004,19 @@ const unchanged = [
  * `<digest>/node_modules/isomorphic-git`, so bundlers still file its license comments under the
  * package's name. A build never deletes a copy, so a reader keeps whichever one it resolved.
  */
-export const patchedCopies = ".build/patched";
+export const patchedCopies = ".build/patched"
 /** The link to the current copy that `#isomorphic-git` in `package.json` names. Node refuses an
  * `imports` target with a `node_modules` segment. */
-export const patchedPackage = ".build/isomorphic-git";
+export const patchedPackage = ".build/isomorphic-git"
 /** The build lock: an exclusive SQLite transaction on this file serializes publishing a copy and
  * swapping the link. SQLite takes an OS file lock, which the OS drops when its holder exits. */
-export const buildLock = ".build/isomorphic-git.lock";
-const copyPath = "node_modules/isomorphic-git";
+export const buildLock = ".build/isomorphic-git.lock"
+const copyPath = "node_modules/isomorphic-git"
 /** Written last into a copy, so a directory without it is not a copy. */
-const completeMarker = "complete";
+const completeMarker = "complete"
 
-type Files = readonly (readonly [string, Buffer])[];
-type Links = readonly (readonly [string, string])[];
+type Files = readonly (readonly [string, Buffer])[]
+type Links = readonly (readonly [string, string])[]
 
 /**
  * One bounded upstream correctness patch, applied before bundling or running Git. Reads and
@@ -3027,13 +3031,13 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     process.platform,
     "win32",
     "building waffle-git from source needs Linux or macOS; Windows is not supported",
-  );
-  const installed = installedPackage(root);
+  )
+  const installed = installedPackage(root)
   assertEntriesInPlace(
     root,
     installed,
     unchanged.concat(sources).map(([file]) => file),
-  );
+  )
   // Check every file before the first write.
   const files = unchanged
     .map(
@@ -3042,17 +3046,17 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     )
     .concat(
       sources.map(([file, expected]) => {
-        const source = readFileSync(join(installed, file), "utf8");
-        return [file, Buffer.from(patchSource(root, file, source, expected))] as const;
+        const source = readFileSync(join(installed, file), "utf8")
+        return [file, Buffer.from(patchSource(root, file, source, expected))] as const
       }),
-    );
+    )
   const manifest = JSON.parse(files[0][1].toString("utf8")) as {
-    dependencies: Record<string, string>;
-  };
-  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies), files);
-  const copies = resolve(root, patchedCopies);
-  const name = digest(files, links);
-  mkdirSync(copies, { recursive: true });
+    dependencies: Record<string, string>
+  }
+  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies), files)
+  const copies = resolve(root, patchedCopies)
+  const name = digest(files, links)
+  mkdirSync(copies, { recursive: true })
   const reusable = () =>
     readdirSync(copies)
       .sort()
@@ -3060,18 +3064,18 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
         (entry) =>
           (entry === name || entry.startsWith(`${name}.`)) &&
           complete(join(copies, entry), files, links),
-      );
-  const built = reusable() ? undefined : buildCopy(copies, files, links);
-  const link = resolve(root, patchedPackage);
+      )
+  const built = reusable() ? undefined : buildCopy(copies, files, links)
+  const link = resolve(root, patchedPackage)
   withBuildLock(resolve(root, buildLock), () => {
-    const entry = reusable() ?? publish(built ?? buildCopy(copies, files, links), name);
-    const directory = join(copies, entry);
-    linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies);
-    assert.equal(realpathSync(link), join(realpathSync(directory), copyPath));
-    assert.ok(complete(directory, files, links), `${directory} is not a complete copy`);
-  });
+    const entry = reusable() ?? publish(built ?? buildCopy(copies, files, links), name)
+    const directory = join(copies, entry)
+    linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies)
+    assert.equal(realpathSync(link), join(realpathSync(directory), copyPath))
+    assert.ok(complete(directory, files, links), `${directory} is not a complete copy`)
+  })
   // Left over only when another build published the same copy first.
-  if (built) rmSync(built, { recursive: true, force: true });
+  if (built) rmSync(built, { recursive: true, force: true })
 }
 
 /**
@@ -3079,11 +3083,11 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
  * an incomplete directory holds that one, and return the name it got.
  */
 function publish(temporary: string, name: string) {
-  const copies = dirname(temporary);
-  const taken = unlessMissing(() => lstatSync(join(copies, name)));
-  const published = taken ? `${name}.${randomBytes(8).toString("hex")}` : name;
-  renameSync(temporary, join(copies, published));
-  return published;
+  const copies = dirname(temporary)
+  const taken = unlessMissing(() => lstatSync(join(copies, name)))
+  const published = taken ? `${name}.${randomBytes(8).toString("hex")}` : name
+  renameSync(temporary, join(copies, published))
+  return published
 }
 
 /**
@@ -3091,27 +3095,27 @@ function publish(temporary: string, name: string) {
  * when no build runs and nothing reads an older copy.
  */
 export function cleanPatchedCopies(root = resolve(import.meta.dirname, "..")) {
-  const copies = resolve(root, patchedCopies);
-  if (!existsSync(copies)) return;
+  const copies = resolve(root, patchedCopies)
+  if (!existsSync(copies)) return
   withBuildLock(resolve(root, buildLock), () => {
-    const link = resolve(root, patchedPackage);
-    const current = unlessMissing(() => realpathSync(link));
+    const link = resolve(root, patchedPackage)
+    const current = unlessMissing(() => realpathSync(link))
     for (const entry of readdirSync(copies))
       if (current !== join(realpathSync(copies), entry, copyPath))
-        rmSync(join(copies, entry), { recursive: true, force: true });
-  });
+        rmSync(join(copies, entry), { recursive: true, force: true })
+  })
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === "clean") cleanPatchedCopies();
-  else patchGitSource();
+  if (process.argv[2] === "clean") cleanPatchedCopies()
+  else patchGitSource()
 }
 
 /** The real directory of the isomorphic-git that Node's lookup finds from `root`. */
 export function installedPackage(root: string) {
-  const directory = lookup("isomorphic-git", resolve(root));
-  assert.ok(directory, `isomorphic-git is not installed for ${root}`);
-  return directory;
+  const directory = lookup("isomorphic-git", resolve(root))
+  assert.ok(directory, `isomorphic-git is not installed for ${root}`)
+  return directory
 }
 
 /**
@@ -3121,10 +3125,10 @@ export function installedPackage(root: string) {
  */
 function lookup(name: string, from: string) {
   for (let directory = from; ; directory = dirname(directory)) {
-    const candidate = join(directory, "node_modules", name);
+    const candidate = join(directory, "node_modules", name)
     if (basename(directory) !== "node_modules" && existsSync(join(candidate, "package.json")))
-      return realpathSync(candidate);
-    if (dirname(directory) === directory) return undefined;
+      return realpathSync(candidate)
+    if (dirname(directory) === directory) return undefined
   }
 }
 
@@ -3145,36 +3149,36 @@ function dependencyLinks(
 ): Links {
   const dependencies = manifestDependencies.filter((name) =>
     files.some(([, content]) => imports(content.toString("utf8"), name)),
-  );
+  )
   const top = new Map(
     dependencies.map((name) => {
-      const target = lookup(name, installed);
-      assert.ok(target, `${name} is not installed for ${installed}`);
-      return [name, target] as const;
+      const target = lookup(name, installed)
+      assert.ok(target, `${name} is not installed for ${installed}`)
+      return [name, target] as const
     }),
-  );
-  const buffer = lookup("buffer", resolve(root));
-  assert.ok(buffer, `buffer is not installed for ${root}`);
-  const directories = new Set(files.map(([file]) => posix.dirname(file)).filter((d) => d !== "."));
+  )
+  const buffer = lookup("buffer", resolve(root))
+  assert.ok(buffer, `buffer is not installed for ${root}`)
+  const directories = new Set(files.map(([file]) => posix.dirname(file)).filter((d) => d !== "."))
   const nested = Array.from(directories)
     .sort()
     .flatMap((directory) => {
-      const real = realpathSync(join(installed, directory));
+      const real = realpathSync(join(installed, directory))
       return dependencies.flatMap((name) => {
-        const target = lookup(name, real);
+        const target = lookup(name, real)
         return target && target !== top.get(name)
           ? [[`${directory}/node_modules/${name}`, target] as const]
-          : [];
-      });
-    });
-  const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
-  return links.concat([["node_modules/buffer", buffer]], nested);
+          : []
+      })
+    })
+  const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target])
+  return links.concat([["node_modules/buffer", buffer]], nested)
 }
 
 /** Whether upstream `text` imports package `name` or a file in it. Its builds quote specifiers
  * with single quotes. */
 function imports(text: string, name: string) {
-  return text.includes(`'${name}'`) || text.includes(`'${name}/`);
+  return text.includes(`'${name}'`) || text.includes(`'${name}/`)
 }
 
 /**
@@ -3184,26 +3188,26 @@ function imports(text: string, name: string) {
  */
 function assertEntriesInPlace(root: string, installed: string, files: readonly string[]) {
   for (const file of files) {
-    const real = realpathSync(join(installed, file));
-    const directory = realpathSync(join(installed, posix.dirname(file)));
+    const real = realpathSync(join(installed, file))
+    const directory = realpathSync(join(installed, posix.dirname(file)))
     assert.equal(
       dirname(real),
       directory,
       `isomorphic-git's ${file} links to ${real}, outside ${directory}. A registry install ` +
         `never links an entry file; reinstall it:\n  ${reinstall(root)}`,
-    );
+    )
   }
 }
 
 function verified(root: string, file: string, content: Buffer, expected: string) {
-  if (sha256(content) === expected) return content;
-  assert.ok(!inPlaceMarks.some((mark) => content.includes(mark)), patchedInPlace(root, file));
-  assert.fail(`unrecognized Git source: ${file}`);
+  if (sha256(content) === expected) return content
+  assert.ok(!inPlaceMarks.some((mark) => content.includes(mark)), patchedInPlace(root, file))
+  assert.fail(`unrecognized Git source: ${file}`)
 }
 
 /** Text that only an in-place Waffle patch puts into the upstream files: every hunk's comment,
  * the browser `Buffer` import, and the racy-index comment from before native Git's rule. */
-const inPlaceMarks = ["// Waffle: ", browserBuffer, "racy-index window"];
+const inPlaceMarks = ["// Waffle: ", browserBuffer, "racy-index window"]
 
 /**
  * Earlier builds patched the installed files in place, and through Bun's global store possibly
@@ -3215,37 +3219,37 @@ function patchedInPlace(root: string, file: string) {
     `isomorphic-git's ${file} was patched in place by an earlier Waffle build, which may also ` +
     `have changed Bun's shared store. Reinstall from a new cache, and keep that directory:\n` +
     `  ${reinstall(root)}`
-  );
+  )
 }
 
 /** The shell command that reinstalls the workspace holding `root` from a new Bun cache. */
 function reinstall(root: string) {
-  let install = resolve(root);
+  let install = resolve(root)
   while (!existsSync(join(install, "bun.lock")) && dirname(install) !== install)
-    install = dirname(install);
-  if (!existsSync(join(install, "bun.lock"))) install = resolve(root);
+    install = dirname(install)
+  if (!existsSync(join(install, "bun.lock"))) install = resolve(root)
   return (
     `cd '${install.replaceAll("'", "'\\''")}' && rm -rf node_modules packages/*/node_modules && ` +
     `BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile`
-  );
+  )
 }
 
 function sha256(content: string | Buffer) {
-  return createHash("sha256").update(content).digest("hex");
+  return createHash("sha256").update(content).digest("hex")
 }
 
 /** Names a copy by everything in it, so a changed hunk or dependency gets a new directory. */
 function digest(files: Files, links: Links) {
-  const hash = createHash("sha256");
-  for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`);
-  for (const [path, target] of links) hash.update(`${path}\0${target}\0`);
-  return hash.digest("hex").slice(0, 16);
+  const hash = createHash("sha256")
+  for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`)
+  for (const [path, target] of links) hash.update(`${path}\0${target}\0`)
+  return hash.digest("hex").slice(0, 16)
 }
 
 /** Apply one hunk, which an earlier hunk must not have rewritten, so none silently misses. */
 function applyHunk(text: string, file: string, hunk: SourceHunk) {
-  assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine);
-  return text.replace(hunk.pristine, () => hunk.patched);
+  assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine)
+  return text.replace(hunk.pristine, () => hunk.patched)
 }
 
 /**
@@ -3256,52 +3260,52 @@ function applyHunk(text: string, file: string, hunk: SourceHunk) {
 const replacedDependencies = [
   ["clean-git-ref", "src/git-ref-clean.ts"],
   ["crc-32", "src/git-crc32.ts"],
-] as const;
+] as const
 
 /**
  * Every entry file copies `path.join` from ZenFS (LGPL-3.0-or-later), which cannot be combined
  * with GPL-2.0-only either. The copy imports `join` from `src/git-path.ts` in its place. These
  * mark the copied block, whose SHA-256 is checked before it is replaced.
  */
-const copiedJoinStart = "/*!\n * This code for `path.join` is directly copied from @zenfs/core/path";
-const copiedJoinEnd = "  return normalize(joined)\n}\n";
-const copiedJoinSha256 = "23296fd8474364e03937c0c29bcf2921747ecee97d48482d631acae4245bd826";
+const copiedJoinStart = "/*!\n * This code for `path.join` is directly copied from @zenfs/core/path"
+const copiedJoinEnd = "  return normalize(joined)\n}\n"
+const copiedJoinSha256 = "23296fd8474364e03937c0c29bcf2921747ecee97d48482d631acae4245bd826"
 
 /** The path from `file` in the copy to the package root. The copy's entries sit at
  * `.build/patched/<digest>/node_modules/isomorphic-git/<file>`. */
 function packageRoot(file: string) {
-  return "../".repeat(file.split("/").length + 4);
+  return "../".repeat(file.split("/").length + 4)
 }
 
 /** Point `file`'s imports of the replaced dependencies at this package's modules. */
 function replaceDependencies(text: string, file: string) {
   return replacedDependencies.reduce((patched, [name, module]) => {
-    const specifier = `'${name}'`;
-    assert.equal(patched.split(specifier).length, file.startsWith("models/") ? 1 : 2, specifier);
-    return patched.replace(specifier, `'${packageRoot(file)}${module}'`);
-  }, text);
+    const specifier = `'${name}'`
+    assert.equal(patched.split(specifier).length, file.startsWith("models/") ? 1 : 2, specifier)
+    return patched.replace(specifier, `'${packageRoot(file)}${module}'`)
+  }, text)
 }
 
 /** Replace `file`'s copy of ZenFS's `join` with an import of `src/git-path.ts`. */
 function replaceCopiedJoin(text: string, file: string) {
-  assert.equal(text.split(copiedJoinStart).length, 2, `${file}: copied path.join`);
-  const start = text.indexOf(copiedJoinStart);
-  const end = text.indexOf(copiedJoinEnd, start) + copiedJoinEnd.length;
-  assert.ok(end > start + copiedJoinEnd.length, `${file}: end of copied path.join`);
-  assert.equal(sha256(text.slice(start, end)), copiedJoinSha256, `${file}: copied path.join`);
-  const module = `${packageRoot(file)}src/git-path.ts`;
+  assert.equal(text.split(copiedJoinStart).length, 2, `${file}: copied path.join`)
+  const start = text.indexOf(copiedJoinStart)
+  const end = text.indexOf(copiedJoinEnd, start) + copiedJoinEnd.length
+  assert.ok(end > start + copiedJoinEnd.length, `${file}: end of copied path.join`)
+  assert.equal(sha256(text.slice(start, end)), copiedJoinSha256, `${file}: copied path.join`)
+  const module = `${packageRoot(file)}src/git-path.ts`
   const binding = file.endsWith(".cjs")
     ? `var join = require('${module}').join;\n`
-    : `import { join } from '${module}';\n`;
-  return text.slice(0, start) + binding + text.slice(end);
+    : `import { join } from '${module}';\n`
+  return text.slice(0, start) + binding + text.slice(end)
 }
 
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
 function patchSource(root: string, file: string, pristine: string, expected: string) {
-  verified(root, file, Buffer.from(pristine), expected);
-  assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
+  verified(root, file, Buffer.from(pristine), expected)
+  assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2)
   if (file === "index.js" || file === "index.cjs")
-    assert.equal(pristine.split(incompleteMerge).length, 2);
+    assert.equal(pristine.split(incompleteMerge).length, 2)
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
@@ -3315,7 +3319,7 @@ function patchSource(root: string, file: string, pristine: string, expected: str
       .replace(incompleteMerge, completeMerge)
       .replace(missingAbortPath, preservedAbortPath)
       .replace(missingAbortRemoval, completeAbortRemoval)
-  );
+  )
 }
 
 /**
@@ -3323,104 +3327,104 @@ function patchSource(root: string, file: string, pristine: string, expected: str
  * completion marker included, the same file contents and the same link targets.
  */
 function complete(directory: string, files: Files, links: Links) {
-  const copy = join(directory, copyPath);
+  const copy = join(directory, copyPath)
   try {
     return (
       sameEntries(inventory(directory), expectedInventory(files, links)) &&
       files.every(([file, content]) => readFileSync(join(copy, file)).equals(content)) &&
       links.every(([path, target]) => readlinkSync(join(copy, path)) === target)
-    );
+    )
   } catch {
-    return false;
+    return false
   }
 }
 
 /** Every entry under `directory`, without following links, by relative path and kind. */
 function inventory(directory: string, prefix = "", found = new Map<string, string>()) {
   for (const entry of readdirSync(join(directory, prefix), { withFileTypes: true })) {
-    const path = posix.join(prefix, entry.name);
-    found.set(path, kind(entry));
-    if (entry.isDirectory()) inventory(directory, path, found);
+    const path = posix.join(prefix, entry.name)
+    found.set(path, kind(entry))
+    if (entry.isDirectory()) inventory(directory, path, found)
   }
-  return found;
+  return found
 }
 
 function kind(entry: { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }) {
-  if (entry.isSymbolicLink()) return "link";
-  if (entry.isDirectory()) return "directory";
-  return entry.isFile() ? "file" : "other";
+  if (entry.isSymbolicLink()) return "link"
+  if (entry.isDirectory()) return "directory"
+  return entry.isFile() ? "file" : "other"
 }
 
 function sameEntries(found: ReadonlyMap<string, string>, expected: ReadonlyMap<string, string>) {
-  if (found.size !== expected.size) return false;
-  for (const [path, type] of found) if (expected.get(path) !== type) return false;
-  return true;
+  if (found.size !== expected.size) return false
+  for (const [path, type] of found) if (expected.get(path) !== type) return false
+  return true
 }
 
 /** The entries `inventory` finds in a complete copy. */
 function expectedInventory(files: Files, links: Links) {
-  const expected = new Map([[completeMarker, "file"]]);
+  const expected = new Map([[completeMarker, "file"]])
   const add = (path: string, type: string) => {
-    expected.set(path, type);
+    expected.set(path, type)
     for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent))
-      expected.set(parent, "directory");
-  };
-  for (const [file] of files) add(posix.join(copyPath, file), "file");
-  for (const [path] of links) add(posix.join(copyPath, path), "link");
-  return expected;
+      expected.set(parent, "directory")
+  }
+  for (const [file] of files) add(posix.join(copyPath, file), "file")
+  for (const [path] of links) add(posix.join(copyPath, path), "link")
+  return expected
 }
 
 /** Write the copy into a new temporary directory, completion marker last, and return it. */
 function buildCopy(copies: string, files: Files, links: Links) {
-  const temporary = mkdtempSync(join(copies, "tmp-"));
+  const temporary = mkdtempSync(join(copies, "tmp-"))
   for (const [file, content] of files) {
-    const path = join(temporary, copyPath, file);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, content);
+    const path = join(temporary, copyPath, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, content)
   }
   for (const [path, target] of links) {
-    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true });
-    symlinkSync(target, join(temporary, copyPath, path));
+    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true })
+    symlinkSync(target, join(temporary, copyPath, path))
   }
-  writeFileSync(join(temporary, completeMarker), "");
-  return temporary;
+  writeFileSync(join(temporary, completeMarker), "")
+  return temporary
 }
 
 /** Run `task` holding the build lock at `path`. */
 function withBuildLock(path: string, task: () => void) {
-  const lock = new DatabaseSync(path);
+  const lock = new DatabaseSync(path)
   try {
-    lock.exec("PRAGMA busy_timeout = 120000");
-    lock.exec("BEGIN EXCLUSIVE");
+    lock.exec("PRAGMA busy_timeout = 120000")
+    lock.exec("BEGIN EXCLUSIVE")
     try {
-      task();
+      task()
     } finally {
-      lock.exec("ROLLBACK");
+      lock.exec("ROLLBACK")
     }
   } finally {
-    lock.close();
+    lock.close()
   }
 }
 
 /** Point the link at `path` to `target`, replacing an older link with one rename. */
 function linkAtomically(path: string, target: string, copies: string) {
-  if (unlessMissing(() => readlinkSync(path)) === target) return;
-  const temporary = join(copies, "link.tmp");
-  rmSync(temporary, { force: true });
-  symlinkSync(target, temporary);
-  renameSync(temporary, path);
+  if (unlessMissing(() => readlinkSync(path)) === target) return
+  const temporary = join(copies, "link.tmp")
+  rmSync(temporary, { force: true })
+  symlinkSync(target, temporary)
+  renameSync(temporary, path)
 }
 
 /** `read()`, or `undefined` when the path does not exist yet. */
 function unlessMissing<T>(read: () => T) {
   try {
-    return read();
+    return read()
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return undefined;
-    throw error;
+    if (errorCode(error) === "ENOENT") return undefined
+    throw error
   }
 }
 
 function errorCode(error: unknown) {
-  return error instanceof Error && "code" in error ? error.code : undefined;
+  return error instanceof Error && "code" in error ? error.code : undefined
 }

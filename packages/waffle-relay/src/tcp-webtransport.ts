@@ -1,8 +1,8 @@
-import { StreamTransport } from "./tcp-frame-stream.js";
-import { TcpFlow } from "./tcp-flow.js";
-import { clientFlow } from "./tcp-client-flow.js";
-import { ByteChannel, browserResetReason, type ByteStream } from "./tcp-byte-channel.js";
-import { cancellable, deadline } from "./tcp-async.js";
+import { StreamTransport } from "./tcp-frame-stream.js"
+import { TcpFlow } from "./tcp-flow.js"
+import { clientFlow } from "./tcp-client-flow.js"
+import { ByteChannel, browserResetReason, type ByteStream } from "./tcp-byte-channel.js"
+import { cancellable, deadline } from "./tcp-async.js"
 import {
   DRAIN_MS,
   MAX_OPEN_BYTES,
@@ -14,23 +14,23 @@ import {
   type RelayFetch,
   type TcpStream,
   type TcpTarget,
-} from "./tcp-protocol.js";
+} from "./tcp-protocol.js"
 
 export interface WebTransportLike {
-  readonly ready: Promise<void>;
-  readonly closed: Promise<unknown>;
-  createBidirectionalStream(): Promise<ByteStream>;
-  close(info?: { closeCode: number; reason: string }): void;
+  readonly ready: Promise<void>
+  readonly closed: Promise<unknown>
+  createBidirectionalStream(): Promise<ByteStream>
+  close(info?: { closeCode: number; reason: string }): void
 }
 export type WebTransportFactory = (
   url: string,
   options: {
     readonly serverCertificateHashes?: readonly {
-      readonly algorithm: "sha-256";
-      readonly value: ArrayBuffer;
-    }[];
+      readonly algorithm: "sha-256"
+      readonly value: ArrayBuffer
+    }[]
   },
-) => WebTransportLike;
+) => WebTransportLike
 export class WebTransportAttemptError extends Error {
   /**
    * Only a failed probe on a session created for this connect can start cooldown.
@@ -39,34 +39,34 @@ export class WebTransportAttemptError extends Error {
     readonly retryable: boolean,
     readonly cooldown = true,
   ) {
-    super("WebTransport unavailable");
+    super("WebTransport unavailable")
   }
 }
 export interface WebTransportAttempt {
-  readonly opened: Promise<TcpStream>;
-  readonly closed: Promise<void>;
+  readonly opened: Promise<TcpStream>
+  readonly closed: Promise<void>
 }
 interface ConnectOptions {
-  readonly token: string;
-  readonly target: TcpTarget;
-  readonly signal: AbortSignal;
-  readonly windowBytes: number;
+  readonly token: string
+  readonly target: TcpTarget
+  readonly signal: AbortSignal
+  readonly windowBytes: number
 }
 
-const PROBE_MS = 3000;
+const PROBE_MS = 3000
 
 interface SessionHost {
-  readonly revocation: AbortSignal;
-  discover(signal: AbortSignal): ReturnType<typeof discover>;
-  construct: WebTransportFactory;
-  closed(session: SharedSession): void;
-  ownCleanup(receipt: Promise<void>, terminal?: boolean): void;
+  readonly revocation: AbortSignal
+  discover(signal: AbortSignal): ReturnType<typeof discover>
+  construct: WebTransportFactory
+  closed(session: SharedSession): void
+  ownCleanup(receipt: Promise<void>, terminal?: boolean): void
 }
 interface Lease {
-  readonly session: SharedSession;
-  readonly createdForConnect: boolean;
+  readonly session: SharedSession
+  readonly createdForConnect: boolean
   /** Returns the reservation once. A failed open passes true: the session closes if idle. */
-  release(closeIfIdle: boolean): void;
+  release(closeIfIdle: boolean): void
 }
 
 /**
@@ -75,72 +75,72 @@ interface Lease {
  * closes. Retirement preserves those reservations. `ended` aborts when the session closes.
  */
 class SharedSession {
-  private reservations = 0;
-  private transport: WebTransportLike | undefined;
-  private readonly ending = new AbortController();
-  private readonly aborts = new Set<Promise<void>>();
-  private draining = false;
+  private reservations = 0
+  private transport: WebTransportLike | undefined
+  private readonly ending = new AbortController()
+  private readonly aborts = new Set<Promise<void>>()
+  private draining = false
   /** The ready transport; rejects if creation fails or the session closes first. */
-  readonly created: Promise<WebTransportLike>;
+  readonly created: Promise<WebTransportLike>
   constructor(private readonly host: SessionHost) {
     // Creation is shared, so no single caller's abort may end it. Each caller's wait is bounded
     // by that caller's own signal.
     this.created = this.create(
       AbortSignal.any([host.revocation, AbortSignal.timeout(PROBE_MS), this.ending.signal]),
-    );
-    host.ownCleanup(this.created.then(ignore, ignore), false);
+    )
+    host.ownCleanup(this.created.then(ignore, ignore), false)
   }
   get usable(): boolean {
-    return !this.ending.signal.aborted;
+    return !this.ending.signal.aborted
   }
   retire(): boolean {
-    if (!this.transport) return false;
-    this.draining = true;
-    return true;
+    if (!this.transport) return false
+    this.draining = true
+    return true
   }
   /** Aborts when the session starts closing, for whatever reason. */
   get ended(): AbortSignal {
-    return this.ending.signal;
+    return this.ending.signal
   }
   reserve(createdForConnect: boolean): Lease {
-    this.reservations++;
-    let held = true;
+    this.reservations++
+    let held = true
     return {
       session: this,
       createdForConnect,
       release: (closeIfIdle) => {
-        if (!held) return;
-        held = false;
-        this.reservations--;
-        if (!this.reservations && (closeIfIdle || this.draining)) this.close();
+        if (!held) return
+        held = false
+        this.reservations--
+        if (!this.reservations && (closeIfIdle || this.draining)) this.close()
       },
-    };
+    }
   }
   /** A stream abort that `shut` lets reach its sink before it closes the transport. */
   holdClose(handoff: Promise<void>): void {
-    this.aborts.add(handoff);
-    void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff));
+    this.aborts.add(handoff)
+    void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff))
   }
   /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
-    if (this.ending.signal.aborted) return;
-    this.ending.abort(new RelayConnectError("ECONNRESET"));
-    if (this.transport) this.shut(this.transport);
-    else this.host.closed(this);
+    if (this.ending.signal.aborted) return
+    this.ending.abort(new RelayConnectError("ECONNRESET"))
+    if (this.transport) this.shut(this.transport)
+    else this.host.closed(this)
   }
   private async create(signal: AbortSignal): Promise<WebTransportLike> {
     try {
-      const config = await this.host.discover(signal);
-      signal.throwIfAborted();
-      const transport = this.adopt(this.host.construct(config.url, config.options));
+      const config = await this.host.discover(signal)
+      signal.throwIfAborted()
+      const transport = this.adopt(this.host.construct(config.url, config.options))
       // Even when the session already ended, `cancellable` observes readiness so a rejection of a
       // transport closed during adoption is handled.
-      await cancellable(transport.ready, signal);
-      signal.throwIfAborted();
-      return transport;
+      await cancellable(transport.ready, signal)
+      signal.throwIfAborted()
+      return transport
     } catch (error) {
-      this.close();
-      throw error;
+      this.close()
+      throw error
     }
   }
   /**
@@ -148,13 +148,13 @@ class SharedSession {
    * after the session ended is shut here; otherwise `close()` shuts it. Either way, once.
    */
   private adopt(transport: WebTransportLike): WebTransportLike {
-    this.transport = transport;
+    this.transport = transport
     void transport.closed.then(
       () => this.close(),
       () => this.close(),
-    );
-    if (this.ending.signal.aborted) this.shut(transport);
-    return transport;
+    )
+    if (this.ending.signal.aborted) this.shut(transport)
+    return transport
   }
   /**
    * Closes the transport only once every stream abort already started has reached its sink.
@@ -164,94 +164,94 @@ class SharedSession {
    * its slot until dispatch. `ownCleanup` reports unsettled cleanup under its own deadline.
    */
   private shut(transport: WebTransportLike): void {
-    const handedOff = Promise.allSettled(Array.from(this.aborts)).then(ignore);
+    const handedOff = Promise.allSettled(Array.from(this.aborts)).then(ignore)
     this.host.ownCleanup(
       handedOff.then(() => {
         try {
-          transport.close({ closeCode: 0, reason: "cleanup" });
+          transport.close({ closeCode: 0, reason: "cleanup" })
         } finally {
-          this.host.closed(this);
+          this.host.closed(this)
         }
-        return transport.closed.then(ignore, ignore);
+        return transport.closed.then(ignore, ignore)
       }),
-    );
+    )
   }
 }
 
 export class WebTransportCarrier {
-  private current: SharedSession | undefined;
-  private retired: SharedSession | undefined;
-  private readonly revocation = new AbortController();
-  private readonly receipts = new Set<Promise<void>>();
+  private current: SharedSession | undefined
+  private retired: SharedSession | undefined
+  private readonly revocation = new AbortController()
+  private readonly receipts = new Set<Promise<void>>()
   constructor(
     private readonly options: {
-      readonly endpoint: string;
-      readonly fetch: RelayFetch;
-      readonly factory?: WebTransportFactory;
+      readonly endpoint: string
+      readonly fetch: RelayFetch
+      readonly factory?: WebTransportFactory
     },
   ) {}
   open(options: ConnectOptions): WebTransportAttempt {
-    const completion = Promise.withResolvers<void>();
-    const opened = this.connect(options, completion.resolve);
-    return { opened, closed: completion.promise };
+    const completion = Promise.withResolvers<void>()
+    const opened = this.connect(options, completion.resolve)
+    return { opened, closed: completion.promise }
   }
   revoke(): void {
-    this.revocation.abort(new RelayConnectError("EACCES"));
-    this.current?.close();
-    this.retired?.close();
+    this.revocation.abort(new RelayConnectError("EACCES"))
+    this.current?.close()
+    this.retired?.close()
   }
   async close(): Promise<void> {
-    this.revoke();
+    this.revoke()
     // Closing a session can register its cleanup while earlier receipts settle.
-    let pending = Array.from(this.receipts);
+    let pending = Array.from(this.receipts)
     while (pending.length) {
-      await Promise.all(pending);
-      pending = Array.from(this.receipts);
+      await Promise.all(pending)
+      pending = Array.from(this.receipts)
     }
   }
   private async connect(options: ConnectOptions, finish: () => void): Promise<TcpStream> {
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), PROBE_MS);
-    const signal = AbortSignal.any([options.signal, timeout.signal]);
-    let lease: Lease | undefined;
-    let channel: ByteChannel | undefined;
-    let framed: StreamTransport | undefined;
-    let resetOnEnd: (() => void) | undefined;
-    let admitted = false;
-    let replied = false;
+    const timeout = new AbortController()
+    const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), PROBE_MS)
+    const signal = AbortSignal.any([options.signal, timeout.signal])
+    let lease: Lease | undefined
+    let channel: ByteChannel | undefined
+    let framed: StreamTransport | undefined
+    let resetOnEnd: (() => void) | undefined
+    let admitted = false
+    let replied = false
     try {
-      lease = this.acquire(options.token);
+      lease = this.acquire(options.token)
       // Setup ends on the caller's abort, the probe deadline or the end of the session.
-      const setup = AbortSignal.any([signal, lease.session.ended]);
-      const transport = await cancellable(lease.session.created, setup);
+      const setup = AbortSignal.any([signal, lease.session.ended])
+      const transport = await cancellable(lease.session.created, setup)
       // Every wait can settle just before one of those lands; recheck after each.
-      setup.throwIfAborted();
-      const allocation = transport.createBidirectionalStream();
-      this.ownLateStream(allocation, setup);
-      const raw = await cancellable(allocation, setup);
-      const session = lease.session;
+      setup.throwIfAborted()
+      const allocation = transport.createBidirectionalStream()
+      this.ownLateStream(allocation, setup)
+      const raw = await cancellable(allocation, setup)
+      const session = lease.session
       framed = new StreamTransport(
         raw,
         options.windowBytes,
         browserResetReason,
         transport.closed,
         (handoff) => session.holdClose(handoff),
-      );
+      )
       // An opening stream resets in the same turn its session ends, as an open connection's flow
       // does, so the session sees its abort before it closes the transport.
-      const opening = framed;
-      resetOnEnd = () => void opening.reset(3).catch(ignore);
-      session.ended.addEventListener("abort", resetOnEnd, { once: true });
-      channel = framed.channel;
-      setup.throwIfAborted();
+      const opening = framed
+      resetOnEnd = () => void opening.reset(3).catch(ignore)
+      session.ended.addEventListener("abort", resetOnEnd, { once: true })
+      channel = framed.channel
+      setup.throwIfAborted()
       // The session learns of a transport close a microtask late; a stream that already errored
       // never received the header, so the attempt is still retryable.
-      if (channel.writeFailed) throw new RelayConnectError("ECONNRESET");
+      if (channel.writeFailed) throw new RelayConnectError("ECONNRESET")
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
-      clearTimeout(timer);
-      admitted = true;
+      clearTimeout(timer)
+      admitted = true
       await cancellable(
         channel.write(
           encodeOpenHeader({
@@ -262,61 +262,60 @@ export class WebTransportCarrier {
           }),
         ),
         options.signal,
-      );
-      const reply = parseReply(await cancellable(channel.header(MAX_OPEN_BYTES), options.signal));
-      replied = true;
+      )
+      const reply = parseReply(await cancellable(channel.header(MAX_OPEN_BYTES), options.signal))
+      replied = true
       if (!reply.ok) {
-        if (channel.bufferedBytes) throw new RelayConnectError("ECONNRESET");
-        throw connectError(reply.code);
+        if (channel.bufferedBytes) throw new RelayConnectError("ECONNRESET")
+        throw connectError(reply.code)
       }
       // The reply wait can settle just before the caller aborts or the session ends; never
       // publish a connection either one already ended.
-      options.signal.throwIfAborted();
-      lease.session.ended.throwIfAborted();
-      const flow = new TcpFlow(options.windowBytes, reply.window, framed);
-      const client = clientFlow(flow, reply.remote, options.signal, lease.session.ended);
+      options.signal.throwIfAborted()
+      lease.session.ended.throwIfAborted()
+      const flow = new TcpFlow(options.windowBytes, reply.window, framed)
+      const client = clientFlow(flow, reply.remote, options.signal, lease.session.ended)
       // An open connection keeps its reservation; closing it leaves an idle session cached.
-      const held = lease;
-      this.ownCleanup(client.closed, false);
+      const held = lease
+      this.ownCleanup(client.closed, false)
       void client.closed
         .finally(() => {
-          held.release(false);
-          finish();
+          held.release(false)
+          finish()
         })
-        .catch(() => {});
-      void framed.readFrames(flow).catch(() => {});
-      return client.stream;
+        .catch(() => {})
+      void framed.readFrames(flow).catch(() => {})
+      return client.stream
     } catch (error) {
-      if (framed) this.ownCleanup(framed.reset(3));
-      const failedReuse =
-        lease?.createdForConnect === false && !admitted && !options.signal.aborted;
+      if (framed) this.ownCleanup(framed.reset(3))
+      const failedReuse = lease?.createdForConnect === false && !admitted && !options.signal.aborted
       // A failed reused setup falls back once. A full draining slot leaves this session selectable.
-      if (failedReuse && lease) this.retire(lease.session);
-      lease?.release(!replied && !failedReuse);
-      finish();
-      if (options.signal.aborted) throw options.signal.reason;
-      if (replied) throw error;
-      throw new WebTransportAttemptError(!admitted, lease?.createdForConnect === true);
+      if (failedReuse && lease) this.retire(lease.session)
+      lease?.release(!replied && !failedReuse)
+      finish()
+      if (options.signal.aborted) throw options.signal.reason
+      if (replied) throw error
+      throw new WebTransportAttemptError(!admitted, lease?.createdForConnect === true)
     } finally {
-      clearTimeout(timer);
-      if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);
+      clearTimeout(timer)
+      if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd)
     }
   }
   private retire(session: SharedSession): void {
-    if (this.retired || this.current !== session || !session.retire()) return;
-    this.retired = session;
-    this.current = undefined;
+    if (this.retired || this.current !== session || !session.retire()) return
+    this.retired = session
+    this.current = undefined
   }
   /** Selects an open session or starts a fresh one without waiting on a retired transport. */
   private acquire(token: string): Lease {
-    if (this.revocation.signal.aborted) throw new RelayConnectError("EACCES");
-    if (this.current?.usable) return this.current.reserve(false);
-    if (this.current) this.retire(this.current);
+    if (this.revocation.signal.aborted) throw new RelayConnectError("EACCES")
+    if (this.current?.usable) return this.current.reserve(false)
+    if (this.current) this.retire(this.current)
     // If both slots are occupied, fall back before discovery. The closing session keeps its
     // slot through abort handoff, and no caller subscribes to its cleanup.
-    if (this.current) throw new WebTransportAttemptError(true, false);
-    this.current = new SharedSession(this.host(token));
-    return this.current.reserve(true);
+    if (this.current) throw new WebTransportAttemptError(true, false)
+    this.current = new SharedSession(this.host(token))
+    return this.current.reserve(true)
   }
   private host(token: string): SessionHost {
     return {
@@ -324,42 +323,37 @@ export class WebTransportCarrier {
       discover: (signal) => discover(this.options.endpoint, token, this.options.fetch, signal),
       construct: this.options.factory ?? browserFactory,
       closed: (session) => {
-        if (this.current === session) this.current = undefined;
-        if (this.retired === session) this.retired = undefined;
+        if (this.current === session) this.current = undefined
+        if (this.retired === session) this.retired = undefined
       },
       ownCleanup: (receipt, terminal) => this.ownCleanup(receipt, terminal),
-    };
+    }
   }
   private ownCleanup(receipt: Promise<void>, terminal = true): void {
-    const bounded = terminal ? deadline(receipt, DRAIN_MS) : receipt;
-    this.receipts.add(bounded);
+    const bounded = terminal ? deadline(receipt, DRAIN_MS) : receipt
+    this.receipts.add(bounded)
     void bounded.then(
       () => this.receipts.delete(bounded),
       () => {},
-    );
+    )
   }
   private ownLateStream(promise: Promise<ByteStream>, signal: AbortSignal): void {
     void promise.then(
       (stream) => {
-        if (!signal.aborted) return;
+        if (!signal.aborted) return
         this.ownCleanup(
           Promise.allSettled([
             stream.readable.cancel(browserResetReason(3)),
             stream.writable.abort(browserResetReason(3)),
           ]).then(() => {}),
-        );
+        )
       },
       () => {},
-    );
+    )
   }
 }
 
-async function discover(
-  endpoint: string,
-  token: string,
-  fetcher: RelayFetch,
-  signal: AbortSignal,
-) {
+async function discover(endpoint: string, token: string, fetcher: RelayFetch, signal: AbortSignal) {
   const response = await cancellable(
     fetcher(`${endpoint}v1/tcp/session`, {
       method: "POST",
@@ -370,15 +364,15 @@ async function discover(
       credentials: "omit",
     }),
     signal,
-  );
-  if (!response.ok) throw new WebTransportAttemptError(true);
-  const body = await readDiscoveryBody(response, signal);
-  const value: unknown = JSON.parse(body);
+  )
+  if (!response.ok) throw new WebTransportAttemptError(true)
+  const body = await readDiscoveryBody(response, signal)
+  const value: unknown = JSON.parse(body)
   if (!record(value) || value.v !== 1 || !record(value.webtransport))
-    throw new WebTransportAttemptError(true);
-  const url = value.webtransport.url;
-  if (typeof url !== "string") throw new WebTransportAttemptError(true);
-  const parsed = new URL(url);
+    throw new WebTransportAttemptError(true)
+  const url = value.webtransport.url
+  if (typeof url !== "string") throw new WebTransportAttemptError(true)
+  const parsed = new URL(url)
   if (
     parsed.protocol !== "https:" ||
     parsed.username ||
@@ -387,37 +381,37 @@ async function discover(
     parsed.hash ||
     parsed.pathname !== "/v1/tcp/wt"
   )
-    throw new WebTransportAttemptError(true);
-  const hashes = value.webtransport.certificateHashes;
-  if (hashes === undefined) return { url, options: {} };
+    throw new WebTransportAttemptError(true)
+  const hashes = value.webtransport.certificateHashes
+  if (hashes === undefined) return { url, options: {} }
   if (!Array.isArray(hashes) || !hashes.length || hashes.length !== 1)
-    throw new WebTransportAttemptError(true);
-  return { url, options: { serverCertificateHashes: hashes.map(parseHash) } };
+    throw new WebTransportAttemptError(true)
+  return { url, options: { serverCertificateHashes: hashes.map(parseHash) } }
 }
 async function readDiscoveryBody(response: Response, signal: AbortSignal): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new WebTransportAttemptError(true);
-  const chunks: Uint8Array[] = [];
-  let length = 0;
+  const reader = response.body?.getReader()
+  if (!reader) throw new WebTransportAttemptError(true)
+  const chunks: Uint8Array[] = []
+  let length = 0
   try {
     for (;;) {
-      const next = await cancellable(reader.read(), signal);
-      if (next.done) break;
-      length += next.value.length;
-      if (length > 8192) throw new WebTransportAttemptError(true);
-      chunks.push(next.value);
+      const next = await cancellable(reader.read(), signal)
+      if (next.done) break
+      length += next.value.length
+      if (length > 8192) throw new WebTransportAttemptError(true)
+      chunks.push(next.value)
     }
   } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    void reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
-  const bytes = new Uint8Array(length);
-  let offset = 0;
+  const bytes = new Uint8Array(length)
+  let offset = 0
   for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
+    bytes.set(chunk, offset)
+    offset += chunk.length
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes)
 }
 
 function parseHash(value: unknown): { algorithm: "sha-256"; value: ArrayBuffer } {
@@ -427,24 +421,24 @@ function parseHash(value: unknown): { algorithm: "sha-256"; value: ArrayBuffer }
     typeof value.value !== "string" ||
     !/^[A-Za-z0-9_-]{43}$/.test(value.value)
   )
-    throw new WebTransportAttemptError(true);
+    throw new WebTransportAttemptError(true)
   const bytes = Uint8Array.from(atob(value.value.replace(/-/g, "+").replace(/_/g, "/")), (char) =>
     char.charCodeAt(0),
-  );
+  )
   const canonical = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
-    .replace(/=+$/, "");
-  if (bytes.length !== 32 || canonical !== value.value) throw new WebTransportAttemptError(true);
-  return { algorithm: "sha-256", value: bytes.buffer };
+    .replace(/=+$/, "")
+  if (bytes.length !== 32 || canonical !== value.value) throw new WebTransportAttemptError(true)
+  return { algorithm: "sha-256", value: bytes.buffer }
 }
 function browserFactory(
   url: string,
   options: Parameters<WebTransportFactory>[1],
 ): WebTransportLike {
-  if (typeof WebTransport !== "function") throw new WebTransportAttemptError(true);
+  if (typeof WebTransport !== "function") throw new WebTransportAttemptError(true)
   return new WebTransport(url, {
     serverCertificateHashes: options.serverCertificateHashes?.slice(),
-  });
+  })
 }
 function ignore(): void {}

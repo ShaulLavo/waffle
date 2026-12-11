@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "bun:test"
 import {
   ExecutableRegistry,
   ProcessSupervisor,
@@ -7,16 +7,16 @@ import {
   type ProcessContext,
   type ProcessHandle,
   type SpawnRequest,
-} from "../proc";
-import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
-import { FilesystemSection } from "../core/filesystem-section.js";
+} from "../proc"
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js"
+import { FilesystemSection } from "../core/filesystem-section.js"
 import {
   reapVfsIdentity,
   revokeVfsIdentity as revokeFilesystem,
   waitForVfsQuiescence as waitForFilesystemQuiescence,
-} from "../vfs/runtime-bridge.js";
+} from "../vfs/runtime-bridge.js"
 
-const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request: SpawnRequest = {
   executable: "custom",
   argv: [],
@@ -24,312 +24,312 @@ const request: SpawnRequest = {
   cwd: "/",
   job: 0,
   fds: [],
-};
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
   const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
+    resolve = yes
+    reject = no
+  })
+  return { promise, resolve, reject }
 }
 function registry() {
-  const registry = new ExecutableRegistry();
-  registry.register("custom", { module, adapter: "custom" });
-  return registry;
+  const registry = new ExecutableRegistry()
+  registry.register("custom", { module, adapter: "custom" })
+  return registry
 }
 
 for (const completion of ["kill", "exit", "dispose"] as const)
   test(`${completion} publishes and revokes before fencing, but stops a custom handle only after its filesystem section drains`, async () => {
-    const identity = createFilesystemIdentity();
-    const section = new FilesystemSection(identity);
-    const stoppedWithActiveSection: number[] = [];
-    let child = 0;
-    let context!: ProcessContext;
+    const identity = createFilesystemIdentity()
+    const section = new FilesystemSection(identity)
+    const stoppedWithActiveSection: number[] = []
+    let child = 0
+    let context!: ProcessContext
     const supervisor = new ProcessSupervisor({
       registry: registry(),
       launch(value) {
-        context = value;
-        context.registerRevocation(() => revokeFilesystem(identity));
+        context = value
+        context.registerRevocation(() => revokeFilesystem(identity))
         return {
           terminate() {
-            stoppedWithActiveSection.push(Atomics.load(new Int32Array(identity.sections), 0));
+            stoppedWithActiveSection.push(Atomics.load(new Int32Array(identity.sections), 0))
           },
-        };
+        }
       },
       quiesce: (pid) => (pid === child ? waitForFilesystemQuiescence(identity) : undefined),
-    });
-    const root = supervisor.createRoot();
-    child = supervisor.reserveSpawn(root, request);
-    let entered = false;
+    })
+    const root = supervisor.createRoot()
+    child = supervisor.reserveSpawn(root, request)
+    let entered = false
     try {
-      await supervisor.start(child);
-      section.enter();
-      entered = true;
-      const record = supervisor.get(child)!;
-      const waiting = supervisor.waitForExit(root, child);
-      if (completion === "exit") context.exit(23);
-      else if (completion === "kill") supervisor.kill(child, 9);
-      else supervisor.dispose();
-      expect(readOutcome(context.outcome)?.status).toBe(completion === "exit" ? 23 : 137);
-      expect(record.revoked).toBe(true);
-      expect(record.result).toBeNull();
-      await turn();
-      expect(stoppedWithActiveSection).toEqual([]);
-      section.exit();
-      entered = false;
-      expect((await waiting).status).toBe(completion === "exit" ? 23 : 137);
-      expect(stoppedWithActiveSection).toEqual([0]);
+      await supervisor.start(child)
+      section.enter()
+      entered = true
+      const record = supervisor.get(child)!
+      const waiting = supervisor.waitForExit(root, child)
+      if (completion === "exit") context.exit(23)
+      else if (completion === "kill") supervisor.kill(child, 9)
+      else supervisor.dispose()
+      expect(readOutcome(context.outcome)?.status).toBe(completion === "exit" ? 23 : 137)
+      expect(record.revoked).toBe(true)
+      expect(record.result).toBeNull()
+      await turn()
+      expect(stoppedWithActiveSection).toEqual([])
+      section.exit()
+      entered = false
+      expect((await waiting).status).toBe(completion === "exit" ? 23 : 137)
+      expect(stoppedWithActiveSection).toEqual([0])
     } finally {
-      if (entered) section.exit();
-      supervisor.dispose();
-      await turn();
+      if (entered) section.exit()
+      supervisor.dispose()
+      await turn()
     }
-  });
+  })
 
 for (const release of ["before-fence", "after-fence"] as const)
   test(`a late custom launch handle arriving ${release} stops only after successful quiescence`, async () => {
-    const admission = deferred<ProcessHandle>();
-    const launched = deferred<void>();
-    const fence = deferred<void>();
+    const admission = deferred<ProcessHandle>()
+    const launched = deferred<void>()
+    const fence = deferred<void>()
     let child = 0,
-      stops = 0;
+      stops = 0
     const supervisor = new ProcessSupervisor({
       registry: registry(),
       launch() {
-        launched.resolve();
-        return admission.promise;
+        launched.resolve()
+        return admission.promise
       },
       quiesce: (pid) => (pid === child ? fence.promise : undefined),
-    });
-    const root = supervisor.createRoot();
-    child = supervisor.reserveSpawn(root, request);
-    const starting = supervisor.start(child);
+    })
+    const root = supervisor.createRoot()
+    child = supervisor.reserveSpawn(root, request)
+    const starting = supervisor.start(child)
     const handle = {
       terminate() {
-        stops++;
+        stops++
       },
-    };
-    try {
-      await launched.promise;
-      supervisor.kill(child, 9);
-      const waiting = supervisor.waitForExit(root, child);
-      if (release === "before-fence") {
-        admission.resolve(handle);
-        await starting;
-        expect(stops).toBe(0);
-        expect(supervisor.get(child)!.image.handle).toBe(handle);
-      }
-      fence.resolve();
-      expect((await waiting).status).toBe(137);
-      if (release === "after-fence") {
-        expect(stops).toBe(0);
-        admission.resolve(handle);
-        await starting;
-      }
-      expect(stops).toBe(1);
-    } finally {
-      admission.resolve(handle);
-      fence.resolve();
-      await starting;
-      supervisor.dispose();
     }
-  });
+    try {
+      await launched.promise
+      supervisor.kill(child, 9)
+      const waiting = supervisor.waitForExit(root, child)
+      if (release === "before-fence") {
+        admission.resolve(handle)
+        await starting
+        expect(stops).toBe(0)
+        expect(supervisor.get(child)!.image.handle).toBe(handle)
+      }
+      fence.resolve()
+      expect((await waiting).status).toBe(137)
+      if (release === "after-fence") {
+        expect(stops).toBe(0)
+        admission.resolve(handle)
+        await starting
+      }
+      expect(stops).toBe(1)
+    } finally {
+      admission.resolve(handle)
+      fence.resolve()
+      await starting
+      supervisor.dispose()
+    }
+  })
 
 for (const failure of ["throw", "reject"] as const)
   for (const late of [false, true])
     test(`${failure}ing quiescence retains a ${late ? "late" : "running"} custom handle without physical stop`, async () => {
-      const error = new Error("filesystem fence failed");
-      const admission = deferred<ProcessHandle>();
-      const launched = deferred<void>();
-      const errors: unknown[] = [];
+      const error = new Error("filesystem fence failed")
+      const admission = deferred<ProcessHandle>()
+      const launched = deferred<void>()
+      const errors: unknown[] = []
       let child = 0,
-        stops = 0;
+        stops = 0
       const handle = {
         terminate() {
-          stops++;
+          stops++
         },
-      };
+      }
       const supervisor = new ProcessSupervisor({
         registry: registry(),
         launch() {
-          launched.resolve();
-          return late ? admission.promise : handle;
+          launched.resolve()
+          return late ? admission.promise : handle
         },
         quiesce(pid) {
-          if (pid !== child) return;
-          if (failure === "throw") throw error;
-          return Promise.reject(error);
+          if (pid !== child) return
+          if (failure === "throw") throw error
+          return Promise.reject(error)
         },
         onError: (error) => errors.push(error),
-      });
-      const root = supervisor.createRoot();
-      child = supervisor.reserveSpawn(root, request);
-      const starting = supervisor.start(child);
+      })
+      const root = supervisor.createRoot()
+      child = supervisor.reserveSpawn(root, request)
+      const starting = supervisor.start(child)
       try {
-        await launched.promise;
-        if (!late) await starting;
-        supervisor.kill(child, 9);
-        admission.resolve(handle);
-        await starting;
-        await turn();
-        const record = supervisor.get(child)!;
-        expect(readOutcome(record.outcome)?.status).toBe(137);
-        expect(record.revoked).toBe(true);
-        expect(record.result).toBeNull();
-        expect(record.image.handle).toBe(handle);
-        expect(errors).toEqual([error]);
-        expect(stops).toBe(0);
-        supervisor.dispose();
-        expect(stops).toBe(0);
-        expect(record.image.handle).toBe(handle);
+        await launched.promise
+        if (!late) await starting
+        supervisor.kill(child, 9)
+        admission.resolve(handle)
+        await starting
+        await turn()
+        const record = supervisor.get(child)!
+        expect(readOutcome(record.outcome)?.status).toBe(137)
+        expect(record.revoked).toBe(true)
+        expect(record.result).toBeNull()
+        expect(record.image.handle).toBe(handle)
+        expect(errors).toEqual([error])
+        expect(stops).toBe(0)
+        supervisor.dispose()
+        expect(stops).toBe(0)
+        expect(record.image.handle).toBe(handle)
       } finally {
-        admission.resolve(handle);
-        await starting;
-        supervisor.dispose();
+        admission.resolve(handle)
+        await starting
+        supervisor.dispose()
       }
-    });
+    })
 
 test("a revoke after a reap keeps the abandoned section released", async () => {
-  const identity = createFilesystemIdentity();
-  new FilesystemSection(identity).enter();
-  reapVfsIdentity(identity);
-  revokeFilesystem(identity);
-  await waitForFilesystemQuiescence(identity);
-  expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(1);
-  expect(Atomics.load(new Int32Array(identity.revocations.at(-1)!), 0)).toBe(2);
-});
+  const identity = createFilesystemIdentity()
+  new FilesystemSection(identity).enter()
+  reapVfsIdentity(identity)
+  revokeFilesystem(identity)
+  await waitForFilesystemQuiescence(identity)
+  expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(1)
+  expect(Atomics.load(new Int32Array(identity.revocations.at(-1)!), 0)).toBe(2)
+})
 
 test("safe logical exit never waits for the custom handle's physical stop promise", async () => {
-  const stopping = deferred<void>();
-  const fence = deferred<void>();
+  const stopping = deferred<void>()
+  const fence = deferred<void>()
   let child = 0,
-    stops = 0;
+    stops = 0
   const supervisor = new ProcessSupervisor({
     registry: registry(),
     launch: () => ({
       terminate() {
-        stops++;
-        return stopping.promise;
+        stops++
+        return stopping.promise
       },
     }),
     quiesce: (pid) => (pid === child ? fence.promise : undefined),
-  });
-  const root = supervisor.createRoot();
-  child = supervisor.reserveSpawn(root, request);
+  })
+  const root = supervisor.createRoot()
+  child = supervisor.reserveSpawn(root, request)
   try {
-    await supervisor.start(child);
-    supervisor.kill(child, 9);
-    expect(stops).toBe(0);
-    fence.resolve();
-    expect((await supervisor.waitForExit(root, child)).status).toBe(137);
-    expect(stops).toBe(1);
+    await supervisor.start(child)
+    supervisor.kill(child, 9)
+    expect(stops).toBe(0)
+    fence.resolve()
+    expect((await supervisor.waitForExit(root, child)).status).toBe(137)
+    expect(stops).toBe(1)
   } finally {
-    fence.resolve();
-    stopping.resolve();
-    supervisor.dispose();
+    fence.resolve()
+    stopping.resolve()
+    supervisor.dispose()
   }
-});
+})
 
 for (const selected of ["host-failure", "guest-exit", "signal"] as const)
   test(`${selected} racing context.fail preserves outcome ownership and the filesystem fence`, async () => {
-    const fence = deferred<void>();
+    const fence = deferred<void>()
     let child = 0,
       stops = 0,
       fences = 0,
-      acknowledged = false;
-    let context!: ProcessContext;
+      acknowledged = false
+    let context!: ProcessContext
     const supervisor = new ProcessSupervisor({
       registry: registry(),
       launch(value) {
-        context = value;
-        context.started();
+        context = value
+        context.started()
         return {
           terminate: () => {
-            stops++;
+            stops++
           },
-        };
+        }
       },
       canConfirmExit: () => acknowledged,
       quiesce(pid) {
-        if (pid !== child) return;
-        fences++;
-        return fence.promise;
+        if (pid !== child) return
+        fences++
+        return fence.promise
       },
-    });
-    const root = supervisor.createRoot();
-    child = supervisor.reserveSpawn(root, request);
+    })
+    const root = supervisor.createRoot()
+    child = supervisor.reserveSpawn(root, request)
     try {
-      await supervisor.start(child);
-      const record = supervisor.get(child)!;
-      if (selected === "guest-exit") claimOutcome(record.outcome, { kind: "exited", code: 42 });
-      if (selected === "signal") claimOutcome(record.outcome, { kind: "signaled", code: 9 });
-      context.fail(new TypeError("host callback rejected request"));
-      expect(record.result).toBeNull();
-      expect(stops).toBe(0);
-      expect(fences).toBe(selected === "guest-exit" ? 0 : 1);
-      expect(record.revoked).toBe(selected !== "guest-exit");
+      await supervisor.start(child)
+      const record = supervisor.get(child)!
+      if (selected === "guest-exit") claimOutcome(record.outcome, { kind: "exited", code: 42 })
+      if (selected === "signal") claimOutcome(record.outcome, { kind: "signaled", code: 9 })
+      context.fail(new TypeError("host callback rejected request"))
+      expect(record.result).toBeNull()
+      expect(stops).toBe(0)
+      expect(fences).toBe(selected === "guest-exit" ? 0 : 1)
+      expect(record.revoked).toBe(selected !== "guest-exit")
       // A real guest exit still owns its queued output, even if host failure follows it.
       if (selected === "guest-exit") {
-        acknowledged = true;
-        context.exit(42);
+        acknowledged = true
+        context.exit(42)
       }
-      fence.resolve();
-      const result = await supervisor.waitForExit(root, child);
-      expect(result.status).toBe({ "host-failure": 126, signal: 137, "guest-exit": 42 }[selected]);
-      expect(fences).toBe(1);
-      expect(stops).toBe(1);
+      fence.resolve()
+      const result = await supervisor.waitForExit(root, child)
+      expect(result.status).toBe({ "host-failure": 126, signal: 137, "guest-exit": 42 }[selected])
+      expect(fences).toBe(1)
+      expect(stops).toBe(1)
     } finally {
-      fence.resolve();
-      supervisor.dispose();
+      fence.resolve()
+      supervisor.dispose()
     }
-  });
+  })
 
 // Page shutdown stops a process physically while its quiescence fence is still pending, so its
 // record completes and leaves its job's consumer set first. A later fence rejection must still
 // fail the job's retirement, as it did when completed records were kept until the job ended.
 test("page shutdown: a fence rejecting after the physical stop completed still fails the job", async () => {
-  const registry = new ExecutableRegistry();
-  registry.register("custom", { module, adapter: "custom" });
-  const fence = Promise.withResolvers<void>();
-  const never = new Promise<void>(() => {});
-  const errors: unknown[] = [];
-  let first = 0;
-  let second = 0;
+  const registry = new ExecutableRegistry()
+  registry.register("custom", { module, adapter: "custom" })
+  const fence = Promise.withResolvers<void>()
+  const never = new Promise<void>(() => {})
+  const errors: unknown[] = []
+  let first = 0
+  let second = 0
   const supervisor = new ProcessSupervisor({
     registry,
     launch: (context) => ({ terminate: () => (context.pid === second ? never : undefined) }),
     quiesce: (pid) => (pid === first ? fence.promise : undefined),
     onError: (error) => errors.push(error),
-  });
-  const root = supervisor.createRoot();
-  first = supervisor.reserveSpawn(root, request);
-  const job = supervisor.get(first)!.job;
-  second = supervisor.reserveSpawn(root, { ...request, job });
-  await supervisor.start(first);
-  await supervisor.start(second);
-  const record = supervisor.get(first)!;
-  supervisor.dispose();
-  void supervisor.retireFencedProcesses();
-  await turn();
-  await turn();
-  expect(record.retirement).toEqual({ kind: "complete" });
-  expect(supervisor.jobRetired(job)).toBe(false);
-  const failure = new Error("late fence");
-  fence.reject(failure);
-  await turn();
-  expect(record.retirement).toMatchObject({ kind: "failed" });
-  let retired: unknown;
+  })
+  const root = supervisor.createRoot()
+  first = supervisor.reserveSpawn(root, request)
+  const job = supervisor.get(first)!.job
+  second = supervisor.reserveSpawn(root, { ...request, job })
+  await supervisor.start(first)
+  await supervisor.start(second)
+  const record = supervisor.get(first)!
+  supervisor.dispose()
+  void supervisor.retireFencedProcesses()
+  await turn()
+  await turn()
+  expect(record.retirement).toEqual({ kind: "complete" })
+  expect(supervisor.jobRetired(job)).toBe(false)
+  const failure = new Error("late fence")
+  fence.reject(failure)
+  await turn()
+  expect(record.retirement).toMatchObject({ kind: "failed" })
+  let retired: unknown
   try {
-    supervisor.jobRetired(job);
+    supervisor.jobRetired(job)
   } catch (error) {
-    retired = error;
+    retired = error
   }
-  expect(retired).toBeInstanceOf(Error);
-  expect((retired as Error).message).toBe("process physical retirement failed");
+  expect(retired).toBeInstanceOf(Error)
+  expect((retired as Error).message).toBe("process physical retirement failed")
   // The report names what failed, not only that something did.
-  expect((retired as Error).cause).toBe(failure);
-  expect(errors).toContain(failure);
-});
+  expect((retired as Error).cause).toBe(failure)
+  expect(errors).toContain(failure)
+})

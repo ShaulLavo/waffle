@@ -1,10 +1,10 @@
-import { replaceNativeProperty } from "./native-property.ts";
+import { replaceNativeProperty } from "./native-property.ts"
 
 export interface ThenReactions {
   /** Number of `then` subscriptions since instrumentation. */
-  reactions(): number;
+  reactions(): number
   /** Removes the instrumentation, restoring the native `then` and `constructor`. */
-  restore(): void;
+  restore(): void
 }
 
 /**
@@ -16,35 +16,35 @@ export function countThenReactions<T>(
   promise: Promise<T>,
   options: { readonly foreignConstructor?: boolean } = {},
 ): ThenReactions {
-  let reactions = 0;
-  const then = promise.then;
+  let reactions = 0
+  const then = promise.then
   const restoreThen = replaceNativeProperty(promise, "then", {
     writable: true,
     value: function (this: Promise<T>, ...args: unknown[]) {
-      reactions++;
-      return Reflect.apply(then, this, args);
+      reactions++
+      return Reflect.apply(then, this, args)
     },
-  });
-  let restoreConstructor = () => {};
+  })
+  let restoreConstructor = () => {}
   try {
     if (options.foreignConstructor)
       restoreConstructor = replaceNativeProperty(promise, "constructor", {
         writable: true,
         value: Object,
-      });
+      })
   } catch (error) {
     // Install fully or not at all: a caller that never received `restore` cannot undo `then`.
-    restoreThen();
-    throw error;
+    restoreThen()
+    throw error
   }
   return {
     reactions: () => reactions,
     restore: () => {
       try {
-        restoreConstructor();
+        restoreConstructor()
       } finally {
-        restoreThen();
+        restoreThen()
       }
     },
-  };
+  }
 }

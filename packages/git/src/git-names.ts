@@ -1,11 +1,11 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
-import * as git from "#isomorphic-git";
-import { GitIndexManager, isReservedEntryName } from "#isomorphic-git/managers";
-import { FileSystem } from "#isomorphic-git/models";
-import { GitFailure, type GitContext } from "./git-context";
-import { recordIndex } from "./git-convert";
-import { NOT_UTF8 } from "./git-filesystem";
-import { packedRefs } from "./git-refs";
+import * as git from "#isomorphic-git"
+import { GitIndexManager, isReservedEntryName } from "#isomorphic-git/managers"
+import { FileSystem } from "#isomorphic-git/models"
+import { GitFailure, type GitContext } from "./git-context"
+import { recordIndex } from "./git-convert"
+import { NOT_UTF8 } from "./git-filesystem"
+import { packedRefs } from "./git-refs"
 
 /**
  * Refuse, before a command changes anything, every name it could not safely write back or
@@ -29,38 +29,38 @@ export async function requireSafeNames(
   commits: readonly string[] = [],
   { head: readsHead = true } = {},
 ) {
-  await requireRefNames(context);
-  await list(context, `${context.gitdir}/objects/pack`);
-  const metadata = metadataPath(context);
+  await requireRefNames(context)
+  await list(context, `${context.gitdir}/objects/pack`)
+  const metadata = metadataPath(context)
   try {
     await GitIndexManager.acquire(
       { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
       (index) => {
-        const blobs = new Map<string, string>();
+        const blobs = new Map<string, string>()
         for (const { path, stages } of index.entries) {
-          requirePath(path, metadata);
-          const blob = stages[0] ?? stages[2];
-          if (blob) blobs.set(path, blob.oid);
+          requirePath(path, metadata)
+          const blob = stages[0] ?? stages[2]
+          if (blob) blobs.set(path, blob.oid)
         }
         // The index each conversion reads, as native has_crlf_in_index reads it.
-        recordIndex(context.fs, blobs);
+        recordIndex(context.fs, blobs)
       },
-    );
+    )
   } catch (error) {
-    throw refusal(error, "");
+    throw refusal(error, "")
   }
-  const head = readsHead ? await headCommit(context) : undefined;
-  const seen = new Set<string>();
+  const head = readsHead ? await headCommit(context) : undefined
+  const seen = new Set<string>()
   for (const oid of (head ? [head] : []).concat(commits)) {
-    const { commit } = await git.readCommit({ ...context, oid });
-    await requireTree(context, commit.tree, "", { seen, metadata });
+    const { commit } = await git.readCommit({ ...context, oid })
+    await requireTree(context, commit.tree, "", { seen, metadata })
   }
 }
 
 /** The Git directory relative to the work tree, when it lives inside it, else undefined. */
 function metadataPath(context: GitContext) {
-  const prefix = `${context.dir === "/" ? "" : context.dir}/`;
-  return context.gitdir.startsWith(prefix) ? context.gitdir.slice(prefix.length) : undefined;
+  const prefix = `${context.dir === "/" ? "" : context.dir}/`
+  return context.gitdir.startsWith(prefix) ? context.gitdir.slice(prefix.length) : undefined
 }
 
 /**
@@ -69,15 +69,15 @@ function metadataPath(context: GitContext) {
  * as native `status` does, and native `add` refuses them the same way.
  */
 export function requireNewPaths(context: GitContext, paths: readonly string[]) {
-  const metadata = metadataPath(context);
-  for (const path of paths) requirePath(path, metadata);
+  const metadata = metadataPath(context)
+  for (const path of paths) requirePath(path, metadata)
 }
 
 /** Refuse a path with a component upstream's tree parser reserves, or one inside the Git directory. */
 function requirePath(path: string, metadata: string | undefined) {
-  const reserved = path.split("/").some(isReservedEntryName);
-  const inside = metadata !== undefined && (path === metadata || path.startsWith(`${metadata}/`));
-  if (reserved || inside) throw new GitFailure(`invalid path '${path}'`, 128);
+  const reserved = path.split("/").some(isReservedEntryName)
+  const inside = metadata !== undefined && (path === metadata || path.startsWith(`${metadata}/`))
+  if (reserved || inside) throw new GitFailure(`invalid path '${path}'`, 128)
 }
 
 /**
@@ -85,8 +85,8 @@ function requirePath(path: string, metadata: string | undefined) {
  * refs: deleting one packed branch would write every other packed name back.
  */
 export async function requireRefNames(context: GitContext) {
-  await listDeep(context, `${context.gitdir}/refs`);
-  await packedRefs(context);
+  await listDeep(context, `${context.gitdir}/refs`)
+  await packedRefs(context)
 }
 
 /**
@@ -96,49 +96,49 @@ export async function requireRefNames(context: GitContext) {
  */
 async function list(context: GitContext, path: string) {
   try {
-    return await context.fs.promises.readdir(path);
+    return await context.fs.promises.readdir(path)
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && LEAF.has(String(error.code)))
-      return [];
-    throw error;
+      return []
+    throw error
   }
 }
 
 /** Every ref, as upstream's `readdirDeep` finds them. */
 async function listDeep(context: GitContext, path: string): Promise<void> {
-  for (const name of await list(context, path)) await listDeep(context, `${path}/${name}`);
+  for (const name of await list(context, path)) await listDeep(context, `${path}/${name}`)
 }
 /** A file, or a directory that does not exist, ends the walk. */
-const LEAF = new Set(["ENOENT", "ENOTDIR"]);
+const LEAF = new Set(["ENOENT", "ENOTDIR"])
 
 async function headCommit(context: GitContext) {
   try {
-    return await git.resolveRef({ ...context, ref: "HEAD" });
+    return await git.resolveRef({ ...context, ref: "HEAD" })
   } catch {
-    return undefined;
+    return undefined
   }
 }
 
 interface TreeWalk {
-  readonly seen: Set<string>;
-  readonly metadata: string | undefined;
+  readonly seen: Set<string>
+  readonly metadata: string | undefined
 }
 
 /** Walk each distinct tree once at each path; commits that share subtrees are cheap. */
 async function requireTree(context: GitContext, oid: string, prefix: string, walk: TreeWalk) {
   // The same tree at another path can hold another path's metadata, so the path is in the key.
-  const key = `${prefix}\0${oid}`;
-  if (walk.seen.has(key)) return;
-  walk.seen.add(key);
-  let entries: git.TreeEntry[];
+  const key = `${prefix}\0${oid}`
+  if (walk.seen.has(key)) return
+  walk.seen.add(key)
+  let entries: git.TreeEntry[]
   try {
-    entries = (await git.readTree({ ...context, oid })).tree;
+    entries = (await git.readTree({ ...context, oid })).tree
   } catch (error) {
-    throw refusal(error, prefix);
+    throw refusal(error, prefix)
   }
   for (const entry of entries) {
-    if (entry.type !== "tree") requirePath(`${prefix}${entry.path}`, walk.metadata);
-    else await requireTree(context, entry.oid, `${prefix}${entry.path}/`, walk);
+    if (entry.type !== "tree") requirePath(`${prefix}${entry.path}`, walk.metadata)
+    else await requireTree(context, entry.oid, `${prefix}${entry.path}/`, walk)
   }
 }
 
@@ -148,14 +148,14 @@ async function requireTree(context: GitContext, oid: string, prefix: string, wal
  * `verify_path` does; report it from the repository root like every other refused path.
  */
 function refusal(error: unknown, prefix: string) {
-  if (!error || typeof error !== "object" || !("code" in error)) return error;
-  const data = "data" in error ? error.data : undefined;
+  if (!error || typeof error !== "object" || !("code" in error)) return error
+  const data = "data" in error ? error.data : undefined
   if (error.code === "UnsafeFilepathError") {
-    const path = data && typeof data === "object" && "filepath" in data ? data.filepath : undefined;
-    return typeof path === "string" ? new GitFailure(`invalid path '${prefix}${path}'`) : error;
+    const path = data && typeof data === "object" && "filepath" in data ? data.filepath : undefined
+    return typeof path === "string" ? new GitFailure(`invalid path '${prefix}${path}'`) : error
   }
-  if (error.code !== "EILSEQ") return error;
-  const path = data && typeof data === "object" && "path" in data ? data.path : undefined;
-  if (typeof path !== "string") return error;
-  return new GitFailure(`EILSEQ: ${prefix}${path}: ${NOT_UTF8}`, 128);
+  if (error.code !== "EILSEQ") return error
+  const path = data && typeof data === "object" && "path" in data ? data.path : undefined
+  if (typeof path !== "string") return error
+  return new GitFailure(`EILSEQ: ${prefix}${path}: ${NOT_UTF8}`, 128)
 }

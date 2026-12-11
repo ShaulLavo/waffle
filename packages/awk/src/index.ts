@@ -1,5 +1,5 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { prepared as awkPrepared } from "#prepared/awk";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { prepared as awkPrepared } from "#prepared/awk"
 
 export const awk = defineProgramPackage({
   name: "awk",
@@ -11,4 +11,4 @@ export const awk = defineProgramPackage({
       prepared: awkPrepared,
     },
   ],
-});
+})

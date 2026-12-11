@@ -1,6 +1,6 @@
 export interface EventHandlerAccessor<T> {
-  get?(): T | null;
-  set(handler: T | null): void;
+  get?(): T | null
+  set(handler: T | null): void
 }
 
 /**
@@ -12,16 +12,16 @@ export function interceptEventHandler<T>(
   target: Worker,
   property: "onmessage" | "onerror",
   accessor: EventHandlerAccessor<T>,
-): void;
+): void
 export function interceptEventHandler<T>(
   target: MessagePort,
   property: "onmessage",
   accessor: EventHandlerAccessor<T>,
-): void;
+): void
 export function interceptEventHandler<T>(
   target: Worker | MessagePort,
   property: "onmessage" | "onerror",
   accessor: EventHandlerAccessor<T>,
 ): void {
-  Object.defineProperty(target, property, { configurable: true, ...accessor });
+  Object.defineProperty(target, property, { configurable: true, ...accessor })
 }

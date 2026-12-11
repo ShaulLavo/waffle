@@ -2,23 +2,23 @@
 // A run label scopes teardown to one process's resources; an owner label, <host>:<pid>, lets the
 // wrapper (conformance/run.ts) or a later lab run remove what a process left behind once it has
 // gone.
-import { spawnSync } from "node:child_process";
-import { hostname } from "node:os";
+import { spawnSync } from "node:child_process"
+import { hostname } from "node:os"
 
-export const RUN_KEY = "relay-conformance.run";
-export const OWNER_KEY = "relay-conformance.owner";
+export const RUN_KEY = "relay-conformance.run"
+export const OWNER_KEY = "relay-conformance.owner"
 
 /** The run label for `runId`, as `key=value`. */
 export function runLabel(runId: string): string {
-  return `${RUN_KEY}=${runId}`;
+  return `${RUN_KEY}=${runId}`
 }
 
 /** The owner label of process `pid` on this host (this process by default), as `key=value`. */
 export function ownerLabel(pid = process.pid): string {
-  return `${OWNER_KEY}=${hostname()}:${pid}`;
+  return `${OWNER_KEY}=${hostname()}:${pid}`
 }
 
-const DOCKER_MS = 30_000;
+const DOCKER_MS = 30_000
 
 /**
  * Removes every container labelled exactly with process `pid`'s owner label, never by prune.
@@ -29,11 +29,11 @@ export function removeOwned(pid: number): string[] {
     const listed = spawnSync("docker", ["ps", "-aq", "--filter", `label=${ownerLabel(pid)}`], {
       encoding: "utf8",
       timeout: DOCKER_MS,
-    });
-    return listed.status === 0 ? listed.stdout.split("\n").filter(Boolean) : [];
-  };
-  const ids = owned();
-  if (!ids.length) return [];
-  spawnSync("docker", ["rm", "-f"].concat(ids), { stdio: "ignore", timeout: DOCKER_MS });
-  return owned();
+    })
+    return listed.status === 0 ? listed.stdout.split("\n").filter(Boolean) : []
+  }
+  const ids = owned()
+  if (!ids.length) return []
+  spawnSync("docker", ["rm", "-f"].concat(ids), { stdio: "ignore", timeout: DOCKER_MS })
+  return owned()
 }

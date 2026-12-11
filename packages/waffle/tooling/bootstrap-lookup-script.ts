@@ -25,4 +25,4 @@ export const bootstrapLookupScript = `
   });
   if (!html.startsWith("<head><script>window.__waffleFrameworkConfiguration=")) throw new Error("bootstrap configuration was not injected");
   if (bootstrap.length < 1000 || !html.includes(bootstrap)) throw new Error("installed bootstrap script was not injected");
-`;
+`

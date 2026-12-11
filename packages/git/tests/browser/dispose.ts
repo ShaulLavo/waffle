@@ -1,72 +1,72 @@
-import { createRuntime, type Runtime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
-import { installGitProgram } from "../../src/program";
+import { createRuntime, type Runtime } from "@waffle-os/runtime"
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker"
+import { installGitProgram } from "../../src/program"
 
 /** Dev-only: dispose removes only the script it created, never a caller's replacement. */
-const source = "console.log('git');\n";
+const source = "console.log('git');\n"
 
 async function symlink(runtime: Runtime, path: string, target: string) {
-  const client = new FilesystemClient(runtime.filesystem.fork());
+  const client = new FilesystemClient(runtime.filesystem.fork())
   try {
     // The page's main thread cannot block, so use the guest client's async lane entry point.
-    await client.client.symlink(target, path);
+    await client.client.symlink(target, path)
   } finally {
-    client.dispose();
+    client.dispose()
   }
 }
 
-const moved = (path: string) => `/opt/${path.slice(path.lastIndexOf("/") + 1)}`;
+const moved = (path: string) => `/opt/${path.slice(path.lastIndexOf("/") + 1)}`
 
-type Replace = (runtime: Runtime, path: string) => Promise<void>;
+type Replace = (runtime: Runtime, path: string) => Promise<void>
 const cases: Record<string, Replace | undefined> = {
   untouched: undefined,
   "moved script behind a symlink": async (runtime, path) => {
-    await runtime.filesystem.mkdirp("/opt");
-    await runtime.filesystem.move(path, moved(path));
-    await symlink(runtime, path, moved(path));
+    await runtime.filesystem.mkdirp("/opt")
+    await runtime.filesystem.move(path, moved(path))
+    await symlink(runtime, path, moved(path))
   },
   "new file with identical bytes": async (runtime, path) => {
-    const bytes = await runtime.filesystem.readFile(path);
-    await runtime.filesystem.remove(path);
-    await runtime.filesystem.writeFile(path, bytes!);
+    const bytes = await runtime.filesystem.readFile(path)
+    await runtime.filesystem.remove(path)
+    await runtime.filesystem.writeFile(path, bytes!)
   },
   directory: async (runtime, path) => {
-    await runtime.filesystem.remove(path);
-    await runtime.filesystem.mkdirp(path);
+    await runtime.filesystem.remove(path)
+    await runtime.filesystem.mkdirp(path)
   },
   "changed bytes": (runtime, path) => runtime.filesystem.writeFile(path, "caller\n"),
-};
+}
 
 async function entries(runtime: Runtime, path: string) {
-  const entry = await runtime.filesystem.lookup(path);
-  const target = await runtime.filesystem.lookup(moved(path));
-  return { entry: entry?.kind ?? null, optTarget: target?.kind ?? null };
+  const entry = await runtime.filesystem.lookup(path)
+  const target = await runtime.filesystem.lookup(moved(path))
+  return { entry: entry?.kind ?? null, optTarget: target?.kind ?? null }
 }
 
 Reflect.set(globalThis, "gitDispose", async () => {
   const runtime = createRuntime({
     workers: { fs: new URL("./fs-worker.js", location.href) },
     filesystem: { storage: "memory" },
-  });
-  const results: Record<string, unknown> = {};
+  })
+  const results: Record<string, unknown> = {}
   try {
-    let index = 0;
+    let index = 0
     for (const [name, replace] of Object.entries(cases)) {
-      const path = `/usr/bin/git-${index++}`;
-      const installation = await installGitProgram(runtime, { source, path });
-      await replace?.(runtime, path);
-      await installation.dispose();
-      await installation.dispose();
-      results[name] = await entries(runtime, path);
+      const path = `/usr/bin/git-${index++}`
+      const installation = await installGitProgram(runtime, { source, path })
+      await replace?.(runtime, path)
+      await installation.dispose()
+      await installation.dispose()
+      results[name] = await entries(runtime, path)
     }
-    return { ok: true, results };
+    return { ok: true, results }
   } catch (error) {
     return {
       ok: false,
       results,
       error: error instanceof Error ? `${error.message}\n${error.stack}` : String(error),
-    };
+    }
   } finally {
-    await runtime.dispose();
+    await runtime.dispose()
   }
-});
+})

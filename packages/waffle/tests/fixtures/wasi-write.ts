@@ -1,28 +1,28 @@
 // A real WASI preview1 guest that writes `size` patterned bytes to fd 1 with one fd_write,
 // like CPython flushing its stdout buffer at exit. It exits 0 only when fd_write succeeded and
 // reported exactly `size` bytes, 1 for a short count and 2 for an errno.
-import { leb, section, text } from "./publication-wasm.js";
+import { leb, section, text } from "./publication-wasm.js"
 
-const DATA = 16;
+const DATA = 16
 
 function sleb(value: number): number[] {
-  const bytes: number[] = [];
+  const bytes: number[] = []
   for (;;) {
-    const byte = value & 0x7f;
-    value >>= 7;
-    const done = (value === 0 && !(byte & 0x40)) || (value === -1 && byte & 0x40);
-    bytes.push(done ? byte : byte | 0x80);
-    if (done) return bytes;
+    const byte = value & 0x7f
+    value >>= 7
+    const done = (value === 0 && !(byte & 0x40)) || (value === -1 && byte & 0x40)
+    bytes.push(done ? byte : byte | 0x80)
+    if (done) return bytes
   }
 }
 
 /** "0123456789" repeated, the payload of the Shell Python stdout case. */
 export function writePattern(size: number): Uint8Array {
-  return Uint8Array.from({ length: size }, (_, index) => 48 + (index % 10));
+  return Uint8Array.from({ length: size }, (_, index) => 48 + (index % 10))
 }
 
 export function wasiWrite(size: number): Uint8Array {
-  const i32 = (value: number) => [0x41].concat(sleb(value));
+  const i32 = (value: number) => [0x41].concat(sleb(value))
   const body = [0].concat(
     // iovec {DATA, size} at 0; fd_write(1, iovs=0, count=1, nwritten=8)
     i32(0),
@@ -44,9 +44,9 @@ export function wasiWrite(size: number): Uint8Array {
     [0x28, 2, 0],
     i32(size),
     [0x47, 0x10, 1, 0x0b],
-  );
-  const pages = Math.ceil((DATA + size) / 65536);
-  const pattern = Array.from(writePattern(size));
+  )
+  const pages = Math.ceil((DATA + size) / 65536)
+  const pattern = Array.from(writePattern(size))
   return Uint8Array.from(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(
       // (i32 x4) -> i32, (i32) -> (), () -> ()
@@ -68,5 +68,5 @@ export function wasiWrite(size: number): Uint8Array {
       section(10, [1].concat(leb(body.length), body)),
       section(11, [1, 0].concat(i32(DATA), [0x0b], leb(size), pattern)),
     ),
-  );
+  )
 }

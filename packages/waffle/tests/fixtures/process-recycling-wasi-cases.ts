@@ -1,9 +1,9 @@
-import { fdReopenCases } from "./fd-reopen-cases.js";
-import { nestedWasi } from "./nested-wasi.js";
+import { fdReopenCases } from "./fd-reopen-cases.js"
+import { nestedWasi } from "./nested-wasi.js"
 
 export interface WasiWorkerCase {
-  readonly label: string;
-  run(): void;
+  readonly label: string
+  run(): void
 }
 
 /**
@@ -16,4 +16,4 @@ export const wasiWorkerCases: readonly WasiWorkerCase[] = [false, true]
     label: `nested native WASI: memory growth, I/O and context exit (shared=${shared})`,
     run: () => nestedWasi(shared),
   }))
-  .concat(fdReopenCases().map(({ label, run }) => ({ label, run: () => run() })));
+  .concat(fdReopenCases().map(({ label, run }) => ({ label, run: () => run() })))

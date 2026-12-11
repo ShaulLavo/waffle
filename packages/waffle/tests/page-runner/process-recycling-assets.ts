@@ -1,6 +1,6 @@
-import { resolve } from "node:path";
-import { installClientWorker } from "../process-recycling-browser.js";
-import type { PreparationContext } from "@waffle-os/runtime/testing/page-runner";
+import { resolve } from "node:path"
+import { installClientWorker } from "../process-recycling-browser.js"
+import type { PreparationContext } from "@waffle-os/runtime/testing/page-runner"
 
 const sources = {
   "/tests.js": "process-recycling-browser.ts",
@@ -18,22 +18,22 @@ const sources = {
   "/process-recycling-wasi-worker.js": "fixtures/process-recycling-wasi-worker.ts",
   "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
   "/process-page.js": "page-runner/process-recycling-page.ts",
-};
+}
 
 export async function processRecyclingAssets({ signal }: PreparationContext) {
   const assets: Record<string, Blob | string> = {
     "/process-client.js": `(${installClientWorker.toString()})();`,
-  };
+  }
   for (const [route, source] of Object.entries(sources)) {
-    signal.throwIfAborted();
+    signal.throwIfAborted()
     const build = await Bun.build({
       entrypoints: [resolve(import.meta.dir, "..", source)],
       target: "browser",
-    });
+    })
     if (!build.success || !build.outputs[0])
-      throw new AggregateError(build.logs, `Process browser fixture bundle failed: ${source}`);
-    assets[route] = build.outputs[0];
+      throw new AggregateError(build.logs, `Process browser fixture bundle failed: ${source}`)
+    assets[route] = build.outputs[0]
   }
-  signal.throwIfAborted();
-  return assets;
+  signal.throwIfAborted()
+  return assets
 }

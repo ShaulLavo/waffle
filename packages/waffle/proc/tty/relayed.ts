@@ -1,13 +1,13 @@
-import { markUnmappableEndpoint } from "../../core/descriptor-adopt.js";
-import type { DescriptorTable, Stream } from "../../core/descriptors.js";
-import type { AdoptedSlot } from "../../core/filesystem.js";
-import { SlotKind } from "../../core/slot-kind.js";
-import { ProcessError } from "../../core/control/errors.ts";
-import { isInstance } from "../intrinsics.ts";
-import type { DecodedTtyEndpoint, OwnerTtyTransport, TtyEndpoint } from "./endpoint.js";
+import { markUnmappableEndpoint } from "../../core/descriptor-adopt.js"
+import type { DescriptorTable, Stream } from "../../core/descriptors.js"
+import type { AdoptedSlot } from "../../core/filesystem.js"
+import { SlotKind } from "../../core/slot-kind.js"
+import { ProcessError } from "../../core/control/errors.ts"
+import { isInstance } from "../intrinsics.ts"
+import type { DecodedTtyEndpoint, OwnerTtyTransport, TtyEndpoint } from "./endpoint.js"
 
 /** What adopting a terminal needs of a lane's owner transport. */
-type RelayedTerminalTransport = Pick<OwnerTtyTransport, "describe" | "wrapEndpoint">;
+type RelayedTerminalTransport = Pick<OwnerTtyTransport, "describe" | "wrapEndpoint">
 
 /**
  * Install the terminal materializer of a lane that adopts its process's descriptors from another
@@ -19,22 +19,22 @@ export function installRelayedTerminals(
   table: DescriptorTable,
   tty: RelayedTerminalTransport,
 ): void {
-  table.setSlotMaterializer(SlotKind.TTY, (slot) => relayedTerminal(slot, tty));
+  table.setSlotMaterializer(SlotKind.TTY, (slot) => relayedTerminal(slot, tty))
 }
 
 function relayedTerminal(slot: AdoptedSlot, tty: RelayedTerminalTransport): Stream | undefined {
-  if (!slot.relay) return undefined;
-  let info: DecodedTtyEndpoint;
+  if (!slot.relay) return undefined
+  let info: DecodedTtyEndpoint
   try {
-    info = tty.describe(slot.endpointId);
+    info = tty.describe(slot.endpointId)
   } catch (error) {
     // The process no longer holds the endpoint: the slot stays an unmappable one.
-    if (isInstance(error, ProcessError)) return undefined;
-    throw error;
+    if (isInstance(error, ProcessError)) return undefined
+    throw error
   }
   // Opened through `/dev/tty` in another lane, it names that device here too.
-  const described = slot.viaCtty ? { ...info, viaCtty: true } : info;
-  return endpoint(tty.wrapEndpoint(described, 0).relayedView());
+  const described = slot.viaCtty ? { ...info, viaCtty: true } : info
+  return endpoint(tty.wrapEndpoint(described, 0).relayedView())
 }
 
 /**
@@ -42,5 +42,5 @@ function relayedTerminal(slot: AdoptedSlot, tty: RelayedTerminalTransport): Stre
  * yet: only the owner reaches the endpoint by the process's hold.
  */
 function endpoint(view: TtyEndpoint): TtyEndpoint {
-  return markUnmappableEndpoint(view);
+  return markUnmappableEndpoint(view)
 }

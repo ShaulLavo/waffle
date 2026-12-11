@@ -1,5 +1,5 @@
-import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs";
-import { prepared as jqPrepared } from "#prepared/jq";
+import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs"
+import { prepared as jqPrepared } from "#prepared/jq"
 
 export const jq: ProgramCatalog = defineProgramPackage({
   name: "jq",
@@ -11,4 +11,4 @@ export const jq: ProgramCatalog = defineProgramPackage({
       prepared: jqPrepared,
     },
   ],
-});
+})

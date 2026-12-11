@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test"
 import {
   chmodSync,
   existsSync,
@@ -8,24 +8,24 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
-const reporter = join(import.meta.dir, "..", "tooling", "test-stall", "reporter.ts");
-const linux = process.platform === "linux";
+const reporter = join(import.meta.dir, "..", "tooling", "test-stall", "reporter.ts")
+const linux = process.platform === "linux"
 /** Hang caps for a run to end or retire; the run itself takes about a second. */
-const SETTLE_MS = 30_000;
+const SETTLE_MS = 30_000
 
-const scratches: string[] = [];
+const scratches: string[] = []
 afterEach(() => {
-  for (const dir of scratches.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+  for (const dir of scratches.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 
 function scratchDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  scratches.push(dir);
-  return dir;
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  scratches.push(dir)
+  return dir
 }
 
 /**
@@ -38,11 +38,11 @@ function start(
   path = process.env.PATH,
   extra: Record<string, string> = {},
 ) {
-  const root = scratchDir("stall-reporter-test-");
-  const temp = join(root, "tmp");
-  mkdirSync(temp);
-  const mark = `${process.pid}-${crypto.randomUUID()}`;
-  const ready = join(root, "ready");
+  const root = scratchDir("stall-reporter-test-")
+  const temp = join(root, "tmp")
+  mkdirSync(temp)
+  const mark = `${process.pid}-${crypto.randomUUID()}`
+  const ready = join(root, "ready")
   const run = Bun.spawn([process.execPath, reporter, `./tooling/fixtures/${fixture}`], {
     env: {
       ...process.env,
@@ -55,13 +55,13 @@ function start(
     },
     stdout: "pipe",
     stderr: "pipe",
-  });
-  let text = "";
+  })
+  let text = ""
   const pump = async (stream: ReadableStream<Uint8Array>) => {
-    const decoder = new TextDecoder();
-    for await (const chunk of stream) text += decoder.decode(chunk, { stream: true });
-  };
-  const drained = Promise.all([pump(run.stdout), pump(run.stderr)]);
+    const decoder = new TextDecoder()
+    for await (const chunk of stream) text += decoder.decode(chunk, { stream: true })
+  }
+  const drained = Promise.all([pump(run.stdout), pump(run.stderr)])
   return {
     run,
     temp,
@@ -70,10 +70,10 @@ function start(
     marked: () => marked(mark),
     printed: (needle: string) => text.includes(needle),
     output: async () => {
-      await drained;
-      return text;
+      await drained
+      return text
     },
-  };
+  }
 }
 
 function marked(mark: string): number[] {
@@ -81,95 +81,95 @@ function marked(mark: string): number[] {
     .filter(
       (entry) => /^\d+$/.test(entry) && environ(entry).includes(`STALL_REPORTER_MARK=${mark}`),
     )
-    .map(Number);
+    .map(Number)
 }
 
 function environ(pid: string): string {
   try {
-    return readFileSync(`/proc/${pid}/environ`, "latin1");
+    return readFileSync(`/proc/${pid}/environ`, "latin1")
   } catch {
-    return "";
+    return ""
   }
 }
 
 async function until(done: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + SETTLE_MS;
+  const deadline = Date.now() + SETTLE_MS
   while (!done()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(50);
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await Bun.sleep(50)
   }
 }
 
 test("a run that blocks forever fails with the file in flight and its threads", async () => {
-  const reported = start("stall-hang.fixture.ts", "1");
-  expect(await reported.run.exited).toBe(1);
-  const output = await reported.output();
-  expect(output).toMatch(/\[test-stall\] no test started or ended for \d+ s\./);
+  const reported = start("stall-hang.fixture.ts", "1")
+  expect(await reported.run.exited).toBe(1)
+  const output = await reported.output()
+  expect(output).toMatch(/\[test-stall\] no test started or ended for \d+ s\./)
   expect(output).toMatch(
     /pid \d+: a test is in flight in tooling\/fixtures\/stall-hang\.fixture\.ts/,
-  );
-  expect(output).toContain("[test-stall] stopping the test run.");
-  if (!linux) return;
-  expect(output).toMatch(/\[test-stall\] threads of pid \d+: \S*bun test /);
-  expect(output).toMatch(/\n {2}\d+ .+ state=\w wchan=/);
-  expect(reported.marked()).toEqual([]);
-  expect(readdirSync(reported.temp)).toEqual([]);
-}, 60_000);
+  )
+  expect(output).toContain("[test-stall] stopping the test run.")
+  if (!linux) return
+  expect(output).toMatch(/\[test-stall\] threads of pid \d+: \S*bun test /)
+  expect(output).toMatch(/\n {2}\d+ .+ state=\w wchan=/)
+  expect(reported.marked()).toEqual([])
+  expect(readdirSync(reported.temp)).toEqual([])
+}, 60_000)
 
 test("a run that passes keeps its exit code and retires the children its tests left", async () => {
-  const reported = start("stall-pass.fixture.ts", "300");
-  expect(await reported.run.exited).toBe(0);
-  const output = await reported.output();
-  expect(output).toContain("1 pass");
-  expect(output).not.toContain("[test-stall]");
-  if (!linux) return;
-  expect(reported.marked()).toEqual([]);
-  expect(readdirSync(reported.temp)).toEqual([]);
-}, 60_000);
+  const reported = start("stall-pass.fixture.ts", "300")
+  expect(await reported.run.exited).toBe(0)
+  const output = await reported.output()
+  expect(output).toContain("1 pass")
+  expect(output).not.toContain("[test-stall]")
+  if (!linux) return
+  expect(reported.marked()).toEqual([])
+  expect(readdirSync(reported.temp)).toEqual([])
+}, 60_000)
 
 test.skipIf(!linux)(
   "each test owns the commands it starts as it would under a plain bun test",
   async () => {
-    const reported = start("stall-owner.fixture.ts", "300");
-    expect(await reported.run.exited).toBe(0);
-    expect(await reported.output()).toContain("1 pass");
-    expect(reported.marked()).toEqual([]);
+    const reported = start("stall-owner.fixture.ts", "300")
+    expect(await reported.run.exited).toBe(0)
+    expect(await reported.output()).toContain("1 pass")
+    expect(reported.marked()).toEqual([])
   },
   60_000,
-);
+)
 
 test.skipIf(!linux)(
   "SIGTERM to the reporter stops the run and retires all of it",
   async () => {
-    const reported = start("stall-hang.fixture.ts", "300");
-    await until(() => existsSync(reported.ready), "the test to block");
-    reported.run.kill("SIGTERM");
-    expect(await reported.run.exited).toBe(143);
-    expect(reported.marked()).toEqual([]);
-    expect(readdirSync(reported.temp)).toEqual([]);
+    const reported = start("stall-hang.fixture.ts", "300")
+    await until(() => existsSync(reported.ready), "the test to block")
+    reported.run.kill("SIGTERM")
+    expect(await reported.run.exited).toBe(143)
+    expect(reported.marked()).toEqual([])
+    expect(readdirSync(reported.temp)).toEqual([])
   },
   60_000,
-);
+)
 
 test.skipIf(!linux)(
   "a reporter killed outright still has its run retired",
   async () => {
-    const reported = start("stall-hang.fixture.ts", "300");
-    await until(() => existsSync(reported.ready), "the test to block");
-    reported.run.kill("SIGKILL");
-    await reported.run.exited;
-    await until(() => reported.marked().length === 0, "the run to retire");
-    await until(() => readdirSync(reported.temp).length === 0, "the scratch to go");
+    const reported = start("stall-hang.fixture.ts", "300")
+    await until(() => existsSync(reported.ready), "the test to block")
+    reported.run.kill("SIGKILL")
+    await reported.run.exited
+    await until(() => reported.marked().length === 0, "the run to retire")
+    await until(() => readdirSync(reported.temp).length === 0, "the scratch to go")
   },
   60_000,
-);
+)
 
 /** A stand-in gdb that never finishes and whose own child inherits its stdout. */
 function hangingGdb(started?: string): string {
-  const tools = scratchDir("stall-tools-");
-  const mark = started ? `: > '${started}'\n` : "";
-  writeFileSync(join(tools, "gdb"), `#!/bin/sh\n${mark}/bin/sleep 600\n`, { mode: 0o755 });
-  return tools;
+  const tools = scratchDir("stall-tools-")
+  const mark = started ? `: > '${started}'\n` : ""
+  writeFileSync(join(tools, "gdb"), `#!/bin/sh\n${mark}/bin/sleep 600\n`, { mode: 0o755 })
+  return tools
 }
 
 test.skipIf(!linux)(
@@ -177,56 +177,56 @@ test.skipIf(!linux)(
   async () => {
     // The stall report must yield to the signal and retire the tool's child, which holds the
     // tool's output pipe open.
-    const started = join(scratchDir("stall-tool-"), "started");
-    const tools = hangingGdb(started);
-    const stubbed = start("stall-hang.fixture.ts", "1", `${tools}:${process.env.PATH}`);
-    await until(() => existsSync(started), "the stack tool to start");
-    stubbed.run.kill("SIGTERM");
-    expect(await stubbed.run.exited).toBe(143);
-    expect(stubbed.marked()).toEqual([]);
-    expect(readdirSync(stubbed.temp)).toEqual([]);
+    const started = join(scratchDir("stall-tool-"), "started")
+    const tools = hangingGdb(started)
+    const stubbed = start("stall-hang.fixture.ts", "1", `${tools}:${process.env.PATH}`)
+    await until(() => existsSync(started), "the stack tool to start")
+    stubbed.run.kill("SIGTERM")
+    expect(await stubbed.run.exited).toBe(143)
+    expect(stubbed.marked()).toEqual([])
+    expect(readdirSync(stubbed.temp)).toEqual([])
   },
   60_000,
-);
+)
 
 test.skipIf(!linux)(
   "a stalled run stops even when no stack tool is installed",
   async () => {
     // An empty PATH: no bun, gdb, sudo or pgrep to find.
-    const reported = start("stall-hang.fixture.ts", "1", scratchDir("no-tools-"));
-    expect(await reported.run.exited).toBe(1);
-    const output = await reported.output();
+    const reported = start("stall-hang.fixture.ts", "1", scratchDir("no-tools-"))
+    expect(await reported.run.exited).toBe(1)
+    const output = await reported.output()
     expect(output).toMatch(
       /pid \d+: a test is in flight in tooling\/fixtures\/stall-hang\.fixture\.ts/,
-    );
-    expect(output).toContain("(gdb could not attach)");
-    expect(output).toContain("[test-stall] stopping the test run.");
-    expect(reported.marked()).toEqual([]);
-    expect(readdirSync(reported.temp)).toEqual([]);
+    )
+    expect(output).toContain("(gdb could not attach)")
+    expect(output).toContain("[test-stall] stopping the test run.")
+    expect(reported.marked()).toEqual([])
+    expect(readdirSync(reported.temp)).toEqual([])
   },
   60_000,
-);
+)
 
 test.skipIf(!linux)(
   "a stall stays a failure when its test finishes while the stacks are collected",
   async () => {
-    const root = scratchDir("stall-release-");
-    const started = join(root, "tool-started");
-    const release = join(root, "release");
-    const tools = hangingGdb(started);
+    const root = scratchDir("stall-release-")
+    const started = join(root, "tool-started")
+    const release = join(root, "release")
+    const tools = hangingGdb(started)
     const reported = start("stall-release.fixture.ts", "1", `${tools}:${process.env.PATH}`, {
       STALL_RELEASE: release,
-    });
-    await until(() => existsSync(started), "the stack tool to start");
+    })
+    await until(() => existsSync(started), "the stack tool to start")
     // The stalled test passes now, while the stack tool still runs.
-    writeFileSync(release, "");
-    expect(await reported.run.exited).toBe(1);
-    expect(await reported.output()).toContain("[test-stall] no test started or ended");
-    expect(reported.marked()).toEqual([]);
-    expect(readdirSync(reported.temp)).toEqual([]);
+    writeFileSync(release, "")
+    expect(await reported.run.exited).toBe(1)
+    expect(await reported.output()).toContain("[test-stall] no test started or ended")
+    expect(reported.marked()).toEqual([])
+    expect(readdirSync(reported.temp)).toEqual([])
   },
   60_000,
-);
+)
 
 for (const [loss, lose] of [
   ["deleted", (marks: string) => rmSync(marks)],
@@ -235,16 +235,16 @@ for (const [loss, lose] of [
   test.skipIf(!linux)(
     `a progress file that is ${loss} stops the run and retires all of it`,
     async () => {
-      const reported = start("stall-hang.fixture.ts", "300");
-      await until(() => existsSync(reported.ready), "the test to block");
+      const reported = start("stall-hang.fixture.ts", "300")
+      await until(() => existsSync(reported.ready), "the test to block")
       const [progress] = readdirSync(reported.temp).filter((name) =>
         name.startsWith("waffle-test-progress-"),
-      );
-      lose(join(reported.temp, progress!, "marks"));
-      expect(await reported.run.exited).toBe(1);
-      expect(await reported.output()).toContain("[test-stall] cannot read the progress marks");
-      expect(reported.marked()).toEqual([]);
-      expect(readdirSync(reported.temp)).toEqual([]);
+      )
+      lose(join(reported.temp, progress!, "marks"))
+      expect(await reported.run.exited).toBe(1)
+      expect(await reported.output()).toContain("[test-stall] cannot read the progress marks")
+      expect(reported.marked()).toEqual([])
+      expect(readdirSync(reported.temp)).toEqual([])
     },
     60_000,
-  );
+  )

@@ -1,9 +1,9 @@
-import assert from "node:assert/strict";
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts";
-import { wafflifyCacheIdentity } from "../../../tools/program-wafflify.ts";
+import assert from "node:assert/strict"
+import { readFileSync, realpathSync } from "node:fs"
+import { resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts"
+import { wafflifyCacheIdentity } from "../../../tools/program-wafflify.ts"
 import {
   effectiveBuildEnv,
   extractProgramsProducerRecipe,
@@ -21,38 +21,38 @@ import {
   type NodeToolchainFingerprint,
   type WasiSdkFingerprint,
   type WasmOptFingerprint,
-} from "../../../tools/staged-cache-primitives.ts";
-import { clearOracleIdentity } from "./build-clear.ts";
-import { familyRecipe, workspaceRoot } from "./build-config.ts";
+} from "../../../tools/staged-cache-primitives.ts"
+import { clearOracleIdentity } from "./build-clear.ts"
+import { familyRecipe, workspaceRoot } from "./build-config.ts"
 
-export { hashDirectoryTree };
-export type CoreutilsExecutableFingerprint = ExecutableFingerprint;
-export type CoreutilsCompilerFingerprint = CompilerFingerprint;
+export { hashDirectoryTree }
+export type CoreutilsExecutableFingerprint = ExecutableFingerprint
+export type CoreutilsCompilerFingerprint = CompilerFingerprint
 
 export interface CoreutilsStagedKeyToolchains {
-  readonly node: NodeToolchainFingerprint;
+  readonly node: NodeToolchainFingerprint
   readonly bun: {
-    readonly version: string;
-    readonly revision: string;
-  };
-  readonly compiler: CompilerFingerprint;
-  readonly cargo: CargoToolchainFingerprint;
-  readonly wasiSdk: WasiSdkFingerprint;
-  readonly wasmOpt: WasmOptFingerprint;
-  readonly clearOracle: unknown;
-  readonly locales: unknown;
+    readonly version: string
+    readonly revision: string
+  }
+  readonly compiler: CompilerFingerprint
+  readonly cargo: CargoToolchainFingerprint
+  readonly wasiSdk: WasiSdkFingerprint
+  readonly wasmOpt: WasmOptFingerprint
+  readonly clearOracle: unknown
+  readonly locales: unknown
 }
 
 export interface CoreutilsStagedKeyOptions {
-  readonly root?: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly workflowText?: string;
-  readonly toolchains?: CoreutilsStagedKeyToolchains;
-  readonly fileHashes?: readonly { readonly path: string; readonly sha256: string }[];
+  readonly root?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly workflowText?: string
+  readonly toolchains?: CoreutilsStagedKeyToolchains
+  readonly fileHashes?: readonly { readonly path: string; readonly sha256: string }[]
 }
 
 const producerStepPattern =
-  /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wafflify-cli|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i;
+  /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wafflify-cli|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i
 
 const requiredProducerAnchors = [
   "setup-tools",
@@ -65,7 +65,7 @@ const requiredProducerAnchors = [
   "build:checksums",
   "build:remaining",
   "staged-cache.ts populate",
-] as const;
+] as const
 
 export const coreutilsStagedTrackedInputPaths = [
   ".cargo",
@@ -110,7 +110,7 @@ export const coreutilsStagedTrackedInputPaths = [
   "packages/coreutils/clear",
   "packages/coreutils/provenance",
   "packages/coreutils/scripts",
-] as const;
+] as const
 
 /** Extracts the workflow-level and `programs` job producer configuration that affects Coreutils outputs. */
 export function extractCoreutilsProducerRecipe(workflowText: string) {
@@ -121,14 +121,11 @@ export function extractCoreutilsProducerRecipe(workflowText: string) {
     stepPattern: producerStepPattern,
     requiredAnchors: requiredProducerAnchors,
     label: "Coreutils",
-  });
+  })
 }
 
-function measureLiveToolchains(
-  root: string,
-  env: NodeJS.ProcessEnv,
-): CoreutilsStagedKeyToolchains {
-  const { compiler, cargo } = measureCargoToolchain(root, env);
+function measureLiveToolchains(root: string, env: NodeJS.ProcessEnv): CoreutilsStagedKeyToolchains {
+  const { compiler, cargo } = measureCargoToolchain(root, env)
   return {
     node: measureNodeToolchain(root, env),
     bun: { version: Bun.version, revision: Bun.revision },
@@ -138,7 +135,7 @@ function measureLiveToolchains(
     wasmOpt: measureWasmOpt(root, env),
     clearOracle: clearOracleIdentity(),
     locales: programLocaleImplementation(),
-  };
+  }
 }
 
 /**
@@ -147,14 +144,14 @@ function measureLiveToolchains(
  * effective build environment, and tracked files.
  */
 export function coreutilsStagedCacheKey(options: CoreutilsStagedKeyOptions = {}): string {
-  const root = realpathSync(resolve(options.root ?? familyRecipe.root));
-  const env = options.env ?? process.env;
-  const runnerOs = requiredEnv(env, "RUNNER_OS");
-  const runnerArch = requiredEnv(env, "RUNNER_ARCH");
-  const imageOs = requiredEnv(env, "ImageOS");
-  const imageVersion = requiredEnv(env, "ImageVersion");
+  const root = realpathSync(resolve(options.root ?? familyRecipe.root))
+  const env = options.env ?? process.env
+  const runnerOs = requiredEnv(env, "RUNNER_OS")
+  const runnerArch = requiredEnv(env, "RUNNER_ARCH")
+  const imageOs = requiredEnv(env, "ImageOS")
+  const imageVersion = requiredEnv(env, "ImageVersion")
   const workflowText =
-    options.workflowText ?? readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+    options.workflowText ?? readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8")
 
   const payload = {
     schema: "waffle-coreutils-staged-key/v2",
@@ -169,14 +166,15 @@ export function coreutilsStagedCacheKey(options: CoreutilsStagedKeyOptions = {})
     toolchains: options.toolchains ?? measureLiveToolchains(root, env),
     wafflify: wafflifyCacheIdentity(),
     effectiveEnv: effectiveBuildEnv(env),
-    files: options.fileHashes ?? hashTrackedInputs(root, coreutilsStagedTrackedInputPaths, "Coreutils"),
-  };
+    files:
+      options.fileHashes ?? hashTrackedInputs(root, coreutilsStagedTrackedInputPaths, "Coreutils"),
+  }
 
-  const digest = sha256(JSON.stringify(payload));
-  return `${runnerOs}-${runnerArch}-${imageOs}-${imageVersion}-coreutils-staged-v2-${digest}`;
+  const digest = sha256(JSON.stringify(payload))
+  return `${runnerOs}-${runnerArch}-${imageOs}-${imageVersion}-coreutils-staged-v2-${digest}`
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  assert.equal(process.argv.length, 2, "Usage: bun packages/coreutils/scripts/staged-cache-key.ts");
-  console.log(coreutilsStagedCacheKey({ root: workspaceRoot }));
+  assert.equal(process.argv.length, 2, "Usage: bun packages/coreutils/scripts/staged-cache-key.ts")
+  console.log(coreutilsStagedCacheKey({ root: workspaceRoot }))
 }

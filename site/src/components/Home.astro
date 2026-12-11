@@ -3,24 +3,24 @@
 // Static HTML; the isometric process-table, subsystem plates, API tabs, and userland filter are
 // driven by typed modules in src/scripts/home/. The primary code example is read directly from
 // docs/getting-started.md at build time so site and documentation never drift.
-import { Code } from "astro:components";
-import gettingStarted from "../../../docs/getting-started.md?raw";
+import { Code } from "astro:components"
+import gettingStarted from "../../../docs/getting-started.md?raw"
 
-const GITHUB = "https://github.com/ShaulLavo/waffle";
-const DOCS = `${GITHUB}/blob/main/docs`;
-const PACKAGES = `${GITHUB}/tree/main/packages`;
-const BASH_WEB = "https://github.com/ShaulLavo/bash-web";
-const BUN_SITE = "https://bun.waffleos.dev/";
-const SPROCKT_SITE = "https://sprockt.dev/";
-const START = `${DOCS}/getting-started.md`;
-const STATUS = `${DOCS}/status.md`;
+const GITHUB = "https://github.com/ShaulLavo/waffle"
+const DOCS = `${GITHUB}/blob/main/docs`
+const PACKAGES = `${GITHUB}/tree/main/packages`
+const BASH_WEB = "https://github.com/ShaulLavo/bash-web"
+const BUN_SITE = "https://bun.waffleos.dev/"
+const SPROCKT_SITE = "https://sprockt.dev/"
+const START = `${DOCS}/getting-started.md`
+const STATUS = `${DOCS}/status.md`
 
 const quickstartSnippet = Array.from(
   gettingStarted.matchAll(/```ts\n([\s\S]*?)\n```/g),
   (match) => match[1] ?? "",
-).find((code) => code.includes("createRuntime("));
+).find((code) => code.includes("createRuntime("))
 if (!quickstartSnippet) {
-  throw new Error("docs/getting-started.md has no TypeScript block calling createRuntime");
+  throw new Error("docs/getting-started.md has no TypeScript block calling createRuntime")
 }
 
 const viteSnippet = `import { defineConfig } from "vite";
@@ -31,7 +31,7 @@ import { waffle } from "@waffle-os/runtime/vite";
 // workers for WebKit compatibility.
 export default defineConfig({
   plugins: [waffle()],
-});`;
+});`
 
 const persistSnippet = `import { createRuntime } from "@waffle-os/runtime";
 
@@ -48,7 +48,7 @@ const watcher = runtime.filesystem.watch("/", {
   recursive: true,
   onBatch: (batch) => console.log(batch),
   onError: (error) => console.log("watch error:", error),
-});`;
+});`
 
 const processesSnippet = `import { createRuntime } from "@waffle-os/runtime";
 import { base } from "@waffle-os/base";
@@ -71,14 +71,14 @@ const proc = runtime.spawn("/usr/bin/rg", ["TODO", "/src"], {
   deadlineMs: 5_000,
 });
 
-const { exit } = await proc.result;`;
+const { exit } = await proc.result;`
 
 const codeTabs = [
   { id: "quickstart", label: "Quickstart", file: "app.ts", code: quickstartSnippet },
   { id: "vite", label: "Vite plugin", file: "vite.config.ts", code: viteSnippet },
   { id: "storage", label: "Storage & watch", file: "workspace.ts", code: persistSnippet },
   { id: "processes", label: "Spawn & signals", file: "search.ts", code: processesSnippet },
-];
+]
 
 // Shiki theme in the page palette: keywords soft ice, strings mint, calls warm butter.
 const codeTheme = {
@@ -111,7 +111,7 @@ const codeTheme = {
       settings: { foreground: "#dcdfea" },
     },
   ],
-};
+}
 
 const comparisonRows = [
   {
@@ -146,7 +146,7 @@ const comparisonRows = [
     speed: "Native browser Wasm speed, zero CPU emulation",
     highlight: true,
   },
-];
+]
 
 const details = [
   {
@@ -177,8 +177,8 @@ const details = [
     title: "Loopback TCP, previews, and relay",
     text: "A lazy Rust wasm32 TCP stack serves 127.0.0.1 inside the tab, a Service Worker preview router connects browser frames to guest servers, and @waffle-os/relay adds opt-in outbound TCP.",
   },
-];
-const detailLetters = ["A", "B", "C", "D"];
+]
+const detailLetters = ["A", "B", "C", "D"]
 
 const userland = [
   {
@@ -333,7 +333,7 @@ const userland = [
     kind: "Ecosystem",
     href: SPROCKT_SITE,
   },
-];
+]
 
 const shippedItems = [
   "Published on npm as @waffle-os/runtime with a Vite plugin and explicit worker entries",
@@ -343,7 +343,7 @@ const shippedItems = [
   "Lazy Rust wasm32 loopback TCP, Service Worker previews, @waffle-os/relay, and WebGPU display bridge",
   "Experimental WASI threads (9/9 passing on desktop Safari and iPhone Simulator Safari), memory groups, and dynamic linking",
   "16 verified packages with automated SPDX license closure and source-first release gates",
-];
+]
 
 const plannedItems = [
   {
@@ -356,7 +356,7 @@ const plannedItems = [
     detail:
       "Optional WebAssembly.Suspending support alongside the universal Atomics.wait worker path. probeRuntimeSupport() on @waffle-os/runtime already probes JSPI availability.",
   },
-];
+]
 ---
 
 <a class="skip" href="#main">
@@ -527,7 +527,9 @@ const plannedItems = [
                 <th scope="row">{row.approach}</th>
                 <td data-label="Kernel">{row.kernel}</td>
                 <td data-label="User space">{row.userland}</td>
-                <td class="compare__num" data-label="Download">{row.download}</td>
+                <td class="compare__num" data-label="Download">
+                  {row.download}
+                </td>
                 <td data-label="Execution cost">{row.speed}</td>
               </tr>
             ))}
@@ -577,7 +579,8 @@ const plannedItems = [
           <p class="sub">
             Enable the Vite plugin for automatic COOP/COEP headers and WebKit-safe single-file
             workers, create one runtime, and run WASI commands with <code>runtime.run()</code>.
-            Non-Vite bundlers import explicit worker entries from <code>@waffle-os/runtime/workers/*</code>.
+            Non-Vite bundlers import explicit worker entries from{" "}
+            <code>@waffle-os/runtime/workers/*</code>.
           </p>
           <div class="api__install" aria-label="Install command">
             <code>bun add @waffle-os/runtime @waffle-os/base</code>
@@ -621,12 +624,7 @@ const plannedItems = [
           <div class="code">
             <div class="code__bar mono">
               <span data-code-file>{codeTabs[0]!.file}</span>
-              <button
-                type="button"
-                class="copy-btn"
-                aria-label="Copy code"
-                data-copy-code
-              >
+              <button type="button" class="copy-btn" aria-label="Copy code" data-copy-code>
                 <span class="copy-btn__idle">Copy</span>
                 <span class="copy-btn__done">Copied</span>
                 <span class="copy-btn__fail">Select code</span>
@@ -704,7 +702,9 @@ const plannedItems = [
             Ecosystem
           </button>
         </div>
-        <span class="mono bom__count" data-bom-count>{userland.length} packages</span>
+        <span class="mono bom__count" data-bom-count>
+          {userland.length} packages
+        </span>
       </div>
 
       <div class="bom" id="bom">
@@ -811,15 +811,15 @@ const plannedItems = [
 </footer>
 
 <script>
-  import { startDetails } from "../scripts/home/details";
-  import { startPartsList } from "../scripts/home/parts";
-  import { startSession } from "../scripts/home/session";
-  import { startTabs, startUserlandFilter } from "../scripts/home/tabs";
+  import { startDetails } from "../scripts/home/details"
+  import { startPartsList } from "../scripts/home/parts"
+  import { startSession } from "../scripts/home/session"
+  import { startTabs, startUserlandFilter } from "../scripts/home/tabs"
 
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  startSession(reduced);
-  startDetails(reduced);
-  startPartsList();
-  startTabs();
-  startUserlandFilter();
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches
+  startSession(reduced)
+  startDetails(reduced)
+  startPartsList()
+  startTabs()
+  startUserlandFilter()
 </script>

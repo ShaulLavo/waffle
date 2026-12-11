@@ -1,1 +1,1 @@
-export const chunkMarker = "consumer-shared-chunk";
+export const chunkMarker = "consumer-shared-chunk"

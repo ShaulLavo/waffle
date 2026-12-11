@@ -1,6 +1,6 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { prepared as findPrepared } from "#prepared/find";
-import { prepared as xargsPrepared } from "#prepared/xargs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { prepared as findPrepared } from "#prepared/find"
+import { prepared as xargsPrepared } from "#prepared/xargs"
 
 export const findutils = defineProgramPackage({
   name: "findutils",
@@ -18,4 +18,4 @@ export const findutils = defineProgramPackage({
       prepared: xargsPrepared,
     },
   ],
-});
+})

@@ -3,110 +3,110 @@
 // The derivation records the tool's receipt, which the runtime's prepared load path checks. See
 // docs/host-abi.md#prepared-programs. This module stays in the repository: the published program
 // tools take the step as `StageProgramOptions.prepare` and never run the native CLI themselves.
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import type { InterruptRewriteProfile } from "../packages/waffle/core/interrupt-profile.ts";
-import type { PreparedReceipt } from "../packages/waffle/interrupt/prepared.ts";
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import type { InterruptRewriteProfile } from "../packages/waffle/core/interrupt-profile.ts"
+import type { PreparedReceipt } from "../packages/waffle/interrupt/prepared.ts"
 import {
   programBytesIdentity,
   type ProgramIdentity,
   type ProgramPreparation,
-} from "./program-derivation.ts";
-import type { ProgramFunctionLayout } from "./program-symbols.ts";
-import { installRuntimeSourceResolution } from "./runtime-source.ts";
+} from "./program-derivation.ts"
+import type { ProgramFunctionLayout } from "./program-symbols.ts"
+import { installRuntimeSourceResolution } from "./runtime-source.ts"
 
-const require = createRequire(import.meta.url);
+const require = createRequire(import.meta.url)
 
 interface RuntimeSource {
-  readonly profiles: typeof import("../packages/waffle/core/interrupt-profile.ts");
-  readonly prepared: typeof import("../packages/waffle/interrupt/prepared.ts");
-  readonly rewriter: typeof import("../packages/waffle/interrupt/rewriter-internal.ts");
-  readonly declarations: typeof import("../packages/waffle/memory/declarations.ts");
+  readonly profiles: typeof import("../packages/waffle/core/interrupt-profile.ts")
+  readonly prepared: typeof import("../packages/waffle/interrupt/prepared.ts")
+  readonly rewriter: typeof import("../packages/waffle/interrupt/rewriter-internal.ts")
+  readonly declarations: typeof import("../packages/waffle/memory/declarations.ts")
 }
 
-let loaded: RuntimeSource | undefined;
+let loaded: RuntimeSource | undefined
 
 /** The runtime's own receipt parser, revisions and profile inference, loaded on first use: the
  * family builds run under Node, which loads runtime source only once the resolution is in place. */
 function runtime(): RuntimeSource {
-  if (loaded) return loaded;
-  installRuntimeSourceResolution();
+  if (loaded) return loaded
+  installRuntimeSourceResolution()
   loaded = {
     profiles: require("../packages/waffle/core/interrupt-profile.ts"),
     prepared: require("../packages/waffle/interrupt/prepared.ts"),
     rewriter: require("../packages/waffle/interrupt/rewriter-internal.ts"),
     declarations: require("../packages/waffle/memory/declarations.ts"),
-  };
-  return loaded;
+  }
+  return loaded
 }
 
 /** The derivation operation that records a `wafflify process` run. */
-export const wafflifyProcessOperation = "wafflify-process";
+export const wafflifyProcessOperation = "wafflify-process"
 
 /** The generated module beside each prepared program, which its package index imports. */
-export const preparedModuleSuffix = "-prepared.ts";
+export const preparedModuleSuffix = "-prepared.ts"
 
 /** What `wafflify process` did to one program, as the derivation records it. */
 export interface WafflifyProcessOperation {
-  readonly operation: typeof wafflifyProcessOperation;
-  readonly revision: number;
-  readonly interruptRevision: number;
-  readonly input: ProgramIdentity;
-  readonly output: ProgramIdentity;
-  readonly receipt: PreparedReceipt;
+  readonly operation: typeof wafflifyProcessOperation
+  readonly revision: number
+  readonly interruptRevision: number
+  readonly input: ProgramIdentity
+  readonly output: ProgramIdentity
+  readonly receipt: PreparedReceipt
 }
 
 /** A prebuilt CLI to use instead of building one, as CI passes it. */
-const executableVariable = "WAFFLIFY_EXECUTABLE";
-const crates = fileURLToPath(new URL("../crates/", import.meta.url));
-let built: string | undefined;
+const executableVariable = "WAFFLIFY_EXECUTABLE"
+const crates = fileURLToPath(new URL("../crates/", import.meta.url))
+let built: string | undefined
 
 /** The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
  * process (Cargo makes a rebuild with no changes a no-op). */
 export function wafflifyExecutable(): string {
-  const configured = process.env[executableVariable];
-  if (configured) return configured;
-  if (built) return built;
+  const configured = process.env[executableVariable]
+  if (configured) return configured
+  if (built) return built
   execFileSync("cargo", ["build", "--release", "--locked", "--quiet", "-p", "wafflify-cli"], {
     cwd: crates,
     stdio: ["ignore", "inherit", "inherit"],
-  });
-  built = resolve(crates, "target/release/wafflify");
-  return built;
+  })
+  built = resolve(crates, "target/release/wafflify")
+  return built
 }
 
 /** The interrupt profile the runtime's loader infers for the program's bytes. */
 function programProfile(bytes: Uint8Array, prepared: boolean): InterruptRewriteProfile {
-  const { declarations, profiles } = runtime();
+  const { declarations, profiles } = runtime()
   return declarations.inspectThreadSource(bytes, { prepared })
     ? profiles.InterruptProfile.Supervised
-    : profiles.InterruptProfile.Ordinary;
+    : profiles.InterruptProfile.Ordinary
 }
 
 /** Processes stripped program bytes with the production options under the inferred profile. */
 function processProgram(stripped: Uint8Array): {
-  readonly bytes: Uint8Array;
-  readonly operation: WafflifyProcessOperation;
+  readonly bytes: Uint8Array
+  readonly operation: WafflifyProcessOperation
 } {
-  const scratch = mkdtempSync(resolve(tmpdir(), "wafflify-process-"));
+  const scratch = mkdtempSync(resolve(tmpdir(), "wafflify-process-"))
   try {
-    const input = resolve(scratch, "input.wasm");
-    const output = resolve(scratch, "output.wasm");
-    const receiptPath = resolve(scratch, "receipt.json");
-    writeFileSync(input, stripped);
-    const profile = programProfile(stripped, false);
+    const input = resolve(scratch, "input.wasm")
+    const output = resolve(scratch, "output.wasm")
+    const receiptPath = resolve(scratch, "receipt.json")
+    writeFileSync(input, stripped)
+    const profile = programProfile(stripped, false)
     execFileSync(
       wafflifyExecutable(),
       ["process", input, "-o", output, "--json", "--receipt", receiptPath, "--profile", profile],
       { stdio: ["ignore", "ignore", "inherit"] },
-    );
-    const bytes = new Uint8Array(readFileSync(output));
-    const { prepared, rewriter } = runtime();
+    )
+    const bytes = new Uint8Array(readFileSync(output))
+    const { prepared, rewriter } = runtime()
     return {
       bytes,
       operation: {
@@ -117,9 +117,9 @@ function processProgram(stripped: Uint8Array): {
         output: programBytesIdentity(bytes),
         receipt: prepared.parsePreparedReceipt(JSON.parse(readFileSync(receiptPath, "utf8"))),
       },
-    };
+    }
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true })
   }
 }
 
@@ -130,38 +130,42 @@ function validateWafflifyProcess(
   operation: Record<string, unknown>,
   finalBytes: Uint8Array,
 ): ProgramFunctionLayout {
-  const { prepared, rewriter } = runtime();
+  const { prepared, rewriter } = runtime()
   assert.equal(
     operation.revision,
     prepared.WAFFLIFY_REVISION,
     `Program was prepared by wafflify revision ${String(operation.revision)}; this tree prepares revision ${prepared.WAFFLIFY_REVISION}. Rebuild the program.`,
-  );
+  )
   assert.equal(
     operation.interruptRevision,
     rewriter.INTERRUPT_REWRITER_REVISION,
     "Program was prepared under another interrupt rewriter revision",
-  );
-  const receipt = prepared.parsePreparedReceipt(operation.receipt);
-  assert.deepEqual(receipt.source, operation.input, "Prepared receipt source differs from its input");
-  assert.deepEqual(receipt.output, operation.output, "Prepared receipt output differs");
+  )
+  const receipt = prepared.parsePreparedReceipt(operation.receipt)
+  assert.deepEqual(
+    receipt.source,
+    operation.input,
+    "Prepared receipt source differs from its input",
+  )
+  assert.deepEqual(receipt.output, operation.output, "Prepared receipt output differs")
   assert.equal(
     receipt.profile,
     programProfile(finalBytes, true),
     "Prepared receipt profile differs from the bytes",
-  );
-  return definitionLayout(receipt);
+  )
+  return definitionLayout(receipt)
 }
 
 /** The stripped program's imported function count and definitions, from the function map, which
  * names every definition: its sources are exactly the definitions' indices. */
 function definitionLayout(receipt: PreparedReceipt): ProgramFunctionLayout {
-  const sources = new Set<number>();
+  const sources = new Set<number>()
   for (const [, source, count] of receipt.functions)
-    for (let offset = 0; offset < count; offset++) sources.add(source + offset);
-  if (!sources.size) return { importedFunctions: 0, definitions: 0 };
-  const first = Math.min(...sources);
-  assert.equal(Math.max(...sources) - first + 1, sources.size, "The function map has a gap");
-  return { importedFunctions: first, definitions: sources.size };
+    for (let offset = 0; offset < count; offset++) sources.add(source + offset)
+  if (!sources.size) return { importedFunctions: 0, definitions: 0 }
+  const first = Math.min(...sources)
+  assert.equal(Math.max(...sources) - first + 1, sources.size, "The function map has a gap")
+  return { importedFunctions: first, definitions: sources.size }
 }
 
 /** The generated module a package's index imports for one program's receipt. */
@@ -172,17 +176,20 @@ export function preparedReference(base: string, receipt: PreparedReceipt): strin
     "",
     `export const prepared = ${JSON.stringify(receipt, null, 2)} as const satisfies PreparedReceipt;`,
     "",
-  ].join("\n");
+  ].join("\n")
 }
 
 /** What staged-program cache keys record about preparation: the tool revision and the interrupt
  * rewriter revision it embeds, not the CLI binary's hash. */
-export function wafflifyCacheIdentity(): { readonly revision: number; readonly interruptRevision: number } {
-  const { prepared, rewriter } = runtime();
+export function wafflifyCacheIdentity(): {
+  readonly revision: number
+  readonly interruptRevision: number
+} {
+  const { prepared, rewriter } = runtime()
   return {
     revision: prepared.WAFFLIFY_REVISION,
     interruptRevision: rewriter.INTERRUPT_REWRITER_REVISION,
-  };
+  }
 }
 
 /** The step every first-party program build passes to `stageProgram`, and every first-party
@@ -195,20 +202,20 @@ export const wafflifyPreparation: ProgramPreparation<WafflifyProcessOperation> =
     suffix: preparedModuleSuffix,
     render: (base, operation) => preparedReference(base, operation.receipt),
   },
-};
+}
 
 function record(value: unknown): Record<string, unknown> {
-  assert.ok(value !== null && typeof value === "object" && !Array.isArray(value));
-  return value as Record<string, unknown>;
+  assert.ok(value !== null && typeof value === "object" && !Array.isArray(value))
+  return value as Record<string, unknown>
 }
 
 /** The prepared receipt a first-party derivation records. */
 export function preparedReceiptOf(derivation: unknown): PreparedReceipt {
-  const operations = record(derivation).operations;
-  assert.ok(Array.isArray(operations), "Expected a program derivation");
-  const step = record(operations.at(-1));
-  assert.equal(step.operation, wafflifyProcessOperation, "Expected a prepared program derivation");
-  return runtime().prepared.parsePreparedReceipt(step.receipt);
+  const operations = record(derivation).operations
+  assert.ok(Array.isArray(operations), "Expected a program derivation")
+  const step = record(operations.at(-1))
+  assert.equal(step.operation, wafflifyProcessOperation, "Expected a prepared program derivation")
+  return runtime().prepared.parsePreparedReceipt(step.receipt)
 }
 
 /**
@@ -222,17 +229,17 @@ export function assertPreparedRevisions(root: string, source: string): void {
     (path) =>
       path.endsWith("-program.json") &&
       existsSync(resolve(root, path.replace(/-program\.json$/, ".wasm"))),
-  );
-  const loads = runtime().prepared.WAFFLIFY_REVISION;
+  )
+  const loads = runtime().prepared.WAFFLIFY_REVISION
   for (const path of derivations) {
-    const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations;
-    const step = Array.isArray(operations) ? record(operations.at(-1)) : {};
+    const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations
+    const step = Array.isArray(operations) ? record(operations.at(-1)) : {}
     // Read before parsing: the parser refuses another revision without naming the package.
-    const revision = step.operation === wafflifyProcessOperation ? record(step.receipt).revision : 0;
+    const revision = step.operation === wafflifyProcessOperation ? record(step.receipt).revision : 0
     assert.equal(
       revision,
       loads,
       `${source}: ${path} was prepared by wafflify revision ${String(revision || "none")}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
-    );
+    )
   }
 }

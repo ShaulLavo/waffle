@@ -1,5 +1,5 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { prepared as sedPrepared } from "#prepared/sed";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { prepared as sedPrepared } from "#prepared/sed"
 
 export const sed = defineProgramPackage({
   name: "sed",
@@ -11,4 +11,4 @@ export const sed = defineProgramPackage({
       prepared: sedPrepared,
     },
   ],
-});
+})

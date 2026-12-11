@@ -1,8 +1,8 @@
-import { inspectThreadFixture } from "./threads-fixture-inspect.ts";
+import { inspectThreadFixture } from "./threads-fixture-inspect.ts"
 
 export function inspectCThreadFixture(bytes: Uint8Array<ArrayBuffer>) {
-  const inspected = inspectThreadFixture(bytes);
-  const memory = inspected.imports.find((entry) => entry.kind === "memory");
+  const inspected = inspectThreadFixture(bytes)
+  const memory = inspected.imports.find((entry) => entry.kind === "memory")
   return {
     imports: inspected.imports,
     exports: inspected.exports,
@@ -19,5 +19,5 @@ export function inspectCThreadFixture(bytes: Uint8Array<ArrayBuffer>) {
     ),
     fixed32MiBImportCompatible:
       memory !== undefined && memory.minimum <= 512 && memory.maximum >= 512 && memory.shared,
-  };
+  }
 }

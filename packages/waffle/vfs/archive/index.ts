@@ -1,4 +1,4 @@
-export { exportWorkspaceArchive } from "./export.js";
+export { exportWorkspaceArchive } from "./export.js"
 export {
   ARCHIVE_FORMAT_V1,
   ARCHIVE_MAGIC,
@@ -16,6 +16,6 @@ export {
   encodeManifestFrame,
   resolveArchiveLimits,
   type ArchiveErrorCode,
-} from "./format.js";
-export { importWorkspaceArchive } from "./import.js";
-export { DriverFileSpillBacking, MemoryPageSpillBacking } from "./paged-map.js";
+} from "./format.js"
+export { importWorkspaceArchive } from "./import.js"
+export { DriverFileSpillBacking, MemoryPageSpillBacking } from "./paged-map.js"

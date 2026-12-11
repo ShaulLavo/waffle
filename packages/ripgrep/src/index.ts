@@ -1,5 +1,5 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { prepared as rgPrepared } from "#prepared/rg";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { prepared as rgPrepared } from "#prepared/rg"
 
 export const ripgrep = defineProgramPackage({
   name: "ripgrep",
@@ -11,4 +11,4 @@ export const ripgrep = defineProgramPackage({
       prepared: rgPrepared,
     },
   ],
-});
+})

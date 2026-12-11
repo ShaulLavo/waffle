@@ -1,14 +1,14 @@
-import { allocateSharedControl } from "../../memory/control.js";
+import { allocateSharedControl } from "../../memory/control.js"
 import {
   Int32ArrayConstructor,
   typedArrayBuffer,
   typedArrayByteOffset,
-} from "../../proc/intrinsics.js";
+} from "../../proc/intrinsics.js"
 import {
   atomicsWaitAsync,
   hasAtomicsWaitAsync,
   type WaitAsyncResult,
-} from "../../proc/intrinsics/host.js";
+} from "../../proc/intrinsics/host.js"
 // A single-producer, single-consumer byte ring in a SharedArrayBuffer.
 // Producer: the helper (async; it waits for space without blocking its thread).
 // Consumer: the bun worker (sync; it drains on every host call and sleeps in `poll` with Atomics.wait).
@@ -20,20 +20,20 @@ import {
 //   SPACE  bumped by the consumer after draining; the producer waits on it when the ring is full
 // Record: [handle i32][kind i32][len i32][payload, padded to 4 bytes]. Records may wrap around the end.
 
-import { MAX_RECORD } from "./protocol.js";
+import { MAX_RECORD } from "./protocol.js"
 
-const GEN = 0;
-const WRITE = 1;
-const READ = 2;
-const SPACE = 3;
-const HEADER_BYTES = 32;
-const HEADER_WORDS = HEADER_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT;
-const RECORD_HEADER = 12;
+const GEN = 0
+const WRITE = 1
+const READ = 2
+const SPACE = 3
+const HEADER_BYTES = 32
+const HEADER_WORDS = HEADER_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
+const RECORD_HEADER = 12
 /** Must be a power of two and comfortably larger than MAX_RECORD. */
-export const CAPACITY = 1 << 20;
+export const CAPACITY = 1 << 20
 
 export function createRing(): SharedArrayBuffer {
-  return allocateSharedControl(HEADER_BYTES + CAPACITY);
+  return allocateSharedControl(HEADER_BYTES + CAPACITY)
 }
 
 type WaitAsync = (
@@ -41,34 +41,34 @@ type WaitAsync = (
   index: number,
   value: number,
   timeout?: number,
-) => WaitAsyncResult;
+) => WaitAsyncResult
 
-const defaultWaitAsync: WaitAsync | null = hasAtomicsWaitAsync ? atomicsWaitAsync : null;
+const defaultWaitAsync: WaitAsync | null = hasAtomicsWaitAsync ? atomicsWaitAsync : null
 
-const align4 = (n: number) => (n + 3) & ~3;
+const align4 = (n: number) => (n + 3) & ~3
 
 class RingBase {
-  protected cells: Int32Array;
-  protected data: Uint8Array;
-  protected readonly waitAsyncImpl: WaitAsync | null;
+  protected cells: Int32Array
+  protected data: Uint8Array
+  protected readonly waitAsyncImpl: WaitAsync | null
 
   constructor(sab: SharedArrayBuffer, waitAsyncImpl: WaitAsync | null = defaultWaitAsync) {
-    this.cells = new Int32Array(sab, 0, HEADER_WORDS);
-    this.data = new Uint8Array(sab, HEADER_BYTES, CAPACITY);
-    this.waitAsyncImpl = waitAsyncImpl;
+    this.cells = new Int32Array(sab, 0, HEADER_WORDS)
+    this.data = new Uint8Array(sab, HEADER_BYTES, CAPACITY)
+    this.waitAsyncImpl = waitAsyncImpl
   }
 
   protected used(): number {
-    return (Atomics.load(this.cells, WRITE) - Atomics.load(this.cells, READ)) >>> 0;
+    return (Atomics.load(this.cells, WRITE) - Atomics.load(this.cells, READ)) >>> 0
   }
 }
 
 export class RingWriter extends RingBase {
-  private header = new Uint8Array(RECORD_HEADER);
-  private headerView = new DataView(this.header.buffer);
+  private header = new Uint8Array(RECORD_HEADER)
+  private headerView = new DataView(this.header.buffer)
 
-  private queue: Promise<void> = Promise.resolve();
-  private disposed = false;
+  private queue: Promise<void> = Promise.resolve()
+  private disposed = false
 
   /**
    * Appends one record, waiting while the ring is full. Records land in call order (writes are
@@ -82,16 +82,16 @@ export class RingWriter extends RingBase {
     dropped?: () => boolean,
   ): Promise<void> {
     if (payload.length > MAX_RECORD)
-      return Promise.reject(new RangeError(`ring record too large: ${payload.length}`));
-    this.queue = this.queue.then(() => this.append(handle, kind, payload, dropped));
-    return this.queue;
+      return Promise.reject(new RangeError(`ring record too large: ${payload.length}`))
+    this.queue = this.queue.then(() => this.append(handle, kind, payload, dropped))
+    return this.queue
   }
 
   /** The consumer stopped: release blocked producers and discard queued records. */
   dispose(): void {
-    this.disposed = true;
-    Atomics.add(this.cells, SPACE, 1);
-    Atomics.notify(this.cells, SPACE);
+    this.disposed = true
+    Atomics.add(this.cells, SPACE, 1)
+    Atomics.notify(this.cells, SPACE)
   }
 
   private async append(
@@ -100,54 +100,54 @@ export class RingWriter extends RingBase {
     payload: Uint8Array,
     dropped?: () => boolean,
   ): Promise<void> {
-    const size = align4(RECORD_HEADER + payload.length);
-    const skip = () => this.disposed || dropped?.() === true;
-    while (!skip() && CAPACITY - this.used() < size) await this.waitForSpace(size);
-    if (skip()) return;
-    this.headerView.setInt32(0, handle, true);
-    this.headerView.setInt32(4, kind, true);
-    this.headerView.setInt32(8, payload.length, true);
-    const at = Atomics.load(this.cells, WRITE) >>> 0;
-    this.copyIn(at, this.header);
-    this.copyIn(at + RECORD_HEADER, payload);
+    const size = align4(RECORD_HEADER + payload.length)
+    const skip = () => this.disposed || dropped?.() === true
+    while (!skip() && CAPACITY - this.used() < size) await this.waitForSpace(size)
+    if (skip()) return
+    this.headerView.setInt32(0, handle, true)
+    this.headerView.setInt32(4, kind, true)
+    this.headerView.setInt32(8, payload.length, true)
+    const at = Atomics.load(this.cells, WRITE) >>> 0
+    this.copyIn(at, this.header)
+    this.copyIn(at + RECORD_HEADER, payload)
     // The Atomics store publishes the plain byte writes above to the consumer.
-    Atomics.store(this.cells, WRITE, (at + size) | 0);
-    Atomics.add(this.cells, GEN, 1);
-    Atomics.notify(this.cells, GEN);
+    Atomics.store(this.cells, WRITE, (at + size) | 0)
+    Atomics.add(this.cells, GEN, 1)
+    Atomics.notify(this.cells, GEN)
   }
 
   private copyIn(at: number, bytes: Uint8Array): void {
-    const start = at & (CAPACITY - 1);
-    const first = Math.min(bytes.length, CAPACITY - start);
-    this.data.set(bytes.subarray(0, first), start);
-    if (first < bytes.length) this.data.set(bytes.subarray(first), 0);
+    const start = at & (CAPACITY - 1)
+    const first = Math.min(bytes.length, CAPACITY - start)
+    this.data.set(bytes.subarray(0, first), start)
+    if (first < bytes.length) this.data.set(bytes.subarray(first), 0)
   }
 
   private async waitForSpace(size: number): Promise<void> {
-    const seen = Atomics.load(this.cells, SPACE);
-    if (CAPACITY - this.used() >= size) return;
+    const seen = Atomics.load(this.cells, SPACE)
+    if (CAPACITY - this.used() >= size) return
     // Atomics.waitAsync is missing in some engines; a short timer works everywhere.
     if (this.waitAsyncImpl) {
-      const result = this.waitAsyncImpl(this.cells, SPACE, seen, 100);
-      if (result.async) await result.value;
-      return;
+      const result = this.waitAsyncImpl(this.cells, SPACE, seen, 100)
+      if (result.async) await result.value
+      return
     }
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    await new Promise((resolve) => setTimeout(resolve, 2))
   }
 }
 
 export interface RingRecord {
-  handle: number;
-  kind: number;
-  payload: Uint8Array;
+  handle: number
+  kind: number
+  payload: Uint8Array
 }
 
 export class RingReader extends RingBase {
-  private view: DataView;
+  private view: DataView
 
   constructor(sab: SharedArrayBuffer, waitAsyncImpl: WaitAsync | null = defaultWaitAsync) {
-    super(sab, waitAsyncImpl);
-    this.view = new DataView(sab, HEADER_BYTES, CAPACITY);
+    super(sab, waitAsyncImpl)
+    this.view = new DataView(sab, HEADER_BYTES, CAPACITY)
   }
 
   /** The shared word that changes when the helper publishes a ring record. */
@@ -156,63 +156,63 @@ export class RingReader extends RingBase {
       typedArrayBuffer(this.cells),
       typedArrayByteOffset(this.cells),
       1,
-    );
+    )
   }
 
   /** The generation counter: changes whenever a record is written. */
   generation(): number {
-    return Atomics.load(this.cells, GEN);
+    return Atomics.load(this.cells, GEN)
   }
 
   /** Sleeps until the generation differs from `seen` or `timeoutMs` passes (negative: forever). */
   wait(seen: number, timeoutMs: number): "ok" | "not-equal" | "timed-out" {
-    return Atomics.wait(this.cells, GEN, seen, timeoutMs < 0 ? Infinity : timeoutMs);
+    return Atomics.wait(this.cells, GEN, seen, timeoutMs < 0 ? Infinity : timeoutMs)
   }
 
   /** Release a host's ring watcher when it is disposed. */
   wake(): void {
-    Atomics.add(this.cells, GEN, 1);
-    Atomics.notify(this.cells, GEN);
+    Atomics.add(this.cells, GEN, 1)
+    Atomics.notify(this.cells, GEN)
   }
 
   /** Resolves once the generation differs from `seen`; null where Atomics.waitAsync is missing. */
   waitAsync(seen: number): Promise<unknown> | null {
-    if (!this.waitAsyncImpl) return null;
-    const result = this.waitAsyncImpl(this.cells, GEN, seen, Infinity);
-    return result.async ? result.value : Promise.resolve(result.value);
+    if (!this.waitAsyncImpl) return null
+    const result = this.waitAsyncImpl(this.cells, GEN, seen, Infinity)
+    return result.async ? result.value : Promise.resolve(result.value)
   }
 
   /** Takes every complete record out of the ring. Payloads are copies the caller owns. */
   drain(): RingRecord[] {
-    const records: RingRecord[] = [];
-    let at = Atomics.load(this.cells, READ) >>> 0;
-    const end = Atomics.load(this.cells, WRITE) >>> 0;
+    const records: RingRecord[] = []
+    let at = Atomics.load(this.cells, READ) >>> 0
+    const end = Atomics.load(this.cells, WRITE) >>> 0
     while (at !== end) {
-      const handle = this.int32(at);
-      const kind = this.int32(at + 4);
-      const len = this.int32(at + 8);
-      records.push({ handle, kind, payload: this.copyOut(at + RECORD_HEADER, len) });
-      at = (at + align4(RECORD_HEADER + len)) >>> 0;
+      const handle = this.int32(at)
+      const kind = this.int32(at + 4)
+      const len = this.int32(at + 8)
+      records.push({ handle, kind, payload: this.copyOut(at + RECORD_HEADER, len) })
+      at = (at + align4(RECORD_HEADER + len)) >>> 0
     }
-    if (records.length === 0) return records;
-    Atomics.store(this.cells, READ, at | 0);
-    Atomics.add(this.cells, SPACE, 1);
-    Atomics.notify(this.cells, SPACE);
-    return records;
+    if (records.length === 0) return records
+    Atomics.store(this.cells, READ, at | 0)
+    Atomics.add(this.cells, SPACE, 1)
+    Atomics.notify(this.cells, SPACE)
+    return records
   }
 
   private int32(at: number): number {
-    const pos = at & (CAPACITY - 1);
+    const pos = at & (CAPACITY - 1)
     // Record headers are 4-byte aligned, so an i32 never straddles the wrap point.
-    return this.view.getInt32(pos, true);
+    return this.view.getInt32(pos, true)
   }
 
   private copyOut(at: number, len: number): Uint8Array {
-    const out = new Uint8Array(len);
-    const start = at & (CAPACITY - 1);
-    const first = Math.min(len, CAPACITY - start);
-    out.set(this.data.subarray(start, start + first));
-    if (first < len) out.set(this.data.subarray(0, len - first), first);
-    return out;
+    const out = new Uint8Array(len)
+    const start = at & (CAPACITY - 1)
+    const first = Math.min(len, CAPACITY - start)
+    out.set(this.data.subarray(start, start + first))
+    if (first < len) out.set(this.data.subarray(0, len - first), first)
+    return out
   }
 }

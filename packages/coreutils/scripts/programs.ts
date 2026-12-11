@@ -8,13 +8,13 @@ export const checksumNames = [
   "sha384sum",
   "sha512sum",
   "sum",
-] as const;
+] as const
 
-export type ChecksumName = (typeof checksumNames)[number];
+export type ChecksumName = (typeof checksumNames)[number]
 
-export const utilityNames = ["cat", "mkdir", "seq", "tail", "head"] as const;
+export const utilityNames = ["cat", "mkdir", "seq", "tail", "head"] as const
 
-export type UtilityName = (typeof utilityNames)[number];
+export type UtilityName = (typeof utilityNames)[number]
 
 export const coreutilsNames = [
   "env",
@@ -39,17 +39,17 @@ export const coreutilsNames = [
   "echo",
   "date",
   ...checksumNames,
-] as const;
+] as const
 
-const separatelyBuilt: readonly string[] = ["clear", "cut", "tr", "wc", "echo", "date"];
+const separatelyBuilt: readonly string[] = ["clear", "cut", "tr", "wc", "echo", "date"]
 
 export const coreutilsPackageNames = coreutilsNames.filter(
   (name) => !separatelyBuilt.concat(checksumNames, utilityNames).includes(name),
-);
+)
 
 /** Programs that publish an optional function-name sidecar for trap diagnostics. */
-export const symbolPrograms: ReadonlySet<string> = new Set(["echo"]);
+export const symbolPrograms: ReadonlySet<string> = new Set(["echo"])
 
 export function verificationOptions(_name?: string) {
-  return { commandCwd: "shared" as const };
+  return { commandCwd: "shared" as const }
 }

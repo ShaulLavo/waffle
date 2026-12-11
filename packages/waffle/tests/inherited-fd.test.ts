@@ -1,17 +1,17 @@
-import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js";
-import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { expect, test } from "bun:test";
+import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js"
+import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js"
+import { expect, test } from "bun:test"
 import {
   bootstrap,
   type RuntimeWorkerMessage,
   type RuntimeWorkerRequest,
-} from "../browser/worker.js";
-import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
-import { DescriptorTable } from "../core/descriptors.js";
-import { createWorkerProcessTransport } from "../proc/worker-client.js";
+} from "../browser/worker.js"
+import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js"
+import { DescriptorTable } from "../core/descriptors.js"
+import { createWorkerProcessTransport } from "../proc/worker-client.js"
 
-const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes);
-const name = (value: string) => [value.length].concat(Array.from(new TextEncoder().encode(value)));
+const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes)
+const name = (value: string) => [value.length].concat(Array.from(new TextEncoder().encode(value)))
 const inheritedFdModule = new WebAssembly.Module(
   new Uint8Array(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(
@@ -23,14 +23,14 @@ const inheritedFdModule = new WebAssembly.Module(
       section(10, [1, 7, 0, 0x41, 0, 0x10, 0, 0x1a, 0x0b]),
     ),
   ),
-);
+)
 
 test("runtime_proc.inherited_fd snapshots root stdio and excludes the preopen", async () => {
-  const connection = createFilesystemConnection();
-  const transport = createWorkerProcessTransport();
-  const descriptors = new DescriptorTable();
-  let snapshot: number[] = [];
-  const messages: RuntimeWorkerMessage[] = [];
+  const connection = createFilesystemConnection()
+  const transport = createWorkerProcessTransport()
+  const descriptors = new DescriptorTable()
+  let snapshot: number[] = []
+  const messages: RuntimeWorkerMessage[] = []
   const request: RuntimeWorkerRequest = {
     controlGrant: { kind: "unbounded" },
     module: inheritedFdModule,
@@ -38,42 +38,42 @@ test("runtime_proc.inherited_fd snapshots root stdio and excludes the preopen", 
     env: {},
     filesystem: connection.client,
     runtimeProcess: standaloneRuntimeProcess(transport),
-  };
+  }
   try {
     await bootstrap(
       request,
       {
         setup({ fs }) {
-          detachKernelDescriptors(fs);
-          fs.preopen = () => 1;
-          fs.retain = (handle) => handle;
-          fs.release = () => {};
+          detachKernelDescriptors(fs)
+          fs.preopen = () => 1
+          fs.retain = (handle) => handle
+          fs.release = () => {}
         },
         instantiated({ wasi }) {
-          const imported = wasi.imports(inheritedFdModule).runtime_proc?.inherited_fd;
-          if (typeof imported !== "function") throw new Error("missing inherited_fd import");
-          snapshot = [imported(0), imported(1), imported(2), imported(3)];
-          wasi.descriptors.close(1);
-          expect(imported(1)).toBe(1);
+          const imported = wasi.imports(inheritedFdModule).runtime_proc?.inherited_fd
+          if (typeof imported !== "function") throw new Error("missing inherited_fd import")
+          snapshot = [imported(0), imported(1), imported(2), imported(3)]
+          wasi.descriptors.close(1)
+          expect(imported(1)).toBe(1)
         },
         run() {
-          return 0;
+          return 0
         },
       },
       {
         crossOriginIsolated: true,
         postMessage(message) {
-          messages.push(message);
+          messages.push(message)
         },
       },
-    );
-    expect(snapshot).toEqual([0, 1, 2, -44]);
+    )
+    expect(snapshot).toEqual([0, 1, 2, -44])
     expect(
       messages.some((message) => message.type === "runtime-proc" && message.operation === "exit"),
-    ).toBe(true);
+    ).toBe(true)
   } finally {
-    descriptors.dispose();
-    connection.client.port.close();
-    connection.server.port.close();
+    descriptors.dispose()
+    connection.client.port.close()
+    connection.server.port.close()
   }
-});
+})

@@ -1,6 +1,6 @@
-import { programCOptimizationFlags } from "../../../tools/program-optimize.ts";
-import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { programCOptimizationFlags } from "../../../tools/program-optimize.ts"
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
 import {
   copyFileSync,
   cpSync,
@@ -11,12 +11,12 @@ import {
   readdirSync,
   rmSync,
   writeFileSync,
-} from "node:fs";
-import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { build, type BuildOptions } from "esbuild";
-import { gzipSync } from "node:zlib";
-import { auditWaffleSource } from "./waffle-source.ts";
+} from "node:fs"
+import { dirname, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import { build, type BuildOptions } from "esbuild"
+import { gzipSync } from "node:zlib"
+import { auditWaffleSource } from "./waffle-source.ts"
 import {
   preparePythonSource,
   pythonNotices,
@@ -25,7 +25,7 @@ import {
   sha256,
   type PythonPayloadFile,
   type PythonPayloadManifest,
-} from "./python-source.ts";
+} from "./python-source.ts"
 import {
   hasSysrootOutputs,
   stageProgram,
@@ -34,44 +34,44 @@ import {
   wasiSysrootCommand,
   type WasiBuildRecipe,
   type WasiGuestVerification,
-} from "../../../tools/program-build-tools.ts";
-import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
-import { wasiLibcNotices } from "../../../tools/program-notices.ts";
-import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";
+} from "../../../tools/program-build-tools.ts"
+import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts"
+import { wasiLibcNotices } from "../../../tools/program-notices.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
-const root = resolve(import.meta.dirname, "..");
-export const repositoryRoot = resolve(root, "../..");
-export const familyTargetRoot = resolve(root, ".build/python");
-const waffleSourceRoot = resolve(repositoryRoot, "packages/waffle");
-export const pythonStartupRouteId = "python-cpython-c" as const;
-export const commandHarness = resolve(repositoryRoot, "tools/program-wasi-command.ts");
-export const nodeWorkerHost = resolve(root, "test/node-worker-host.ts");
+const root = resolve(import.meta.dirname, "..")
+export const repositoryRoot = resolve(root, "../..")
+export const familyTargetRoot = resolve(root, ".build/python")
+const waffleSourceRoot = resolve(repositoryRoot, "packages/waffle")
+export const pythonStartupRouteId = "python-cpython-c" as const
+export const commandHarness = resolve(repositoryRoot, "tools/program-wasi-command.ts")
+export const nodeWorkerHost = resolve(root, "test/node-worker-host.ts")
 export const familyRecipe: WasiBuildRecipe = {
   root: repositoryRoot,
   waffle: waffleSourceRoot,
-};
-const buildPrefix = "cross-build/wasm32-wasip1";
+}
+const buildPrefix = "cross-build/wasm32-wasip1"
 /**
  * The interpreter links shared command-cwd startup and Waffle's sockets object, whose musl
  * resolver and `runtime_net` sockets replace libc.a's failing socket and netdb stubs.
  */
-const pythonLinkOptions = { commandCwd: true, sockets: true } as const;
+const pythonLinkOptions = { commandCwd: true, sockets: true } as const
 /** Only `waffle-sockets.o` imports `runtime_net`; a link that fell back to the stubs has none. */
-const pythonRequiredImports = ["runtime_net.socket", "runtime_net.sendto"] as const;
+const pythonRequiredImports = ["runtime_net.socket", "runtime_net.sendto"] as const
 
 export function pythonHostRunnerTemplate(
   nodeExecutable = process.execPath,
   harness = commandHarness,
 ): string {
-  return `${nodeExecutable} --disable-warning=ExperimentalWarning ${harness} --cwd / --argv0 {ARGV0} --dir /={CHECKOUT} --`;
+  return `${nodeExecutable} --disable-warning=ExperimentalWarning ${harness} --cwd / --argv0 {ARGV0} --dir /={CHECKOUT} --`
 }
 
 /** The shared recipe's C toolchain: the sysroot and its compile and link flags. */
 interface PythonToolchain {
-  readonly sdk: string;
-  readonly sysroot: string;
-  readonly cFlags: readonly string[];
-  readonly cLinkFlags: readonly string[];
+  readonly sdk: string
+  readonly sysroot: string
+  readonly cFlags: readonly string[]
+  readonly cLinkFlags: readonly string[]
 }
 
 function pythonBuildRecipe(
@@ -82,11 +82,11 @@ function pythonBuildRecipe(
     ...env,
     WASI_SDK_PATH: sdk,
     SOURCE_DATE_EPOCH: "1792947471",
-  };
-  delete nativeEnv.CFLAGS;
-  delete nativeEnv.CPPFLAGS;
-  delete nativeEnv.LDFLAGS;
-  const flags = `--target=wasm32-wasip1 --sysroot=${sysroot}`;
+  }
+  delete nativeEnv.CFLAGS
+  delete nativeEnv.CPPFLAGS
+  delete nativeEnv.LDFLAGS
+  const flags = `--target=wasm32-wasip1 --sysroot=${sysroot}`
   const hostEnv: NodeJS.ProcessEnv = {
     ...nativeEnv,
     CFLAGS: [flags].concat(programCOptimizationFlags, cFlags).join(" "),
@@ -94,7 +94,7 @@ function pythonBuildRecipe(
     LDFLAGS: [flags]
       .concat(programCOptimizationFlags, ["-Wl,--max-memory=268435456"], cLinkFlags)
       .join(" "),
-  };
+  }
   return [
     { args: ["configure-build-python", "--", "--config-cache"], env: nativeEnv },
     { args: ["make-build-python"], env: nativeEnv },
@@ -113,7 +113,7 @@ function pythonBuildRecipe(
     },
     { args: ["make-host"], env: nativeEnv },
     { args: ["pythoninfo-host"], env: nativeEnv },
-  ];
+  ]
 }
 
 function payloadEntry(path: string, bytes: Uint8Array): PythonPayloadFile {
@@ -122,7 +122,7 @@ function payloadEntry(path: string, bytes: Uint8Array): PythonPayloadFile {
     url: `python-files/${path}`,
     bytes: bytes.byteLength,
     sha256: sha256(bytes),
-  };
+  }
 }
 
 export function stagePythonPayload(
@@ -130,133 +130,131 @@ export function stagePythonPayload(
   host: string,
   output: string,
 ): PythonPayloadManifest {
-  const marker = readFileSync(resolve(host, "pybuilddir.txt"), "utf8");
-  assert.equal(marker.trim(), "build/lib.wasi-wasm32-3.15", "Unexpected pybuilddir.txt");
-  const generated = resolve(host, marker.trim());
-  const generatedFiles = regularFiles(generated);
+  const marker = readFileSync(resolve(host, "pybuilddir.txt"), "utf8")
+  assert.equal(marker.trim(), "build/lib.wasi-wasm32-3.15", "Unexpected pybuilddir.txt")
+  const generated = resolve(host, marker.trim())
+  const generatedFiles = regularFiles(generated)
   assert.ok(
     generatedFiles.some((name) => /^_sysconfigdata_.*\.py$/.test(name)),
     "Missing generated sysconfig module",
-  );
+  )
   assert.ok(
     generatedFiles.some((name) => /^_sysconfig_vars_.*\.json$/.test(name)),
     "Missing generated sysconfig JSON",
-  );
-  const files: PythonPayloadFile[] = [];
+  )
+  const files: PythonPayloadFile[] = []
   const trees = [
     { source: initialLib, target: "Lib" },
     { source: generated, target: `${buildPrefix}/${marker.trim()}` },
-  ];
+  ]
   for (const tree of trees) {
     for (const name of regularFiles(tree.source)) {
-      const path = `${tree.target}/${name}`;
-      const destination = resolve(output, "python-files", path);
-      mkdirSync(dirname(destination), { recursive: true });
-      copyFileSync(resolve(tree.source, name), destination);
-      files.push(payloadEntry(path, readFileSync(destination)));
+      const path = `${tree.target}/${name}`
+      const destination = resolve(output, "python-files", path)
+      mkdirSync(dirname(destination), { recursive: true })
+      copyFileSync(resolve(tree.source, name), destination)
+      files.push(payloadEntry(path, readFileSync(destination)))
     }
   }
-  const markerPath = `${buildPrefix}/pybuilddir.txt`;
-  const markerDestination = resolve(output, "python-files", markerPath);
-  mkdirSync(dirname(markerDestination), { recursive: true });
-  copyFileSync(resolve(host, "pybuilddir.txt"), markerDestination);
-  files.push(payloadEntry(markerPath, readFileSync(markerDestination)));
-  files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+  const markerPath = `${buildPrefix}/pybuilddir.txt`
+  const markerDestination = resolve(output, "python-files", markerPath)
+  mkdirSync(dirname(markerDestination), { recursive: true })
+  copyFileSync(resolve(host, "pybuilddir.txt"), markerDestination)
+  files.push(payloadEntry(markerPath, readFileSync(markerDestination)))
+  files.sort((a, b) => a.path.localeCompare(b.path, "en"))
   assert.ok(
     files.some((file) => file.path === "/Lib/os.py"),
     "Missing source stdlib",
-  );
+  )
   const manifest: PythonPayloadManifest = {
     format: 1,
     cpython: pythonSource.revision,
     argv0: pythonSource.argv0,
     files,
-  };
-  writeFileSync(resolve(output, "python-stdlib.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-  return manifest;
+  }
+  writeFileSync(resolve(output, "python-stdlib.json"), `${JSON.stringify(manifest, null, 2)}\n`)
+  return manifest
 }
 
 function object(value: unknown): Record<string, unknown> {
-  assert.ok(value && typeof value === "object" && !Array.isArray(value), "Expected an object");
-  return Object.fromEntries(Object.entries(value));
+  assert.ok(value && typeof value === "object" && !Array.isArray(value), "Expected an object")
+  return Object.fromEntries(Object.entries(value))
 }
 
 export function validatePythonPayload(directory: string): PythonPayloadManifest {
   const manifest = object(
     JSON.parse(readFileSync(resolve(directory, "python-stdlib.json"), "utf8")),
-  );
-  assert.equal(manifest.format, 1);
-  assert.equal(manifest.cpython, pythonSource.revision);
-  assert.equal(manifest.argv0, pythonSource.argv0);
-  assert.ok(Array.isArray(manifest.files));
+  )
+  assert.equal(manifest.format, 1)
+  assert.equal(manifest.cpython, pythonSource.revision)
+  assert.equal(manifest.argv0, pythonSource.argv0)
+  assert.ok(Array.isArray(manifest.files))
   const files = manifest.files.map((value: unknown): PythonPayloadFile => {
-    const file = object(value);
-    assert.equal(typeof file.path, "string");
+    const file = object(value)
+    assert.equal(typeof file.path, "string")
     assert.ok(
       typeof file.path === "string" &&
         /^\/(Lib\/|cross-build\/wasm32-wasip1\/(pybuilddir\.txt$|build\/lib\.wasi-wasm32-3\.15\/))/.test(
           file.path,
         ),
-    );
+    )
     assert.ok(
       file.path
         .split("/")
         .every((part, index) => index === 0 || (part !== "" && part !== "." && part !== "..")),
-    );
-    assert.ok(!/[\\\0?#%]/.test(file.path), "Payload paths must be URL-safe");
-    assert.equal(file.url, `python-files${file.path}`);
-    assert.ok(
-      typeof file.bytes === "number" && Number.isSafeInteger(file.bytes) && file.bytes >= 0,
-    );
-    assert.ok(typeof file.sha256 === "string" && /^[a-f0-9]{64}$/.test(file.sha256));
-    const bytes = readFileSync(resolve(directory, `python-files${file.path}`));
-    assert.equal(bytes.length, file.bytes, file.path);
-    assert.equal(sha256(bytes), file.sha256, file.path);
+    )
+    assert.ok(!/[\\\0?#%]/.test(file.path), "Payload paths must be URL-safe")
+    assert.equal(file.url, `python-files${file.path}`)
+    assert.ok(typeof file.bytes === "number" && Number.isSafeInteger(file.bytes) && file.bytes >= 0)
+    assert.ok(typeof file.sha256 === "string" && /^[a-f0-9]{64}$/.test(file.sha256))
+    const bytes = readFileSync(resolve(directory, `python-files${file.path}`))
+    assert.equal(bytes.length, file.bytes, file.path)
+    assert.equal(sha256(bytes), file.sha256, file.path)
     return {
       path: file.path,
       url: `python-files${file.path}`,
       bytes: file.bytes,
       sha256: file.sha256,
-    };
-  });
+    }
+  })
   assert.equal(
     new Set(files.map((file) => file.path)).size,
     files.length,
     "Duplicate payload paths",
-  );
-  const actual = regularFiles(resolve(directory, "python-files")).map((name) => `/${name}`);
+  )
+  const actual = regularFiles(resolve(directory, "python-files")).map((name) => `/${name}`)
   assert.deepEqual(
     actual,
     files.map((file) => file.path).sort(),
     "Payload tree differs from manifest",
-  );
-  assert.ok(actual.includes("/Lib/os.py"));
+  )
+  assert.ok(actual.includes("/Lib/os.py"))
   const marker = readFileSync(
     resolve(directory, `python-files/${buildPrefix}/pybuilddir.txt`),
     "utf8",
-  ).trim();
-  assert.equal(marker, "build/lib.wasi-wasm32-3.15");
+  ).trim()
+  assert.equal(marker, "build/lib.wasi-wasm32-3.15")
   assert.ok(
     actual.some(
       (name) =>
         name.startsWith(`/${buildPrefix}/${marker}/_sysconfigdata_`) && name.endsWith(".py"),
     ),
-  );
+  )
   assert.ok(
     actual.some(
       (name) =>
         name.startsWith(`/${buildPrefix}/${marker}/_sysconfig_vars_`) && name.endsWith(".json"),
     ),
-  );
-  return { format: 1, cpython: pythonSource.revision, argv0: pythonSource.argv0, files };
+  )
+  return { format: 1, cpython: pythonSource.revision, argv0: pythonSource.argv0, files }
 }
 
 function assertPythonProducerReceipt(receipt: Record<string, unknown>) {
-  assert.equal(receipt.cpython, pythonSource.revision);
-  assert.equal(receipt.startupRouteId, pythonStartupRouteId, "Python startup route identity");
-  assert.equal(receipt.commandCwd, "shared", "Python shared command-cwd startup provenance");
-  assert.deepEqual(receipt.appliedPatches, [], "Python upstream source patch provenance");
-  assert.equal(receipt.sourcePatch, undefined, "Legacy Python PWD startup patch must be absent");
+  assert.equal(receipt.cpython, pythonSource.revision)
+  assert.equal(receipt.startupRouteId, pythonStartupRouteId, "Python startup route identity")
+  assert.equal(receipt.commandCwd, "shared", "Python shared command-cwd startup provenance")
+  assert.deepEqual(receipt.appliedPatches, [], "Python upstream source patch provenance")
+  assert.equal(receipt.sourcePatch, undefined, "Legacy Python PWD startup patch must be absent")
 }
 
 /**
@@ -264,56 +262,56 @@ function assertPythonProducerReceipt(receipt: Record<string, unknown>) {
  * The required imports reject an interpreter linked against the libc socket stubs.
  */
 export function pythonGuestVerification(sdk?: string): WasiGuestVerification {
-  const checks = { commandCwd: "shared", requiredImports: pythonRequiredImports } as const;
-  return sdk === undefined ? checks : { sdk, ...checks };
+  const checks = { commandCwd: "shared", requiredImports: pythonRequiredImports } as const
+  return sdk === undefined ? checks : { sdk, ...checks }
 }
 
 export function stagePythonArtifact(source: string, output: string, sdk?: string) {
-  const manifest = validatePythonPayload(source);
-  const wasmPath = resolve(source, "python.wasm");
-  const verification = pythonGuestVerification(sdk);
-  verifyWasiGuest(wasmPath, verification);
-  verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], sdk ? { sdk } : {});
-  const receipt = object(JSON.parse(readFileSync(resolve(source, "python-build.json"), "utf8")));
-  assertPythonProducerReceipt(receipt);
-  const assets = object(receipt.assets);
+  const manifest = validatePythonPayload(source)
+  const wasmPath = resolve(source, "python.wasm")
+  const verification = pythonGuestVerification(sdk)
+  verifyWasiGuest(wasmPath, verification)
+  verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], sdk ? { sdk } : {})
+  const receipt = object(JSON.parse(readFileSync(resolve(source, "python-build.json"), "utf8")))
+  assertPythonProducerReceipt(receipt)
+  const assets = object(receipt.assets)
   assert.deepEqual(Object.keys(assets).sort(), [
     "python-licenses.json",
     "python-stdlib.json",
     "python.NOTICES.txt",
     "python.wasm",
-  ]);
+  ])
   for (const [name, expected] of Object.entries(assets)) {
-    assert.equal(sha256(readFileSync(resolve(source, name))), expected, name);
+    assert.equal(sha256(readFileSync(resolve(source, name))), expected, name)
   }
-  assert.notEqual(resolve(source), resolve(output), "Stage source and output must differ");
-  const tree = resolve(output, "python-files");
-  assert.ok(!existsSync(tree), `Refusing to replace an existing payload tree: ${tree}`);
-  mkdirSync(output, { recursive: true });
+  assert.notEqual(resolve(source), resolve(output), "Stage source and output must differ")
+  const tree = resolve(output, "python-files")
+  assert.ok(!existsSync(tree), `Refusing to replace an existing payload tree: ${tree}`)
+  mkdirSync(output, { recursive: true })
   for (const name of Object.keys(assets)
     .filter((name) => name !== "python.wasm")
     .concat(["python-build.json"]))
-    copyFileSync(resolve(source, name), resolve(output, name));
+    copyFileSync(resolve(source, name), resolve(output, name))
   stageProgram(
     wasmPath,
     resolve(output, "python.wasm"),
     verification,
     resolve(source, "python-build.json"),
     { prepare: wafflifyPreparation },
-  );
+  )
   cpSync(resolve(source, "python-files"), tree, {
     recursive: true,
     force: false,
     errorOnExist: true,
-  });
+  })
   // The producer's python.NOTICES.txt covers CPython and its payload; the libc it links is ours.
-  writeFileSync(resolve(output, "wasi-libc.NOTICES.txt"), wasiLibcNotices());
-  return manifest;
+  writeFileSync(resolve(output, "wasi-libc.NOTICES.txt"), wasiLibcNotices())
+  return manifest
 }
 
 export interface PythonAuditBundle {
-  readonly api: string;
-  readonly filesystemWorker: string;
+  readonly api: string
+  readonly filesystemWorker: string
 }
 
 export function pythonAuditScript(
@@ -379,7 +377,7 @@ console.log(JSON.stringify({imports:WebAssembly.Module.imports(module),exports:W
   await stopNodeWorkers();
 }
 assert.equal(liveNodeWorkers(),0);
-`;
+`
 }
 
 /** Bundles the Waffle source the audit runs: `Wasi` over the real VFS kernel worker. */
@@ -387,14 +385,14 @@ export async function bundlePythonAudit(work: string): Promise<PythonAuditBundle
   const bundle = {
     api: resolve(work, "waffle-api.mjs"),
     filesystemWorker: resolve(work, "waffle-fs-worker.mjs"),
-  };
+  }
   const options: BuildOptions = {
     absWorkingDir: root,
     bundle: true,
     format: "esm",
     platform: "neutral",
     conditions: ["browser"],
-  };
+  }
   await build({
     ...options,
     stdin: {
@@ -407,18 +405,18 @@ export async function bundlePythonAudit(work: string): Promise<PythonAuditBundle
       resolveDir: root,
     },
     outfile: bundle.api,
-  });
+  })
   await build({
     ...options,
     entryPoints: [resolve(waffleSourceRoot, "browser/fs-worker.ts")],
     outfile: bundle.filesystemWorker,
-  });
-  return bundle;
+  })
+  return bundle
 }
 
 async function auditWaffle(work: string, output: string) {
-  const runtimeIdentity = auditWaffleSource(repositoryRoot);
-  const script = pythonAuditScript(await bundlePythonAudit(work), runtimeIdentity);
+  const runtimeIdentity = auditWaffleSource(repositoryRoot)
+  const script = pythonAuditScript(await bundlePythonAudit(work), runtimeIdentity)
   return object(
     JSON.parse(
       execFileSync(
@@ -429,17 +427,17 @@ async function auditWaffle(work: string, output: string) {
         },
       ),
     ),
-  );
+  )
 }
 
 interface PythonUsageCase {
-  readonly args: readonly string[];
-  readonly cwd?: string;
-  readonly env?: Readonly<Record<string, string>>;
-  readonly input?: string;
-  readonly status: number;
-  readonly stdout: string;
-  readonly stderr?: string;
+  readonly args: readonly string[]
+  readonly cwd?: string
+  readonly env?: Readonly<Record<string, string>>
+  readonly input?: string
+  readonly status: number
+  readonly stdout: string
+  readonly stderr?: string
 }
 
 const pythonGuestFiles = {
@@ -450,7 +448,7 @@ const pythonGuestFiles = {
   "/home/guest/資料 cwd/input file.txt": "utf8 payload\n",
   "/home/guest/資料 cwd/資料 dir/relative-case.py":
     'import os,pathlib\nprint(os.getcwd())\nprint(os.environ.get("PWD"))\nprint(pathlib.Path("input file.txt").read_text(),end="")\n',
-};
+}
 
 function pythonUsageCases(): readonly PythonUsageCase[] {
   return [
@@ -505,24 +503,24 @@ function pythonUsageCases(): readonly PythonUsageCase[] {
       status: 0,
       stdout: "/home/guest/資料 cwd\n/stale-directory\nutf8 payload\n",
     },
-  ];
+  ]
 }
 
 function qualifyPythonCommand(output: string) {
-  const scratchParent = resolve(root, ".build");
-  mkdirSync(scratchParent, { recursive: true });
-  const scratch = mkdtempSync(resolve(scratchParent, "python-qualification-"));
+  const scratchParent = resolve(root, ".build")
+  mkdirSync(scratchParent, { recursive: true })
+  const scratch = mkdtempSync(resolve(scratchParent, "python-qualification-"))
   try {
-    cpSync(resolve(output, "python-files"), scratch, { recursive: true });
+    cpSync(resolve(output, "python-files"), scratch, { recursive: true })
     for (const [path, text] of Object.entries(pythonGuestFiles)) {
-      const destination = resolve(scratch, `.${path}`);
-      mkdirSync(dirname(destination), { recursive: true });
-      writeFileSync(destination, text);
+      const destination = resolve(scratch, `.${path}`)
+      mkdirSync(dirname(destination), { recursive: true })
+      writeFileSync(destination, text)
     }
     const results = pythonUsageCases().map((fixture) => {
-      const cwd = fixture.cwd ?? "/";
-      const env = { PYTHONDONTWRITEBYTECODE: "1", ...(fixture.env ?? {}) };
-      const envArgs = Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+      const cwd = fixture.cwd ?? "/"
+      const env = { PYTHONDONTWRITEBYTECODE: "1", ...(fixture.env ?? {}) }
+      const envArgs = Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`])
       const args = [
         "--disable-warning=ExperimentalWarning",
         commandHarness,
@@ -532,15 +530,15 @@ function qualifyPythonCommand(output: string) {
         pythonSource.argv0,
         "--dir",
         `/=${scratch}`,
-      ].concat(envArgs, ["--", resolve(output, "python.wasm")], fixture.args);
+      ].concat(envArgs, ["--", resolve(output, "python.wasm")], fixture.args)
       const result = spawnSync(process.execPath, args, {
         input: fixture.input,
         encoding: "utf8",
-      });
-      if (result.error) throw result.error;
-      assert.equal(result.status, fixture.status, result.stderr);
-      assert.equal(result.stdout, fixture.stdout);
-      assert.equal(result.stderr, fixture.stderr ?? "");
+      })
+      if (result.error) throw result.error
+      assert.equal(result.status, fixture.status, result.stderr)
+      assert.equal(result.stdout, fixture.stdout)
+      assert.equal(result.stderr, fixture.stderr ?? "")
       return {
         argv: fixture.args,
         cwd,
@@ -548,92 +546,89 @@ function qualifyPythonCommand(output: string) {
         status: result.status,
         stdout: result.stdout,
         stderr: result.stderr,
-      };
-    });
-    assert.equal(
-      readFileSync(resolve(scratch, "home/guest/result.txt"), "utf8"),
-      "PAYLOAD INPUT\n",
-    );
-    return results;
+      }
+    })
+    assert.equal(readFileSync(resolve(scratch, "home/guest/result.txt"), "utf8"), "PAYLOAD INPUT\n")
+    return results
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true })
   }
 }
 
 export function qualifyNativePython(source: string, work: string) {
   const builds = readdirSync(resolve(source, "cross-build")).filter(
     (name) => name !== "wasm32-wasip1",
-  );
-  assert.equal(builds.length, 1, "Expected one upstream build interpreter");
-  const build = builds[0];
-  assert.ok(build !== undefined, "Expected one upstream build interpreter");
-  const python = resolve(source, "cross-build", build, "python");
+  )
+  assert.equal(builds.length, 1, "Expected one upstream build interpreter")
+  const build = builds[0]
+  assert.ok(build !== undefined, "Expected one upstream build interpreter")
+  const python = resolve(source, "cross-build", build, "python")
   const args = [
     "-c",
     'import json,sys,sysconfig; print(sys.version.split()[0]); print(json.dumps({"ok":True})); print(sysconfig.get_python_version()); print(sys.stdin.read().upper(),end=""); print("oracle-stderr",file=sys.stderr); sys.exit(7)',
-  ];
-  const result = spawnSync(python, args, { input: "payload input\n", encoding: "utf8" });
-  if (result.error) throw result.error;
-  assert.equal(result.status, 7, result.stderr);
-  assert.equal(result.stdout, '3.15.2\n{"ok": true}\n3.15\nPAYLOAD INPUT\n');
-  assert.equal(result.stderr, "oracle-stderr\n");
+  ]
+  const result = spawnSync(python, args, { input: "payload input\n", encoding: "utf8" })
+  if (result.error) throw result.error
+  assert.equal(result.status, 7, result.stderr)
+  assert.equal(result.stdout, '3.15.2\n{"ok": true}\n3.15\nPAYLOAD INPUT\n')
+  assert.equal(result.stderr, "oracle-stderr\n")
   const evidence = {
     executableSha256: sha256(readFileSync(python)),
     argv: args,
     status: result.status,
     stdout: result.stdout,
     stderr: result.stderr,
-  };
-  writeFileSync(resolve(work, "native-oracle.json"), `${JSON.stringify(evidence, null, 2)}\n`);
-  return evidence;
+  }
+  writeFileSync(resolve(work, "native-oracle.json"), `${JSON.stringify(evidence, null, 2)}\n`)
+  return evidence
 }
 
 export async function withPythonWorkspace<T>(
   parent: string,
   run: (work: string) => Promise<T>,
 ): Promise<T> {
-  mkdirSync(parent, { recursive: true });
-  const work = mkdtempSync(resolve(parent, "run-"));
+  mkdirSync(parent, { recursive: true })
+  const work = mkdtempSync(resolve(parent, "run-"))
   try {
-    return await run(work);
+    return await run(work)
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true })
   }
 }
 
 async function buildPython(output: string, parent: string) {
-  return withPythonWorkspace(parent, (work) => runPythonBuild(output, work));
+  return withPythonWorkspace(parent, (work) => runPythonBuild(output, work))
 }
 
 export type PythonExecute = (
   command: string,
   args: readonly string[],
   options: { cwd?: string; env: NodeJS.ProcessEnv; stdio: "inherit" },
-) => unknown;
+) => unknown
 
 export interface PythonCompileOptions {
-  readonly recipe?: WasiBuildRecipe;
+  readonly recipe?: WasiBuildRecipe
   readonly prepare?: (
     work: string,
-  ) => Promise<{ readonly source: string; readonly initialLib: string }>;
-  readonly execute?: PythonExecute;
-  readonly verifier?: typeof verifyWasiGuest;
-  readonly verifyInventory?: typeof verifyLinkedInventoryArtifacts;
+  ) => Promise<{ readonly source: string; readonly initialLib: string }>
+  readonly execute?: PythonExecute
+  readonly verifier?: typeof verifyWasiGuest
+  readonly verifyInventory?: typeof verifyLinkedInventoryArtifacts
 }
 
 export async function compilePythonWasi(work: string, options: PythonCompileOptions = {}) {
-  const recipe = options.recipe ?? familyRecipe;
-  const execute = options.execute ?? execFileSync;
-  const verifier = options.verifier ?? verifyWasiGuest;
-  const verifyInventory = options.verifyInventory ?? verifyLinkedInventoryArtifacts;
-  const tmpDir = resolve(work, "tmp");
-  mkdirSync(tmpDir, { recursive: true });
+  const recipe = options.recipe ?? familyRecipe
+  const execute = options.execute ?? execFileSync
+  const verifier = options.verifier ?? verifyWasiGuest
+  const verifyInventory = options.verifyInventory ?? verifyLinkedInventoryArtifacts
+  const tmpDir = resolve(work, "tmp")
+  mkdirSync(tmpDir, { recursive: true })
   const env: NodeJS.ProcessEnv = {
     ...(recipe.env ?? process.env),
     WASI_LIBC_SCRATCH_ROOT: work,
     TMPDIR: tmpDir,
     GIT_CEILING_DIRECTORIES: work,
-  };
+  }
   execute(
     "python3",
     [
@@ -643,64 +638,64 @@ export async function compilePythonWasi(work: string, options: PythonCompileOpti
       'import os; assert os.cpu_count() == 2, "Python 3.13+ with -X cpu_count support is required"',
     ],
     { env, stdio: "inherit" },
-  );
+  )
   const { source, initialLib } = options.prepare
     ? await options.prepare(work)
-    : await preparePythonSource(root, work);
-  const [command, args] = wasiSysrootCommand(recipe);
-  execute(command, args, { cwd: recipe.root, env, stdio: "inherit" });
-  const config = wasiBuildConfiguration({ ...recipe, env }, pythonLinkOptions);
-  assert.ok(hasSysrootOutputs(config.sysroot), `Incomplete Waffle sysroot: ${config.sysroot}`);
-  const steps = pythonBuildRecipe(config, env);
+    : await preparePythonSource(root, work)
+  const [command, args] = wasiSysrootCommand(recipe)
+  execute(command, args, { cwd: recipe.root, env, stdio: "inherit" })
+  const config = wasiBuildConfiguration({ ...recipe, env }, pythonLinkOptions)
+  assert.ok(hasSysrootOutputs(config.sysroot), `Incomplete Waffle sysroot: ${config.sysroot}`)
+  const steps = pythonBuildRecipe(config, env)
   for (const step of steps) {
     execute("python3", ["-X", "cpu_count=2", "Platforms/WASI"].concat(step.args), {
       cwd: source,
       env: step.env,
       stdio: "inherit",
-    });
+    })
   }
-  const host = resolve(source, buildPrefix);
-  const guest = resolve(host, "python.wasm");
-  verifier(guest, pythonGuestVerification(config.sdk));
+  const host = resolve(source, buildPrefix)
+  const guest = resolve(host, "python.wasm")
+  verifier(guest, pythonGuestVerification(config.sdk))
   verifyInventory([{ routeId: pythonStartupRouteId, wasmPath: guest }], {
     sdk: config.sdk,
-  });
-  return { source, initialLib, host, guest };
+  })
+  return { source, initialLib, host, guest }
 }
 
 async function runPythonBuild(output: string, work: string) {
-  auditWaffleSource(repositoryRoot);
+  auditWaffleSource(repositoryRoot)
   assert.ok(
     !existsSync(resolve(output, "python-stdlib.json")),
     "Use a fresh output directory or --stage an artifact",
-  );
-  const { source, initialLib, host, guest } = await compilePythonWasi(work);
-  mkdirSync(output, { recursive: true });
-  copyFileSync(guest, resolve(output, "python.wasm"));
-  stagePythonPayload(initialLib, host, output);
-  pythonNotices(source, output);
-  const nativeOracle = qualifyNativePython(source, work);
-  const receipt = await qualifyPythonArtifact(output, work, nativeOracle);
-  writeFileSync(resolve(output, "python-build.json"), `${JSON.stringify(receipt, null, 2)}\n`);
+  )
+  const { source, initialLib, host, guest } = await compilePythonWasi(work)
+  mkdirSync(output, { recursive: true })
+  copyFileSync(guest, resolve(output, "python.wasm"))
+  stagePythonPayload(initialLib, host, output)
+  pythonNotices(source, output)
+  const nativeOracle = qualifyNativePython(source, work)
+  const receipt = await qualifyPythonArtifact(output, work, nativeOracle)
+  writeFileSync(resolve(output, "python-build.json"), `${JSON.stringify(receipt, null, 2)}\n`)
 }
 
 async function qualifyPythonArtifact(output: string, work: string, nativeOracle: unknown = null) {
-  auditWaffleSource(repositoryRoot);
-  const config = wasiBuildConfiguration(familyRecipe, pythonLinkOptions);
-  const recipe = pythonBuildRecipe(config, process.env);
-  const wasmPath = resolve(output, "python.wasm");
-  verifyWasiGuest(wasmPath, pythonGuestVerification(config.sdk));
+  auditWaffleSource(repositoryRoot)
+  const config = wasiBuildConfiguration(familyRecipe, pythonLinkOptions)
+  const recipe = pythonBuildRecipe(config, process.env)
+  const wasmPath = resolve(output, "python.wasm")
+  verifyWasiGuest(wasmPath, pythonGuestVerification(config.sdk))
   verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], {
     sdk: config.sdk,
-  });
-  const manifest = validatePythonPayload(output);
-  const audit = await auditWaffle(work, output);
-  const qualification = qualifyPythonCommand(output);
+  })
+  const manifest = validatePythonPayload(output)
+  const audit = await auditWaffle(work, output)
+  const qualification = qualifyPythonCommand(output)
   const assets = Object.fromEntries(
     ["python.wasm", "python-stdlib.json", "python.NOTICES.txt", "python-licenses.json"].map(
       (name) => [name, sha256(readFileSync(resolve(output, name)))],
     ),
-  );
+  )
   const receipt = {
     cpython: pythonSource.revision,
     source: pythonSource,
@@ -740,28 +735,28 @@ async function qualifyPythonArtifact(output: string, work: string, nativeOracle:
         0,
       ),
     },
-  };
-  validatePythonPayload(output);
-  console.log(`Qualified CPython artifact: ${output}`);
-  return receipt;
+  }
+  validatePythonPayload(output)
+  console.log(`Qualified CPython artifact: ${output}`)
+  return receipt
 }
 
 export async function qualifyExistingPythonArtifact(options: {
-  artifact: string;
-  work: string;
-  evidence: string;
-  nativeOracle?: unknown;
+  artifact: string
+  work: string
+  evidence: string
+  nativeOracle?: unknown
 }) {
-  const original = readFileSync(resolve(options.artifact, "python-build.json"));
-  const producer = object(JSON.parse(original.toString()));
-  assertPythonProducerReceipt(producer);
+  const original = readFileSync(resolve(options.artifact, "python-build.json"))
+  const producer = object(JSON.parse(original.toString()))
+  assertPythonProducerReceipt(producer)
   for (const [name, hash] of Object.entries(object(producer.assets)))
-    assert.equal(sha256(readFileSync(resolve(options.artifact, name))), hash, name);
+    assert.equal(sha256(readFileSync(resolve(options.artifact, name))), hash, name)
   const qualification = await qualifyPythonArtifact(
     options.artifact,
     options.work,
     options.nativeOracle ?? producer.nativeOracle,
-  );
+  )
   const evidence = {
     producerReceiptSha256: sha256(original),
     producer,
@@ -771,35 +766,34 @@ export async function qualifyExistingPythonArtifact(options: {
     qualification: qualification.qualification,
     qualificationTools: qualification.qualificationTools,
     transfer: qualification.transfer,
-  };
-  writeFileSync(options.evidence, `${JSON.stringify(evidence, null, 2)}\n`, { flag: "wx" });
-  assert.deepEqual(readFileSync(resolve(options.artifact, "python-build.json")), original);
+  }
+  writeFileSync(options.evidence, `${JSON.stringify(evidence, null, 2)}\n`, { flag: "wx" })
+  assert.deepEqual(readFileSync(resolve(options.artifact, "python-build.json")), original)
 }
 
 function cli() {
-  const args = process.argv.slice(2);
-  let output = resolve(root, "dist");
-  let stage: string | undefined;
-  let qualify: string | undefined;
-  let work = familyTargetRoot;
+  const args = process.argv.slice(2)
+  let output = resolve(root, "dist")
+  let stage: string | undefined
+  let qualify: string | undefined
+  let work = familyTargetRoot
   while (args.length) {
-    const option = args.shift();
-    const value = args.shift();
-    assert.ok(value, `Missing value for ${option}`);
-    if (option === "--output") output = resolve(value);
-    else if (option === "--stage") stage = resolve(value);
-    else if (option === "--qualify") qualify = resolve(value);
-    else if (option === "--work") work = resolve(value);
-    else throw new Error(`Unknown option: ${option}`);
+    const option = args.shift()
+    const value = args.shift()
+    assert.ok(value, `Missing value for ${option}`)
+    if (option === "--output") output = resolve(value)
+    else if (option === "--stage") stage = resolve(value)
+    else if (option === "--qualify") qualify = resolve(value)
+    else if (option === "--work") work = resolve(value)
+    else throw new Error(`Unknown option: ${option}`)
   }
-  assert.ok(!(stage && qualify), "Choose either --stage or --qualify");
-  if (stage) return stagePythonArtifact(stage, output);
+  assert.ok(!(stage && qualify), "Choose either --stage or --qualify")
+  if (stage) return stagePythonArtifact(stage, output)
   if (qualify)
     return withPythonWorkspace(work, (scratch) =>
       qualifyExistingPythonArtifact({ artifact: qualify, work: scratch, evidence: output }),
-    );
-  return buildPython(output, work);
+    )
+  return buildPython(output, work)
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
-  await cli();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await cli()

@@ -1,22 +1,22 @@
-import { checkedProcessCwd, ProcessErrno, ProcessError } from "../../proc/types.js";
-import type { ExecutableCwdContext } from "../../vfs/types.js";
-import { isFilesystemKernelFdToken, isSocketKernelFdToken } from "../../proc/filesystem-codec.js";
-import type { TtyTransferRecord } from "../../proc/tty/controller.js";
-import type { WorkerProcessTransport } from "../../proc/worker-client.js";
-import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import { RollbackError } from "../rollback-error.js";
-import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
-import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
-import type { ThreadParkManager } from "./thread-park.js";
-import { NodeKinds } from "../../core/node-kinds.js";
-import { slotTargets } from "../../core/fd-numbering.js";
+import { checkedProcessCwd, ProcessErrno, ProcessError } from "../../proc/types.js"
+import type { ExecutableCwdContext } from "../../vfs/types.js"
+import { isFilesystemKernelFdToken, isSocketKernelFdToken } from "../../proc/filesystem-codec.js"
+import type { TtyTransferRecord } from "../../proc/tty/controller.js"
+import type { WorkerProcessTransport } from "../../proc/worker-client.js"
+import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/worker-pipes.js"
+import { RollbackError } from "../rollback-error.js"
+import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
+import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js"
+import type { ThreadParkManager } from "./thread-park.js"
+import { NodeKinds } from "../../core/node-kinds.js"
+import { slotTargets } from "../../core/fd-numbering.js"
 
 export interface StagedExecResult {
-  readonly resources: unknown[];
+  readonly resources: unknown[]
   /** Retained live kernel cwd for exact exec (`string` = canonical path, `null` = unlinked). */
-  readonly stagedCwd?: string | null;
+  readonly stagedCwd?: string | null
   /** Retained kernel process identity whose live `cwdRef` resolves relative exec paths. */
-  readonly cwdContext?: ExecutableCwdContext;
+  readonly cwdContext?: ExecutableCwdContext
 }
 
 /**
@@ -26,15 +26,15 @@ export interface StagedExecResult {
  * commit these are the only holds an exec takes, and a failed exec releases exactly these.
  */
 export interface ExecTtyStaging {
-  retainTransfer(source: WorkerProcessTransport, endpointId: number): Promise<TtyTransferRecord>;
-  releaseTransfer(transferId: number): void;
+  retainTransfer(source: WorkerProcessTransport, endpointId: number): Promise<TtyTransferRecord>
+  releaseTransfer(transferId: number): void
 }
 
 export class ExecStaging {
-  private readonly successors = new WeakMap<WorkerProcessTransport, StagedSuccessor>();
-  private readonly ttyTransfers = new WeakMap<WorkerProcessTransport, number[]>();
+  private readonly successors = new WeakMap<WorkerProcessTransport, StagedSuccessor>()
+  private readonly ttyTransfers = new WeakMap<WorkerProcessTransport, number[]>()
   /** Rollbacks that failed during staging, rethrown to the exec's cleanup joins by `discard`. */
-  private readonly failedRollbacks = new WeakMap<WorkerProcessTransport, unknown>();
+  private readonly failedRollbacks = new WeakMap<WorkerProcessTransport, unknown>()
 
   constructor(
     private readonly filesystem: ProcessFilesystem,
@@ -55,22 +55,22 @@ export class ExecStaging {
     active: () => boolean,
   ): Promise<StagedExecResult> {
     if (!this.filesystem.stageSuccessor)
-      throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor");
-    const kept: number[] = [];
-    const keptIncarnations: number[] = [];
-    const keptReferences: number[] = [];
+      throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor")
+    const kept: number[] = []
+    const keptIncarnations: number[] = []
+    const keptReferences: number[] = []
     for (let reference = 0; reference < described.length; reference++) {
-      const token = described[reference];
+      const token = described[reference]
       if (isFilesystemKernelFdToken(token) || isSocketKernelFdToken(token)) {
-        kept.push(token.kernelFd);
-        keptIncarnations.push(token.slotIncarnation ?? 0);
-        keptReferences.push(reference);
+        kept.push(token.kernelFd)
+        keptIncarnations.push(token.slotIncarnation ?? 0)
+        keptReferences.push(reference)
       } else if (claimsFilesystem(token) || claimsSocket(token)) {
-        throw new ProcessError(ProcessErrno.INVAL, "exec kernel descriptor is malformed");
+        throw new ProcessError(ProcessErrno.INVAL, "exec kernel descriptor is malformed")
       }
     }
-    const hasIncarnations = keptIncarnations.some((inc) => inc !== 0);
-    const park = this.parks?.allocate(transport.pid);
+    const hasIncarnations = keptIncarnations.some((inc) => inc !== 0)
+    const park = this.parks?.allocate(transport.pid)
     const staged = await this.filesystem
       .stageSuccessor(
         filesystemIdentity(source),
@@ -82,46 +82,46 @@ export class ExecStaging {
         slotTargets(transport.bindings, keptReferences),
       )
       .catch((error: unknown) => {
-        if (!(error instanceof RollbackError)) throw error;
-        this.failedRollbacks.set(transport, error.cleanup);
-        throw error.refusal;
-      });
-    if (park) this.parks?.stageForLane(staged.identity.laneId, park);
-    const tokens: unknown[] = [];
-    let stagedCwd: string | null | undefined;
-    const retainedTransfers: number[] = [];
+        if (!(error instanceof RollbackError)) throw error
+        this.failedRollbacks.set(transport, error.cleanup)
+        throw error.refusal
+      })
+    if (park) this.parks?.stageForLane(staged.identity.laneId, park)
+    const tokens: unknown[] = []
+    let stagedCwd: string | null | undefined
+    const retainedTransfers: number[] = []
     try {
-      if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
+      if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
       if (transport.exactDescriptors && staged.stagedCwd !== undefined) {
-        stagedCwd = staged.stagedCwd === null ? null : checkedProcessCwd(staged.stagedCwd);
+        stagedCwd = staged.stagedCwd === null ? null : checkedProcessCwd(staged.stagedCwd)
       }
-      const clones = staged.kernelFds.values();
+      const clones = staged.kernelFds.values()
       for (const token of described) {
-        const next = await this.successorToken(token, source, clones, transport.pid);
-        tokens.push(next);
+        const next = await this.successorToken(token, source, clones, transport.pid)
+        tokens.push(next)
         if (isWorkerTtyDescriptorToken(next) && next.transferId !== undefined)
-          retainedTransfers.push(next.transferId);
+          retainedTransfers.push(next.transferId)
       }
-      if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
+      if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
     } catch (error) {
-      this.release(tokens);
-      this.parks?.forgetStagedLane(staged.identity.laneId);
+      this.release(tokens)
+      this.parks?.forgetStagedLane(staged.identity.laneId)
       await staged.rollback().catch((cleanup: unknown) => {
-        this.failedRollbacks.set(transport, cleanup);
-      });
-      throw error;
+        this.failedRollbacks.set(transport, cleanup)
+      })
+      throw error
     }
-    if (typeof stagedCwd === "string") transport.cwd = stagedCwd;
-    transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity };
-    this.successors.set(transport, staged);
-    if (retainedTransfers.length) this.ttyTransfers.set(transport, retainedTransfers);
+    if (typeof stagedCwd === "string") transport.cwd = stagedCwd
+    transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity }
+    this.successors.set(transport, staged)
+    if (retainedTransfers.length) this.ttyTransfers.set(transport, retainedTransfers)
     return {
       resources: tokens,
       ...(stagedCwd !== undefined ? { stagedCwd } : {}),
       ...(transport.exactDescriptors
         ? { cwdContext: { context: staged.identity.contextKey } }
         : {}),
-    };
+    }
   }
 
   /** A kept kernel fd takes the next clone; a pipe or TTY end gets the successor's own hold. */
@@ -138,22 +138,22 @@ export class ExecStaging {
         kernelFd: clones.next().value,
         ...(token.fdflags !== undefined ? { fdflags: token.fdflags } : {}),
         ...(token.ofd ? { ofd: token.ofd } : {}),
-      };
+      }
     }
     if (isSocketKernelFdToken(token)) {
-      return { kind: NodeKinds.SOCKET, kernelFd: clones.next().value };
+      return { kind: NodeKinds.SOCKET, kernelFd: clones.next().value }
     }
     if (isWorkerTtyDescriptorToken(token)) {
       if (!this.tty)
-        throw new ProcessError(ProcessErrno.NOTSUP, "exec cannot stage TTY descriptors");
-      const transfer = await this.tty.retainTransfer(source, token.endpointId);
-      return { ...token, transferId: transfer.transferId };
+        throw new ProcessError(ProcessErrno.NOTSUP, "exec cannot stage TTY descriptors")
+      const transfer = await this.tty.retainTransfer(source, token.endpointId)
+      return { ...token, transferId: transfer.transferId }
     }
-    return this.pipes.retainSuccessor(token, pid) ?? token;
+    return this.pipes.retainSuccessor(token, pid) ?? token
   }
 
   publish(transport: WorkerProcessTransport): void {
-    this.successors.get(transport)?.publish();
+    this.successors.get(transport)?.publish()
   }
 
   /**
@@ -161,26 +161,26 @@ export class ExecStaging {
    * the release, so no exec outcome or retirement is reported while it is still pending.
    */
   async discard(transport: WorkerProcessTransport): Promise<void> {
-    const staged = this.successors.get(transport);
-    const transfers = this.ttyTransfers.get(transport);
-    const failed = this.failedRollbacks.get(transport);
-    this.successors.delete(transport);
-    this.ttyTransfers.delete(transport);
-    this.failedRollbacks.delete(transport);
+    const staged = this.successors.get(transport)
+    const transfers = this.ttyTransfers.get(transport)
+    const failed = this.failedRollbacks.get(transport)
+    this.successors.delete(transport)
+    this.ttyTransfers.delete(transport)
+    this.failedRollbacks.delete(transport)
     if (transfers) {
-      for (const id of transfers) this.tty?.releaseTransfer(id);
+      for (const id of transfers) this.tty?.releaseTransfer(id)
     }
-    if (staged) this.parks?.forgetStagedLane(staged.identity.laneId);
-    if (failed !== undefined) throw failed;
-    await staged?.rollback();
+    if (staged) this.parks?.forgetStagedLane(staged.identity.laneId)
+    if (failed !== undefined) throw failed
+    await staged?.rollback()
   }
 
   /** Close the successor references already retained; borrowed tokens discard as no-ops. */
   private release(tokens: readonly unknown[]): void {
-    const codec = this.descriptors.discard();
+    const codec = this.descriptors.discard()
     for (const token of tokens) {
       try {
-        codec.discard(token);
+        codec.discard(token)
       } catch {
         // A token this page cannot discard holds nothing the successor retained.
       }
@@ -190,12 +190,12 @@ export class ExecStaging {
 
 /** Any description naming the filesystem must be a well-formed kernel fd description. */
 function claimsFilesystem(token: unknown): boolean {
-  return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "filesystem";
+  return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "filesystem"
 }
 
 /** Any description naming a socket must be a well-formed socket kernel fd description. */
 function claimsSocket(token: unknown): boolean {
   return (
     typeof token === "object" && token !== null && Reflect.get(token, "kind") === NodeKinds.SOCKET
-  );
+  )
 }

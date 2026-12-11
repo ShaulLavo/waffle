@@ -1,9 +1,9 @@
-import { processBrowserCases } from "../process-recycling-browser.js";
-import { processRecyclingAssets } from "./process-recycling-assets.js";
-import { strings } from "../../testing/page-runner/protocol.js";
-import type { SuiteAdapter } from "@waffle-os/runtime/testing/page-runner";
+import { processBrowserCases } from "../process-recycling-browser.js"
+import { processRecyclingAssets } from "./process-recycling-assets.js"
+import { strings } from "../../testing/page-runner/protocol.js"
+import type { SuiteAdapter } from "@waffle-os/runtime/testing/page-runner"
 
-export type ProcessRecyclingRequest = { label: string };
+export type ProcessRecyclingRequest = { label: string }
 export const processRecyclingAdapter: SuiteAdapter<ProcessRecyclingRequest> = {
   suite: "process-recycling",
   inventory: () =>
@@ -11,18 +11,18 @@ export const processRecyclingAdapter: SuiteAdapter<ProcessRecyclingRequest> = {
   policy: {
     requireResult: true,
     listIds(value) {
-      const labels = processBrowserCases();
+      const labels = processBrowserCases()
       if (
         !strings(value) ||
         value.length !== labels.length ||
         value.some((label, index) => label !== labels[index])
       )
-        throw new Error("Wrong complete process recycling inventory or order");
-      return value;
+        throw new Error("Wrong complete process recycling inventory or order")
+      return value
     },
     check(label, result) {
       if (result !== label)
-        throw new Error(`Wrong original process completion label: ${JSON.stringify(result)}`);
+        throw new Error(`Wrong original process completion label: ${JSON.stringify(result)}`)
     },
   },
   page: { path: "/process", script: "/process-page.js" },
@@ -35,4 +35,4 @@ export const processRecyclingAdapter: SuiteAdapter<ProcessRecyclingRequest> = {
     group: 600_000,
     run: 600_000,
   }),
-};
+}

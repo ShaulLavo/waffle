@@ -1,4 +1,4 @@
-import * as git from "#isomorphic-git";
+import * as git from "#isomorphic-git"
 import {
   absolute,
   exists,
@@ -8,19 +8,19 @@ import {
   within,
   workingDirectory,
   type GitContext,
-} from "./git-context";
-import { abbrevSetting, abbreviator } from "./git-abbrev";
-import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
-import { requireRefNames } from "./git-names";
-import type { GitFilesystem, GitInvocation } from "./git-types";
+} from "./git-context"
+import { abbrevSetting, abbreviator } from "./git-abbrev"
+import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs"
+import { requireRefNames } from "./git-names"
+import type { GitFilesystem, GitInvocation } from "./git-types"
 
-type LocationQuery = "--show-toplevel" | "--show-prefix" | "--is-inside-work-tree";
+type LocationQuery = "--show-toplevel" | "--show-prefix" | "--is-inside-work-tree"
 
 interface RevisionQuery {
-  readonly locations: readonly LocationQuery[];
-  readonly refs: readonly string[];
-  readonly verify: boolean;
-  readonly short: number | "default" | null;
+  readonly locations: readonly LocationQuery[]
+  readonly refs: readonly string[]
+  readonly verify: boolean
+  readonly short: number | "default" | null
 }
 
 export async function gitRevParse(
@@ -28,116 +28,115 @@ export async function gitRevParse(
   invocation: GitInvocation,
   args: readonly string[],
 ): Promise<number> {
-  const cwd = await workingDirectory(fs, invocation.cwd);
-  const dir = await findRoot(fs, cwd);
+  const cwd = await workingDirectory(fs, invocation.cwd)
+  const dir = await findRoot(fs, cwd)
   if (dir === null)
-    return fatal(invocation, "not a git repository (or any of the parent directories): .git");
-  const gitdir = await findGitdir(fs, dir);
-  const context = { fs, dir, gitdir, invocation, cache: {} };
-  const query = parseQuery(args);
+    return fatal(invocation, "not a git repository (or any of the parent directories): .git")
+  const gitdir = await findGitdir(fs, dir)
+  const context = { fs, dir, gitdir, invocation, cache: {} }
+  const query = parseQuery(args)
   // The innermost of the two holds `cwd`: a gitdir above the work tree contains it too.
-  const metadata = within(cwd, gitdir) && (!within(cwd, dir) || gitdir.length > dir.length);
-  const inside = !metadata && (await git.getConfig({ ...context, path: "core.bare" })) !== true;
+  const metadata = within(cwd, gitdir) && (!within(cwd, dir) || gitdir.length > dir.length)
+  const inside = !metadata && (await git.getConfig({ ...context, path: "core.bare" })) !== true
   for (const location of query.locations) {
     if (location === "--show-toplevel" && !inside)
-      return fatal(invocation, "this operation must be run in a work tree");
-    await output(context, locationValue(location, dir, cwd, inside));
+      return fatal(invocation, "this operation must be run in a work tree")
+    await output(context, locationValue(location, dir, cwd, inside))
   }
-  if (query.verify && query.refs.length !== 1) return fatal(invocation, "Needed a single revision");
-  const minimum = query.short === "default" ? await abbrevSetting(context) : query.short;
-  const abbreviate = abbreviator(context);
+  if (query.verify && query.refs.length !== 1) return fatal(invocation, "Needed a single revision")
+  const minimum = query.short === "default" ? await abbrevSetting(context) : query.short
+  const abbreviate = abbreviator(context)
   for (const ref of query.refs) {
-    const oid = await resolveRevision(context, ref);
-    if (oid === null) return missingRevision(context, query, ref);
-    const value = minimum === null ? oid : await abbreviate(oid, minimum);
-    await output(context, `${value}\n`);
+    const oid = await resolveRevision(context, ref)
+    if (oid === null) return missingRevision(context, query, ref)
+    const value = minimum === null ? oid : await abbreviate(oid, minimum)
+    await output(context, `${value}\n`)
   }
-  return 0;
+  return 0
 }
 
 async function findRoot(fs: GitFilesystem, cwd: string): Promise<string | null> {
   try {
-    return await git.findRoot({ fs, filepath: cwd });
+    return await git.findRoot({ fs, filepath: cwd })
   } catch (error) {
-    if (error instanceof git.Errors.NotFoundError) return null;
-    throw error;
+    if (error instanceof git.Errors.NotFoundError) return null
+    throw error
   }
 }
 
 function parseQuery(args: readonly string[]): RevisionQuery {
-  const locations: LocationQuery[] = [];
-  const refs: string[] = [];
-  let verify = false;
-  let short: number | "default" | null = null;
+  const locations: LocationQuery[] = []
+  const refs: string[] = []
+  let verify = false
+  let short: number | "default" | null = null
   for (const arg of args) {
     if (!arg.startsWith("-")) {
-      validateRevision(arg);
-      refs.push(arg);
-      continue;
+      validateRevision(arg)
+      refs.push(arg)
+      continue
     }
-    if (refs.length) throw new GitFailure("rev-parse options must precede revisions", 129);
+    if (refs.length) throw new GitFailure("rev-parse options must precede revisions", 129)
     if (arg === "--show-toplevel" || arg === "--show-prefix" || arg === "--is-inside-work-tree") {
-      locations.push(arg);
-      continue;
+      locations.push(arg)
+      continue
     }
     if (arg === "--verify") {
-      verify = true;
-      continue;
+      verify = true
+      continue
     }
     if (arg === "--short" || arg.startsWith("--short=")) {
-      short = shortLength(arg);
-      verify = true;
-      continue;
+      short = shortLength(arg)
+      verify = true
+      continue
     }
-    throw new GitFailure(`unsupported rev-parse option '${arg}'`, 129);
+    throw new GitFailure(`unsupported rev-parse option '${arg}'`, 129)
   }
-  return { locations, refs, verify, short };
+  return { locations, refs, verify, short }
 }
 
 function shortLength(arg: string): number | "default" {
-  if (arg === "--short") return "default";
-  const value = arg.slice("--short=".length);
-  if (!/^\d+$/.test(value)) throw new GitFailure("--short needs a nonnegative integer", 129);
-  return Math.max(4, Math.min(40, Number(value)));
+  if (arg === "--short") return "default"
+  const value = arg.slice("--short=".length)
+  if (!/^\d+$/.test(value)) throw new GitFailure("--short needs a nonnegative integer", 129)
+  return Math.max(4, Math.min(40, Number(value)))
 }
 
 /** `rev-parse` accepts plain names only, not `~`, `^` or other revision syntax. */
 function validateRevision(ref: string) {
-  if (!isRefName(ref)) throw new GitFailure(`unsupported revision syntax '${ref}'`, 129);
+  if (!isRefName(ref)) throw new GitFailure(`unsupported revision syntax '${ref}'`, 129)
 }
 
 function locationValue(location: LocationQuery, dir: string, cwd: string, inside: boolean) {
-  if (location === "--show-toplevel") return `${dir}\n`;
-  if (location === "--is-inside-work-tree") return `${inside}\n`;
-  if (!inside || cwd === dir) return "\n";
-  return `${cwd.slice(dir === "/" ? 1 : dir.length + 1)}/\n`;
+  if (location === "--show-toplevel") return `${dir}\n`
+  if (location === "--is-inside-work-tree") return `${inside}\n`
+  if (!inside || cwd === dir) return "\n"
+  return `${cwd.slice(dir === "/" ? 1 : dir.length + 1)}/\n`
 }
 
 /** Native's lookup, except that a name abbreviating several refs is refused, not warned about. */
 async function resolveRevision(context: GitContext, ref: string): Promise<string | null> {
-  if (/^[0-9a-fA-F]{40}$/.test(ref)) return ref.toLowerCase();
+  if (/^[0-9a-fA-F]{40}$/.test(ref)) return ref.toLowerCase()
   // Refuse a ref whose name is not valid UTF-8, loose or packed, before any lookup reads around it.
-  await requireRefNames(context);
-  const matches = await matchingRefs(context, ref);
-  if (matches.length > 1)
-    throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129);
-  return matches[0]?.oid ?? (await abbreviatedObject(context, ref)) ?? null;
+  await requireRefNames(context)
+  const matches = await matchingRefs(context, ref)
+  if (matches.length > 1) throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129)
+  return matches[0]?.oid ?? (await abbreviatedObject(context, ref)) ?? null
 }
 
 async function missingRevision(context: GitContext, query: RevisionQuery, ref: string) {
-  if (query.verify) return fatal(context.invocation, "Needed a single revision");
+  if (query.verify) return fatal(context.invocation, "Needed a single revision")
   if (await exists(context.fs, absolute(context.invocation.cwd, ref)))
-    throw new GitFailure("rev-parse path operands are unsupported", 129);
-  await output(context, `${ref}\n`);
+    throw new GitFailure("rev-parse path operands are unsupported", 129)
+  await output(context, `${ref}\n`)
   return fatal(
     context.invocation,
     `ambiguous argument '${ref}': unknown revision or path not in the working tree.\n` +
       "Use '--' to separate paths from revisions, like this:\n" +
       "'git <command> [<revision>...] -- [<file>...]'",
-  );
+  )
 }
 
 async function fatal(invocation: GitInvocation, message: string) {
-  await invocation.stderr(new TextEncoder().encode(`fatal: ${message}\n`));
-  return 128;
+  await invocation.stderr(new TextEncoder().encode(`fatal: ${message}\n`))
+  return 128
 }
