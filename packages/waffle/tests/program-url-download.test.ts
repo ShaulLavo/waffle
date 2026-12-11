@@ -5,8 +5,7 @@ import { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { supervisedHost, type ProcessHostFactory } from "./support/process-host.js"
-import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { pageRootClient } from "./fixtures/page-root-client.js"
+import { adoptPageRoot } from "./support/page-root.js"
 import { inProcessOwner } from "./owner-page-helpers.ts"
 
 let runtime: Runtime | undefined
@@ -362,20 +361,11 @@ test("canceling one execution leaves a joined preload alive", async () => {
   })
   const host = supervisedHost()
   const owner = await create(undefined, undefined, host.processHost, inProcessOwner().source)
-  const service = await owner.processes()
   const supervisor = await host.supervisor(owner)
-  const page = pageRootClient(owner)
-  await service.adoptRuntimeRoot(page.root, { memory: [] })
-  const root = page.root.pid
-  const child = await publishHostSpawn(page.connect(service), root, {
-    executable: "/bin/cat",
-    argv: ["cat"],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
-  await service.admitted(child)
+  const page = await adoptPageRoot(owner)
+  const { service } = page
+  const root = page.pid
+  const child = await page.spawn({ executable: "/bin/cat", argv: ["cat"] })
   const start = supervisor.start(child)
   await fixture.reading
   const preload = owner.programs.preload("cat")

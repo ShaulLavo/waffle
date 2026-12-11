@@ -2,7 +2,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { Worker } from "node:worker_threads"
 import { DescriptorTable, OpenDescription } from "../core/descriptors.js"
-import { TestVfs, createTestVfsIdentity } from "./vfs-test-fs.js"
+import { TestVfs, connectTestVfsPair, createTestVfsIdentity } from "./vfs-test-fs.js"
 import { ProcessABI, ProcessSignalExit } from "../proc/abi.js"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
@@ -30,6 +30,7 @@ import {
   Signal,
   type JobLifetime,
   type ProcessExit,
+  type ProcessHandle,
   type SpawnRequest,
 } from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
@@ -68,7 +69,12 @@ import type { ProcessController } from "../browser/process-broker/contracts.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 import { settledOwner } from "./support/spawn.ts"
 import { ownedSupervisor } from "./support/owned-supervisor.ts"
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
+import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
+import { mainImageOwner } from "./fixtures/image-owner.js"
+import type { RuntimeWorkerRequest } from "../browser/worker.js"
 
+useGlobalWorkerRestore(afterEach)
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!()
@@ -121,6 +127,81 @@ async function brokerRoot(
     pid: transport.pid,
     spawn: (request: SpawnRequest) => spawnFromRoot(broker, client, request),
   }
+}
+/**
+ * A browser broker that launches every image as the page does, in a Worker (here a fake that
+ * records its bootstrap). `stop(pid)` adds an embedder's own teardown to that image's handle, so
+ * global shutdown joins it as an adapter handle; a launched image spawns through its own owner
+ * channel with `client(pid)`.
+ */
+function workerLaunchBroker(
+  registry: ExecutableRegistry,
+  options: {
+    readonly onError?: (error: unknown) => void
+    readonly stop?: (pid: number) => void | Promise<void>
+  } = {},
+) {
+  const identities = new ProcessIdentityAllocator()
+  const requests = new Map<number, RuntimeWorkerRequest>()
+  const ports: MessagePort[] = []
+  class FakeWorker {
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onerror: ((event: ErrorEvent) => void) | null = null
+    postMessage(request: RuntimeWorkerRequest) {
+      requests.set(workerProcessState(request.runtimeProcess!).pid, request)
+      claimBootstrap(request.runtimeProcess)
+    }
+    terminate() {}
+  }
+  cleanups.push(swapGlobalWorker(FakeWorker))
+  const extend = (pid: number, handle: ProcessHandle): ProcessHandle => {
+    const stop = options.stop
+    if (!stop) return handle
+    return {
+      ...handle,
+      terminate: () => Promise.all([handle.terminate(), stop(pid)]).then(() => {}),
+    }
+  }
+  const broker: BrowserProcessBroker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table: new ProcessTable(identities),
+    registry,
+    onError: options.onError,
+    filesystem: spawnableFilesystem({
+      connect(identity) {
+        const { client, server } = connectTestVfsPair(identity)
+        ports.push(client.port, server.port)
+        return client
+      },
+      revoke: revokeVfsIdentity,
+      reap: revokeVfsIdentity,
+      async quiesce() {},
+    }),
+    async launch(context) {
+      const handle = await broker.launchWorker(context, {
+        worker: "https://example.test/fixture-worker.js",
+        request: { module: context.module, args: context.request.argv, env: context.request.env },
+      })
+      return extend(context.pid, handle)
+    },
+  })
+  cleanups.push(() => {
+    for (const port of ports) port.close()
+  })
+  /** The launched image `pid`'s own client, on the owner channel its bootstrap carried. */
+  async function client(pid: number) {
+    await until(() => requests.has(pid))
+    return new WorkerProcessClient({
+      transport: broker.transportFor(pid)!,
+      descriptors: new DescriptorTable(),
+      codec: unusedCodec,
+      postMessage: () => {},
+      ...mainImageOwner(requests.get(pid)!.processOwner),
+    })
+  }
+  return { broker, identities, client }
 }
 /** The reason `spawned` was refused, or undefined if it succeeded; handled at once. */
 const refusal = (spawned: Promise<number>): Promise<unknown> =>
@@ -885,9 +966,9 @@ test("global shutdown retains shared owned dependencies until fences and physica
   expect(findDirectoryJob(f.transport.directory, job)).toBeUndefined()
   expect(Array.from(f.s.table.values())).toEqual([])
 })
-test("browser global shutdown joins failed-launch controller stops and the owning root's stop without a cleanup cycle", async () => {
-  const identities = new ProcessIdentityAllocator()
+test("browser global shutdown joins failed-launch controller stops and parent handles without a cleanup cycle", async () => {
   const registry = new ExecutableRegistry()
+  registry.register("owner", { module, adapter: "fixture" })
   // The page starts the child as it admits it; the rejection waits for its controller.
   const registered = Promise.withResolvers<void>()
   registry.register("reject", {
@@ -901,24 +982,15 @@ test("browser global shutdown joins failed-launch controller stops and the ownin
   const childStop = Promise.withResolvers<void>()
   const ownerStop = Promise.withResolvers<void>()
   let parentStopping = false,
-    childStopping = false
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table: new ProcessTable(identities),
-    registry,
-    onError() {},
-    filesystem: spawnableFilesystem({
-      connect(): never {
-        throw new Error("unused")
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    }),
-    launch() {
-      throw new Error("must not launch a rejected module")
+    childStopping = false,
+    owner = 0
+  const reports: unknown[] = []
+  const { broker, identities, client } = workerLaunchBroker(registry, {
+    onError: (error) => reports.push(error),
+    stop(pid) {
+      if (pid !== owner) return
+      parentStopping = true
+      return ownerStop.promise
     },
   })
   cleanups.push(async () => {
@@ -927,16 +999,13 @@ test("browser global shutdown joins failed-launch controller stops and the ownin
     ownerStop.resolve()
     await broker.dispose()
   })
-  // The root is the caller that owns the child's caller-fatal job; its physical stop is the
-  // parent's handle global shutdown must join.
-  const root = await brokerRoot(broker, identities, {
-    stop() {
-      parentStopping = true
-      return ownerStop.promise
-    },
-  })
+  const root = await brokerRoot(broker, identities)
   const s = await broker.ready()
-  const child = await root.spawn({ ...spec(true), executable: "reject" })
+  // A launched parent: its adapter handle is the parent handle global shutdown joins.
+  owner = await root.spawn({ ...spec(), executable: "owner" })
+  const parent = await client(owner)
+  const child = await publishHostSpawn(parent, owner, { ...spec(true), executable: "reject" })
+  await broker.admitted(child)
   broker.registerController(child, {
     quiesce: () => fence.promise,
     stop() {
@@ -946,23 +1015,23 @@ test("browser global shutdown joins failed-launch controller stops and the ownin
   })
   registered.resolve()
   await s.start(child)
-  const done = s.waitForExit(0, root.pid)
+  const done = s.waitForExit(root.pid, owner)
   let disposed = false
   const disposal = broker.dispose().then(() => {
     disposed = true
   })
   expect(parentStopping).toBe(false)
   fence.resolve()
-  await turn()
-  expect(parentStopping).toBe(true)
+  await until(() => parentStopping)
   expect(childStopping).toBe(true)
-  expect(s.get(root.pid)?.result).toBeNull()
+  expect(s.get(owner)?.result).toBeNull()
   childStop.resolve()
   await turn()
   expect(disposed).toBe(false)
   ownerStop.resolve()
   await disposal
   expect(await done).toMatchObject({ kind: "signaled", code: 9 })
+  expect(reports).toMatchObject([{ message: "module rejected" }])
 })
 for (const fatal of [false, true])
   test(`actual blocked worker CLEANUP is notified by retirement and preserves fatal/handled signals (fatal=${fatal})`, async () => {
@@ -1438,30 +1507,15 @@ test("a page pump mirrors a shared ordinary disarm into the host job record", as
   expect(f.s.job(job)?.lifetimeState).toBe("disarmed")
   expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull()
 })
-test("the default browser broker console report lists a failed physical stop as its cleanup cause and redacts URL secrets", async () => {
-  const identities = new ProcessIdentityAllocator()
+test("the default browser broker console report lists a failed physical stop cause and redacts URL secrets", async () => {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "fixture" })
   const stopError = new Error(
     "worker refused stop at https://agent:hunter2@stop.example/v1?token=s1#f1",
   )
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: inProcessOwner().source,
-    reservations: testReservations(),
-    identities,
-    table: new ProcessTable(identities),
-    registry,
-    filesystem: spawnableFilesystem({
-      connect(): never {
-        throw new Error("unused")
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    }),
-    launch: () => ({
-      terminate: () => Promise.reject(stopError),
-    }),
+  let child = 0
+  const { broker, identities, client } = workerLaunchBroker(registry, {
+    stop: (pid) => (pid === child ? Promise.reject(stopError) : undefined),
   })
   const spy = spyOn(console, "error").mockImplementation(() => {})
   const reported = (text: string) =>
@@ -1473,12 +1527,14 @@ test("the default browser broker console report lists a failed physical stop as 
   try {
     const root = await brokerRoot(broker, identities)
     const s = await broker.ready()
-    const child = await root.spawn(spec())
-    await s.start(child)
-    s.kill(child, 9)
-    // The failed stop is reported at once, then listed as the cause of the broker's cleanup failure.
-    await until(() => reported("worker refused stop") !== undefined)
-    expect(reported("worker refused stop")).toContain(redacted)
+    const owner = await root.spawn(spec())
+    child = await publishHostSpawn(await client(owner), owner, spec(true))
+    await broker.admitted(child)
+    // Killing the parent closes its caller-fatal job; the child's refused stop fails the job's
+    // physical retirement, which the default report shows with its redacted cause.
+    s.kill(owner, 9)
+    await until(() => reported("process physical retirement failed") !== undefined)
+    expect(reported("process physical retirement failed")).toContain(`caused by ${redacted}`)
     expect(
       await broker.dispose().then(
         () => undefined,

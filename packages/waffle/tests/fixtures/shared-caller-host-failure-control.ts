@@ -1,10 +1,9 @@
 import assert from "node:assert/strict"
 import { createRuntime } from "../../runtime.js"
 import { captureProcessObserver } from "../../proc/observation.js"
-import { publishHostSpawn } from "../../proc/owner/host-spawn.js"
 import { supervisedHost } from "../support/process-host.js"
 import { inProcessOwner } from "../owner-page-helpers.js"
-import { pageRootClient } from "./page-root-client.js"
+import { adoptPageRoot } from "../support/page-root.js"
 
 const NativeWorker = globalThis.Worker
 const workers: Worker[] = []
@@ -53,20 +52,11 @@ try {
       ),
   })
   await runtime.filesystem.writeFile("/host", "registered", { mode: 0o755 })
-  const service = await runtime.processes()
   const supervisor = await host.supervisor(runtime)
-  const page = pageRootClient(runtime)
-  await service.adoptRuntimeRoot(page.root, { memory: [] })
-  const root = page.root.pid
-  const pid = await publishHostSpawn(page.connect(service), root, {
-    executable: "/host",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  })
-  await service.admitted(pid)
+  const page = await adoptPageRoot(runtime)
+  const { service } = page
+  const root = page.pid
+  const pid = await page.spawn({ executable: "/host", job: -1 })
   service.registerController(pid, {
     filesystem: runtime.filesystem.createIdentity(),
     launch() {

@@ -48,6 +48,7 @@ function carriesFailure(
     reason.errors.length === 2 &&
     Object.is(reason.errors[0], failure) &&
     cleanup instanceof AggregateError &&
+    cleanup.errors.length > 0 &&
     cleanup.errors.every((error) => Object.is(error, failure))
   )
 }
@@ -223,7 +224,11 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
     // The broker reports an adapter's failed physical stop, then its own cleanup failure.
     reports: reports.map((report) => {
       if (Object.is(report, failure)) return "failure"
-      if (report instanceof AggregateError && report.errors.every((error) => error === failure))
+      if (
+        report instanceof AggregateError &&
+        report.errors.length > 0 &&
+        report.errors.every((error) => error === failure)
+      )
         return "cleanup"
       return "other"
     }),

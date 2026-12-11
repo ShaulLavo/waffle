@@ -949,8 +949,15 @@ test("a long-running runtime root does not retain settled child filesystem fence
     table,
     registry,
     filesystem: unusedFilesystem(),
-    launch: () => ({ terminate() {} }),
+    // A launched child's physical stop is scheduled only after its quiescence was published,
+    // which drops its settled fence while the child is still registered.
+    launch: (context) => ({
+      terminate() {
+        fencesAtStop.push(fences.has(context.pid))
+      },
+    }),
   })
+  const fencesAtStop: boolean[] = []
   const fences = Reflect.get(broker, "fences") as Map<number, Promise<void>>
   let fence: Promise<void>
   const controller = { quiesce: () => fence }
@@ -974,6 +981,8 @@ test("a long-running runtime root does not retain settled child filesystem fence
       expect(table.get(child)?.result).toBeNull()
       release!()
       await completion
+      expect(fencesAtStop).toEqual([false])
+      fencesAtStop.length = 0
       let reaped: ProcessExit | null = null
       await until(() => (reaped = client.wait(root.pid, child)) !== null)
       expect(reaped).toMatchObject({ kind: "exited", code: 0 })
@@ -2360,6 +2369,86 @@ test("a controller registered before module rejection fences and settles physica
   }
 })
 
+test("a throwing exited notification registered before module rejection cannot skip the fenced physical stop", async () => {
+  const identities = new ProcessIdentityAllocator(),
+    table = new ProcessTable(identities),
+    registry = new ExecutableRegistry()
+  const rejected = gatedModule(() => {
+    throw new Error("module rejected")
+  })
+  registry.register("rejected", {
+    adapter: "external",
+    module: rejected.module,
+    interruptible: true,
+  })
+  const failure = new Error("exited notification failed"),
+    errors: unknown[] = [],
+    events: string[] = []
+  let release!: () => void, releaseStop!: () => void
+  const fence = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const physical = new Promise<void>((resolve) => {
+    releaseStop = resolve
+  })
+  const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table,
+    registry,
+    onError(error) {
+      errors.push(error)
+      // An admitted child's start failure reaches the host as soon as it is selected.
+      events.push(error === failure ? "error" : "start-failure")
+    },
+    filesystem: unusedFilesystem(),
+    launch() {
+      throw new Error("must not launch")
+    },
+  })
+  try {
+    const { root, supervisor, pid } = await ownerFixtureChild(broker, identities, "rejected")
+    broker.registerController(pid, {
+      revoke() {
+        events.push("revoke")
+      },
+      quiesce() {
+        events.push("fence")
+        return fence
+      },
+      exited() {
+        events.push("exited")
+        throw failure
+      },
+      stop() {
+        events.push("stop")
+        return physical
+      },
+      retired() {
+        events.push("retired")
+      },
+    })
+    rejected.open()
+    await supervisor.start(pid)
+    expect(events).toEqual(["start-failure", "revoke", "fence"])
+    release()
+    await until(() => events.includes("stop"))
+    expect(events).toEqual(["start-failure", "revoke", "fence", "stop"])
+    releaseStop()
+    expect((await supervisor.waitForExit(root, pid)).kind).toBe("start-failed")
+    await until(() => !registeredControllers(broker).has(pid))
+    // An admitted child's exit publishes only after its physical stop retires the controller, so
+    // the throwing notification never runs and only the start failure is reported.
+    expect(events).toEqual(["start-failure", "revoke", "fence", "stop", "retired"])
+    expect(errors).toMatchObject([{ message: "module rejected" }])
+  } finally {
+    release()
+    releaseStop()
+    await broker.dispose()
+  }
+})
+
 test("lazy external roots revoke before fencing without activating a supervisor", async () => {
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities)
@@ -2646,7 +2735,9 @@ for (const exitAt of ["after launch", "during launch", "launch throws"] as const
       // A failed start first reports the admitted child's diagnostic to the host.
       const reported = exitAt === "after launch" ? [] : ["error"]
       expect(events).toEqual(reported.concat(["exited", physicalStop]))
-      expect(errors).toHaveLength(reported.length)
+      expect(errors).toMatchObject(
+        exitAt === "after launch" ? [] : [{ message: "reentrant startup failure" }],
+      )
       release()
       const expected = reported.concat(["exited", physicalStop, "retired", "error"])
       if (exitAt === "launch throws") expected.push("error")
