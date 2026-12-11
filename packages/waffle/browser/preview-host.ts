@@ -113,8 +113,8 @@ function rootOrigin(input: string): string {
 
 function authorized(input: unknown, grant: PreviewHostAuthorization): boolean {
   return (
-    !!input &&
     typeof input === "object" &&
+    input !== null &&
     "owner" in input &&
     input.owner === grant.owner &&
     "port" in input &&

@@ -1099,8 +1099,8 @@ async function rootChild(root: string, expected: unknown, port: number): Promise
       emergencyReceipt("root-child", state.failures, {
         pid: process.pid,
         root,
-        contextOwned: !!state.context,
-        browserOwned: !!state.browser,
+        contextOwned: Boolean(state.context),
+        browserOwned: Boolean(state.browser),
         serverPort: state.server?.port,
         captureRecovery: state.capture,
       })
@@ -1147,8 +1147,8 @@ async function rootChild(root: string, expected: unknown, port: number): Promise
     emergencyReceipt("root-child", state.failures, {
       pid: process.pid,
       root,
-      contextOwned: !!state.context,
-      browserOwned: !!state.browser,
+      contextOwned: Boolean(state.context),
+      browserOwned: Boolean(state.browser),
       serverPort: state.server?.port,
       captureRecovery: state.capture,
     })

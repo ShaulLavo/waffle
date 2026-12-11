@@ -324,7 +324,7 @@ export class NetHelper {
       const local = expected
         ? this.namespace.activeListener(port)?.local
         : this.namespace.address(port)
-      return !!local && (!expected || local === expected) && this.live()
+      return Boolean(local) && (!expected || local === expected) && this.live()
     }
     let connection: CancellableConnection | null = null
     let abandoned = false

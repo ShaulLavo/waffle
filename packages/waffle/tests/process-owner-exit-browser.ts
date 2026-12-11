@@ -68,7 +68,7 @@ function observeExitHint(prefix: string) {
       name,
       options,
       (lock: Lock | null) => {
-        granted = !!lock
+        granted = Boolean(lock)
         return Reflect.apply(callback, undefined, [lock])
       },
     ])
@@ -380,7 +380,7 @@ export async function refusedStartupDisposal() {
     (error: unknown) => Object.assign(outcome, { done: true, error }),
   )
   try {
-    await until(() => !!outcome.done, "Disposal waited on a refused, terminated kernel")
+    await until(() => Boolean(outcome.done), "Disposal waited on a refused, terminated kernel")
     return {
       startupRefused: /Invalid tmpfs memory budget/.test(String(startupError)),
       disposalSettled: outcome.error === undefined || outcome.error === startupError,
@@ -437,7 +437,7 @@ export async function kernelStartupWithoutHandshake() {
     await disposed
     await new Promise((resolve) => setTimeout(resolve, shutdownTimeoutMs * 3))
     return {
-      admissionCancelled: !!handshake && !initSent && stopped,
+      admissionCancelled: Boolean(handshake) && !initSent && stopped,
       guardReleased: !Reflect.has(globalThis, Symbol.for("waffle.runtime.owner")),
       askedNothing: !sent.includes("endParkedWaits"),
       notLost: runtime.filesystem.state.status === "disposed",
@@ -549,7 +549,7 @@ export async function kernelExitWithoutProof() {
   const disposed = runtime.dispose()
   const first = settledOutcome(disposed)
   try {
-    await until(() => !!first.done, "Disposal waited indefinitely for kernel exit proof")
+    await until(() => Boolean(first.done), "Disposal waited indefinitely for kernel exit proof")
     const unproven = {
       stopReportedUnproven: /Kernel Worker exit is unproven/.test(String(first.error)),
       chargesHeld: before > 0 && lanes() === before,
@@ -563,7 +563,7 @@ export async function kernelExitWithoutProof() {
       () => lanes() === 0 && !Reflect.has(globalThis, guard),
       "A late kernel exit proof did not finish disposal",
     )
-    await until(() => !!again.done, "A later disposal did not join the late proof")
+    await until(() => Boolean(again.done), "A later disposal did not join the late proof")
     return { ...unproven, lateProofFinished: true, laterDisposeJoined: !again.error }
   } finally {
     locks.query = query
@@ -703,7 +703,7 @@ export async function kernelShutdownDeadlineWaitsForExitProof() {
     }
     locks.query = query
     releaseQuery.resolve()
-    await until(() => !!outcome.done, "Disposal did not finish after late exit proof")
+    await until(() => Boolean(outcome.done), "Disposal did not finish after late exit proof")
     return {
       ...beforeProof,
       lanesReturned: rootLaneCount(ledger) === 0,

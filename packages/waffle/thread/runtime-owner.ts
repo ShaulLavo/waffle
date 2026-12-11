@@ -414,7 +414,7 @@ export class RuntimeThreadOwner {
         thread,
         memory,
         waits,
-        terminal: () => !!this.winner(),
+        terminal: () => Boolean(this.winner()),
         retain: (registration) => route.retain(registration.buffer),
         failed: (error) => {
           route.failed(error)
@@ -684,8 +684,8 @@ export class RuntimeThreadOwner {
 }
 function sameThread(a: ThreadKey, b: unknown): boolean {
   return (
-    !!b &&
     typeof b === "object" &&
+    b !== null &&
     "directory" in b &&
     "pid" in b &&
     "tid" in b &&

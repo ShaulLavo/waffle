@@ -165,7 +165,7 @@ function controlTermination(helperUrl: string, fail: boolean) {
           id: this.observed.id,
           worker,
           requests: this.observed.requests,
-          fenced: !!fence && Atomics.load(fence, 1) === 1,
+          fenced: fence !== undefined && Atomics.load(fence, 1) === 1,
         })
         const physical = super.terminate()
         if (!this.observed.helper) return Promise.resolve(physical)
