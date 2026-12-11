@@ -9,8 +9,9 @@ Until this lands, `nodeWorkers()` has no equivalent: its filesystem is memory st
 
 ## Host directory mounts on Node
 
-A Node runtime can mount a host directory at a guest path, so a program run by a Node embedder
-reads and writes real files. bun-wasm's Node host needs it to give Bun's CLI the host's working
+Planned for Linux: a Node runtime mounts a host directory at a guest path, so a program run by a
+Node embedder reads and writes real files. Today `main` has the read-only driver with no
+production caller yet. bun-wasm's Node host needs it to give Bun's CLI the host's working
 tree.
 
 - **Shape.** A `node:fs` storage backend behind the VFS, owned by the kernel Worker beside memory,
@@ -26,32 +27,43 @@ tree.
   conformance suite runs against the new backend, plus escape tests.
 - **Prior art.** Node's `node:wasi` preopens, Wasmtime's and WASIX's directory mapping, and the
   BrowserFS and ZenFS Node backends.
-- **Platforms.** Linux first. Node's `fs` has no `openat`, so the backend resolves each name
-  against a directory descriptor it holds, through `/proc/self/fd/<fd>/<name>` with
-  `O_NOFOLLOW`. On every other platform a host mount fails with `ENOTSUP`, and the message names
+- **Platforms.** Linux first. Node's `fs` has no `openat`, so every name operation goes through a
+  directory descriptor the backend holds, spelled `/proc/self/fd/<fd>/<name>`. The held
+  descriptor is the common boundary. A child is opened `O_PATH|O_NOFOLLOW`, and `lstat`,
+  `readlink` and listing go through the held parent the same way. A data open reopens the
+  checked object through its own descriptor's magic link, never by name. On every other platform a host mount fails with `ENOTSUP`, and the message names
   the platform.
 - **macOS (decided: stays unsupported, read-only mounts included).** Probes on macOS 27.2.1
-  (APFS, Node 26 and Bun 1.4, three runs each) ruled out every Darwin replacement for the Linux
-  mechanism:
-  - `O_NOFOLLOW_ANY` (numeric `0x20000000`) does refuse a symlink anywhere in an open's path.
-    It covers opens only. `lstat`, `readlink`, `opendir` and the namespace calls still follow an
-    intermediate symlink.
+  (APFS, Node 26 and Bun 1.4, three runs each) found no complete replacement for the Linux
+  mechanism among the tested candidates and the public `fs` exports, promises and file handles:
+  - `O_NOFOLLOW_ANY` (numeric `0x20000000`) refuses a symlink anywhere in an open's path. It
+    covers opens only: `lstat`, `readlink` and the namespace calls still followed an intermediate
+    symlink, and `opendir` followed a symlink named directly.
   - `/dev/fd/N` matches the held directory itself, but a child lookup through it fails `ENOENT`
     and listing it fails `ENOTDIR`, so it cannot stand in for `/proc/self/fd/N/name`.
-  - `fcntl(F_GETPATH)` returns a path that goes stale after a host rename. Node and Bun expose no
-    `openat` or other `*at` calls.
-  - `O_EVTONLY`, the only metadata-only open, has observable effects on FIFOs, so it cannot check
-    an entry's type before the data open.
+  - `fcntl(F_GETPATH)` returns a path that goes stale once that path is renamed. The tested `fs`
+    APIs expose no `openat` or other `*at` call. A native `openat` did find a child after its
+    parent was renamed, and both runtimes can reach such calls through FFI, so a native backend
+    is the only route left (below).
+  - `O_EVTONLY` is an event-notification flag. It still allowed data reads, and holding it let a
+    nonblocking FIFO writer open, so it cannot give a side-effect-free type check for an
+    arbitrary entry. `O_SEARCH` and `O_SYMLINK` help only for directories and symlinks.
   - APFS birth time is settable through `utimes`, so APFS must never count as a
     stable-birth-time filesystem.
-  - `renameatx_np(RENAME_EXCL)` through `node:ffi` and `bun:ffi` does give an atomic no-replace
-    rename, but that fixes one operation only.
+  - `renameatx_np(RENAME_EXCL)` through `node:ffi` and `bun:ffi` refuses to replace a distinct
+    existing destination. XNU still allows a case-only rename of the same entry on a
+    case-insensitive filesystem. It fixes one operation only.
+
+  Read-only mounts need the same guarantees. Listing and reading a symlink need a stable held
+  parent, and a data open must reach the exact object whose type and mount were checked. A host
+  rename can redirect a path rebuilt from names even when every component is still a directory.
 
   Reopen only with a descriptor-relative native backend behind `HostCalls`. It must check type
-  and mount before every data open, prove a mount key on real Darwin mounts, and keep blocking
-  calls off the kernel thread. A fallback that checks each path component with `lstat` and then
-  uses the joined path stays ruled out: a guest running two processes can swap a directory for an
-  outside symlink between one process's check and its use.
+  and mount before every data open and then open that checked object without a second lookup by
+  name. It must also prove a mount key on real Darwin mounts and keep blocking calls off the
+  kernel thread. A fallback that checks each path component with `lstat` and then uses the joined
+  path stays ruled out: a guest running two processes can swap a directory for an outside symlink
+  between one process's check and its use.
 - **Owed by the host-directory driver.** The driver interface it needs (description hooks and
   `ContentRoot.reusable`) is in place; these land with the driver itself:
   - **Mid-read `ESTALE`.** A revision read can fail with `ESTALE` once the host changes the file.
