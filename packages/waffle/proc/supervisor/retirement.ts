@@ -564,8 +564,10 @@ export class ProcessRetirement {
       }
     }
     if (fenceFailed) {
-      // The retirement already failed closed; a later rejection of its fence adds nothing to report.
-      if (quiescence) void quiescence.catch(() => {})
+      // The retirement already failed closed. Its fence, or the owned closures when no fence
+      // began, can still fail for another reason, which is reported; the recorded failure is not.
+      const late = quiescence ?? owned
+      if (late) void late.catch((error) => this.reportLateFenceFailure(record, error))
       return
     }
     if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
@@ -746,6 +748,15 @@ export class ProcessRetirement {
       record.revocationFailure ??= { error }
       this.host.report(error)
     }
+  }
+  /** Reports each failure in `error` that the record's failed retirement has not reported. */
+  private reportLateFenceFailure(record: ProcessRecord, error: unknown): void {
+    const reported: unknown[] = []
+    if (record.retirement?.kind === "failed")
+      appendDistinctErrors(reported, record.retirement.error)
+    const late: unknown[] = []
+    appendDistinctErrors(late, error)
+    for (const failure of late) if (!reported.includes(failure)) this.host.report(failure)
   }
   private failRetirementFence(record: ProcessRecord, error: unknown): void {
     record.retirement = { kind: "failed", error }

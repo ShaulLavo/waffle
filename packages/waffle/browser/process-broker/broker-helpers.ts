@@ -267,9 +267,7 @@ export function runSuspendFences(
       const pending = quiesce(pid)
       if (pending) void pending.catch(report)
     } catch (error) {
-      const failed = Promise.reject(error)
-      fences.set(pid, failed)
-      void failed.catch(report)
+      fences.set(pid, Promise.reject(error))
     }
   }
 }
