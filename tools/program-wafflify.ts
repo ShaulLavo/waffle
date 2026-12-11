@@ -81,7 +81,7 @@ export function wafflifyExecutable(): string {
 }
 
 /** The interrupt profile the runtime's loader infers for the program's bytes. */
-function programProfile(bytes: Uint8Array, prepared: boolean): InterruptRewriteProfile {
+export function programProfile(bytes: Uint8Array, prepared: boolean): InterruptRewriteProfile {
   const { declarations, profiles } = runtime()
   return declarations.inspectThreadSource(bytes, { prepared })
     ? profiles.InterruptProfile.Supervised
