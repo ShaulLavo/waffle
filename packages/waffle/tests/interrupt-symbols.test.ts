@@ -823,7 +823,7 @@ test("gzip-encoded HTTP response with compressed Content-Length succeeds and enf
       await fetchSymbolSidecar({ url, sha256: sidecar.sha256 }, { maxBytes: tooSmallBudget }),
     ).toBeUndefined()
   } finally {
-    server.stop(true)
+    await server.stop(true)
   }
 })
 

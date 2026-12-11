@@ -11,12 +11,29 @@ import type { PinWordRegistry } from "../kernel/slot-table.js"
 import type { HandledRequest } from "./page-replies.js"
 import {
   KernelRequestType,
+  kernelRequestGuard,
   type InstalledSocketFd,
-  type KernelWorkerRequest,
+  type KernelRequestOf,
   type ProcessContextRef,
   type ReservedSocketSlot,
   type SocketInstallSpec,
 } from "./protocol.js"
+
+const SOCKET_RESERVATION_REQUESTS = [
+  KernelRequestType.GET_PROCESS_CONTEXT,
+  KernelRequestType.INSTALL_SOCKET_FDS,
+  KernelRequestType.RESERVE_SOCKET_SLOT,
+  KernelRequestType.COMMIT_SOCKET_SLOT,
+  KernelRequestType.CANCEL_SOCKET_SLOT,
+  KernelRequestType.CANCEL_WORKER_SOCKET_RESERVATIONS,
+  KernelRequestType.REGISTER_PIN_TABLE,
+  KernelRequestType.UNREGISTER_PIN_TABLE,
+] as const
+
+export type SocketReservationRequest = KernelRequestOf<(typeof SOCKET_RESERVATION_REQUESTS)[number]>
+
+/** The process-context, socket-slot and pin-table requests `SocketReservations` answers. */
+export const isSocketReservationRequest = kernelRequestGuard(SOCKET_RESERVATION_REQUESTS)
 
 export interface SocketProcessContext {
   readonly contextKey: bigint
@@ -211,7 +228,7 @@ export class SocketReservationTracker {
     this.pinRegistry.unregisterTable(tableId)
   }
 
-  dispatch(req: KernelWorkerRequest): HandledRequest | undefined {
+  dispatch(req: SocketReservationRequest): HandledRequest {
     switch (req.type) {
       case KernelRequestType.GET_PROCESS_CONTEXT:
         return { response: { id: req.id, ok: true, result: this.getProcessContext(req.context) } }
@@ -273,8 +290,6 @@ export class SocketReservationTracker {
       case KernelRequestType.UNREGISTER_PIN_TABLE:
         this.unregisterPinTable(req.tableId)
         return { response: { id: req.id, ok: true } }
-      default:
-        return undefined
     }
   }
 

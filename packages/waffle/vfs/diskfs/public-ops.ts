@@ -149,7 +149,8 @@ export async function bootstrapDiskfsVolume(
 
   const selection = selectSuperblock(head.slot0, head.slot1, options.expectedUuid)
   const { envelope, activeSlot, forcedReadOnly } = selection
-  const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly)
+  const effectiveReadOnly =
+    Boolean(disk.readOnly) || Boolean(options.readOnly) || Boolean(forcedReadOnly)
   // The root is checked against the superblock's own format; the backend's comes after.
   const rootRecord = classifiedRootRecord(head.root, envelope, selection.unsupported)
   if (head.unsupportedFormat) {

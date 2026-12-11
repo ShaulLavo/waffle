@@ -175,7 +175,13 @@ async function race(
 async function readIndexOnce(root: Root, valid: ReadonlySet<string>): Promise<readonly string[]> {
   await root.stat("index")
   const fd = await root.open("index", { access: "read" })
-  const text = dec.decode(await readAllBytes(fd).finally(() => fd.close()))
+  let read: Uint8Array
+  try {
+    read = await readAllBytes(fd)
+  } finally {
+    await fd.close()
+  }
+  const text = dec.decode(read)
   const { bytes } = await root.readFile("index")
   const fdFailure = valid.has(text) ? [] : [`fd read saw ${text.slice(0, 24)}`]
   const fileFailure = valid.has(dec.decode(bytes)) ? [] : ["readFile saw a partial payload"]

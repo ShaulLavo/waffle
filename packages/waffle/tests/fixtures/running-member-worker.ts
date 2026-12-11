@@ -35,7 +35,7 @@ function park(request: MemoryGroupMemberRequest, base: number): void {
   const member = createGroupMember(request, { checkActive() {} })
   postMessage({ event: "running" })
   try {
-    member.imports.futex_wait32!(base, 0, -1n)
+    member.imports.futex_wait32(base, 0, -1n)
   } finally {
     member.dispose()
   }

@@ -3967,7 +3967,8 @@ test("the kernel's half of an authority lane waits for its exit proof, not its t
   const stop = host.stopOwnedWorker.bind(host)
   const proof = Promise.withResolvers<void>()
   host.stopOwnedWorker = () => {
-    stop()
+    // The real stop runs now; the test decides the exit proof through `proof`.
+    void stop()
     return proof.promise
   }
   let retired = false
@@ -4050,7 +4051,8 @@ for (const request of ["admission", "fence"] as const)
     const stop = host.stopOwnedWorker.bind(host)
     const proof = Promise.withResolvers<void>()
     host.stopOwnedWorker = () => {
-      stop()
+      // The real stop runs now; the test decides the exit proof through `proof`.
+      void stop()
       return proof.promise
     }
     // A stop outside disposal, as a refused startup's: the facade is not sealed.

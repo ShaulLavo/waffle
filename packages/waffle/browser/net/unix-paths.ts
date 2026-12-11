@@ -11,7 +11,7 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 /** The socket-only filesystem session admitted for one helper's scope. */
 export interface AttachedSocketScope {
   readonly client: {
-    asyncCall(operation: string, args: unknown[]): Promise<any>
+    asyncCall(operation: string, args: unknown[]): Promise<unknown>
     dispose(): void
   }
   readonly root: FileHandle
@@ -216,9 +216,8 @@ export function filesystemScope({ client, root, rootIno }: AttachedSocketScope):
   return {
     async bind(path) {
       const lease = nextLease++
-      const result: { binding: SocketBinding; name: string } | { error: number } =
-        await client.asyncCall("bindSocketPath", [root, path, lease])
-      if ("error" in result) return result.error
+      const result = bindReply(await client.asyncCall("bindSocketPath", [root, path, lease]))
+      if (typeof result === "number") return result
       const socket: SocketLease = Object.freeze({
         key: Object.freeze({
           rootIno,
@@ -231,23 +230,17 @@ export function filesystemScope({ client, root, rootIno }: AttachedSocketScope):
       return socket
     },
     async target(path) {
-      const result: { mountKey?: number; ino: number } | { error: number } = await client.asyncCall(
-        "connectSocket",
-        [root, path],
-      )
-      return "error" in result
-        ? result.error
+      const result = connectReply(await client.asyncCall("connectSocket", [root, path]))
+      return typeof result === "number"
+        ? result
         : { rootIno, mountKey: result.mountKey ?? 0, ino: result.ino }
     },
     async unbind(socket, unlink) {
       const entry = bindings.get(socket)
       if (!entry) return EBADF
-      const status: number = await client.asyncCall("unbindSocket", [
-        entry.binding,
-        entry.name,
-        entry.lease,
-        unlink,
-      ])
+      const status = statusReply(
+        await client.asyncCall("unbindSocket", [entry.binding, entry.name, entry.lease, unlink]),
+      )
       // ENOENT: the original edge no longer names this lease (moved or replaced). Settled.
       return status === ENOENT ? 0 : status
     },
@@ -255,4 +248,72 @@ export function filesystemScope({ client, root, rootIno }: AttachedSocketScope):
       client.dispose()
     },
   }
+}
+
+/** The filesystem Worker's replies cross a message boundary; a malformed one is a fault. */
+function malformedReply(operation: string): TypeError {
+  return new TypeError(`The filesystem sent a malformed ${operation} reply`)
+}
+
+function replyObject(value: unknown, operation: string): object {
+  if (typeof value !== "object" || value === null) throw malformedReply(operation)
+  return value
+}
+
+/** Handles, inodes, mount keys and statuses: whole numbers no lower than zero. */
+function isWhole(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
+/** A reply's errno: absent, or a real (positive) errno. Anything else is malformed. */
+function replyError(value: object, operation: string): number | undefined {
+  if (!("error" in value)) return undefined
+  if (isWhole(value.error) && value.error > 0) return value.error
+  throw malformedReply(operation)
+}
+
+/** A reply's optional `mountKey`: absent, or the number it must be. */
+function replyMountKey(value: object): { readonly mountKey?: number } | undefined {
+  if (!("mountKey" in value) || value.mountKey === undefined) return {}
+  return isWhole(value.mountKey) ? { mountKey: value.mountKey } : undefined
+}
+
+function socketBinding(value: unknown): SocketBinding | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  if (!("node" in value) || !isWhole(value.node)) return undefined
+  if (!("parent" in value) || !isWhole(value.parent)) return undefined
+  if (!("ino" in value) || !isWhole(value.ino)) return undefined
+  if (!("parentIno" in value) || !isWhole(value.parentIno)) return undefined
+  const mountKey = replyMountKey(value)
+  if (!mountKey) return undefined
+  return {
+    node: value.node,
+    parent: value.parent,
+    ino: value.ino,
+    parentIno: value.parentIno,
+    ...mountKey,
+  }
+}
+
+function bindReply(value: unknown): { binding: SocketBinding; name: string } | number {
+  const reply = replyObject(value, "bind")
+  const error = replyError(reply, "bind")
+  if (error !== undefined) return error
+  const binding = "binding" in reply ? socketBinding(reply.binding) : undefined
+  if (!binding || !("name" in reply) || typeof reply.name !== "string") throw malformedReply("bind")
+  return { binding, name: reply.name }
+}
+
+function connectReply(value: unknown): { mountKey?: number; ino: number } | number {
+  const reply = replyObject(value, "connect")
+  const error = replyError(reply, "connect")
+  if (error !== undefined) return error
+  const mountKey = replyMountKey(reply)
+  if (!("ino" in reply) || !isWhole(reply.ino) || !mountKey) throw malformedReply("connect")
+  return { ino: reply.ino, ...mountKey }
+}
+
+function statusReply(value: unknown): number {
+  if (!isWhole(value)) throw malformedReply("unbind")
+  return value
 }

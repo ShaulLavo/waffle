@@ -33,7 +33,7 @@ async function closeSession(
   try {
     if (session) await command(driver, `/session/${session}`, undefined, "DELETE")
   } finally {
-    server?.stop(true)
+    await server?.stop(true)
   }
 }
 /** @public Uses a task-owned desktop Safari session, never a simulator or Playwright WebKit. */
