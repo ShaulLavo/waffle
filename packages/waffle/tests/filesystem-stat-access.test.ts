@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { DeviceNumber, type FileStat, type FileSystem } from "../core/filesystem.js"
+import { DeviceNumber, ReservedDevice, type FileStat, type FileSystem } from "../core/filesystem.js"
 import {
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
@@ -383,6 +383,45 @@ test("stat of /dev/null with no filesystem entry reports what fstat of an opened
     expect([name, flags, { ...stat.stat!, ino: ino() }]).toEqual([name, flags, expected])
   }
   expect(harness.pathExt("dev/null/").errno).toBe(ENOTDIR)
+})
+
+test("st_dev names each filesystem, so equal inode numbers on two filesystems are two files", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() })
+  cleanup.push(() => fs.close())
+  fs.writeFile("/file", "x")
+  fs.mkdirp("/etc")
+  const harness = createExtHarness(fs, { machineId: MACHINE_ID })
+  const identity = (name: string) => {
+    expect([name, harness.pathExt(name).errno]).toEqual([name, 0])
+    const view = new DataView(harness.memory.buffer)
+    return { dev: view.getBigUint64(STAT, true), ino: view.getBigUint64(STAT + 8, true) }
+  }
+  const root = identity(".")
+  const file = identity("file")
+  const devfs = identity("dev")
+  // The root directory and devfs's own root are both inode 1; their devices tell them apart.
+  expect(devfs.ino).toBe(root.ino)
+  expect(devfs.dev).not.toBe(root.dev)
+  expect(root.dev).not.toBe(0n)
+  expect(file.dev).toBe(root.dev)
+  expect(identity("dev/null").dev).toBe(devfs.dev)
+  // devfs keeps its reserved number, which a terminal's descriptor reports too.
+  expect(devfs.dev).toBe(BigInt(ReservedDevice.DEVFS))
+  // Files the runtime makes up share one device that no filesystem takes.
+  expect(identity("etc/hosts").dev).toBe(BigInt(ReservedDevice.RUNTIME))
+  expect(identity("etc/machine-id").dev).toBe(BigInt(ReservedDevice.RUNTIME))
+  const bareNull = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
+  expect(harness.fdExt(bareNull).errno).toBe(0)
+  const view = new DataView(harness.memory.buffer)
+  expect([view.getBigUint64(STAT, true), view.getBigUint64(STAT + 8, true)]).toEqual([
+    BigInt(ReservedDevice.RUNTIME),
+    BigInt(NULL_DEVICE_INODE),
+  ])
+  // A second filesystem takes a device of its own.
+  const other = new TestVfs()
+  cleanup.push(() => other.close())
+  other.writeFile("/file", "x")
+  expect(other.stat(other.lookupHandle("/file", false)!).dev).not.toBe(Number(file.dev))
 })
 
 test("an opened /dev/zero reports 1:5 through its descriptor", () => {

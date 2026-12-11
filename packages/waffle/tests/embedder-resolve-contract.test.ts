@@ -205,6 +205,7 @@ function terminalFilesystem(trailingSlash: unknown, mutate = false): FileSystem 
       if (mutate && issued) issued.trailingSlash = true
       return {
         kind: NodeKinds.FILE,
+        dev: 1,
         ino: 5,
         nlink: 1,
         size: 0,
