@@ -360,7 +360,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
 
       // A listing names each entry once, with the number stat reports.
       const listed = await collectEntries(root.readdir("docs"))
-      expect(listed.map((entry) => dec.decode(entry.name)).sort()).toEqual([
+      expect(listed.map((entry) => dec.decode(entry.name)).toSorted()).toEqual([
         "empty",
         "link",
         "readme.txt",
@@ -378,7 +378,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
       async () => {
         const root = await openUnderTest(LISTING_TREE)
         const whole = await collectReaddir(root.readdir("many"))
-        expect(whole.map((name) => dec.decode(name)).sort()).toEqual(LISTING_NAMES.toSorted())
+        expect(whole.map((name) => dec.decode(name)).toSorted()).toEqual(LISTING_NAMES.toSorted())
         const paged = await collectReaddir(root.readdir("many", { pageEntries: 3 }))
         expect(paged.map((name) => dec.decode(name))).toEqual(whole.map((name) => dec.decode(name)))
 
