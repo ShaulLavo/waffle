@@ -297,7 +297,12 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`.
+with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
+every state of its process. While the process lives or is a zombie, the entry is owned by the
+process. A zombie's `cmdline`, `exe`, `fd` and `fd/N` used to fail with `ENOENT` and now stat
+too. An `fd/N` whose descriptor has closed reports size 0. Once the process is reaped, the entry
+keeps its kind and mode and reports root ownership and size 0, so `SEEK_END` on `cmdline`
+returns 0. A path lookup of a reaped pid fails with `ENOENT`.
 
 Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
 an offset other than where the last read stopped; Waffle serves the kept render for every offset
