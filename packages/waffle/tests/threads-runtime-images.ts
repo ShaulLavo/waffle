@@ -1,3 +1,4 @@
+import { WorkerLifetimeType } from "../core/worker-exit-lock.js"
 import type { RuntimeWorkerRequest } from "../browser/worker/contracts.js"
 import { WorkerMessageType } from "../browser/worker/message-types.js"
 import { swapGlobalWorker } from "./helpers/global-worker.js"
@@ -30,6 +31,9 @@ export class ThreadImageWorkers {
   /** Image Workers whose guest reported its end instead of being stopped mid-run. */
   readonly finished = new Set<Worker>()
   readonly tids = new Map<Worker, number>()
+  /** Bootstrap post to lifetime reply on the page clock. Only browsers arm these locks. */
+  readonly lifetimeReportMs: number[] = []
+  readonly #postedAt = new Map<Worker, number>()
   readonly started = new Set<number>()
   readonly returned = new Set<number>()
   /** Every native memory an image Worker received; a process maps exactly one. */
@@ -147,6 +151,7 @@ export class ThreadImageWorkers {
     const claim = request.filesystem?.bootstrapClaim
     if (claim) this.claims.set(tid, claim)
     this.onThreadBootstrap?.(tid)
+    this.#postedAt.set(worker, performance.now())
   }
 
   #received(worker: Worker, data: unknown): void {
@@ -154,6 +159,11 @@ export class ThreadImageWorkers {
     if (this.images.has(worker) && GUEST_FINISHED.has(data.type)) this.finished.add(worker)
     const tid = this.tids.get(worker)
     if (tid === undefined) return
+    const posted = this.#postedAt.get(worker)
+    if (data.type === WorkerLifetimeType.REPORT && posted !== undefined) {
+      this.lifetimeReportMs.push(performance.now() - posted)
+      this.#postedAt.delete(worker)
+    }
     if (data.type === WorkerMessageType.THREAD_STARTED) this.started.add(tid)
     if (data.type === WorkerMessageType.THREAD_RETURNED) this.returned.add(tid)
   }

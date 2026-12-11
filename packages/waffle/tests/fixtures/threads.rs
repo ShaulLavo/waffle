@@ -1,4 +1,6 @@
 use std::cell::Cell;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -24,8 +26,23 @@ struct ChildResult {
     previous_progress: u32,
 }
 
+// The page moves our directory and replaces the old name while this thread waits.
+fn follow_cwd() {
+    assert_eq!(std::env::current_dir().unwrap(), Path::new("/before"));
+    assert_eq!(std::fs::read("note").unwrap(), b"original");
+    eprint!("R");
+    let mut ack = [0];
+    std::io::stdin().read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"G");
+    assert_eq!(std::env::current_dir().unwrap(), Path::new("/after"));
+    assert_eq!(std::fs::read("note").unwrap(), b"original");
+    std::fs::rename("note", "read").unwrap();
+    std::env::set_current_dir("..").unwrap();
+}
+
 fn child(
     id: u32,
+    check_cwd: bool,
     barrier: Arc<Barrier>,
     progress: Arc<AtomicU32>,
     addresses: Arc<LiveAddresses>,
@@ -42,7 +59,13 @@ fn child(
         addresses.tls[(id - 1) as usize]
             .store(local as *const Cell<u32> as usize, Ordering::SeqCst);
     });
+    if check_cwd && id == 1 {
+        std::env::set_current_dir("/before").unwrap();
+    }
     barrier.wait();
+    if check_cwd && id == 2 {
+        follow_cwd();
+    }
     let previous_progress = progress.fetch_add(1, Ordering::SeqCst);
     barrier.wait();
     assert_eq!(progress.load(Ordering::SeqCst), 2);
@@ -55,18 +78,27 @@ fn child(
     }
 }
 
-fn pair() {
+fn pair(check_cwd: bool) {
     let barrier = Arc::new(Barrier::new(3));
     let progress = Arc::new(AtomicU32::new(0));
     let addresses = Arc::new(LiveAddresses::default());
     let first_barrier = Arc::clone(&barrier);
     let first_progress = Arc::clone(&progress);
     let first_addresses = Arc::clone(&addresses);
-    let first = thread::spawn(move || child(1, first_barrier, first_progress, first_addresses));
+    let first =
+        thread::spawn(move || child(1, check_cwd, first_barrier, first_progress, first_addresses));
     let second_barrier = Arc::clone(&barrier);
     let second_progress = Arc::clone(&progress);
     let second_addresses = Arc::clone(&addresses);
-    let second = thread::spawn(move || child(2, second_barrier, second_progress, second_addresses));
+    let second = thread::spawn(move || {
+        child(
+            2,
+            check_cwd,
+            second_barrier,
+            second_progress,
+            second_addresses,
+        )
+    });
     barrier.wait();
     for live in [&addresses.stacks, &addresses.tls] {
         let first = live[0].load(Ordering::SeqCst);
@@ -78,6 +110,7 @@ fn pair() {
     barrier.wait();
     let first = first.join().expect("first child joins");
     let second = second.join().expect("second child joins");
+    assert_eq!(std::env::current_dir().unwrap(), Path::new("/"));
     assert_eq!(first.id, 1);
     assert_eq!(second.id, 2);
     assert_eq!(first.tls, 101);
@@ -116,7 +149,7 @@ fn nested() {
 
 fn repeat() {
     for _ in 0..8 {
-        pair();
+        pair(false);
     }
 }
 
@@ -131,7 +164,7 @@ fn main() {
         "one mode argument"
     );
     match mode {
-        "pair" => pair(),
+        "pair" => pair(true),
         "repeat" => repeat(),
         "nested" => nested(),
         _ => panic!("expected pair, repeat, or nested"),
