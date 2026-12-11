@@ -91,7 +91,12 @@ import {
   revokeMainAttachments,
   revokeMainAttachmentsNow,
 } from "./threads/main-revocation.js"
-import type { ImageHost, ImageLaunch, RuntimeChild } from "./image-records.js"
+import type {
+  ImageHost,
+  ImageLaunch,
+  RuntimeChild,
+  ThreadImageRecord,
+} from "./image-records.js"
 import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
@@ -1036,6 +1041,7 @@ export class ProcessImages {
       reservations: this.options.reservations,
       threadParks: this.threadParks,
       socketLanes: this.socketLanes,
+      egress: this.egress,
       filesystem: this.options.filesystem,
       workers: this.owners.workers,
       pipes: this.owners.pipes,
@@ -1109,8 +1115,11 @@ export class ProcessImages {
   }
   /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
   settleOwnerPorts(key: number): void {
-    for (const child of this.children.values())
+    for (const child of this.children.values()) {
       if (child.ownerImage === key) this.settlePorts(child)
+      const thread = threadImageOf(child, key)
+      thread?.workerImage.retireUnstarted()
+    }
   }
   /**
    * The image's own owner port: closed to new claims once the image is revoked. Its settlement
@@ -1304,9 +1313,13 @@ export class ProcessImages {
   /**
    * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
    * lane, notification relay registration, network and graphics. A guest that has not reported
-   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether it was.
+   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether main's was.
+   * The process's thread images settle too: its filesystem context, network and notifications
+   * carry their sibling lanes, so a release of them closes peers each secondary bootstrap holds.
    */
   private settlePorts(child: RuntimeChild): boolean {
+    for (const thread of child.sharedGuest?.threads.values() ?? [])
+      thread.workerImage.retireUnstarted()
     return child.workerImage?.retireUnstarted() ?? false
   }
   /**
@@ -1658,4 +1671,11 @@ function* commandRootBuffers(
     | undefined
   if (data?.pipeRegistry) yield { label: "pipe-registry", buffer: data.pipeRegistry.buffer }
   if (data?.ttyTable) yield { label: "control", buffer: data.ttyTable.buffer }
+}
+
+/** The thread image of `child`'s process the owner registered as `key`. */
+function threadImageOf(child: RuntimeChild, key: number): ThreadImageRecord | undefined {
+  for (const thread of child.sharedGuest?.threads.values() ?? [])
+    if (thread.ownerImage === key) return thread
+  return undefined
 }
