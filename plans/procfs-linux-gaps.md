@@ -79,15 +79,6 @@ process's id with the thread kind, but `/proc` reads only each process's leader 
 process's thread rows in the same capture that finds its leader, and add `/proc/<pid>/task/` once
 `/proc` lists threads.
 
-## A fork child that exits without exec shows its parent's start time
-
-A child that forks and exits without `exec`, such as a shell's `( exit 3 ) &`, is published as a
-zombie naming its parent image's context (`serveForkExit` in `proc/owner/fork.ts`). Its own
-context, stamped when it forked, has already left. `/proc` therefore shows the parent's start time,
-name and ids for the zombie's whole life, where Linux shows the time it forked. Fix: keep the fork
-child's context's identity when it leaves (`ProcfsSource.keepLeaving`), and name that context in
-the zombie's row. The test that pins today's value is in `tests/procfs-rows.test.ts`.
-
 ## `meminfo` reports the budget, not what is charged
 
 `MemTotal` is the page's declared shared-memory budget, passed once when the kernel starts, and

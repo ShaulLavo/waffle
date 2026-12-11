@@ -150,7 +150,8 @@ export class VfsEngine {
 
   private readonly mounts = new Map<MountId, MountNode>()
   private readonly detachedMounts = new Map<MountId, MountNode>()
-  private readonly driverAttachments = new Map<FilesystemDriver, DriverAttachment>()
+  // Remember release for as long as a caller can supply the same driver again.
+  private readonly driverAttachments = new WeakMap<FilesystemDriver, DriverAttachment>()
   private readonly registeredRoots = new WeakMap<VfsRootedFilesystem, RootedRegistration>()
   private readonly entryBoundRoots = new Set<RootedRegistration>()
   private readonly namespaceListeners = new Set<() => void>()
@@ -1058,6 +1059,9 @@ export class VfsEngine {
 
   private retainDriverAttachment(driver: FilesystemDriver): DriverAttachment {
     let attachment = this.driverAttachments.get(driver)
+    if (attachment?.released) {
+      throw new VfsErrnoError(Errno.EBUSY, "Driver release has started. Mount a fresh driver")
+    }
     if (!attachment) {
       const unsubRollback = driver.onRollback?.(() => {
         this.rollbackSeq++
@@ -1081,7 +1085,6 @@ export class VfsEngine {
     if (attachment.refCount > 0 || attachment.released) return
     attachment.released = true
     attachment.unsubRollback?.()
-    this.driverAttachments.delete(attachment.driver)
     await attachment.driver.release()
   }
 

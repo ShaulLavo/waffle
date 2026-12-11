@@ -231,8 +231,6 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
-              - ".github/workflows/findutils-xargs.yml"
-              - ".github/workflows/coreutils-echo.yml"
               - ".github/actions/program-optimizer/action.yml"
               - "packages/waffle/**"
               - "packages/coreutils/**"
@@ -404,7 +402,6 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
-              - ".github/workflows/findutils-xargs.yml"
               - ".github/actions/program-optimizer/action.yml"
               - "packages/waffle/**"
               - "packages/findutils/**"
@@ -2399,7 +2396,7 @@ jobs:
           node tools/program-package.ts pack packages/git-wasi
           GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts
 
-      # findutils-xargs and coreutils-echo (direct same-runner handoff without artifact round-trip)
+      # findutils xargs and coreutils echo (direct same-runner handoff without artifact round-trip)
       - name: Compute exact-input findutils staged cache key
         if: needs.artifacts.outputs.xargs_or_echo == 'true'
         id: findutils-staged-key
@@ -3544,8 +3541,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.16"
-          STANDARDS_INTEGRITY: "sha512-/9SU/8LPybLMnLeCC6GdVwCpMa5L4/FxQgS4rUuj4ejdMqijNAuQ23f422xqvdJI0+4p8JEjwtDyIS93e5JJ8g=="
+          STANDARDS_VERSION: "0.2.17"
+          STANDARDS_INTEGRITY: "sha512-pTafL0hpHMjaloLz+aDg+EdaxcTXikXo3/3ph1+0Ji2GkiieJF2WkEk/mey1+XZDuAe0J/TRWOZASzBK8w66fA=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"
