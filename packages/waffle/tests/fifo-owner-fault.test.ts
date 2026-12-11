@@ -31,6 +31,26 @@ const ROOT_FD = 3
 const FIFO_MODE = 0o644
 const FIFO = "held-fifo"
 const RDWR = RIGHT_FD_READ | RIGHT_FD_WRITE
+/** Where both guests keep their data, iovecs and result cells in their one page of memory. */
+const MEMORY = {
+  /** The write iovec and its byte count, for the foreign root's byte. */
+  writeIovec: 0,
+  written: 8,
+  /** The read iovec and its byte count, for the creator's byte. */
+  readIovec: 40,
+  read: 48,
+  /** The stdout iovec and its byte count. */
+  emitIovec: 56,
+  emitted: 64,
+  /** The line each guest prints. */
+  message: 100,
+  /** The FIFO's name. */
+  path: 200,
+  /** The FIFO's descriptor. */
+  fd: 300,
+  /** The byte read. */
+  buffer: 400,
+} as const
 
 function watBytes(text: string): string {
   return Array.from(encoder.encode(text), (byte) => "\\" + byte.toString(16).padStart(2, "0")).join(
@@ -44,17 +64,23 @@ const imports = `
   (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))`
 
-/** Opens the FIFO read-write into the fd cell at 300, or exits with the errno. */
+/** Opens the FIFO read-write into the fd cell, or exits with the errno. */
 const openFifo = `
-  (local.set $rc (call $path_open (i32.const ${ROOT_FD}) (i32.const 0) (i32.const 200) (i32.const ${FIFO.length})
-    (i32.const 0) (i64.const ${RDWR}) (i64.const 0) (i32.const 0) (i32.const 300)))
+  (local.set $rc (call $path_open (i32.const ${ROOT_FD}) (i32.const 0) (i32.const ${MEMORY.path}) (i32.const ${FIFO.length})
+    (i32.const 0) (i64.const ${RDWR}) (i64.const 0) (i32.const 0) (i32.const ${MEMORY.fd})))
   (if (local.get $rc) (then (call $proc_exit (local.get $rc))))`
 
-/** `text` at 100 on stdout. */
+/** The message, `text`, on stdout. */
 const emit = (text: string) => `
-  (i32.store (i32.const 56) (i32.const 100))
-  (i32.store (i32.const 60) (i32.const ${text.length}))
-  (drop (call $fd_write (i32.const 1) (i32.const 56) (i32.const 1) (i32.const 64)))`
+  (i32.store (i32.const ${MEMORY.emitIovec}) (i32.const ${MEMORY.message}))
+  (i32.store (i32.const ${MEMORY.emitIovec + 4}) (i32.const ${text.length}))
+  (drop (call $fd_write (i32.const 1) (i32.const ${MEMORY.emitIovec}) (i32.const 1) (i32.const ${MEMORY.emitted})))`
+
+/** The guest's memory, with `line` and the FIFO's name in place. */
+const data = (line: string) => `
+    (memory (export "memory") 1)
+    (data (i32.const ${MEMORY.message}) "${watBytes(line)}")
+    (data (i32.const ${MEMORY.path}) "${watBytes(FIFO)}")`
 
 /**
  * Root C: makes the FIFO, opens it read-write, and waits for one byte. `exits`: it then exits;
@@ -64,33 +90,29 @@ const creatorWat = (exits: boolean) => `
   (module
     ${imports}
     (import "runtime_fs" "path_mkfifo" (func $mkfifo (param i32 i32 i32 i32) (result i32)))
-    (memory (export "memory") 1)
-    (data (i32.const 100) "open\\0a")
-    (data (i32.const 200) "${watBytes(FIFO)}")
+    ${data("open\n")}
     (func (export "_start")
       (local $rc i32)
-      (local.set $rc (call $mkfifo (i32.const ${ROOT_FD}) (i32.const 200) (i32.const ${FIFO.length}) (i32.const ${FIFO_MODE})))
+      (local.set $rc (call $mkfifo (i32.const ${ROOT_FD}) (i32.const ${MEMORY.path}) (i32.const ${FIFO.length}) (i32.const ${FIFO_MODE})))
       (if (local.get $rc) (then (call $proc_exit (local.get $rc))))
       ${openFifo}
       ${emit("open\n")}
-      (i32.store (i32.const 40) (i32.const 400))
-      (i32.store (i32.const 44) (i32.const 1))
-      (local.set $rc (call $fd_read (i32.load (i32.const 300)) (i32.const 40) (i32.const 1) (i32.const 48)))
+      (i32.store (i32.const ${MEMORY.readIovec}) (i32.const ${MEMORY.buffer}))
+      (i32.store (i32.const ${MEMORY.readIovec + 4}) (i32.const 1))
+      (local.set $rc (call $fd_read (i32.load (i32.const ${MEMORY.fd})) (i32.const ${MEMORY.readIovec}) (i32.const 1) (i32.const ${MEMORY.read})))
       ${exits ? "(call $proc_exit (local.get $rc))" : "(loop $hold (br $hold))"}))`
 
 /** Root F: opens the FIFO read-write, writes the creator's byte, and keeps its end open. */
 const foreignWat = `
   (module
     ${imports}
-    (memory (export "memory") 1)
-    (data (i32.const 100) "wrote\\0a")
-    (data (i32.const 200) "${watBytes(FIFO)}")
+    ${data("wrote\n")}
     (func (export "_start")
       (local $rc i32)
       ${openFifo}
-      (i32.store (i32.const 0) (i32.const 100))
-      (i32.store (i32.const 4) (i32.const 1))
-      (local.set $rc (call $fd_write (i32.load (i32.const 300)) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (i32.store (i32.const ${MEMORY.writeIovec}) (i32.const ${MEMORY.message}))
+      (i32.store (i32.const ${MEMORY.writeIovec + 4}) (i32.const 1))
+      (local.set $rc (call $fd_write (i32.load (i32.const ${MEMORY.fd})) (i32.const ${MEMORY.writeIovec}) (i32.const 1) (i32.const ${MEMORY.written})))
       (if (local.get $rc) (then (call $proc_exit (local.get $rc))))
       ${emit("wrote\n")}
       (loop $hold (br $hold))))`
@@ -101,10 +123,14 @@ async function install(runtime: Runtime, path: string, wat: string): Promise<voi
   runtime.registerProgram(path, { adapter: "preview1", source: bytes })
 }
 
-/** A runtime on the real fs kernel with an owner the test can fail, and the page's reports. */
+/**
+ * A runtime on the real fs kernel with an owner the test can fail, the page's reports, and
+ * `settled`, which waits until no report about the fault can still arrive.
+ */
 function faultableRuntime() {
   const owner = inProcessOwner()
   const reports: unknown[] = []
+  let broker: BrowserProcessBroker | undefined
   const runtime = createRuntime({
     filesystem: { storage: "memory" },
     workers: {
@@ -113,13 +139,14 @@ function faultableRuntime() {
     },
     processHost: (options) => {
       const report = options.onError
-      return new BrowserProcessBroker({
+      broker = new BrowserProcessBroker({
         ...options,
         onError(error) {
           reports.push(error)
           report?.(error)
         },
       })
+      return broker
     },
   })
   runtime.registerAdapter("preview1", (context, service) =>
@@ -134,7 +161,20 @@ function faultableRuntime() {
     }),
   )
   cleanup.push(() => runtime.dispose())
-  return { runtime, owner, reports }
+  /**
+   * The fault's teardown reports cleanup failures only after it stopped every process, so wait
+   * for the whole teardown first. The kernel then posts its pipe events and its replies on one
+   * channel, in order (`installVfsKernelWorker`), and the page handles both in one `onmessage`
+   * (`VfsWorkerHostClient`), reporting a `PipeRingFault` there synchronously. So once a request
+   * sent now is answered, every pipe event the kernel posted before it has been reported. A
+   * `PipeRingFault` from ending a pipe is among them: the kernel raises it a few microtasks after
+   * it posts the unmap (`PipeRingRelay.release`), in the same task, before it reads the request.
+   */
+  async function settled(): Promise<void> {
+    await broker!.processFaultSettled()
+    await runtime.filesystem.stat("/")
+  }
+  return { runtime, owner, reports, settled }
 }
 
 function spawnCollecting(runtime: Runtime, path: string) {
@@ -202,7 +242,7 @@ test(
   "an owner fault while a foreign root holds a retired creator's FIFO collects its holder row and refunds it once",
   async () => {
     const ledger = watchLedger()
-    const { runtime, owner, reports } = faultableRuntime()
+    const { runtime, owner, reports, settled } = faultableRuntime()
     await install(runtime, "/bin/creator", creatorWat(true))
     await install(runtime, "/bin/foreign", foreignWat)
 
@@ -231,6 +271,7 @@ test(
     // The kernel let the pipe go once the foreign end closed with the teardown.
     await until(() => ledger.unmapped(fifo!.pipeId) > 0, "the kernel's unmap")
     await until(() => ledger.refunds(charge) > 0, "the creator directory's refund")
+    await settled()
     expect(ledger.unmapped(fifo!.pipeId)).toBe(1)
     expect(ledger.holderCollections()).toBe(1)
     expect(ledger.refunds(charge)).toBe(1)
@@ -243,7 +284,7 @@ test(
   "an owner fault while the creator root is still adopted sweeps around its FIFO holder row",
   async () => {
     const ledger = watchLedger()
-    const { runtime, owner, reports } = faultableRuntime()
+    const { runtime, owner, reports, settled } = faultableRuntime()
     await install(runtime, "/bin/creator", creatorWat(false))
     await install(runtime, "/bin/foreign", foreignWat)
 
@@ -267,6 +308,7 @@ test(
     expect(await foreignResult).toMatchObject({ name: "ProcessOwnerFault" })
     await until(() => ledger.unmapped(fifo!.pipeId) > 0, "the kernel's unmap")
     await until(() => ledger.refunds(charge) > 0, "the creator directory's refund")
+    await settled()
     expect(ledger.unmapped(fifo!.pipeId)).toBe(1)
     expect(ledger.refunds(charge)).toBe(1)
     // The fault's sweep skipped the holder row, which the kernel's ends still reserve under; the
