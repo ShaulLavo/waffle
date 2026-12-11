@@ -136,3 +136,25 @@ export function procRowCurrent(directory: SharedArrayBuffer, row: ProcRow): bool
   const now = rowWords(slotTable(directory, false), row.slot)
   return now.every((word, index) => word === row.words[index])
 }
+
+/**
+ * A fork child leaves the filesystem before its reserved row goes live. Read the token once:
+ * the reservation protects the child's pid, then publication protects its context. Scanning
+ * the two phases separately could miss both during that transition.
+ */
+export function collectProcIdentities(
+  directory: SharedArrayBuffer,
+  contexts: Set<number>,
+  reserved: Set<number>,
+): void {
+  const table = slotTable(directory, false)
+  for (let slot = 0; slot < table.used; slot++) {
+    const token = slotToken(table, slot)
+    const pid = Number(token >> 32n)
+    if (pid <= 0) continue
+    if (token === phaseToken(pid, RowPhase.RESERVED)) reserved.add(pid)
+    if (token !== phaseToken(pid, RowPhase.LIVE)) continue
+    const context = slotWord(table, slot, PROCESS_CONTEXT, pid)
+    if (context !== undefined) contexts.add(context)
+  }
+}
