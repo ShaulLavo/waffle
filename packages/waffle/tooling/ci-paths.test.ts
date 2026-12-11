@@ -2211,6 +2211,10 @@ test("the family acceptance steps run whenever any base family or their own inpu
   const coreutilsOnly = runCentralSelect({ P_COREUTILS: "true" })
   expect(coreutilsOnly.family_acceptance).toBe("false")
   expect(coreutilsOnly.sed).toBe("false")
+  // The checksum acceptance loads the coreutils index, so checksums alone stages all of coreutils.
+  const checksumsOnly = runCentralSelect({ P_CHECKSUMS: "true" })
+  expect(checksumsOnly.coreutils).toBe("true")
+  expect(checksumsOnly.family_acceptance).toBe("false")
 
   // The integration and packed steps run on family_acceptance alone, after coreutils (the last
   // family the job produces) and before any snapshot is saved, so a failure saves none. The
@@ -2600,6 +2604,7 @@ test("all eight non-Coreutils WASI program families use exact-input staged cache
 })
 
 import "../../../tools/ci-release-coverage.test.ts"
+import "../../../tools/ci-family-staging.test.ts"
 import "../../../tools/ci-release-download.test.ts"
 import "../../../tools/ci-cache-save.test.ts"
 import "../../../tools/ci-changeset-check.test.ts"

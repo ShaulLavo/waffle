@@ -9,7 +9,7 @@ import {
   withProgramAcceptance,
   type FamilyAcceptanceSession,
 } from "../../../tools/family-acceptance.ts"
-import { packProgramPackage } from "../../../tools/program-package.ts"
+import { packProgramPackage, readPackedProgram } from "../../../tools/program-package.ts"
 
 const root = resolve(import.meta.dirname, "../../..")
 const packageRoot = resolve(root, "packages/sed")
@@ -50,12 +50,19 @@ function runNativeHarness(
   return result
 }
 
-function loadPackedSed(archive: string, extractDir: string): ProgramPackage {
+async function loadPackedSed(archive: string, extractDir: string): Promise<ProgramPackage> {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const sedBytes = readFileSync(resolve(extractDir, "package/dist/sed.wasm"))
+  const sed = await readPackedProgram(extractDir, "sed")
   return {
     name: "sed-packed",
-    programs: [{ path: "/usr/bin/sed", aliases: ["/bin/sed"], source: async () => sedBytes }],
+    programs: [
+      {
+        path: "/usr/bin/sed",
+        aliases: ["/bin/sed"],
+        prepared: sed.prepared,
+        source: async () => sed.bytes,
+      },
+    ],
   }
 }
 
@@ -179,7 +186,7 @@ test("packed sed performs relative worker reads, scripts and writes with absent 
       },
     })
     try {
-      const packed = loadPackedSed(archive, scratch)
+      const packed = await loadPackedSed(archive, scratch)
       await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedSedCases)
     } finally {
       await runtime.dispose()

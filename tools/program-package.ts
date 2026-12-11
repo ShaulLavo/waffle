@@ -23,6 +23,7 @@ import {
 } from "./program-wafflify.ts"
 import { assertNoRetiredRuntimeFsImports, stripWasmNames } from "./program-build-tools.ts"
 import { programSymbolsReference } from "./program-symbols.ts"
+import type { PreparedReceipt } from "../packages/waffle/interrupt/prepared.ts"
 import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts"
 import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts"
 
@@ -316,6 +317,19 @@ export function verifyProgramTarball(root: string, archive: string): void {
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
+}
+
+/** One program from an extracted package archive: its guest bytes and the receipt the package
+ * ships beside them, loaded from the same generated module the package index imports. */
+export async function readPackedProgram(
+  extractDir: string,
+  name: string,
+): Promise<{ readonly bytes: Uint8Array; readonly prepared: PreparedReceipt }> {
+  const dist = resolve(extractDir, "package/dist")
+  const reference: { readonly prepared: PreparedReceipt } = await import(
+    pathToFileURL(resolve(dist, `${name}${preparedModuleSuffix}`)).href
+  )
+  return { bytes: readFileSync(resolve(dist, `${name}.wasm`)), prepared: reference.prepared }
 }
 
 export function packProgramPackage(root: string): string {

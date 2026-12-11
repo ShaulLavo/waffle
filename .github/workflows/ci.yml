@@ -1197,8 +1197,9 @@ jobs:
           sed_paths=$(pick "$P_SED")
           findutils_paths=$(pick "$P_FINDUTILS")
           search_paths=$(pick "$P_SEARCH")
-          coreutils=$(any "$coreutils_paths" "$family_acceptance")
+          # The checksum acceptance loads the coreutils index, so it needs every coreutils program.
           checksums=$(pick "$P_CHECKSUMS")
+          coreutils=$(any "$coreutils_paths" "$family_acceptance" "$checksums")
           sed=$(any "$sed_paths" "$family_acceptance")
           findutils=$(any "$findutils_paths" "$family_acceptance")
           search=$(any "$search_paths" "$family_acceptance")
@@ -2527,23 +2528,6 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: bun run --cwd packages/coreutils build:echo
-      - name: Qualify coreutils echo with the same-run xargs artifact
-        if: needs.artifacts.outputs.coreutils == 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          ECHO_XARGS_ARTIFACT: ${{ github.workspace }}/.build/xargs-process-input
-        run: |
-          bun run --cwd packages/coreutils test:echo:types
-          bun run --cwd packages/coreutils test:echo:wasi
-          bun packages/coreutils/scripts/echo-artifact.ts
-      - uses: actions/upload-artifact@v4
-        if: needs.artifacts.outputs.coreutils == 'true'
-        with:
-          name: echo-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .build/echo-artifact
-          if-no-files-found: error
-          retention-days: 7
       - name: Cache upstream coreutils utilities build outputs
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: utilities-cache
@@ -2564,12 +2548,6 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: bun run --cwd packages/coreutils build:utilities
-      - name: Qualify upstream cat, mkdir, seq, tail and head
-        if: needs.artifacts.outputs.coreutils == 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-        run: bun run --cwd packages/coreutils test:utilities:wasi
       - name: Compute pinned ncurses 6.6 native oracle identity
         if: needs.artifacts.outputs.coreutils == 'true'
         id: clear-oracle-identity
@@ -2631,6 +2609,38 @@ jobs:
         run: node packages/coreutils/scripts/checksum-artifact.ts "$GITHUB_WORKSPACE/.build/checksum-artifact"
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+      - name: Build remaining coreutils
+        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun run --cwd packages/coreutils build:remaining
+      # The steps below load the coreutils index, which imports every program's staged receipt, so
+      # they run once the remaining programs are staged. tools/ci-family-staging.test.ts checks it.
+      - name: Qualify coreutils echo with the same-run xargs artifact
+        if: needs.artifacts.outputs.coreutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+          ECHO_XARGS_ARTIFACT: ${{ github.workspace }}/.build/xargs-process-input
+        run: |
+          bun run --cwd packages/coreutils test:echo:types
+          bun run --cwd packages/coreutils test:echo:wasi
+          bun packages/coreutils/scripts/echo-artifact.ts
+      - uses: actions/upload-artifact@v4
+        if: needs.artifacts.outputs.coreutils == 'true'
+        with:
+          name: echo-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .build/echo-artifact
+          if-no-files-found: error
+          retention-days: 7
+      - name: Qualify upstream cat, mkdir, seq, tail and head
+        if: needs.artifacts.outputs.coreutils == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun run --cwd packages/coreutils test:utilities:wasi
       - name: Run checksum runtime acceptance against the admitted bytes
         if: needs.artifacts.outputs.checksums == 'true'
         run: bun run --cwd packages/coreutils test:checksums:wasi
@@ -2647,13 +2657,6 @@ jobs:
             .build/gnu-checksum-native-oracle/metadata.json
           if-no-files-found: error
           retention-days: 7
-      - name: Build remaining coreutils
-        if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
-        env:
-          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
-          CLEAR_SCRATCH_ROOT: ${{ runner.temp }}
-        run: bun run --cwd packages/coreutils build:remaining
       - name: Pack and qualify coreutils
         if: needs.artifacts.outputs.coreutils == 'true'
         env:
