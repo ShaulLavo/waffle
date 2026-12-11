@@ -533,7 +533,9 @@ async function sendBody(
       ready(resolve)
     })
     exchange.postMessage({ type: PreviewFrame.Data, chunk: chunk.value }, [chunk.value.buffer])
-    await pulled
+    // A response that fails while the consumer holds its credit, as when the server resets,
+    // ends the wait with its error. One that closes still waits for the pull.
+    await Promise.race([pulled, reader.closed.then(() => pulled)])
   }
 }
 

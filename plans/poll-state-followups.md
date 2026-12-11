@@ -25,11 +25,13 @@ bytes the guest never acknowledged with `tcp-read`, as Linux's `tcp_close` does.
 connection on the ring still closes with an end, where Linux's `unix_release_sock` resets the peer
 for unread bytes. Resetting it needs the host API to report the peer's reset as Linux's Unix
 sockets do: a write fails `EPIPE` and the read reports `ECONNRESET` after the queued bytes. The
-host connection keeps one sticky error today and reports it on every write.
+host connection reports a reset once, to whichever read or write comes first, as TCP does, so a
+first write would report `ECONNRESET`.
 
-Fix: let a host Unix connection fail a write after its peer's close with `EPIPE` and keep a reset
-for the read, then count unread bytes for Unix ring connections in `NetHelper` as for TCP. Extend
-`tests/network-unix.test.ts`'s full-close test to read `ECONNRESET` after the delivered bytes.
+Fix: let a host Unix connection fail a write after its peer's reset with `EPIPE` and keep the
+reset for the read, then count unread bytes for Unix ring connections in `NetHelper` as for TCP.
+Extend `tests/network-unix.test.ts`'s full-close test to read `ECONNRESET` after the delivered
+bytes.
 
 ## An empty `writev` on a shut socket returns 0
 

@@ -96,9 +96,19 @@ export interface PeerAddr {
   family: IpFamily
 }
 
+/**
+ * Bytes of a loopback TCP connection's read count: one Int32 the guest adds the bytes it read to
+ * before the read returns, wrapping as the helper's count of delivered bytes does. A close with
+ * the two apart resets the peer, so a read whose `tcp-read` credit never arrived still counts.
+ */
+export const READ_COUNT_BYTES = Int32Array.BYTES_PER_ELEMENT
+
+/** The `family` of a Unix socket address. */
+export const UNIX_FAMILY = "Unix"
+
 /** Pathname socket address. `null` is an unnamed endpoint (the client side of a connection). */
 interface UnixAddr {
-  family: "Unix"
+  family: typeof UNIX_FAMILY
   path: string | null
 }
 
@@ -113,7 +123,14 @@ export interface NewConn {
 /** unix-* replies use status OK or ERROR; on ERROR the value is a WASI errno. */
 export type TcpCommand =
   | { type: typeof NetRequestType.TCP_LISTEN; id: number; port: number; host: string }
-  | { type: typeof NetRequestType.TCP_CONNECT; id: number; port: number; host: string }
+  | {
+      type: typeof NetRequestType.TCP_CONNECT
+      id: number
+      port: number
+      host: string
+      /** A loopback connection's read count, `READ_COUNT_BYTES` long. */
+      read?: SharedArrayBuffer
+    }
   | { type: typeof NetRequestType.TCP_WRITE; id: number; data: Uint8Array }
   /** Descriptor-only readiness query; reply status is 1 when writable, 0 while blocked. */
   | { type: typeof NetRequestType.TCP_READY; id: number }
@@ -133,7 +150,13 @@ export type NetRequest =
       options: NetLookupOptions
     }
   | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
-  | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }
+  | {
+      type: typeof NetRequestType.TCP_ACCEPT
+      id: number
+      listener: number
+      /** The accepted connection's read count, `READ_COUNT_BYTES` long. */
+      read?: SharedArrayBuffer
+    }
   | { type: typeof NetRequestType.SHUTDOWN; id: number }
   | {
       type: typeof FETCH

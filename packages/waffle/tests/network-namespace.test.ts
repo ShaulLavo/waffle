@@ -374,6 +374,75 @@ test("a preview server that closes without reading the request resets it", async
   }
 })
 
+/**
+ * Two ring hosts with a connection whose server sent a reply and closed with the client's request
+ * unread, which resets the client after the reply.
+ */
+async function resetConnection(f: Awaited<ReturnType<typeof fixture>>) {
+  const server = f.add().host,
+    client = f.add().host
+  const listener = server.listen("127.0.0.1", 0)
+  const conn = client.connect("127.0.0.1", server.localPort(listener))
+  const accepted = await until(
+    () => server.accept(listener),
+    (id) => id > 0,
+  )
+  expect(client.write(conn, bytes("req"))).toBe(3)
+  expect(server.write(accepted, bytes("reply"))).toBe(5)
+  await until(
+    () => server.socketState(accepted),
+    (state) => state.nbytes > 0,
+  )
+  server.close(accepted)
+  await until(
+    () => client.socketState(conn),
+    (state) => state.error !== undefined,
+  )
+  return { client, conn }
+}
+
+const errorCode = (host: NetHost, handle: number): unknown =>
+  JSON.parse(String(host.error(handle))).code
+
+// Linux's tcp_reset leaves the error pending and shuts both directions: the first read or write
+// takes ECONNRESET, reads then return the queued bytes and end, and writes fail EPIPE.
+const HUNG_UP = { readable: true, writable: true, hangup: true }
+
+test("a ring host reads the bytes before a reset, takes the reset once, then reads end of file", async () => {
+  const f = await fixture()
+  try {
+    const { client, conn } = await resetConnection(f)
+    expect(client.socketState(conn)).toMatchObject({ ...HUNG_UP, error: "ECONNRESET" })
+    expect(text(client.read(conn, 16))).toBe("reply")
+    expect(client.read(conn, 16)).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("ECONNRESET")
+    expect(client.socketState(conn)).toMatchObject({ ...HUNG_UP, error: undefined })
+    expect(client.read(conn, 16)).toBe(0)
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("EPIPE")
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("EPIPE")
+  } finally {
+    f.close()
+  }
+})
+
+test("a ring host's first write after a reset takes it, and reads still return the queued bytes", async () => {
+  const f = await fixture()
+  try {
+    const { client, conn } = await resetConnection(f)
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("ECONNRESET")
+    expect(client.socketState(conn)).toMatchObject({ ...HUNG_UP, error: undefined })
+    expect(text(client.read(conn, 16))).toBe("reply")
+    expect(client.read(conn, 16)).toBe(0)
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("EPIPE")
+  } finally {
+    f.close()
+  }
+})
+
 test("aborting a streaming preview request closes the guest's connection and silences the sink", async () => {
   const f = await fixture()
   try {

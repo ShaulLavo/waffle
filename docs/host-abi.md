@@ -1870,8 +1870,15 @@ The helper limits unread inbound bytes and unsettled outbound writes to 1 MiB pe
 `tcp-read` acknowledgement releases inbound credit; `Kind.Writable` releases a blocked writer.
 Target EOF is `Kind.End` and does not prevent guest writes. Shutdown closes only the local write
 side, while full close closes the write side gracefully and cancels reads. A loopback TCP
-connection that closes with inbound bytes no `tcp-read` acknowledged resets its peer in place of
-the FIN, as `tcp_close` does for bytes never read.
+connection's `tcp-connect` or `tcp-accept` carries `read`, a 4-byte `SharedArrayBuffer` the host
+adds each read's byte count to, wrapping as an Int32, before the read returns; bytes dropped
+after a read shutdown are not added. A connection that closes, or whose helper is disposed,
+while that count trails the bytes delivered resets its peer in place of the FIN, as `tcp_close`
+does for bytes never read. The shared count decides it, so a read whose `tcp-read` never reached
+the helper, as when the guest exits at once, still counts. A
+`Kind.Error` on an established connection, such as the peer's reset, is reported once by the next
+`read` or `write`, as Linux reports a pending socket error. It shuts both directions: reads then
+return the queued bytes and end, and writes fail `EPIPE`.
 
 ### Preview 1 launch sockets
 
@@ -1945,7 +1952,7 @@ export. Sockets may be rebound within the same process with `fd_reopen` or `dup`
 | `sock_shutdown(fd, how)`                                 | `1` discards and ends local reads without a wire FIN. `2` sends FIN after queued writes. `3` does both. Other values return `INVAL`. Peer FIN still permits writes.                                                                                                                                                                                                                                                                                                                                      |
 | `fd_read`, `fd_write`                                    | Same descriptor I/O without socket flags.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `poll_oneoff`                                            | Uses the existing multi-source readiness wait and the network ring's notification word. FD_READ reports buffered bytes in `nbytes`. A listener is read-ready while an accept is pending, with `nbytes` zero; it is never write-ready unless reporting an error. Readiness does not consume a connection. Errors appear in the event's errno. A peer FIN read event has HANGUP but does not end the local write side. FD_WRITE becomes unavailable when credit is exhausted and resumes after `Writable`. |
-| `fd_close`                                               | The last reference closes gracefully. Worker or owner disposal resets outstanding streams, including pending opens.                                                                                                                                                                                                                                                                                                                                                                                      |
+| `fd_close`                                               | The last reference closes gracefully, or resets a loopback TCP peer whose bytes the guest left unread, discarded ones included. Worker or owner disposal closes loopback connections the same way and resets other outstanding streams, including pending opens.                                                                                                                                                                                                                                         |
 | `sock_accept(fd, flags, out_fd)`                         | A listener waits for a pending connection, or returns `AGAIN` when its own `FDFLAG_NONBLOCK` is set. Flags must be zero or `FDFLAG_NONBLOCK` 4, otherwise `INVAL`. They set the accepted socket's flags independently of the listener. Success writes a new fd as little-endian u32. A connected socket returns `INVAL`.                                                                                                                                                                                 |
 
 For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an absent fd returns

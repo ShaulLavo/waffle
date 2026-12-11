@@ -27,9 +27,11 @@ import {
   type TcpCommand,
   type NewConn,
   OK,
+  READ_COUNT_BYTES,
   TCP_PENDING,
   type PeerAddr,
   type SocketAddr,
+  UNIX_FAMILY,
   UNSUPPORTED,
 } from "./protocol.js"
 import { HttpMethod, IpFamily, TcpReplyCell, TcpReplyDone } from "./net-constants.js"
@@ -81,8 +83,22 @@ interface ConnHandle extends NetworkByteStream {
   /** For a connection between two of the guest's own handles (connect to its own listener): the other end. */
   pipe: number | null
   writeEnded?: boolean
-  /** Set by a write after local SHUT_WR. Unlike `error`, it does not end reads or readiness. */
-  writeError?: NetError
+  /**
+   * A loopback TCP connection's read count, shared with the helper (`READ_COUNT_BYTES`). Bytes
+   * dropped after SHUT_RD never count, so they stay unread when the connection closes.
+   */
+  readCount?: Int32Array
+  /**
+   * An established connection's failure, such as the peer's reset, that the next read or write
+   * reports once, as Linux's pending `sk_err`. The failure shut both directions: reads end once
+   * the queued bytes are read, and writes fail EPIPE.
+   */
+  pendingError?: NetError
+  /**
+   * The last error a read or write reported that does not stay pending: EPIPE after SHUT_WR, or a
+   * taken `pendingError`. Unlike `error`, it does not end reads or show in readiness.
+   */
+  reportedError?: NetError
   readEnded?: boolean
 }
 
@@ -120,8 +136,15 @@ interface AttachedNotifications {
 
 /** A handle's own failure. A write after SHUT_WR reports EPIPE here without failing reads. */
 function handleError(h: Handle): NetError | null | undefined {
-  if (h.kind === "conn") return h.error ?? h.writeError
+  if (h.kind === "conn") return h.error ?? h.pendingError ?? h.reportedError
   return h.error
+}
+
+/** Report a connection's pending failure once, as Linux's `sock_error` takes `sk_err`. */
+function takePendingError(h: ConnHandle, error: NetError): NetError {
+  h.pendingError = undefined
+  h.reportedError = error
+  return error
 }
 
 export class NetHost {
@@ -361,11 +384,14 @@ export class NetHost {
       const chunk = this.take(h, cap)
       if (h.kind === FETCH) this.send({ type: NetRequestType.ACK, id: handle, bytes: chunk.length })
       else if (h.pipe !== null) this.news()
-      else if (this.options.shared)
+      else if (this.options.shared) {
+        if (h.readCount) Atomics.add(h.readCount, 0, chunk.length)
         this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: chunk.length })
+      }
       return chunk
     }
     if (h.error) return this.fail(h.error)
+    if (h.kind === "conn" && h.pendingError) return this.fail(takePendingError(h, h.pendingError))
     return h.ended ? 0 : AGAIN
   }
 
@@ -377,7 +403,8 @@ export class NetHost {
     if (h.kind !== "conn") return UNSUPPORTED
     if (h.connecting) return AGAIN
     if (h.error) return this.fail(h.error)
-    if (h.writeEnded) return this.fail((h.writeError = WRITE_AFTER_SHUTDOWN))
+    if (h.pendingError) return this.fail(takePendingError(h, h.pendingError))
+    if (h.writeEnded) return this.fail((h.reportedError = WRITE_AFTER_SHUTDOWN))
     const n = Math.min(bytes.length, MAX_WRITE)
     if (n === 0) return 0
     const data = new Uint8Array(bytes.subarray(0, n))
@@ -386,10 +413,7 @@ export class NetHost {
         data.buffer,
       ])
       if (written === AGAIN) return AGAIN
-      if (written < 0) {
-        h.error = this.tcpError(written)
-        return this.fail(h.error)
-      }
+      if (written < 0) return this.writeFailed(h, written)
       return written
     }
     if (h.pipe === null) {
@@ -433,7 +457,7 @@ export class NetHost {
       // Linux's tcp_poll: hung up once both directions are shut, not at the peer's FIN alone.
       hangup: ((h.ended || h.readEnded === true) && h.writeEnded === true) || h.error !== null,
       nbytes,
-      error: h.error?.code,
+      error: (h.error ?? h.pendingError)?.code,
     }
   }
 
@@ -786,11 +810,13 @@ export class NetHost {
 
   private connectShared(target: Omit<PeerAddr, "port">, port: number): number {
     const id = this.nextHandle++
+    const readCount = new Int32Array(allocateSharedControl(READ_COUNT_BYTES))
     const [status, local] = this.call({
       type: NetRequestType.TCP_CONNECT,
       id,
       host: target.address,
       port,
+      read: readCount.buffer,
     })
     if (status < 0) return this.fail(this.tcpError(status))
     this.handles.set(id, {
@@ -802,6 +828,7 @@ export class NetHost {
       chunks: [],
       ended: false,
       error: null,
+      readCount,
     })
     return id
   }
@@ -828,7 +855,13 @@ export class NetHost {
     if (!state) return AGAIN
     this.unaccepted.delete(conn)
     this.handles.set(conn, state)
-    this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener })
+    // Only a loopback TCP connection's close compares what the guest read.
+    if (!this.options.shared || state.pipe !== null || state.local.family === UNIX_FAMILY) {
+      this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener })
+      return conn
+    }
+    state.readCount = new Int32Array(allocateSharedControl(READ_COUNT_BYTES))
+    this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener, read: state.readCount.buffer })
     return conn
   }
 
@@ -901,10 +934,30 @@ export class NetHost {
         this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: payload.length })
       else h.chunks.push(payload)
     } else if (kind === Kind.End) h.ended = true
-    else if (kind === Kind.Error) {
-      h.error = JSON.parse(decoder.decode(payload)) as NetError
+    else if (kind === Kind.Error) this.onError(h, JSON.parse(decoder.decode(payload)) as NetError)
+  }
+
+  /** A shared write failed. A reset published while it was in flight is what it reports. */
+  private writeFailed(h: ConnHandle, status: number): number {
+    this.drain()
+    if (h.pendingError) return this.fail(takePendingError(h, h.pendingError))
+    h.error = this.tcpError(status)
+    return this.fail(h.error)
+  }
+
+  /**
+   * A failed connect keeps its error. An established connection's failure is reported once and
+   * shuts both directions, as Linux's `tcp_reset` and `tcp_done` leave it.
+   */
+  private onError(h: FetchHandle | ConnHandle, error: NetError): void {
+    if (h.kind !== "conn" || h.connecting) {
+      h.error = error
       if (h.kind === "conn") h.connecting = false
+      return
     }
+    h.pendingError = error
+    h.ended = true
+    h.writeEnded = true
   }
 
   private lookupPayload(state: LookupHandle, payload: Uint8Array): Uint8Array {
