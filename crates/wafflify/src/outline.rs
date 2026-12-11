@@ -613,3 +613,101 @@ impl Selector<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, Measure, Region, select};
+    use crate::ir::{Arm, Cut, FunctionIr, Item, Kind, Node};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use wasmparser::Operator;
+
+    /// Frame values, so each region function adds 256 + 5 * 10 * 3 = 406 bytes besides its items
+    /// and each stub takes 10 * 2 * 3 + 32 = 92 bytes, 96 with a return exit.
+    const VALUES: usize = 10;
+    /// The budget that leaves a region function REGION_ITEMS bytes of items.
+    const BUDGET: usize = 1406;
+    const REGION_ITEMS: u32 = 1000;
+    /// The root arm's bytes besides its items, so it has 1,106 bytes of room for them.
+    const ARM_OVERHEAD: u32 = 300;
+    const PLAIN: usize = 10;
+    const RETURN_BYTES: u32 = 4;
+
+    /// A function whose root arm is PLAIN `nop`s of REGION_ITEMS bytes each, a `return`, and a dead
+    /// `nop` of REGION_ITEMS bytes, with the measured offsets those sizes give.
+    fn flat_arm() -> (FunctionIr<'static>, Measure) {
+        let ops: Vec<Operator<'static>> = (0..PLAIN)
+            .map(|_| Operator::Nop)
+            .chain([Operator::Return, Operator::Nop])
+            .collect();
+        let items = (0..ops.len() as u32).map(Item::Op).collect();
+        let mut cuts = vec![Cut::Empty; PLAIN + 1];
+        cuts.extend([Cut::Unreachable, Cut::Unreachable]);
+        let root = Node {
+            kind: Kind::Function,
+            open: None,
+            offset: 0,
+            arms: vec![Arm { items, cuts }],
+            parent: None,
+            dead: false,
+            has_site: false,
+            params: Vec::new(),
+            results: Vec::new(),
+            outer: Vec::new(),
+            catch_target: false,
+            first_site: 0,
+            sites: 0,
+        };
+        let ir = FunctionIr {
+            ops,
+            nodes: vec![root],
+            sites: Vec::new(),
+            locals: Vec::new(),
+            declared: Vec::new(),
+            results: Vec::new(),
+            site_live: Vec::new(),
+            all_live: false,
+        };
+        let mut measure = Measure::new(&ir);
+        let sizes = vec![REGION_ITEMS; PLAIN]
+            .into_iter()
+            .chain([RETURN_BYTES, REGION_ITEMS]);
+        let mut at = ARM_OVERHEAD;
+        for (start, size) in measure.items[0][0].iter_mut().zip(sizes) {
+            *start = at;
+            at += size;
+        }
+        measure.arms[0][0] = (0, at);
+        (ir, measure)
+    }
+
+    fn span(region: &Region) -> (u32, u32) {
+        (region.start, region.end)
+    }
+
+    /// Packing cuts each `nop` and the `return` into a region, then groups their stubs. The
+    /// `return` region's stub and the dead `nop` after it are over the region budget together, so
+    /// no group starts there; the next pass groups it with the first group's stub instead, and
+    /// the arm fits with the dead `nop` left in it.
+    #[test]
+    fn a_group_stays_within_the_region_budget() {
+        let (ir, measure) = flat_arm();
+        let frame = Frame {
+            merged: &[false],
+            values: VALUES,
+            returns: 0,
+        };
+        let outline = select(&ir, &frame, &measure, BUDGET);
+        let spans: Vec<(u32, u32)> = outline.regions.iter().map(span).collect();
+        let plain = PLAIN as u32;
+        let mut expected: Vec<(u32, u32)> = (0..plain).map(|item| (item, item + 1)).collect();
+        expected.extend([(plain, plain + 1), (0, plain), (0, plain + 1)]);
+        assert_eq!(spans, expected);
+        let outer = outline.at(0, 0, 0, None);
+        let first = (outline.regions.len() - 2) as u32;
+        assert_eq!(outer, Some(first + 1), "the body calls the outer group");
+        assert_eq!(outline.at(0, 0, 0, outer), Some(first));
+        assert_eq!(outline.at(0, 0, 0, Some(first)), Some(0));
+        assert_eq!(outline.at(0, 0, 0, Some(0)), None);
+    }
+}
