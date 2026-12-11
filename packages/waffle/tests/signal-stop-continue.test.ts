@@ -64,6 +64,8 @@ import {
   ProcessError,
   Signal,
   WaitFlag,
+  ProcessExitKind,
+  type ProcessExit,
   type SpawnRequest,
 } from "../proc/types.js"
 import {
@@ -1049,7 +1051,11 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
     expect(collectedWait).toBeInstanceOf(ProcessError)
     expect((collectedWait as ProcessError).errno).toBe(ProcessErrno.CHILD)
     // The released confirmation still finishes the collected child's retirement and publishes its exit.
-    const killed = { kind: "signaled", code: Signal.SIGKILL, status: 137 }
+    const killed: ProcessExit = {
+      kind: ProcessExitKind.SIGNALED,
+      code: Signal.SIGKILL,
+      status: 137,
+    }
     expect(await collectedExit.promise).toEqual(killed)
     expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual(killed)
     expect(errors).toEqual([])
