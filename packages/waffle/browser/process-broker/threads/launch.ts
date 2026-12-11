@@ -365,7 +365,7 @@ async function stopThreadImageNow(
 ): Promise<void> {
   const thread = { tid: record.tid }
   // As main's stop does, an unstarted bootstrap is retired before any of its ports' peers close.
-  record.workerImage.retireUnstarted()
+  await record.workerImage.settleBootstrap()
   record.revocation ??= revokeThread(main, thread)
   // The revoked owner attachment closed the image to new claims: what it counted is drained.
   let retired = false

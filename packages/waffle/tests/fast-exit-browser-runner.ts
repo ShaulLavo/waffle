@@ -1,5 +1,7 @@
 import type { Page } from "playwright"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
+import { runtimeHostRoutes } from "./runtime-host-sources.js"
+import { runtimeHostEntries } from "./runtime-host-entries.js"
 import type { FastExitOptions } from "./fast-exit-browser.js"
 
 // Guests that end right after start, through the real runtime and broker. A signal sent right
@@ -20,7 +22,10 @@ const cases = [
 const retireCapMs = 15_000
 
 const guestWorkers = (page: Page) =>
-  page.workers().filter((worker) => new URL(worker.url(), page.url()).pathname === "/worker.js")
+  page.workers().filter((worker) => {
+    const path = new URL(worker.url(), page.url()).pathname
+    return path === "/worker.js" || path === `/${runtimeHostEntries.preview1}`
+  })
 
 async function liveAfterRetirement(page: Page): Promise<number> {
   const limit = Date.now() + retireCapMs
@@ -35,16 +40,22 @@ await runIsolatedPages({
   sources: {
     "/tests.js": "fast-exit-browser.ts",
     "/worker.js": "fixtures/fast-exit-worker.ts",
-    "/fs-worker.js": "../browser/fs-worker.ts",
-    "/notification-worker.js": "../browser/notification-worker.ts",
-    "/process-owner-worker.js": "../browser/process-owner-worker.ts",
+    "/threads.js": "threads-runtime-browser.ts",
+    ...runtimeHostRoutes,
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   parallelEngines: true,
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name()
     const found: string[] = []
-    let leaked = 0
+    // Kill at the first post carrying the sibling's ports, before the image runs guest code.
+    const sibling = await page.evaluate(async () => {
+      const fixture: typeof import("./threads-runtime-browser.js") = await import("/threads.js" as string)
+      return fixture.runThreadsRuntime("kill-start")
+    })
+    let leaked = await liveAfterRetirement(page)
+    console.log(JSON.stringify({ engine, case: "SIGKILL after sibling post", liveGuestWorkers: leaked }))
+    if (sibling.threadImages !== 1 || leaked) found.push("posted sibling did not retire")
     for (const { name, signal, code } of cases) {
       const options: FastExitOptions = { runs, concurrency, pageBusyMs, signal }
       const report = await page.evaluate(async (options) => {
@@ -61,6 +72,6 @@ await runIsolatedPages({
       if (live) found.push(`${name}: ${live} of ${runs} terminated guest workers still alive`)
     }
     if (found.length) throw new Error(`${engine}: ${found.join("; ")}`)
-    return { engine, runs, cases: cases.length }
+    return { engine, runs, cases: cases.length + 1 }
   },
 })

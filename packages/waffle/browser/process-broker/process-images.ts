@@ -91,12 +91,7 @@ import {
   revokeMainAttachments,
   revokeMainAttachmentsNow,
 } from "./threads/main-revocation.js"
-import type {
-  ImageHost,
-  ImageLaunch,
-  RuntimeChild,
-  ThreadImageRecord,
-} from "./image-records.js"
+import type { ImageHost, ImageLaunch, RuntimeChild } from "./image-records.js"
 import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
@@ -1117,8 +1112,9 @@ export class ProcessImages {
   settleOwnerPorts(key: number): void {
     for (const child of this.children.values()) {
       if (child.ownerImage === key) this.settlePorts(child)
-      const thread = threadImageOf(child, key)
-      thread?.workerImage.retireUnstarted()
+      if (!child.sharedGuest) continue
+      for (const thread of child.sharedGuest.threads.values())
+        if (thread.ownerImage === key) thread.workerImage.retireUnstarted()
     }
   }
   /**
@@ -1304,8 +1300,16 @@ export class ProcessImages {
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
     if (child.acknowledged && !child.replacementAcknowledged) return
     if (child.quiescence) return child.quiescence
-    if (!this.settlePorts(child))
-      return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
+    if (!this.settlePorts(child)) {
+      const threads = child.sharedGuest?.threads
+      if (!threads?.size)
+        return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
+      // The identity is already revoked. Quiescing it also detaches every sibling's port.
+      const settled = Array.from(threads.values(), ({ workerImage }) => workerImage.settleBootstrap())
+      return (child.quiescence = Promise.all(settled).then(() =>
+        this.options.filesystem.quiesce(child.filesystem),
+      ))
+    }
     // A guest stopped before it started has no section to join: release it like an exit.
     child.reaped = this.options.filesystem.reap(child.filesystem)
     return (child.quiescence = Promise.resolve(child.reaped).catch(() => {}))
@@ -1314,12 +1318,9 @@ export class ProcessImages {
    * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
    * lane, notification relay registration, network and graphics. A guest that has not reported
    * its start is terminated first (see WorkerImage.retireUnstarted); returns whether main's was.
-   * The process's thread images settle too: its filesystem context, network and notifications
-   * carry their sibling lanes, so a release of them closes peers each secondary bootstrap holds.
+   * Only filesystem quiescence releases other images' ports too (see quiesceChild).
    */
   private settlePorts(child: RuntimeChild): boolean {
-    for (const thread of child.sharedGuest?.threads.values() ?? [])
-      thread.workerImage.retireUnstarted()
     return child.workerImage?.retireUnstarted() ?? false
   }
   /**
@@ -1671,11 +1672,4 @@ function* commandRootBuffers(
     | undefined
   if (data?.pipeRegistry) yield { label: "pipe-registry", buffer: data.pipeRegistry.buffer }
   if (data?.ttyTable) yield { label: "control", buffer: data.ttyTable.buffer }
-}
-
-/** The thread image of `child`'s process the owner registered as `key`. */
-function threadImageOf(child: RuntimeChild, key: number): ThreadImageRecord | undefined {
-  for (const thread of child.sharedGuest?.threads.values() ?? [])
-    if (thread.ownerImage === key) return thread
-  return undefined
 }
