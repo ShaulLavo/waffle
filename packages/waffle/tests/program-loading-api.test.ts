@@ -585,11 +585,11 @@ test("S8: direct handle removal failure latches dirty state, blocks new spawns, 
   expect(await rejects(owner.programs.get("broken")!.remove())).toBe(disposeFailure)
   // New roots through the borrowed service reject synchronously.
   expect(() => service.reserveRoot({})).toThrow(ProgramRollbackError)
-  // The page refuses the pre-latch reservation at admission: it settles to start-failed.
+  // The page adopts the pre-latch reservation, and its start fails on the latch: start-failed.
   await processOwner.deliver()
   await service.admitted(reservedPid)
   expect(rowOutcome(root, reservedPid)).toMatchObject({ kind: "start-failed" })
-  // A spawn after the latch is refused the same way.
+  // A spawn after the latch fails its start the same way.
   const latePid = await root.publish({ executable: "/bin/cat", argv: ["/bin/cat"] })
   await service.admitted(latePid)
   expect(rowOutcome(root, latePid)).toMatchObject({ kind: "start-failed" })

@@ -21,7 +21,6 @@ import { socketModule, scriptedSocket } from "./preview1-socket-support.js"
 import { onAbandonedTest, swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { SignalClaim } from "../proc/signals.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { startChild } from "./support/spawn.js"
 
 useGlobalWorkerRestore(afterEach)
 
@@ -238,8 +237,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
     }
   })
 
-test("socket inheritance is rejected before process admission or worker export", async () => {
-  const { ProcessSupervisor } = await import("../proc/supervisor.js")
+test("socket inheritance is rejected before worker export", () => {
   const descriptions = new DescriptorTable()
   descriptions.openAt(
     3,
@@ -252,14 +250,6 @@ test("socket inheritance is rejected before process admission or worker export",
     RIGHTS_ALL,
     0n,
   )
-  const registry = new ExecutableRegistry()
-  const supervisor = new ProcessSupervisor({
-    registry,
-    launch: () => {
-      throw Error("must not launch")
-    },
-  })
-  const parentPid = supervisor.createRoot({ descriptors: descriptions })
   const request = {
     executable: "/socket",
     argv: [],
@@ -279,12 +269,8 @@ test("socket inheritance is rejected before process admission or worker export",
     postMessage: unavailable,
   })
   try {
-    expect(() => startChild(supervisor, parentPid, request)).toThrow(
-      expect.objectContaining({ errno: 58 }),
-    )
     expect(() => client.spawn(1, request)).toThrow(expect.objectContaining({ errno: 58 }))
   } finally {
-    supervisor.dispose()
     descriptions.dispose()
   }
 })

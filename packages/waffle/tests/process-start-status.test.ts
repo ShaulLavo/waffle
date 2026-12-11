@@ -7,7 +7,7 @@ import type { ProcessService } from "../proc/abi.js"
 
 import type { ProcessContext } from "../proc/types.js"
 import { createOwnerCommits } from "./owner-harness.js"
-import { isolatedRealm, ownedSupervisor } from "./support/owned-supervisor.js"
+import { adoptDirectoryChild, isolatedRealm, ownedSupervisor } from "./support/owned-supervisor.js"
 import { isolatedProcess } from "./fixtures/isolated-process.js"
 import { SignalClaim } from "../proc/signals.js"
 
@@ -475,12 +475,7 @@ for (const adapter of ["worker", "supervisor"] as const)
           },
         })
       supervisor.createRoot({ pid: parent.pid })
-      supervisor.reserveAdmittedSpawn(parent.pid, request, {
-        processIdentity: state.processIdentity,
-        pid,
-        outcome: state.signals.outcome,
-        observation: childTransport,
-      })
+      adoptDirectoryChild(supervisor, parent.pid, request, childTransport, {}, realm)
       claimOutcome(state.signals.outcome, { kind: "exited", code: 0 })
       controlStore(state.confirmed, 0, 1)
       confirmWorkerProcessJob(childTransport)
