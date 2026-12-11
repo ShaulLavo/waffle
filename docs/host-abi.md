@@ -2388,6 +2388,24 @@ renames and unlinks, with a null name. An event identical to the newest unread o
 More than 128 unread events on one watch become a single overflow record, which ends that watch.
 A registration that races its process's exit fails and leaves no subscription behind.
 
+## Positioned reads and writes
+
+`fd_pread` and `fd_pwrite` read and write at an offset without moving the descriptor's own. Their
+checks run in Linux `pread64(2)`'s and `pwrite64(2)`'s order:
+
+- A descriptor that is not open returns `EBADF` (`8`). A descriptor without `RIGHT_FD_READ` or
+  `RIGHT_FD_WRITE` together with `RIGHT_FD_SEEK` returns `ENOTCAPABLE` (`76`). This is a WASI
+  rights check with no Linux counterpart; a pipe never holds `RIGHT_FD_SEEK`.
+- A negative offset returns `EINVAL` (`28`). The offset is a `u64` passed as an `i64`, so one of
+  2^63 or more arrives negative and counts as negative.
+- Then the descriptor's kind: a directory returns `EISDIR` (`31`), a write to a synthetic `/etc`
+  file `EACCES` (`2`), and any other descriptor that is not a regular file `ESPIPE` (`70`). A
+  synthetic `/etc` file reads like a regular file.
+- Offsets above 2^53−1 (`Number.MAX_SAFE_INTEGER`), the largest file offset the runtime holds,
+  are past the end of any file. A read there returns 0 bytes, as Linux's read past `s_maxbytes`
+  does. A write returns `EFBIG` (`22`), as `fd_allocate` and `fd_filestat_set_size` do for a size
+  past the same bound.
+
 ## Advisory file locks
 
 `runtime_fs` exposes inode-keyed advisory file locks matching Linux (`fs/locks.c`) and gVisor
