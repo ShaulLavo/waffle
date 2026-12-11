@@ -496,7 +496,6 @@ impl Selector<'_, '_> {
             }
         }
         let (taken, held) = longest?;
-        let mut exits = exits;
         exits.truncate(held);
         exits.sort();
         let region = self.region(node, arm, units[0].start, units[taken - 1].end, exits);

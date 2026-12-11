@@ -9,6 +9,7 @@ mod common;
 mod oracle;
 mod sweep;
 
+use std::sync::mpsc::RecvTimeoutError;
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
 use wafflify::{ProcessError, ProcessOptions, TransformError, fork_transform, process};
@@ -981,11 +982,15 @@ fn processed_promptly(input: &[u8], limit: u32) -> wafflify::Processed {
     };
     let (sender, receiver) = std::sync::mpsc::channel();
     let source = input.to_vec();
-    std::thread::spawn(move || sender.send(process(&source, &options)));
-    receiver
-        .recv_timeout(HANG_CAP)
-        .unwrap_or_else(|_| panic!("process did not finish within {HANG_CAP:?}"))
-        .unwrap()
+    std::thread::spawn(move || {
+        let processed = process(&source, &options).unwrap();
+        let _ = sender.send(processed);
+    });
+    match receiver.recv_timeout(HANG_CAP) {
+        Ok(processed) => processed,
+        Err(RecvTimeoutError::Timeout) => panic!("process did not finish within {HANG_CAP:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("process failed"),
+    }
 }
 
 /// Far longer than processing these fixtures takes, even unoptimized.
