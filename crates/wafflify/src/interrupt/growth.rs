@@ -1,12 +1,12 @@
 //! What instrumentation adds to a body, instruction by instruction, so a pass that runs before it
 //! can size its bodies as the engine finally sees them. Instrumentation is local and
 //! deterministic ([`super::code`]): a checkpoint after each `loop` header and at each body's
-//! entry, function indices shifted past the added imports, and supervised waits routed to their
-//! wrappers. Everything else is copied byte for byte.
+//! entry, and function indices shifted past the added imports. Everything else it copies byte for
+//! byte, except a supervised wait, which a module the fork transform admits never holds: fork
+//! admission refuses shared memory and atomics.
 
-use super::{InterruptOptions, Policy, Profile, code};
-use alloc::vec::Vec;
-use wasm_encoder::{Encode, Instruction};
+use super::{InterruptOptions, Policy, code};
+use wasm_encoder::Instruction;
 
 /// What instrumentation adds to each body of one module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,12 +19,7 @@ pub struct Growth {
     /// added imports.
     pub imported_functions: u32,
     pub added_imports: u32,
-    /// Whether `memory.atomic.wait` becomes a call of its wrapper.
-    pub waits: bool,
 }
-
-/// The widest encoding of a function index.
-const INDEX_BYTES: usize = 5;
 
 impl Growth {
     /// What `options` adds to the bodies of a module with `globals` globals and
@@ -41,14 +36,10 @@ impl Growth {
             entry: entry as u32,
             imported_functions,
             added_imports: options.profile.added_imports(),
-            waits: options.profile == Profile::Supervised,
         }
     }
 
-    /// The bytes instrumentation adds to `instruction`, written as the shortest encoding. A
-    /// wait's wrapper comes after every defined function, so its index is sized at its widest,
-    /// [`INDEX_BYTES`]: that over-counts by at most 4 bytes, and the replacement's offset, which
-    /// is an `i32.const`, by its bytes over the memory argument's.
+    /// The bytes instrumentation adds to `instruction`, written as the shortest encoding.
     pub fn instruction(&self, instruction: &Instruction<'_>) -> usize {
         match instruction {
             Instruction::Loop(_) => self.checkpoint as usize,
@@ -56,16 +47,6 @@ impl Growth {
             | Instruction::ReturnCall(function)
             | Instruction::RefFunc(function) => {
                 index_bytes(self.shifted(*function)) - index_bytes(*function)
-            }
-            Instruction::MemoryAtomicWait32(memarg) | Instruction::MemoryAtomicWait64(memarg)
-                if self.waits =>
-            {
-                let mut written = Vec::new();
-                instruction.encode(&mut written);
-                let mut offset = Vec::new();
-                (memarg.offset as u32 as i32).encode(&mut offset);
-                let replacement = 2 + offset.len() + INDEX_BYTES;
-                replacement.saturating_sub(written.len())
             }
             _ => 0,
         }
@@ -84,7 +65,7 @@ fn index_bytes(index: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Growth, index_bytes};
-    use crate::interrupt::{InterruptOptions, Policy, Profile};
+    use crate::interrupt::{InterruptOptions, Policy};
     use wasm_encoder::{BlockType, Instruction};
 
     #[test]
@@ -123,19 +104,5 @@ mod tests {
             ..InterruptOptions::default()
         };
         assert_eq!(Growth::of(&entry, 127, 0).entry, 6);
-    }
-
-    /// A supervised wait becomes `i32.const offset; call $wrapper`, sized with the widest index.
-    #[test]
-    fn supervised_waits_grow_into_their_wrapper_calls() {
-        let wait = Instruction::MemoryAtomicWait32(crate::runtime::memarg(8));
-        let ordinary = Growth::of(&InterruptOptions::default(), 0, 0);
-        assert_eq!(ordinary.instruction(&wait), 0);
-        let supervised = InterruptOptions {
-            profile: Profile::Supervised,
-            ..InterruptOptions::default()
-        };
-        // fe 01 00 08 becomes 41 08 10 and a five-byte index.
-        assert_eq!(Growth::of(&supervised, 0, 0).instruction(&wait), 8 - 4);
     }
 }

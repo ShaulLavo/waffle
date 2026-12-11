@@ -988,6 +988,9 @@ fn generate(
     Ok(generated)
 }
 
+/// Imports the output drops: the suspend import, whose calls go to the leaf.
+const DROPPED_IMPORTS: u32 = 1;
+
 /// The size limits every function is emitted under.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -1043,9 +1046,10 @@ pub(crate) fn transform_before(
     let copies = copies_of(&module, &closure, originals, facts.tables);
     let functions = PassFunctions::after(originals + copies.ordinal.len() as u32, &levers);
     let globals = PassGlobals::after(module.globals);
-    // The output drops the suspend import, and its last global is the pass's ABI revision.
+    // The output's last global is the pass's ABI revision.
     let growth = instrumentation.map_or(Growth::default(), |options| {
-        Growth::of(options, globals.abi + 1, module.imported_functions() - 1)
+        let imported = module.imported_functions() - DROPPED_IMPORTS;
+        Growth::of(options, globals.abi + 1, imported)
     });
     let types = TypeTable::new(module.type_count, facts.plain_types.iter().cloned())?;
     let mut shared = Shared::new(levers, globals, functions, types);
@@ -1144,7 +1148,7 @@ pub(crate) fn transform_before(
 
 /// The bodies emitted for functions the pass [held](Sizing::Held) to its limits, found through
 /// the index map, with their sizes once instrumented. `imported` counts the input's imported
-/// functions; the output drops one, the suspend import.
+/// functions; the output drops [`DROPPED_IMPORTS`].
 fn targets(
     sources: &FunctionMap,
     (sizing, sized): (&[Sizing], &Sizes),
@@ -1161,7 +1165,7 @@ fn targets(
             };
             let (bytes, widest) = sized[&output];
             targets.push(Target {
-                body: output - (imported - 1),
+                body: output - (imported - DROPPED_IMPORTS),
                 position,
                 bytes: target_bytes(output, (compact, split), stats, options),
                 sized: bytes as u32,

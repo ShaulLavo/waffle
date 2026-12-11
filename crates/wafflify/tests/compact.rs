@@ -6,7 +6,7 @@ mod oracle;
 
 use common::{operators, program};
 use oracle::round_trip;
-use wafflify::interrupt::{self, InterruptOptions};
+use wafflify::interrupt::{self, InterruptOptions, Policy};
 use wafflify::{
     INLINING_MAX_BODY_BYTES, ProcessOptions, TransformOptions, Transformed, fork_transform,
     process, transform,
@@ -211,17 +211,29 @@ fn process_counts_what_instrumentation_adds() {
     assert_eq!(processed(size + growth), 1);
 }
 
-/// Every body `process` sized comes to the size the transform gave it and meets its limit
-/// ([`oracle::check_targets`]). Returns how many landed exactly on their limits.
+/// Under each entry policy, every body `process` sized comes to the size the transform gave it
+/// and meets its limit ([`oracle::check_targets`]). The countdown policy's entry is a checkpoint
+/// and the entry policy's a host check, so each sizes the entry differently. Returns how many
+/// bodies landed exactly on their limits.
 fn limits_met(input: &[u8]) -> u32 {
-    let options = ProcessOptions::default();
-    let processed = process(input, &options).expect("process");
-    let transformed = fork_transform(input, &options).expect("transform");
-    let targets = oracle::check_targets(&transformed, &processed.bytes)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert!(targets.over.is_empty(), "{targets:?}");
-    assert_eq!(processed.functions_over_target, 0);
-    targets.on_limit
+    let mut on_limit = 0;
+    for policy in [Policy::Countdown, Policy::Entry] {
+        let options = ProcessOptions {
+            interrupt: InterruptOptions {
+                policy,
+                ..InterruptOptions::default()
+            },
+            ..ProcessOptions::default()
+        };
+        let processed = process(input, &options).expect("process");
+        let transformed = fork_transform(input, &options).expect("transform");
+        let targets = oracle::check_targets(&transformed, &processed.bytes)
+            .unwrap_or_else(|error| panic!("{policy:?}: {error}"));
+        assert!(targets.over.is_empty(), "{policy:?}: {targets:?}");
+        assert_eq!(processed.functions_over_target, 0);
+        on_limit += targets.on_limit;
+    }
+    on_limit
 }
 
 /// `_start` with a loop, two forks and `pad` `nop`s, in a module with `globals` mutable globals

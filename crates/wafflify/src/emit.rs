@@ -350,9 +350,13 @@ const CALL: u8 = 0x10;
 /// A restore prologue up to its call of the resume body.
 pub struct Prologue(Patched);
 
+/// The one-byte instructions [`Prologue::finish`] appends after its call:
+/// `return; end; unreachable; end`.
+const FINISH_TAIL_BYTES: usize = 4;
+
 /// What [`Prologue::finish`] appends, with the call's index at its widest:
-/// `call $resume; return; end; unreachable; end`.
-const FINISH_BYTES: usize = 1 + CALL_INDEX_BYTES + 4;
+/// `call $resume`, then [`FINISH_TAIL_BYTES`].
+const FINISH_BYTES: usize = 1 + CALL_INDEX_BYTES + FINISH_TAIL_BYTES;
 
 impl Prologue {
     /// The finished prologue's bytes once instrumented, with the resume body's index at its
@@ -1107,13 +1111,6 @@ impl Emitter<'_, '_> {
     /// Writes `instruction` and counts what instrumentation adds to it.
     fn put(&mut self, instruction: &Instruction<'_>) {
         self.grown += self.growth.instruction(instruction);
-        if matches!(
-            instruction,
-            Instruction::MemoryAtomicWait32(_) | Instruction::MemoryAtomicWait64(_)
-        ) && self.growth.waits
-        {
-            self.widest += 1;
-        }
         self.out.instruction(instruction);
     }
 

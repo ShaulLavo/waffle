@@ -590,22 +590,29 @@ const EDGE_STATEMENTS: u32 = 11_000;
 const EDGE_LOOP_EVERY: u32 = 25;
 
 /// A body whose checkpoints add about as much as the outline limit. Sized with the checkpoints
-/// each piece holds, the body is cut into about as few pieces as the limit allows, each within
-/// it once instrumented.
+/// each piece holds, the body is cut into at least as many pieces as its input bytes need, each
+/// within the limit once instrumented, and the pieces are full: before instrumentation they
+/// average at least nine tenths of the limit, so a sizing that cut the body into more, smaller
+/// pieces than the checkpoints need fails.
 #[test]
 fn dense_checkpoints_are_sized_in_each_piece() {
     let (processed, _) = processed_within_limits(&dense_work(CLIFF_STATEMENTS));
     let fork = processed.fork.expect("the module imports the intrinsic");
-    let fewest = fork.original_body_bytes / wafflify::OUTLINE_ABOVE as usize;
+    let limit = wafflify::OUTLINE_ABOVE as usize;
     let pieces = fork.normal_outlined_functions as usize;
     assert!(
-        (fewest..=2 * fewest).contains(&pieces),
+        pieces >= fork.original_body_bytes / limit,
         "{pieces} pieces: {fork:?}"
+    );
+    let average = fork.normal_outlined_bytes / pieces;
+    assert!(
+        average >= limit * 9 / 10,
+        "{pieces} pieces of {average} bytes on average: {fork:?}"
     );
     assert_eq!(processed.cutoff_breaches, 0);
     assert_eq!(processed.functions_over_target, 0);
     assert!(
-        processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+        processed.largest_body_bytes <= limit,
         "largest body {} bytes",
         processed.largest_body_bytes
     );
