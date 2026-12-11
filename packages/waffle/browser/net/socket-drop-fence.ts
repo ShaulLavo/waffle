@@ -21,7 +21,7 @@ const after = (sequence: number, applied: number): boolean => ((sequence - appli
  * Without this fence a `send` right after closing the peer could run before the peer is marked
  * closed and succeed where Linux reports `EPIPE`.
  */
-export class SocketDropFence {
+class SocketDropFence {
   private applied = 0
   private fenced: FencedCall[] = []
 
