@@ -600,7 +600,7 @@ export class Wasi {
 
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace
-    const call = (...args: never[]) => {
+    const call = (args: never[]) => {
       try {
         const result = fn(...args)
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`)

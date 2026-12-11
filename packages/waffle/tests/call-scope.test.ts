@@ -90,22 +90,37 @@ test("an EBADF for a slot that still holds its incarnation, or outside a grant, 
   expect(runs).toBe(1)
 })
 
-test("a call made inside an open one runs once, as part of it", () => {
+test("a call made inside an open one is its own call, and its refusal never reruns the outer", () => {
   const scope = replacedScope()
   let inner = 0
   let outer = 0
-  // The inner call's first request is refused; only the outer call runs again.
-  const seek = () => {
+  // The outer call's effect was off the lane (a terminal write); a signal handler it ran then
+  // has its first request refused. Only the handler runs again.
+  const handler = () => {
     inner++
     scope.withGrantRights(requirement(RIGHT_FD_SEEK), () =>
-      scope.note(VfsOpcode.SEEK, 0, outer === 1 ? Errno.EBADF : ERRNO_NONE),
+      scope.note(VfsOpcode.SEEK, 0, inner === 1 ? Errno.EBADF : ERRNO_NONE),
     )
   }
   scope.run(() => {
     outer++
-    scope.run(seek, [])
+    scope.run(handler, [])
     return DONE
   }, [])
-  expect({ outer, inner }).toEqual({ outer: 2, inner: 2 })
-  expect(scope.open).toBe(false)
+  expect({ outer, inner, open: scope.open }).toEqual({ outer: 1, inner: 2, open: false })
+})
+
+test("after a call made inside it, the outer call answers its own later refusal", () => {
+  const scope = replacedScope()
+  let outer = 0
+  scope.run(() => {
+    outer++
+    scope.run(() => scope.note(VfsOpcode.FSTAT, 0, ERRNO_NONE), [])
+    expect(scope.open).toBe(true)
+    scope.withGrantRights(requirement(RIGHT_FD_SEEK), () =>
+      scope.note(VfsOpcode.SEEK, 0, Errno.EBADF),
+    )
+    return REFUSED
+  }, [])
+  expect(outer).toBe(1)
 })

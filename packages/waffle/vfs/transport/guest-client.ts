@@ -1665,10 +1665,7 @@ export class VfsGuestClient {
    * Run guest call `call` with `args`, again from the start while another image of the process
    * replaced a slot it named before any of its requests changed state (see `CallScope`).
    */
-  rerunReplaced<Args extends unknown[], Result>(
-    call: (...args: Args) => Result,
-    args: Args,
-  ): Result {
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
     return this.calls.run(call, args)
   }
 

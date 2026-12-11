@@ -1021,12 +1021,9 @@ export class DescriptorTable {
    * while another image of the process replaced a descriptor it named before any of its requests
    * changed state (`CallScope`). Without a kernel it runs once.
    */
-  rerunReplaced<Args extends unknown[], Result>(
-    call: (...args: Args) => Result,
-    args: Args,
-  ): Result {
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
     const control = this.#control
-    return control ? control.rerunReplaced(call, args) : call(...args)
+    return control ? control.rerunReplaced(call, args) : call(args)
   }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {

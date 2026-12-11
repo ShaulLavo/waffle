@@ -544,7 +544,7 @@ export interface DescriptorControl {
    * Run guest call `call` with `args`, again from the start while another image of the process
    * replaced a descriptor it named before any of its kernel requests changed state.
    */
-  rerunReplaced<Args extends unknown[], Result>(call: (...args: Args) => Result, args: Args): Result
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */

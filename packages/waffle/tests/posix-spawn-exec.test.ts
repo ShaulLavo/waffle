@@ -4133,7 +4133,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         setCloexec: () => 0,
         flagStep: () => undefined,
         withGrantRights: (_checks, run) => run(),
-        rerunReplaced: (call, args) => call(...args),
+        rerunReplaced: (call, args) => call(args),
         describeGrant: () => -8,
         narrowGrant: () => -8,
         installEndpoint: () => -8,

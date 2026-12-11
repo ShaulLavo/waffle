@@ -41,6 +41,11 @@ type SlotStatus = (fd: number) => SharedSlotSnapshot | SlotClosed | undefined
  * as if it began after the replacement. Once a request has changed state, running
  * the call again would repeat that effect (an exclusive create answering `EEXIST`, a write landing
  * twice), so the call answers the refusal instead.
+ *
+ * The scope sees only lane requests. Effects outside the lane (a direct pipe-ring or terminal
+ * write, a socket send) are invisible to it, so it relies on no call making a grant-checked request
+ * after one. Guest code run inside a call, such as a signal handler dispatched after the call's
+ * effect, is the exception: it is a call of its own, and the outer call no longer runs again.
  */
 export class CallScope {
   #state: number = CallState.CLOSED
@@ -80,19 +85,25 @@ export class CallScope {
   /**
    * Run `call` with `args` as one call, again while the kernel refused a request of it for a
    * replaced slot before any of its requests changed state, at most `REPLACED_CALL_ATTEMPTS`
-   * times. A call made inside an open one runs once, as part of it.
+   * times. A call made inside an open one is guest code the outer call ran after its own effect
+   * (a signal handler), which the scope cannot see: it runs as its own call, and the outer call
+   * resumes as changed, so it never runs again.
    */
-  run<Args extends unknown[], Result>(call: (...args: Args) => Result, args: Args): Result {
-    if (this.open) return call(...args)
+  run<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
+    const outer = this.#state
+    try {
+      return this.#attempts(call, args)
+    } finally {
+      this.#state = outer === CallState.CLOSED ? CallState.CLOSED : outer | CallState.EFFECTED
+    }
+  }
+
+  #attempts<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
     for (let attempt = 1; ; attempt++) {
       this.#state = CallState.OPEN
-      try {
-        const result = call(...args)
-        const rerun = this.#state === (CallState.OPEN | CallState.REPLACED)
-        if (!rerun || attempt === REPLACED_CALL_ATTEMPTS) return result
-      } finally {
-        this.#state = CallState.CLOSED
-      }
+      const result = call(args)
+      const rerun = this.#state === (CallState.OPEN | CallState.REPLACED)
+      if (!rerun || attempt === REPLACED_CALL_ATTEMPTS) return result
     }
   }
 
