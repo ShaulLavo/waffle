@@ -18,10 +18,12 @@ const decoder = new TextDecoder()
 
 /** Where the maker's names and its socket descriptor live in guest memory. */
 const MEMORY = { socketFd: 16, fifo: 64, link: 128, linkTarget: 192, address: 256 } as const
-const FIFO = `${DIR.slice(1)}/fifo`
+/** The link's target, relative to the link. */
+const LINK_TARGET = "fifo"
+const FIFO = `${DIR.slice(1)}/${LINK_TARGET}`
 const LINK = `${DIR.slice(1)}/link`
 /** The `runtime_net` Unix address: the domain byte, then the path. */
-const ADDRESS = `\u0003${DIR}/sock`
+const ADDRESS = `${String.fromCharCode(UNIX_DOMAIN)}${DIR}/sock`
 
 function watBytes(text: string): string {
   return Array.from(encoder.encode(text), (byte) => "\\" + byte.toString(16).padStart(2, "0")).join(
@@ -44,13 +46,13 @@ const makerWat = `
     (memory (export "memory") 1)
     (data (i32.const ${MEMORY.fifo}) "${watBytes(FIFO)}")
     (data (i32.const ${MEMORY.link}) "${watBytes(LINK)}")
-    (data (i32.const ${MEMORY.linkTarget}) "fifo")
+    (data (i32.const ${MEMORY.linkTarget}) "${LINK_TARGET}")
     (data (i32.const ${MEMORY.address}) "${watBytes(ADDRESS)}")
     (func (export "_start")
       (local $rc i32)
       (local.set $rc (call $mkfifo (i32.const ${ROOT_FD}) (i32.const ${MEMORY.fifo}) (i32.const ${FIFO.length}) (i32.const ${FIFO_MODE})))
       ${exitOnError(0)}
-      (local.set $rc (call $symlink (i32.const ${MEMORY.linkTarget}) (i32.const 4) (i32.const ${ROOT_FD}) (i32.const ${MEMORY.link}) (i32.const ${LINK.length})))
+      (local.set $rc (call $symlink (i32.const ${MEMORY.linkTarget}) (i32.const ${LINK_TARGET.length}) (i32.const ${ROOT_FD}) (i32.const ${MEMORY.link}) (i32.const ${LINK.length})))
       ${exitOnError(100)}
       (local.set $rc (call $socket (i32.const ${UNIX_DOMAIN}) (i32.const ${STREAM}) (i32.const 0) (i32.const ${MEMORY.socketFd})))
       ${exitOnError(200)}
@@ -107,6 +109,24 @@ async function verifySpecialFileTypes(session: FamilyAcceptanceSession) {
   assert.deepEqual(await found(session, ["-xtype", "p"]), [`${DIR}/fifo`, `${DIR}/link`])
   // -L follows the link, so the walk itself sees a FIFO behind it.
   assert.deepEqual(await found(session, ["-type", "p"], ["-L"]), [`${DIR}/fifo`, `${DIR}/link`])
+  // %y is the entry's own type and %Y the type behind a link, as in GNU find.
+  assert.deepEqual(await found(session, ["-printf", "%y %Y %p\\n"]), [
+    `f f ${DIR}/file`,
+    `l p ${DIR}/link`,
+    `p p ${DIR}/fifo`,
+    `s s ${DIR}/sock`,
+  ])
+  // Preview 1 cannot name a device either, so -type c needs the same fallback.
+  const devices = await run(session, "/usr/bin/find", [
+    "find",
+    "/dev",
+    "-maxdepth",
+    "1",
+    "-type",
+    "c",
+  ])
+  const listed = devices.split("\n")
+  for (const device of ["/dev/null", "/dev/zero"]) assert.ok(listed.includes(device), devices)
 }
 
 test("packed find tells FIFOs and Unix sockets apart from unknown files", async () => {

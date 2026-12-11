@@ -87,7 +87,7 @@ impl Matcher for XtypeMatcher {
 
         let file_type = follow
             .metadata(file_info)
-            .map(|m| m.file_type().into())
+            .map(|m| FileType::of(m.file_type(), file_info.path(), follow == Follow::Always))
             .or_else(|e| {
                 if e.is_loop() {
                     Ok(FileType::Symlink)
@@ -96,12 +96,6 @@ impl Matcher for XtypeMatcher {
                 }
             })
             .unwrap_or(FileType::Unknown);
-        #[cfg(target_os = "wasi")]
-        let file_type = if file_type == FileType::Unknown {
-            super::entry::special_file_type(file_info.path(), follow == Follow::Always)
-        } else {
-            file_type
-        };
 
         self.file_type.contains(&file_type)
     }

@@ -52,17 +52,18 @@ listings cost no extra call.
    permission bits.
 2. **uu_ls** (`src/uu/ls/src/display.rs`, `colors.rs`): `classify_file` and the color indicators ask
    uucore's wasi branch for FIFOs and sockets, so `ls -F` adds `|` and `=`.
-3. **uutils-find** (`src/find/matchers/entry.rs`, `type_matcher.rs`): on wasi, `WalkEntry::file_type`
-   and the `-xtype` matcher stat an entry whose type std reports as unknown, so `-type` and `-xtype`
-   match `p`, `s`, `c` and `b`. Done in the find patch.
+3. **uutils-find** (`src/find/matchers/entry.rs`, `type_matcher.rs`, `printf.rs`): on wasi, one
+   `FileType::of` conversion stats an entry whose type std reports as unknown, and the walk,
+   `-xtype` and `-printf %Y` all use it, so `-type`, `-xtype` and `%y`/`%Y` name `p`, `s`, `c` and
+   `b`. Done in the find patch.
 
 Each patch is written against the pinned revision, so it can go upstream unchanged.
 
 Until upstream takes them, our program builds carry the patches the way they carry other uutils
 adaptations, each with a row and section in `docs/bun-patches.md`:
 
-- `find`: the vendored `packages/findutils/vendor/uutils-find` carries the `entry.rs` and
-  `type_matcher.rs` changes and a wasi-only `libc` dependency, in its existing `wasi.patch` and
+- `find`: the vendored `packages/findutils/vendor/uutils-find` carries the `entry.rs`,
+  `printf.rs` and `type_matcher.rs` changes and a wasi-only `libc` dependency, in its existing `wasi.patch` and
   patch row. Done.
 - `ls`: `uu_ls` is an unchanged git dependency today. It moves to a vendored copy with a `wasi.patch`,
   as `uutils-env` is, or to an owned dependency patch, as the checksum entries are. `uucore`'s change
