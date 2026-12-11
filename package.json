@@ -71,6 +71,7 @@
     "aws4fetch": "1.0.20",
     "oxc-parser": "0.153.0",
     "playwright": "^1.65.2",
+    "sh-syntax": "0.8.7",
     "spdx-expression-parse": "5.0.0",
     "typescript-api": "npm:typescript@6.0.3"
   },
