@@ -42,6 +42,7 @@ import {
 import { OpenAccess } from "../../core/open-access.js"
 import { ForkExitMode } from "./fork-exit-mode.js"
 import { StageActionKind } from "./stage-action-kind.js"
+import { workerClock, type KernelClock } from "./kernel-clock.js"
 import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js"
 import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js"
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
@@ -60,6 +61,12 @@ export interface FsContext {
   readonly incarnation: bigint
   /** The program the context runs, for `/proc`; absent for a context that runs none. */
   image: ImageRecord | undefined
+  /**
+   * When the process this context runs for started, in kernel-clock milliseconds since boot. A
+   * new process takes the clock's reading; an exec successor keeps its source's, as Linux keeps
+   * a task's `start_time` across `execve`.
+   */
+  readonly started: number
   caller: CallerContext
   cwdRef: RetainedDirRef | undefined
   cwdGeneration: number
@@ -81,6 +88,8 @@ export interface CreateProcessOptions {
    * survive the exec whether or not it runs for a task. Absent: `lockOwnerOf(context, task)`.
    */
   readonly lockOwner?: number
+  /** An exec successor passes its source's start time. Absent: the kernel clock's reading now. */
+  readonly started?: number
   readonly caller?: CallerContext
   readonly image?: ImageRecord
   readonly cwdRef?: RetainedDirRef
@@ -100,6 +109,8 @@ export interface FsContextTableOptions {
   readonly endpointHolds?: EndpointHoldHooks
   /** Where FIFO pipes come from, once a page serves them. */
   readonly fifoPipes?: () => FifoPipes | undefined
+  /** What stamps a new process's start time. Absent: the kernel Worker's own clock. */
+  readonly clock?: KernelClock
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -263,6 +274,7 @@ export class FsContextTable {
   private readonly onContextRetired: ((context: number) => void) | undefined
   private readonly endpointHolds: EndpointHoldHooks | undefined
   private readonly fifoPipes: (() => FifoPipes | undefined) | undefined
+  private readonly clock: KernelClock
   /** The FIFOs open now, across every process: loaded on the first FIFO open. */
   private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
@@ -278,6 +290,7 @@ export class FsContextTable {
     this.fifoPipes = options?.fifoPipes
     this.onContextInherited = options?.onContextInherited
     this.onContextRetired = options?.onContextRetired
+    this.clock = options?.clock ?? workerClock
   }
   /** The FIFOs open now, across every process. The table loads on the first FIFO open. */
   fifos(): Promise<FifoTable> {
@@ -349,6 +362,7 @@ export class FsContextTable {
       taskPid: task.taskPid,
       incarnation: this.nextIncarnation++,
       image: options.image,
+      started: options.started ?? this.clock.sinceBoot(),
       caller,
       cwdRef: options.cwdRef,
       cwdGeneration: 0,
@@ -1295,6 +1309,8 @@ export class FsContextTable {
         taskPid: childTaskPid,
         incarnation: this.nextIncarnation++,
         image: parent.image,
+        // A fork child is a new process: it starts now.
+        started: this.clock.sinceBoot(),
         caller: childCaller,
         cwdRef: childCwd,
         cwdGeneration: 0,
@@ -1517,15 +1533,19 @@ export class FsContextTable {
   }
 }
 
-/** The task a context runs for and the owner of its POSIX locks. */
+/** The task a context runs for, the owner of its POSIX locks, and a kept start time. */
 interface Lineage {
   readonly task: TaskBinding
   readonly lockOwner: number
+  readonly started?: number
 }
 
-/** An exec successor keeps its source's task and lock owner, so the task's locks survive (I5). */
+/**
+ * An exec successor keeps its source's task and lock owner, so the task's locks survive (I5),
+ * and its start time, since it is the same process.
+ */
 function inheritedLineage(source: FsContext): Lineage {
-  return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid }
+  return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid, started: source.started }
 }
 
 /**

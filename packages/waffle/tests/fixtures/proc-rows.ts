@@ -75,6 +75,12 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
     },
     /** The owner's exec commit: the row now names the successor's context. */
     bindContext,
+    /** The owner's `setpgid`/`setsid`: the row's process group and session. */
+    setMembership(handle: Handle, pgid: number, sid: number): void {
+      const { membership } = directoryState(handle)
+      controlStore(membership, 0, pgid)
+      controlStore(membership, 1, sid)
+    },
     setRunState(handle: Handle, runState: RunState): void {
       controlStore(directoryState(handle).runState, 0, runState)
     },

@@ -2,7 +2,6 @@ import {
   RetainedDirCursorTable,
   bytesEqual,
   compareBytes,
-  concatBytes,
   copyBytesFrom,
   parseDecimalUint,
 } from "./bytes.js"
@@ -26,39 +25,24 @@ import {
   DriverKind,
 } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
-import type { ProcState } from "../proc/directory/procfs-rows.js"
+import {
+  renderComm,
+  renderStat,
+  renderStatm,
+  renderStatus,
+  type ProcfsProcessSnapshot,
+} from "./procfs-files.js"
 
 const utf8Encoder = new TextEncoder()
 
 const NAME_SELF = utf8Encoder.encode("self")
 const NAME_CMDLINE = utf8Encoder.encode("cmdline")
+const NAME_COMM = utf8Encoder.encode("comm")
 const NAME_EXE = utf8Encoder.encode("exe")
 const NAME_FD = utf8Encoder.encode("fd")
+const NAME_STAT = utf8Encoder.encode("stat")
+const NAME_STATM = utf8Encoder.encode("statm")
 const NAME_STATUS = utf8Encoder.encode("status")
-const STATUS_NAME_FIELD = utf8Encoder.encode("Name:\t")
-const BYTE_NEWLINE = 0x0a
-const BYTE_BACKSLASH = 0x5c
-const BYTE_LETTER_N = 0x6e
-
-export interface ProcfsProcessSnapshot {
-  readonly pid: number
-  readonly ppid: number
-  readonly pgid: number
-  readonly sid: number
-  readonly state: ProcState
-  /** Exited and not yet reaped: only `status` remains. */
-  readonly zombie: boolean
-  readonly uid: number
-  readonly gid: number
-  /** Changes when the process runs a new image; versions its files' contents. */
-  readonly image: bigint
-  /** The name's bytes as the process set them; `status` escapes them as it prints. */
-  readonly comm: Uint8Array
-  readonly cmdline: Uint8Array
-  /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
-  readonly exePath?: Uint8Array
-  readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
-}
 
 export interface ProcfsHooks {
   listPids(): readonly number[]
@@ -73,9 +57,18 @@ const INO_SELF = 2n
 const MAX_PROC_PID = 0x7fff_ffff
 const MAX_PROC_FD = 0x0fff_ffff
 
-type ProcTag = "dir" | "exe" | "status" | "cmdline" | "fd_dir" | "fd_entry"
+type ProcTag =
+  | "dir"
+  | "exe"
+  | "status"
+  | "cmdline"
+  | "fd_dir"
+  | "fd_entry"
+  | "stat"
+  | "statm"
+  | "comm"
 
-const PROC_TAGS: readonly ProcTag[] = ["dir", "exe", "status", "cmdline", "fd_dir", "fd_entry"]
+/** Each tag's code in an inode's low four bits. */
 const PROC_TAG_CODE: Readonly<Record<ProcTag, bigint>> = {
   dir: 0n,
   exe: 1n,
@@ -83,7 +76,14 @@ const PROC_TAG_CODE: Readonly<Record<ProcTag, bigint>> = {
   cmdline: 3n,
   fd_dir: 4n,
   fd_entry: 5n,
+  stat: 6n,
+  statm: 7n,
+  comm: 8n,
 }
+/** The tags by code, so an inode decodes back to its tag. */
+const PROC_TAGS: readonly ProcTag[] = Object.keys(PROC_TAG_CODE)
+  .filter(isProcTag)
+  .sort((a, b) => Number(PROC_TAG_CODE[a] - PROC_TAG_CODE[b]))
 
 /**
  * What a `/proc/<pid>` inode names. It binds to the pid, which names one process for its whole
@@ -96,8 +96,13 @@ interface ProcBinding {
   readonly fd: number
 }
 
-/** The files a zombie keeps; its image, descriptors and directories are gone. */
-const ZOMBIE_TAGS: ReadonlySet<ProcTag> = new Set(["dir", "status"])
+/**
+ * The entries a zombie keeps, as Linux's do until the reap: its name, state and counters. Its
+ * image, descriptors and other directories are gone.
+ */
+const ZOMBIE_TAGS: ReadonlySet<ProcTag> = new Set(["dir", "status", "stat", "statm", "comm"])
+/** Linux's `seq_file` entries, whose `seq_lseek` refuses `SEEK_END`. */
+const SEQUENCE_TAGS: ReadonlySet<ProcTag> = new Set(["status", "stat", "statm", "comm"])
 /**
  * The version an entry reports once its process is gone. Every shown process has a filesystem
  * context, and no context key is 0 (`NO_CONTEXT`), so no live image shares it.
@@ -120,6 +125,10 @@ const ENTRY_SHAPES: Readonly<Record<ProcTag, ProcEntryShape>> = {
   // A generated file reports size 0, as on Linux; readers read it to end of file.
   status: { kind: "file", mode: 0o444, nlink: 1n },
   cmdline: { kind: "file", mode: 0o444, nlink: 1n },
+  stat: { kind: "file", mode: 0o444, nlink: 1n },
+  statm: { kind: "file", mode: 0o444, nlink: 1n },
+  // Linux lets the owner write `comm`; Waffle's `/proc` is read-only, so the write fails EROFS.
+  comm: { kind: "file", mode: 0o644, nlink: 1n },
   fd_entry: { kind: "symlink", mode: 0o500, nlink: 1n, magicLink: true },
 }
 /** What a zombie's other files render once its image is gone. */
@@ -232,11 +241,13 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   /**
-   * `status` is a Linux `seq_file`, whose `seq_lseek` refuses `SEEK_END`. `cmdline` and the
-   * directories use `generic_file_llseek`, which seeks from their size of 0.
+   * `status`, `stat`, `statm` and `comm` are Linux `seq_file`s, whose `seq_lseek` refuses
+   * `SEEK_END`. `cmdline` and the directories use `generic_file_llseek`, which seeks from their
+   * size of 0.
    */
   isSequenceFile(inode: InodeId): boolean {
-    return decodeProcIno(inode)?.tag === "status"
+    const tag = decodeProcIno(inode)?.tag
+    return tag !== undefined && SEQUENCE_TAGS.has(tag)
   }
 
   /** One whole render of a `/proc/<pid>` file; an open file description keeps it (`seq_file`). */
@@ -461,9 +472,9 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   private materializeFile(proc: ProcfsProcessSnapshot, tag: ProcTag): Uint8Array {
-    if (tag === "cmdline") return proc.cmdline
-    if (tag === "status") return renderStatus(proc)
-    throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
+    const render = FILE_RENDERS[tag]
+    if (!render) throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
+    return render(proc)
   }
 
   private makeRecord(
@@ -508,10 +519,24 @@ const PID_ENTRIES: readonly {
   readonly kind: DirectoryEntry["kind"]
 }[] = [
   { name: NAME_CMDLINE, tag: "cmdline", kind: NodeKinds.FILE },
+  { name: NAME_COMM, tag: "comm", kind: NodeKinds.FILE },
   { name: NAME_EXE, tag: "exe", kind: NodeKinds.SYMLINK },
   { name: NAME_FD, tag: "fd_dir", kind: NodeKinds.DIRECTORY },
+  { name: NAME_STAT, tag: "stat", kind: NodeKinds.FILE },
+  { name: NAME_STATM, tag: "statm", kind: NodeKinds.FILE },
   { name: NAME_STATUS, tag: "status", kind: NodeKinds.FILE },
 ]
+
+/** How each generated file renders; links and directories have no render. */
+const FILE_RENDERS: Readonly<
+  Partial<Record<ProcTag, (proc: ProcfsProcessSnapshot) => Uint8Array>>
+> = {
+  cmdline: (proc) => proc.cmdline,
+  status: renderStatus,
+  stat: renderStat,
+  statm: renderStatm,
+  comm: renderComm,
+}
 
 /** The `/proc/<pid>` entry `name` names for `proc`, if it has that entry now. */
 function pidEntryTag(proc: ProcfsProcessSnapshot, name: Uint8Array): ProcTag | undefined {
@@ -523,37 +548,6 @@ function pidEntryTag(proc: ProcfsProcessSnapshot, name: Uint8Array): ProcTag | u
   return entry.tag
 }
 
-/** Linux's words for each state letter in `status`. */
-const STATE_NAMES: Readonly<Record<ProcState, string>> = {
-  R: "running",
-  S: "sleeping",
-  T: "stopped",
-  Z: "zombie",
-}
-
-function renderStatus(proc: ProcfsProcessSnapshot): Uint8Array {
-  const rest =
-    `\nState:\t${proc.state} (${STATE_NAMES[proc.state]})\n` +
-    `Tgid:\t${proc.pid}\n` +
-    `Pid:\t${proc.pid}\n` +
-    `PPid:\t${proc.ppid}\n` +
-    `Uid:\t${proc.uid}\t${proc.uid}\t${proc.uid}\t${proc.uid}\n` +
-    `Gid:\t${proc.gid}\t${proc.gid}\t${proc.gid}\t${proc.gid}\n` +
-    `NSpgid:\t${proc.pgid}\n` +
-    `NSsid:\t${proc.sid}\n`
-  return concatBytes([STATUS_NAME_FIELD, escapeComm(proc.comm), utf8Encoder.encode(rest)])
-}
-
-/**
- * `comm` as Linux's `proc_task_name` prints it: a newline as `\n` and a backslash as `\\`, so
- * a name can never start a line of its own, and every other byte raw.
- */
-function escapeComm(comm: Uint8Array): Uint8Array {
-  const out: number[] = []
-  for (const byte of comm) {
-    if (byte === BYTE_NEWLINE) out.push(BYTE_BACKSLASH, BYTE_LETTER_N)
-    else if (byte === BYTE_BACKSLASH) out.push(BYTE_BACKSLASH, BYTE_BACKSLASH)
-    else out.push(byte)
-  }
-  return Uint8Array.from(out)
+function isProcTag(name: string): name is ProcTag {
+  return Object.hasOwn(PROC_TAG_CODE, name)
 }
