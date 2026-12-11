@@ -331,6 +331,7 @@ export class ProcessSupervisor {
     )
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs")
     const initialCwd = options.cwd
+    // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- Host input: only an omitted value defaults; null must reach validation.
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd)
     const pid = options.pid ?? this.table.identities.pid()
     this.table.checkPid(pid, options.outcome)

@@ -1041,11 +1041,12 @@ export class Wasi {
     const fill = (list: Uint8Array[], ptrs: number, buf: number) => {
       const view = this.view()
       const mem = this.bytes()
-      list.forEach((item, i) => {
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!
         view.setUint32(ptrs + i * GuestPointer.Bytes, buf, true)
         mem.set(item, buf)
         buf += item.length
-      })
+      }
       return SUCCESS
     }
 

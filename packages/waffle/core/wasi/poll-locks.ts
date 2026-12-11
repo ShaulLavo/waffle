@@ -230,6 +230,7 @@ export function releasePosixHandle(state: WasiState, resource: Resource): void {
 export function releaseUninheritedPosixLocks(state: WasiState, keptFds: ReadonlySet<number>): void {
   state.descriptors.setOnClose(undefined)
   const closedResources: Resource[] = []
+  // oxlint-disable-next-line unicorn/no-array-for-each -- DescriptorTable.forEach walks its Map through captured intrinsics; it is not an array.
   state.descriptors.forEach((entry, fd) => {
     if (!keptFds.has(fd)) closedResources.push(entry.resource)
   })
@@ -742,14 +743,15 @@ export function pollOneoff(
       if (loopResult !== SUCCESS) return loopResult
       // A service may have reentered or grown memory while waiting.
       const output = state.memory.view()
-      attemptReady.forEach((ev, i) => {
+      for (let i = 0; i < attemptReady.length; i++) {
+        const ev = attemptReady[i]!
         const at = outPtr + i * EventRecord.Bytes
         output.setBigUint64(at, ev.userdata, true)
         output.setUint16(at + EventRecord.Error, ev.error, true)
         output.setUint8(at + EventRecord.Type, ev.type)
         output.setBigUint64(at + EventRecord.Nbytes, ev.nbytes, true)
         output.setUint16(at + EventRecord.Flags, ev.flags, true)
-      })
+      }
       output.setUint32(neventsPtr, attemptReady.length, true)
       return SUCCESS
     },

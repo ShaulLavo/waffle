@@ -148,7 +148,7 @@ export class ProgramCollection implements RuntimePrograms {
     return this.status()[Symbol.iterator]()
   }
   forEach(callback: (program: ProgramHandle) => void): void {
-    this.status().forEach(callback)
+    for (const program of this.status()) callback(program)
   }
 
   close(): Promise<void> {
@@ -450,6 +450,7 @@ function programView(owner: ProgramCollection): RuntimePrograms {
     preload: (...targets: (ProgramPackage | string)[]) => owner.preload(...targets),
     get: (name: string) => owner.get(name),
     status: () => owner.status(),
+    // oxlint-disable-next-line unicorn/no-array-for-each -- Delegates the collection's public forEach.
     forEach: (callback: (program: ProgramHandle) => void) => owner.forEach(callback),
     [Symbol.iterator]: () => owner[Symbol.iterator](),
   })

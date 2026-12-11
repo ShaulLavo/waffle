@@ -470,6 +470,7 @@ function registerAdapters(
   options: InstallProgramsOptions,
 ) {
   const custom = options.launcher
+  // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- Host input: only an omitted value defaults; null must reach validation.
   const launch = custom === undefined ? programLauncher(installed.runtime) : custom
   if (typeof launch !== "function") throw new TypeError("Program launcher is required")
   const install = ++installs

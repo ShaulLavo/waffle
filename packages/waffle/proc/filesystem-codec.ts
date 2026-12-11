@@ -409,6 +409,7 @@ export function installWorkerBindings(
 function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
   const bound = new SetConstructor<number>(installed)
   const placed: number[] = []
+  // oxlint-disable-next-line unicorn/no-array-for-each -- DescriptorTable.forEach walks its Map through captured intrinsics; it is not an array.
   descriptors.forEach((entry, fd) => {
     if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd)
   })

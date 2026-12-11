@@ -143,6 +143,10 @@ export class ResponseParser {
       case ParserState.ChunkCrlf:
         limit = 2 - this.pending.length
         break
+      case ParserState.Close:
+      case ParserState.Done:
+        // Close-delimited and finished bodies carry no framing metadata to bound.
+        break
     }
     if (limit === 0) throw new Error(`${this.state} metadata limit exceeded`)
     return Math.min(available, limit)

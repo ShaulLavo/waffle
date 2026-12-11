@@ -361,6 +361,7 @@ export function createInitialWorkerProcessTransport(
   } = {},
 ): WorkerProcessTransport {
   const capacity = options.capacity ?? 1024
+  // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- Host input: only an omitted value defaults; null must reach validation.
   const cwd = checkedProcessCwd(options.cwd === undefined ? "/" : options.cwd)
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 65536)
     throw new RangeError("invalid process directory capacity")
@@ -512,7 +513,7 @@ export function revokeProcessTargets(
     try {
       revokeProcess(siblings[index]!, source)
     } catch (error) {
-      if (!first) first = { error }
+      first ??= { error }
     }
   }
   return first

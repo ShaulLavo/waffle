@@ -81,10 +81,32 @@ export interface GroupMemberHooks {
   wake?(): void
 }
 
+/** The runtime_shm import namespace a member image links against. */
+export interface GroupImports {
+  group_grow(pages: number): number
+  shm_create(len: number, align: number, out: number): number
+  shm_attach(handle: number, out: number): number
+  shm_detach(handle: number): number
+  shm_pin(handle: number, out: number): number
+  shm_route(pin: number, pid: number): number
+  shm_route_group(pin: number): number
+  shm_accept(pin: number, out: number): number
+  shm_unpin(pin: number): number
+  shm_publish(kind: number, primary: number, companion: number, meta: number, out: number): number
+  shm_publication_open(token: number, kind: number, out: number): number
+  shm_withdraw(token: number): number
+  futex_wait32(addr: number, expected: number, ns: bigint): number
+  futex_wait64(addr: number, expected: bigint, ns: bigint): number
+  futex_wake(addr: number, count: number): number
+  futex_watch(addr: number, expected: number, out: number): number
+  futex_unwatch(id: number): number
+  parallelism(): number
+}
+
 export interface GroupMember {
   readonly memory: WebAssembly.Memory
   /** The runtime_shm namespace. */
-  readonly imports: Record<string, (...args: any[]) => number>
+  readonly imports: Readonly<GroupImports>
   /** The runtime_shm namespace, keyed for Wasi namespaces. */
   readonly namespaces: WebAssembly.Imports
   /** Bindings for a PIE image, including the member-owned carved stack bounds. */
@@ -360,7 +382,7 @@ export function createGroupMember(
     return woken
   }
 
-  const imports = Object.freeze({
+  const imports: Readonly<GroupImports> = Object.freeze({
     group_grow(pages: number): number {
       pages >>>= 0
       if (pages === 0) return -GroupErrno.INVAL

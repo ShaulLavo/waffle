@@ -359,7 +359,7 @@ export class ProcessTable {
       record.parentPid === 0 ? record.pid : this.records.get(record.parentPid)?.rootPid
 
     this.records.set(record.pid, record)
-    if (job.leaderPid === undefined) job.leaderPid = record.pid
+    job.leaderPid ??= record.pid
     job.members.add(record.pid)
     job.pendingMembers++
   }

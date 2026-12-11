@@ -1321,7 +1321,7 @@ function inspectLookupError(error: unknown): NetError {
   const hostname = "hostname" in error ? error.hostname : undefined
   return {
     name: typeof name === "string" ? name : "Error",
-    message: typeof message === "string" ? message : String(error),
+    message: typeof message === "string" ? message : "Lookup failed",
     code: typeof code === "string" ? code : undefined,
     syscall: typeof syscall === "string" ? syscall : undefined,
     hostname: typeof hostname === "string" ? hostname : undefined,
