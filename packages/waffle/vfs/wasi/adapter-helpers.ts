@@ -25,10 +25,12 @@ import { ExecutionUnwind } from "../../core/unwind.js"
 import { EBADF } from "../../core/control/errno.js"
 import type { SlotDescription } from "../kernel/ofd.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
+import { VfsErrnoError } from "../errno.js"
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js"
 import {
   LaneState,
   OpenFlagBit,
+  VfsOwnerLostError,
   openAccessFlags,
   VfsOpcode,
   WORD_OWNER_EPOCH,
@@ -43,6 +45,15 @@ import { posixToWasiErrno, toWasiDirent, wasiErrnoFromError, type WasiDirent } f
 import { NodeKinds } from "../../core/node-kinds.js"
 import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js"
 export { wasiErrnoFromError as mapErrno }
+
+/**
+ * An error a best-effort close may drop: the kernel refused the close (the slot is already gone or
+ * replaced) or the lane's owner is gone. Anything else, such as a page main thread refusing the
+ * blocking wait, means the descriptor is still open and must surface.
+ */
+export function isLaneCloseError(error: unknown): boolean {
+  return error instanceof VfsErrnoError || error instanceof VfsOwnerLostError
+}
 
 /**
  * Cookies one open directory has handed out, each naming the entry it resumes after. An entry
