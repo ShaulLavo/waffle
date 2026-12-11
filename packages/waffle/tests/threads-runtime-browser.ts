@@ -188,6 +188,21 @@ export async function runThreadsRuntime(
       Array.from(images.tids.keys()).every((worker) => images.stopped.has(worker)),
       "a thread image Worker was not stopped",
     )
+    const preloaded = Array.from(images.preloads.keys())
+    check(
+      preloaded.every((worker) => images.stopped.has(worker)),
+      "a spare survived process exit",
+    )
+    if (selected === "tid-boundaries") {
+      check(
+        preloaded.some((worker) => images.tids.has(worker)),
+        "no thread took a spare",
+      )
+      check(
+        preloaded.some((worker) => !images.images.has(worker)),
+        "no idle spare at exit",
+      )
+    }
     await runtime.filesystem.writeFile("/after-thread", "filesystem survives")
     check(
       decoder.decode(await runtime.filesystem.readFile("/after-thread")) === "filesystem survives",

@@ -1,3 +1,4 @@
+import { THREAD_PRELOAD } from "../browser/worker/preload.js"
 import type { RuntimeWorkerRequest } from "../browser/worker/contracts.js"
 import { WorkerMessageType } from "../browser/worker/message-types.js"
 import { swapGlobalWorker } from "./helpers/global-worker.js"
@@ -24,6 +25,9 @@ function bootstrapRequest(message: unknown): Partial<RuntimeWorkerRequest> | und
  */
 export class ThreadImageWorkers {
   readonly created: Worker[] = []
+  readonly preloads = new Map<Worker, unknown>()
+  /** Bun reports a trusted close after destruction of the Worker realm. */
+  readonly closed = new Set<Worker>()
   readonly stopped = new Set<Worker>()
   /** Every Worker that carries the process's shared memory: its main and thread images. */
   readonly images = new Set<Worker>()
@@ -48,7 +52,12 @@ export class ThreadImageWorkers {
   /** Replace `globalThis.Worker` with an observed one; the result restores it. */
   install(): () => void {
     const NativeWorker = globalThis.Worker
-    const created = (worker: Worker) => this.created.push(worker)
+    const created = (worker: Worker) => {
+      this.created.push(worker)
+      worker.addEventListener("close", (event) => {
+        if (event.isTrusted) this.closed.add(worker)
+      })
+    }
     const refuse = () => {
       if (this.images.size === 0 || this.refusedConstructions === 0) return
       this.refusedConstructions--
@@ -136,6 +145,13 @@ export class ThreadImageWorkers {
   }
 
   #posted(worker: Worker, message: unknown): void {
+    if (
+      message &&
+      typeof message === "object" &&
+      "type" in message &&
+      message.type === THREAD_PRELOAD
+    )
+      this.preloads.set(worker, message)
     const request = bootstrapRequest(message)
     if (!(request?.sharedMemory instanceof WebAssembly.Memory)) return
     this.memories.add(request.sharedMemory)

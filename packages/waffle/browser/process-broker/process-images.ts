@@ -1589,6 +1589,7 @@ export class ProcessImages {
     // A threaded process's other images stop beside its main image. A process with none takes no
     // extra turn before its own stop.
     const threadStops = child.sharedGuest?.threads.size ? await this.stopThreadImages(child) : []
+    if (child.sharedGuest?.releaseSpare) threadStops.push(child.sharedGuest.releaseSpare())
     this.disposeNetwork(child)
     // Socket detach, filesystem quiescence and the owner's acknowledgement, before terminate's
     // counted-message drain. The image fence usually joined them already.

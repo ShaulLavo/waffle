@@ -60,10 +60,12 @@ guest inline. `ExecutableRegistry` maps any executable name to a compiled module
 asynchronous loader) and an opaque guest-adapter key. The Bun adapter uses its existing slots
 12–15, while the same worker bootstrap can execute an ordinary preview1 module.
 
-The borrowed process service's `isIdleWorker(worker)` returns false. The service creates workers
-only for a requested launch and retains no idle workers. The query exposes no worker references
-or termination controls; process ownership and cleanup checks apply after the worker receives
-its process request.
+After a program first starts a secondary thread, the runtime can keep one unused Preview 1
+Worker ready for the next thread. It loads the runtime and process modules with no guest memory,
+descriptors or ports. The service's `isIdleWorker(worker)` identifies this spare until a thread
+takes it. A used Worker never returns to the pool. The last participating process to stop, or
+runtime disposal, terminates the spare and waits for its exit proof. Main images and exec
+replacements always start on demand.
 
 [Process image replacement](host-abi.md#process-image-replacement) keeps the PID and process lifetime while stopping the old Worker and memory ticket before admitting the next image.
 The current request, cwd, descriptors and handle live on `ProcessRecord.image`; process identity, outcome and waiters stay on the record. Adapter `ProcessContext` fields retain their shape.
