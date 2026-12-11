@@ -319,22 +319,33 @@ export const VfsOpcode = {
 objectFreeze(VfsOpcode)
 
 /**
- * Requests that change nothing another request can observe: they read a slot, a file's bytes at
- * an offset, a directory page by cookie or the namespace. Every other request is a side effect.
+ * Whether a request with `opcode` and `flags` changes nothing another request can observe: it reads
+ * a slot, a file's bytes at an offset, a directory page by cookie or the namespace. Every other
+ * request is a side effect. A switch rather than a module-level set, so bundles that never classify
+ * requests, such as the kernel Worker, drop it.
  */
-const READ_ONLY_OPCODES: ReadonlySet<number> = new Set<number>([
-  VfsOpcode.FSTAT,
-  VfsOpcode.PREAD,
-  VfsOpcode.GETCWD,
-  VfsOpcode.POLL,
-  VfsOpcode.READDIR_FD,
-  VfsOpcode.PROBE,
-  VfsOpcode.REALPATH,
-  VfsOpcode.STAT_AT,
-  VfsOpcode.READLINK_AT,
-  VfsOpcode.ACCESS_AT,
-  VfsOpcode.DESCRIBE_SLOT,
-])
+function readOnlyRequest(opcode: number, flags: number): boolean {
+  switch (opcode) {
+    case VfsOpcode.FSTAT:
+    case VfsOpcode.PREAD:
+    case VfsOpcode.GETCWD:
+    case VfsOpcode.POLL:
+    case VfsOpcode.READDIR_FD:
+    case VfsOpcode.PROBE:
+    case VfsOpcode.REALPATH:
+    case VfsOpcode.STAT_AT:
+    case VfsOpcode.READLINK_AT:
+    case VfsOpcode.ACCESS_AT:
+    case VfsOpcode.DESCRIBE_SLOT:
+      return true
+    case VfsOpcode.FCNTL_FD:
+      return flags === FcntlFdCmd.F_GETFD || flags === FcntlFdCmd.F_GETFL
+    case VfsOpcode.ENDPOINT_IO:
+      return flags === EndpointIoOp.POLL || flags === EndpointIoOp.TELL
+    default:
+      return false
+  }
+}
 
 /**
  * Whether a completed request with `opcode` and `flags` that answered `errno` may have changed
@@ -345,12 +356,7 @@ const READ_ONLY_OPCODES: ReadonlySet<number> = new Set<number>([
  */
 export function requestChangedState(opcode: number, flags: number, errno: number): boolean {
   if (errno !== ERRNO_NONE && opcode !== VfsOpcode.CLOSE_MANY) return false
-  if (READ_ONLY_OPCODES.has(opcode)) return false
-  if (opcode === VfsOpcode.FCNTL_FD)
-    return flags !== FcntlFdCmd.F_GETFD && flags !== FcntlFdCmd.F_GETFL
-  if (opcode === VfsOpcode.ENDPOINT_IO)
-    return flags !== EndpointIoOp.POLL && flags !== EndpointIoOp.TELL
-  return true
+  return !readOnlyRequest(opcode, flags)
 }
 
 /** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
