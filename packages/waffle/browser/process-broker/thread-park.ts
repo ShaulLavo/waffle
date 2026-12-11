@@ -47,7 +47,7 @@ export class ThreadParkHold {
       kind: "fixed-buffer",
       length: bytes(PARK_LANE_BYTES),
     })
-    this.view = new Int32Array(this.sab, ParkLaneWord.PARK * 4, 1)
+    this.view = new Int32Array(this.sab, ParkLaneWord.PARK * Int32Array.BYTES_PER_ELEMENT, 1)
     this.charge = reservations.charge("control", this.sab)
     this.pinnedSab = this.sab
     if (initiallyExposed) this.expose()
@@ -274,9 +274,9 @@ export function allocateImageControlBuffers(
   laneId: number,
   pid: number,
 ): ImageControlBuffers {
-  const memory = new BigInt64Array(allocateSharedControl(8))
+  const memory = new BigInt64Array(allocateSharedControl(BigInt64Array.BYTES_PER_ELEMENT))
   Atomics.store(memory, 0, START_PROGRESS_INITIAL)
-  const claim = new Int32Array(allocateSharedControl(4))
+  const claim = new Int32Array(allocateSharedControl(Int32Array.BYTES_PER_ELEMENT))
   initializeBootstrapClaim(claim)
   const { hold: threadPark, preAttachedVfs } = threadParks.claimOrAllocate(laneId, pid)
   return { memory, claim, threadPark, preAttachedVfs }
