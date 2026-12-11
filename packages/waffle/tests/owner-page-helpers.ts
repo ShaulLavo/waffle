@@ -50,6 +50,7 @@ import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridg
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 /** The smallest valid module: an empty image the owner can stage without running anything. */
 export const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -195,7 +196,7 @@ export async function spawnFromRoot(
   client: WorkerProcessClient,
   request: Partial<SpawnRequest> = {},
 ): Promise<number> {
-  const pid = await client.spawnAsync(client.pid, { ...defaults, ...request });
+  const pid = await publishHostSpawn(client, client.pid, { ...defaults, ...request });
   await broker.admitted(pid);
   return pid;
 }
@@ -213,7 +214,7 @@ export function commandSpawn(
 ): Promise<number> {
   return broker.commandSpawn(root, (owner) => {
     client.options.processOwner = owner;
-    if (!shape) return client.spawnAsync(client.pid, request);
+    if (!shape) return publishHostSpawn(client, client.pid, request);
     return publishPlan(client, shape(client.ownerRequest(client.pid, request)));
   });
 }

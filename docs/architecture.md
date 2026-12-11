@@ -63,9 +63,14 @@ its process request.
 [Process image replacement](host-abi.md#process-image-replacement) keeps the PID and process lifetime while stopping the old Worker and memory ticket before admitting the next image.
 The current request, cwd, descriptors and handle live on `ProcessRecord.image`; process identity, outcome and waiters stay on the record. Adapter `ProcessContext` fields retain their shape.
 
-`reserveSpawn` synchronously snapshots argv/env/cwd and retains descriptor bindings (including
-nonstandard fds); `start` asynchronously resolves the module and launches the worker. `spawn`
-combines them without waiting. `ProcessIdentityAllocator` supplies monotonic ids in shared
+The process owner serves every spawn: guests request one through `ProcessABI`, Worker-side
+callers through the blocking `WorkerProcessClient.spawn`, a page command root through
+`publishHostSpawn`, and embedders through `runtime.spawn` or `runtime.run`. The owner commits the
+child's directory row, then the page adopts it with `reserveAdmittedSpawn`, which synchronously
+snapshots argv/env/cwd and retains descriptor bindings (including nonstandard fds); `start`
+asynchronously resolves the module and launches the worker. The borrowed `RuntimeSupervisor`
+exposes neither reservation. `reserveSpawn`, which reserves without an owner, serves only
+supervisor-level tests. `ProcessIdentityAllocator` supplies monotonic ids in shared
 memory so a blocked guest can reserve its pid before the page imports the service.
 `wait` is nonblocking; `waitForExit` and `onChildExit` provide asynchronous completion.
 Missing and non-runnable executables publish a typed `start-failed` outcome with
@@ -74,8 +79,8 @@ failures; shell-facing status helpers may derive conventional 127 (missing) and 
 values separately.
 
 `WorkerProcessClient` and `WorkerProcessBroker` connect a worker's descriptor table to that same
-supervisor. `createWorkerProcessTransport` reserves shared process identities; spawn retains
-serialized capabilities before posting its admission message. `WorkerDescriptorCodec` keeps the
+supervisor. `createWorkerProcessTransport` reserves shared process identities; a spawn request retains
+serialized capabilities before publishing to the owner. `WorkerDescriptorCodec` keeps the
 transport independent of each resource implementation. `createFilesystemDescriptorCodec` transfers
 file and directory capabilities with independent child pins and one shared open-file cursor, so
 closing, unlinking or terminating the parent cannot invalidate an admitted child's descriptions.
@@ -135,8 +140,10 @@ root control; importing them must not pull in the service barrel. The bundle gat
 boundary and the approximately 1 KiB compressed first-spawn stub. Bun's existing pipe/slot transport
 is measured separately and remains available alongside the lazy generic process adapters.
 Source-backed program registrations compile through Waffle's interrupt rewriter, which inserts
-checkpoints for CPU-bound WebAssembly, including standard SIMD guests. Precompiled modules require `cooperative: true` from their
-adapter instead. Handled signals dispatch during cooperative event-loop turns; unhandled default
+checkpoints for CPU-bound WebAssembly, including standard SIMD guests. Source bytes the page
+registers with a prepared receipt were instrumented at build time and skip the rewriter; the
+receipt pins the bytes, and that they carry the checkpoints is the page's claim. Precompiled
+modules require `cooperative: true` from their adapter instead. Handled signals dispatch during cooperative event-loop turns; unhandled default
 actions select their outcomes immediately. See [the host ABI](host-abi.md) for executable-entry
 and interrupt contracts.
 

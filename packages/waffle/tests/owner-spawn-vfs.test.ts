@@ -19,6 +19,7 @@ import {
   type OwnerVfsImage,
 } from "./owner-spawn-vfs-fixture.js";
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
@@ -106,7 +107,8 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   await f.inherit(parent, 6, "/dir", "directory");
   const calls = f.spawnCalls();
   // A sibling that inherits the same descriptions, spawned first.
-  const siblingPid = await parent.client.spawnAsync(
+  const siblingPid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({
       fds: [
@@ -115,7 +117,8 @@ test("exporter retirement: a child keeps its inherited files and directories aft
       ],
     }),
   );
-  const childPid = await parent.client.spawnAsync(
+  const childPid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({
       fds: [
@@ -180,7 +183,8 @@ test("a sibling listing /proc during the SPAWN_FDS window does not see the stage
       return release.promise;
     },
   });
-  const spawn = parent.client.spawnAsync(
+  const spawn = publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ fds: [{ parent: 5, child: 3 }] }),
   );
@@ -209,7 +213,8 @@ test("a child whose parent is killed before page receipt takes its lane from the
   const parent = await f.source();
   await f.inherit(parent, 5, "/data");
   f.owner.hold();
-  const childPid = await parent.client.spawnAsync(
+  const childPid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ fds: [{ parent: 5, child: 3 }] }),
   );
@@ -276,12 +281,14 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
       void f.supervisor.kill(parent.pid, 9);
     },
   });
-  const refused = await parent.client
-    .spawnAsync(parent.pid, guestRequest({ fds: [{ parent: 5, child: 3 }] }))
-    .then(
-      () => 0,
-      (error: { errno?: number }) => error.errno,
-    );
+  const refused = await publishHostSpawn(
+    parent.client,
+    parent.pid,
+    guestRequest({ fds: [{ parent: 5, child: 3 }] }),
+  ).then(
+    () => 0,
+    (error: { errno?: number }) => error.errno,
+  );
   // The killed guest stops waiting at once; the owner's rollback settles on its own.
   expect(refused).toBe(ProcessErrno.SRCH);
   expect(children).toHaveLength(1);
@@ -320,7 +327,8 @@ test("a spawned host command writes its redirected stdout through its own connec
     if (req.type === "spawnFds") children.push(req.childContext);
     if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
   };
-  const childPid = await parent.client.spawnAsync(
+  const childPid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ executable: "cmd", argv: ["cmd"], fds: [{ parent: 5, child: 1 }] }),
   );
@@ -403,7 +411,8 @@ test("a program name or argument holding a NUL is refused as INVAL, with or with
 test("a live descendant still spawns after the directory's template root exited", async () => {
   const f = await fixture();
   // Independent, so the root's exit leaves it running and the directory stays adopted.
-  const parentPid = await f.rootClient.spawnAsync(
+  const parentPid = await publishHostSpawn(
+    f.rootClient,
     f.root.pid,
     guestRequest({ jobLifetime: "independent" }),
   );
@@ -411,7 +420,7 @@ test("a live descendant still spawns after the directory's template root exited"
   const parent = await f.image(parentPid);
   await f.broker.rootExit(f.root.pid, 0);
   // The root's own filesystem revocation is set now; the child inherits only the runtime's.
-  const childPid = await parent.client.spawnAsync(parent.pid, guestRequest());
+  const childPid = await publishHostSpawn(parent.client, parent.pid, guestRequest());
   const child = await f.image(childPid);
   expect(f.alive(child.identity.contextKey)).toBe(true);
   expect(await child.lane.readdir("/", 64)).toBeDefined();
@@ -436,7 +445,8 @@ test("a refused attach whose kernel exit fails keeps the clone a cleanup failure
       ? Promise.reject(new Error("injected exit failure"))
       : exit.call(f.processTable, pid);
   try {
-    const pid = await parent.client.spawnAsync(
+    const pid = await publishHostSpawn(
+      parent.client,
       parent.pid,
       guestRequest({ fds: [{ parent: 5, child: 3 }] }),
     );
@@ -468,12 +478,14 @@ test("a descriptor number SPAWN_FDS cannot carry is refused as BADF before any c
   f.hooks.onRequest = (req) => {
     if (req.type === "spawnFds") children.push(req.childContext);
   };
-  const refused = await parent.client
-    .spawnAsync(parent.pid, guestRequest({ fds: [{ parent: 6, child: 3 }] }))
-    .then(
-      () => 0,
-      (error: { errno?: number }) => error.errno,
-    );
+  const refused = await publishHostSpawn(
+    parent.client,
+    parent.pid,
+    guestRequest({ fds: [{ parent: 6, child: 3 }] }),
+  ).then(
+    () => 0,
+    (error: { errno?: number }) => error.errno,
+  );
   expect(refused).toBe(ProcessErrno.BADF);
   expect(children).toEqual([]);
   expect(f.spawnCalls()).toEqual(calls);
@@ -512,7 +524,8 @@ test("filling all guest lane slots before first owner start does not break later
   await f.fs.writeFile("/under-pressure", "ok");
   const parent = await f.source();
   await f.inherit(parent, 5, "/under-pressure");
-  const childPid = await parent.client.spawnAsync(
+  const childPid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ fds: [{ parent: 5, child: 3 }] }),
   );

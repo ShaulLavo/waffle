@@ -20,6 +20,7 @@ import type {
   GuestWatchRuntimeRequest,
 } from "./fixtures/guest-watch-runtime-worker.js";
 import type { GuestWatchWriterMessage } from "./fixtures/guest-watch-writer-worker.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -208,7 +209,7 @@ export async function guestWatchCase(
     stage = "spawn";
     await broker.adoptRuntimeRoot(transport, { memory: [] });
     attachOwner(broker, client);
-    const pid = await client.spawnAsync(client.pid, {
+    const pid = await publishHostSpawn(client, client.pid, {
       executable: "watcher",
       argv: [],
       env: {},

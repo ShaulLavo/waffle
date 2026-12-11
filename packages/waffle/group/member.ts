@@ -25,10 +25,11 @@ import {
   Uint8ArrayConstructor,
   unlistenAbort,
 } from "../proc/intrinsics.js";
+import { WAIT32_BYTES, WAIT64_BYTES, type WaitWidth } from "../core/control/park-lane.js";
 import {
   GroupErrno,
   GroupOp,
-  MEMBER_CELL_WORDS,
+  MEMBER_CELL_BYTES,
   PAGE_BYTES,
   STARTUP_REVOKED,
   WAIT_ADDR,
@@ -208,13 +209,15 @@ function acknowledged(
   return promise;
 }
 
+const U32_BYTES = Int32ArrayConstructor.BYTES_PER_ELEMENT;
+
 /** Worker side of one member incarnation. Owner state stays on the page; see group/state.ts. */
 export function createGroupMember(
   request: MemoryGroupMemberRequest,
   hooks: GroupMemberHooks,
 ): GroupMember {
   const { memory, port } = request;
-  if (sharedArrayBufferByteLength(request.reply) !== MEMBER_CELL_WORDS * 4)
+  if (sharedArrayBufferByteLength(request.reply) !== MEMBER_CELL_BYTES)
     throw new TypeError("invalid memory group member cells");
   const reply = new Int32ArrayConstructor(request.reply);
   const table = new Int32ArrayConstructor(request.control);
@@ -254,12 +257,12 @@ export function createGroupMember(
   const inBounds = (addr: number, size: number) => addr % size === 0 && addr + size <= bytes();
   /** An aligned, in-bounds output span of `count` u32 words, checked before any mutation. */
   const span = (out: number, count: number): boolean =>
-    (out >>> 0) % 4 === 0 && (out >>> 0) + count * 4 <= bytes();
+    (out >>> 0) % U32_BYTES === 0 && (out >>> 0) + count * U32_BYTES <= bytes();
   /** Writes values[from..from+count) as little-endian u32 at a span already checked. */
   const write = (out: number, values: readonly number[], from: number, count: number): void => {
     const data = new DataViewConstructor(buffer());
     for (let index = 0; index < count; index++)
-      dataViewSetUint32(data, (out >>> 0) + index * 4, values[from + index]! >>> 0, true);
+      dataViewSetUint32(data, (out >>> 0) + index * U32_BYTES, values[from + index]! >>> 0, true);
   };
   /** Validates the output span first, so a bad pointer leaves owner state untouched. */
   const answer = (
@@ -283,7 +286,7 @@ export function createGroupMember(
     checkFatal();
     throw new ProcessError(GroupErrno.SRCH, "memory group member stopped");
   };
-  const wait = (addr: number, width: 4 | 8, expected: number | bigint, ns: bigint): number => {
+  const wait = (addr: number, width: WaitWidth, expected: number | bigint, ns: bigint): number => {
     addr >>>= 0;
     if (!inBounds(addr, width)) return -GroupErrno.INVAL;
     let result = "";
@@ -308,13 +311,18 @@ export function createGroupMember(
     if (result === "ok") return 0;
     return result === "not-equal" ? 1 : 2;
   };
-  const nativeWait = (addr: number, width: 4 | 8, expected: number | bigint, ns: bigint) => {
-    if (width === 4 && typeof expected === "number")
-      return atomicsWait(words(), addr / 4, expected | 0, timeout(ns));
-    if (typeof expected !== "bigint" || width !== 8)
+  const nativeWait = (addr: number, width: WaitWidth, expected: number | bigint, ns: bigint) => {
+    if (width === WAIT32_BYTES && typeof expected === "number")
+      return atomicsWait(words(), addr / WAIT32_BYTES, expected | 0, timeout(ns));
+    if (typeof expected !== "bigint" || width !== WAIT64_BYTES)
       throw new TypeError("invalid futex expected value");
     const cells = new BigInt64ArrayConstructor(buffer());
-    return atomicsWait(cells as never, addr / 8, asIntN(64, expected) as never, timeout(ns));
+    return atomicsWait(
+      cells as never,
+      addr / WAIT64_BYTES,
+      asIntN(64, expected) as never,
+      timeout(ns),
+    );
   };
 
   /** The oldest still-pending live watch on addr, or -1. A hit watch is never reselected. */
@@ -401,24 +409,28 @@ export function createGroupMember(
       return call(GroupOp.WITHDRAW, token)[0]!;
     },
     futex_wait32(addr: number, expected: number, ns: bigint): number {
-      return wait(addr, 4, expected, ns);
+      return wait(addr, WAIT32_BYTES, expected, ns);
     },
     futex_wait64(addr: number, expected: bigint, ns: bigint): number {
-      return wait(addr, 8, expected, ns);
+      return wait(addr, WAIT64_BYTES, expected, ns);
     },
     futex_wake(addr: number, count: number): number {
       hooks.checkActive();
       addr >>>= 0;
       count >>>= 0;
-      if (!inBounds(addr, 4)) return -GroupErrno.INVAL;
-      const woken = atomicsNotify(words(), addr / 4, count === 0xffffffff ? Infinity : count);
+      if (!inBounds(addr, WAIT32_BYTES)) return -GroupErrno.INVAL;
+      const woken = atomicsNotify(
+        words(),
+        addr / WAIT32_BYTES,
+        count === 0xffffffff ? Infinity : count,
+      );
       const remaining = count === 0xffffffff ? Infinity : count - woken;
       return woken + (remaining > 0 ? wakeWatchers(addr, remaining) : 0);
     },
     futex_watch(addr: number, expected: number, out: number): number {
       hooks.checkActive();
       addr >>>= 0;
-      if (!inBounds(addr, 4) || !span(out, 1)) return -GroupErrno.INVAL;
+      if (!inBounds(addr, WAIT32_BYTES) || !span(out, 1)) return -GroupErrno.INVAL;
       const claim = (request.index + 1) << WATCH_OWNER_SHIFT;
       for (let slot = 0; slot < request.watches; slot++) {
         const at = WATCH_HEADER_WORDS + slot * WATCH_SLOT_WORDS;
@@ -517,6 +529,6 @@ export function createGroupMember(
     if (!watch) return undefined;
     const at = WATCH_HEADER_WORDS + watch.slot * WATCH_SLOT_WORDS;
     if (atomicsLoad(table, at + WatchSlot.Pending) !== watch.tag) return true;
-    return atomicsLoad(words(), watch.addr / 4) !== watch.expected;
+    return atomicsLoad(words(), watch.addr / WAIT32_BYTES) !== watch.expected;
   }
 }

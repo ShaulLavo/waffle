@@ -34,6 +34,7 @@ import { swapGlobalWorker } from "./helpers/global-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 import { SignalClaim } from "../proc/signals.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
 const guestModule = new WebAssembly.Module(moduleBytes);
@@ -290,7 +291,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
 
   /** A guest image spawned by the root and running. */
   async function source(): Promise<OwnerVfsImage> {
-    const pid = await rootClient.spawnAsync(root.pid, guestRequest());
+    const pid = await publishHostSpawn(rootClient, root.pid, guestRequest());
     await flush();
     return image(pid);
   }

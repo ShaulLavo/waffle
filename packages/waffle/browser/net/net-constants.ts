@@ -8,6 +8,10 @@ export const IpFamily = {
 } as const;
 export type IpFamily = (typeof IpFamily)[keyof typeof IpFamily];
 
+/** Byte lengths of a binary IP address. */
+export const IPV4_BYTES = 4;
+export const IPV6_BYTES = 16;
+
 /** `lookup` family option and result values; `Any` only appears as a request. */
 export const LookupFamily = {
   Any: 0,

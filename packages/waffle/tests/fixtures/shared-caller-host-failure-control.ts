@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRuntime } from "../../runtime.js";
 import { captureProcessObserver } from "../../proc/observation.js";
+import { supervisedHost } from "../support/process-host.js";
 
 const NativeWorker = globalThis.Worker;
 const workers: Worker[] = [];
@@ -10,11 +11,13 @@ globalThis.Worker = class extends NativeWorker {
     workers.push(this);
   }
 };
+const host = supervisedHost();
 const runtime = createRuntime({
   workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
     storage: "memory",
   },
+  processHost: host.processHost,
 });
 let channel: MessageChannel | undefined;
 let controllerLaunches = 0;
@@ -40,7 +43,7 @@ try {
   });
   await runtime.filesystem.writeFile("/host", "registered", { mode: 0o755 });
   const service = await runtime.processes();
-  const supervisor = await service.ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const pid = supervisor.reserveSpawn(root, {
     executable: "/host",

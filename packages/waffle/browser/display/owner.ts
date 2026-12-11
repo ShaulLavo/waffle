@@ -14,7 +14,9 @@ import {
 import { validGraphicsOpen } from "./open.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
+  GPU_CONNECTION_LIMIT,
   GPU_ERRNO,
+  GPU_SURFACE_LIMIT,
   GPU_TERMINAL,
   GrantRevocation,
   GraphicsMessage,
@@ -28,7 +30,12 @@ import {
   type GraphicsGrant,
   type GraphicsOpen,
 } from "./protocol.js";
-import { createModuleWorker, type WorkerSource } from "../worker/source.js";
+import {
+  createModuleWorker,
+  RuntimeService,
+  serviceWorkerSource,
+  type WorkerSource,
+} from "../worker/source.js";
 
 export interface DisplaySurface {
   readonly id: number;
@@ -345,7 +352,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
   const display: RuntimeDisplay = Object.freeze({
     createSurface(element: HTMLCanvasElement): DisplaySurface {
       assertLive();
-      if (surfaces.size >= 16) throw new RangeError("Display surface limit");
+      if (surfaces.size >= GPU_SURFACE_LIMIT) throw new RangeError("Display surface limit");
       for (const owned of surfaces.values())
         if (owned.element === element) throw new Error("Canvas already owned");
       if (nextSurface > 0xffffffff) throw new RangeError("Surface identities exhausted");
@@ -422,7 +429,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       channel.port1.onmessage = ({ data }: MessageEvent<unknown>) => {
         if (grant.state !== "live") return;
         if (validGraphicsOpen(data, commandBytes, completionBytes)) {
-          if (!gpu || grant.opens.has(data.id) || grant.opens.size >= 8) {
+          if (!gpu || grant.opens.has(data.id) || grant.opens.size >= GPU_CONNECTION_LIMIT) {
             settleOpen(data, GPU_ERRNO.invalid, GPU_TERMINAL.protocol);
             return;
           }
@@ -596,9 +603,5 @@ function serviceIncarnation(value: number): ServiceIncarnation {
 }
 
 function createGpuWorker(options: DisplayOwnerOptions): Worker {
-  if (options.worker !== undefined) return createModuleWorker(options.worker);
-  return new Worker(new URL("../gpu/service-worker.ts", import.meta.url), {
-    type: "module",
-    name: "waffle-gpu",
-  });
+  return createModuleWorker(serviceWorkerSource(RuntimeService.Gpu, options.worker));
 }

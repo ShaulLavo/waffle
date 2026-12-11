@@ -30,6 +30,10 @@
 //! the entry restore, taking those values as parameters, so its local indices are the copy's. A
 //! frame captured in it records the function's ID, so the next rewind enters the prologue.
 //!
+//! A normal or resume body still over the outline threshold is **outlined** (see
+//! [`crate::outline`]), and a prologue over it calls **restore functions** that each hold the
+//! restores of some saved sets (see `restore`). Capture records are the same either way.
+//!
 //! Every arm with route targets opens its route blocks at its start, last target outermost.
 //! A site is a target with two blocks (`$after_k`, `$rw_k`); a construct that holds a site is a
 //! target with one (`$rw`), or for an `if`, a join block and one trampoline per routed arm. A
@@ -52,16 +56,24 @@
 //!
 //! The walk keeps its own stack, so deeply nested input can't exhaust the native stack.
 
+use crate::hints::NOT_TAKEN;
 use crate::ir::{FunctionIr, Item, Kind, Node, Site};
 use crate::module::Callee;
+use crate::outline::{self, Exit, Frame, Measure, Outline};
 use crate::runtime::{self, RuntimeError, Shared, encode_type, zero};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasm_encoder::{BlockType, BranchHint, Function, Instruction};
 use wasmparser::{Operator, ValType};
+
+mod region;
+mod restore;
+use region::Target;
+use restore::groups;
 
 /// Maps the input's function indices to the output's.
 pub struct Remap {
@@ -188,6 +200,9 @@ struct Plan {
     /// Per site: the locals its capture saves (live after it, its spilled values beneath and
     /// the spilled outer values of the constructs around it), in layout order.
     site_saved: Vec<Vec<(u32, ValType)>>,
+    /// The distinct saved sets, each restored once by the entry restore, and each site's.
+    groups: Vec<Vec<(u32, ValType)>>,
+    group_of: Vec<usize>,
 }
 
 /// Where the rewind copies are.
@@ -213,16 +228,55 @@ pub struct Split {
     pub prologue: Prologue,
     /// The resume body's parameters: the function's parameters, then every local in index order.
     pub params: Vec<ValType>,
-    pub resume: Function,
-    pub hints: Vec<BranchHint>,
+    pub resume: Patched,
 }
 
+/// A body whose calls of its function's outlined functions name each by its number until they
+/// have indices.
+pub struct Patched {
+    pub body: Function,
+    pub hints: Vec<BranchHint>,
+    /// Each call's index operand: its offset in the body and the region number.
+    pub calls: Vec<(usize, u32)>,
+}
+
+impl Patched {
+    /// The encoded body with outlined function `r`'s calls naming function `first + r`.
+    pub fn finish(self, first: u32) -> Vec<u8> {
+        let mut bytes = self.body.into_raw_body();
+        for (offset, region) in self.calls {
+            let mut index = first + region;
+            for (byte, slot) in bytes[offset..offset + CALL_INDEX_BYTES]
+                .iter_mut()
+                .enumerate()
+            {
+                let more = if byte + 1 < CALL_INDEX_BYTES { 0x80 } else { 0 };
+                *slot = (index & 0x7f) as u8 | more;
+                index >>= 7;
+            }
+        }
+        bytes
+    }
+}
+
+/// A function outlined from one of a function's bodies: a region (see [`outline`]) or a restore
+/// function. It takes the frame's values and returns them.
+pub struct Outlined {
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+    pub body: Patched,
+}
+
+/// A region call's index operand is a five-byte LEB128, so the index can be written last.
+const CALL_INDEX_BYTES: usize = 5;
+const CALL: u8 = 0x10;
+
 /// A restore prologue up to its call of the resume body.
-pub struct Prologue(Function);
+pub struct Prologue(Patched);
 
 impl Prologue {
-    /// The prologue calling the resume body at `resume`.
-    pub fn finish(self, resume: u32) -> Function {
+    /// The prologue calling the resume body at `resume`, and its restore functions from `first`.
+    pub fn finish(self, resume: u32, first: u32) -> Vec<u8> {
         let mut out = self.0;
         for instruction in [
             Instruction::Call(resume),
@@ -231,22 +285,29 @@ impl Prologue {
             Instruction::Unreachable,
             Instruction::End,
         ] {
-            out.instruction(&instruction);
+            out.body.instruction(&instruction);
         }
-        out
+        out.finish(first)
     }
 }
 
 /// What emission measured for one function.
 pub struct Emitted {
-    pub function: Function,
+    /// The normal body, with every mode test hinted not taken: fork-free runs never take one.
+    pub function: Patched,
     pub rewind: Rewind,
+    /// The functions outlined from the function's bodies, by number: the prologue's restore
+    /// functions and the resume body's regions (the first `rewind_outlined`), then the normal
+    /// body's regions.
+    pub outlined: Vec<Outlined>,
+    pub rewind_outlined: u32,
     /// The largest site layout.
     pub layout: Vec<ValType>,
     pub sites: u32,
     pub checks: u32,
-    /// Every mode test, hinted not taken: fork-free runs never take one.
-    pub hints: Vec<BranchHint>,
+    /// The function has more values than an outlined function may take as parameters
+    /// ([`outline::MAX_FUNCTION_VALUES`]), so none of its bodies is split or outlined.
+    pub wide: bool,
 }
 
 /// Labels the emitter can branch to.
@@ -261,6 +322,8 @@ enum Label {
     Join,
     Trampoline,
     Check,
+    /// A region function's exit: past it, the function returns the exit's code.
+    Exit,
 }
 
 struct Emitter<'e, 'a> {
@@ -286,6 +349,26 @@ struct Emitter<'e, 'a> {
     trampoline_label: BTreeMap<(u32, u32), u32>,
     checks: u32,
     hints: Vec<BranchHint>,
+    /// The resume body's regions; empty for every other body.
+    outline: &'e Outline,
+    /// Emitting this region's function.
+    region: Option<u32>,
+    /// A split copy's restore functions, as runs of its saved sets.
+    chunks: &'e [Range<usize>],
+    /// What a return from this body returns: the function's results, or a region function's.
+    frame_results: Vec<ValType>,
+    /// The frame's values: the parameters of a resume body and of a region function.
+    values: u32,
+    /// Per region: its route block.
+    region_label: Vec<u32>,
+    /// Per exit of the region being emitted: its exit block.
+    exit_label: Vec<u32>,
+    /// In a region function: the block whose end returns typed zeros after a capture.
+    captured_label: u32,
+    /// Region calls whose index is written later, as (offset, region).
+    calls: Vec<(usize, u32)>,
+    /// The plain resume body records item and arm offsets for outlining.
+    measure: Option<Measure>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -293,8 +376,6 @@ const NONE: u32 = u32::MAX;
 const TRAP: u32 = 0;
 /// A record's function ID is its last word.
 const FUNCTION_ID_FROM_TOP: i32 = 4;
-/// The branch-hint value for a branch that is not taken.
-const NOT_TAKEN: u32 = 0;
 
 fn is_target(ir: &FunctionIr<'_>, merged: &[bool], item: Item) -> bool {
     match item {
@@ -422,6 +503,7 @@ fn plan(ir: &FunctionIr<'_>) -> Plan {
             saved
         })
         .collect();
+    let (groups, group_of) = groups(&site_saved);
     Plan {
         merged,
         host,
@@ -434,6 +516,8 @@ fn plan(ir: &FunctionIr<'_>) -> Plan {
         site_local,
         index_local,
         site_saved,
+        groups,
+        group_of,
     }
 }
 
@@ -521,10 +605,6 @@ fn assign_node_temps(node: &Node, spilled: bool, temps: &mut Temps, assigned: &m
     assigned.outer = temps.alloc_all(&node.outer);
 }
 
-/// The most parameters an engine accepts on a function type (the JS API's limit): a copy whose
-/// resume body would need more stays whole.
-const MAX_FUNCTION_PARAMS: usize = 1000;
-
 /// Which body an [`Emitter`] writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Body {
@@ -534,17 +614,53 @@ enum Body {
     Prologue,
     /// A split copy's resume body.
     Resume,
+    /// A region function outlined from the resume body.
+    Region(u32),
+    /// A region function outlined from the normal body.
+    NormalRegion(u32),
+    /// A restore function of a split copy's prologue.
+    Restore(u32),
 }
 
-/// Emits one closure function, splitting its copy when the copy's encoded body is over
-/// `split_above` bytes. Returns `None` when the function holds no live site and is left as it is.
+impl Body {
+    /// The body of a region of this body.
+    fn region(self, region: u32) -> Body {
+        match self {
+            Body::Normal => Body::NormalRegion(region),
+            _ => Body::Region(region),
+        }
+    }
+}
+
+/// What one body's emission produced.
+struct Out {
+    body: Patched,
+    checks: u32,
+    measure: Option<Measure>,
+}
+
+/// When a copy is split and its resume body outlined.
+#[derive(Clone, Copy)]
+pub struct Thresholds {
+    /// Split a copy whose emitted body is over this many bytes.
+    pub split_above: u32,
+    /// Outline a resume body over this many bytes until every body is at most this size.
+    pub outline_above: u32,
+}
+
+/// Attempts at outlining, each with a smaller budget, while a body is still over it.
+const OUTLINE_ATTEMPTS: u32 = 4;
+
+/// Emits one closure function, splitting its copy when the copy's encoded body is over the
+/// split threshold and outlining the resume body when that is over the outline threshold.
+/// Returns `None` when the function holds no live site and is left as it is.
 pub fn function(
     ir: &FunctionIr<'_>,
     shared: &mut Shared,
     remap: &mut Remap,
     copies: &Copies,
     function_id: u32,
-    split_above: u32,
+    thresholds: Thresholds,
 ) -> Result<Option<Emitted>, RuntimeError> {
     if ir.sites.is_empty() {
         return Ok(None);
@@ -563,6 +679,11 @@ pub fn function(
     for ty in &values[ir.locals.len()..] {
         locals.push(encode_type(*ty)?);
     }
+    // A body that calls regions keeps a region's exit code and the function's results here.
+    let mut scratch = vec![wasm_encoder::ValType::I32];
+    for ty in &ir.results {
+        scratch.push(encode_type(*ty)?);
+    }
     let mut layout: Vec<ValType> = Vec::new();
     let mut largest = 0;
     for saved in &plan.site_saved {
@@ -572,12 +693,23 @@ pub fn function(
             layout = types_of(saved);
         }
     }
-    let parameters = values.len() as u32;
-    let mut emit = |body: Body| -> Result<(Function, u32, Vec<BranchHint>), RuntimeError> {
-        let declared = if body == Body::Resume {
-            Vec::new()
-        } else {
-            locals.clone()
+    let none = Outline::default();
+    let mut emit = |body: Body, outline: &Outline, chunks: &[Range<usize>], measure: bool| {
+        let declared = match body {
+            Body::Normal if !outline.regions.is_empty() => {
+                locals.iter().chain(&scratch).copied().collect()
+            }
+            Body::Normal | Body::Copy | Body::Prologue => locals.clone(),
+            Body::Restore(_) => Vec::new(),
+            Body::Resume if outline.regions.is_empty() => Vec::new(),
+            Body::Resume | Body::Region(_) | Body::NormalRegion(_) => scratch.clone(),
+        };
+        let frame_results = match body {
+            Body::Region(region) | Body::NormalRegion(region) => {
+                outline.regions[region as usize].results(&values, &ir.results)
+            }
+            Body::Restore(_) => values.clone(),
+            _ => ir.results.clone(),
         };
         let mut emitter = Emitter {
             ir,
@@ -585,8 +717,8 @@ pub fn function(
             shared: &mut *shared,
             remap: &mut *remap,
             copies,
-            copy: body != Body::Normal,
-            resume: body == Body::Resume,
+            copy: !matches!(body, Body::Normal | Body::NormalRegion(_)),
+            resume: matches!(body, Body::Resume | Body::Region(_)),
             function_id,
             out: Function::new_with_locals_types(declared),
             labels: Vec::new(),
@@ -598,36 +730,183 @@ pub fn function(
             trampoline_label: BTreeMap::new(),
             checks: 0,
             hints: Vec::new(),
+            outline,
+            region: None,
+            chunks,
+            frame_results,
+            values: values.len() as u32,
+            region_label: vec![NONE; outline.regions.len()],
+            exit_label: Vec::new(),
+            captured_label: NONE,
+            calls: Vec::new(),
+            measure: measure.then(|| Measure::new(ir)),
         };
         match body {
-            Body::Prologue => emitter.prologue(parameters)?,
+            Body::Prologue => emitter.prologue()?,
+            Body::Restore(chunk) => emitter.restore_function(chunk)?,
+            Body::Region(region) | Body::NormalRegion(region) => emitter.region_body(region)?,
             _ => emitter.body()?,
         }
-        Ok((emitter.out, emitter.checks, emitter.hints))
+        Ok(Out {
+            body: Patched {
+                body: emitter.out,
+                hints: emitter.hints,
+                calls: emitter.calls,
+            },
+            checks: emitter.checks,
+            measure: emitter.measure,
+        })
     };
-    let (copy, checks, copy_hints) = emit(Body::Copy)?;
-    let over = copy.byte_len() > split_above as usize;
-    let rewind = if over && values.len() <= MAX_FUNCTION_PARAMS {
-        let (prologue, _, _) = emit(Body::Prologue)?;
-        let (resume, _, hints) = emit(Body::Resume)?;
+    let frame = Frame {
+        merged: &plan.merged,
+        values: values.len(),
+        returns: ir.results.len(),
+    };
+    let outlinable = values.len() <= outline::MAX_FUNCTION_VALUES;
+    let budget = thresholds.outline_above as usize;
+    let mut outlined = Vec::new();
+    let copy = emit(Body::Copy, &none, &[], false)?;
+    let checks = copy.checks;
+    let over = copy.body.body.byte_len() > thresholds.split_above as usize;
+    let rewind = if over && outlinable {
+        let prologue = prologue(&mut emit, &plan, &values, budget, &mut outlined)?;
+        let resume = outline_body(
+            &mut emit,
+            Body::Resume,
+            (ir, &values, &frame),
+            budget,
+            &mut outlined,
+        )?;
         Rewind::Split(Split {
-            prologue: Prologue(prologue),
-            params: values,
+            prologue,
+            params: values.clone(),
             resume,
-            hints,
         })
     } else {
-        Rewind::Whole(copy, copy_hints)
+        Rewind::Whole(copy.body.body, copy.body.hints)
     };
-    let (function, _, hints) = emit(Body::Normal)?;
+    let rewind_outlined = outlined.len() as u32;
+    let mut normal = emit(Body::Normal, &none, &[], false)?.body;
+    if outlinable && normal.body.byte_len() > budget {
+        normal = outline_body(
+            &mut emit,
+            Body::Normal,
+            (ir, &values, &frame),
+            budget,
+            &mut outlined,
+        )?;
+    }
     Ok(Some(Emitted {
-        function,
+        function: normal,
         rewind,
+        outlined,
+        rewind_outlined,
         layout,
         sites: ir.sites.len() as u32,
         checks,
-        hints,
+        wide: !outlinable,
     }))
+}
+
+/// Emits one body: `(body, regions, restore functions, measure)`.
+type Emit<'a> = dyn FnMut(Body, &Outline, &[Range<usize>], bool) -> Result<Out, RuntimeError> + 'a;
+
+/// A split copy's restore prologue. One over `budget` calls restore functions, appended to
+/// `outlined`, for its saved sets.
+fn prologue(
+    emit: &mut Emit<'_>,
+    plan: &Plan,
+    values: &[ValType],
+    budget: usize,
+    outlined: &mut Vec<Outlined>,
+) -> Result<Prologue, RuntimeError> {
+    let none = Outline::default();
+    let plain = emit(Body::Prologue, &none, &[], false)?.body;
+    let over = plain.body.byte_len() > budget;
+    let chunks = if over {
+        restore::chunks(&plan.groups, plan.group_of.len(), values.len(), budget)
+    } else {
+        Vec::new()
+    };
+    if chunks.is_empty() {
+        return Ok(Prologue(plain));
+    }
+    let base = outlined.len() as u32;
+    let mut prologue = emit(Body::Prologue, &none, &chunks, false)?.body;
+    renumber(&mut prologue, base);
+    for chunk in 0..chunks.len() as u32 {
+        let body = emit(Body::Restore(chunk), &none, &chunks, false)?.body;
+        outlined.push(Outlined {
+            params: Vec::from(values),
+            results: Vec::from(values),
+            body,
+        });
+    }
+    Ok(Prologue(prologue))
+}
+
+/// Numbers a body's calls after the `base` functions already outlined from its function.
+fn renumber(body: &mut Patched, base: u32) {
+    for (_, number) in &mut body.calls {
+        *number += base;
+    }
+}
+
+/// A normal or resume body over `budget`, outlined: its regions are appended to `outlined`.
+/// When a body is still over the budget by the emitted sizes, outlining runs again with a
+/// smaller budget, and the attempt with the smallest largest body wins.
+fn outline_body(
+    emit: &mut Emit<'_>,
+    plain: Body,
+    (ir, values, frame): (&FunctionIr<'_>, &[ValType], &Frame<'_>),
+    budget: usize,
+    outlined: &mut Vec<Outlined>,
+) -> Result<Patched, RuntimeError> {
+    let none = Outline::default();
+    let first = emit(plain, &none, &[], true)?;
+    let mut best = (first.body.body.byte_len(), first.body, Vec::new());
+    let Some(measure) = first.measure.filter(|_| best.0 > budget) else {
+        return Ok(best.1);
+    };
+    debug_assert!(
+        measure.nests(ir, best.0),
+        "the measured arms don't nest in the emitted body"
+    );
+    let mut target = budget;
+    for _ in 0..OUTLINE_ATTEMPTS {
+        let outline = outline::select(ir, frame, &measure, target);
+        if outline.regions.is_empty() {
+            break;
+        }
+        let body = emit(plain, &outline, &[], false)?.body;
+        let mut largest = body.body.byte_len();
+        let mut regions = Vec::new();
+        for (index, region) in outline.regions.iter().enumerate() {
+            let region_body = emit(plain.region(index as u32), &outline, &[], false)?.body;
+            largest = largest.max(region_body.body.byte_len());
+            regions.push(Outlined {
+                params: Vec::from(values),
+                results: region.results(values, &ir.results),
+                body: region_body,
+            });
+        }
+        if largest < best.0 {
+            best = (largest, body, regions);
+        }
+        let smaller = target * 3 / 4;
+        if best.0 <= budget || smaller == target {
+            break;
+        }
+        target = smaller;
+    }
+    let (_, mut body, mut regions) = best;
+    let base = outlined.len() as u32;
+    renumber(&mut body, base);
+    for region in &mut regions {
+        renumber(&mut region.body, base);
+    }
+    outlined.extend(regions);
+    Ok(body)
 }
 
 fn types_of(saved: &[(u32, ValType)]) -> Vec<ValType> {
@@ -681,8 +960,9 @@ impl Emitter<'_, '_> {
     }
 
     fn body(&mut self) -> Result<(), RuntimeError> {
+        let items = self.ir.nodes[0].arms[0].items.len();
         if !self.copy {
-            self.walk()?;
+            self.walk((0, 0), 0, items, false)?;
             self.ins(Instruction::End);
             return Ok(());
         }
@@ -690,7 +970,7 @@ impl Emitter<'_, '_> {
         let results = self.ir.results.clone();
         let body_type = self.block_type(&[], &results)?;
         self.open(body_type, Label::Body);
-        self.walk()?;
+        self.walk((0, 0), 0, items, false)?;
         self.close();
         self.ins(Instruction::Return);
         self.close();
@@ -699,10 +979,16 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    /// The function's nodes, arms and items, in order, with an explicit stack of
-    /// (node, arm, next item, prologue emitted).
-    fn walk(&mut self) -> Result<(), RuntimeError> {
-        let mut stack: Vec<(u32, u32, usize, bool)> = vec![(0, 0, 0, false)];
+    /// Items `start..end` of the bottom arm and everything nested in them, in order, with an
+    /// explicit stack of (node, arm, next item, prologue emitted). A region's items are its call.
+    fn walk(
+        &mut self,
+        bottom: (u32, u32),
+        start: usize,
+        end: usize,
+        opened: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut stack: Vec<(u32, u32, usize, bool)> = vec![(bottom.0, bottom.1, start, opened)];
         while let Some(&(node, arm, item, opened)) = stack.last() {
             if !opened {
                 self.arm_prologue(node, arm)?;
@@ -711,28 +997,50 @@ impl Emitter<'_, '_> {
                 }
                 continue;
             }
-            let Some(&current) = self.ir.nodes[node as usize].arms[arm as usize]
-                .items
-                .get(item)
-            else {
+            let ir = self.ir;
+            let items = &ir.nodes[node as usize].arms[arm as usize].items;
+            let limit = if stack.len() == 1 { end } else { items.len() };
+            let Some(&current) = items.get(item).filter(|_| item < limit) else {
+                if stack.len() == 1 && self.region.is_some() {
+                    break;
+                }
                 self.end_arm(&mut stack, node, arm);
                 continue;
             };
-            if let Some(top) = stack.last_mut() {
-                top.2 += 1;
-            }
-            match current {
-                Item::Op(op) => self.operator(op, &stack)?,
-                Item::Site(site) => self.site(site)?,
-                Item::Node(child) => self.enter_node(&mut stack, current, child)?,
-            }
+            self.step(&mut stack, (node, arm, item), current)?;
         }
         Ok(())
+    }
+
+    /// One item of the walk, or the call of the region that starts at it.
+    fn step(
+        &mut self,
+        stack: &mut Vec<(u32, u32, usize, bool)>,
+        (node, arm, item): (u32, u32, usize),
+        current: Item,
+    ) -> Result<(), RuntimeError> {
+        self.mark(|measure, at| measure.items[node as usize][arm as usize][item] = at);
+        let region = self.region_at(node, arm, item);
+        let next = region.map_or(item + 1, |region| {
+            self.outline.regions[region as usize].end as usize
+        });
+        if let Some(top) = stack.last_mut() {
+            top.2 = next;
+        }
+        if let Some(region) = region {
+            return self.call_region(region);
+        }
+        match current {
+            Item::Op(op) => self.operator(op, stack),
+            Item::Site(site) => self.site(site),
+            Item::Node(child) => self.enter_node(stack, current, child),
+        }
     }
 
     /// The end of an arm: the next arm's `else`, or else the node's end, with a copy's implicit
     /// `else` and catch guard.
     fn end_arm(&mut self, stack: &mut Vec<(u32, u32, usize, bool)>, node: u32, arm: u32) {
+        self.mark(|measure, at| measure.arms[node as usize][arm as usize].1 = at);
         stack.pop();
         if (arm as usize) + 1 < self.ir.nodes[node as usize].arms.len() {
             self.ins(Instruction::Else);
@@ -774,6 +1082,7 @@ impl Emitter<'_, '_> {
     /// Route blocks for an arm's targets, last target outermost, then the arm's check and the
     /// parameter reload.
     fn arm_prologue(&mut self, node: u32, arm: u32) -> Result<(), RuntimeError> {
+        self.mark(|measure, at| measure.arms[node as usize][arm as usize].0 = at);
         if !self.copy {
             return Ok(());
         }
@@ -781,12 +1090,8 @@ impl Emitter<'_, '_> {
         if data.kind == Kind::Loop && data.catch_target && !data.has_site {
             self.guard();
         }
-        let targets: Vec<Item> = data.arms[arm as usize]
-            .items
-            .iter()
-            .copied()
-            .filter(|item| is_target(self.ir, &self.plan.merged, *item))
-            .collect();
+        let items = data.arms[arm as usize].items.len();
+        let targets = self.targets(node, arm, 0, items);
         for target in targets.iter().rev() {
             self.open_target(*target)?;
         }
@@ -802,9 +1107,37 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
+    /// The route targets among items `from..to` of an arm, a region's items as one target.
+    fn targets(&self, node: u32, arm: u32, from: usize, to: usize) -> Vec<Target> {
+        let items = &self.ir.nodes[node as usize].arms[arm as usize].items;
+        let mut targets = Vec::new();
+        let mut item = from;
+        while item < to {
+            if let Some(region) = self.region_at(node, arm, item) {
+                if self.outline.regions[region as usize].sites > 0 {
+                    targets.push(Target::Region(region));
+                }
+                item = self.outline.regions[region as usize].end as usize;
+                continue;
+            }
+            if is_target(self.ir, &self.plan.merged, items[item]) {
+                targets.push(Target::Item(items[item]));
+            }
+            item += 1;
+        }
+        targets
+    }
+
     /// A route target's blocks: a site's result and rewind blocks, a routed `if`'s join and
-    /// trampolines, or another construct's route block.
-    fn open_target(&mut self, target: Item) -> Result<(), RuntimeError> {
+    /// trampolines, or another construct's or a region's route block.
+    fn open_target(&mut self, target: Target) -> Result<(), RuntimeError> {
+        let target = match target {
+            Target::Region(region) => {
+                self.region_label[region as usize] = self.open(BlockType::Empty, Label::Route);
+                return Ok(());
+            }
+            Target::Item(item) => item,
+        };
         match target {
             Item::Site(site) => {
                 let results = self.ir.sites[site as usize].results.clone();
@@ -869,8 +1202,9 @@ impl Emitter<'_, '_> {
             }
         };
         for &(node, arm) in chain {
-            for item in &self.ir.nodes[node as usize].arms[arm as usize].items {
-                self.target_ranges(*item, &mut assign);
+            let items = self.ir.nodes[node as usize].arms[arm as usize].items.len();
+            for target in self.targets(node, arm, 0, items) {
+                self.target_ranges(target, &mut assign);
             }
         }
         targets
@@ -878,7 +1212,19 @@ impl Emitter<'_, '_> {
 
     /// The sites an item routes and the label each range routes to: a site to its rewind block,
     /// a routed `if`'s arms to their trampolines, another routed construct to its route block.
-    fn target_ranges(&self, item: Item, assign: &mut impl FnMut(u32, u32, u32)) {
+    fn target_ranges(&self, target: Target, assign: &mut impl FnMut(u32, u32, u32)) {
+        let item = match target {
+            Target::Region(region) => {
+                let data = &self.outline.regions[region as usize];
+                assign(
+                    data.first_site,
+                    data.sites,
+                    self.region_label[region as usize],
+                );
+                return;
+            }
+            Target::Item(item) => item,
+        };
         match item {
             Item::Site(site) => assign(site, 1, self.rewind_label[site as usize]),
             Item::Node(child) if is_target(self.ir, &self.plan.merged, item) => {
@@ -910,92 +1256,26 @@ impl Emitter<'_, '_> {
         self.if_mode();
         self.labels.push(Label::Check);
         if head == (0, 0) && !self.resume {
-            self.entry_restore()?;
+            self.entry_restore(0..self.plan.groups.len())?;
         }
-        let default = TRAP;
+        self.route(first, &targets);
+        self.close();
+        Ok(())
+    }
+
+    /// Branches on the site local to the label of each site from `first`; any other site traps.
+    fn route(&mut self, first: u32, targets: &[u32]) {
         let depths: Vec<u32> = targets
             .iter()
-            .map(|label| self.depth(if *label == NONE { default } else { *label }))
+            .map(|label| self.depth(if *label == NONE { TRAP } else { *label }))
             .collect();
-        let default = self.depth(default);
+        let default = self.depth(TRAP);
         self.ins(Instruction::LocalGet(self.plan.site_local));
         if first != 0 {
             self.ins(Instruction::I32Const(first as i32));
             self.ins(Instruction::I32Sub);
         }
         self.ins(Instruction::BrTable(Cow::Owned(depths), default));
-        self.close();
-        Ok(())
-    }
-
-    /// A split copy's restore prologue, up to its call of the resume body: on a rewind it pops
-    /// the frame's record into the locals (the copy's entry restore), then pushes every
-    /// parameter and local. [`Prologue::finish`] adds the call. Only a rewind enters a copy, so
-    /// the mode test has no hint.
-    fn prologue(&mut self, values: u32) -> Result<(), RuntimeError> {
-        self.open(BlockType::Empty, Label::Trap);
-        self.ins(self.mode());
-        self.ins(Instruction::If(BlockType::Empty));
-        self.labels.push(Label::Check);
-        self.entry_restore()?;
-        self.close();
-        for local in 0..values {
-            self.ins(Instruction::LocalGet(local));
-        }
-        Ok(())
-    }
-
-    /// Pops the frame's record: the site in its trailer picks which site layout to restore.
-    /// Sites with the same saved locals share one restore.
-    fn entry_restore(&mut self) -> Result<(), RuntimeError> {
-        let mut groups: Vec<Vec<(u32, ValType)>> = Vec::new();
-        let mut group_of = Vec::new();
-        for saved in &self.plan.site_saved {
-            let group = groups
-                .iter()
-                .position(|group| group == saved)
-                .unwrap_or_else(|| {
-                    groups.push(saved.clone());
-                    groups.len() - 1
-                });
-            group_of.push(group);
-        }
-        let done = self.open(BlockType::Empty, Label::Check);
-        let labels: Vec<u32> = (0..groups.len())
-            .rev()
-            .map(|_| self.open(BlockType::Empty, Label::Check))
-            .collect();
-        let depths: Vec<u32> = group_of
-            .iter()
-            .map(|group| self.depth(labels[groups.len() - 1 - group]))
-            .collect();
-        let trap = self.depth(TRAP);
-        self.ins(Instruction::GlobalGet(self.shared.globals.top));
-        self.ins(Instruction::I32Const(
-            crate::abi::record::TRAILER_BYTES as i32,
-        ));
-        self.ins(Instruction::I32Sub);
-        self.ins(Instruction::I32Load(runtime::memarg(0)));
-        self.ins(Instruction::BrTable(Cow::Owned(depths), trap));
-        for saved in &groups {
-            self.close();
-            self.restore(saved)?;
-            self.ins(Instruction::Br(self.depth(done)));
-        }
-        self.close();
-        Ok(())
-    }
-
-    /// Pops a record with `saved`'s layout into those locals and the site local.
-    fn restore(&mut self, saved: &[(u32, ValType)]) -> Result<(), RuntimeError> {
-        let (_, restore) = self.shared.layout_helpers(&types_of(saved))?;
-        self.ins(Instruction::I32Const(self.function_id as i32));
-        self.ins(Instruction::Call(restore));
-        self.ins(Instruction::LocalSet(self.plan.site_local));
-        for (local, _) in saved.iter().rev() {
-            self.ins(Instruction::LocalSet(*local));
-        }
-        Ok(())
     }
 
     /// The capture after a site: push the site's record through its layout's save helper and
@@ -1011,12 +1291,23 @@ impl Emitter<'_, '_> {
         }
         self.ins(Instruction::I32Const(self.function_id as i32));
         self.ins(Instruction::Call(save));
-        let results = self.ir.results.clone();
+        self.return_zeros()?;
+        self.close();
+        Ok(())
+    }
+
+    /// Returns typed zeros: the frame is unwinding, so no caller reads them. A region function
+    /// returns its many values once, past its capture block.
+    fn return_zeros(&mut self) -> Result<(), RuntimeError> {
+        if self.captured_label != NONE {
+            self.ins(Instruction::Br(self.depth(self.captured_label)));
+            return Ok(());
+        }
+        let results = self.frame_results.clone();
         for ty in results {
             self.ins(zero(ty)?);
         }
         self.ins(Instruction::Return);
-        self.close();
         Ok(())
     }
 
@@ -1050,14 +1341,44 @@ impl Emitter<'_, '_> {
 
     /// Branch depth in the output for an input label at the current point.
     fn branch_depth(&self, relative: u32, stack: &[(u32, u32, usize, bool)]) -> u32 {
-        let Some(position) = stack.len().checked_sub(1 + relative as usize) else {
+        let target = match stack.len().checked_sub(1 + relative as usize) {
+            Some(position) => stack[position].0,
+            // Past the bottom of a region function's stack: a label around the region.
+            None => {
+                let mut node = stack[0].0;
+                for _ in stack.len()..=relative as usize {
+                    node = self.ir.nodes[node as usize]
+                        .parent
+                        .map_or(0, |(parent, _)| parent);
+                }
+                node
+            }
+        };
+        self.exit_depth(if target == 0 {
+            Exit::Root
+        } else {
+            Exit::Node(target)
+        })
+    }
+
+    /// The depth of a branch target: an open construct's label, the function's label, or in a
+    /// region function, the exit block of a label around the region.
+    fn exit_depth(&self, target: Exit) -> u32 {
+        if let Exit::Node(node) = target
+            && self.node_label[node as usize] != NONE
+        {
+            return self.depth(self.node_label[node as usize]);
+        }
+        let Some(region) = self.region else {
             return self.labels.len() as u32;
         };
-        let target = stack[position].0;
-        if target == 0 {
-            return self.labels.len() as u32;
-        }
-        self.depth(self.node_label[target as usize])
+        let exits = &self.outline.regions[region as usize].exits;
+        let exit = exits.iter().position(|exit| *exit == target);
+        debug_assert!(
+            exit.is_some(),
+            "{target:?} is not an exit of region {region}"
+        );
+        exit.map_or(self.depth(TRAP), |exit| self.depth(self.exit_label[exit]))
     }
 
     fn operator(&mut self, op: u32, stack: &[(u32, u32, usize, bool)]) -> Result<(), RuntimeError> {
@@ -1077,6 +1398,9 @@ impl Emitter<'_, '_> {
                     .map_err(|_| RuntimeError::UnencodableOperator(op))?;
                 let default = self.branch_depth(targets.default(), stack);
                 Instruction::BrTable(Cow::Owned(depths), default)
+            }
+            Operator::Return if self.region.is_some() => {
+                Instruction::Br(self.exit_depth(Exit::Root))
             }
             other => self
                 .remap

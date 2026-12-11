@@ -102,7 +102,7 @@ function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   const word =
     source instanceof TaggedCells || isInt32Array(source)
       ? source
-      : new Int32Array(source ?? allocateSharedControl(4));
+      : new Int32Array(source ?? allocateSharedControl(Int32Array.BYTES_PER_ELEMENT));
   if (!isSharedArrayBuffer(word.buffer) || word.length !== 1)
     throw new TypeError("signal word must be one shared int32");
   return word;

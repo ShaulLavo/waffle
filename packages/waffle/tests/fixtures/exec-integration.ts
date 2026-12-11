@@ -38,6 +38,7 @@ import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { execCallerGuest, execTargetGuest, execFailureGuest } from "./exec-guest.js";
 import { onAbandonedTest, swapGlobalWorker } from "../helpers/global-worker.js";
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
 
 export type ExecIntegrationMode =
   | "replace"
@@ -385,7 +386,7 @@ export async function runExecIntegration(options: {
     const supervisor = await broker.ready();
     supervisor.onChildExit((event) => exits.record(event));
     attachOwner(broker, parent);
-    pid = await parent.spawnAsync(root.pid, {
+    pid = await publishHostSpawn(parent, root.pid, {
       executable: "caller",
       argv: ["caller"],
       env: {},
