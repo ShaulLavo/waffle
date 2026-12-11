@@ -461,7 +461,14 @@ jobs:
               - ".github/actions/playwright-browsers/**"
               - "tools/family-packed.ts"
               - "tools/family-packed-app.ts"
+              - "tools/family-workload*.ts"
               - "tools/search-packed-programs.ts"
+              # The packed browser mode loads the release acceptance runner.
+              - "scripts/program-release.ts"
+              - "scripts/npm-release-archive.ts"
+              - "tools/program-license-closure.ts"
+              - "tools/program-source-archive.ts"
+              - "tools/program-spdx.ts"
               - "tools/test-assert.ts"
             programs:
               - ".github/actions/program-source-archive-fixtures/**"
@@ -2573,6 +2580,12 @@ jobs:
         run: bun run programs:browser
         env:
           STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
+      - name: Run the packed workload in Chromium
+        if: steps.family-playwright-cache.outcome == 'success'
+        run: bun run programs:packed --workload chromium
+        env:
+          STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:

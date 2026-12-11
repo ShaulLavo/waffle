@@ -1,9 +1,11 @@
 import type { PipeSharedHandle } from "../../proc/pipes.js"
 import type { FifoPipe, FifoPipes } from "../kernel/fifo.js"
+import type { PipeRing } from "../../core/filesystem.js"
 import {
   HeldEndpointKind,
   type EndpointHoldHooks,
   type EndpointRetirement,
+  type HeldPipeRing,
 } from "../kernel/endpoint-holds.js"
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js"
 import type { PageRequests } from "./page-request.js"
@@ -49,8 +51,19 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
       .catch((error: unknown) => this.fault(error))
   }
 
-  ended(descriptionId: bigint): void {
-    this.loaded?.ended(descriptionId)
+  ended(holdId: bigint): void {
+    this.loaded?.ended(holdId)
+  }
+
+  /** A spawn child's or exec successor's own reference, reserved through the pipe relay. */
+  async inherit(
+    source: HeldPipeRing,
+    pid: number,
+    holdId: bigint,
+  ): Promise<Omit<PipeRing, "directoryWake">> {
+    const relay = await this.server()
+    const { ring, installer, direction } = source
+    return relay.reserve({ ring, installer, direction }, pid, holdId)
   }
 
   /** Where FIFO pipes come from, once the page serves its pipes. */

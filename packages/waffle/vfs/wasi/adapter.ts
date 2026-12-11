@@ -26,10 +26,11 @@ import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js"
 import { validateMachineId } from "../../core/synthetic-files.js"
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js"
 import { Errno, VfsErrnoError } from "../errno.js"
-import { EACCES, EBADF, EROFS } from "../../core/control/errno.js"
+import { EACCES, EBADF, EINVAL, EROFS } from "../../core/control/errno.js"
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js"
 import { decodePathStat, encodeTwoPaths } from "../transport/codec.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
+import type { GuestOpenOptions } from "../transport/guest-client-encoding.js"
 import {
   FcntlFdCmd,
   FtruncateFlagBit,
@@ -63,10 +64,12 @@ import {
   createVfsWatchAdapter,
   encodeIntentOpenFlags,
   encodeRelativeOpenFlags,
+  isLaneCloseError,
   joinRel,
   mapErrno,
   preopenPath,
   splitParentAndLeaf,
+  wasiErrors,
   type OpenedFd,
   type RelativeOpenOptions,
 } from "./adapter-helpers.js"
@@ -343,6 +346,55 @@ export class VfsWasiFileSystem implements FileSystem {
     return this.registerOpen(this.adoptFd(fd), kind)
   }
 
+  /**
+   * Open `path` (following a final link; a relative path resolves against the process's working
+   * directory) as the caller's own descriptor, in the same band `retain` opens a resolved node in,
+   * without blocking: a page's main thread cannot wait. The handle records the node's real kind.
+   * One request at a time per lane, as every async call here; close it with `releaseAsync`.
+   */
+  async openAsync(
+    path: string,
+    options: { readonly access: GuestOpenOptions["access"]; readonly directory?: boolean },
+  ): Promise<FileHandle> {
+    if (!canonical(path)) throw new FilesystemError(EINVAL, "Noncanonical pathname")
+    const directory = options.directory === true
+    const fd = await wasiErrors(
+      this.client.open(encodePathBytes(path), { access: options.access, directory }),
+    )
+    const kind = directory ? NodeKinds.DIRECTORY : await this.openedKind(fd)
+    return this.registerOpen(this.adoptFd(fd), kind)
+  }
+
+  /** The kind of node the just-opened `fd` names. If that cannot be read, `fd` is closed. */
+  private async openedKind(fd: number): Promise<FileStat["kind"]> {
+    try {
+      return pathStatToFileStat(await wasiErrors(this.client.fstat(fd))).kind
+    } catch (err) {
+      // The stat's failure is the one to report; the descriptor is closed either way it can be.
+      await this.client.closeFd(fd).catch(() => undefined)
+      throw err
+    }
+  }
+
+  /**
+   * `release` without blocking. A pipe or terminal end the kernel holds for this lane closes
+   * through `release`, which returns its hold in the same request.
+   */
+  async releaseAsync(handle: FileHandle): Promise<void> {
+    const rec = this.handles.get(handle)
+    if (rec?.kind === "open" && rec.endpointHold !== undefined) {
+      throw new TypeError("releaseAsync cannot close a held endpoint: use release")
+    }
+    const freed = this.dropReference(handle)
+    if (!freed) return
+    this.dropIncarnationCaches(freed.fd)
+    try {
+      await this.client.closeFd(freed.fd, freed.incarnation)
+    } catch (err) {
+      if (!isLaneCloseError(err)) throw err
+    }
+  }
+
   async statAsync(handle: FileHandle, client: VfsGuestClient = this.client): Promise<FileStat> {
     const fd = this.requireOpenFd(handle)
     if (fd === null) throw new FilesystemError(8, "Invalid file handle")
@@ -401,9 +453,14 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   close(): void {
-    for (const handle of this.preopens.values()) this.release(handle)
-    this.preopens.clear()
-    this.client.close()
+    // One request closes every cached directory, so a failure strands none of the others' records,
+    // and the client closes whether or not it succeeds.
+    try {
+      this.releaseMany(Array.from(this.preopens.values()))
+    } finally {
+      this.preopens.clear()
+      this.client.close()
+    }
   }
 
   /** `intent` is the access the new open description asked for; the kernel OFD always grants it. */
@@ -538,8 +595,9 @@ export class VfsWasiFileSystem implements FileSystem {
       closeSlots(this.client, freed, LANE_PAYLOAD_BYTES, (slot) =>
         (slot as FreedSlot).endpointHold?.(),
       )
-    } catch {
+    } catch (err) {
       // Best effort, as a single close is (a revoked lane leaves nothing to close).
+      if (!isLaneCloseError(err)) throw err
     }
   }
 
@@ -1579,8 +1637,9 @@ export class VfsWasiFileSystem implements FileSystem {
     this.dropIncarnationCaches(fd)
     try {
       closeHeldSlot(this.client, fd, incarnation, release)
-    } catch {
+    } catch (err) {
       // Best effort, as closeKernelFd: a slot already gone had its ring released by the kernel.
+      if (!isLaneCloseError(err)) throw err
     }
   }
 
@@ -1589,8 +1648,9 @@ export class VfsWasiFileSystem implements FileSystem {
     this.dropIncarnationCaches(fd)
     try {
       this.client.closeFdSync(fd, expectedIncarnation)
-    } catch {
+    } catch (err) {
       // Best-effort cleanup on close (EBADF if already closed/replaced, or lane revoked).
+      if (!isLaneCloseError(err)) throw err
     }
   }
 

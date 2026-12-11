@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import { admitProcessObservation } from "../proc/observation.ts"
 import { outcomeWord, readOutcome, serializeOutcome } from "../proc/outcome.ts"
+import { createSyntheticFile } from "../core/devices.ts"
 import { RIGHTS_ALL } from "../core/rights.ts"
+import { SyntheticFile, syntheticFileInode } from "../core/synthetic-files.ts"
 import { compileThreadGuest } from "../thread/guest-module.ts"
 import { THREAD_LANE_BYTES } from "../thread/lane.ts"
 import type { GuestFixtureEvent, GuestFixtureRequest } from "./threads-guest-worker.ts"
@@ -9,13 +11,16 @@ import { call, guestModule, i32, store } from "./threads-guest-module.ts"
 import { fixtureLaneOwner, serviceFixture } from "./threads-service-fixture.ts"
 
 // Preview 1 fd_filestat_get on the supervised thread route: a regular file, a preopen and a devfs
-// device report their inodes, and a pipe reports a stream with no inode, through the real thread
-// service. Each filetype matches what the main thread's fd_filestat_get reports.
+// device report their inodes, a pipe reports a stream with no inode, and a synthetic `/etc` file
+// reports its read-only regular file, through the real thread service. Each record matches what
+// the main thread's fd_filestat_get reports.
 const imports = [{ name: "fd_filestat_get", params: [0x7f, 0x7f] }]
 const ERRNO = 64
 const RECORD = 1024
 
-test("a thread's filestat reports a file, a preopen, a device and a pipe", async () => {
+const HOSTS_TEXT = "127.0.0.1 localhost\n"
+
+test("a thread's filestat reports a file, a preopen, a device, a pipe and a synthetic file", async () => {
   const fixture = await serviceFixture()
   const root = fixture.client.preopen("/")
   const directory = fixture.descriptors.open(
@@ -31,6 +36,11 @@ test("a thread's filestat reports a file, a preopen, a device and a pipe", async
     RIGHTS_ALL,
     RIGHTS_ALL,
     () => fixture.client.release(zeroHandle),
+  )
+  const synthetic = fixture.descriptors.open(
+    createSyntheticFile(SyntheticFile.HOSTS, HOSTS_TEXT),
+    RIGHTS_ALL,
+    RIGHTS_ALL,
   )
   const channel = new MessageChannel()
   const reply = new SharedArrayBuffer(THREAD_LANE_BYTES)
@@ -54,7 +64,7 @@ test("a thread's filestat reports a file, a preopen, a device and a pipe", async
   }
   worker.onerror = (error) => idle.reject(new Error(error.message))
   // Record i lives at RECORD + 64 * i; its call's errno at ERRNO + 4 * i.
-  const fds = [fixture.fd, directory, fixture.writerFd, device]
+  const fds = [fixture.fd, directory, fixture.writerFd, device, synthetic]
   const body = fds.flatMap((fd, slot) =>
     store(ERRNO + 4 * slot, i32(fd).concat(i32(RECORD + 64 * slot), call(0))),
   )
@@ -82,7 +92,7 @@ test("a thread's filestat reports a file, a preopen, a device and a pipe", async
     expect(readOutcome(outcome)).toMatchObject({ kind: "exited", code: 0 })
     const view = new DataView(fixture.memory.buffer)
     expect(Array.from(fds, (_, slot) => view.getUint32(ERRNO + 4 * slot, true))).toEqual([
-      0, 0, 0, 0,
+      0, 0, 0, 0, 0,
     ])
     const record = (slot: number) => {
       const at = RECORD + 64 * slot
@@ -110,6 +120,14 @@ test("a thread's filestat reports a file, a preopen, a device and a pipe", async
     // A devfs device is a character device, as Linux and the main thread's fstat report it.
     const zeroStat = fixture.client.stat(zeroHandle)
     expect(record(3)).toMatchObject({ ino: BigInt(zeroStat.ino), filetype: 2, padding })
+    // A synthetic `/etc` file is a regular file of its text's size, with its published inode.
+    expect(record(4)).toEqual({
+      ino: BigInt(syntheticFileInode(SyntheticFile.HOSTS)),
+      filetype: 4,
+      padding,
+      nlink: 1n,
+      size: BigInt(HOSTS_TEXT.length),
+    })
   } finally {
     clearTimeout(deadline)
     await owner.retire()

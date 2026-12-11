@@ -908,7 +908,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(dec.decode(await env.processTable.getcwd(50))).toBe("/workspace/nested")
 
       // Both spawnProcess and claimSpawned("create") inherit parent's cwdRef and propagate explicit taskPid.
-      env.processTable.spawnProcess(50, 51, [regFd], 1, { taskPid: 501 })
+      await env.processTable.spawnProcess(50, 51, [regFd], 1, { taskPid: 501 })
       expect(dec.decode(await env.processTable.getcwd(51))).toBe("/workspace/nested")
 
       const child52Caller: CallerContext = { contextKey: 52, uid: 0, gid: 0, umask: 0o022 }

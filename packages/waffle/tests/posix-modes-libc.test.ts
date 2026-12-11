@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { Wasi } from "../core/wasi.ts"
 import { installLibcProfile } from "../core/wasi/libc-profile.ts"
+import { WasmImportModule } from "../memory/wasm-format.js"
 import { plainPosixModeLines, portablePosixModeCases } from "./fixtures/posix-modes-expected.js"
 import { posixModeMismatches, runPosixModeCases } from "./posix-modes-runtime.js"
 import { TestVfs } from "./vfs-test-fs.ts"
@@ -49,7 +50,7 @@ function runtimeProc(
 ): Record<string, (...args: number[]) => number> {
   const unsupported = (..._args: number[]) => -ENOSYS
   const names = WebAssembly.Module.imports(module).filter(
-    (entry) => entry.module === "runtime_proc",
+    (entry) => entry.module === WasmImportModule.RuntimeProc,
   )
   const imports: Record<string, (...args: number[]) => number> = Object.fromEntries(
     names.map((entry) => [entry.name, unsupported]),
@@ -81,7 +82,10 @@ function runPreview1(
     env: {},
     fs,
     preopens: options?.preopens ?? { "/": "/" },
-    namespaces: { runtime_proc: runtimeProc(module, cwd, () => memory!) },
+    namespaces: {
+      [WasmImportModule.RuntimeProc]: runtimeProc(module, cwd, () => memory!),
+      [WasmImportModule.RuntimeNet]: runtimeNet(module),
+    },
     stdout: (chunk) => stdout.push(decoder.decode(chunk)),
     stderr() {},
     sleep() {},
@@ -107,6 +111,17 @@ function runPreview1(
   } finally {
     wasi.descriptors.dispose()
   }
+}
+
+/**
+ * The fixture's `runtime_net` imports on a host with no socket service: `ENOSYS` from each. Only
+ * the `readdir-types` case binds a socket, and it runs on real Waffle Workers and natively.
+ */
+function runtimeNet(module: WebAssembly.Module): Record<string, () => number> {
+  const names = WebAssembly.Module.imports(module).filter(
+    (entry) => entry.module === WasmImportModule.RuntimeNet,
+  )
+  return Object.fromEntries(names.map((entry) => [entry.name, () => ENOSYS]))
 }
 
 /** `random_get` filling every byte with `value`; musl names each byte `'A' + (value & 15)`. */
