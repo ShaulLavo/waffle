@@ -235,14 +235,45 @@ the browser's signal-only worker namespace also exposes it without activating th
 process service. The descriptor number itself (including stdio 0, 1 and 2) never
 determines its kind.
 
-### Pipe read readiness
+### Poll state
 
-A `Stream` with `kind: "pipe"` reports the bytes it holds in `Readiness.nbytes` whenever it is
-readable, and `poll_oneoff` copies that count into the FD_READ event. libc's `poll` reports a
-hung-up pipe whose event carries `nbytes` 0 as `POLLHUP` alone, as Linux's `pipe_poll` does, and
-one with bytes left as `POLLIN | POLLHUP`. A host-supplied pipe stream that leaves `nbytes` out
-reads as drained once its writers close, and loses `POLLIN` while bytes remain. Waffle's own
-pipes report it. Sockets and terminals keep `POLLIN` with `POLLHUP` whatever the count.
+`poll_oneoff` marks every fd event it writes with a poll state, in `eventrwflags` bits that
+Preview 1 leaves unused. Bit 0 keeps its Preview 1 meaning, `HANGUP`.
+
+| Bit      | Name      | Meaning                           |
+| -------- | --------- | --------------------------------- |
+| `0x8000` | `REVENTS` | The event carries the state below |
+| `0x0100` | `IN`      | `POLLIN`                          |
+| `0x0400` | `OUT`     | `POLLOUT`                         |
+| `0x0800` | `ERR`     | `POLLERR`                         |
+| `0x1000` | `HUP`     | `POLLHUP`                         |
+| `0x2000` | `NVAL`    | `POLLNVAL`                        |
+
+Each state bit is Linux's `poll` value shifted left by 8, and `0x0200`, Linux's `POLLPRI`, stays
+clear. A subscription fires when its state holds its own direction's bit, `ERR`, `HUP` or `NVAL`.
+libc's `poll` joins the events of one `pollfd` and masks them to the requested events as Linux
+does. A failed event is marked too: a closed descriptor is `NVAL` and one without the poll right is
+`ERR`.
+
+- A pipe or FIFO reports its whole state as Linux's `pipe_poll` computes it, for the ends its
+  rights open, whichever direction was subscribed. A reading end is `IN` while bytes are queued
+  and `HUP` once no writer is left. A writing end is `OUT` while the buffer has room and `ERR` once
+  no reader is left. A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`;
+  one that leaves it out reads as drained once its writers close.
+- A pseudoterminal end reports its whole state as `n_tty_poll` computes it. The master is `IN`
+  while the slave's output waits, `OUT` while its input has room, with or without a slave, and
+  `HUP` once the last slave closed. A slave whose master closed is `IN | OUT | ERR | HUP`, as
+  `hung_up_tty_poll` reports it. The terminal table sets this state in `Readiness.poll`.
+- Any other stream reports the subscribed direction only: `IN` when readable for a read
+  subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
+  `OUT`. A socket is hung up once both directions are shut, and its hangup reports only to a read
+  subscription. A socket differs from Linux's `tcp_poll` in three states: an error reports `ERR`
+  alone, where Linux adds `IN | OUT | HUP`; a socket that shut its own writes stops reporting `OUT`,
+  where Linux keeps it; and a hung-up socket reports no `OUT`.
+
+Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
+`docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
+mapping for its events.
 
 ## Guest pseudoterminals (TTY)
 

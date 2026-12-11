@@ -465,19 +465,19 @@ describe("TTY line discipline — strict byte-order ingress, OPOST, raw VMIN/VTI
     if (tail.kind === "data") expect(dec.decode(tail.bytes)).toBe("EN")
   })
 
-  test("master POLLOUT requires an open slave and setWinsize detects pixel-only changes", () => {
+  test("master stays writable without a slave, as on Linux, and setWinsize detects pixel-only changes", () => {
     const d = new TtyDiscipline()
-    // Never opened slave -> no hangup, but master writable requires an open slave
-    expect(d.masterReadiness()).toMatchObject({ writable: false, hangup: false })
+    // Never opened slave -> no hangup; the master's input still takes writes
+    expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: false })
 
-    // Open slave -> master becomes writable
+    // Open slave -> still writable
     d.hadSlave = true
     d.slaveHolds = 1
     expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: false })
 
-    // Last slave closes -> master reports hangup and writable=false
+    // Last slave closes -> master reports hangup and stays writable
     d.slaveHolds = 0
-    expect(d.masterReadiness()).toMatchObject({ writable: false, hangup: true })
+    expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: true })
 
     // Reopen slave -> clears hangup and restores writable=true
     d.slaveHolds = 1

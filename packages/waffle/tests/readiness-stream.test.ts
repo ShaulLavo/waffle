@@ -14,6 +14,8 @@ import {
   takeSignal,
 } from "../proc/signals.js"
 import { outcomeWord } from "../proc/outcome.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
+import { pollEventFlags } from "../core/wasi/poll-state.js"
 
 const ALL = (1n << 29n) - 1n
 const cleanups: (() => void)[] = []
@@ -296,7 +298,8 @@ test("preview1 poll refreshes its output view after a notification wait grows gu
   f.subscribe(0, f.wasi.descriptors.open(endpoint(state, notification), ALL, ALL))
   expect(f.poll()).toBe(0)
   expect(f.view().getUint32(2048, true)).toBe(1)
-  expect(f.view().getUint16(1048, true)).toBe(1)
+  // Drained with no writer: hung up alone, with Preview 1's hangup bit.
+  expect(f.view().getUint16(1048, true)).toBe(pollEventFlags(true, PollEvent.POLLHUP))
 })
 
 test("worker preview1 poll wakes from the same pipe endpoint used by ordinary fd_read", async () => {

@@ -1757,12 +1757,13 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     descriptors.add = () => {
       throw new ProcessError(48, "injected ENOMEM")
     }
+    // A slave hold released on failure leaves the master hung up; a leaked one would not.
     expect(abi.imports.tty_open_peer!(masterFd, 0, 1028)).toBe(-48)
     expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined()
-    expect(master.readiness().writable).toBe(false)
+    expect(master.readiness().hangup).toBe(true)
     expect(abi.imports.tty_ioctl!(masterFd, TtyIoctl.TIOCGPTPEER, 0)).toBe(-48)
     expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined()
-    expect(master.readiness().writable).toBe(false)
+    expect(master.readiness().hangup).toBe(true)
     descriptors.add = origAdd
 
     // Death between peer open commit and descriptor install reclaims slave hold on retireImage (no ctty acquired)!
@@ -1773,11 +1774,11 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     const tr = controller.retainTransfer(c2.imageKey, m2.endpointId)
     const m2InC3 = controller.adoptTransfer(c3.imageKey, tr.transferId)
     controller.openPeerByMaster(c3, m2InC3.endpointId, TtyOpenFlag.NOCTTY)
-    // Slave is open now -> master sees writable; c3 dies before installing descriptor or calling TIOCSCTTY
-    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.writable).toBe(true)
+    // Slave is open now -> master is not hung up; c3 dies before installing descriptor or calling TIOCSCTTY
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.hangup).toBe(false)
     controller.retireImage(c3.imageKey)
     expect(controller.controllingSlotOf(c3.logicalPid)).toBeUndefined()
-    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.writable).toBe(false)
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.hangup).toBe(true)
     controller.retireImage(c2.imageKey)
     expect(controller.liveCount).toBe(1)
     expect(new TtyTableView(tableBuf).readSlot(m2.slot).live).toBe(false)
