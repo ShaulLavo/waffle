@@ -375,39 +375,70 @@ globalThis.fetch = async (input, init) => {
   testCap(11),
 )
 
-test.each(["consumer", "waffle-monorepo"])(
-  "workspace-shaped consumers preserve packaged tools (%s)",
-  (name) => {
+function workspaceFixture(scratch: string, name: string, origin: string): string {
+  const installed = join(scratch, "packages/waffle")
+  mkdirSync(join(installed, "tooling/program"), { recursive: true })
+  mkdirSync(join(scratch, "tools"))
+  writeFileSync(join(scratch, "package.json"), JSON.stringify({ name, private: true }))
+  execFileSync("git", ["init", "--quiet"], { cwd: scratch })
+  execFileSync("git", ["remote", "add", "origin", origin], { cwd: scratch })
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--allow-empty",
+      "--quiet",
+      "-m",
+      "workspace",
+    ],
+    { cwd: scratch },
+  )
+  for (const file of programToolSources)
+    writeFileSync(join(scratch, "tools", file), "source " + file)
+  return installed
+}
+
+test.each([
+  "https://github.com/waffle-computer/kernel",
+  "https://github.com/waffle-computer/kernel.git",
+  "git@github.com:waffle-computer/kernel.git",
+  "ssh://git@github.com/waffle-computer/kernel",
+])(
+  "the canonical repository packages its own tool sources (%s)",
+  (origin) => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-tool-canonical-"))
+    try {
+      const installed = workspaceFixture(scratch, "waffle-monorepo", origin)
+      const staged = join(installed, "tooling/program")
+      packageProgramTools(installed)
+      for (const file of programToolSources)
+        assert.equal(readFileSync(join(staged, file), "utf8"), "source " + file)
+      const receipt = JSON.parse(readFileSync(join(staged, "program-transformer.json"), "utf8"))
+      assert.match(receipt.commit, /^[a-f0-9]{40}$/)
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  },
+  testCap(3),
+)
+
+test.each([
+  ["consumer", "https://github.com/example/consumer.git"],
+  ["waffle-monorepo", "https://github.com/example/consumer.git"],
+  ["waffle-monorepo", "https://github.com/ShaulLavo/waffle.git"],
+  ["waffle-monorepo", "https://github.com/waffle-computer/kernel-fork.git"],
+])(
+  "workspace-shaped consumers preserve packaged tools (%s, %s)",
+  (name, origin) => {
     const scratch = mkdtempSync(join(tmpdir(), "waffle-tool-workspace-"))
     try {
-      const installed = join(scratch, "packages/waffle")
+      const installed = workspaceFixture(scratch, name, origin)
       const staged = join(installed, "tooling/program")
-      mkdirSync(staged, { recursive: true })
-      mkdirSync(join(scratch, "tools"))
-      writeFileSync(join(scratch, "package.json"), JSON.stringify({ name, private: true }))
-      execFileSync("git", ["init", "--quiet"], { cwd: scratch })
-      execFileSync("git", ["remote", "add", "origin", "https://github.com/example/consumer.git"], {
-        cwd: scratch,
-      })
-      execFileSync(
-        "git",
-        [
-          "-c",
-          "user.name=fixture",
-          "-c",
-          "user.email=fixture@example.invalid",
-          "commit",
-          "--allow-empty",
-          "--quiet",
-          "-m",
-          "consumer",
-        ],
-        { cwd: scratch },
-      )
-      for (const file of programToolSources) {
-        writeFileSync(join(staged, file), "packaged " + file)
-        writeFileSync(join(scratch, "tools", file), "consumer " + file)
-      }
+      for (const file of programToolSources) writeFileSync(join(staged, file), "packaged " + file)
       const metadata = join(staged, "program-transformer.json")
       const receipt = '{"commit":"' + "a".repeat(40) + '"}\n'
       writeFileSync(metadata, receipt)

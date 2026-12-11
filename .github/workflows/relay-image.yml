@@ -12,11 +12,11 @@ concurrency:
 
 env:
   GITHUB_TOKEN: ${{ github.token }}
-  IMAGE: ghcr.io/shaullavo/waffle-relay
+  IMAGE: ghcr.io/waffle-computer/waffle-relay
 
 jobs:
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'ShaulLavo/waffle'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'waffle-computer/kernel'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -31,7 +31,7 @@ jobs:
       - name: Require the exact canonical ref and repository
         run: |
           test "$GITHUB_REF" = refs/heads/main
-          test "$GITHUB_REPOSITORY" = ShaulLavo/waffle
+          test "$GITHUB_REPOSITORY" = waffle-computer/kernel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}

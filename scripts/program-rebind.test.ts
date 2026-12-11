@@ -53,7 +53,7 @@ const requiredWasmTools = wasmBuildToolsAt(repository)
 const fromTag = "programs-v0.0.13"
 const targetTag = "programs-v0.0.14"
 const sourceRuntimeUrl =
-  "https://github.com/ShaulLavo/waffle/releases/download/waffle-v0.0.105/waffle-os-runtime-0.0.105.tgz"
+  "https://github.com/waffle-computer/kernel/releases/download/waffle-v0.0.105/waffle-os-runtime-0.0.105.tgz"
 const targetRuntimeUrl = runtimeReleaseUrl("0.0.106")
 let scratch = ""
 
@@ -172,7 +172,7 @@ function sourcePackage(
     sourceVersion: "0.0.13",
     version: "0.0.13",
     filename,
-    url: `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}/${filename}`,
+    url: `https://github.com/waffle-computer/kernel/releases/download/${fromTag}/${filename}`,
     bytes: readFileSync(archive).length,
     sha256: sha256(archive),
     closureDependencies: Object.fromEntries(
@@ -274,7 +274,7 @@ function createFixture(
         {
           ...(schema === 1 ? { "@waffle-os/runtime": sourceRuntimeUrl } : {}),
           "waffle-child":
-            "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.13/waffle-child-0.0.13.tgz",
+            "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.13/waffle-child-0.0.13.tgz",
         },
         { "@waffle-os/runtime": sourcePeer },
       ),
@@ -298,7 +298,7 @@ function createFixture(
   const base = sourcePackage(root, "base", "@waffle-os/base", false, archiveRoot)
   if (config.mutate) config.mutate(root, archiveRoot)
   const sourceCommit = git(root, ["rev-parse", "HEAD"])
-  const sourceAssetBase = `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}`
+  const sourceAssetBase = `https://github.com/waffle-computer/kernel/releases/download/${fromTag}`
   const licenseGate = {
     schema: "waffle-license-gate/1" as const,
     baseStrictPermissive: true,
@@ -423,7 +423,7 @@ function createFixture(
     fromTag,
     fromManifestSha256: initialManifestSha,
     tag: targetTag,
-    repository: "ShaulLavo/waffle",
+    repository: "waffle-computer/kernel",
     runtime: { url: targetRuntimeUrl, sha256: sha256(runtimeArchive), tarball: runtimeArchive },
     hostInterface: config.targetHostInterface ?? 1,
     historicalRoot: root,
@@ -1073,7 +1073,7 @@ describe("program peer rebind", () => {
       version: "0.0.14",
       sourceDirectory: "packages/base",
       sourceTree: git(fixture.root, ["rev-parse", "HEAD:packages/base"]),
-      url: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.14/waffle-os-base-0.0.14.tgz",
+      url: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.14/waffle-os-base-0.0.14.tgz",
     })
     expect(result.sourceCommit).toBe(git(fixture.root, ["rev-parse", "HEAD"]))
   }, 60_000)
@@ -1149,7 +1149,7 @@ describe("program peer rebind", () => {
     const result = await buildRebind({
       root: repository,
       historicalRoot: root,
-      repository: "ShaulLavo/waffle",
+      repository: "waffle-computer/kernel",
       fromTag,
       fromManifestSha256: sha256(resolve(fromOut, "assets/program-release.json")),
       fromAssets: fromOut,
@@ -1261,7 +1261,7 @@ describe("program peer rebind", () => {
     childEntry.correspondingSource = {
       ...childReceipt,
       filename: fakeFilename,
-      url: `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}/${fakeFilename}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/${fromTag}/${fakeFilename}`,
       bytes: fakeTar.length,
       sha256: fakeSha,
       manifestSha256: createHash("sha256").update(strippedManifestBytes).digest("hex"),

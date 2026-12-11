@@ -17,7 +17,7 @@ import {
 import { wasiErrnoName } from "../core/control/errno-names.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
-import { FILESTAT_BYTES } from "../core/wasi/filestat.js"
+import { Filestat } from "../core/wasi/filestat.js"
 import { Wasi } from "../core/wasi.js"
 import {
   LOOKUP_SYMLINK_FOLLOW,
@@ -132,7 +132,7 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
       call("path_filestat_get", ROOT, lookup, PATH, put(name), OUT),
     fdStat: (fd: number) => call("fd_filestat_get", fd, OUT),
     /** The Preview 1 filestat the last successful stat wrote. */
-    statRecord: () => Array.from(new Uint8Array(memory.buffer, OUT, FILESTAT_BYTES)),
+    statRecord: () => Array.from(new Uint8Array(memory.buffer, OUT, Filestat.Bytes)),
     truncate: (name: string, size: bigint) =>
       guestFunction(extension, "path_truncate")(ROOT, PATH, put(name), size),
     openMode: (name: string, oflags: number, lookup = FOLLOW) =>

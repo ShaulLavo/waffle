@@ -6,7 +6,7 @@
   "license": "MIT AND BSD-2-Clause",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/grep"
   },
   "files": [
