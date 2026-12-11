@@ -30,7 +30,7 @@
   "patches": {
     "find": {
       "path": "vendor/uutils-find/wasi.patch",
-      "sha256": "49bbf7a6ab8b05685efc50ef892829cecb2091fe2830ea4ce859dcc2828000d7"
+      "sha256": "d7cb42837668e272db545795cf1e84fdf0b5c469c225d7439fc1555b2767a943"
     },
     "xargs": {
       "path": "vendor/uutils-xargs/wasi.patch",
