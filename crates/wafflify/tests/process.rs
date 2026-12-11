@@ -136,9 +136,16 @@ fn has_try_table(source: &[u8], position: u32) -> bool {
 /// `input` processed with the default options, with every body the transform sized checked
 /// ([`check_limits`]).
 fn processed_within_limits(input: &[u8]) -> (wafflify::Processed, oracle::Targets) {
-    let options = ProcessOptions::default();
-    let processed = process(input, &options).unwrap();
-    let transformed = fork_transform(input, &options).unwrap();
+    processed_with(input, &ProcessOptions::default())
+}
+
+/// `input` processed with `options`, with every body the transform sized checked.
+fn processed_with(
+    input: &[u8],
+    options: &ProcessOptions,
+) -> (wafflify::Processed, oracle::Targets) {
+    let processed = process(input, options).unwrap();
+    let transformed = fork_transform(input, options).unwrap();
     let targets =
         check_limits(input, (&transformed, &processed)).unwrap_or_else(|error| panic!("{error}"));
     (processed, targets)
@@ -706,6 +713,164 @@ fn a_flat_body_too_wide_for_its_region_stubs_groups_them() {
         matches!(comparison, oracle::Comparison::Matched { forks } if forks > 0),
         "{comparison:?}"
     );
+}
+
+/// A body nested three constructs deep, whose stubs are grouped at least two levels deep with
+/// exits that leave every group: a taken `br_if` and a `br_table` to the outer labels, a taken
+/// `return`, and a `try_table` that forks and throws. Every piece meets its limit, and forks
+/// rewind through the groups and their exits.
+#[test]
+fn grouped_regions_route_exits_and_rewinds_through_every_level() {
+    let input = nested_exits_work();
+    let options = ProcessOptions {
+        transform: wafflify::TransformOptions {
+            split_copies_above: NESTED_LIMIT,
+            outline_above: NESTED_LIMIT,
+            ..wafflify::TransformOptions::default()
+        },
+        ..ProcessOptions::default()
+    };
+    let (processed, _) = processed_with(&input, &options);
+    assert_eq!(processed.functions_over_target, 0);
+    assert_eq!(processed.cutoff_breaches, 0);
+    let work = defined_functions(&input).start + WORK_POSITION;
+    let depth = call_depth(&processed, work);
+    assert!(depth >= GROUPED_DEPTH, "call depth {depth}");
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let comparison = oracle::compare(&engines, &input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert!(
+        matches!(comparison, oracle::Comparison::Matched { forks } if forks > 0),
+        "{comparison:?}"
+    );
+}
+
+/// The split and outline limit for `nested_exits_work`, low enough that its 300 values need
+/// groups of groups.
+const NESTED_LIMIT: u32 = 9_000;
+/// `$work`'s position among `nested_exits_work`'s defined functions.
+const WORK_POSITION: u32 = 1;
+/// The fewest calls from `$work`'s body to a region under two group levels: the body calls the
+/// outer group, which calls the inner group, which calls the region.
+const GROUPED_DEPTH: u32 = 3;
+const NESTED_LOCALS: u32 = 300;
+const NESTED_STATEMENTS: u32 = 6_000;
+/// The statement of `nested_exits_work` that forks, in the part every pass runs.
+const NESTED_FORK_AT: u32 = NESTED_STATEMENTS / 6;
+
+/// A fork program whose `$work`, with NESTED_LOCALS locals, runs a `block`/`loop`/`block` nest of
+/// NESTED_STATEMENTS statements in three parts three times over, forking once in the first part.
+/// The first pass forks and throws inside a `try_table`, then loops; the second leaves the inner block through a `br_table`, then
+/// loops; the third leaves through a `br_if` to the outer block when `$mode` is 0 and through a
+/// `return` when it is 1. `_start` runs both modes.
+fn nested_exits_work() -> Vec<u8> {
+    let part = |from: u32, to: u32| -> String {
+        (from..to)
+            .map(|statement| {
+                if statement == NESTED_FORK_AT {
+                    return String::from("(local.set $acc (i32.add (local.get $acc) (call $fork)))\n");
+                }
+                format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n")
+            })
+            .collect()
+    };
+    let third = NESTED_STATEMENTS / 3;
+    let (first, second, last) = (
+        part(0, third),
+        part(third, 2 * third),
+        part(2 * third, NESTED_STATEMENTS),
+    );
+    let declared = "(local i32) ".repeat(NESTED_LOCALS as usize);
+    let set: String = (0..NESTED_LOCALS)
+        .map(|local| format!("(local.set {} (i32.const {local}))\n", local + 3))
+        .collect();
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (tag $boom)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (param $mode i32) (result i32) (local $acc i32) (local $pass i32) {declared}
+              {set}
+              (block $out
+                (loop $again
+                  (local.set $pass (i32.add (local.get $pass) (i32.const 1)))
+                  (block $inner
+                    {first}
+                    (br_if $out (i32.and (i32.eq (local.get $pass) (i32.const 3))
+                                         (i32.eqz (local.get $mode))))
+                    (if (i32.eq (local.get $pass) (i32.const 3))
+                      (then (return (i32.add (local.get $acc) (i32.const 7)))))
+                    (block $caught
+                      (try_table (catch_all $caught)
+                        (local.set $acc (i32.add (local.get $acc) (call $fork)))
+                        (throw $boom)))
+                    {second}
+                    (if (i32.ge_u (local.get $pass) (i32.const 2))
+                      (then (br_table $inner $again $out
+                                      (i32.sub (local.get $pass) (i32.const 2)))))
+                    {last})
+                  (br $again)))
+              (local.get $acc))
+            (func (export "_start")
+              (call $log (call $work (i32.const 0)))
+              (call $log (call $work (i32.const 1)))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// The most calls in a chain among the output functions that come from source function
+/// `source`.
+fn call_depth(processed: &wafflify::Processed, source: u32) -> u32 {
+    let imported = function_imports(&processed.bytes).len() as u32;
+    let bodies = Parser::new(0)
+        .parse_all(&processed.bytes)
+        .filter_map(|payload| match payload {
+            Ok(Payload::CodeSectionEntry(body)) => Some(body),
+            _ => None,
+        });
+    let mut calls = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+    for (function, body) in (imported..).zip(bodies) {
+        if processed.functions.source(function) != Some(source) {
+            continue;
+        }
+        let mut reader = body.get_operators_reader().unwrap();
+        let mut callees = Vec::new();
+        while !reader.eof() {
+            if let Operator::Call { function_index } = reader.read().unwrap() {
+                callees.push(function_index);
+            }
+        }
+        calls.insert(function, callees);
+    }
+    let mut depths = std::collections::BTreeMap::new();
+    let functions: Vec<u32> = calls.keys().copied().collect();
+    functions
+        .into_iter()
+        .map(|function| chain(function, &calls, &mut depths))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The most calls in a chain from `function` through `calls`, memoized in `depths`.
+fn chain(
+    function: u32,
+    calls: &std::collections::BTreeMap<u32, Vec<u32>>,
+    depths: &mut std::collections::BTreeMap<u32, u32>,
+) -> u32 {
+    if let Some(depth) = depths.get(&function) {
+        return *depth;
+    }
+    let callees = calls.get(&function).cloned().unwrap_or_default();
+    let depth = callees
+        .into_iter()
+        .filter(|callee| calls.contains_key(callee))
+        .map(|callee| 1 + chain(callee, calls, depths))
+        .max()
+        .unwrap_or(0);
+    depths.insert(function, depth);
+    depth
 }
 
 /// Locals in a frame near the most values a region function takes and returns.

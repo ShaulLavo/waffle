@@ -632,17 +632,27 @@ mod tests {
     const ARM_OVERHEAD: u32 = 300;
     const PLAIN: usize = 10;
     const RETURN_BYTES: u32 = 4;
+    /// Sites in each region of `sited_arm`, and the bytes of each, so five fill a region with
+    /// their routing: 5 * (196 + 4) = 1,000.
+    const SITES_PER_REGION: u32 = 5;
+    const SITE_BYTES: u32 = 196;
+    /// Regions in `sited_arm`: their 92-byte stubs are over the root arm's room.
+    const SITED_REGIONS: u32 = 20;
 
-    /// A function whose root arm is PLAIN `nop`s of REGION_ITEMS bytes each, a `return`, and a dead
-    /// `nop` of REGION_ITEMS bytes, with the measured offsets those sizes give.
-    fn flat_arm() -> (FunctionIr<'static>, Measure) {
-        let ops: Vec<Operator<'static>> = (0..PLAIN)
-            .map(|_| Operator::Nop)
-            .chain([Operator::Return, Operator::Nop])
-            .collect();
-        let items = (0..ops.len() as u32).map(Item::Op).collect();
-        let mut cuts = vec![Cut::Empty; PLAIN + 1];
-        cuts.extend([Cut::Unreachable, Cut::Unreachable]);
+    const FRAME: Frame<'static> = Frame {
+        merged: &[false],
+        values: VALUES,
+        returns: 0,
+    };
+
+    /// A function whose root arm holds `items`, with the stack `cuts` between them, and the
+    /// measured offsets the item `sizes` give after ARM_OVERHEAD bytes.
+    fn function(
+        ops: Vec<Operator<'static>>,
+        items: Vec<Item>,
+        cuts: Vec<Cut>,
+        sizes: &[u32],
+    ) -> (FunctionIr<'static>, Measure) {
         let root = Node {
             kind: Kind::Function,
             open: None,
@@ -669,9 +679,6 @@ mod tests {
             all_live: false,
         };
         let mut measure = Measure::new(&ir);
-        let sizes = vec![REGION_ITEMS; PLAIN]
-            .into_iter()
-            .chain([RETURN_BYTES, REGION_ITEMS]);
         let mut at = ARM_OVERHEAD;
         for (start, size) in measure.items[0][0].iter_mut().zip(sizes) {
             *start = at;
@@ -679,6 +686,29 @@ mod tests {
         }
         measure.arms[0][0] = (0, at);
         (ir, measure)
+    }
+
+    /// A function whose root arm is PLAIN `nop`s of REGION_ITEMS bytes each, a `return`, and a dead
+    /// `nop` of REGION_ITEMS bytes.
+    fn flat_arm() -> (FunctionIr<'static>, Measure) {
+        let ops: Vec<Operator<'static>> = (0..PLAIN)
+            .map(|_| Operator::Nop)
+            .chain([Operator::Return, Operator::Nop])
+            .collect();
+        let items = (0..ops.len() as u32).map(Item::Op).collect();
+        let mut cuts = vec![Cut::Empty; PLAIN + 1];
+        cuts.extend([Cut::Unreachable, Cut::Unreachable]);
+        let mut sizes = vec![REGION_ITEMS; PLAIN];
+        sizes.extend([RETURN_BYTES, REGION_ITEMS]);
+        function(ops, items, cuts, &sizes)
+    }
+
+    /// A function whose root arm is SITED_REGIONS * SITES_PER_REGION sites of SITE_BYTES each.
+    fn sited_arm() -> (FunctionIr<'static>, Measure) {
+        let sites = SITED_REGIONS * SITES_PER_REGION;
+        let items = (0..sites).map(Item::Site).collect();
+        let cuts = vec![Cut::Empty; sites as usize + 1];
+        function(Vec::new(), items, cuts, &vec![SITE_BYTES; sites as usize])
     }
 
     fn span(region: &Region) -> (u32, u32) {
@@ -692,12 +722,7 @@ mod tests {
     #[test]
     fn a_group_stays_within_the_region_budget() {
         let (ir, measure) = flat_arm();
-        let frame = Frame {
-            merged: &[false],
-            values: VALUES,
-            returns: 0,
-        };
-        let outline = select(&ir, &frame, &measure, BUDGET);
+        let outline = select(&ir, &FRAME, &measure, BUDGET);
         let spans: Vec<(u32, u32)> = outline.regions.iter().map(span).collect();
         let plain = PLAIN as u32;
         let mut expected: Vec<(u32, u32)> = (0..plain).map(|item| (item, item + 1)).collect();
@@ -709,5 +734,21 @@ mod tests {
         assert_eq!(outline.at(0, 0, 0, outer), Some(first));
         assert_eq!(outline.at(0, 0, 0, Some(first)), Some(0));
         assert_eq!(outline.at(0, 0, 0, Some(0)), None);
+    }
+
+    /// A group routes each site it holds, so its stubs count their sites' routing bytes: eight
+    /// stubs of five-site regions take 8 * (92 + 5 * 4) = 896 bytes and a ninth would be over the
+    /// budget, though nine stubs alone take 828. Two groups of eight leave the arm in its room.
+    #[test]
+    fn a_group_counts_the_routing_of_the_sites_it_holds() {
+        let (ir, measure) = sited_arm();
+        let outline = select(&ir, &FRAME, &measure, BUDGET);
+        let regions = SITED_REGIONS as usize;
+        assert!(outline.regions[..regions]
+            .iter()
+            .all(|region| region.sites == SITES_PER_REGION));
+        let groups: Vec<(u32, u32)> = outline.regions[regions..].iter().map(span).collect();
+        let per_group = 8 * SITES_PER_REGION;
+        assert_eq!(groups, [(0, per_group), (per_group, 2 * per_group)]);
     }
 }
