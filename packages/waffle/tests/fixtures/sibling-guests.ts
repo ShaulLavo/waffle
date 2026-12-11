@@ -84,7 +84,11 @@ export const pathSize = (path: number, length: number, out: number) =>
 export const settle = `(drop (memory.atomic.wait32 (i32.const ${NEVER}) (i32.const 0) (i64.const ${SETTLE_NS})))`
 
 /** A threaded command: `main` runs as `_start` then exits 0; `thread` runs, then sets DONE. */
-export function threaded(main: string, thread: string): Promise<Uint8Array<ArrayBuffer>> {
+export function threaded(
+  main: string,
+  thread: string,
+  extra: { imports?: string; declarations?: string } = {},
+): Promise<Uint8Array<ArrayBuffer>> {
   return compileWat(
     "thread-siblings",
     `(module
@@ -116,7 +120,9 @@ export function threaded(main: string, thread: string): Promise<Uint8Array<Array
       (import "runtime_proc" "signal_pending" (func $signal_pending (param i32) (result i32)))
       (import "runtime_proc" "claim_signal" (func $claim_signal (param i32) (result i32)))
       (import "runtime_proc" "sigsuspend" (func $sigsuspend (param i32 i32) (result i32)))
+      ${extra.imports ?? ""}
       (import "env" "memory" (memory 2 512 shared))
+      ${extra.declarations ?? ""}
       (func $set (param $address i32)
         (i32.atomic.store (local.get $address) (i32.const 1))
         (drop (memory.atomic.notify (local.get $address) (i32.const 8))))

@@ -45,9 +45,13 @@ export class ThreadImageWorkers {
   /** Called when the page posts a thread image's bootstrap, before its guest runs. */
   onThreadBootstrap: ((tid: number) => void) | undefined
 
+  /** A test can hold one page message at the boundary, then forward it unchanged. */
+  intercept?: (message: unknown, send: () => void) => void
+
   /** Replace `globalThis.Worker` with an observed one; the result restores it. */
   install(): () => void {
     const NativeWorker = globalThis.Worker
+    const intercept = this.intercept
     const created = (worker: Worker) => this.created.push(worker)
     const refuse = () => {
       if (this.images.size === 0 || this.refusedConstructions === 0) return
@@ -77,6 +81,10 @@ export class ThreadImageWorkers {
         ): void {
           refusePost(message)
           posted(this, message)
+          if (intercept) return intercept(message, () => this.#send(message, transfer))
+          this.#send(message, transfer)
+        }
+        #send(message: unknown, transfer?: Transferable[] | StructuredSerializeOptions): void {
           if (transfer === undefined) return super.postMessage(message)
           if (Array.isArray(transfer)) return super.postMessage(message, transfer)
           return super.postMessage(message, transfer)
