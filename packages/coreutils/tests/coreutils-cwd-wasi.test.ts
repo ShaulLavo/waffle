@@ -142,7 +142,8 @@ async function preparePackedConsumer(scratch: string): Promise<CoreutilsCatalog>
       2,
     ),
   )
-  execFileSync("bun", ["install", "--ignore-scripts"], {
+  // The readback below checks real paths inside this consumer, including with an isolated global store configured.
+  execFileSync("bun", ["install", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"], {
     cwd: consumer,
     stdio: "pipe",
     timeout: 60_000,
