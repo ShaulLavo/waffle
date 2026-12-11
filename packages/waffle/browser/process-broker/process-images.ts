@@ -1436,6 +1436,19 @@ export class ProcessImages {
   }
   private imageFence(child: RuntimeChild): Promise<void> {
     if (child.fence) return child.fence
+    let pending: readonly (void | Promise<void>)[]
+    // A synchronous throw is the fence's rejection, as an asynchronous one is: every caller then
+    // observes one settled fence instead of re-running the revocation and quiescence.
+    try {
+      pending = this.imageFenceParts(child)
+    } catch (error) {
+      pending = [Promise.reject(error)]
+    }
+    return (child.fence = Promise.all(pending).then(() => {
+      child.controllerQuiet = true
+    }))
+  }
+  private imageFenceParts(child: RuntimeChild): (void | Promise<void>)[] {
     const controller = child.controller
     child.revokeController?.()
     const pending: (void | Promise<void>)[] = [
@@ -1448,9 +1461,7 @@ export class ProcessImages {
     )
     if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
       pending.push(this.options.filesystem.quiesce(controller.filesystem))
-    return (child.fence = Promise.all(pending).then(() => {
-      child.controllerQuiet = true
-    }))
+    return pending
   }
   private stop(child: RuntimeChild): Promise<void> {
     this.cancelExecWait(child.context.pid)
