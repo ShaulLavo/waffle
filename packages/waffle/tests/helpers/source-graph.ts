@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
+import ts from "typescript-api"
 
 // Node's strip-only TypeScript runs the shared guest-realm and host modules from source, without a
 // build. Every module it reaches from such an entry must name its runtime imports by `.ts`: Node
@@ -7,18 +8,48 @@ import { dirname, join, relative, resolve } from "node:path"
 // ERR_MODULE_NOT_FOUND. Bundled code resolves either spelling, so the walk starts at Node's entries.
 
 const packageRoot = resolve(import.meta.dir, "../..")
-// Node's type stripping erases only `import type` and inline `type` specifiers; it keeps a value
-// import used only as a type. The transpiler's import scan keeps the same imports.
-const transpiler = new Bun.Transpiler({ loader: "ts" })
 
-/** The relative specifiers `path` imports at runtime, as Node's type stripping leaves them. */
+/**
+ * The relative specifiers `path` loads at runtime, as Node's type stripping leaves them. Node
+ * erases `import type` and `export type` declarations whole, and blanks inline `type` specifiers in
+ * place: `import { type X } from "./x.js"` becomes `import {} from "./x.js"`, which still loads
+ * `./x.js`. It keeps a value import used only as a type. The TypeScript parser reads each
+ * declaration as written, comments and all, where Bun's import scan would drop an import whose
+ * specifiers are all inline types.
+ */
 function runtimeImports(root: string, path: string): string[] {
-  const code = readFileSync(join(root, path), "utf8")
-  return transpiler
-    .scanImports(code)
-    .map((entry) => entry.path)
-    .filter((specifier) => specifier.startsWith("."))
+  const source = ts.createSourceFile(
+    path,
+    readFileSync(join(root, path), "utf8"),
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  )
+  const specifiers: string[] = []
+  const visit = (node: ts.Node): void => {
+    const specifier = runtimeSpecifier(node)
+    if (specifier?.startsWith(".")) specifiers.push(specifier)
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return specifiers
 }
+
+/** The module `node` loads when Node runs it: a static import or re-export, or `import("…")`. */
+function runtimeSpecifier(node: ts.Node): string | undefined {
+  if (ts.isImportDeclaration(node)) {
+    const erased = node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword
+    return erased ? undefined : literalText(node.moduleSpecifier)
+  }
+  if (ts.isExportDeclaration(node))
+    return node.isTypeOnly ? undefined : literalText(node.moduleSpecifier)
+  if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+    return literalText(node.arguments[0])
+  return undefined
+}
+
+const literalText = (node: ts.Node | undefined) =>
+  node && ts.isStringLiteralLike(node) ? node.text : undefined
 
 const packagePath = (root: string, from: string, specifier: string) =>
   relative(root, resolve(dirname(join(root, from)), specifier))
