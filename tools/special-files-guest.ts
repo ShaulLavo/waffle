@@ -1,5 +1,5 @@
 import type { ProgramPackage } from "@waffle-os/runtime/programs"
-import { compileWat } from "../packages/waffle/tests/fixtures/stop-runtime.ts"
+import { compileWat } from "../packages/waffle/tests/fixtures/preview1-runtime.ts"
 
 // A guest that makes the special files a host cannot: the runtime's filesystem API has no mkfifo
 // or bind, so program tests that list FIFOs and Unix sockets run this first.
