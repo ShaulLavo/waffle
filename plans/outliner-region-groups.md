@@ -1,6 +1,6 @@
 # Nested region groups in the outliner
 
-Status: Approved (2026-12-11), next after compact captures land.
+Status: In progress (2026-12-11).
 
 ## The limit
 
