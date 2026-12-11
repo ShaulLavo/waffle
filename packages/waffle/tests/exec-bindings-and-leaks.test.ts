@@ -23,6 +23,7 @@ import { ExecutableLeaseTable } from "../vfs/worker/executable-leases.js"
 import { deliverHandledRequest, postPageReply } from "../vfs/worker/page-replies.js"
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
+import { ownedSupervisor } from "./support/owned-supervisor.ts"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { createMockVfsExecutableRegistry } from "./fixtures/vfs-executable-registry.js"
 
@@ -900,7 +901,7 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
     },
   })
   tokKill.bind(revKill)
-  const supervisor = new ProcessSupervisor({
+  const killOwner = ownedSupervisor({
     registry,
     stopImage: async () => {},
     launch: (ctx) => {
@@ -908,8 +909,8 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
       return { terminate() {} }
     },
   })
-  const root = supervisor.createRoot()
-  const child = supervisor.reserveSpawn(root, {
+  const { supervisor, root } = killOwner
+  const child = await killOwner.spawn({
     executable: "/bin/kill-me",
     argv: ["/bin/kill-me"],
     env: {},
@@ -1018,7 +1019,7 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
   // Mount ref count must be back to 0 so unmount succeeds cleanly!
   await expect(prefixEngine.unmount(prefixMount.id)).resolves.toBeUndefined()
 
-  supervisor.dispose()
+  killOwner.dispose()
   cache.dispose()
   tokSlow.dispose()
   tokBad.dispose()
