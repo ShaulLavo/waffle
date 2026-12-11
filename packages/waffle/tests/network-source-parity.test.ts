@@ -25,7 +25,7 @@ for (const [from, to] of [
   ['() => navigator.serviceWorker.removeEventListener("message", route),', ""],
   ["() => isolatedNamespace.dispose(),", ""],
   ["() => runtime.dispose(),", ""],
-  ["primary = { error };", "primary = undefined;"],
+  ["primary = { error }", "primary = undefined"],
   ["() => isolatedNamespace.dispose(),", "() => runtime.dispose(),"],
 ] as const)
   test(`parity rejects network mutation ${from}`, async () => {
@@ -36,7 +36,7 @@ for (const [from, to] of [
 for (const [from, to] of [
   ['["selected", "websocket", "bad-certificate"]', '["websocket"]'],
   ["fallbackMs < 15000", "fallbackMs < 16000"],
-  ["await idle(environment);", ""],
+  ["await idle(environment)", ""],
   ["false, 2)", "false, 0)"],
 ] as const)
   test(`parity rejects relay mutation ${from}`, async () => {
@@ -49,7 +49,7 @@ for (const [from, to] of [
 
 for (const [file, from, to] of [
   ["network-browser.ts", "await serviceWorker.unregister(registration)", "void registration"],
-  ["network-browser.ts", "throw error;", "return []"],
+  ["network-browser.ts", "throw error", "return []"],
   [
     "network-relay-browser.ts",
     '["selected", "websocket", "bad-certificate"]',
@@ -70,9 +70,9 @@ test("parity rejects moving controller identity check after the original POST", 
   const guard = `    check(
       serviceWorker.controls(registration, navigator.serviceWorker.controller),
       "Preview controller identity changed",
-    );
+    )
 `
-  const post = `    const response = await fetch("/_net/32132/render?version=1", { method: "POST", body: payload });
+  const post = `    const response = await fetch("/_net/32132/render?version=1", { method: "POST", body: payload })
 `
   expect(text).toContain(guard)
   expect(text).toContain(post)
@@ -82,12 +82,12 @@ test("parity rejects moving controller identity check after the original POST", 
 
 test("parity rejects delaying cancellation until after the next listener acquisition", async () => {
   const text = await Bun.file(new URL("./network-relay-fixture.ts", import.meta.url)).text()
-  const original = `    const echoPort = await listen(echo);
-    signal?.throwIfAborted();
-    const sslPort = await listen(ssl);`
-  const changed = `    const echoPort = await listen(echo);
-    const sslPort = await listen(ssl);
-    signal?.throwIfAborted();`
+  const original = `    const echoPort = await listen(echo)
+    signal?.throwIfAborted()
+    const sslPort = await listen(ssl)`
+  const changed = `    const echoPort = await listen(echo)
+    const sslPort = await listen(ssl)
+    signal?.throwIfAborted()`
   expect(text).toContain(original)
   expect(() =>
     assertParity(text.replace(original, changed), baseline["network-relay-fixture.ts"]),
