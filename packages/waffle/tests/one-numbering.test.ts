@@ -20,7 +20,7 @@ import {
   installWorkerBindings,
   type WorkerDescriptorCodec,
 } from "../proc/worker-client.js"
-import { FD_FLAG_CLOEXEC } from "../vfs/kernel/ofd.js"
+import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import {
   createSiblingVfsIdentity,
   VfsRuntimeClient,

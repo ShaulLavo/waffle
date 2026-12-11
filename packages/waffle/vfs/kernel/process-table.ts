@@ -7,7 +7,6 @@ import {
 import { encodeBytePath } from "../bytes.js"
 import type { RetainedDirRef, VfsEngine } from "../engine.js"
 import { Errno, VfsErrnoError } from "../errno.js"
-import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js"
 import {
   ROOT_CALLER,
   type BytePath,
@@ -17,6 +16,7 @@ import {
 } from "../types.js"
 import {
   CanonicalOfd,
+  allocateDescriptionId,
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
@@ -24,6 +24,7 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js"
+import type { FifoPipes, FifoTable } from "./fifo.js"
 import type { EndpointHoldHooks } from "./endpoint-holds.js"
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js"
 import {
@@ -45,9 +46,7 @@ import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-
 import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js"
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
 
-const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-const EMPTY_BYTES = new Uint8Array(0)
 const ROOT_BYTES = new Uint8Array([0x2f])
 const DOT_BYTES = new Uint8Array([0x2e])
 
@@ -58,10 +57,7 @@ export interface FsContext {
   readonly contextKey: bigint
   /** The owner task this context runs for (process identity and lock owner only), or `NO_TASK`. */
   readonly taskPid: number
-  /** The owner task's parent, or `NO_TASK`. */
-  readonly parentTaskPid: number
   readonly incarnation: bigint
-  generation: bigint
   /** The program the context runs, for `/proc`; absent for a context that runs none. */
   image: ImageRecord | undefined
   caller: CallerContext
@@ -102,6 +98,8 @@ export interface FsContextTableOptions {
   readonly onContextRetired?: (context: number) => void
   /** Hold the endpoints lanes hand over (`EndpointHolds`). */
   readonly endpointHolds?: EndpointHoldHooks
+  /** Where FIFO pipes come from, once a page serves them. */
+  readonly fifoPipes?: () => FifoPipes | undefined
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -249,6 +247,7 @@ export class FsContextTable {
   private readonly signalListeners = new Set<(context: number, signal: number) => void>()
   private readonly exitListeners = new Set<(context: number, incarnation: bigint) => void>()
   private readonly contextReleaseListeners = new Set<(contextKey: bigint) => void>()
+  private readonly leavingListeners = new Set<(proc: Readonly<FsContext>) => void>()
   private readonly pinRegistry: PinWordRegistry | undefined
   private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined
@@ -257,8 +256,10 @@ export class FsContextTable {
     | undefined
   private readonly onContextRetired: ((context: number) => void) | undefined
   private readonly endpointHolds: EndpointHoldHooks | undefined
+  private readonly fifoPipes: (() => FifoPipes | undefined) | undefined
+  /** The FIFOs open now, across every process: loaded on the first FIFO open. */
+  private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
-  private nextGeneration = 1n
 
   constructor(
     private readonly engine: VfsEngine,
@@ -268,8 +269,16 @@ export class FsContextTable {
     this.onLastFdClosed = options?.onLastFdClosed
     this.onLastRef = options?.onLastRef
     this.endpointHolds = options?.endpointHolds
+    this.fifoPipes = options?.fifoPipes
     this.onContextInherited = options?.onContextInherited
     this.onContextRetired = options?.onContextRetired
+  }
+  /** The FIFOs open now, across every process. The table loads on the first FIFO open. */
+  fifos(): Promise<FifoTable> {
+    this.fifoTable ??= import("./fifo.js").then(
+      ({ FifoTable }) => new FifoTable(() => this.fifoPipes?.(), allocateDescriptionId),
+    )
+    return this.fifoTable
   }
 
   onSignalDelivered(listener: (context: number, signal: number) => void): () => void {
@@ -283,6 +292,14 @@ export class FsContextTable {
     this.exitListeners.add(listener)
     return () => {
       this.exitListeners.delete(listener)
+    }
+  }
+
+  /** Called as a context exits or retires, while its image and credentials are still on it. */
+  onContextLeaving(listener: (proc: Readonly<FsContext>) => void): () => void {
+    this.leavingListeners.add(listener)
+    return () => {
+      this.leavingListeners.delete(listener)
     }
   }
 
@@ -324,9 +341,7 @@ export class FsContextTable {
       context,
       contextKey: BigInt(context),
       taskPid: task.taskPid,
-      parentTaskPid: task.parentTaskPid,
       incarnation: this.nextIncarnation++,
-      generation: this.nextGeneration++,
       image: options.image,
       caller,
       cwdRef: options.cwdRef,
@@ -809,7 +824,7 @@ export class FsContextTable {
       child = this.createStaged(
         {
           context: childContext,
-          task: { taskPid: childTaskPid, parentTaskPid: parent.taskPid },
+          task: { taskPid: childTaskPid },
           caller: parent.caller,
           image: parent.image,
           cwdRef: childCwd,
@@ -1236,9 +1251,7 @@ export class FsContextTable {
         context: childContext,
         contextKey: BigInt(childContext),
         taskPid: childTaskPid,
-        parentTaskPid: parent.taskPid,
         incarnation: this.nextIncarnation++,
-        generation: this.nextGeneration++,
         image: parent.image,
         caller: childCaller,
         cwdRef: childCwd,
@@ -1385,6 +1398,7 @@ export class FsContextTable {
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
     const { context } = proc
+    for (const listener of Array.from(this.leavingListeners)) listener(proc)
     proc.alive = false
     for (const listener of Array.from(this.contextReleaseListeners)) {
       listener(proc.contextKey)
@@ -1426,59 +1440,6 @@ export class FsContextTable {
   async exitAll(): Promise<void> {
     const exits = Array.from(this.processes.keys(), (context) => this.exitProcess(context))
     await Promise.all(exits.concat(Array.from(this.exiting.values())))
-  }
-
-  /**
-   * Wire `ProcfsDriver` hooks exposing live `/proc/<pid>/{status,cmdline,exe,fd/<n>}`, named by
-   * owner task id. A context with no task is not listed, and its `/proc/self` does not exist.
-   */
-  createProcfsHooks(): ProcfsHooks {
-    return {
-      listPids: () => {
-        const pids = new Set<number>()
-        for (const proc of this.processes.values()) {
-          if (isProcfsVisible(proc)) pids.add(proc.taskPid)
-        }
-        return Array.from(pids)
-      },
-      selfPid: (caller: CallerContext) => {
-        const proc = this.getProcess(caller.contextKey)
-        return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
-      },
-      getProcess: (pid: number): ProcfsProcessSnapshot | undefined => {
-        const proc = this.taskImage(pid)
-        if (!proc) return undefined
-        return {
-          pid: proc.taskPid,
-          ppid: proc.parentTaskPid,
-          uid: proc.caller.uid,
-          gid: proc.caller.gid,
-          comm: proc.image?.comm ?? EMPTY_BYTES,
-          cmdline: proc.image?.cmdline ?? EMPTY_BYTES,
-          ...(proc.image?.exePath ? { exePath: proc.image.exePath } : {}),
-          generation: proc.generation,
-          alive: proc.alive,
-          fds: proc.fds.listEntries().map((entry) => ({
-            fd: entry.fd,
-            label: utf8Encoder.encode(entry.ofd.label),
-          })),
-        }
-      },
-    }
-  }
-
-  /**
-   * The context `/proc/<taskPid>` shows: the task's newest published live context. An exec
-   * predecessor still draining shows until its successor publishes.
-   */
-  private taskImage(taskPid: number): FsContext | undefined {
-    if (taskPid === NO_TASK) return undefined
-    let newest: FsContext | undefined
-    for (const proc of this.processes.values()) {
-      if (!isProcfsVisible(proc) || proc.taskPid !== taskPid) continue
-      if (!newest || proc.context > newest.context) newest = proc
-    }
-    return newest
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
@@ -1534,17 +1495,12 @@ function lineageOf(
 
 /** The task a context runs for, as its exec successor inherits it. */
 function taskOf(proc: FsContext): TaskBinding {
-  return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid }
+  return { taskPid: proc.taskPid }
 }
 
 /** The context a bigint context key names; a key no context can have names none. */
 function contextOfKey(key: bigint): number {
   return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
-}
-
-/** Listed in `/proc`: live, published, and running for a task. */
-function isProcfsVisible(proc: FsContext): boolean {
-  return proc.alive && !proc.staged && proc.taskPid !== NO_TASK
 }
 
 /** The staged child's first descriptor table: the selected parent fds, or all of them for a fork. */

@@ -17,12 +17,8 @@ import { NamedPipeFence, OwnerFaulted } from "../proc/owner/pipe-fence.js"
 import type { OwnerImage } from "../proc/owner/spawn.js"
 import { claimOutcome } from "../proc/outcome.js"
 import { directoryState } from "../proc/directory.js"
-import {
-  PipeController,
-  PipePublicationRegistry,
-  pipeSharedHandle,
-  SharedPipe,
-} from "../proc/pipes.js"
+import { PipeController, PipePublicationRegistry } from "../proc/pipes.js"
+import { pipeSharedHandle, SharedPipe } from "../proc/pipe/shared-pipe.js"
 import { ProcessErrno } from "../proc/types.js"
 import { createWorkerProcessTransport } from "../proc/worker-client.js"
 

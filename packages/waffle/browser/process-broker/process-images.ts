@@ -240,11 +240,29 @@ export class ProcessImages {
 
   readonly #directories = new MappedDirectories()
   /** The pipes the fs kernel maps, counted as mappers of their roots' directories. */
-  readonly kernelPipes = new KernelMappedPipes(this.#directories, (rootPid) => {
-    const root = this.owners.rootDirectories.transportFor(rootPid)
-    return root && workerProcessDirectoryId(root)
-  })
+  readonly kernelPipes = new KernelMappedPipes(
+    this.#directories,
+    (rootPid) => {
+      const root = this.owners.rootDirectories.transportFor(rootPid)
+      return root && workerProcessDirectoryId(root)
+    },
+    (rootPid) => this.owners.rootDirectories.registryFor(rootPid),
+  )
   readonly #lifetimes: HeldLifetimes
+
+  /**
+   * The fs kernel maps root `transport`'s process directory for `/proc`: one more mapper of it,
+   * until the drop the returned function is given settles, so a command root's refund waits for
+   * the kernel too. A drop that never settles keeps the directory charged.
+   */
+  kernelMapsDirectory(transport: WorkerProcessTransport): (dropped: Promise<void>) => void {
+    const directory = workerProcessDirectoryId(transport)
+    const token = {}
+    this.#directories.mapped(directory, token)
+    return (dropped) => {
+      void dropped.then(() => this.#directories.stopped(directory, token, true))
+    }
+  }
 
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {
     return this.#lifetimes.allocate(directory, pid)
@@ -858,7 +876,16 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context)
     const start = launch.pending?.start ?? processStartRecord(context)
-    const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes)
+    const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes, {
+      releasesLost: () =>
+        this.host.report(
+          new Error(
+            `process ${context.pid} stopped inside its lane's pipe or terminal releases; their ring ` +
+              "references wait for the process's endpoint revocation at exit, and a terminal hold " +
+              "ends with the replaced image's owner epoch",
+          ),
+        ),
+    })
     const child: RuntimeChild = {
       generation: context.generation,
       transport,

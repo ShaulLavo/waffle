@@ -720,6 +720,10 @@ function macro(name: string): string {
   return name.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()
 }
 
+const U16_BYTES = 2
+const U32_BYTES = 4
+const U64_BYTES = 8
+
 const eightByteTypes: readonly string[] = [
   GpuWireType.handle,
   GpuWireType.token,
@@ -737,18 +741,19 @@ const fourByteTypes: readonly string[] = [
 ]
 
 function fixedSize(type: string): number | null {
-  if (type === GpuWireType.uint16) return 2
+  if (type === GpuWireType.uint16) return U16_BYTES
   if (type.startsWith("object.") || type.startsWith("bitflag.") || eightByteTypes.includes(type))
-    return 8
-  if (type.startsWith("enum.") || fourByteTypes.includes(type)) return 4
+    return U64_BYTES
+  if (type.startsWith("enum.") || fourByteTypes.includes(type)) return U32_BYTES
   return null
 }
 
+/** A scalar aligns to its width. Objects and handles are Uint32 pairs and align as one. */
 function fieldAlignment(size: number | null, member: Field): number {
-  if (size === 2) return 2
-  return size === 8 && !member.type.startsWith("object.") && member.type !== GpuWireType.handle
-    ? 8
-    : 4
+  if (size === U16_BYTES) return U16_BYTES
+  const wide =
+    size === U64_BYTES && !member.type.startsWith("object.") && member.type !== GpuWireType.handle
+  return wide ? U64_BYTES : U32_BYTES
 }
 
 /** Wire offset of each member, or null once a variable-length member precedes it. */
@@ -779,7 +784,11 @@ function cFields(name: string, members: readonly Field[], start = 0): string[] {
 }
 
 /** Byte width of each scalar type named in stream.json `encoding` header lists. */
-const encodingWidths: Readonly<Record<string, number>> = { u16: 2, u32: 4, i32: 4 }
+const encodingWidths: Readonly<Record<string, number>> = {
+  u16: U16_BYTES,
+  u32: U32_BYTES,
+  i32: U32_BYTES,
+}
 
 /** Size and member offsets of an `encoding` list such as `["u16 opcode", "u32 length"]`. */
 function encodedLayout(entries: readonly string[]): { bytes: number; at(name: string): number } {

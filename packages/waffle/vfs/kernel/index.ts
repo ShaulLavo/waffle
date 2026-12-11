@@ -1,6 +1,5 @@
 export {
   CanonicalOfd,
-  FD_FLAG_CLOEXEC,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,

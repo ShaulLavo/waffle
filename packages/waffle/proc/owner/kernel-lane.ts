@@ -11,6 +11,7 @@ import {
   encodeStageContextPayload,
 } from "../../vfs/transport/authority-lane.js"
 import type { ImageRecord } from "../../vfs/kernel/image-record.js"
+import { isVfsErrnoError } from "../../vfs/errno.js"
 import {
   AUTHORITY_INCARNATION_MAX,
   AUX_LEN_NONE,
@@ -255,14 +256,12 @@ export class LaneKernel {
         expectedGrants.length > 0 ||
         options.image !== undefined
       ) {
-        const scratch = this.payloadScratch()
-        const written = encodeStageContextPayload(actions, preopens, scratch, {
+        payload = stageContextPayload(this.payloadScratch(), actions, preopens, {
           ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
           ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
           ...(options.image === undefined ? {} : { image: options.image }),
         })
-        payload = scratch.subarray(0, written)
       }
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
         flags,
@@ -570,6 +569,25 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message)
+}
+
+/**
+ * A `STAGE_CONTEXT` payload in `scratch`, sized to what it holds. A request too large for the lane
+ * fails as the kernel's own replies do, so `posix_spawn` reports `E2BIG` as on Linux rather than an
+ * I/O error.
+ */
+function stageContextPayload(
+  scratch: Uint8Array,
+  actions: readonly StageFileAction[],
+  preopens: readonly StagePreopenSpec[],
+  extra: Parameters<typeof encodeStageContextPayload>[3],
+): Uint8Array {
+  try {
+    return scratch.subarray(0, encodeStageContextPayload(actions, preopens, scratch, extra))
+  } catch (error) {
+    if (!isVfsErrnoError(error)) throw error
+    throw kernelError(error.errno, error.message)
+  }
 }
 
 /** A `SPAWN_FDS` payload in `scratch` that opens with `image`, sized to what it holds. */

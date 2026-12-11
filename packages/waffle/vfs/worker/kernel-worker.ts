@@ -14,6 +14,7 @@ import { FsContextTable } from "../kernel/process-table.js"
 import { PinWordRegistry } from "../kernel/slot-table.js"
 import { RuntimeViewHost } from "../ownership/runtime-view.js"
 import { ProcfsDriver } from "../procfs.js"
+import { ProcfsSource } from "../kernel/procfs-source.js"
 import {
   PublicRootedHandle,
   getOwnedRootedInternals,
@@ -149,6 +150,7 @@ export class VfsKernelWorkerHost {
   private readonly dispatcher: VfsKernelDispatcher
   private readonly socketScopes: SocketScopeRegistry
   private readonly ttyTables = new Map<number, TtyTableView>()
+  private readonly procfs: ProcfsSource
   private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n
   private readonly socketReservations: SocketReservationTracker
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES)
@@ -241,6 +243,7 @@ export class VfsKernelWorkerHost {
       onLastFdClosed,
       onLastRef,
       endpointHolds: this.endpointHolds,
+      fifoPipes: () => this.endpointHolds.fifoPipes(),
       // A terminal table belongs to a context, so an exec predecessor's late retirement drops
       // only its own entry, never its successor's.
       onContextInherited: (sourceContext, childContext) => {
@@ -251,6 +254,7 @@ export class VfsKernelWorkerHost {
         this.ttyTables.delete(context)
       },
     })
+    this.procfs = new ProcfsSource(this.processTable)
     this.executableLeases = new ExecutableLeaseTable(
       this.engine,
       (ctx, fn) => this.processTable.withCwdRefForContext(ctx, fn),
@@ -431,6 +435,9 @@ export class VfsKernelWorkerHost {
       case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
         this.endpointHolds.serve()
         return ok(req.id)
+      case KernelRequestType.ANSWER_PAGE_REQUEST:
+        this.page.answered(req.request, req.value)
+        return ok(req.id)
       case KernelRequestType.ATTACH_LANE: {
         let registered = false
         try {
@@ -483,6 +490,9 @@ export class VfsKernelWorkerHost {
         } else {
           this.ttyTables.delete(req.context)
         }
+        return { response: { id: req.id, ok: true } }
+      case KernelRequestType.SET_PROCESS_DIRECTORY:
+        await this.procfs.setDirectory(req.root, req.directory)
         return { response: { id: req.id, ok: true } }
       case KernelRequestType.EXIT_PROCESS:
         await this.spawns.handle(req, 0)
@@ -836,7 +846,7 @@ export class VfsKernelWorkerHost {
     if (spec.type === DriverKind.PROCFS || spec.type === DriverKind.DEVFS) {
       const driver =
         spec.type === DriverKind.PROCFS
-          ? new ProcfsDriver(this.processTable.createProcfsHooks())
+          ? new ProcfsDriver(this.procfs)
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
               ttyTable: (caller) => this.ttyTables.get(caller.contextKey),
@@ -1524,6 +1534,7 @@ export class VfsKernelWorkerHost {
     this.socketReservations.dispose()
     await attempt(() => this.dispatcher.close())
     this.ttyTables.clear()
+    this.procfs.clear()
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll())
     failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)))

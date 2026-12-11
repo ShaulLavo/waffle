@@ -1,7 +1,11 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { controlExchange, controlLoad, controlStore } from "../proc/control.js"
 import { reserveDirectoryProcess } from "../proc/directory.js"
+import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.ts"
 import {
   claimOutcome,
   createSignalState,
@@ -23,6 +27,7 @@ import {
   type SupervisorOptions,
 } from "../proc/index.js"
 import { publishSignal, requestSignal } from "../proc/signals.js"
+import { sourceGraphViolations } from "./helpers/source-graph.ts"
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
 
@@ -447,10 +452,21 @@ test("job teardown tolerates exit observers reaping another target synchronously
 
 test("identity exhaustion never wraps to a reused or negative pid", () => {
   const allocator = new ProcessIdentityAllocator()
-  allocator.observePid(0x7ffffffe)
-  expect(allocator.pid()).toBe(0x7fffffff)
+  allocator.observePid(0x7ffffffd)
+  expect(allocator.pid()).toBe(0x7ffffffe)
   expect(() => allocator.pid()).toThrow("exhausted")
   expect(allocator.job()).toBe(1)
+})
+
+test("the kernel FIFO holder pid is never issued or observed", () => {
+  const allocator = new ProcessIdentityAllocator()
+  expect(KERNEL_FIFO_HOLDER_PID).toBe(0x7fffffff)
+  expect(() => allocator.observePid(KERNEL_FIFO_HOLDER_PID)).toThrow(RangeError)
+  allocator.observePid(0x7ffffffe)
+  expect(() => allocator.pid()).toThrow(expect.objectContaining({ errno: ProcessErrno.AGAIN }))
+  // Jobs are a namespace of their own and keep their last identity.
+  allocator.observeJob(0x7ffffffe)
+  expect(allocator.job()).toBe(0x7fffffff)
 })
 
 test("killJob records every member before any teardown callback can spawn more descendants", async () => {
@@ -867,7 +883,45 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
   expect(supervisor.wait(root, pid)!.status).toBe(137)
 })
 
+test("the source-graph walk counts the imports Node's type stripping keeps", () => {
+  const root = mkdtempSync(join(tmpdir(), "source-graph-"))
+  // tsc accepts each module, but Node keeps the import and cannot resolve `./thing.js` from source.
+  const loads = {
+    "value-as-type.ts": 'import { Thing } from "./thing.js"\nexport type Named = Thing\n',
+    "inline-type.ts": 'import { type Thing } from "./thing.js"\nexport type Named = Thing\n',
+    "inline-type-export.ts": 'export { type Thing } from "./thing.js"\n',
+    "inline-type-after-comment.ts":
+      'import {\n  // the class\n  type Thing,\n} from "./thing.js"\nexport type Named = Thing\n',
+    "brace-in-comment.ts":
+      'import { /* } */ type Thing } from "./thing.js"\nexport type Named = Thing\n',
+    // A value import of an export named `type`, not a modifier.
+    "named-type.ts": 'import { type } from "./thing.js"\nexport const value = type\n',
+    "named-type-renamed.ts":
+      'import { type as kind } from "./thing.js"\nexport const value = kind\n',
+    "dynamic.ts": 'export const load = () => import("./thing.js")\n',
+  }
+  // Node erases these whole, so they load nothing.
+  const erased = {
+    "type-only.ts": 'import type { Thing } from "./thing.js"\nexport type Named = Thing\n',
+    "type-only-export.ts": 'export type { Thing } from "./thing.js"\n',
+    "type-only-after-comment.ts":
+      'import type /* { */ { Thing } from "./thing.js"\nexport type Named = Thing\n',
+  }
+  try {
+    writeFileSync(join(root, "thing.ts"), "export class Thing {}\n")
+    for (const [name, code] of Object.entries({ ...loads, ...erased }))
+      writeFileSync(join(root, name), code)
+    for (const name of Object.keys(loads))
+      expect(sourceGraphViolations([name], root)).toEqual([`${name} imports ./thing.js`])
+    for (const name of Object.keys(erased)) expect(sourceGraphViolations([name], root)).toEqual([])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("shared signal helper imports directly under Node strip-only TypeScript", () => {
+  // Every module these entries reach, including ones loaded only on some paths, loads under Node.
+  expect(sourceGraphViolations(["proc/signals.ts", "proc/outcome.ts"])).toEqual([])
   const url = new URL("../proc/signals.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";

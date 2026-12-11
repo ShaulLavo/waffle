@@ -1,0 +1,555 @@
+import { afterEach, expect, test } from "bun:test"
+import { controlStore } from "../core/control/cells.js"
+import {
+  collectDirectoryProcess,
+  confirmDirectoryProcess,
+  releaseDirectoryStampUnit,
+} from "../proc/directory.js"
+import { directoryState } from "../proc/directory/state.js"
+import { claimOutcome } from "../proc/outcome.js"
+import { serveForkExit, serveForkReserve, type OwnerForkHost } from "../proc/owner/fork.js"
+import type { OwnerLaunchPayload } from "../proc/owner/spawn.js"
+import { ProcessExitKind } from "../proc/types.js"
+import { NO_CONTEXT, RunState } from "../proc/directory/admission.js"
+import { encodeBytePath } from "../vfs/bytes.js"
+import { Errno } from "../vfs/errno.js"
+import { requestedImage } from "../vfs/kernel/image-record.js"
+import { CanonicalOfd, OfdResourceKind } from "../vfs/kernel/ofd.js"
+import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js"
+import type { VfsOpenFile } from "../vfs/ofd.js"
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
+import { procRows } from "./fixtures/proc-rows.js"
+import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts"
+import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js"
+
+// `/proc` renders from the process owner's rows: a row says which process a pid is, what state
+// it is in and which filesystem context runs its image. These tests write the rows the way the
+// owner does and read `/proc` through the filesystem kernel.
+
+const ROOT = 1
+const CHILD = 11
+const FIRST = 11
+const SECOND = 12
+const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [], contextKey: ROOT, umask: 0o022 }
+const decoder = new TextDecoder()
+const cleanup: (() => unknown)[] = []
+
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step()
+})
+
+/** A kernel whose `/proc` maps one root's rows, with contexts for the root and two images. */
+async function kernel() {
+  const { host, call, table, engine } = await procfsKernelHost(cleanup)
+  table.createProcess({ context: ROOT, caller: CALLER, image: requestedImage("/bin/sh", ["sh"]) })
+  for (const [context, name] of [
+    [FIRST, "first"],
+    [SECOND, "second"],
+  ] as const) {
+    table.createProcess({
+      context,
+      caller: { ...CALLER, contextKey: context },
+      image: requestedImage(`/bin/${name}`, [name, "--flag"]),
+    })
+  }
+  const rows = procRows(ROOT, ROOT)
+  expect(
+    (await call({ type: "setProcessDirectory", root: ROOT, directory: rows.directory })).ok,
+  ).toBe(true)
+  const child = rows.add(CHILD, FIRST)
+  const text = async (path: string) => {
+    const response = await call({ type: "readFile", path })
+    if (!response.ok) throw new Error(response.message)
+    return decoder.decode(response.result as Uint8Array)
+  }
+  const errno = async (body: KernelRequestBody) => {
+    const response = await call(body)
+    return response.ok ? undefined : response.errno
+  }
+  const open = (path: string) =>
+    engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER)
+  /** Reads an open directory's first page straight from its driver, past the engine's checks. */
+  const listOpen = async (directory: VfsOpenFile) => {
+    const mount = engine.wasiOpsHost().getMount(directory.mountId)
+    if (!mount) throw new Error("no mount")
+    return mount.driver.readDirectory(ROOT_CALLER, directory.inode, {}, 1)
+  }
+  return { host, table, call, rows, child, text, errno, open, listOpen, engine }
+}
+
+/** The names `/proc` lists. */
+async function procListing(k: Awaited<ReturnType<typeof kernel>>): Promise<string[]> {
+  const listed = await k.call({ type: "lookup", path: "/proc" })
+  if (!listed.ok) throw new Error(listed.message)
+  return Array.from((listed.result as { children: Map<string, unknown> }).children.keys())
+}
+
+/** `State:` from a `status` file. */
+const stateLine = (status: string) => /^State:\t(.*)$/m.exec(status)?.[1]
+
+test("status reports the owner's run state, and a zombie keeps only status", async () => {
+  const k = await kernel()
+  const status = () => k.text(`/proc/${CHILD}/status`)
+  expect(stateLine(await status())).toBe("R (running)")
+  k.rows.setRunState(k.child, RunState.SLEEPING)
+  expect(stateLine(await status())).toBe("S (sleeping)")
+  k.rows.setRunState(k.child, RunState.STOPPED)
+  expect(stateLine(await status())).toBe("T (stopped)")
+  k.rows.setRunState(k.child, RunState.RUNNING)
+  expect(stateLine(await status())).toBe("R (running)")
+
+  k.rows.exit(k.child)
+  const zombie = await status()
+  expect(stateLine(zombie)).toBe("Z (zombie)")
+  // A zombie keeps its name and ids while its context lives.
+  expect(zombie).toContain("Name:\tfirst\n")
+  expect(zombie).toContain(`PPid:\t${ROOT}\n`)
+  const listed = await k.call({ type: "lookup", path: `/proc/${CHILD}` })
+  if (!listed.ok) throw new Error(listed.message)
+  expect(Array.from((listed.result as { children: Map<string, unknown> }).children.keys())).toEqual(
+    ["status"],
+  )
+  for (const name of ["cmdline", "exe", "fd"])
+    expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT)
+  // The pid stays listed until its parent reaps it.
+  expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBeUndefined()
+})
+
+test("a fork child that exits without exec keeps the name and ids of the image it forked from", async () => {
+  const k = await kernel()
+  const fork = CHILD + 2
+  // The owner publishes the fork's zombie naming its parent's context: it ran a copy of that image.
+  k.rows.forkExited(fork, 3)
+  const status = () => k.text(`/proc/${fork}/status`)
+  const zombie = await status()
+  expect(stateLine(zombie)).toBe("Z (zombie)")
+  expect(zombie).toContain("Name:\tsh\n")
+  expect(zombie).toContain(`Uid:\t${CALLER.uid}\t`)
+  expect(zombie).toContain(`Pid:\t${fork}\n`)
+  expect(zombie).toContain(`PPid:\t${ROOT}\n`)
+  expect(await procListing(k)).toContain(String(fork))
+  // `sh -c '(exit 3) & exec sleep 30'`: the parent execs and its old context leaves, while the
+  // zombie, never reaped, still names it.
+  k.rows.bindContext(k.rows.root, SECOND)
+  await k.table.exitProcess(ROOT)
+  expect(await k.text(`/proc/${ROOT}/status`)).toContain("Name:\tsecond\n")
+  expect(await status()).toContain("Name:\tsh\n")
+})
+
+test("a root is not shown until the owner binds its context", async () => {
+  const k = await kernel()
+  const other = 2
+  // The kernel can map a new root's directory before the owner writes its context word.
+  const rows = procRows(other, NO_CONTEXT)
+  expect(
+    (await k.call({ type: "setProcessDirectory", root: other, directory: rows.directory })).ok,
+  ).toBe(true)
+  expect(await procListing(k)).not.toContain(String(other))
+  expect(await k.errno({ type: "readFile", path: `/proc/${other}/status` })).toBe(Errno.ENOENT)
+  rows.bindContext(rows.root, SECOND)
+  expect(await procListing(k)).toContain(String(other))
+  expect(await k.text(`/proc/${other}/status`)).toContain("Name:\tsecond\n")
+})
+
+test("a thread's row is not a process: /proc lists only its process's pid", async () => {
+  const k = await kernel()
+  const tid = CHILD + 1
+  k.rows.thread(k.child, tid)
+  const names = await procListing(k)
+  expect(names).toContain(String(CHILD))
+  expect(names).not.toContain(String(tid))
+  expect(await k.errno({ type: "stat", path: `/proc/${tid}` })).toBe(Errno.ENOENT)
+})
+
+test("a read after reap fails ESRCH, while a path lookup of the gone pid fails ENOENT", async () => {
+  const k = await kernel()
+  const file = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => file.close())
+  const head = new Uint8Array(5)
+  expect(await file.read(head, { offset: 0n })).toBe(5)
+  expect(decoder.decode(head)).toBe("Name:")
+  k.rows.exit(k.child)
+  k.rows.reap(k.child)
+  await expect(file.read(new Uint8Array(16), { offset: 0n })).rejects.toMatchObject({
+    errno: Errno.ESRCH,
+  })
+  expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBe(Errno.ENOENT)
+  expect(await k.errno({ type: "readFile", path: `/proc/${CHILD}/status` })).toBe(Errno.ENOENT)
+  await expect(k.open(`/proc/${CHILD}/status`)).rejects.toMatchObject({ errno: Errno.ENOENT })
+})
+
+test("an open /proc file follows its pid across exec: a ranged read shows the new image", async () => {
+  const k = await kernel()
+  const file = await k.open(`/proc/${CHILD}/cmdline`)
+  cleanup.push(() => file.close())
+  const head = new Uint8Array(3)
+  expect(await file.read(head, { offset: 0n })).toBe(3)
+  expect(decoder.decode(head)).toBe("fir")
+  // Until the owner commits the exec, the row names the predecessor's context.
+  expect(await k.text(`/proc/${CHILD}/status`)).toContain("Name:\tfirst\n")
+  k.rows.bindContext(k.child, SECOND)
+  expect(await k.text(`/proc/${CHILD}/status`)).toContain("Name:\tsecond\n")
+  const whole = new Uint8Array(64)
+  const count = await file.read(whole, { offset: 0n })
+  expect(decoder.decode(whole.subarray(0, count))).toBe("second\0--flag\0")
+})
+
+test("a row that changes while /proc renders it renders again from one capture", async () => {
+  const k = await kernel()
+  const source = new ProcfsSource(k.table)
+  await source.setDirectory(ROOT, k.rows.directory)
+  const contexts = k.table.getProcess.bind(k.table)
+  let writes = 0
+  // The owner commits an exec and stops the process while the first render reads the context.
+  k.table.getProcess = (context) => {
+    if (writes++ === 0) {
+      k.rows.bindContext(k.child, SECOND)
+      k.rows.setRunState(k.child, RunState.STOPPED)
+    }
+    return contexts(context)
+  }
+  const snapshot = source.getProcess(CHILD)!
+  expect(writes).toBe(2)
+  expect(decoder.decode(snapshot.comm)).toBe("second")
+  expect(snapshot.state).toBe("T")
+  expect(snapshot.image).toBe(BigInt(SECOND))
+})
+
+test("a row reaped while /proc renders it answers no process", async () => {
+  const k = await kernel()
+  const source = new ProcfsSource(k.table)
+  await source.setDirectory(ROOT, k.rows.directory)
+  k.rows.exit(k.child)
+  const contexts = k.table.getProcess.bind(k.table)
+  let reaped = false
+  k.table.getProcess = (context) => {
+    if (!reaped) {
+      reaped = true
+      k.rows.reap(k.child)
+    }
+    return contexts(context)
+  }
+  expect(source.getProcess(CHILD)).toBeUndefined()
+  expect(source.listPids()).toEqual([ROOT])
+})
+
+test("a zombie keeps its name and ids after its context exits, as Linux keeps comm until reap", async () => {
+  const k = await kernel()
+  await k.table.exitProcess(FIRST)
+  k.rows.exit(k.child)
+  const zombie = await k.text(`/proc/${CHILD}/status`)
+  expect(stateLine(zombie)).toBe("Z (zombie)")
+  expect(zombie).toContain("Name:\tfirst\n")
+  expect(zombie).toContain("Uid:\t1000\t1000\t1000\t1000\n")
+  k.rows.reap(k.child)
+  expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBe(Errno.ENOENT)
+})
+
+test("a reaped zombie's kept name goes with the next exit, so fork and exit cycles keep no more", async () => {
+  const k = await kernel()
+  const left = new Map<number, ProcIdentity>()
+  const source = new ProcfsSource(k.table, left)
+  await source.setDirectory(ROOT, k.rows.directory)
+  await k.table.exitProcess(FIRST)
+  k.rows.exit(k.child)
+  expect(left.has(FIRST)).toBe(true)
+  k.rows.reap(k.child)
+  // The fixture directory holds 8 rows and the root and first child take two.
+  for (let cycle = 0; cycle < 6; cycle++) {
+    const context = 100 + cycle
+    k.table.createProcess({
+      context,
+      caller: { ...CALLER, contextKey: context },
+      image: requestedImage("/bin/true", ["true"]),
+    })
+    const child = k.rows.add(200 + cycle, context)
+    await k.table.exitProcess(context)
+    k.rows.exit(child)
+    expect(decoder.decode(source.getProcess(200 + cycle)!.comm)).toBe("true")
+    k.rows.reap(child)
+    // Only the context that just left is kept; every earlier one went when no row named it.
+    expect(Array.from(left.keys())).toEqual([context])
+  }
+})
+
+/**
+ * A root running `sh` whose subshell forked and exited without exec through the owner's own
+ * `FORK_RESERVE` and `FORK_EXIT` turns, with `/proc` read through a source that exposes the
+ * identities it keeps.
+ */
+async function ownerForkExit() {
+  const k = await kernel()
+  const sh = 40
+  const sleep = 41
+  const context = (key: number, argv: readonly string[]) =>
+    k.table.createProcess({
+      context: key,
+      caller: { ...CALLER, contextKey: key },
+      image: requestedImage(`/bin/${argv[0]}`, argv),
+    })
+  context(sh, ["sh"])
+  context(sleep, ["sleep", "30"])
+  const env = makeS2a2OwnerEnv({ contextKey: sh })
+  // The owner binds a root's row to its image's context at registration.
+  controlStore(directoryState(env.image.handle).context, 0, sh)
+  const left = new Map<number, ProcIdentity>()
+  const source = new ProcfsSource(k.table, left)
+  await source.setDirectory(env.root.pid, env.root.directory)
+  const launched: OwnerLaunchPayload[] = []
+  const host: OwnerForkHost = {
+    launch: (payload) => launched.push(payload),
+    report(error) {
+      throw error
+    },
+    fault(error): never {
+      throw error
+    },
+  }
+  // `sh -c '(exit 3) & exec sleep 30'`: the subshell forks and exits without exec.
+  const fork = await serveForkReserve(env.image, host)
+  expect(fork).toBeGreaterThan(0)
+  expect(await serveForkExit(env.image, fork, ProcessExitKind.EXITED, 3, host, { id: 1 })).toBe(
+    fork,
+  )
+  const [exited] = launched
+  if (exited?.kind !== "preset-outcome") throw new Error("FORK_EXIT launched no preset outcome")
+  releaseDirectoryStampUnit(exited.stamp)
+  const name = (pid: number) => decoder.decode(source.getProcess(pid)?.comm)
+  expect(source.getProcess(fork)?.state).toBe("Z")
+  expect(name(fork)).toBe("sh")
+  /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
+  const exitAnother = async (key: number) => {
+    context(key, ["true"])
+    await k.table.exitProcess(key)
+  }
+  return { k, env, sh, sleep, left, source, fork, zombie: exited.handle, name, exitAnother }
+}
+
+test("the owner's FORK_EXIT zombie keeps its image's name past the parent's exec, and drops it once reaped", async () => {
+  const { k, env, sh, sleep, left, source, fork, zombie, name } = await ownerForkExit()
+  // The shell execs `sleep`, which never waits: its old context leaves while the zombie names it.
+  controlStore(directoryState(env.image.handle).context, 0, sleep)
+  await k.table.exitProcess(sh)
+  expect(name(env.root.pid)).toBe("sleep")
+  expect(name(fork)).toBe("sh")
+  expect(source.getProcess(fork)?.uid).toBe(CALLER.uid)
+  expect(left.has(sh)).toBe(true)
+  // Once the zombie is reaped, the next context exit drops the name only it kept.
+  confirmDirectoryProcess(zombie)
+  collectDirectoryProcess(zombie)
+  expect(source.getProcess(fork)).toBeUndefined()
+  await k.table.exitProcess(sleep)
+  expect(Array.from(left.keys())).toEqual([sleep])
+})
+
+test("a FORK_EXIT zombie whose parent exits stays listed with its name until the orphan sweep collects it", async () => {
+  const { k, env, sh, left, source, fork, zombie, name, exitAnother } = await ownerForkExit()
+  // The page confirms the zombie's preset exit; the shell exits without waiting for it.
+  confirmDirectoryProcess(zombie)
+  claimOutcome(directoryState(env.image.handle).signals.outcome, {
+    kind: ProcessExitKind.EXITED,
+    code: 0,
+  })
+  await k.table.exitProcess(sh)
+  expect(name(fork)).toBe("sh")
+  expect(source.getProcess(fork)?.ppid).toBe(env.root.pid)
+  // Confirming the parent's exit retires its confirmed orphans, the zombie with them.
+  confirmDirectoryProcess(env.image.handle)
+  expect(source.getProcess(fork)).toBeUndefined()
+  expect(source.listPids()).not.toContain(fork)
+  // The shell's own exited row still names its context until the page collects it.
+  await exitAnother(42)
+  expect(left.has(sh)).toBe(true)
+  collectDirectoryProcess(env.image.handle)
+  await exitAnother(43)
+  expect(left.has(sh)).toBe(false)
+})
+
+// Each open `/proc` file keeps one render, like Linux's `seq_file`: the read at offset 0 renders,
+// later reads serve that copy, and a seek to 0 renders again. Unlike Linux, a ranged read at any
+// other offset serves the kept copy too instead of rendering again.
+
+/** Read `file` one byte per call from its cursor, the way a shell's `read` builtin does. */
+async function readByteAtATime(
+  file: { read(into: Uint8Array): Promise<number> },
+  onByte: (count: number) => void = () => {},
+): Promise<string> {
+  const bytes: number[] = []
+  const one = new Uint8Array(1)
+  while ((await file.read(one)) === 1) {
+    bytes.push(one[0]!)
+    onByte(bytes.length)
+  }
+  return decoder.decode(new Uint8Array(bytes))
+}
+
+test("a byte-at-a-time reader sees one render while the process execs and stops", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => file.close())
+  const read = await readByteAtATime(file, (count) => {
+    if (count !== 3) return
+    k.rows.bindContext(k.child, SECOND)
+    k.rows.setRunState(k.child, RunState.STOPPED)
+  })
+  expect(read).toBe(before)
+  expect(stateLine(read)).toBe("R (running)")
+  expect(stateLine(await k.text(`/proc/${CHILD}/status`))).toBe("T (stopped)")
+})
+
+test("a framed read serves the same render one chunk at a time", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => file.close())
+  const chunks: Uint8Array[] = []
+  await file.readFramed(4096, 1, async (chunk) => {
+    chunks.push(chunk.slice())
+    if (chunks.length === 3) k.rows.setRunState(k.child, RunState.STOPPED)
+    return true
+  })
+  expect(decoder.decode(new Uint8Array(chunks.flatMap((chunk) => Array.from(chunk))))).toBe(before)
+})
+
+test("a pread at 0 during a framed read renders again without splicing the framed read", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => file.close())
+  const chunks: Uint8Array[] = []
+  let reread = ""
+  await file.readFramed(4096, 1, async (chunk) => {
+    chunks.push(chunk.slice())
+    if (chunks.length !== 3) return true
+    k.rows.bindContext(k.child, SECOND)
+    const into = new Uint8Array(4096)
+    reread = decoder.decode(into.subarray(0, await file.read(into, { offset: 0n })))
+    return true
+  })
+  expect(decoder.decode(new Uint8Array(chunks.flatMap((chunk) => Array.from(chunk))))).toBe(before)
+  expect(reread).toContain("Name:\tsecond\n")
+})
+
+test("a duplicated and a forked descriptor continue the same render", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  const ofd = new CanonicalOfd({ kind: OfdResourceKind.VFS, file })
+  const fd = k.table.getProcess(ROOT)!.fds.install(ofd)
+  const forked = await k.table.forkProcess(ROOT, 50, 50)
+  const dup = await file.duplicate()
+  cleanup.push(async () => {
+    await dup.close()
+    await k.table.exitProcess(50)
+  })
+  const head = new Uint8Array(4)
+  expect(await file.read(head)).toBe(4)
+  k.rows.bindContext(k.child, SECOND)
+  k.rows.setRunState(k.child, RunState.STOPPED)
+  const middle = new Uint8Array(6)
+  expect(await dup.read(middle)).toBe(6)
+  const child = forked.fds.get(fd)!.ofd.resource
+  if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description")
+  const rest = await readByteAtATime(child.file)
+  expect(decoder.decode(head) + decoder.decode(middle) + rest).toBe(before)
+})
+
+test("the render outlives a closed duplicate: the other descriptor finishes it", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  const dup = await file.duplicate()
+  cleanup.push(() => dup.close())
+  const head = new Uint8Array(4)
+  expect(await file.read(head)).toBe(4)
+  await file.close()
+  k.rows.bindContext(k.child, SECOND)
+  k.rows.setRunState(k.child, RunState.STOPPED)
+  expect(decoder.decode(head) + (await readByteAtATime(dup))).toBe(before)
+})
+
+test("the render outlives a forked child that exits: the parent finishes it", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  const ofd = new CanonicalOfd({ kind: OfdResourceKind.VFS, file })
+  const fd = k.table.getProcess(ROOT)!.fds.install(ofd)
+  const forked = await k.table.forkProcess(ROOT, 50, 50)
+  const child = forked.fds.get(fd)!.ofd.resource
+  if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description")
+  const head = new Uint8Array(4)
+  expect(await child.file.read(head)).toBe(4)
+  await k.table.exitProcess(50)
+  k.rows.bindContext(k.child, SECOND)
+  k.rows.setRunState(k.child, RunState.STOPPED)
+  expect(decoder.decode(head) + (await readByteAtATime(file))).toBe(before)
+})
+
+test("a seek to 0 or a ranged read at 0 renders again; other ranged reads serve the copy", async () => {
+  const k = await kernel()
+  const file = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => file.close())
+  const whole = async (offset: bigint) => {
+    const into = new Uint8Array(4096)
+    return decoder.decode(into.subarray(0, await file.read(into, { offset })))
+  }
+  const first = await readByteAtATime(file)
+  expect(stateLine(first)).toBe("R (running)")
+  k.rows.setRunState(k.child, RunState.STOPPED)
+  // A ranged read past 0 serves the copy the description already holds.
+  expect(await whole(1n)).toBe(first.slice(1))
+  await file.seek(0n, "start")
+  const second = await readByteAtATime(file)
+  expect(stateLine(second)).toBe("T (stopped)")
+  k.rows.setRunState(k.child, RunState.RUNNING)
+  expect(stateLine(await whole(0n))).toBe("R (running)")
+})
+
+test("a reaped process's open file finishes its render, and a new render fails ESRCH", async () => {
+  const k = await kernel()
+  const before = await k.text(`/proc/${CHILD}/status`)
+  const file = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => file.close())
+  const head = new Uint8Array(5)
+  expect(await file.read(head)).toBe(5)
+  k.rows.exit(k.child)
+  k.rows.reap(k.child)
+  // Linux's seq_read hands out what it already rendered; only a new render asks the process.
+  expect(decoder.decode(head) + (await readByteAtATime(file))).toBe(before)
+  await file.seek(0n, "start")
+  await expect(file.read(new Uint8Array(8))).rejects.toMatchObject({ errno: Errno.ESRCH })
+})
+
+test("a root dropped while the row reader first loads stays dropped", async () => {
+  const k = await kernel()
+  const source = new ProcfsSource(k.table)
+  const mapped = source.setDirectory(ROOT, k.rows.directory)
+  await source.setDirectory(ROOT, null)
+  await mapped
+  expect(source.listPids()).toEqual([])
+  expect(source.getProcess(CHILD)).toBeUndefined()
+})
+
+test("an open cmdline reads empty once its process is a zombie", async () => {
+  const k = await kernel()
+  const file = await k.open(`/proc/${CHILD}/cmdline`)
+  cleanup.push(() => file.close())
+  expect(await file.read(new Uint8Array(64), { offset: 0n })).toBeGreaterThan(0)
+  k.rows.exit(k.child)
+  expect(await file.read(new Uint8Array(64), { offset: 0n })).toBe(0)
+})
+
+test("listing a pid directory after its process is reaped fails ENOENT, as Linux's readdir does", async () => {
+  const k = await kernel()
+  const directory = await k.engine.openPath(
+    encodeBytePath(`/proc/${CHILD}`),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  )
+  cleanup.push(() => directory.close())
+  expect((await k.listOpen(directory)).entries.length).toBe(1)
+  k.rows.exit(k.child)
+  k.rows.reap(k.child)
+  await expect(k.listOpen(directory)).rejects.toMatchObject({ errno: Errno.ENOENT })
+})

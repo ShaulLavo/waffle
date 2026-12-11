@@ -13,6 +13,7 @@ import {
   encodeOpenFlags,
   type GuestDupOptions,
   type GuestOpenOptions,
+  type TerminalReply,
 } from "./guest-client-encoding.js"
 import {
   CLOSE_ENTRY_HELD,
@@ -53,6 +54,7 @@ const DescriptionFlag = {
   APPEND: 32,
   DIRECTORY_WAKE: 64,
   VIA_CTTY: 128,
+  KERNEL_STATUS: 256,
 } as const
 
 /**
@@ -87,6 +89,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.append) flags |= DescriptionFlag.APPEND
   if (description.directoryWake) flags |= DescriptionFlag.DIRECTORY_WAKE
   if (description.viaCtty) flags |= DescriptionFlag.VIA_CTTY
+  if (description.kernelStatus) flags |= DescriptionFlag.KERNEL_STATUS
   view.setUint32(DescriptionLayout.FLAGS, flags, true)
   view.setUint32(DescriptionLayout.ACCESS, description.access, true)
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true)
@@ -125,6 +128,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     append: (flags & DescriptionFlag.APPEND) !== 0,
     directoryWake: (flags & DescriptionFlag.DIRECTORY_WAKE) !== 0,
     viaCtty: (flags & DescriptionFlag.VIA_CTTY) !== 0,
+    kernelStatus: (flags & DescriptionFlag.KERNEL_STATUS) !== 0,
   }
 }
 
@@ -310,30 +314,27 @@ export interface Dup2SlotOptions {
   readonly move?: boolean
   readonly expectedSrcIncarnation?: number
   readonly expectedDestIncarnation?: number
-  /** The lane holds the ring of the pipe end at `newFd` (`Dup2Flag.REPLACED_HELD`). */
-  readonly replacedHeld?: boolean
-}
-
-/** A replacing `DUP2`'s new slot, and whether the lane releases the replaced end's ring now. */
-export interface Dup2SlotResult {
-  readonly description: SlotDescription
-  readonly releaseReplaced: boolean
+  /**
+   * Releases the lane's hold of the end at `newFd` (`Dup2Flag.REPLACED_HELD`), when the kernel's
+   * reply hands that release to the lane.
+   */
+  readonly replacedHold?: () => void
 }
 
 /**
  * Replace slot `newFd` with a duplicate of slot `oldFd` (or move it there) and return the new
- * slot's exact description, which the kernel's reply carries, with the kernel's verdict on the
- * replaced end's ring.
+ * slot's exact description, which the kernel's reply carries. The replaced end's hold is
+ * released here when the kernel says so.
  */
 export function dup2Slot(
   client: VfsGuestClient,
   oldFd: number,
   newFd: number,
   options: Dup2SlotOptions,
-): Dup2SlotResult {
+): SlotDescription {
   let flags = options.cloexec ? OpenFlagBit.CLOEXEC : 0
   if (options.move) flags |= Dup2Flag.MOVE
-  if (options.replacedHeld) flags |= Dup2Flag.REPLACED_HELD
+  if (options.replacedHold) flags |= Dup2Flag.REPLACED_HELD
   const reply = client.invokeSync(
     VfsOpcode.DUP2,
     flags,
@@ -342,10 +343,18 @@ export function dup2Slot(
     (BigInt((options.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
       BigInt((options.expectedDestIncarnation ?? 0) >>> 0),
   )
-  return {
-    description: decodeSlotReply(newFd, reply),
-    releaseReplaced: (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0,
+  try {
+    const description = decodeSlotReply(newFd, reply)
+    if (releasesHere(reply)) options.replacedHold?.()
+    return description
+  } finally {
+    client.releasesRan()
   }
+}
+
+/** Whether the lane claimed the releases `reply` hands it (`ReplyFlagBit.RELEASE_HERE`). */
+function releasesHere(reply: TerminalReply): boolean {
+  return (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0
 }
 
 /**
@@ -471,10 +480,16 @@ export interface SlotClose {
 }
 
 /**
- * Close slot `fd` (at `incarnation`, `0`: any) whose pipe-end ring the lane holds; whether the
- * lane releases the ring now (`ReplyFlagBit.RELEASE_HERE`). Throws the close's failure.
+ * Close slot `fd` (at `incarnation`, `0`: any) whose endpoint the lane holds (a pipe end's ring or
+ * a terminal's hold), and run `release` when the kernel hands the release to the lane. Throws the
+ * close's failure.
  */
-export function closeHeldSlot(client: VfsGuestClient, fd: number, incarnation: number): boolean {
+export function closeHeldSlot(
+  client: VfsGuestClient,
+  fd: number,
+  incarnation: number,
+  release: () => void,
+): void {
   const reply = client.invokeSync(
     VfsOpcode.CLOSE,
     CloseFlag.HELD,
@@ -482,8 +497,12 @@ export function closeHeldSlot(client: VfsGuestClient, fd: number, incarnation: n
     BigInt(incarnation >>> 0),
     0n,
   )
-  if (reply.errno !== 0) throw new VfsErrnoError(reply.errno as ErrnoCode, "Slot close failed")
-  return (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0
+  try {
+    if (reply.errno !== 0) throw new VfsErrnoError(reply.errno as ErrnoCode, "Slot close failed")
+    if (releasesHere(reply)) release()
+  } finally {
+    client.releasesRan()
+  }
 }
 
 /** A `CLOSE_MANY` entry: its fd, then at this offset its expected incarnation. */
@@ -510,8 +529,11 @@ export function closeSlots(
     const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload)
     if (errno === 0) errno = reply.errno
     // The verdicts are this lane's to act on only while the reply flag says the lane claimed them.
-    const claimed = (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0
-    if (released && claimed) reportReleases(slots, start, reply.payload, released)
+    try {
+      if (released && releasesHere(reply)) reportReleases(slots, start, reply.payload, released)
+    } finally {
+      client.releasesRan()
+    }
   }
   if (errno !== 0) throw new VfsErrnoError(errno as ErrnoCode, "Slot close failed")
 }

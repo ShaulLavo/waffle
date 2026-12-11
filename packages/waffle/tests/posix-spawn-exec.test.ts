@@ -66,7 +66,8 @@ import {
 } from "../proc/tty/endpoint.js"
 import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js"
 import { PipePublicationRegistry } from "../proc/pipe/registry.js"
-import { PipeController, pipeSharedHandle } from "../proc/pipes.js"
+import { PipeController } from "../proc/pipes.js"
+import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
 import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
 import { ProcessTable } from "../proc/table.js"
@@ -288,6 +289,9 @@ async function createExactOwnerHarness(options?: {
     type: "root",
     key: 1,
     directory: rootTransport.directory,
+    slot: rootTransport.slot,
+    pid: rootTransport.pid,
+    contextKey: 0,
     identity: identities.buffer,
     pipeRegistry: pipeRegistry.handle(),
     ttyTable,
@@ -4461,6 +4465,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
           relay: false,
           directoryWake: false,
           viaCtty: false,
+          kernelStatus: false,
           directory: true,
           append: false,
         },

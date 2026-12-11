@@ -268,6 +268,15 @@ export interface FileSystem {
    * the source description has.
    */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle
+  /**
+   * Open an end of the FIFO `handle` names, a lookup this call consumes, with exactly `intent`'s
+   * access: the kernel parks the open until a partner arrives when POSIX says so, and returns the
+   * kernel slot it installed, which the descriptor table adopts as a relayed pipe end. Only a
+   * filesystem whose kernel holds FIFO ends has it. `control` is the lane's blocking-wait hooks, as
+   * a lock wait takes them: a pending signal cancels a parked open (`EINTR`), and a job stop
+   * cancels it and runs it again once the process continues.
+   */
+  openFifo?(handle: FileHandle, intent: RetainIntent, control?: LockWaitControl): number
   release(handle: FileHandle): void
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -502,6 +511,11 @@ export interface AdoptedSlot {
   readonly directoryWake: boolean
   /** A terminal description opened through `/dev/tty` (`KernelEndpoint.viaCtty`). */
   readonly viaCtty: boolean
+  /**
+   * Only the kernel serves the endpoint, to every lane (a FIFO end): its status flags
+   * (`O_NONBLOCK`) are the kernel description's.
+   */
+  readonly kernelStatus: boolean
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -573,15 +587,17 @@ export interface DescriptorControl {
   ): KernelBinding | number
   /**
    * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged
-   * the lane's attach; before that, the read first waits for the acknowledgement.
+   * the lane's attach; before that, the read first waits for the acknowledgement. That wait is
+   * kernel-internal and killable only: `wait`'s fatal signal unwinds it and its job stop parks it
+   * until continue. Any other signal stays pending, so no lookup fails with `EINTR`.
    */
-  slotOccupied(fd: number): boolean
+  slotOccupied(fd: number, wait?: LockWaitControl): boolean
   /**
    * The guest-numbered fds the kernel may hold a slot at, ascending, read without a kernel call
-   * once the kernel has acknowledged the lane's attach. A superset: confirm each with
-   * `slotOccupied` or `adoptSlot`.
+   * once the kernel has acknowledged the lane's attach, waiting for it as `slotOccupied` does. A
+   * superset: confirm each with `slotOccupied` or `adoptSlot`.
    */
-  listSlots(): readonly number[]
+  listSlots(wait?: LockWaitControl): readonly number[]
   /**
    * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
    * table never bound. Negative = -WASI errno.

@@ -23,6 +23,7 @@ import {
 import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js"
 import { VfsGuestClient, type GuestClientOptions } from "./transport/guest-client.js"
 import type { RelayedEndpointInstall } from "./wasi/relayed-endpoints.js"
+import type { RelayedSyntheticInstall } from "./wasi/relayed-synthetic-files.js"
 import {
   ATTACH_GENERATION_UNSET,
   DoorbellState,
@@ -74,6 +75,19 @@ export class VfsError extends Error {
     options?: ErrorOptions,
   ) {
     super(message, options)
+  }
+}
+
+/**
+ * The endpoint relay a process adopts relayed slots through did not load. Without it a FIFO end or
+ * another lane's pipe end would bind as an unusable endpoint, so the process does not start.
+ */
+class EndpointRelayLoadError extends Error {
+  constructor(cause: unknown) {
+    super("The endpoint relay failed to load, so the process cannot adopt relayed descriptors", {
+      cause,
+    })
+    this.name = "EndpointRelayLoadError"
   }
 }
 
@@ -421,8 +435,8 @@ export function createSiblingVfsIdentity(
     allocator: parent.allocator,
     caller: parent.caller,
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
-    // It shares the parent's section count, so it carries the parent image's claim.
-    ...(parent.bootstrapClaim !== undefined ? { bootstrapClaim: parent.bootstrapClaim } : {}),
+    // No image claim word: a word fences one image's own lane, and a thread's stop is not that
+    // image's stop (see core/control/bootstrap-claim).
   }
 }
 
@@ -521,6 +535,18 @@ export function getVfsDescriptor(
   })
 }
 
+/** Loads the chunk with the relay for pipe ends a process adopts from another realm. */
+export type RelayedEndpointsLoader = () => Promise<typeof import("./wasi/relayed-endpoints.js")>
+
+/** Loads the chunk with the relay for synthetic files a lane adopts from another realm. */
+export type RelayedSyntheticFilesLoader = () => Promise<
+  typeof import("./wasi/relayed-synthetic-files.js")
+>
+
+const importRelayedEndpoints: RelayedEndpointsLoader = () => import("./wasi/relayed-endpoints.js")
+const importRelayedSyntheticFiles: RelayedSyntheticFilesLoader = () =>
+  import("./wasi/relayed-synthetic-files.js")
+
 /**
  * Guest-worker runtime client wrapping `VfsGuestClient` + `VfsWasiFileSystem`.
  * Replaces legacy `FilesystemClient` inside guest workers (`browser/worker.ts`).
@@ -528,11 +554,18 @@ export function getVfsDescriptor(
 export class VfsRuntimeClient extends VfsWasiFileSystem {
   readonly connection: VfsConnection
   private disposed = false
+  private readonly loadRelay: RelayedEndpointsLoader
+  private readonly loadSyntheticRelay: RelayedSyntheticFilesLoader
 
   constructor(
     connection: VfsConnection,
     park?: Int32Array,
-    hooks: Pick<GuestClientOptions, "onRequest"> = {},
+    hooks: Pick<GuestClientOptions, "onRequest" | "onReleasesClaimed"> & {
+      /** Loads the pipe-end relay's chunk; the production import by default. */
+      readonly loadRelay?: RelayedEndpointsLoader | undefined
+      /** Loads the synthetic-file relay's chunk; the production import by default. */
+      readonly loadSyntheticRelay?: RelayedSyntheticFilesLoader | undefined
+    } = {},
   ) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
@@ -546,10 +579,14 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       attachGeneration: connection.attachGeneration,
       slotTable: connection.slotTable,
       ...(park ? { park } : {}),
+      bootstrapClaim: connection.bootstrapClaim,
       onRequest: hooks.onRequest,
+      onReleasesClaimed: hooks.onReleasesClaimed,
     })
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {})
     this.connection = connection
+    this.loadRelay = hooks.loadRelay ?? importRelayedEndpoints
+    this.loadSyntheticRelay = hooks.loadSyntheticRelay ?? importRelayedSyntheticFiles
   }
 
   get revoked(): boolean {
@@ -557,13 +594,42 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   }
 
   /**
-   * Serve the endpoints `table` adopts from another realm through the kernel, over this lane
-   * (`ENDPOINT_IO`): pipe ends, waiting under `wait`, and synthetic files. The relay loads on this
-   * call, so a lane that never needs it never loads it.
+   * Load the relay for the pipe ends a table adopts from another realm through the kernel, over
+   * this lane (`ENDPOINT_IO`), and return its installer: FIFO ends and other lanes' pipe ends,
+   * waiting under `wait`. A process Worker starts the load first thing in its bootstrap and
+   * installs before it adopts any slot.
    */
-  async installRelayedEndpoints(...install: RelayedEndpointInstall): Promise<void> {
-    const { installRelayedEndpoints } = await import("./wasi/relayed-endpoints.js")
-    installRelayedEndpoints(this.client, this.descriptorControl, this.machineId, ...install)
+  async relayedEndpoints(): Promise<(...install: RelayedEndpointInstall) => void> {
+    let loaded: typeof import("./wasi/relayed-endpoints.js")
+    try {
+      loaded = await this.loadRelay()
+    } catch (cause) {
+      throw new EndpointRelayLoadError(cause)
+    }
+    const { installRelayedEndpoints } = loaded
+    return (...install) => installRelayedEndpoints(this.client, this.descriptorControl, ...install)
+  }
+
+  /**
+   * Load the relay for synthetic files a table adopts from another realm, such as another lane's
+   * `/etc/hosts`, and return its installer. No process Worker installs it by default: only a lane
+   * that serves those files asks for it.
+   */
+  async relayedSyntheticFiles(): Promise<(...install: RelayedSyntheticInstall) => void> {
+    let loaded: typeof import("./wasi/relayed-synthetic-files.js")
+    try {
+      loaded = await this.loadSyntheticRelay()
+    } catch (cause) {
+      throw new EndpointRelayLoadError(cause)
+    }
+    const { installRelayedSyntheticEndpoints } = loaded
+    return (...install) =>
+      installRelayedSyntheticEndpoints(
+        this.client,
+        this.descriptorControl,
+        this.machineId,
+        ...install,
+      )
   }
 
   dispose(): void {

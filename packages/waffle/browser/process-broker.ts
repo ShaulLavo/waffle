@@ -281,6 +281,8 @@ export class BrowserProcessBroker {
       signalNotice: (directoryId, pids, fatalPids, signal) =>
         this.signals.handleOwnerNotice(directoryId, pids, fatalPids, signal),
       transportFor: (pid) => this.transport.get(pid),
+      execSuccessorFor: (pid) => this.transport.execSuccessor(pid),
+      kernelMapsDirectory: (transport) => this.images.kernelMapsDirectory(transport),
       revokeFatal: (pid, directoryId) => this.signals.revokeAndWake(pid, directoryId),
       socketLanes: () => this.images.socketLanes,
       report: (error) => this.report(error),
@@ -439,6 +441,8 @@ export class BrowserProcessBroker {
         kernelEndpointServer(
           this.served,
           this.images.kernelPipes,
+          this.pipes,
+          (context) => this.images.rootPidForContextKey(context),
           (endpointId, installer) => this.owners.host.releaseTtyHold(installer, endpointId),
           (error) => this.report(error),
         ),
@@ -618,6 +622,8 @@ export class BrowserProcessBroker {
       this.rootDirectories.forgetTransport(pid)
       this.terminalOutputs.retire(pid)
       this.served.cursors.rootRetired(pid)
+      // Before the registry lookup ends: the holder row keeps the registry it was enrolled in.
+      this.images.kernelPipes.rootRetired(pid)
       this.rootDirectories.forgetRegistry(pid)
       this.releaseAcquiredProcess(pid)
       try {

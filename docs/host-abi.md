@@ -1258,6 +1258,30 @@ transition below is one compare-and-swap of one cell:
 
 A spawned child inherits its parent's mask, with default dispositions and nothing pending.
 
+### Kernel-internal waits are killable only
+
+Some imports wait on the kernel's own state, not on the operation the guest asked for. The main
+case is the descriptor lookup that runs before a filesystem lane's attach is acknowledged. Every
+import that takes a descriptor runs that lookup first, including `fd_read`, `fd_write`,
+`fd_close`, `fd_seek`, `fd_filestat_get`, the directory of `path_open`, and the descriptor
+snapshot of `runtime_proc.spawn` and `runtime_proc.exec`.
+
+These waits are killable only:
+
+- A signal whose action ends the process unwinds the wait, and the process ends.
+- A job-control stop parks the wait until `SIGCONT`.
+- A caught or ignored signal does not interrupt it. The signal stays pending, and the host
+  dispatches it at the guest's next delivery point after the wait ends.
+
+No import returns `EINTR` for such a wait, and none restarts because of one. POSIX never
+lets these calls fail with `EINTR`, and the wait always ends when the kernel acknowledges the
+attach or the owner is lost. Linux waits on internal kernel state the same way, with
+`TASK_KILLABLE` primitives such as `mutex_lock_killable`, and gVisor's internal waits likewise
+ignore catchable signals. Only the lookup phase is killable only: once the lookup returns, a
+blocking operation the guest asked for, such as a `fd_read` on an empty pipe, a blocking
+`fd_lock`, or a `path_open` of a FIFO that waits for its other side, keeps the dispatch and restart
+rules above.
+
 ### Process timers and interruptible sleep
 
 Process timers are serialized on ProcessOwner per logical process, using JS timeout handles
@@ -2119,13 +2143,19 @@ set-group-ID and sticky bits only on directories and set-user-ID on no inode, an
 them on a FIFO with `ENOTSUP`. It reports
 errors in Linux's order: a walk error, then `EEXIST` for any existing entry (a dangling symbolic
 link included, never followed), then `ENOENT` for a trailing slash, then `EROFS` for a read-only
-mount, then `EACCES` without write and search permission on the parent. Opening a FIFO is not
-implemented yet: every open of a FIFO inode fails with `ENOTSUP` before it takes a descriptor,
-after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`. As on Linux,
-`O_TRUNC` does not truncate a FIFO, and truncating one by name fails with `EINVAL` before any
-permission check, without opening it. A
-read-only mount never refuses that open with `EROFS`, because, as on Linux, it refuses writes to
-files, directories and links only.
+mount, then `EACCES` without write and search permission on the parent. `path_open` opens a
+FIFO as POSIX does, after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`:
+read-only and write-only opens wait for the other side, `O_WRONLY | O_NONBLOCK` with no reader
+fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A handled
+signal ends a waiting open with `EINTR`, or restarts it when every handler is `SA_RESTART`, and a
+job stop stops the process while its open waits. Only the opening process can use the end: exec and
+spawn refuse it with `ENOTSUP`. The descriptor is a pipe end: `fd_filestat_get` reports the
+FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
+description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
+open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not
+truncate a FIFO, and truncating one by name fails with `EINVAL` before any permission check,
+without opening it. A read-only mount never refuses a FIFO open with `EROFS`, because, as on
+Linux, it refuses writes to files, directories and links only.
 
 `path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
 names, following a final symbolic link, without opening it. `dirfd` must hold

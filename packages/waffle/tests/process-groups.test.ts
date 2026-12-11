@@ -36,7 +36,6 @@ import {
   setSignalDisposition,
   SignalClaim,
 } from "../proc/signals.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 import { ProcessErrno, Signal, type SpawnRequest } from "../proc/types.js"
 import type { WorkerProcessBroker } from "../proc/worker-broker.js"
 import {
@@ -48,7 +47,7 @@ import {
 import type { FakeKernel } from "./fixtures/authority-lane.js"
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { startChild } from "./support/spawn.js"
+import { ownedSupervisor } from "./support/owned-supervisor.ts"
 
 const SIGUSR1 = 10
 const SIGTERM = 15
@@ -234,6 +233,7 @@ test("setpgid on a child is EACCES after exec-commit even before generation 2 in
     slot: childTransport.slot,
     pid: child,
     generation: 1,
+    contextKey: 0,
   })
   expect(await tree.client(root).setpgidAsync(root, child, root)).toBe(-ProcessErrno.ACCES)
   expect(tree.membership(child).pgid).toBe(child)
@@ -262,6 +262,7 @@ test("execCommitted lives on the directory row and resets when a child dies post
     slot: firstTransport.slot,
     pid: first,
     generation: 1,
+    contextKey: 0,
   })
   expect(controlLoad(firstState.execCommitted)).toBe(1)
   expect(await tree.client(root).setpgidAsync(root, first, 0)).toBe(-ProcessErrno.ACCES)
@@ -1002,7 +1003,7 @@ test("pending group signal taking fatal default later retires sibling threads, r
   const registry = new ExecutableRegistry()
   const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
   registry.register("/bin/worker", { module: emptyModule, adapter: "test" })
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch: (context) => ({
       terminate: () => {
@@ -1010,26 +1011,32 @@ test("pending group signal taking fatal default later retires sibling threads, r
       },
     }),
   })
-  cleanup.push(() => supervisor.dispose())
-  const supRoot = supervisor.createRoot()
-  const supMain = startChild(supervisor, supRoot, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  })
+  cleanup.push(() => owned.dispose())
+  const { supervisor, root: supRoot } = owned
+  const supMain = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+    },
+    supRoot,
+  )
   await supervisor.start(supMain)
-  const supThread = startChild(supervisor, supMain, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    processKind: "thread",
-    fds: [],
-  })
+  const supThread = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      processKind: "thread",
+      fds: [],
+    },
+    supMain,
+  )
   await supervisor.start(supThread)
   let threadRevoked = false
   supervisor.registerRevocation(supThread, () => {
@@ -1096,7 +1103,7 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   registry.register("/bin/worker", { module: emptyModule, adapter: "test" })
   let heldLeader = -1
   let allowLeaderExit = false
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     canConfirmExit: (pid) => pid !== heldLeader || allowLeaderExit,
     launch: (context) => ({
@@ -1105,38 +1112,47 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
       },
     }),
   })
-  cleanup.push(() => supervisor.dispose())
-  const supRoot = supervisor.createRoot()
+  cleanup.push(() => owned.dispose())
+  const { supervisor, root: supRoot } = owned
 
   // Case 1: leader published ordinary exit 0, but its output-drain acknowledgement is held.
-  const main = startChild(supervisor, supRoot, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  })
+  const main = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+    },
+    supRoot,
+  )
   heldLeader = main
   await supervisor.start(main)
-  const threadA = startChild(supervisor, main, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    processKind: "thread",
-    fds: [],
-  })
-  const threadB = startChild(supervisor, main, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    processKind: "thread",
-    fds: [],
-  })
+  const threadA = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      processKind: "thread",
+      fds: [],
+    },
+    main,
+  )
+  const threadB = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      processKind: "thread",
+      fds: [],
+    },
+    main,
+  )
   await supervisor.start(threadA)
   await supervisor.start(threadB)
   let threadBRevoked = false
@@ -1168,33 +1184,42 @@ test("supervisor thread fatal default retires siblings when leader exit awaits a
   expect(supervisor.get(main)?.result).toMatchObject({ kind: "exited", code: 0 })
 
   // Case 2: genuinely live leader negative control — thread fatal default spares leader and peer.
-  const liveMain = startChild(supervisor, supRoot, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  })
+  const liveMain = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+    },
+    supRoot,
+  )
   await supervisor.start(liveMain)
-  const liveThreadA = startChild(supervisor, liveMain, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    processKind: "thread",
-    fds: [],
-  })
-  const liveThreadB = startChild(supervisor, liveMain, {
-    executable: "/bin/worker",
-    argv: ["/bin/worker"],
-    env: {},
-    cwd: "/",
-    job: -1,
-    processKind: "thread",
-    fds: [],
-  })
+  const liveThreadA = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      processKind: "thread",
+      fds: [],
+    },
+    liveMain,
+  )
+  const liveThreadB = await owned.spawn(
+    {
+      executable: "/bin/worker",
+      argv: ["/bin/worker"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      processKind: "thread",
+      fds: [],
+    },
+    liveMain,
+  )
   await supervisor.start(liveThreadA)
   await supervisor.start(liveThreadB)
   let liveThreadBRevoked = false
@@ -1228,20 +1253,20 @@ test("row-local thread kill does not poison later thread starts after leader exi
   const registry = new ExecutableRegistry()
   const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
   registry.register("/bin/worker", { module: emptyModule, adapter: "test" })
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch: (context) => {
       launched.push(context.pid)
       return { terminate() {} }
     },
   })
-  cleanup.push(() => supervisor.dispose())
-  const supRoot = supervisor.createRoot()
+  cleanup.push(() => owned.dispose())
+  const { supervisor, root: supRoot } = owned
 
-  const main = startChild(supervisor, supRoot, workerSpawnSpec())
+  const main = await owned.spawn(workerSpawnSpec(), supRoot)
   await supervisor.start(main)
-  const threadA = startChild(supervisor, main, workerSpawnSpec("thread"))
-  const threadB = startChild(supervisor, main, workerSpawnSpec("thread"))
+  const threadA = await owned.spawn(workerSpawnSpec("thread"), main)
+  const threadB = await owned.spawn(workerSpawnSpec("thread"), main)
   await supervisor.start(threadA)
   await supervisor.start(threadB)
 
@@ -1251,20 +1276,23 @@ test("row-local thread kill does not poison later thread starts after leader exi
 
   // Main then exits normally; threadB spawning threadC must launch normally.
   supervisor.exit(main, 0)
-  const threadC = startChild(supervisor, threadB, workerSpawnSpec("thread"))
+  const threadC = await owned.spawn(workerSpawnSpec("thread"), threadB)
   await supervisor.start(threadC)
   expect(launched).toContain(threadC)
   expect(readOutcome(supervisor.get(threadC)!.outcome)).toBeNull()
 
-  // When threadB takes fatal SIGTERM with no live leader, a pre-reserved threadD must NOT launch
-  // and receives the exact SIGTERM outcome.
-  const threadD = supervisor.reserveSpawn(threadC, workerSpawnSpec("thread"))
+  // When threadB takes fatal SIGTERM with no live leader, a threadD the owner committed before
+  // it but the page admits after it must NOT launch, and receives the exact SIGTERM outcome.
+  owned.owner.hold()
+  const threadD = await owned.publish(workerSpawnSpec("thread"), threadC)
   const threadDExits: { readonly pid: number; readonly result: unknown }[] = []
   const offExit = supervisor.onChildExit((event) => {
     if (event.pid === threadD) threadDExits.push(event)
   })
   cleanup.push(offExit)
   supervisor.defaultSignal(threadB, SIGTERM)
+  owned.owner.deliver()
+  await owned.owner.admitted(threadD)
   await supervisor.start(threadD)
   expect(launched).not.toContain(threadD)
   expect(threadDExits).toMatchObject([
@@ -1273,7 +1301,7 @@ test("row-local thread kill does not poison later thread starts after leader exi
 
   // Reaping the final retired record of a fatally-terminated leader prunes its fatal entry
   // immediately without waiting for another reservation or supervisor disposal.
-  const doomed = startChild(supervisor, supRoot, workerSpawnSpec())
+  const doomed = await owned.spawn(workerSpawnSpec(), supRoot)
   await supervisor.start(doomed)
   const doomedJob = supervisor.jobOf(doomed)
   supervisor.kill(doomed, SIGKILL)

@@ -692,6 +692,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
         env.root.slot,
         env.root.pid,
         env.image.generation,
+        0,
       )
       expect(committed).toEqual({ ok: true, fatal: 0 })
       // POSIX timer is gone and its pending bit was cleared; unblocking SIGUSR1 must NOT kill!
@@ -727,6 +728,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
         env.root.slot,
         env.root.pid,
         env.image.generation,
+        0,
       )
       expect(committed).toEqual({ ok: true, fatal: Signal.SIGALRM })
       expect(readOutcome(row.signals.outcome)).toEqual({
@@ -847,7 +849,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
     })
     controlStore(row.imageAdmission, 0, -env.image.generation)
     expect(
-      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation),
+      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation, 0),
     ).toEqual({ ok: true, fatal: 0 })
     clock.monotonicNs += 250n * NS_PER_MS
     expect(pending(Signal.SIGALRM)).toBe(false)
@@ -1388,7 +1390,7 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
     const staleRealCb = clock.scheduled.at(-1)!.cb
     controlStore(row.imageAdmission, 0, -env.image.generation)
     expect(
-      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation),
+      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation, 0),
     ).toEqual({ ok: true, fatal: 0 })
     expect(clock.activeCount).toBe(1)
     staleRealCb()

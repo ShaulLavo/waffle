@@ -10,6 +10,7 @@ import {
   type FileLockSystem,
   type FilePermissions,
   type FileStat,
+  type LockWaitControl,
   type FileSystem,
   type FileTime,
   type ProbeKind,
@@ -27,7 +28,7 @@ import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import { EACCES, EBADF, EROFS } from "../../core/control/errno.js"
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js"
-import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js"
+import { decodePathStat, encodeTwoPaths } from "../transport/codec.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
 import {
   FcntlFdCmd,
@@ -55,7 +56,7 @@ import {
   unpackGenerationStep,
 } from "../transport/slot-description.js"
 import type { SlotDescription } from "../kernel/ofd.js"
-import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js"
+import type { PathStat } from "../types.js"
 import {
   canonical,
   createVfsLockAdapter,
@@ -65,10 +66,7 @@ import {
   joinRel,
   mapErrno,
   preopenPath,
-  pushDirent,
   splitParentAndLeaf,
-  takeDirents,
-  type DirCursor,
   type OpenedFd,
   type RelativeOpenOptions,
 } from "./adapter-helpers.js"
@@ -76,14 +74,13 @@ import { createVfsDescriptorControl } from "./descriptor-control.js"
 import { resolveCooperativePath } from "./cooperative.js"
 import { bindSocketAt, connectSocketAt, unlinkSocketAt } from "./socket-paths.js"
 import { evictQueued, parentQueued, restoreMap, type ForkFrame } from "./fork-frames.js"
+import { DirectoryReader } from "./directory-reader.js"
 import { LookupCaches } from "./lookup-caches.js"
 import {
   encodeProbePayload,
-  encodeWasiDirents,
   pathStatToFileStat,
   posixToWasiErrno,
   vfsEntriesToWasi,
-  type WasiDirent,
 } from "./errno-map.js"
 import { CachedStatKind, type CachedStatAt, type HandleRecord } from "./handle-records.js"
 import { NodeKinds } from "../../core/node-kinds.js"
@@ -96,8 +93,6 @@ interface FreedSlot extends SlotClose {
 
 const MAX_TRANSIENT_HANDLES = 256
 const CWD_HANDLE: FileHandle = -1
-const DOT = new Uint8Array([46])
-const DOT_DOT = new Uint8Array([46, 46])
 
 export interface VfsWasiFileSystemOptions {
   readonly machineId?: string
@@ -135,8 +130,8 @@ export class VfsWasiFileSystem implements FileSystem {
   // lookups must not answer for whatever directory reuses its number.
   private readonly incarnations = new Map<number, number>()
   private nextIncarnation = 1
-  private readonly dirCursors = new Map<number, DirCursor>()
   private readonly lookups: LookupCaches
+  private readonly directories: DirectoryReader
   /** Where this lane publishes its synthetic files' shared cursors (`publishCursors`). */
   private cursorPublisher: CursorPublisher | undefined
 
@@ -147,6 +142,7 @@ export class VfsWasiFileSystem implements FileSystem {
     this.machineId =
       options.machineId === undefined ? undefined : validateMachineId(options.machineId)
     this.lookups = new LookupCaches(client)
+    this.directories = new DirectoryReader(client, this.lookups)
     const lookupOpenFd = (handle: FileHandle): number | null => {
       const rec = this.handles.get(handle)
       return rec?.kind === "open" ? rec.fd : null
@@ -482,6 +478,24 @@ export class VfsWasiFileSystem implements FileSystem {
       grant,
     })
     return this.registerOpen(fd, rec.nodeKind, 1, undefined, description)
+  }
+
+  openFifo(handle: FileHandle, intent: RetainIntent, control?: LockWaitControl): number {
+    const rec = this.handles.get(handle)
+    if (rec?.kind !== "transient") throw new FilesystemError(8, "Invalid file handle")
+    this.handles.delete(handle)
+    // Exactly the access asked for: a read-write probe would open every FIFO end `O_RDWR`.
+    const { fd } = this.openRelativeFd(rec.dirFd, rec.relPath, {
+      access: intent.access ?? OpenAccess.READ,
+      noFollow: !rec.follow,
+      rooted: rec.rooted,
+      nonblock: intent.nonblock === true,
+      // The kernel asks write permission for O_TRUNC, as Linux does, and never empties a FIFO.
+      truncate: intent.truncate === true,
+      grant: intent.grant,
+      ...(control ? { control } : {}),
+    })
+    return fd
   }
 
   reopen(handle: FileHandle, intent?: RetainIntent): FileHandle {
@@ -1031,24 +1045,20 @@ export class VfsWasiFileSystem implements FileSystem {
   readdir(handle: FileHandle): DirectoryEntry[] {
     const fd = this.requireOpenFd(handle)
     if (fd === null) throw new FilesystemError(8, "Invalid directory handle")
-    return vfsEntriesToWasi(this.collectAllEntries(fd), decodePathBytes)
+    return vfsEntriesToWasi(
+      this.directories.entries(fd, this.incarnations.get(fd)),
+      decodePathBytes,
+    )
   }
 
-  /** Only as many entries as `byteLength` can hold are fetched. Cookies past `..` name the entry
-   * they follow, so deleting or adding an earlier entry mid-scan neither skips nor repeats one. */
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array {
     const fd = this.requireOpenFd(handle)
     if (fd === null) throw new FilesystemError(8, "Invalid directory handle")
-    if (byteLength <= 0) return new Uint8Array(0)
-    const records: WasiDirent[] = []
-    let room = byteLength
-    if (cookie < 2n) {
-      const selfIno = BigInt(this.stat(handle).ino)
-      if (cookie < 1n) room -= pushDirent(records, 1n, selfIno, DOT)
-      if (room > 0) room -= pushDirent(records, 2n, this.parentIno(fd, selfIno), DOT_DOT)
-    }
-    if (room > 0) this.appendDirents(fd, cookie, room, records)
-    return encodeWasiDirents(records, byteLength)
+    const scope = this.incarnations.get(fd) ?? 0
+    return this.directories.page(fd, scope, cookie, byteLength, () => {
+      const self = BigInt(this.stat(handle).ino)
+      return { self, parent: this.parentIno(fd, self) }
+    })
   }
 
   /** `..` is the real parent; `/` is its own parent. */
@@ -1056,29 +1066,6 @@ export class VfsWasiFileSystem implements FileSystem {
     const res = this.statAtCached(fd, "..", false, true)
     if (typeof res === "number" || res.kind !== CachedStatKind.STAT) return selfIno
     return res.stat.ino
-  }
-
-  /** Entries after `cookie`, fetched in pages just large enough to fill `room` bytes. */
-  private appendDirents(fd: number, cookie: bigint, room: number, records: WasiDirent[]): void {
-    const cursor = this.dirCursor(fd)
-    let after = cookie < 3n ? undefined : cursor.names.get(cookie)
-    if (cookie >= 3n && after === undefined) throw new FilesystemError(28, "Unknown dir cookie")
-    for (;;) {
-      // Every record takes at least 25 bytes, so this many entries fill the room.
-      const page = this.readDirPageRaw(fd, after, Math.min(256, Math.ceil(room / 25) + 1))
-      room = takeDirents(cursor, page.entries, room, records)
-      if (room <= 0 || !page.hasMore || page.entries.length === 0) return
-      after = page.entries[page.entries.length - 1]!.name
-    }
-  }
-
-  private dirCursor(fd: number): DirCursor {
-    const scope = this.incarnations.get(fd) ?? 0
-    let cursor = this.dirCursors.get(scope)
-    if (cursor) return cursor
-    cursor = { names: new Map(), cookies: new Map(), next: 3n }
-    if (scope !== 0) this.dirCursors.set(scope, cursor)
-    return cursor
   }
 
   create(
@@ -1500,6 +1487,7 @@ export class VfsWasiFileSystem implements FileSystem {
       BigInt(0o600),
       0n,
       grantOpenPayload(grant, encodePathBytes(relPath)),
+      options.control,
     )
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno))
     const fd = this.adoptFd(Number(reply.res))
@@ -1580,7 +1568,7 @@ export class VfsWasiFileSystem implements FileSystem {
 
   private dropScope(scope: number): void {
     this.lookups.dropScope(scope)
-    this.dirCursors.delete(scope)
+    this.directories.forget(scope)
   }
 
   /**
@@ -1590,7 +1578,7 @@ export class VfsWasiFileSystem implements FileSystem {
   private closeHeldKernelFd(fd: number, incarnation: number, release: () => void): void {
     this.dropIncarnationCaches(fd)
     try {
-      if (closeHeldSlot(this.client, fd, incarnation)) release()
+      closeHeldSlot(this.client, fd, incarnation, release)
     } catch {
       // Best effort, as closeKernelFd: a slot already gone had its ring released by the kernel.
     }
@@ -1640,41 +1628,5 @@ export class VfsWasiFileSystem implements FileSystem {
     const entry: CachedStatAt = { kind: CachedStatKind.STAT, stat }
     if (cacheable) this.lookups.putStat(scope, key, entry, reply.replyEpoch)
     return entry
-  }
-
-  private collectAllEntries(fd: number): VfsDirectoryEntry[] {
-    const epoch = this.lookups.sync()
-    const scope = this.incarnations.get(fd)
-    const hit = this.lookups.readdirHit(scope, epoch)
-    if (hit) return hit
-    const out: VfsDirectoryEntry[] = []
-    let afterName: Uint8Array | undefined
-    for (;;) {
-      const page = this.readDirPageRaw(fd, afterName, 256)
-      for (const entry of page.entries) out.push(entry)
-      if (!page.hasMore || page.entries.length === 0) break
-      afterName = page.entries[page.entries.length - 1]!.name
-    }
-    this.lookups.keepReaddir(scope, out, epoch)
-    return out
-  }
-
-  private readDirPageRaw(
-    fd: number,
-    afterName: Uint8Array | undefined,
-    limit: number,
-  ): { readonly entries: readonly VfsDirectoryEntry[]; readonly hasMore: boolean } {
-    const payload = afterName ?? new Uint8Array(0)
-    const reply = this.client.invokeSync(
-      VfsOpcode.READDIR_FD,
-      0,
-      BigInt(fd),
-      BigInt(limit),
-      BigInt(payload.byteLength),
-      payload,
-    )
-    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno))
-    const hasMore = (reply.res & (1n << 32n)) !== 0n
-    return { entries: decodeDirectoryEntries(reply.payload), hasMore }
   }
 }

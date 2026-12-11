@@ -23,12 +23,8 @@ import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js"
 import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js"
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js"
-import {
-  PipeController,
-  PipePublicationRegistry,
-  pipeSharedHandle,
-  type PipeSharedHandle,
-} from "../proc/pipes.js"
+import { PipeController, PipePublicationRegistry, type PipeSharedHandle } from "../proc/pipes.js"
+import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessTable } from "../proc/table.js"
 import type { ChildExitEvent, ProcessContext } from "../proc/types.js"
@@ -66,6 +62,7 @@ import {
 import { createTestVfsIdentity } from "./vfs-test-fs.js"
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js"
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js"
+import { PROCESS_WORDS } from "../proc/directory/admission.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 /** A command image's host spawn: the page publishes on the image's own lane. */
@@ -477,7 +474,6 @@ test("a launch payload that races the fault notice never launches its child", as
   }
 })
 
-const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS
 
 function processRow(directory: SharedArrayBuffer, slot: number): BigInt64Array {

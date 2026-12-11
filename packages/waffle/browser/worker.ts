@@ -1,5 +1,6 @@
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
+import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
 export { preview1Executor } from "./worker/preview1.js"
 
 import {
@@ -92,6 +93,8 @@ import {
 import { defaultSignalTerminates, SignalClaim, stopsByDefault } from "../proc/signals.js"
 import {
   VfsRuntimeClient as FilesystemClient,
+  type RelayedEndpointsLoader,
+  type RelayedSyntheticFilesLoader,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js"
@@ -360,13 +363,22 @@ function closeOptionalPort(port: MessagePort | undefined): void {
   if (port) closePort(port)
 }
 
+/** What a bootstrap loads, replaceable where it runs in-process. */
+export interface WorkerBootstrapLoads {
+  /** The pipe-end relay's chunk; the production import by default. */
+  readonly loadRelay?: RelayedEndpointsLoader
+  /** The synthetic-file relay's chunk, which a process Worker never loads by default. */
+  readonly loadSyntheticRelay?: RelayedSyntheticFilesLoader
+}
+
 /** Instantiate one process using explicit capabilities; never creates a page runtime. */
 export function bootstrap<R extends RuntimeWorkerRequest>(
   req: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
   host: RuntimeWorkerHost = globalThis as unknown as RuntimeWorkerHost,
+  loads: WorkerBootstrapLoads = {},
 ): Promise<void> {
-  return bootstrapWorker(req, executor, host)
+  return bootstrapWorker(req, executor, host, undefined, loads)
 }
 
 export async function bootstrapPreview1(request: RuntimeWorkerRequest): Promise<void> {
@@ -403,6 +415,7 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
   host: RuntimeWorkerHost,
   operations?: GuestOperationBinding,
+  loads: WorkerBootstrapLoads = {},
 ): Promise<void> {
   // A Worker the broker already retired is being terminated: it must not report or enter.
   if (!claimBootstrap(req.runtimeProcess)) return
@@ -413,7 +426,7 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   )
   const restoreAllocator = installSharedControlAllocator(allocateShared)
   try {
-    await bootstrapAllocated(req, executor, host, hooks, allocateShared, operations)
+    await bootstrapAllocated(req, executor, host, hooks, allocateShared, operations, loads)
   } finally {
     restoreAllocator()
   }
@@ -424,7 +437,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   host: RuntimeWorkerHost,
   { postToHost, addListener, removeListener }: ReturnType<typeof captureWorkerHost>,
   allocateShared: (length: number) => SharedArrayBuffer,
-  operations?: GuestOperationBinding,
+  operations: GuestOperationBinding | undefined,
+  loads: WorkerBootstrapLoads,
 ): Promise<void> {
   postToHost({ type: WorkerMessageType.PHASE, name: "worker-start", duration: 0 })
   const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost)
@@ -433,7 +447,14 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined
   // Every image this front-end starts is its process's main image, which claims catchable signals.
   const signalClaim = SignalClaim.MAIN
-  const fs = new FilesystemClient(req.filesystem, threadPark)
+  const fs = new FilesystemClient(req.filesystem, threadPark, {
+    loadRelay: loads.loadRelay,
+    loadSyntheticRelay: loads.loadSyntheticRelay,
+  })
+  // Every process may adopt a relayed slot (a FIFO end, another lane's pipe end), so the relay loads
+  // beside the rest of bootstrap and installs before the first adoption.
+  const relayedEndpoints = fs.relayedEndpoints()
+  relayedEndpoints.catch(() => {})
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
     fs,
@@ -1202,6 +1223,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalDispatcher,
       raiseSigpipe,
     })
+    ;(await relayedEndpoints)(
+      wasi.descriptors,
+      relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
+    )
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
       netImports,

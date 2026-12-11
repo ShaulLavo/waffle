@@ -11,6 +11,7 @@ import {
   RuntimeWorkerSignal,
   type RuntimeWorkerMessage,
   type RuntimeWorkerRequest,
+  type WorkerBootstrapLoads,
   type WorkerExecutor,
 } from "../browser/worker.js"
 import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js"
@@ -208,6 +209,7 @@ async function fixture(
     module?: WebAssembly.Module
     interruptible?: boolean
     env?: Record<string, string>
+    loads?: WorkerBootstrapLoads
   } = {},
 ) {
   const connection = createFilesystemConnection()
@@ -250,6 +252,7 @@ async function fixture(
           if (message.type === "exit" || message.type === "error") order.push("acknowledgement")
         },
       },
+      options.loads,
     )
     return { messages, order }
   } finally {
@@ -609,6 +612,68 @@ test("generic startup failure reports 126 and never enters its injected executor
     result.messages.filter((message) => message.type === "exit" || message.type === "error"),
   ).toMatchObject([{ type: "error", code: 126, message: expect.stringContaining("_start") }])
   expect(result.order).toEqual(["descriptor release", "filesystem release", "acknowledgement"])
+})
+
+test("a process whose endpoint relay fails to load reports why and runs no guest code", async () => {
+  let ran = false
+  const result = await fixture(
+    {
+      run() {
+        ran = true
+        return 0
+      },
+    },
+    { loads: { loadRelay: () => Promise.reject(new Error("chunk load failed")) } },
+  )
+  expect(ran).toBe(false)
+  expect(
+    result.messages.filter((message) => message.type === "exit" || message.type === "error"),
+  ).toMatchObject([
+    { type: "error", message: expect.stringContaining("endpoint relay failed to load") },
+  ])
+  expect(result.order).toEqual(["descriptor release", "filesystem release", "acknowledgement"])
+})
+
+test("a default process Worker installs the pipe relay and never loads the synthetic-file relay", async () => {
+  const loaded: string[] = []
+  const result = await fixture(
+    { run: () => 0 },
+    {
+      loads: {
+        loadRelay: () => {
+          loaded.push("pipe")
+          return import("../vfs/wasi/relayed-endpoints.js")
+        },
+        loadSyntheticRelay: () => {
+          loaded.push("synthetic")
+          return import("../vfs/wasi/relayed-synthetic-files.js")
+        },
+      },
+    },
+  )
+  expect(loaded).toEqual(["pipe"])
+  expect(
+    result.messages.filter((message) => message.type === "exit" || message.type === "error"),
+  ).toMatchObject([{ type: "exit", code: 0 }])
+})
+
+test("a synthetic-file relay that fails to load reports the endpoint relay load error", async () => {
+  const connection = createFilesystemConnection()
+  const fs = new FilesystemClient(connection.client, undefined, {
+    loadSyntheticRelay: () => Promise.reject(new Error("chunk load failed")),
+  })
+  try {
+    const failure = fs.relayedSyntheticFiles()
+    await expect(failure).rejects.toThrow("The endpoint relay failed to load")
+    await expect(failure).rejects.toMatchObject({
+      name: "EndpointRelayLoadError",
+      cause: { message: "chunk load failed" },
+    })
+  } finally {
+    fs.dispose()
+    connection.client.port.close()
+    connection.server.port.close()
+  }
 })
 
 test("revoked filesystem before original bootstrap preopen aborts instantiation and acknowledges cleanup once", async () => {
