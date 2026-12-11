@@ -29,6 +29,7 @@ import { validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
 import {
   assertPreparedRevisions,
+  preparedImportsOf,
   preparedReceiptOf,
   preparedReference,
   wafflifyCacheIdentity,
@@ -79,6 +80,16 @@ test("staging prepares the stripped program and publishes its receipt module", s
     assert.notDeepEqual(receipt.output, strip.output, "instrumentation changes the bytes")
     assert.deepEqual(preparedReceiptOf(receipt), step.receipt)
     validateProgramDerivation(receipt, bytes, undefined, undefined, wafflifyPreparation)
+    // Exactly the imports tests that pin a staged program's imports add to the program's own.
+    const runtimeProc = (path: string) =>
+      WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(path)))
+        .filter((entry) => entry.module === WasmImportModule.RuntimeProc)
+        .map((entry) => entry.name)
+    const own = runtimeProc(resolve(directory, "input.wasm"))
+    assert.deepEqual(
+      runtimeProc(output).filter((name) => !own.includes(name)),
+      preparedImportsOf(receipt),
+    )
     assert.deepEqual(
       readdirSync(dirname(output)).toSorted(),
       stagedProgramFiles("program", { prepare: wafflifyPreparation }).toSorted(),

@@ -12,6 +12,7 @@ import {
   startupInventoryRouteId,
 } from "../scripts/build-tar.ts"
 import { waffleLibcProfileImports } from "../../../tools/program-build-tools.ts"
+import { preparedImportsOf } from "../../../tools/program-wafflify.ts"
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts"
 import {
   createReceiptedWasiRecipe,
@@ -192,8 +193,10 @@ test(
       .map((entry) => entry.name)
     assert.deepEqual(
       runtimeProcImports.toSorted(),
-      ["claim_signal", "cwd", "signal", "signal_mask"],
-      "tar must import only the shared waffle-command-cwd.o startup and libc signal/abort paths from runtime_proc",
+      ["claim_signal", "cwd", "signal", "signal_mask"]
+        .concat(preparedImportsOf(derivation))
+        .toSorted(),
+      "tar must import only the shared waffle-command-cwd.o startup, libc signal/abort paths and the interrupt instrumentation from runtime_proc",
     )
     const runtimeFsImports = imports
       .filter((entry) => entry.module === "runtime_fs")

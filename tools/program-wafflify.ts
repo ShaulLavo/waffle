@@ -165,10 +165,23 @@ function validateWafflifyProcess(
   return definitionLayout(receipt)
 }
 
-/** The interrupt imports the instrumentation adds: the fatal hook always, and the supervised
- * wait pair exactly when the profile is supervised. */
-function assertInstrumentation(bytes: Uint8Array, profile: InterruptRewriteProfile): void {
+/** The `runtime_proc` imports `wafflify process` adds for a profile: the fatal checkpoint always,
+ * and the wait pair exactly when the profile is supervised. Tests that pin a staged program's
+ * exact imports add these to what the program itself imports. */
+export function preparedInstrumentationImports(profile: InterruptRewriteProfile): string[] {
   const { format, profiles } = preparingRuntime()
+  const waits: string[] =
+    profile === profiles.InterruptProfile.Supervised ? Object.values(format.WasmWaitImport) : []
+  return [format.WASM_FATAL_IMPORT].concat(waits)
+}
+
+/** The instrumentation imports of the program a prepared derivation records. */
+export function preparedImportsOf(derivation: unknown): string[] {
+  return preparedInstrumentationImports(preparedReceiptOf(derivation).profile)
+}
+
+function assertInstrumentation(bytes: Uint8Array, profile: InterruptRewriteProfile): void {
+  const { format } = preparingRuntime()
   const imported = new Set(
     wasmFunctionImports(bytes, format)
       .filter((entry) => entry.module === format.WasmImportModule.RuntimeProc)
@@ -178,11 +191,11 @@ function assertInstrumentation(bytes: Uint8Array, profile: InterruptRewriteProfi
     imported.has(format.WASM_FATAL_IMPORT),
     "Prepared program lacks the interrupt instrumentation imports",
   )
-  const supervised = profile === profiles.InterruptProfile.Supervised
+  const expected = preparedInstrumentationImports(profile)
   for (const name of Object.values(format.WasmWaitImport))
     assert.equal(
       imported.has(name),
-      supervised,
+      expected.includes(name),
       `Prepared program's ${name} import does not match its ${profile} profile`,
     )
 }
