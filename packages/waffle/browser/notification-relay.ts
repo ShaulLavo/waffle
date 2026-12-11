@@ -5,13 +5,13 @@ import {
   NotificationFence,
   NotificationRelayType,
 } from "./notification-layout.js";
-import { createModuleWorker, type WorkerSource } from "./worker/source.js";
+import {
+  createModuleWorker,
+  ServiceWorker,
+  serviceWorkerSource,
+  type WorkerSource,
+} from "./worker/source.js";
 
-const defaultNotificationWorker = () =>
-  new Worker(new URL("./notification-worker.ts", import.meta.url), {
-    type: "module",
-    name: "waffle-notify",
-  });
 export interface NotificationConnection {
   readonly port: MessagePort;
   /** Sequence, external lifetime fence, then the id of the guest's active park (0: none). */
@@ -140,9 +140,8 @@ function relayFor(source: WorkerSource): SharedRelay {
 }
 
 /** Page-owned. No guest closure is needed to fence or stop forwarding to the guest. */
-export function createNotificationBridge(
-  worker: WorkerSource = defaultNotificationWorker,
-): NotificationBridge {
+export function createNotificationBridge(source?: WorkerSource): NotificationBridge {
+  const worker = serviceWorkerSource(ServiceWorker.Notification, source);
   const channel = new MessageChannelConstructor();
   let state: Int32Array;
   let relay: SharedRelay;
