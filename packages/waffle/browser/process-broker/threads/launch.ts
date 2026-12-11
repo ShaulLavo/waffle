@@ -4,6 +4,7 @@ import { GroupPlan, type RuntimeReservations } from "../../../memory/reservation
 import type { ThreadLaunchPayload } from "../../../proc/owner/thread-spawns.ts"
 import type { GuestOperationBinding } from "../../operations/protocol.js"
 import type { WorkerProcessMessage } from "../../../proc/worker-client.js"
+import { WORKER_PROCESS_MESSAGE } from "../../../proc/owner/worker-transport.js"
 import type { WorkerPipeBroker } from "../../../proc/worker-pipes.js"
 import type { RuntimeHostIdentity } from "../../process-context.js"
 import { processStartRecord } from "../../process-start.js"
@@ -256,7 +257,7 @@ function threadMessage(
     case WorkerMessageType.OBSERVATION_ERROR:
       host.images.report(new Error(data.message))
       return
-    case "runtime-proc":
+    case WORKER_PROCESS_MESSAGE:
       host.processMessage(main, data)
       return
     case WorkerMessageType.EXIT:

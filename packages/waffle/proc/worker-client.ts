@@ -199,6 +199,7 @@ import {
   type WorkerProcessOwner,
   type WorkerProcessTransport,
   type WorkerSpawnDescription,
+  WORKER_PROCESS_MESSAGE,
 } from "./owner/worker-transport.js"
 import { ProcOperation } from "./owner/proc-operation.js"
 export {
@@ -365,7 +366,7 @@ export class WorkerProcessClient {
         throw new ProcessError(ProcessErrno.NOTSUP, "an exec transfer is already pending")
       published = true
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.EXEC,
         transport: staged,
         request: {
@@ -439,7 +440,7 @@ export class WorkerProcessClient {
     }
     try {
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.EXEC_ACCESS,
         transport: this.options.transport,
         path,
@@ -712,7 +713,7 @@ export class WorkerProcessClient {
       () => this.getpgid(parentPid, 0),
       () => {
         this.options.postMessage({
-          type: "runtime-proc",
+          type: WORKER_PROCESS_MESSAGE,
           operation: ProcOperation.REAP_PROCESS,
           transport: this.options.transport,
         })
@@ -731,7 +732,7 @@ export class WorkerProcessClient {
         pid,
       })
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.REAP_PROCESS,
         transport: this.options.transport,
       })
@@ -791,7 +792,7 @@ export class WorkerProcessClient {
     if (!this.jobIsEmpty(group)) return null
     const result = collectDirectoryJob(this.options.transport.directory, group.slot, job)
     this.options.postMessage({
-      type: "runtime-proc",
+      type: WORKER_PROCESS_MESSAGE,
       operation: ProcOperation.REAP_JOB,
       transport: this.options.transport,
       job,
@@ -1111,7 +1112,7 @@ export class WorkerProcessClient {
       this.options.revokeProcess?.(target.pid, this.options.transport)
     wakeWorkerProcess(this.options.transport)
     this.options.postMessage({
-      type: "runtime-proc",
+      type: WORKER_PROCESS_MESSAGE,
       operation: ProcOperation.SIGNAL,
       transport: this.options.transport,
       targets: [target.pid],
@@ -1308,7 +1309,12 @@ export class WorkerProcessClient {
     const { pid, transport, notify } = this.completion
     wakeWorkerProcess(transport)
     settleDirectoryJobLifetimes(transport.directory)
-    notify({ type: "runtime-proc", operation: ProcOperation.EXIT, transport, targets: [pid] })
+    notify({
+      type: WORKER_PROCESS_MESSAGE,
+      operation: ProcOperation.EXIT,
+      transport,
+      targets: [pid],
+    })
   }
   /**
    * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and

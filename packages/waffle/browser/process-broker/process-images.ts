@@ -61,6 +61,7 @@ import {
   isCollectedProcess,
 } from "../../proc/directory.js"
 import { controlCas, controlLoad } from "../../proc/control.js"
+import { WORKER_PROCESS_MESSAGE } from "../../proc/owner/worker-transport.js"
 import {
   claimArbiterExecing,
   MAIN_THREAD_ID,
@@ -1167,7 +1168,7 @@ export class ProcessImages {
       this.owners.terminalOutputs.service(child.identity.rootPid)
       return
     }
-    const filesystemRevoked = data.type === "runtime-proc" && isRevoked(filesystem)
+    const filesystemRevoked = data.type === WORKER_PROCESS_MESSAGE && isRevoked(filesystem)
     let selected: ReturnType<typeof readOutcome>,
       entered = false
     try {
@@ -1175,10 +1176,10 @@ export class ProcessImages {
       if (data.type === WorkerMessageType.ERROR) entered = startStatus(context.outcome) === 0
     } catch (error) {
       if (!isCollectedProcess(error)) throw error
-      if (data.type !== "runtime-proc") return
+      if (data.type !== WORKER_PROCESS_MESSAGE) return
       selected = null
     }
-    if (data.type === "runtime-proc") {
+    if (data.type === WORKER_PROCESS_MESSAGE) {
       this.childProcessMessage(child, data, options, selected, filesystemRevoked)
       return
     }
