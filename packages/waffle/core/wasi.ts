@@ -79,6 +79,7 @@ import { DeviceEndpoint } from "./slot-kind.js"
 import { SyntheticName } from "./synthetic-names.js"
 import {
   createNullDevice,
+  nullDeviceStat,
   readVirtualFileBytes,
   seekVirtualFile,
   tellVirtualFile,
@@ -845,7 +846,7 @@ export class Wasi {
       node = resource.stat?.() ?? null
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
-      streamRdev = DeviceNumber.NULL
+      node = nullDeviceStat()
     } else if (
       resource.kind === NodeKinds.PIPE &&
       resource.fifo &&
@@ -892,6 +893,12 @@ export class Wasi {
       if (missed !== undefined && "source" in missed && follow) {
         const source = this.state.descriptors.get(missed.source)
         return source ? this.fdFilestat(source.resource, buf, record) : ENOENT
+      }
+      // `/dev/null` with no filesystem entry stats as an opened `/dev/null` does.
+      if (missed !== undefined && "device" in missed) {
+        const device = nullDeviceStat()
+        encode(this.filestatWriter(), buf, device, statFiletype(device))
+        return SUCCESS
       }
       if (missed === undefined || !("syntheticFile" in missed)) return ENOENT
       return this.syntheticFilestat(missed.syntheticFile, buf, record)
@@ -1168,12 +1175,14 @@ export class Wasi {
           return typeof requestedTimes(atim, mtim, flags) === "number" ? EINVAL : SUCCESS
         },
       ),
+      // Linux's order (docs/host-abi.md): a negative offset is EINVAL before the descriptor's
+      // kind decides. Past the largest file offset a read finds the end and a write is EFBIG.
       fd_pread: this.descriptorCall(
         RIGHT_FD_READ | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nreadPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-            if (offset < 0n) return EINVAL
             return wasiWriteResult(
               this.state,
               readVirtualFileBytes(
@@ -1185,7 +1194,7 @@ export class Wasi {
             )
           }
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return wasiWriteResult(this.state, 0, nreadPtr)
           return this.runInterruptibleIo(
             () => this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
             nreadPtr,
@@ -1195,10 +1204,11 @@ export class Wasi {
       fd_pwrite: this.descriptorCall(
         RIGHT_FD_WRITE | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nwrittenPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return EFBIG
           return this.runInterruptibleIo(
             () => this.writeOut(resource, iovs, count, Number(offset)),
             nwrittenPtr,

@@ -35,6 +35,12 @@ import { WatchBatchKind } from "../../core/watch-batch-kind.js"
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "fifo" | "symlink"
+  /**
+   * The filesystem holding the node: each mount, such as the root store, `/tmp`, `/proc` or
+   * `/dev`, has its own. Two paths name one node only when both `dev` and `ino` match.
+   */
+  readonly dev: number
+  /** The node's number within its filesystem. */
   readonly ino: number
   readonly nlink: number
   readonly size: number
@@ -122,6 +128,7 @@ function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
 function toPublicPathStat(st: VfsPathStat): PathStat {
   return {
     kind: mapKind(st.kind),
+    dev: Number(st.dev),
     ino: Number(st.ino),
     nlink: Number(st.nlink),
     size: Number(st.size),
