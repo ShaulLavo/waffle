@@ -123,6 +123,13 @@ export interface ConnectionSink {
   error(message: string): void
 }
 
+/** A connection sink the helper delivers guest bytes to; it owns any receipt `data` returns. */
+interface DeliverySink {
+  data(bytes: Uint8Array): void
+  end(): void
+  error(message: string): void
+}
+
 /** External network policy. Honor manual redirects and return already-decoded Fetch bodies. */
 export type NetFetch = (url: string, options: RequestInit) => Promise<Response>
 export type {
@@ -173,7 +180,7 @@ export class NetHelper {
   private lookups = new Map<number, AbortController>()
   private listeners = new Map<number, PeerAddr>()
   private sharedListeners = new Set<number>()
-  private connections = new Map<number, ConnectionSink>()
+  private connections = new Map<number, DeliverySink>()
   private nextConn = CONN_BASE
   private disposed = false
   private sockets = new Map<number, LoopbackSocket>()
@@ -497,7 +504,17 @@ export class NetHelper {
     if (!address) return null
     const local = { ...address, port }
     const conn = this.nextConn++
-    this.connections.set(conn, sink)
+    const owner = sink
+    this.connections.set(conn, {
+      data: (bytes) => {
+        const receipt = owner.data(bytes)
+        // The ring consumes guest bytes as they arrive. A failed receipt ends the connection, as a
+        // namespace socket's does.
+        if (receipt) void receipt.then(undefined, (error: unknown) => fail(error))
+      },
+      end: () => owner.end(),
+      error: (message) => owner.error(message),
+    })
     this.pending.get(listener)?.add(conn)
     const announce: NewConn = {
       conn,
@@ -511,6 +528,15 @@ export class NetHelper {
       if (!this.connections.delete(conn)) return
       sending = sending.then(() => this.ring.write(conn, Kind.End))
     }
+    const cancel = () => {
+      cancelled = true
+      close()
+    }
+    const fail = (error: unknown) => {
+      if (!this.connections.has(conn)) return
+      cancel()
+      owner.error(String(error))
+    }
     return {
       write: (bytes) => {
         if (!this.connections.has(conn)) return
@@ -519,10 +545,7 @@ export class NetHelper {
       },
       // A close sends what was written first; a cancel goes straight to the end.
       close,
-      cancel: () => {
-        cancelled = true
-        close()
-      },
+      cancel,
     }
   }
 
@@ -556,7 +579,12 @@ export class NetHelper {
     const id = this.nextConn++
     socket = connected.socket
     this.sockets.set(id, socket)
-    this.connections.set(id, sink)
+    // The guest reaches a namespace connection through its socket, never as ring data.
+    this.connections.set(id, {
+      data: () => {},
+      end: () => sink.end(),
+      error: (message) => sink.error(message),
+    })
     const ownedSocket = socket
     let live = true
     let sending = Promise.resolve()
@@ -1322,7 +1350,7 @@ function inspectLookupError(error: unknown): NetError {
   const hostname = "hostname" in error ? error.hostname : undefined
   return {
     name: typeof name === "string" ? name : "Error",
-    message: typeof message === "string" ? message : String(error),
+    message: typeof message === "string" ? message : "Lookup failed",
     code: typeof code === "string" ? code : undefined,
     syscall: typeof syscall === "string" ? syscall : undefined,
     hostname: typeof hostname === "string" ? hostname : undefined,

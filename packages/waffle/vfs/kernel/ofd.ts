@@ -1622,7 +1622,8 @@ export class ProcessFdTable {
         throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached")
       }
     }
-    entries.forEach((entry, index) => {
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!
       entry.ofd.retain()
       entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef, child.onLastFdClosed)
       const fd = targets ? targets[index]! : entry.fd
@@ -1639,7 +1640,7 @@ export class ProcessFdTable {
       child.entries.set(fd, cloned)
       entry.ofd.bindSlotTable(child)
       child.syncSlot(cloned)
-    })
+    }
     return child
   }
 

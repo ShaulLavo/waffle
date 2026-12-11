@@ -676,7 +676,11 @@ export class ProcessRetirement {
     const processQuiesce = this.processQuiescence.get(record.pid)
     this.processQuiescence.delete(record.pid)
     const pending: Promise<void>[] = []
-    this.collectHostQuiescence(record.pid, Boolean(processQuiesce || owned), pending)
+    this.collectHostQuiescence(
+      record.pid,
+      processQuiesce !== undefined || owned !== undefined,
+      pending,
+    )
     if (processQuiesce) pending.push(processQuiesce)
     if (owned) pending.push(owned)
     if (pending.length === 0) return undefined

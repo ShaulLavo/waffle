@@ -106,7 +106,7 @@ function runGroupRpcAndFutex(
 
   try {
     if (req.step === "grow-rpc") {
-      const prev = member.imports.group_grow!(1)
+      const prev = member.imports.group_grow(1)
       postMessage({
         event: "done",
         result: prev,
@@ -117,7 +117,7 @@ function runGroupRpcAndFutex(
       return
     }
     const addr = req.addr ?? 64
-    const status = member.imports.futex_wait32!(addr, 0, -1n)
+    const status = member.imports.futex_wait32(addr, 0, -1n)
     postMessage({
       event: "done",
       result: status,

@@ -549,7 +549,7 @@ class Command {
       if (this.runtime.disposed) return this.disposed()
       await this.rejectIfFaulted(owner)
       if (this.stopped.aborted || this.ioFailure) this.stopInput()
-      if (!exit) exit = this.leaderExit(leader)
+      exit ??= this.leaderExit(leader)
       if (owner.checkCommandJobCleanup(root, leader.job, exit !== null, this.jobStopped)) {
         if (exit) return exit
         throw new Error("Command leader retired without an outcome")

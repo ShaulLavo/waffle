@@ -566,7 +566,7 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
     const mem = new Int32Array(run.launched.request.memory.buffer)
     let woken = 0
     await waitUntil(() => {
-      woken = waker.imports.futex_wake!(64, 1)
+      woken = waker.imports.futex_wake(64, 1)
       return woken > 0
     })
     expect(woken).toBe(1)
