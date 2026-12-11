@@ -5,7 +5,7 @@
   "description": "WASI ripgrep for Waffle runtimes.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/ripgrep"
   },
   "files": [
