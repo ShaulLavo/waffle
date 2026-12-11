@@ -14,6 +14,8 @@ import {
   STAMP_WITNESS,
   PROCESS_JOB_STOP,
   PROCESS_ARBITER,
+  PROCESS_RUN_STATE,
+  PROCESS_CONTEXT,
   PROCESS_JOB_STOP_ACK,
   PROCESS_SIGCHLD_FLAGS,
   PROCESS_SIGCHLD_INFO,
@@ -32,6 +34,7 @@ import {
   directoryRow as row,
   wakeDirectory,
   type DirectoryStampUnit,
+  ProcessKindWord,
 } from "./admission.js"
 import { OutcomeCell, readOutcome } from "../outcome.js"
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts"
@@ -258,8 +261,8 @@ export function directoryJob(directory: SharedArrayBuffer, slot: number, expecte
 }
 
 function directoryProcessKind(kind: number): ProcessKind {
-  if (kind === 1) return "thread"
-  if (kind === 0) return "process"
+  if (kind === ProcessKindWord.THREAD) return "thread"
+  if (kind === ProcessKindWord.LEADER) return "process"
   return checkedProcessKind(kind)
 }
 
@@ -299,6 +302,14 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     /** Set to 1 by proc/owner/ on exec-commit; cleared on row publication/reuse. */
     get execCommitted() {
       return liveCells(raw, pid, PROCESS_EXEC_COMMITTED)
+    },
+    /** The logical process's `RunState`; only `publishRunState` writes it, on the anchor row. */
+    get runState() {
+      return liveCells(raw, pid, PROCESS_RUN_STATE)
+    },
+    /** The filesystem context key of the image on this row; 0 names none. */
+    get context() {
+      return liveCells(raw, pid, PROCESS_CONTEXT)
     },
     /** Owner-owned SIGCHLD flags (`SA_NOCLDSTOP | SA_NOCLDWAIT`); zeroed on exec and reuse. */
     get sigchldFlags() {

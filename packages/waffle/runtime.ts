@@ -612,6 +612,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             filesystem.publishImage(identity, argv, exePath),
           initProcessCwd: (identity, cwd, image) => filesystem.initProcessCwd(identity, cwd, image),
           setTtyTable: (pid, buffer) => filesystem.setTtyTable(pid, buffer),
+          setProcessDirectory: (root, directory) => filesystem.setProcessDirectory(root, directory),
           attachSpawned: (template, child, park) => filesystem.attachSpawned(template, child, park),
           exitSpawned: (pid, retiresChildContextKey) =>
             filesystem.exitSpawned(pid, retiresChildContextKey),

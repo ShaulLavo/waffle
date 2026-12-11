@@ -127,6 +127,12 @@ export interface ProcessFilesystem {
      */
     image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>
+  /**
+   * Map process root `root`'s directory read-only for `/proc`, or drop it with `null`. A drop
+   * resolves once the kernel no longer maps the buffer: it acknowledged the drop, or its exit is
+   * proven. A kernel lost without that proof never resolves it, so the directory stays charged.
+   */
+  setProcessDirectory?(root: number, directory: SharedArrayBuffer | null): Promise<void>
   /** Bind or clear the shared `TtyTable` for an adopted root's `/dev/pts/N` lookups. */
   setTtyTable?(pid: number, buffer: SharedArrayBuffer | null): void
   /**

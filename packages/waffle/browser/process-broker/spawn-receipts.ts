@@ -804,10 +804,7 @@ export class SpawnReceipts {
           contextKey: payload.contextKey,
           cloned: payload.cloned,
           parentContextKey: payload.parentContextKey,
-          task: {
-            taskPid: payload.transport.pid,
-            parentTaskPid: directoryState(transport).parentPid,
-          },
+          task: { taskPid: payload.transport.pid },
           // Only a record the attach creates takes it; an adopted one was staged with its own.
           ...(payload.cloned
             ? {}

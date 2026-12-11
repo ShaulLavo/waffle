@@ -42,7 +42,7 @@ function guest(env: KernelEnv, context: number, task: TaskBinding | undefined) {
 /** The task binding of `context`'s record. */
 function taskOf(env: KernelEnv, context: number): TaskBinding {
   const proc = env.processTable.requireProcess(context)
-  return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid }
+  return { taskPid: proc.taskPid }
 }
 
 /** `l_pid` of the lock covering `[start, start + 8)` of `fd`, as F_GETLK reports it. */
@@ -92,7 +92,7 @@ async function attachSpawned(
 
 test("every route that makes a context binds the owner task it runs for", async () => {
   const env = await kernelEnv()
-  const parentTask = { taskPid: 7, parentTaskPid: 1 }
+  const parentTask = { taskPid: 7 }
   const parent = guest(env, 40, parentTask)
   const fd = await parent.client.open("/locks", { access: "readwrite", create: true })
   const auth = await env.attachAuthority()
@@ -101,44 +101,44 @@ test("every route that makes a context binds the owner task it runs for", async 
   await auth.kernel.stageContext({
     parentContext: 40,
     childContext: 41,
-    task: { taskPid: 9, parentTaskPid: 7 },
+    task: { taskPid: 9 },
   })
   await auth.kernel.stageContext({
     parentContext: 40,
     childContext: 42,
-    task: { taskPid: 10, parentTaskPid: 7 },
+    task: { taskPid: 10 },
     actions: [{ kind: "close", fd }],
   })
   // The clone-only route: SPAWN_FDS over the authority lane packs the task beside the fds.
-  await auth.kernel.spawnFds(40, 43, [fd], { taskPid: 11, parentTaskPid: 7 })
-  expect(taskOf(env, 41)).toEqual({ taskPid: 9, parentTaskPid: 7 })
-  expect(taskOf(env, 42)).toEqual({ taskPid: 10, parentTaskPid: 7 })
-  expect(taskOf(env, 43)).toEqual({ taskPid: 11, parentTaskPid: 7 })
+  await auth.kernel.spawnFds(40, 43, [fd], { taskPid: 11 })
+  expect(taskOf(env, 41)).toEqual({ taskPid: 9 })
+  expect(taskOf(env, 42)).toEqual({ taskPid: 10 })
+  expect(taskOf(env, 43)).toEqual({ taskPid: 11 })
 
-  // Fork: the child context runs for the new task under the parent's task, and a successor the
+  // Fork: the child context runs for the new task, and a successor the
   // fork child stages for its exec keeps that task.
   const childKey = await auth.kernel.forkEnterChild(parent.laneId, 44, 12)
-  expect(taskOf(env, 44)).toEqual({ taskPid: 12, parentTaskPid: 7 })
+  expect(taskOf(env, 44)).toEqual({ taskPid: 12 })
   await auth.kernel.stageContext({ parentContextKey: childKey, childContext: 45, sameTask: true })
-  expect(taskOf(env, 45)).toEqual({ taskPid: 12, parentTaskPid: 7 })
+  expect(taskOf(env, 45)).toEqual({ taskPid: 12 })
   expect(taskOf(env, 40)).toEqual(parentTask)
 
   // An embedder identity is a real context with no task.
   guest(env, 46, undefined)
-  expect(taskOf(env, 46)).toEqual({ taskPid: NO_TASK, parentTaskPid: NO_TASK })
+  expect(taskOf(env, 46)).toEqual({ taskPid: NO_TASK })
 })
 
 test("every route that makes a context gives its caller that context's key", async () => {
   const env = await kernelEnv()
-  const parent = guest(env, 80, { taskPid: 41, parentTaskPid: 1 })
+  const parent = guest(env, 80, { taskPid: 41 })
   const fd = await parent.client.open("/caller", { access: "readwrite", create: true })
   const auth = await env.attachAuthority()
   await auth.kernel.stageContext({
     parentContext: 80,
     childContext: 81,
-    task: { taskPid: 42, parentTaskPid: 41 },
+    task: { taskPid: 42 },
   })
-  await auth.kernel.spawnFds(80, 82, [fd], { taskPid: 43, parentTaskPid: 41 })
+  await auth.kernel.spawnFds(80, 82, [fd], { taskPid: 43 })
   const childKey = await auth.kernel.forkEnterChild(parent.laneId, 83, 44)
   await auth.kernel.stageContext({ parentContextKey: childKey, childContext: 84, sameTask: true })
   const created = await attachSpawned(env, 901, 85, 80, "create")
@@ -164,9 +164,9 @@ test("caller equality compares the context key with the credentials, never the u
 
 test("F_GETLK names the owning task for parent, fork child and embedder locks", async () => {
   const env = await kernelEnv()
-  const parent = guest(env, 50, { taskPid: 21, parentTaskPid: 1 })
+  const parent = guest(env, 50, { taskPid: 21 })
   const embedder = guest(env, 51, undefined)
-  const observer = guest(env, 52, { taskPid: 22, parentTaskPid: 1 })
+  const observer = guest(env, 52, { taskPid: 22 })
   const parentFd = await parent.client.open("/locks", { access: "readwrite", create: true })
   const embedderFd = await embedder.client.open("/locks", { access: "readwrite" })
   const observerFd = await observer.client.open("/locks", { access: "readwrite" })
@@ -187,10 +187,10 @@ test("F_GETLK names the owning task for parent, fork child and embedder locks", 
 test("a flock waiter belongs to its context's task, so another task's exit never cancels it", async () => {
   const parked = Promise.withResolvers<void>()
   const env = await kernelEnv({ locks: new VfsLockManager({ onWaiterParked: parked.resolve }) })
-  const holder = guest(env, 70, { taskPid: 41, parentTaskPid: 1 })
-  const waiter = guest(env, 71, { taskPid: 42, parentTaskPid: 1 })
+  const holder = guest(env, 70, { taskPid: 41 })
+  const waiter = guest(env, 71, { taskPid: 42 })
   // This task's pid is the waiter's context number.
-  guest(env, 72, { taskPid: 71, parentTaskPid: 1 })
+  guest(env, 72, { taskPid: 71 })
   const holderFd = await holder.client.open("/flock", { access: "readwrite", create: true })
   const waiterFd = await waiter.client.open("/flock", { access: "readwrite" })
   await holder.client.flock(holderFd, "exclusive")
@@ -205,7 +205,7 @@ test("a flock waiter belongs to its context's task, so another task's exit never
 test("a public handle and a task with the same number are separate POSIX lock owners", async () => {
   const env = await kernelEnv()
   // A public handle runs in context 1 for no task; this guest runs for task 1.
-  const task = guest(env, 90, { taskPid: ROOT_CALLER.contextKey, parentTaskPid: 0 })
+  const task = guest(env, 90, { taskPid: ROOT_CALLER.contextKey })
   const root = await env.engine.openRoot("/", {}, ROOT_CALLER)
   const handle = await root.open("ranges", { access: "readwrite", create: true })
   try {
@@ -227,7 +227,7 @@ test("a public handle and a task with the same number are separate POSIX lock ow
 const EXEC_ROUTES = ["page port", "authority lane", "page attach"] as const
 // An embedder identity's locks belong to its context, and its exec successor keeps them too.
 const PREDECESSORS = [
-  { label: "a task's", task: { taskPid: 31, parentTaskPid: 1 }, lockPid: 31 },
+  { label: "a task's", task: { taskPid: 31 }, lockPid: 31 },
   { label: "an embedder's", task: undefined, lockPid: 0 },
 ] as const
 
@@ -250,7 +250,7 @@ for (const route of EXEC_ROUTES)
     test(`${predecessorKind.label} exec successor over the ${route} keeps the locks when the predecessor retires late`, async () => {
       const env = await kernelEnv()
       const predecessor = guest(env, 60, predecessorKind.task)
-      const observer = guest(env, 61, { taskPid: 32, parentTaskPid: 1 })
+      const observer = guest(env, 61, { taskPid: 32 })
       const fd = await predecessor.client.open("/locks", { access: "readwrite", create: true })
       const observerFd = await observer.client.open("/locks", { access: "readwrite" })
       await predecessor.client.fcntlLock(fd, { ...RANGE, start: 0n })
@@ -277,13 +277,13 @@ for (const route of EXEC_ROUTES)
 
 test("a fork exec resolves in the parent context's active fork child, never by task pid", async () => {
   const env = await kernelEnv()
-  const parent = guest(env, 70, { taskPid: 41, parentTaskPid: 1 })
+  const parent = guest(env, 70, { taskPid: 41 })
   await parent.client.mkdir("/parent-dir", 0o755)
   await parent.client.mkdir("/child-dir", 0o755)
   await parent.client.mkdir("/other-dir", 0o755)
   await parent.client.chdir("/parent-dir")
   // An unrelated context that runs for the fork child's task, in another directory.
-  const unrelated = guest(env, 72, { taskPid: 42, parentTaskPid: 1 })
+  const unrelated = guest(env, 72, { taskPid: 42 })
   await unrelated.client.chdir("/other-dir")
 
   const auth = await env.attachAuthority()

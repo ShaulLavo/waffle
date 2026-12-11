@@ -190,9 +190,12 @@ test("a sibling listing /proc during the SPAWN_FDS window does not see the stage
   )
   await parked.promise
   const staged = children[0]!
-  // The kernel holds the staged record and its clone, but procfs lists only the running tasks.
+  // The kernel holds the staged record and its clone, but procfs lists only the owner's published
+  // rows: the root and its two running children.
   expect(f.alive(staged)).toBe(true)
-  expect((await procPids(sibling)).toSorted()).toEqual([parent.pid, sibling.pid].toSorted())
+  expect((await procPids(sibling)).toSorted()).toEqual(
+    [f.root.pid, parent.pid, sibling.pid].toSorted(),
+  )
   release.resolve()
   const child = await f.image(await spawn)
   expect(child.identity.contextKey).toBe(staged)
