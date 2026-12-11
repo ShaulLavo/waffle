@@ -12,6 +12,7 @@ import {
   SUCCESS,
 } from "../core/control/errno.ts"
 import { FDFLAG_APPEND, FDFLAG_DSYNC, FDFLAG_NONBLOCK } from "../core/fd-flags.js"
+import { ReservedDevice } from "../core/filesystem.js"
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
@@ -270,6 +271,7 @@ function createHarness(caller = makeCaller()) {
     const err = p1Call("path_filestat_get", ROOT, 1, PATH_AT, len, STAT_AT)
     return {
       err,
+      dev: view.getBigUint64(STAT_AT, true),
       ino: view.getBigUint64(STAT_AT + 8, true),
       filetype: bytes[STAT_AT + 16]!,
       atime: view.getBigUint64(STAT_AT + 40, true),
@@ -281,6 +283,7 @@ function createHarness(caller = makeCaller()) {
     const err = p1Call("fd_filestat_get", fd, STAT_AT)
     return {
       err,
+      dev: view.getBigUint64(STAT_AT, true),
       ino: view.getBigUint64(STAT_AT + 8, true),
       filetype: bytes[STAT_AT + 16]!,
       atime: view.getBigUint64(STAT_AT + 40, true),
@@ -359,6 +362,9 @@ describe("devfs TTY device-open boundary", () => {
       expect(ptmxPath.filetype).toBe(FT_CHAR)
       expect(ptmxFd.filetype).toBe(FT_CHAR)
       expect(ptmxFd.ino).toBe(ptmxPath.ino)
+      // One devfs device whichever way the node is reached.
+      expect(ptmxFd.dev).toBe(ptmxPath.dev)
+      expect(ptmxPath.dev).toBe(BigInt(ReservedDevice.DEVFS))
       expect(ptmxFd.atime).toBeGreaterThan(0n)
       expect(ptmxFd.atime).toBe(ptmxPath.atime)
       expect(ptmxFd.mtime).toBe(ptmxPath.mtime)
@@ -394,6 +400,8 @@ describe("devfs TTY device-open boundary", () => {
       expect(ptsPath.filetype).toBe(FT_CHAR)
       expect(ptsFd.filetype).toBe(FT_CHAR)
       expect(ptsFd.ino).toBe(ptsPath.ino)
+      expect(ptsFd.dev).toBe(ptsPath.dev)
+      expect(ptsPath.dev).toBe(BigInt(ReservedDevice.DEVFS))
       expect(ptsFd.atime).toBeGreaterThan(0n)
       expect(ptsFd.atime).toBe(ptsPath.atime)
       expect(ptsFd.mtime).toBe(ptsPath.mtime)
@@ -479,6 +487,8 @@ describe("devfs TTY device-open boundary", () => {
       expect(ttyFdStat.err).toBe(SUCCESS)
       expect(ttyFdStat.filetype).toBe(FT_CHAR)
       expect(ttyFdStat.ino).toBe(ttyPathStat.ino)
+      expect(ttyFdStat.dev).toBe(ttyPathStat.dev)
+      expect(ttyPathStat.dev).toBe(BigInt(ReservedDevice.DEVFS))
       expect(ttyFdStat.ino).toBe(7n)
       expect(ttyFdStat.atime).toBeGreaterThan(0n)
       expect(ttyFdStat.atime).toBe(ttyPathStat.atime)

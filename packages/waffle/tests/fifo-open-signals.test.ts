@@ -6,7 +6,7 @@ import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import type { Runtime } from "../runtime.js"
 import { PollKind } from "../proc/abi/poll.js"
 import { Signal, WaitIdOptions, WaitIdType } from "../proc/types.js"
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 
 // FIFOs and signals through the real runtime and Workers. A guest parked in a FIFO open meets a
 // signal as Linux's `fifo_open` does: a handled signal ends the open with EINTR, or restarts it when
@@ -130,7 +130,7 @@ async function install(runtime: Runtime, path: string, wat: string): Promise<voi
 }
 
 function fifoRuntime(): Runtime {
-  const runtime = createStopRuntime()
+  const runtime = createPreview1Runtime()
   cleanup.push(() => runtime.dispose())
   return runtime
 }

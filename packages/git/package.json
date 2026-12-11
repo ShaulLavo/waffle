@@ -64,7 +64,7 @@
     "@types/node": "26.6.3",
     "@waffle-os/runtime": "workspace:*",
     "buffer": "6.0.3",
-    "bun-wasm": "git+https://github.com/ShaulLavo/bun-wasm.git#59c88f03dc887fcafa9fa873fabcddca5e23cfa8",
+    "bun-wasm": "git+https://github.com/waffle-computer/bun-wasm.git#59c88f03dc887fcafa9fa873fabcddca5e23cfa8",
     "diff": "8.0.2",
     "esbuild": "0.28.2",
     "isomorphic-git": "1.44.5",

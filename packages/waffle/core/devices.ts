@@ -6,7 +6,7 @@ import {
   type Stream,
   type VirtualFileState,
 } from "./descriptors.js"
-import { DeviceNumber, type FileStat, type KernelEndpoint } from "./filesystem.js"
+import { DeviceNumber, ReservedDevice, type FileStat, type KernelEndpoint } from "./filesystem.js"
 import { NodeKinds } from "./node-kinds.js"
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js"
 import {
@@ -75,6 +75,7 @@ export function readVirtualFileBytes(
 export function nullDeviceStat(): FileStat {
   return {
     kind: NodeKinds.FILE,
+    dev: ReservedDevice.RUNTIME,
     ino: NULL_DEVICE_INODE,
     nlink: 1,
     size: 0,
