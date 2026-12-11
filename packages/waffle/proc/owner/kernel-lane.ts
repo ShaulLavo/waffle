@@ -11,6 +11,7 @@ import {
   encodeStageContextPayload,
 } from "../../vfs/transport/authority-lane.js"
 import type { ImageRecord } from "../../vfs/kernel/image-record.js"
+import { isVfsErrnoError } from "../../vfs/errno.js"
 import {
   AUTHORITY_INCARNATION_MAX,
   AUX_LEN_NONE,
@@ -19,6 +20,7 @@ import {
   ERRNO_OWNER_LOST,
   GUEST_FRAME_SEQ_START,
   LANE_CONTROL_BYTES,
+  LANE_CONTROL_WORDS,
   LANE_PAYLOAD_BYTES,
   LaneCancel,
   LaneState,
@@ -71,8 +73,6 @@ import { SequenceWait, WakeTick } from "./wake.js"
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250
-/** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
-const PAYLOAD_WORD = LANE_CONTROL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** The fds of every reply other than a successful clone, which no caller reads. */
 const NO_FDS: number[] = []
 const NO_BYTES = new Uint8Array(0)
@@ -255,14 +255,12 @@ export class LaneKernel {
         expectedGrants.length > 0 ||
         options.image !== undefined
       ) {
-        const scratch = this.payloadScratch()
-        const written = encodeStageContextPayload(actions, preopens, scratch, {
+        payload = stageContextPayload(this.payloadScratch(), actions, preopens, {
           ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
           ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
           ...(options.image === undefined ? {} : { image: options.image }),
         })
-        payload = scratch.subarray(0, written)
       }
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
         flags,
@@ -486,7 +484,10 @@ export class LaneKernel {
           kind: ReplyKind.done,
           errno,
           res,
-          fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
+          fds:
+            count > 0
+              ? Array.from(ctrl.subarray(LANE_CONTROL_WORDS, LANE_CONTROL_WORDS + count))
+              : NO_FDS,
           bytes: NO_BYTES,
         }
       }
@@ -549,7 +550,7 @@ function writeFrame(
 ): void {
   let frameLen = 0
   if (request.fds !== undefined && request.fds.length > 0) {
-    ctrl.set(request.fds, PAYLOAD_WORD)
+    ctrl.set(request.fds, LANE_CONTROL_WORDS)
     frameLen = request.fds.length * Int32ArrayConstructor.BYTES_PER_ELEMENT
   } else if (request.payload !== undefined && request.payload.byteLength > 0) {
     payloadBytes.set(request.payload, 0)
@@ -570,6 +571,25 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message)
+}
+
+/**
+ * A `STAGE_CONTEXT` payload in `scratch`, sized to what it holds. A request too large for the lane
+ * fails as the kernel's own replies do, so `posix_spawn` reports `E2BIG` as on Linux rather than an
+ * I/O error.
+ */
+function stageContextPayload(
+  scratch: Uint8Array,
+  actions: readonly StageFileAction[],
+  preopens: readonly StagePreopenSpec[],
+  extra: Parameters<typeof encodeStageContextPayload>[3],
+): Uint8Array {
+  try {
+    return scratch.subarray(0, encodeStageContextPayload(actions, preopens, scratch, extra))
+  } catch (error) {
+    if (!isVfsErrnoError(error)) throw error
+    throw kernelError(error.errno, error.message)
+  }
 }
 
 /** A `SPAWN_FDS` payload in `scratch` that opens with `image`, sized to what it holds. */

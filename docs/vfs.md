@@ -305,11 +305,19 @@ but 0. Sequential readers, including `pread` at increasing offsets, see the same
 The single rule keeps every non-zero offset of one open file consistent with the others and needs
 no read position beside the file offset.
 
+As on Linux, a `/proc/<pid>` file reports size 0: it has no length until it is rendered. Readers
+read to end of file, and a whole-file read returns the render, bounded by its own length rather
+than the reported size. `lseek` with `SEEK_END` follows Linux per file: `status`, a `seq_file`
+there, fails with `EINVAL`, while `cmdline` and the directories seek from their size of 0.
+
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its
 parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's
-image between `clone` and `execve`. A fork child that exits without exec shows its parent's name
-and ids the same way, as a zombie. A child whose parent has exited is not listed until the attach,
+image between `clone` and `execve`. A fork child that exits without exec ran in a copy of its
+parent's image, so its zombie names that image's context: `status` shows the name and ids the parent
+had at the fork, also after the parent execs or exits, until the zombie is reaped. Unlike Linux,
+where the child keeps its own copy, a parent that changes its ids without exec changes the zombie's
+too, and the zombie shows the forking image's ids, not ids the child set before it exited. A spawned child whose parent has exited is not listed until the attach,
 and a file opened in the window answers `ESRCH` if the parent exits before the attach: the only
 case where a live pid does. A new root is not listed until the owner binds its context. A read
 never waits for the attach. Once recorded, the program shows this way:

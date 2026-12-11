@@ -21,6 +21,7 @@ import {
   PROCESS_SID,
   STAMP_WITNESS,
   PROCESS_SIGCHLD_INFO,
+  NO_CONTEXT,
   PROCESS_CONTEXT,
   ProcessRow,
   JobRow,
@@ -588,9 +589,9 @@ function populateProcessRow(
   atomicsStore(raw, PROCESS_SID, packedControl(pid, membership.sid))
 }
 
-/** Bind the row's image to its filesystem context before the row turns live. */
+/** Bind the row's image to its filesystem context, or to none, before the row turns live. */
 function storeRowContext(raw: BigInt64Array, pid: number, contextKey: number | undefined): void {
-  if (contextKey !== undefined) atomicsStore(raw, PROCESS_CONTEXT, packedControl(pid, contextKey))
+  atomicsStore(raw, PROCESS_CONTEXT, packedControl(pid, contextKey ?? NO_CONTEXT))
 }
 
 function clearRowWords(raw: BigInt64Array, pid: number, preserveWitness: boolean): void {

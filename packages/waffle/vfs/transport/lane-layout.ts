@@ -22,6 +22,8 @@ import {
  */
 
 export const LANE_CONTROL_BYTES = 4096
+/** The control header in int32 words; the payload starts at this word. */
+export const LANE_CONTROL_WORDS = LANE_CONTROL_BYTES / Int32Array.BYTES_PER_ELEMENT
 export const LANE_PAYLOAD_BYTES = 65_536
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30 // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
@@ -72,6 +74,7 @@ export const WORD_ATTACH_GENERATION = 26
 export const WORD_TARGET_GENERATION = 27
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28
+const WATCH_CELL_WORDS = 4
 /** Offset of the committed-watch-record counter inside the watch-cell slice. */
 export const WATCH_CELL_SEQ = 3
 const WORD_WATCH_SEQ = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
@@ -637,9 +640,15 @@ export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView
   return {
     laneId,
     sab,
-    ctrl: new Int32Array(sab, 0, LANE_CONTROL_BYTES / 4),
+    ctrl: new Int32Array(sab, 0, LANE_CONTROL_WORDS),
     payload: new Uint8Array(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES),
   }
+}
+
+/** A lane's watch-cell slice as its own view. */
+export function laneWatchCells(sab: SharedArrayBuffer): Int32Array {
+  const offset = WORD_WATCH_CELLS_BASE * Int32Array.BYTES_PER_ELEMENT
+  return new Int32Array(sab, offset, WATCH_CELL_WORDS)
 }
 
 export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {

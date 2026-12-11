@@ -1,7 +1,9 @@
 import { ProcessError } from "../../core/control/errors.js"
 import type { DescriptorTable } from "../../core/descriptors.js"
+import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js"
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js"
 import { runTtyIoctl } from "../../proc/abi/tty.js"
+import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import { ttyIoctlOutputLength } from "../../proc/tty/table.js"
 import { guestModule } from "./publication-wasm.js"
 
@@ -35,6 +37,10 @@ export const RelayLaneOp = {
   FDSTAT: "fdstat",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
+  /** Install `pipe`'s two ends in the lane's own table, which then holds both rings. */
+  PIPE: "pipe",
+  /** Open a pty for process `pid` through the lane's own owner transport (`LanePty`). */
+  OPEN_PTY: "open-pty",
   /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: its errno and fd. */
   OPEN: "open",
   /** `path_mkfifo` of `text` under `/`, through the lane's libc profile: its errno. */
@@ -64,6 +70,22 @@ export const RelayControl = {
 } as const
 export const RELAY_CONTROL_BYTES = 12
 
+/** The base rights of a relay test pipe's read and write ends. */
+export const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE
+export const PIPE_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE
+
+/**
+ * Where lane B stops once it claimed a reply's releases, before it runs them: one Int32 each in
+ * the gate buffer the test shares with it.
+ */
+export const ReleaseGate = {
+  /** Set by the lane once it is stopped there. */
+  PARKED: 0,
+  /** Set by the test to let the lane run its releases. */
+  OPEN: 1,
+} as const
+export const RELEASE_GATE_BYTES = 8
+
 export interface RelaySlotRef {
   readonly fd: number
   readonly incarnation: number
@@ -88,6 +110,16 @@ export interface RelayLaneRequest {
   readonly request?: number
   /** An `IOCTL`'s input bytes. */
   readonly payload?: Uint8Array
+  /** A `PIPE`'s two end handles. */
+  readonly pipe?: { readonly read: PipeEndpointHandle; readonly write: PipeEndpointHandle }
+  /** An `OPEN_PTY`'s process. */
+  readonly pid?: number
+}
+
+/** What a `PIPE` installed: the descriptors of its two ends. */
+export interface PipeFds {
+  readonly read: number
+  readonly write: number
 }
 
 /** What an `IOCTL` returned: the result, and the request's output bytes when it has any. */

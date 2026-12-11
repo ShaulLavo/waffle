@@ -30,6 +30,11 @@ import { bounded } from "../../testing/page-runner/driver.js"
 import { storageWorker } from "../../testing/page-runner/storage-worker.js"
 import { withStorageCleanup } from "../../testing/storage-allocation.js"
 import { browserBundle, engines } from "../../testing/browser-runner-lifecycle.js"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  defaultScratchRoot,
+  scratchRootMaxBytes,
+} from "../../testing/browser-tmpdir.js"
 import { captureWebKitDiagnostics } from "../capture-webkit-diagnostics.js"
 function hangWorker(): void {
   globalThis.onmessage = () => {}
@@ -458,16 +463,22 @@ async function isShortExistingDir(path: string | undefined): Promise<boolean> {
   if (!path) return false
   try {
     const resolved = await realpath(path)
-    return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory()
+    return (
+      Buffer.byteLength(resolved, "utf8") <= BROWSER_TMPDIR_MAX_BYTES &&
+      (await stat(resolved)).isDirectory()
+    )
   } catch {
     return false
   }
 }
 
+const CONTROL_TMP_PREFIX = "wt-"
+const CONTROL_ROOT_MAX_BYTES = scratchRootMaxBytes(CONTROL_TMP_PREFIX)
+
 async function pinControlTmp(parent: string): Promise<() => Promise<void>> {
   const previousTmp = process.env.TMPDIR
   if (await isShortExistingDir(previousTmp)) return async () => {}
-  const owned = await mkdtemp(join(parent, "wt-"))
+  const owned = await mkdtemp(join(parent, CONTROL_TMP_PREFIX))
   const cleanup = async () => {
     if (previousTmp === undefined) delete process.env.TMPDIR
     else process.env.TMPDIR = previousTmp
@@ -475,7 +486,9 @@ async function pinControlTmp(parent: string): Promise<() => Promise<void>> {
   }
   if (!(await isShortExistingDir(owned))) {
     await cleanup()
-    throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR")
+    throw new Error(
+      `Control scratch ${owned} is over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${CONTROL_ROOT_MAX_BYTES} bytes`,
+    )
   }
   process.env.TMPDIR = owned
   return cleanup
@@ -515,7 +528,7 @@ async function main(controls: ControlRun): Promise<void> {
         (!selected || frameworkControlModes.some((mode) => `framework-${mode}`.includes(selected)))
       )
         await buildFrameworkBootstrap()
-      const scratchParent = process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
+      const scratchParent = defaultScratchRoot(CONTROL_TMP_PREFIX)
       releaseTmp = await pinControlTmp(scratchParent)
       root = await mkdtemp(join(scratchParent, "pr-results-"))
       await mkdir(root, { recursive: true })
