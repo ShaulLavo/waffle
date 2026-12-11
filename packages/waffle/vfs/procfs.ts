@@ -98,6 +98,28 @@ interface ProcBinding {
 
 /** The files a zombie keeps; its image, descriptors and directories are gone. */
 const ZOMBIE_TAGS: ReadonlySet<ProcTag> = new Set(["dir", "status"])
+/**
+ * The version an entry reports once its process is gone. Every shown process has a filesystem
+ * context, and no context key is 0 (`NO_CONTEXT`), so no live image shares it.
+ */
+const GONE_VERSION = 0n
+
+/** What an entry is, by its tag: its kind, mode and link count, which outlive its process. */
+interface ProcEntryShape {
+  readonly kind: InodeRecord["kind"]
+  readonly mode: number
+  readonly nlink: bigint
+  readonly magicLink?: true
+}
+const ENTRY_SHAPES: Readonly<Record<ProcTag, ProcEntryShape>> = {
+  dir: { kind: "directory", mode: 0o555, nlink: 2n },
+  fd_dir: { kind: "directory", mode: 0o500, nlink: 2n },
+  exe: { kind: "symlink", mode: 0o777, nlink: 1n, magicLink: true },
+  // A generated file reports size 0, as on Linux; readers read it to end of file.
+  status: { kind: "file", mode: 0o444, nlink: 1n },
+  cmdline: { kind: "file", mode: 0o444, nlink: 1n },
+  fd_entry: { kind: "symlink", mode: 0o500, nlink: 1n, magicLink: true },
+}
 /** What a zombie's other files render once its image is gone. */
 const EMPTY = new Uint8Array(0)
 
@@ -161,8 +183,19 @@ export class ProcfsDriver implements FilesystemDriver {
       return this.makeRecord(INO_SELF, "symlink", 0o777, 0, 0, BigInt(target.byteLength), 1n, 1n)
     }
     const binding = this.requireBinding(inode)
-    const proc = this.requireProcess(binding, Errno.ENOENT)
+    // A zombie's open files keep their owner, as Linux's task does until it is reaped.
+    const proc = this.hooks.getProcess(binding.pid)
+    if (!proc) return this.goneEntry(inode, binding)
     return this.statProcEntry(proc, inode, binding)
+  }
+
+  /**
+   * An entry an open file still names after its process was reaped. As Linux's `pid_getattr`
+   * does once the task is gone, it keeps its kind and mode and reports root ownership and size 0.
+   * A path lookup no longer finds it.
+   */
+  private goneEntry(ino: InodeId, binding: ProcBinding): InodeRecord {
+    return this.shapedRecord(ino, ENTRY_SHAPES[binding.tag], 0, 0, 0n, GONE_VERSION)
   }
 
   async readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
@@ -369,24 +402,29 @@ export class ProcfsDriver implements FilesystemDriver {
     ino: InodeId,
     binding: ProcBinding,
   ): InodeRecord {
-    const version = proc.image
-    if (binding.tag === "dir") {
-      return this.makeRecord(ino, "directory", 0o555, proc.uid, proc.gid, 0n, 2n, version)
-    }
-    if (binding.tag === "fd_dir") {
-      return this.makeRecord(ino, "directory", 0o500, proc.uid, proc.gid, 0n, 2n, version)
-    }
-    if (binding.tag === "exe") {
-      const size = BigInt(proc.exePath?.byteLength ?? 0)
-      return this.makeRecord(ino, "symlink", 0o777, proc.uid, proc.gid, size, 1n, version, true)
-    }
-    // A generated file reports size 0, as on Linux; readers read it to end of file.
-    if (binding.tag === "status" || binding.tag === "cmdline")
-      return this.makeRecord(ino, "file", 0o444, proc.uid, proc.gid, 0n, 1n, version)
+    const size = this.entrySize(proc, binding)
+    return this.shapedRecord(ino, ENTRY_SHAPES[binding.tag], proc.uid, proc.gid, size, proc.image)
+  }
+
+  /** A live entry's size: a link's target length, and 0 for directories and generated files. */
+  private entrySize(proc: ProcfsProcessSnapshot, binding: ProcBinding): bigint {
+    if (binding.tag === "exe") return BigInt(proc.exePath?.byteLength ?? 0)
+    if (binding.tag !== "fd_entry") return 0n
     const entry = proc.fds.find((item) => item.fd === binding.fd)
     if (!entry) throw new VfsErrnoError(Errno.ENOENT, "Descriptor does not exist")
-    const size = BigInt(entry.label.byteLength)
-    return this.makeRecord(ino, "symlink", 0o500, proc.uid, proc.gid, size, 1n, version, true)
+    return BigInt(entry.label.byteLength)
+  }
+
+  private shapedRecord(
+    ino: InodeId,
+    shape: ProcEntryShape,
+    uid: number,
+    gid: number,
+    size: bigint,
+    version: bigint,
+  ): InodeRecord {
+    const { kind, mode, nlink, magicLink } = shape
+    return this.makeRecord(ino, kind, mode, uid, gid, size, nlink, version, magicLink)
   }
 
   private snapshotRootEntries(): readonly DirectoryEntry[] {

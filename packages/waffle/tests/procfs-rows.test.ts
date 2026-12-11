@@ -179,6 +179,44 @@ test("a read after reap fails ESRCH, while a path lookup of the gone pid fails E
   await expect(k.open(`/proc/${CHILD}/status`)).rejects.toMatchObject({ errno: Errno.ENOENT })
 })
 
+test("an open /proc file of a reaped process still stats and seeks as Linux's does, but reads ESRCH", async () => {
+  const k = await kernel()
+  const open = async (path: string, directory = false) => {
+    const file = await k.engine.openPath(
+      encodeBytePath(path),
+      { access: "read", ...(directory ? { directory } : {}) },
+      ROOT_CALLER,
+    )
+    cleanup.push(() => file.close())
+    return file
+  }
+  const status = await open(`/proc/${CHILD}/status`)
+  const cmdline = await open(`/proc/${CHILD}/cmdline`)
+  const directory = await open(`/proc/${CHILD}`, true)
+  expect((await status.stat()).uid).toBe(CALLER.uid)
+  // A zombie keeps its owner, as its Linux task does until the reap.
+  k.rows.exit(k.child)
+  expect((await cmdline.stat()).uid).toBe(CALLER.uid)
+  k.rows.reap(k.child)
+  // Linux's pid_getattr answers once the task is gone: same kind and mode, root, size 0.
+  for (const [file, kind] of [
+    [status, "file"],
+    [cmdline, "file"],
+    [directory, "directory"],
+  ] as const) {
+    expect(await file.stat()).toMatchObject({ kind, uid: 0, gid: 0, size: 0n })
+  }
+  // `cmdline` seeks from size 0 with generic_file_llseek; `status` is a seq_file and refuses.
+  expect(await cmdline.seek(0n, "end")).toBe(0n)
+  await expect(status.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  for (const file of [status, cmdline])
+    await expect(file.read(new Uint8Array(8), { offset: 0n })).rejects.toMatchObject({
+      errno: Errno.ESRCH,
+    })
+  for (const name of ["status", "cmdline"])
+    expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT)
+})
+
 test("an open /proc file follows its pid across exec: a ranged read shows the new image", async () => {
   const k = await kernel()
   const file = await k.open(`/proc/${CHILD}/cmdline`)
