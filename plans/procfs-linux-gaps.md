@@ -112,3 +112,10 @@ Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU
 reports nothing about a CPU but the count, so each block holds only its `processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
+
+## Run upstream procps-ng against the kernel
+
+Unassigned follow-up. The current `packages/procps` host commands read a copied process snapshot.
+They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that package with upstream
+procps-ng running as a guest. Check its output against the Linux commands, including
+`ps -t pts/0` after acquiring and detaching a controlling terminal.
