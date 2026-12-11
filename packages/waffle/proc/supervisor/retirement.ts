@@ -15,6 +15,7 @@ import {
 } from "../outcome.js"
 import { requestSignal, terminateSignal } from "../signals.js"
 import { describeStartError } from "../start-diagnostic.ts"
+import { joinStarted, type StartedPart } from "./join-started.js"
 import { SpawnFinalizerState, appendDistinctErrors } from "./spawn-finalizer.js"
 import {
   JobLifetimeState,
@@ -901,7 +902,17 @@ export class ProcessRetirement {
   /** Every live owned job is shared: its directory owner closes or disarms it, and the page pump
    * mirrors that state here. The supervisor still closes collected jobs it captured attached. */
   private closeOwnedJobs(owner: ProcessRecord, result: ProcessExit): Promise<void> | undefined {
-    const pending: Promise<void>[] = []
+    // A cleanup that throws still leaves every closure and cleanup begun before it joined.
+    return joinStarted((pending) => {
+      this.startOwnedClosures(owner, result, pending)
+      for (const cleanup of this.ownedCleanup) pending.push(cleanup(owner.pid, result))
+    })
+  }
+  private startOwnedClosures(
+    owner: ProcessRecord,
+    result: ProcessExit,
+    pending: StartedPart[],
+  ): void {
     for (const job of this.collectedOwned.values()) {
       if (job.ownerPid !== owner.pid) continue
       if (result.kind !== ProcessExitKind.SIGNALED) {
@@ -911,11 +922,6 @@ export class ProcessRetirement {
       job.lifetimeState = JobLifetimeState.CLOSING
       pending.push(this.ownedClosure(owner.pid, job))
     }
-    for (const cleanup of this.ownedCleanup) {
-      const work = cleanup(owner.pid, result)
-      if (work) pending.push(work)
-    }
-    return pending.length ? Promise.all(pending).then(() => {}) : undefined
   }
   /** Completion rescans for late-adopted jobs; each captured job keeps one closure barrier. */
   private ownedClosure(owner: number, job: ProcessJob): Promise<void> {

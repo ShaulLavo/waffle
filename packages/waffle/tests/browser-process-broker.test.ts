@@ -2132,6 +2132,7 @@ for (const completion of [
 
 test("disposal observes every fence when a child controller's quiesce throws synchronously", async () => {
   const failure = new Error("synchronous adapter fence failure")
+  const reported: unknown[] = []
   const unhandled: unknown[] = []
   const onUnhandled = (reason: unknown) => unhandled.push(reason)
   process.on("unhandledRejection", onUnhandled)
@@ -2155,7 +2156,7 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     identities,
     table,
     registry,
-    onError() {},
+    onError: (error) => reported.push(error),
     filesystem: spawnableFilesystem({
       connect(identity) {
         const { client, server } = connectFilesystemIdentity(identity)
@@ -2189,6 +2190,8 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     // Unhandled rejections are reported after the microtask queue drains.
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
     expect(unhandled).toEqual([])
+    // Suspension and retirement both observe the failed fence; the consumer hears of it once.
+    expect(reported.filter((error) => error === failure)).toHaveLength(1)
   } finally {
     process.off("unhandledRejection", onUnhandled)
     for (const port of channels) port.close()

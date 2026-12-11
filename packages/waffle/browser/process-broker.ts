@@ -1329,7 +1329,13 @@ export class BrowserProcessBroker {
       report: (error) => this.report(error),
     })
   }
+  /** Several fences can observe one failure; the consumer hears of each failure once. */
+  private readonly reported = new WeakSet<object>()
   private report(error: unknown): void {
+    if (typeof error === "object" && error !== null) {
+      if (this.reported.has(error)) return
+      this.reported.add(error)
+    }
     reportBrokerError(this.options.onError, error)
   }
 }

@@ -1,5 +1,6 @@
 import type { MemberLease } from "../../group/state.js"
 import { directoryProcesses } from "../../proc/directory.js"
+import { joinStarted, type StartedPart } from "../../proc/supervisor/join-started.js"
 import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js"
 import { ProcessErrno, ProcessError } from "../../proc/types.js"
 import { attemptEach } from "../../proc/worker-broker.js"
@@ -166,29 +167,32 @@ export function stopManagedController(options: {
     })
 }
 
+/**
+ * A process's fence. Every part it begins is joined, even when a later part throws synchronously:
+ * the throw is the fence's rejection, and an earlier part's own rejection is still observed. A
+ * threaded process's fence is its thread fence alone; any other joins its command exec last.
+ */
 export function buildProcessFence(options: {
   readonly revokeController: () => void
-  readonly threadFence: (pending: Promise<void>[]) => void | Promise<void> | undefined
-  readonly adapterQuiesce: () => void | Promise<void> | undefined
-  readonly controllerFilesystemFence: () => void | Promise<void> | undefined
-  readonly imageFilesystemFence: () => void | Promise<void> | undefined
-  readonly joinCommandExec: () => void | Promise<void> | undefined
+  /** Begins a threaded process's fence parts; false for a process without threads. */
+  readonly threadFence: (pending: StartedPart[]) => boolean
+  readonly adapterQuiesce: () => StartedPart
+  readonly controllerFilesystemFence: () => StartedPart
+  readonly imageFilesystemFence: () => StartedPart
+  readonly joinCommandExec: () => StartedPart
 }): void | Promise<void> {
-  const pending: Promise<void>[] = []
-  options.revokeController()
-  const threadFence = options.threadFence(pending)
-  if (threadFence) return threadFence
-  const adapter = options.adapterQuiesce()
-  if (adapter) pending.push(adapter)
-  const controllerFs = options.controllerFilesystemFence()
-  if (controllerFs) pending.push(controllerFs)
-  const imageFs = options.imageFilesystemFence()
-  if (imageFs) pending.push(imageFs)
+  const fence = { threaded: false }
+  const started = joinStarted((pending) => {
+    options.revokeController()
+    fence.threaded = options.threadFence(pending)
+    if (fence.threaded) return
+    pending.push(options.adapterQuiesce())
+    pending.push(options.controllerFilesystemFence())
+    pending.push(options.imageFilesystemFence())
+  })
+  if (fence.threaded) return started
   const join = options.joinCommandExec
-  if (pending.length) {
-    return Promise.all(pending).then(() => join())
-  }
-  return join()
+  return started ? started.then(() => join()) : join()
 }
 
 export function takeControllerBindings(
