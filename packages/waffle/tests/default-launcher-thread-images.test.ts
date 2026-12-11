@@ -210,7 +210,8 @@ test("a kill throws every image of a stopped process out of its stop park", asyn
     })
     await eventually(() => workers.memories.size === 1 && workers.word(MAIN_PARKING), 1)
     await command.signal(SIGSTOP)
-    const acks = () => Array.from(workers.parkLanes.values(), (lane) => parkLaneStopAck(lane)[0])
+    const acks = () =>
+      Array.from(workers.parkLanes.values(), (lane) => Atomics.load(parkLaneStopAck(lane), 0))
     // Each sleeping waiter acknowledges the stop where it sleeps.
     await eventually(() => acks().join(), [JOB_STOP_ACK_FUTEX, JOB_STOP_ACK_FUTEX].join())
     // Woken while stopped, each wait parks on the job stop and acknowledges its token.
