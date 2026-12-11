@@ -1,6 +1,6 @@
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READDIR } from "../core/rights.js"
 import { Wasi } from "../core/wasi.js"
-import { FILESTAT_BYTES } from "../core/wasi/filestat.js"
+import { Filestat } from "../core/wasi/filestat.js"
 import { FT_CHAR } from "../core/wasi/preview1-flags.js"
 import { VfsGuestClient } from "../vfs/transport/guest-client.js"
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js"
@@ -367,7 +367,7 @@ function testMountedDescriptorAliasesAndCooperative(fs: VfsWasiFileSystem, root:
 
   const filestat = (result: number, what: string) => {
     assert(result === 0, what)
-    return Array.from(mem.subarray(3200, 3200 + FILESTAT_BYTES)).join(",")
+    return Array.from(mem.subarray(3200, 3200 + Filestat.Bytes)).join(",")
   }
   const statAt = (path: string) => {
     const raw = enc.encode(path)
