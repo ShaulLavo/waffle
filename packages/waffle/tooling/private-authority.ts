@@ -101,6 +101,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Page-owned signal and job authorization probes, not imported by the guest bootstrap.",
   "proc/supervisor/helpers.ts":
     "Page-owned supervisor helpers, not imported by the guest bootstrap.",
+  "proc/supervisor/join-started.ts":
+    "Page-owned fence joining for the broker and retirement, not imported by the guest bootstrap.",
   "proc/supervisor/retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
   "proc/supervisor/spawn-finalizer.ts":
     "Page-owned one-shot spawn finalizer state machine, not imported by the guest bootstrap.",

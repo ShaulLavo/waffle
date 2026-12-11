@@ -6,6 +6,7 @@ import { filesystemIdentity } from "./descriptor-transport.js"
 import { HeldLanes } from "./held-lanes.js"
 import { HeldLifetimes } from "./held-lifetimes.js"
 import { KernelMappedPipes, MappedDirectories } from "./mapped-directories.js"
+import { joinStarted, type StartedPart } from "../../proc/supervisor/join-started.js"
 import { WorkerStartError } from "../../proc/start-diagnostic.ts"
 import { requireGroupPlan } from "../../link/issuance.js"
 import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js"
@@ -1442,20 +1443,14 @@ export class ProcessImages {
   }
   private imageFence(child: RuntimeChild): Promise<void> {
     if (child.fence) return child.fence
-    const pending: (void | Promise<void>)[] = []
     // A synchronous throw is the fence's rejection, as an asynchronous one is: every caller then
-    // observes one settled fence instead of re-running the revocation and quiescence. Parts
-    // started before the throw stay in `pending`, so their own rejections are observed too.
-    try {
-      this.startImageFence(child, pending)
-    } catch (error) {
-      pending.push(Promise.reject(error))
-    }
-    return (child.fence = Promise.all(pending).then(() => {
+    // observes one settled fence instead of re-running the revocation and quiescence.
+    const started = joinStarted((pending) => this.startImageFence(child, pending))
+    return (child.fence = (started ?? Promise.resolve()).then(() => {
       child.controllerQuiet = true
     }))
   }
-  private startImageFence(child: RuntimeChild, pending: (void | Promise<void>)[]): void {
+  private startImageFence(child: RuntimeChild, pending: StartedPart[]): void {
     const controller = child.controller
     child.revokeController?.()
     pending.push(child.controllerQuiet ? undefined : controller?.quiesce?.())

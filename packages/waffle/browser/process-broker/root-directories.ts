@@ -1,3 +1,4 @@
+import { omittedOr } from "../../core/control/omitted.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js"
@@ -19,6 +20,7 @@ import type { ProcessSupervisor, RootProcessOptions } from "../../proc/superviso
 import {
   ProcessExitKind,
   checkedProcessCwd,
+  ROOT_PROCESS_CWD,
   snapshotLogicalProcessIdentity,
   ProcessErrno,
   ProcessError,
@@ -214,8 +216,7 @@ export class RootDirectories {
   reserve(root: RootProcessOptions, controller: ProcessController = {}): number {
     if (this.host.suspended()) throw new Error("Process broker is disposed")
     this.options.assertProgramsCoherent?.()
-    const initialCwd = root.cwd
-    const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd)
+    const cwd = checkedProcessCwd(omittedOr(root.cwd, ROOT_PROCESS_CWD))
     const pid = root.pid ?? this.options.identities.pid(),
       job = root.job ?? this.options.identities.job()
     this.options.identities.observePid(pid)

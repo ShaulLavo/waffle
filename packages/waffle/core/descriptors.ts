@@ -1013,8 +1013,11 @@ export class DescriptorTable {
       if (pending.length > 0) control.releaseHandles(pending)
     }
   }
-  /** Iterate raw table entries without slot eviction (for teardown/cleanup callers). */
-  forEach(callback: (entry: Descriptor, fd: number) => void): void {
+  /**
+   * Visit raw table entries without slot eviction (for teardown/cleanup callers). The walk uses
+   * the captured Map iteration, never the table's own or `Array.prototype` iteration.
+   */
+  visitEntries(callback: (entry: Descriptor, fd: number) => void): void {
     mapForEach(this.entries, callback)
   }
   hasResource(resource: Resource): boolean {

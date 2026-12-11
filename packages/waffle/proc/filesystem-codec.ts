@@ -430,7 +430,7 @@ export function installWorkerBindings(
 function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
   const bound = new SetConstructor<number>(installed)
   const placed: number[] = []
-  descriptors.forEach((entry, fd) => {
+  descriptors.visitEntries((entry, fd) => {
     if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd)
   })
   placed.sort((a, b) => a - b)
