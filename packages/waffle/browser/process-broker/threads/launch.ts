@@ -288,6 +288,7 @@ function abortThreadImage(host: ThreadLaunchHost, main: RuntimeChild, record: Th
     if (record.ticket.admission === AliasAdmission.Admitted) {
       record.ticket.abort()
       record.alias.abortBeforeTransfer()
+      terminated?.catch((error) => host.images.report(error))
       return
     }
     stopAbortedAlias(record, terminated).catch((error) => host.images.report(error))
