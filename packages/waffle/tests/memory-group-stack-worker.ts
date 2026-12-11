@@ -37,7 +37,7 @@ function close() {
 
 function grow(pages: number) {
   if (!member) throw new Error("member has not been bound")
-  return member.imports.group_grow!(pages)
+  return member.imports.group_grow(pages)
 }
 
 async function launch(data: Extract<Request, { kind: "launch" }>) {

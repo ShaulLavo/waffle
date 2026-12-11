@@ -132,12 +132,14 @@ function bindSelf(
   table: WebAssembly.Table,
   slots: SelfSlots,
 ): void {
-  member.self.targets.forEach((name, slot) => {
+  const { targets } = member.self
+  for (let slot = 0; slot < targets.length; slot++) {
+    const name = targets[slot]!
     const target = instance.exports[name]
     if (typeof target !== "function")
       invalid(member.id, `same-side definition ${name} is not an exported function`)
     table.set(slots.base + slot, target)
-  })
+  }
 }
 
 function functionCells(
