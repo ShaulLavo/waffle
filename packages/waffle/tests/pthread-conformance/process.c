@@ -40,7 +40,8 @@ int main(int argc, char **argv) {
   REQUIRE(argc >= 2);
   if (!strcmp(argv[1], "child")) {
     char byte;
-    REQUIRE(argc == 3 && read(atoi(argv[2]), &byte, 1) == 1);
+    REQUIRE(argc == 3);
+    REQUIRE(read(atoi(argv[2]), &byte, 1) == 1);
     say("child read %c\n", byte);
     return child_status;
   }
