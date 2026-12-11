@@ -93,6 +93,12 @@ test("one parent-held default pipe survives repeated inherited child writers thr
   }
 })
 
+/**
+ * Hang cap for the 3001-writer loop. It runs in about 1.3 to 4 s on CI runners, close to Bun's 5 s
+ * default, so the default acted as a timing assertion. This only catches a hang.
+ */
+const INHERITED_WRITERS_TEST_MS = 60_000
+
 test("one registry-backed worker pipe survives 3001 inherited writer identities", () => {
   const registry = new PipePublicationRegistry()
   registry.registerProcess(1)
@@ -134,4 +140,4 @@ test("one registry-backed worker pipe survives 3001 inherited writer identities"
     registry.collectProcess(1)
     pipe.dispose()
   }
-})
+}, INHERITED_WRITERS_TEST_MS)
