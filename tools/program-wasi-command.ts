@@ -28,6 +28,7 @@ import {
   PREVIEW1_OFLAGS,
 } from "../packages/waffle/core/wasi/preview1-flags.ts"
 import { EFAULT, EINTR, EINVAL, ENOSYS, ENOTTY } from "../packages/waffle/core/control/errno.ts"
+import { WASM_FATAL_IMPORT } from "../packages/waffle/memory/wasm-format.ts"
 import { loadStockLocks, type StockLockPreview1, type StockLocks } from "./program-wasi-locks.ts"
 
 export { ENOSYS }
@@ -354,8 +355,8 @@ const unsupportedTimers = {
 }
 
 /**
- * The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, and TTY
- * and timer stubs.
+ * The `runtime_proc` namespace a Waffle command needs outside Waffle: its cwd, signals, the
+ * prepared program's interrupt checkpoint, and TTY and timer stubs.
  */
 export function commandProcessImports(
   memory: () => WebAssembly.Memory,
@@ -365,6 +366,9 @@ export function commandProcessImports(
   return {
     cwd: commandCwdImport(memory, cwd),
     ...commandSignalImports(memory, getDispatch),
+    // Nothing outside Waffle can end the command between calls, and signals dispatch when raised,
+    // so a checkpoint never has an outcome to report.
+    [WASM_FATAL_IMPORT]: () => 0,
     ...unsupportedTimers,
     tty_openpt: noSystem,
     tty_open_peer: noSystem,

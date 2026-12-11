@@ -23,11 +23,14 @@ export function createSocketKernelBridge(
     commitSocketPath: (rollbackId) => afterReady(() => host.commitSocketPath(rollbackId)),
     rollbackSocketPath: (rollbackId) => afterReady(() => host.rollbackSocketPath(rollbackId)),
     connectProcessSocketPath: (params) => afterReady(() => host.connectProcessSocketPath(params)),
-    registerPinTable: (tableId, sab) => afterReady(() => host.registerPinTable(tableId, sab)),
+    registerPinTable: (tableId, sab, drops) =>
+      afterReady(() => host.registerPinTable(tableId, sab, drops)),
     unregisterPinTable: (tableId) => afterReady(() => host.unregisterPinTable(tableId)),
     onKernelStopped,
     // The kernel posts drop events for socket ends only.
-    onSocketLastFdClosed: (listener) => host.onLastFdClosed((drop) => listener(drop.endpointId)),
-    onSocketLastRefDrop: (listener) => host.onLastRefDrop((drop) => listener(drop.endpointId)),
+    onSocketLastFdClosed: (listener) =>
+      host.onLastFdClosed((drop, sequence) => listener(drop.endpointId, sequence)),
+    onSocketLastRefDrop: (listener) =>
+      host.onLastRefDrop((drop, sequence) => listener(drop.endpointId, sequence)),
   }
 }

@@ -238,8 +238,8 @@ function releaseHelpers(helpers: ReadonlyMap<object, OwnedHelper>): void {
 /** Trusted fs-kernel and memory-ledger hooks for creating `KernelSocketRouter`. */
 export interface RuntimeNetworkSocketHost {
   readonly fs: SocketKernelBridge
-  allocatePinTable(length: number): SharedArrayBuffer
-  releasePinTable(buffer: SharedArrayBuffer): void
+  allocateControl(length: number): SharedArrayBuffer
+  releaseControl(buffer: SharedArrayBuffer): void
   /**
    * Loads the DNS forwarder the first lane installs, writing into the namespace's `hints`; the
    * lazy `dns-forwarder.js` chunk by default.
@@ -343,8 +343,8 @@ export async function createRuntimeNetwork(
         const created = await KernelSocketRouter.create({
           sockets,
           fs: host.fs,
-          allocatePinTable: host.allocatePinTable,
-          releasePinTable: host.releasePinTable,
+          allocateControl: host.allocateControl,
+          releaseControl: host.releaseControl,
         })
         if (disposed) {
           await created.dispose()

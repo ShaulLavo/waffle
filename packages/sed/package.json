@@ -27,6 +27,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-sed.ts",
     "test:build-routes": "node --test ../../tools/test-family-build-routes.ts",
@@ -43,5 +46,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

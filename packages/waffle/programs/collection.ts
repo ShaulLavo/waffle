@@ -148,7 +148,7 @@ export class ProgramCollection implements RuntimePrograms {
     return this.status()[Symbol.iterator]()
   }
   forEach(callback: (program: ProgramHandle) => void): void {
-    this.status().forEach(callback)
+    for (const program of this.status()) callback(program)
   }
 
   close(): Promise<void> {

@@ -80,6 +80,17 @@ export function createProgramDefinitions({
     object,
     Map<PreparedReceipt | undefined, Executable["module"]>
   >()
+  // The receipt is copied and frozen at definition, so the page can't change it before the load
+  // checks it; one copy per receipt object keeps the loader shared across the paths that use it.
+  const receipts = new WeakMap<object, PreparedReceipt>()
+  const ownedReceipt = (prepared: PreparedReceipt | undefined) => {
+    if (prepared === undefined) return undefined
+    const known = receipts.get(prepared)
+    if (known) return known
+    const owned = frozenCopy(prepared)
+    receipts.set(prepared, owned)
+    return owned
+  }
   const sourceModule = (
     source: Uint8Array | (() => Uint8Array | Promise<Uint8Array>),
     prepared: PreparedReceipt | undefined,
@@ -201,7 +212,7 @@ export function createProgramDefinitions({
         adapter: program.adapter,
         execution,
         interruptible: true,
-        module: sourceModule(source, program.prepared, program.onLoad),
+        module: sourceModule(source, ownedReceipt(program.prepared), program.onLoad),
       })
     }
     // Untyped runtime input: only the literal `true` grants cooperative trust.
@@ -330,6 +341,28 @@ function checkSource(program: ProgramDefinition, source: unknown): void {
   const { prepared } = program
   if (prepared !== undefined && (prepared === null || typeof prepared !== "object"))
     throw new TypeError("A prepared program's receipt must be an object")
+}
+
+/** A frozen copy of the page's receipt. Only copying happens here: the receipt's shape is still
+ * checked at load, where a malformed one is `ENOEXEC`, but one that can't be copied as plain data
+ * is a `TypeError` now. */
+function frozenCopy(prepared: PreparedReceipt): PreparedReceipt {
+  let copy: PreparedReceipt
+  try {
+    copy = structuredClone(prepared)
+  } catch (error) {
+    throw new TypeError("A prepared program's receipt must be plain data", { cause: error })
+  }
+  return deepFreeze(copy)
+}
+
+/** Freeze a cloned receipt. Each value is frozen before its children, and frozen values are
+ * skipped, so a receipt that refers back to itself ends instead of recursing forever. */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value
+  Object.freeze(value)
+  for (const child of Object.values(value)) deepFreeze(child)
+  return value
 }
 
 function checkedCommand(program: ProgramDefinition): RegisteredCommand {

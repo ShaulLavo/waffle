@@ -46,7 +46,9 @@ test("WASI build retains real setjmp and uses the shared verifier before name st
   const build = readFileSync(resolve(root, "scripts/build-awk.ts"), "utf8")
   assert.ok(build.includes("wasiBuildConfiguration(familyRecipe, { commandCwd: true })"))
   assert.ok(
-    build.includes('stageProgram(guest, output, { sdk: config.sdk, commandCwd: "shared" })'),
+    build.includes(
+      '{ sdk: config.sdk, commandCwd: "shared" },\n    undefined,\n    { prepare: wafflifyPreparation },',
+    ),
   )
 })
 

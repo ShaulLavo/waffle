@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
 import { spyOn, test } from "bun:test"
 import { createRuntime } from "@waffle-os/runtime"
-import { basePackages } from "../../base/src/index.ts"
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
@@ -260,7 +259,6 @@ test("optional awk registration does not fetch and removal preserves caller file
 }, 15_000)
 
 test("real optional awk shares one lazy payload, borrows its runtime, and retires physically", async () => {
-  assert.ok(basePackages.every((pkg) => pkg.name !== awk.name))
   assert.equal(awk.programs.length, 1)
   assert.deepEqual(awk.programs[0]?.aliases, ["/bin/awk"])
   assert.equal(awk.pick("awk").programs[0], awk.programs[0])

@@ -1731,11 +1731,6 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(record(programsSteps[diffutilsBuild]?.env).GNU_DIFF).toBe(
     "${{ github.workspace }}/.build/diffutils-native-oracle/diff",
   )
-  const { diffutils } = await import("../../diffutils/src/index.ts")
-  expect(diffutils.pick("diff", "/bin/cmp").programs.map((program) => program.path)).toEqual([
-    "/usr/bin/diff",
-    "/usr/bin/cmp",
-  ])
 
   const jqStep = programsSteps.find(
     (step) => step.name === "Verify pinned jq native oracle and run jq checks",
@@ -1935,6 +1930,53 @@ test("leaf filters stay isolated from unrelated packages", () => {
     "browser/worker/process-bindings.ts",
   ])
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
+})
+
+test("staged family indexes and prepared receipts are checked whenever their inputs change", () => {
+  // Both tests load @waffle-os/base, which imports the five families the base filters stage, so
+  // they run with the family acceptance, which builds all four.
+  const indexTests = programsSteps.find(
+    (step) => step.name === "Run the base family index tests against the staged families",
+  )
+  expect(indexTests?.if).toBe("needs.artifacts.outputs.family_acceptance == 'true'")
+  const inputs = [
+    "tools/program-family-manifest.test.ts",
+    "tools/family-metadata.test.ts",
+    "packages/base/package.json",
+  ].concat(
+    ["coreutils", "findutils", "grep", "ripgrep", "sed"].map(
+      (name) => `packages/${name}/src/index.ts`,
+    ),
+  )
+  for (const path of inputs) expect(selected("family_acceptance", path), path).toBe(true)
+
+  // Every filter that stages a family in this job checks that family's generated receipts.
+  const receipts = programsSteps.find(
+    (step) => step.name === "Check the generated prepared receipts against the runtime type",
+  )
+  const staging = [
+    "coreutils",
+    "checksums",
+    "findutils",
+    "search",
+    "sed",
+    "awk",
+    "diffutils",
+    "jq",
+    "tar",
+    "git_wasi",
+    "xargs_or_echo",
+  ]
+  expect(receipts?.if).toBe(
+    staging.map((name) => `needs.artifacts.outputs.${name} == 'true'`).join(" || "),
+  )
+  expect(String(receipts?.run)).toBe("bun run programs:check-prepared")
+  const python = browserWebkitSteps.find(
+    (step) => step.name === "Run Python's unit and metadata tests against its assets",
+  )
+  expect(String(python?.run)).toContain("bun run programs:check-prepared")
+  for (const path of ["tools/tsconfig.programs.json", "tools/tsconfig.prepared.json"])
+    expect(selected("python_browser", path), path).toBe(true)
 })
 
 /** Package scripts that start BrowserRunnerLifecycle runners, keyed by package directory. */
@@ -2142,6 +2184,8 @@ const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
  */
 const familyAcceptanceEntries = [
   "tools/family-integration.test.ts",
+  "tools/program-family-manifest.test.ts",
+  "tools/family-metadata.test.ts",
   "tools/family-packed.ts",
   "tools/family-packed-app.ts",
   "tools/search-packed-programs.ts",
@@ -2189,6 +2233,10 @@ test("the family acceptance steps run whenever any base family or their own inpu
   const coreutilsOnly = runCentralSelect({ P_COREUTILS: "true" })
   expect(coreutilsOnly.family_acceptance).toBe("false")
   expect(coreutilsOnly.sed).toBe("false")
+  // The checksum acceptance loads the coreutils index, so checksums alone stages all of coreutils.
+  const checksumsOnly = runCentralSelect({ P_CHECKSUMS: "true" })
+  expect(checksumsOnly.coreutils).toBe("true")
+  expect(checksumsOnly.family_acceptance).toBe("false")
 
   // The integration and packed steps run on family_acceptance alone, after coreutils (the last
   // family the job produces) and before any snapshot is saved, so a failure saves none. The
@@ -2581,6 +2629,7 @@ test("all eight non-Coreutils WASI program families use exact-input staged cache
 })
 
 import "../../../tools/ci-release-coverage.test.ts"
+import "../../../tools/ci-family-staging.test.ts"
 import "../../../tools/ci-release-download.test.ts"
 import "../../../tools/ci-cache-save.test.ts"
 import "../../../tools/ci-changeset-check.test.ts"

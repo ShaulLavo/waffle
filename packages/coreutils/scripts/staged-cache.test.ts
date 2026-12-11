@@ -15,6 +15,7 @@ import { resolve } from "node:path"
 import { test } from "node:test"
 import { brotliCompressSync } from "node:zlib"
 import { stageProgram } from "../../../tools/program-build-tools.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 import { sha256 } from "../../../tools/program-locales/patch.ts"
 import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts"
 import { selectCatalogs } from "../../../tools/program-locales/selection.ts"
@@ -71,14 +72,18 @@ function setupFixtureWorkspace(scratch: string) {
       files: [
         "dist/echo.wasm",
         "dist/echo-program.json",
+        "dist/echo-prepared.ts",
         "dist/echo-symbols.json",
         "dist/echo-symbols.ts",
         "dist/clear.wasm",
         "dist/clear-program.json",
+        "dist/clear-prepared.ts",
         "dist/md5sum.wasm",
         "dist/md5sum-program.json",
+        "dist/md5sum-prepared.ts",
         "dist/cat.wasm",
         "dist/cat-program.json",
+        "dist/cat-prepared.ts",
         "dist/THIRD_PARTY_NOTICES.txt",
       ],
     }),
@@ -125,7 +130,7 @@ function setupFixtureWorkspace(scratch: string) {
     [resolve(pkgRoot, "dist/echo.wasm"), resolve(pkgRoot, "public/programs/echo.wasm")],
     {},
     undefined,
-    { emitSymbols: true },
+    { emitSymbols: true, prepare: wafflifyPreparation },
   )
   for (const [raw, name] of [
     [rawClear, "clear"],
@@ -136,6 +141,8 @@ function setupFixtureWorkspace(scratch: string) {
       raw,
       [resolve(pkgRoot, `dist/${name}.wasm`), resolve(pkgRoot, `public/programs/${name}.wasm`)],
       {},
+      undefined,
+      { prepare: wafflifyPreparation },
     )
   }
   // Notices are freshly generated per run and must never enter the staged snapshot.

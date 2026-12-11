@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.programs.json",
+  "compilerOptions": {
+    "paths": {}
+  },
+  "include": ["../packages/*/dist/*-prepared.ts", "../packages/python/assets/*-prepared.ts"]
+}

@@ -46,6 +46,7 @@ function utilitiesPackage(loaded: string[]): ProgramPackage {
       return {
         path: program.path,
         aliases: program.aliases,
+        prepared: program.prepared,
         source: async () => {
           loaded.push(name)
           const response = await fetch(url)
