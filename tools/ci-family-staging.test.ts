@@ -3,9 +3,14 @@
 // another package such as base, runs after the steps that stage the family's last programs, and
 // only when its `if:` condition guarantees those steps ran and succeeded.
 //
-// The resolver (ci-step-launches.ts) reports every command form it does not model as unresolved,
-// and an unresolved command fails this test unless it is listed below with a reason. What a static
-// scan cannot see, such as programs that start bun or node themselves, is listed in that module.
+// The resolver (ci-step-launches.ts and ci-shell-launches.ts) reports every command form it does
+// not model as unresolved, and an unresolved command fails this test unless it is listed below with
+// a reason.
+//
+// Threat model: the check catches honest mistakes in our own workflows. Deliberate evasion is a
+// non-goal, as are commands put on PATH through $GITHUB_PATH and what a static scan cannot see,
+// listed in ci-shell-launches.ts. The scope is ci.yml: the release workflows stage families through
+// their own routes, which the check does not model.
 import { YAML } from "bun"
 import { expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -18,19 +23,17 @@ import {
   runsAfterFailure,
   selectionImplications,
 } from "./ci-step-conditions.ts"
+import { scriptLaunch, type Launch, type Unresolved } from "./ci-shell-launches.ts"
+import { jobLaunches } from "./ci-step-launches.ts"
 import {
-  jobLaunches,
   overlayWorkspace,
   packageDirectories,
   record,
   repositoryWorkspace,
   resolveImport,
-  scriptLaunch,
   text,
-  type Launch,
-  type Unresolved,
   type Workspace,
-} from "./ci-step-launches.ts"
+} from "./ci-workspace.ts"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const repository = repositoryWorkspace(root)
@@ -147,13 +150,15 @@ function stagingConditions(
   staging: Staging,
 ): string[] | string {
   const staged = steps.find((step) => step.name === staging.staged)!
+  const restored = steps.find((step) => step.name === staging.restored)
+  const tolerant = [staged, restored].find((step) => mayFail(step))
+  if (tolerant !== undefined) return `but "${text(tolerant.name)}" may fail without failing the job`
   const builds = clauses(staged.if)
   const cache = builds.map((clause) => CACHE_MISS.exec(clause)?.[1]).find(Boolean)
   if (cache === undefined) {
     if (staging.restored === undefined) return builds
     return `but "${staging.staged}" does not run on a cache miss only`
   }
-  const restored = steps.find((step) => step.name === staging.restored)
   if (restored === undefined) {
     return `but nothing restores a hit when "${staging.staged}" is skipped`
   }
@@ -164,6 +169,12 @@ function stagingConditions(
   }
   const miss = `steps.${cache}.outputs.cache-hit != 'true'`
   return builds.concat(restores).filter((clause) => clause !== hit && clause !== miss)
+}
+
+/** Whether a step may fail while the job carries on: any `continue-on-error` but `false`. */
+function mayFail(step: Record<string, unknown> | undefined): boolean {
+  const value = step?.["continue-on-error"]
+  return value !== undefined && value !== false
 }
 
 function stepIndex(steps: readonly Record<string, unknown>[], name: string | undefined): number {
@@ -264,6 +275,8 @@ const programSteps = Array.isArray(programs.steps) ? programs.steps.map(record) 
 const echo = "bun test packages/coreutils/tests/echo"
 const tool = "bun tools/ci-bootstrap-tools.ts"
 const inCoreutils = "bun run --cwd ../coreutils test:echo:wasi"
+const unknownDirectory = "the working directory is unknown"
+const optionsReason = "the script sets NODE_OPTIONS or BUN_OPTIONS"
 
 function withSteps(steps: readonly Record<string, unknown>[]): Record<string, unknown> {
   return { ...programs, steps }
@@ -286,7 +299,10 @@ test("the resolver follows package scripts, test filters, wrappers and imports t
   ).toEqual(["coreutils"])
   expect(await loads(`"bun" test packages/coreutils/tests/echo`)).toEqual(["coreutils"])
   expect(await loads(`timeout 60 env -u CI ${echo}`)).toEqual(["coreutils"])
-  expect(await loads(`bash -c '${echo}'`)).toEqual(["coreutils"])
+  expect(await loads(`\\bun test packages/coreutils/tests/echo`)).toEqual(["coreutils"])
+  expect(await loads(`b\\un test packages/coreutils/tests/echo`)).toEqual(["coreutils"])
+  expect(await loads(`command ${echo}`)).toEqual(["coreutils"])
+  expect(await loads("command -v bun")).toEqual([])
   expect(await loads(`x=$(${echo})`)).toEqual(["coreutils"])
   expect(await loads("bun -e 'import \"@waffle-os/coreutils\"'")).toEqual(["coreutils"])
   expect(await loads("bun run programs:gh")).toEqual([])
@@ -328,12 +344,8 @@ test("a condition with a top-level || is one clause", async () => {
 })
 
 test("a directory change, a workspace filter or an invocation with no entry is unresolved", async () => {
-  expect(await reasons("cd packages/grep && bun run test")).toEqual([
-    "an earlier cd left the directory unknown",
-  ])
-  expect(await reasons("pushd packages/grep; bun run test")).toEqual([
-    "an earlier cd left the directory unknown",
-  ])
+  expect(await reasons("cd packages/grep && bun run test")).toEqual([unknownDirectory])
+  expect(await reasons("pushd packages/grep; bun run test")).toEqual([unknownDirectory])
   for (const filter of [
     "bun run --filter=@waffle-os/grep test",
     "bun run --filter @waffle-os/grep test",
@@ -347,7 +359,7 @@ test("a directory change, a workspace filter or an invocation with no entry is u
   for (const stdin of ["bun < script.ts", "node <<'EOF'\nconsole.log(1)\nEOF", "bun", "node -"]) {
     expect(await reasons(stdin), stdin).toHaveLength(1)
   }
-  expect(await reasons("xargs bun < list")).toEqual(["it passes bun to another command"])
+  expect(await reasons("xargs bun < list")).toEqual(["its argument bun names a runner"])
   expect(await reasons("bash <<'EOF'\nbun x\nEOF")).toEqual([
     "the shell reads its script from stdin",
   ])
@@ -376,8 +388,11 @@ test("attached code or preload values and options variables are unresolved", asy
   for (const command of [
     `NODE_OPTIONS=--import=./x.ts ${tool}`,
     `env BUN_OPTIONS=--preload=./x.ts ${tool}`,
+    `export NODE_OPTIONS=--import=./x.ts\n${tool}`,
+    `declare -x BUN_OPTIONS=--preload=./x.ts\n${tool}`,
+    `readonly NODE_OPTIONS\n${tool}`,
   ]) {
-    expect(await reasons(command), command).toEqual(["it sets NODE_OPTIONS or BUN_OPTIONS"])
+    expect(await reasons(command), command).toEqual([optionsReason])
   }
   const run = { name: "Run a tool", run: tool }
   const exported = { name: "Export", run: 'echo "NODE_OPTIONS=--import=./x.ts" >> "$GITHUB_ENV"' }
@@ -418,7 +433,10 @@ test("other package runners, eval, untracked files and dependencies are unresolv
     "$RUNNER x",
     "./not-tracked.sh",
     "bash scripts/with-build-cache.sh bun x",
-    "cd /tmp && bun x",
+    "cd /tmp && bun run test",
+    "bun build tools/ci-workspace.ts",
+    "bun x playwright",
+    "bun exec 'bun run test'",
   ]) {
     expect(await reasons(command), command).toHaveLength(1)
   }
@@ -496,6 +514,152 @@ test("an unresolved command is reported once and excused only by its own entry",
     'probe: "Mixed" runs `npx b`, which the scan cannot follow: npx runs packages the scan does not model',
   ])
   expect(Array.from(used)).toEqual(['probe: "Mixed": npx a'])
+})
+
+test("a directory change in a function or a sourced file reaches the caller", async () => {
+  expect(await reasons("f() { cd packages/grep; }\nf\nbun run test")).toEqual([unknownDirectory])
+  expect(await loads("f() { echo; }\nf\nbun run programs:gh")).toEqual([])
+  const fixture = overlayWorkspace(repository, {
+    "scripts/probe-relative.sh": "cd packages/grep\n",
+    "scripts/probe-absolute.sh": 'cd "$GITHUB_WORKSPACE/packages/grep"\n',
+  })
+  const relative = await launch(". scripts/probe-relative.sh\nbun run test", fixture)
+  expect(relative.unresolved.map((entry) => entry.reason)).toEqual([unknownDirectory])
+  expect(await loads("source scripts/probe-absolute.sh\nbun run test", fixture)).toEqual(["grep"])
+  expect(await loads("bash scripts/probe-relative.sh\nbun run programs:gh", fixture)).toEqual([])
+  expect(await reasons(". /etc/os-release\nbun run test")).toEqual([
+    "it runs a file that is not a tracked shell script",
+    unknownDirectory,
+  ])
+})
+
+test("command strings, traps, aliases and runner arguments are unresolved", async () => {
+  for (const command of [
+    "bash -c 'bun run test'",
+    "sh -ec 'bun run test'",
+    "bash -lc true",
+    "zsh -xc 'bun run test'",
+    "fish scripts/x.fish",
+    "alias b=bun",
+    "env -iS 'bun run test'",
+    "env --split-string='bun run test'",
+    "env -C packages/grep bun run test",
+    "xargs -I{} sh -c 'bun {}'",
+    "script -qc 'bun run test' /dev/null",
+    "flock /tmp/lock -c 'bun run test'",
+    "trap 'bun run test' EXIT",
+    'trap "$ACTION" EXIT',
+  ]) {
+    expect(await reasons(command), command).toHaveLength(1)
+  }
+  expect(await loads("trap 'rm -rf -- \"$scratch\"' EXIT\ntrap - EXIT")).toEqual([])
+  expect(await loads("cleanup() { rm -f x; }\ntrap cleanup EXIT")).toEqual([])
+  expect(await loads("sha256sum bun.lock node_modules/.bin/x")).toEqual([])
+})
+
+test("a shell value forwarded to a script or function as a command is unresolved", async () => {
+  const forwarded = 'bash scripts/with-build-cache.sh "$BUN" test packages/coreutils/tests/echo'
+  expect(await reasons(forwarded)).toEqual(["it runs a shell value passed as its arguments"])
+  expect(await reasons('f() { "$@"; }\nf "$BUN" x')).toEqual([
+    "it runs a shell value passed as its arguments",
+  ])
+  expect(await loads('f() { echo "$@"; }\nf "$X"')).toEqual([])
+})
+
+test("options exported by a package script or written by an action taint what follows", async () => {
+  const fixture = overlayWorkspace(repository, {
+    "packages/probe/package.json": JSON.stringify({
+      name: "@probe/options",
+      scripts: { start: `export BUN_OPTIONS=--preload=./x.ts && ${tool}` },
+    }),
+    ".github/actions/probe/action.yml": YAML.stringify({
+      name: "Probe",
+      runs: {
+        using: "composite",
+        steps: [{ shell: "bash", run: 'echo "NODE_OPTIONS=--import=./x.ts" >> "$GITHUB_ENV"' }],
+      },
+    }),
+  })
+  const script = await launch("bun run --cwd packages/probe start", fixture)
+  expect(script.unresolved.map((entry) => entry.reason)).toEqual([optionsReason])
+  const job = {
+    steps: [
+      { name: "Export", uses: "./.github/actions/probe" },
+      { name: "Run a tool", run: tool },
+    ],
+  }
+  expect(await jobProblems("probe", job, { workspace: fixture })).toEqual([
+    'probe: "Run a tool" runs `bun tools/ci-bootstrap-tools.ts`, which the scan cannot follow: an earlier step sets NODE_OPTIONS or BUN_OPTIONS',
+  ])
+})
+
+test("a working directory resolves through the workspace expression or is unresolved", async () => {
+  const step = (directory: string) => ({
+    steps: [{ name: "Run tests", "working-directory": directory, run: "bun run test" }],
+  })
+  expect(await jobProblems("probe", step("${{ github.workspace }}/packages/grep"))).toEqual([
+    'probe: "Run tests" loads the grep index before it is staged',
+  ])
+  for (const directory of ["$HOME/grep", "packages/no-such-package"]) {
+    expect(await jobProblems("probe", step(directory)), directory).toEqual([
+      `probe: "Run tests" runs \`bun run test\`, which the scan cannot follow: ${unknownDirectory}`,
+      `probe: "Run tests" runs \`working-directory: ${directory}\`, which the scan cannot follow: the working directory is a shell value or holds no tracked file`,
+    ])
+  }
+})
+
+test("a staging step that may fail without failing the job stages nothing", async () => {
+  const staged = "Build remaining coreutils"
+  const tolerant = programSteps.map((step) =>
+    step.name === staged ? { ...step, "continue-on-error": true } : step,
+  )
+  expect(await jobProblems("programs", withSteps(tolerant))).toContain(
+    `programs: "Pack and qualify coreutils" loads the coreutils index but "${staged}" may fail without failing the job`,
+  )
+})
+
+test("reusable workflows are unresolved and local actions resolve with a trailing slash", async () => {
+  const reusable = { uses: "./.github/workflows/program-release.yml" }
+  expect(await jobProblems("probe", reusable)).toEqual([
+    'probe: "./.github/workflows/program-release.yml" runs `uses: ./.github/workflows/program-release.yml`, which the scan cannot follow: the job calls a reusable workflow',
+  ])
+  const fixture = overlayWorkspace(repository, {
+    ".github/actions/probe/action.yml": YAML.stringify({
+      name: "Probe",
+      runs: { using: "composite", steps: [{ name: "Run echo", shell: "bash", run: echo }] },
+    }),
+  })
+  const job = { steps: [{ name: "Probe", uses: "./.github/actions/probe/" }] }
+  expect(await jobProblems("probe", job, { workspace: fixture })).toEqual([
+    'probe: "Probe › Run echo" loads the coreutils index before it is staged',
+  ])
+})
+
+test("a composite step's steps context names the action's steps, not the job's", async () => {
+  const fixture = overlayWorkspace(repository, {
+    ".github/actions/probe/action.yml": YAML.stringify({
+      name: "Probe",
+      runs: {
+        using: "composite",
+        steps: [
+          {
+            name: "Run echo",
+            if: "steps.family-playwright-cache.outcome == 'success'",
+            shell: "bash",
+            run: echo,
+          },
+        ],
+      },
+    }),
+  })
+  const action = { name: "Probe", uses: "./.github/actions/probe" }
+  const problems = await jobProblems("programs", withSteps(programSteps.concat(action)), {
+    workspace: fixture,
+  })
+  expect(problems).toHaveLength(1)
+  expect(problems[0]).toStartWith(
+    'programs: "Probe › Run echo" loads the coreutils index when its staging steps may not run',
+  )
 })
 
 test("the workspace is what git tracks, and a directory git does not track fails", () => {

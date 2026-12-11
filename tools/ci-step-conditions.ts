@@ -3,7 +3,7 @@
 // itself. Implication comes from two places the workflow states: the artifacts job's selection,
 // which computes some outputs as `any` over others, and `steps.<id>.outcome == 'success'`, which
 // means that earlier step's own condition held.
-import { record, text } from "./ci-step-launches.ts"
+import { record, text } from "./ci-workspace.ts"
 
 const SELECTED_OUTPUT = /^needs\.artifacts\.outputs\.(\w+) == 'true'$/
 const STEP_SUCCEEDED = /^steps\.([\w-]+)\.(?:outcome|conclusion) == 'success'$/
