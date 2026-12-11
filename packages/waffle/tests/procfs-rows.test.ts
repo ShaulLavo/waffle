@@ -193,18 +193,20 @@ test("an open /proc file of a reaped process still stats and seeks as Linux's do
   const status = await open(`/proc/${CHILD}/status`)
   const cmdline = await open(`/proc/${CHILD}/cmdline`)
   const directory = await open(`/proc/${CHILD}`, true)
+  const fdDirectory = await open(`/proc/${CHILD}/fd`, true)
   expect((await status.stat()).uid).toBe(CALLER.uid)
-  // A zombie keeps its owner, as its Linux task does until the reap.
+  // A zombie's open entries keep their owner, as its Linux task does until the reap.
   k.rows.exit(k.child)
-  expect((await cmdline.stat()).uid).toBe(CALLER.uid)
+  for (const file of [cmdline, fdDirectory]) expect((await file.stat()).uid).toBe(CALLER.uid)
   k.rows.reap(k.child)
   // Linux's pid_getattr answers once the task is gone: same kind and mode, root, size 0.
-  for (const [file, kind] of [
-    [status, "file"],
-    [cmdline, "file"],
-    [directory, "directory"],
+  for (const [file, kind, mode] of [
+    [status, "file", 0o444],
+    [cmdline, "file", 0o444],
+    [directory, "directory", 0o555],
+    [fdDirectory, "directory", 0o500],
   ] as const) {
-    expect(await file.stat()).toMatchObject({ kind, uid: 0, gid: 0, size: 0n })
+    expect(await file.stat()).toMatchObject({ kind, mode, uid: 0, gid: 0, size: 0n })
   }
   // `cmdline` seeks from size 0 with generic_file_llseek; `status` is a seq_file and refuses.
   expect(await cmdline.seek(0n, "end")).toBe(0n)
@@ -215,6 +217,34 @@ test("an open /proc file of a reaped process still stats and seeks as Linux's do
     })
   for (const name of ["status", "cmdline"])
     expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT)
+})
+
+test("a held /proc/<pid>/fd/N link stats while live, as a zombie and once reaped", async () => {
+  const k = await kernel()
+  const target = await k.open(`/proc/${CHILD}/status`)
+  const fd = k.table
+    .getProcess(FIRST)!
+    .fds.install(new CanonicalOfd({ kind: OfdResourceKind.VFS, file: target }))
+  const fdDirectory = await k.engine.openPath(
+    encodeBytePath(`/proc/${CHILD}/fd`),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  )
+  cleanup.push(() => fdDirectory.close())
+  // The engine opens no symlink itself, so hold the link's inode as an O_PATH open would.
+  const driver = k.engine.wasiOpsHost().getMount(fdDirectory.mountId)!.driver
+  const found = await driver.lookup(ROOT_CALLER, fdDirectory.inode, encoder.encode(String(fd)))
+  if (!found) throw new Error("no fd entry")
+  const stat = () => driver.getattr(ROOT_CALLER, found.inode.ino)
+  const link = { kind: "symlink", mode: 0o500 }
+  const live = await stat()
+  expect(live).toMatchObject({ ...link, uid: CALLER.uid, gid: CALLER.gid })
+  expect(live.size).toBeGreaterThan(0n)
+  // A zombie's descriptors are gone, but the link it was keeps its owner, as on Linux.
+  k.rows.exit(k.child)
+  expect(await stat()).toMatchObject({ ...link, uid: CALLER.uid, gid: CALLER.gid, size: 0n })
+  k.rows.reap(k.child)
+  expect(await stat()).toMatchObject({ ...link, uid: 0, gid: 0, size: 0n })
 })
 
 test("an open /proc file follows its pid across exec: a ranged read shows the new image", async () => {
