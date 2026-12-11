@@ -7,15 +7,27 @@ import {
   initializeBootstrapClaim,
   releasesClaimed,
 } from "../core/control/bootstrap-claim.ts"
+import { SUCCESS } from "../core/control/errno.js"
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
+import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../core/rights.js"
 import { outcomeWord } from "../proc/outcome.js"
 import type { LanePty } from "./fixtures/lane-pty.js"
 import {
+  openLane,
   RELEASE_GATE_BYTES,
   RelayLaneOp,
   ReleaseGate,
+  type OpenResult,
   type PipeFds,
 } from "./fixtures/relay-lane-ops.js"
-import { blockedWindow, eventually, PIPE_PID, TEST_CAP_MS } from "./fixtures/relay-lanes.js"
+import {
+  blockedWindow,
+  eventually,
+  PIPE_PID,
+  readText,
+  TEST_CAP_MS,
+  withRelayLanes,
+} from "./fixtures/relay-lanes.js"
 import { withTtyLanes, type TtyLanes } from "./fixtures/tty-lanes.js"
 
 // Lane B claims the releases a close's reply hands it (`ReplyFlagBit.RELEASE_HERE`) and then runs
@@ -326,3 +338,52 @@ for (const kind of kinds) {
     TEST_CAP_MS,
   )
 }
+
+// A FIFO end is a pipe end the kernel holds for every process: a lane reaches it through the
+// kernel's relay and owns no ring reference, so its close hands the lane no release. The kernel
+// drops the end itself when the description's last reference goes, whether or not the lane's
+// image is stopping, and a stop of that image has no release of it to wait for or lose.
+test(
+  "a FIFO end's close on a stopping image hands the lane no release, and the kernel drops it",
+  async () => {
+    const claim = releaseClaim()
+    const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES))
+    let lost = 0
+    try {
+      await withRelayLanes(
+        async ({ a, b, mkfifo, bWorker }) => {
+          expect(mkfifo("p")).toBe(SUCCESS)
+          const writer = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+            text: "p",
+            rights: RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE,
+          })
+          expect(writer.errno).toBe(SUCCESS)
+          // Nonblocking, so a writer still held shows as EAGAIN rather than parking this thread.
+          const reader = openLane(a, "p", {
+            rights: RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE,
+            fdflags: FDFLAG_NONBLOCK,
+          })
+          expect(reader.errno).toBe(SUCCESS)
+          closeStopAdmission(claim)
+          expect(await b.run(RelayLaneOp.CLOSE, writer.fd)).toEqual({ errno: SUCCESS })
+          expect(Atomics.load(gate, ReleaseGate.PARKED)).toBe(0)
+          expect(releasesClaimed(claim)).toBe(false)
+          // B's last writer is gone without another request from B: the reader sees EOF.
+          expect(readText(a, reader.fd, 16)).toEqual({ errno: SUCCESS, text: "" })
+          expect(a.call("fd_close", reader.fd)).toBe(SUCCESS)
+          const lane = launchedLane(bWorker, claim, {
+            replacing: true,
+            stopUnwindMs: SHORT_BOUND_MS,
+            releasesLost: () => lost++,
+          })
+          expect(await lane.stop()).toBe(true)
+          expect(lost).toBe(0)
+        },
+        { fifos: true, bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
+      )
+    } finally {
+      openGate(gate)
+    }
+  },
+  TEST_CAP_MS,
+)

@@ -1278,8 +1278,9 @@ lets these calls fail with `EINTR`, and the wait always ends when the kernel ack
 attach or the owner is lost. Linux waits on internal kernel state the same way, with
 `TASK_KILLABLE` primitives such as `mutex_lock_killable`, and gVisor's internal waits likewise
 ignore catchable signals. Only the lookup phase is killable only: once the lookup returns, a
-blocking operation the guest asked for, such as a `fd_read` on an empty pipe or a blocking
-`fd_lock`, keeps the dispatch and restart rules above.
+blocking operation the guest asked for, such as a `fd_read` on an empty pipe, a blocking
+`fd_lock`, or a `path_open` of a FIFO that waits for its other side, keeps the dispatch and restart
+rules above.
 
 ### Process timers and interruptible sleep
 
