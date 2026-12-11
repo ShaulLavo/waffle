@@ -9,6 +9,7 @@ import {
   EPIPE,
   EVENTRWFLAGS_HANGUP,
   EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_STATE,
   EVENTTYPE_FD_WRITE,
 } from "../core/wasi/constants.js"
 import {
@@ -95,6 +96,14 @@ describe("poll_oneoff's poll state", () => {
     expect(pollStateReports(EVENTTYPE_FD_READ, POLLHUP)).toBe(true)
     expect(pollStateReports(EVENTTYPE_FD_WRITE, POLLHUP)).toBe(true)
     expect(pollStateReports(EVENTTYPE_FD_WRITE, POLLNVAL)).toBe(true)
+  })
+
+  test("an FD_STATE subscription fires only for an error, hangup or closed descriptor", () => {
+    expect(pollStateReports(EVENTTYPE_FD_STATE, POLLIN | POLLOUT)).toBe(false)
+    expect(pollStateReports(EVENTTYPE_FD_STATE, 0)).toBe(false)
+    expect(pollStateReports(EVENTTYPE_FD_STATE, POLLIN | POLLHUP)).toBe(true)
+    expect(pollStateReports(EVENTTYPE_FD_STATE, POLLOUT | POLLERR)).toBe(true)
+    expect(pollStateReports(EVENTTYPE_FD_STATE, POLLNVAL)).toBe(true)
   })
 })
 
