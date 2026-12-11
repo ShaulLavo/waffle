@@ -11,6 +11,7 @@ import { RuntimeSignalMode } from "../core/control/signal-restart.js"
 import { EINVAL } from "../core/control/errno.js"
 import { RunState } from "../proc/directory/admission.js"
 import { hasWaitStopEvent, selectOutcome } from "../proc/outcome.js"
+import { JOB_STOP_ACK_FUTEX } from "../proc/signals.js"
 import { Signal } from "../proc/types.js"
 import { Gate, LaunchObserver } from "./fixtures/launch-observer.js"
 import { eventually, TEST_CAP_MS } from "./fixtures/relay-lanes.js"
@@ -155,6 +156,9 @@ test.each([WAIT32_BYTES, WAIT64_BYTES])(
     const registration = () => launch.waitOf(launch.sibling!)
     await eventually(() => registration()?.width, width)
     await eventually(() => launch.waitOf(launch.main!)?.address, NEVER)
+    // Registration is published before the wait becomes eligible for the stop quorum.
+    for (const lane of launch.images.parkLanes.values())
+      await eventually(() => Atomics.load(parkLaneStopAck(lane), 0), JOB_STOP_ACK_FUTEX)
     const before = registration()
     expect(before?.address).toBe(WORD64)
     await command.signal(Signal.SIGSTOP)

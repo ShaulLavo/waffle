@@ -59,9 +59,12 @@ const change = {
 // Hold the pin in the real sibling's lane while it sleeps. The test stands in for a direct
 // operation between pin and unpin. The guest in main performs the actual close or replacement.
 for (const op of [change.CLOSE, change.DUP]) {
-  test.each([true, false])(
-    `T-I8: ${op} commits with a live sibling pin, process exits first = %s`,
-    async (exitFirst) => {
+  test.each([
+    ["process exit", true],
+    ["explicit unpin", false],
+  ] as const)(
+    `T-I8: ${op} commits with a live sibling pin held until %s`,
+    async (_label, exitFirst) => {
       const close = `(call $fd_close ${loaded(WRITE_END)})`
       const dup = `(call $dup ${loaded(PIPE)} ${loaded(WRITE_END)} (i32.const ${DUP_EXACT}))`
       const source = await threaded(
@@ -131,9 +134,12 @@ const write = `(call $fd_write ${loaded(WRITE_END)} (i32.const ${MAIN_IOV}) (i32
 
 // The first write fills the ring. The second cannot return until something reads or the
 // process ends. A second ticket on the full ring proves main entered that write.
-test.each([false, true])(
-  "T-I9: exit races a locked writer, SIGKILL first = %s",
-  async (killFirst) => {
+test.each([
+  ["proc_exit", false],
+  ["SIGKILL", true],
+] as const)(
+  "T-I9: %s wins while main holds a lock during a blocked write",
+  async (_label, killFirst) => {
     const source = await threaded(
       [
         bytes(PATHS, "f"),
