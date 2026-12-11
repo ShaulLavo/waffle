@@ -30,7 +30,12 @@ test(
     await withRelayLanes(
       async ({ a, b, mkfifo, createdFifos }) => {
         expect(mkfifo("p")).toBe(SUCCESS)
-        const { fd: dir } = await b.run<{ fd: number }>(RelayLaneOp.DUP, ROOT_FD)
+        const { fd: dir, kernelFd } = await b.run<{ fd: number; kernelFd?: number }>(
+          RelayLaneOp.DUP,
+          ROOT_FD,
+        )
+        expect(dir).toBeGreaterThan(ROOT_FD)
+        expect(kernelFd).toBeNumber()
         let settled = false
         const parked = b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
           text: "p",

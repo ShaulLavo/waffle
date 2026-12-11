@@ -190,7 +190,8 @@ export interface RelayLanes {
   retireB(): void
   /**
    * A signal is pending for lane B: its relayed transfers and a FIFO open it has parked in the
-   * kernel end EINTR. Clear `RelayControl.INTERRUPT` to end it.
+   * kernel end EINTR. The control cell is shared with lane A, so A's relayed transfers also end
+   * EINTR while it is set. Clear `RelayControl.INTERRUPT` to end it.
    */
   signalB(): void
   /**

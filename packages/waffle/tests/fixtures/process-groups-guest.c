@@ -19,9 +19,11 @@ IMPORT("spawn") extern int32_t process_spawn(const char *request, uint32_t lengt
 IMPORT("job_of") extern int32_t process_job_of(int32_t pid);
 IMPORT("wait_job") extern int32_t process_wait_job(int32_t job, int32_t flags, uint32_t *status);
 
-// The pid every FIFO pipe's ends are held under in its root's pipe registry
-// (`KERNEL_FIFO_HOLDER_PID`, proc/identity.ts). No process has it.
-#define FIFO_HOLDER 0x7fffffff
+// The pid every FIFO pipe's ends are held under in its root's pipe registry. The build passes
+// `KERNEL_FIFO_HOLDER_PID` (proc/identity.ts) in as `-DFIFO_HOLDER`. No process has it.
+#ifndef FIFO_HOLDER
+#error "build with -DFIFO_HOLDER=<KERNEL_FIFO_HOLDER_PID>"
+#endif
 #define HOLDER_FIFO "/process-groups.fifo"
 
 static int failures;
@@ -99,6 +101,11 @@ int main(int argc, char **argv) {
   CHECK(mkfifo(HOLDER_FIFO, 0600) == 0);
   int fifo = open(HOLDER_FIFO, O_RDWR | O_CLOEXEC);
   CHECK(fifo >= 0);
+  // A byte through the FIFO proves its pipe is live, and a live FIFO pipe's ends are held under
+  // the holder's row, so the row exists while the probes below run.
+  char sent = 'h', got = 0;
+  CHECK(write(fifo, &sent, 1) == 1);
+  CHECK(read(fifo, &got, 1) == 1 && got == sent);
   CHECK(kill(FIFO_HOLDER, 0) == -1 && errno == ESRCH);
   CHECK(kill(-FIFO_HOLDER, 0) == -1 && errno == ESRCH);
   CHECK(killpg(FIFO_HOLDER, 0) == -1 && errno == ESRCH);
@@ -127,7 +134,10 @@ int main(int argc, char **argv) {
   CHECK(setpgid(child, child) == 0);
   CHECK(getpgid(child) == child);
   CHECK(getsid(child) == self);
-  CHECK(setpgid(child, FIFO_HOLDER) == -1 && errno == EPERM);
+  int moved = setpgid(child, FIFO_HOLDER);
+  CHECK(moved == -1 && errno == EPERM);
+  // A wrong move would leave the child out of kill(-child)'s reach and the wait below would hang.
+  if (moved == 0) setpgid(child, child);
   CHECK(getpgid(child) == child);
   CHECK(kill(-child, SIGTERM) == 0);
   uint32_t code = 0;

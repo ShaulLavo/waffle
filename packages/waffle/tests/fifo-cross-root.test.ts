@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { EINTR, SUCCESS } from "../core/control/errno.js"
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../core/rights.js"
+import { EVENTTYPE_FD_READ } from "../core/wasi/constants.js"
 import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.js"
 import {
   RelayLaneOp,
@@ -32,8 +33,6 @@ import {
 const READ = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE
 const WRITE = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE
 const NONBLOCK = { fdflags: FDFLAG_NONBLOCK }
-/** `poll_oneoff`'s event type for a descriptor that became readable. */
-const EVENTTYPE_FD_READ = 1
 
 test(
   "a foreign root keeps a FIFO after its creator root retires, and its last close refunds it",
