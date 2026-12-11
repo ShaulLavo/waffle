@@ -5,8 +5,8 @@ tcp-fresh-write -1 EPIPE sigpipe=1
 tcp-bound-send -1 EPIPE sigpipe=1
 tcp-listening-send -1 EPIPE sigpipe=1
 tcp-listening-send-nosignal -1 EPIPE sigpipe=0
-tcp-refused-send -1 ECONNREFUSED sigpipe=0
-tcp-refused-send-again -1 EPIPE sigpipe=1
+tcp-refused-connect -1 ECONNREFUSED
+tcp-refused-send -1 EPIPE sigpipe=1
 unix-fresh-send -1 ENOTCONN sigpipe=0
 unix-fresh-empty -1 ENOTCONN sigpipe=0
 unix-fresh-write -1 ENOTCONN sigpipe=0

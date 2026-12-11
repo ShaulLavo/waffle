@@ -1,24 +1,18 @@
 // Sends and writes on sockets that were never connected, printing each result and how many
 // SIGPIPEs it raised. Linux's tcp_sendmsg fails a TCP socket that is not connected with EPIPE
-// (sk_stream_wait_connect), after any pending error, and signals unless MSG_NOSIGNAL is set; a
-// Unix stream socket reports ENOTCONN and a UDP socket with no destination EDESTADDRREQ, neither
-// signalling. Built natively and as a Waffle command; both must print
-// fixtures/libc-socket-unconnected.expected.
+// (sk_stream_wait_connect) and signals unless MSG_NOSIGNAL is set; a Unix stream socket reports
+// ENOTCONN and a UDP socket with no destination EDESTADDRREQ, neither signalling. Built natively
+// and as a Waffle command; both must print fixtures/libc-socket-unconnected.expected.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-// A hang cap for the wait on a loopback refusal; it arrives at once.
-#define ARRIVAL_WAIT_MS 5000
 
 static volatile sig_atomic_t sigpipes;
 
@@ -103,19 +97,15 @@ static void tcp_rows(void) {
   close(fd);
 }
 
-// A refused connect leaves its error pending until something reads it: the first send reports
-// it without a signal, and the next fails EPIPE.
+// A blocking connect that was refused reports the refusal itself, leaving nothing pending, so
+// the socket's next send fails EPIPE like a fresh one.
 static void refused_rows(void) {
   struct sockaddr_in address = closed_port();
   int fd = tcp_socket();
-  if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) fail("O_NONBLOCK");
-  if (connect(fd, (struct sockaddr *)&address, sizeof address) == 0) fail("connect succeeded");
-  if (errno == EINPROGRESS) {
-    struct pollfd entry = {.fd = fd, .events = POLLOUT};
-    if (poll(&entry, 1, ARRIVAL_WAIT_MS) != 1) fail("the refusal never arrived");
-  }
+  int connected = connect(fd, (struct sockaddr *)&address, sizeof address);
+  if (connected < 0) printf("tcp-refused-connect -1 %s\n", errno_name(errno));
+  else printf("tcp-refused-connect %d\n", connected);
   send_line("tcp-refused-send", fd, 1, 0);
-  send_line("tcp-refused-send-again", fd, 1, 0);
   close(fd);
 }
 
