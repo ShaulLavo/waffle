@@ -1,5 +1,5 @@
 {
-  "repository": "ShaulLavo/wasi-libc",
+  "repository": "waffle-computer/wasi-libc",
   "upstreamRevision": "2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13",
   "wasiSdkVersion": "34.0",
   "wasiSdkLibcRevision": "2e6fb9d8ee0c",
