@@ -1,13 +1,16 @@
 import { afterEach, expect, test } from "bun:test"
 import type { PackageProgram } from "../programs/index.js"
 import { ENOTSUP } from "../core/control/errno.js"
-import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
+import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_FD_SEEK } from "../core/rights.js"
 import {
   GO,
   DONE,
   PATHS,
   READ_BUFFER,
   MAIN_IOV,
+  BUFFER,
+  ROOT_FD,
+  threaded,
   MAIN_COUNT,
   MAIN_FD,
   PIPE,
@@ -21,6 +24,8 @@ import {
   openCreating,
   SiblingGuests,
 } from "./fixtures/sibling-guests.js"
+import { CHILD_STATUS, spawnAndWait } from "./fixtures/sibling-spawn.js"
+import { TEST_CAP_MS } from "./fixtures/relay-lanes.js"
 import { compileWat } from "./fixtures/preview1-runtime.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 
@@ -131,3 +136,54 @@ test("a thread's exec of its threaded process is refused, and the process runs o
   expect(answers(2)).toEqual([0, -ENOTSUP])
   expect(await guests.program.runtime.filesystem.readText("/o")).toBe("")
 })
+
+const INHERITED = ROOT_FD + 1
+const MOVED_STDERR = 9
+const PIPE_KIND = 1
+
+/** Read the first byte at the shared offset, then write it to a captured destination. */
+function readAndEcho(output: number) {
+  return compileWat("read-and-echo", `(module
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (import "runtime_proc" "fd_kind" (func $kind (param i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start")
+      (if (i32.ne (call $kind (i32.const ${output})) (i32.const ${PIPE_KIND})) (then unreachable))
+      ${iovec(MAIN_IOV, BUFFER, 1)}
+      (if (call $read (i32.const ${INHERITED}) (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT})) (then unreachable))
+      (call $exit (call $write (i32.const ${output}) (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT})))))`)
+}
+
+async function exactSpawn(output: number) {
+  const source = await threaded([
+    bytes(PATHS, "inherited"),
+    keep(0, openCreating(PATHS, "inherited".length, RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SEEK, MAIN_FD)),
+    bytes(BUFFER, "xy"),
+    iovec(MAIN_IOV, BUFFER, 2),
+    keep(1, `(call $fd_pwrite ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i64.const 0) (i32.const ${MAIN_COUNT}))`),
+    output === MOVED_STDERR ? keep(2, `(call $fd_renumber (i32.const 2) (i32.const ${output}))`) : "",
+    spawnThread(),
+    awaitWord(DONE),
+    iovec(MAIN_IOV, READ_BUFFER, 1),
+    keep(5, `(call $fd_read ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT}))`),
+  ].join("\n"), spawnAndWait(CHILD, 3, true))
+  const command = await guests.start(source, [{ path: CHILD, source: () => readAndEcho(output) }])
+  const result = await guests.program.settled(command)
+  expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
+  expect(word(MAIN_FD)).toBe(INHERITED)
+  expect(answers(6)).toEqual([0, 0, 0, expect.any(Number), 0, 0])
+  expect(answers(4)[3]).toBeGreaterThan(0)
+  expect(word(CHILD_STATUS)).toBe(0)
+  expect(textAt(READ_BUFFER, word(MAIN_COUNT))).toBe("y")
+  return [result.stdout, result.stderr].map(({ bytes }) => new TextDecoder().decode(bytes))
+}
+
+test("a sibling's exact spawn preserves default stdio and the file offset shared with main", async () => {
+  expect(await exactSpawn(1)).toEqual(["x", ""])
+}, TEST_CAP_MS)
+
+test("a sibling's exact spawn keeps a moved stderr as a pipe to the original destination", async () => {
+  expect(await exactSpawn(MOVED_STDERR)).toEqual(["", "x"])
+}, TEST_CAP_MS)
