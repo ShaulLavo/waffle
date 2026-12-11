@@ -66,5 +66,6 @@ empty-reset-again -1 EPIPE sigpipe=1
 empty-reset-nosignal -1 EPIPE sigpipe=0
 empty-reset-write -1 EPIPE sigpipe=1
 unix-empty-closed-peer -1 EPIPE sigpipe=1
+unix-empty-shut-wr -1 EPIPE sigpipe=1
 unix-empty-reset -1 EPIPE sigpipe=1
 unix-empty-reset-read -1 ECONNRESET

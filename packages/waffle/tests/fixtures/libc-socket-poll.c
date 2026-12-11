@@ -463,6 +463,12 @@ static void empty_rows(void) {
   close(pair[0]);
 
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
+  if (shutdown(pair[0], SHUT_WR) != 0) fail("unix SHUT_WR");
+  empty_send_line("unix-empty-shut-wr", pair[0], 0);
+  close(pair[0]);
+  close(pair[1]);
+
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
   if (write(pair[0], "x", 1) != 1) fail("unix write");
   close(pair[1]);
   empty_send_line("unix-empty-reset", pair[0], 0);
