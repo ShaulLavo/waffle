@@ -27,12 +27,13 @@ tree.
   conformance suite runs against the new backend, plus escape tests.
 - **Prior art.** Node's `node:wasi` preopens, Wasmtime's and WASIX's directory mapping, and the
   BrowserFS and ZenFS Node backends.
-- **Platforms.** Linux first. Node's `fs` has no `openat`, so every name operation goes through a
-  directory descriptor the backend holds, spelled `/proc/self/fd/<fd>/<name>`. The held
-  descriptor is the common boundary. A child is opened `O_PATH|O_NOFOLLOW`, and `lstat`,
-  `readlink` and listing go through the held parent the same way. A data open reopens the
-  checked object through its own descriptor's magic link, never by name. On every other platform a host mount fails with `ENOTSUP`, and the message names
-  the platform.
+- **Platforms.** Linux first. Node's `fs` has no `openat`. The mount root opens once by the
+  embedder's path; after that the held directory descriptor is the common boundary. A child-name
+  lookup appends the name to the held parent, `/proc/self/fd/<fd>/<name>`: the child opens
+  `O_PATH|O_NOFOLLOW`, and `lstat` and `readlink` use the same spelling. Listing opens the held
+  directory itself through `/proc/self/fd/<fd>/`. A data open reopens the checked object through
+  its own descriptor's magic link, never by name. On every other platform a host mount fails with
+  `ENOTSUP`, and the message names the platform.
 - **macOS (decided: stays unsupported, read-only mounts included).** Probes on macOS 27.2.1
   (APFS, Node 26 and Bun 1.4, three runs each) found no complete replacement for the Linux
   mechanism among the tested candidates and the public `fs` exports, promises and file handles:
@@ -42,9 +43,9 @@ tree.
   - `/dev/fd/N` matches the held directory itself, but a child lookup through it fails `ENOENT`
     and listing it fails `ENOTDIR`, so it cannot stand in for `/proc/self/fd/N/name`.
   - `fcntl(F_GETPATH)` returns a path that goes stale once that path is renamed. The tested `fs`
-    APIs expose no `openat` or other `*at` call. A native `openat` did find a child after its
-    parent was renamed, and both runtimes can reach such calls through FFI, so a native backend
-    is the only route left (below).
+    APIs expose no `openat` or other `*at` call. A native C `openat` on a held descriptor did find a
+    child after its parent was renamed, and both runtimes called `renameatx_np` through FFI, so a
+    native backend is the only route left (below).
   - `O_EVTONLY` is an event-notification flag. It still allowed data reads, and holding it let a
     nonblocking FIFO writer open, so it cannot give a side-effect-free type check for an
     arbitrary entry. `O_SEARCH` and `O_SYMLINK` help only for directories and symlinks.
