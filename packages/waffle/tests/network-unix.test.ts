@@ -186,19 +186,15 @@ test("full close delivers earlier bytes then EOF, and the peer's next write fail
   expect((await server.error(accepted)).code).toBe("EPIPE")
 })
 
-test("listener close keeps accepted streams, ends unaccepted peers, and unlinks by default", async () => {
+test("listener close keeps accepted streams, resets unaccepted peers, and unlinks by default", async () => {
   const { network, tree } = await runtime()
   const { server, client, listener, conn, accepted } = await connected(network)
   const late = await client.call("connectPath", "/run/s.sock")
   expect(late).toBeGreaterThan(0)
   expect(await server.call("close", listener)).toBe(OK)
   expect(tree.nodes.has("/run/s.sock")).toBe(false)
-  let eof = await client.call<Uint8Array | number>("read", late, 1)
-  while (eof === AGAIN) {
-    await client.call("poll", 1000)
-    eof = await client.call<Uint8Array | number>("read", late, 1)
-  }
-  expect(eof).toBe(0)
+  expect(await readEnd(client, late)).toBe(ERROR)
+  expect((await client.error(late)).code).toBe("ECONNRESET")
   expect(await client.call("write", conn, new Uint8Array([3]))).toBe(1)
   expect(await server.readAll(accepted, 1)).toEqual(new Uint8Array([3]))
   expect(await client.call("connectPath", "/run/s.sock")).toBe(ERROR)
@@ -488,7 +484,8 @@ test("abstract listener close frees the name at once and keeps accepted streams"
   const late = await client.call("connectPath", ABSTRACT)
   expect(late).toBeGreaterThan(0)
   expect(await server.call("close", listener)).toBe(OK)
-  expect(await readEnd(client, late)).toBe(0)
+  expect(await readEnd(client, late)).toBe(ERROR)
+  expect((await client.error(late)).code).toBe("ECONNRESET")
   expect(await client.call("write", conn, new Uint8Array([3]))).toBe(1)
   expect(await server.readAll(accepted, 1)).toEqual(new Uint8Array([3]))
   await failsWith(client, client.call("connectPath", ABSTRACT), "ECONNREFUSED", "connect")

@@ -263,8 +263,14 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   `ERR` while an error waits for `SO_ERROR` or a read. A TCP socket is also `OUT` once its sends
   are shut, by `SHUT_WR` or a reset, where a Unix stream socket stays `OUT` only while its send
   buffer has room. A Unix stream peer's close shuts both directions, and resets the survivor with
-  `ECONNRESET` when the closing end left bytes unread. A fresh or unconnected socket, neither
-  connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect. A
+  `ECONNRESET` when the closing end left bytes unread. A loopback TCP close resets the peer in
+  place of its FIN, as `tcp_close` does, when the closing end left bytes unread or set `SO_LINGER`
+  to zero seconds, and a listener's close, TCP or Unix, resets the connections it never accepted.
+  The reset is `ECONNRESET`, or `EPIPE` once the peer's FIN had arrived. A read reports it after
+  any queued bytes and the FIN, and a TCP write reports it, then fails with `EPIPE`; a Unix stream
+  write fails with `EPIPE` and leaves the error for the read. A TCP peer's clean close leaves the
+  survivor open, as a FIN does: its next write succeeds and draws the reset. A fresh or
+  unconnected socket, neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect. A
   connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not

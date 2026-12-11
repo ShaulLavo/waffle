@@ -100,7 +100,8 @@ last snapshot, since a closed page may exit before sending an update.
   revocation from an accessor or hook cannot create a new listener or connection.
 - Shutdown sends EOF in one direction; replies can still travel in the other.
   Full close makes later peer writes fail. Bytes already written precede EOF.
-- Closing a listener rejects queued accepts but does not close accepted sockets.
+- Closing a listener resets queued accepts, which read `ECONNRESET` as in Linux, but does not
+  close accepted sockets.
   Closing an accepted socket does not stop its listener.
 - Guest UDP sockets (`SOCK_DGRAM`) carry whole datagrams. Their ports are separate from TCP's
   and exclusive across aliases, wildcards and families. A datagram that does not fit the

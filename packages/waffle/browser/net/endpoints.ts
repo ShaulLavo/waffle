@@ -370,8 +370,13 @@ export class KernelSocketEndpoint {
   /** A TCP connect was refused or failed, which shuts both directions until the next connect. */
   connectFailed = false
   peerReset = false
-  /** A Unix stream peer closed its socket, which shuts both directions here, as in Linux. */
+  /**
+   * The peer closed its socket. A Unix stream peer's close shuts both directions here; a TCP
+   * peer's close leaves this end open until a write draws the peer's reset, as in Linux.
+   */
   peerClosed = false
+  /** A connection whose listener closed before accepting it; its close resets the peer. */
+  abandoned = false
   fdsClosed = false
   destroyed = false
 
@@ -639,7 +644,7 @@ export class KernelSocketEndpoint {
     }
     // Linux's tcp_poll and unix_poll: readable once receives are shut, writable once sends are
     // shut, and hung up when both are, a reset or a Unix stream peer's close shutting both.
-    const bothShut = this.peerReset || this.peerClosed
+    const bothShut = this.peerReset || (this.peerClosed && this.domain === NetDomain.UNIX)
     const recvShut = this.peerEnded || this.shutRd || bothShut
     const sendShut = this.shutWr || bothShut
     const readable = this.recvQueue.length > 0 || recvShut || this.soError !== 0
@@ -693,15 +698,34 @@ export class KernelSocketEndpoint {
         this.setSoError(ECONNRESET)
         this.notifyChange()
       },
-      // Linux's unix_release_sock shuts both directions of the closed socket's peer, and resets
-      // it when the closing socket left bytes unread; a TCP peer's close sends only its FIN.
-      peerClosed: (unread) => {
-        if (this.domain !== NetDomain.UNIX) return
+      peerClosed: (reset) => {
         this.peerClosed = true
-        if (unread) this.setSoError(ECONNRESET)
+        if (reset) this.resetByPeer()
         this.notifyChange()
       },
     }
+  }
+
+  /**
+   * The peer's reset: Linux's tcp_reset and unix_release_sock shut both directions and leave
+   * `ECONNRESET` pending, or `EPIPE` for a TCP socket that had already received the peer's FIN.
+   */
+  private resetByPeer(): void {
+    this.peerReset = true
+    const finned = this.peerEnded && this.domain !== NetDomain.UNIX
+    this.setSoError(finned ? EPIPE : ECONNRESET)
+  }
+
+  /**
+   * A shut or reset socket's send error. Linux's sk_stream_error reports a TCP socket's pending
+   * error once, then `EPIPE`; a Unix stream send fails `EPIPE` and leaves the error pending.
+   */
+  private sendFailure(): number {
+    if (this.domain === NetDomain.UNIX) return EPIPE
+    const pending = this.takeSoError()
+    if (pending === 0) return EPIPE
+    this.notifyChange()
+    return pending
   }
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
@@ -954,8 +978,14 @@ export class KernelSocketEndpoint {
       return { kind: SocketCallResult.Error, errno: EBADF }
     if (this.state !== SocketState.Connected || !this.transport)
       return { kind: SocketCallResult.Error, errno: ENOTCONN }
-    if (this.shutWr) return { kind: SocketCallResult.Error, errno: EPIPE }
-    if (this.peerReset) return { kind: SocketCallResult.Error, errno: ECONNRESET }
+    if (this.shutWr || this.peerReset)
+      return { kind: SocketCallResult.Error, errno: this.sendFailure() }
+    // A TCP peer that closed takes the bytes and answers with a reset, as Linux's peer does.
+    if (this.peerClosed && this.domain !== NetDomain.UNIX) {
+      this.resetByPeer()
+      this.notifyChange()
+      return { kind: SocketCallResult.Sent, count: bytes.byteLength }
+    }
     const written = this.transport.socket.write(bytes)
     if (written === AGAIN) return { kind: SocketCallResult.Again }
     if (written === TCP_PIPE) return { kind: SocketCallResult.Error, errno: EPIPE }
@@ -1007,10 +1037,20 @@ export class KernelSocketEndpoint {
     this.closeUnclaimedAccepts()
     const transport = this.transport
     this.transport = undefined
-    if (transport?.kind === "loopback") transport.socket.close(this.recvQueue.length > 0)
+    if (transport?.kind === "loopback") transport.socket.close(this.closeResets())
     else transport?.socket.close()
     this.datagram?.close()
     this.notifyChange()
+  }
+
+  /**
+   * Whether closing resets the peer: Linux's tcp_close sends RST when received bytes are unread or
+   * `SO_LINGER` is on with no time, unix_release_sock resets for unread bytes alone, and both reset
+   * a connection the listener never accepted.
+   */
+  private closeResets(): boolean {
+    if (this.abandoned || this.recvQueue.length > 0) return true
+    return this.domain !== NetDomain.UNIX && this.lingerOn && this.lingerSec === 0
   }
 
   /** Fired when the fs-kernel drops the final reference (`onLastRef`, after all pins release). */
@@ -1018,11 +1058,9 @@ export class KernelSocketEndpoint {
     if (this.destroyed) return
     this.markLastFdClosed(namespace)
     this.destroyed = true
-    // Any still-claimed accept entries belong to a dead owner; close them cleanly.
+    // Any still-claimed accept entries belong to a dead owner, which never accepted them.
     const remaining = this.pendingAccepts.splice(0)
-    for (let i = 0; i < remaining.length; i++) {
-      this.table.onLastRef(remaining[i]!.endpointId)
-    }
+    for (let i = 0; i < remaining.length; i++) this.abandonAccept(remaining[i]!.endpointId)
     this.recvQueue.clear()
     this.observers.clear()
   }
@@ -1042,6 +1080,16 @@ export class KernelSocketEndpoint {
     namespace.unlistenAbstract(this.table, this.id)
   }
 
+  /**
+   * Closes a connection this listener never accepted. Linux resets its peer, TCP through
+   * inet_csk_listen_stop and Unix streams through unix_release_sock.
+   */
+  private abandonAccept(endpointId: number): void {
+    const accepted = this.table.get(endpointId)
+    if (accepted) accepted.abandoned = true
+    this.table.onLastRef(endpointId)
+  }
+
   private closeUnclaimedAccepts(): void {
     const kept: PendingAcceptEntry[] = []
     for (let i = 0; i < this.pendingAccepts.length; i++) {
@@ -1050,7 +1098,7 @@ export class KernelSocketEndpoint {
         kept.push(entry)
         continue
       }
-      this.table.onLastRef(entry.endpointId)
+      this.abandonAccept(entry.endpointId)
     }
     this.pendingAccepts.length = 0
     for (let i = 0; i < kept.length; i++) this.pendingAccepts.push(kept[i]!)

@@ -1,5 +1,6 @@
 // poll(2) on TCP loopback, Unix stream and UDP sockets through each shutdown, a full send
-// buffer, a peer's close and a refusal, printing every revents bit by name. Built natively and as
+// buffer, a peer's close or reset, a listener's close and a refusal, printing every revents bit
+// by name, with the reads and sends that follow a reset. Built natively and as
 // a Waffle command; both must print fixtures/libc-socket-poll.expected, Linux's tcp_poll,
 // unix_poll and datagram_poll.
 #define _GNU_SOURCE
@@ -8,10 +9,12 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 // A hang cap for the waits on loopback traffic; each finishes at once.
@@ -48,12 +51,43 @@ static void poll_line(const char *label, int fd) {
   printf("\n");
 }
 
+static const char *errno_name(int error) {
+  if (error == 0) return "0";
+  if (error == ECONNRESET) return "ECONNRESET";
+  if (error == EPIPE) return "EPIPE";
+  return strerror(error);
+}
+
 // A read's result: the byte count, or -1 and the errno's name.
 static void read_line(const char *label, int fd) {
-  char byte;
-  ssize_t count = read(fd, &byte, 1);
+  char bytes[16];
+  ssize_t count = read(fd, bytes, sizeof bytes);
   if (count >= 0) printf("%s %zd\n", label, count);
-  else printf("%s -1 %s\n", label, errno == ECONNRESET ? "ECONNRESET" : strerror(errno));
+  else printf("%s -1 %s\n", label, errno_name(errno));
+}
+
+// A one-byte send's result, with SIGPIPE suppressed.
+static void send_line(const char *label, int fd) {
+  ssize_t count = send(fd, "z", 1, MSG_NOSIGNAL);
+  if (count >= 0) printf("%s %zd\n", label, count);
+  else printf("%s -1 %s\n", label, errno_name(errno));
+}
+
+static void so_error_line(const char *label, int fd) {
+  int error = 0;
+  socklen_t length = sizeof error;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) fail("SO_ERROR");
+  printf("%s %s\n", label, errno_name(error));
+}
+
+// Waits for the peer's reset, which Linux delivers after the call that caused it returns.
+static void wait_error(int fd, const char *what) {
+  struct pollfd entry = {.fd = fd, .events = POLLIN};
+  for (int waited = 0; waited < ARRIVAL_WAIT_MS; waited += 10) {
+    if (poll(&entry, 1, 10) < 0) fail("poll");
+    if ((entry.revents & POLLERR) != 0) return;
+  }
+  fail(what);
 }
 
 // Writes without blocking until the send buffer is full.
@@ -160,6 +194,80 @@ static void refused_rows(void) {
   close(fd);
 }
 
+// Linux's tcp_close resets the peer in place of the FIN when received bytes are unread or
+// SO_LINGER is on with no time. The peer reads its queued bytes, then the error once: ECONNRESET,
+// or EPIPE after the peer's FIN, which a read reports first.
+static void reset_rows(void) {
+  int client;
+  int peer = connected_pair(&client);
+  if (send(client, "x", 1, 0) != 1) fail("send");
+  wait_readable(peer, "the byte never arrived");
+  close(peer);
+  wait_error(client, "the unread close never reset");
+  poll_line("reset-unread", client);
+  read_line("reset-read", client);
+  read_line("reset-read-again", client);
+  poll_line("reset-after-read", client);
+  send_line("reset-send", client);
+  close(client);
+
+  peer = connected_pair(&client);
+  if (send(peer, "abc", 3, 0) != 3) fail("send");
+  if (send(client, "x", 1, 0) != 1) fail("send");
+  wait_readable(peer, "the byte never arrived");
+  close(peer);
+  wait_error(client, "the unread close never reset");
+  read_line("reset-queued-read", client);
+  read_line("reset-queued-read-again", client);
+  close(client);
+
+  peer = connected_pair(&client);
+  if (shutdown(peer, SHUT_WR) != 0) fail("SHUT_WR");
+  wait_readable(client, "the FIN never arrived");
+  if (send(client, "x", 1, 0) != 1) fail("send");
+  wait_readable(peer, "the byte never arrived");
+  close(peer);
+  wait_error(client, "the unread close never reset");
+  poll_line("reset-after-fin", client);
+  read_line("reset-after-fin-read", client);
+  so_error_line("reset-after-fin-so-error", client);
+  close(client);
+
+  peer = connected_pair(&client);
+  struct linger linger = {.l_onoff = 1, .l_linger = 0};
+  if (setsockopt(peer, SOL_SOCKET, SO_LINGER, &linger, sizeof linger) != 0) fail("SO_LINGER");
+  close(peer);
+  wait_error(client, "the lingering close never reset");
+  poll_line("reset-linger", client);
+  // A send reports the pending reset once, as Linux's sk_stream_error does; the read then ends.
+  send_line("reset-linger-send", client);
+  read_line("reset-linger-read", client);
+  close(client);
+
+  // A peer that closed cleanly answers the next send with a reset: EPIPE, as the FIN came first.
+  peer = connected_pair(&client);
+  close(peer);
+  wait_readable(client, "the FIN never arrived");
+  poll_line("closed-peer", client);
+  send_line("closed-peer-send", client);
+  wait_error(client, "the send never drew a reset");
+  poll_line("closed-peer-reset", client);
+  read_line("closed-peer-read", client);
+  so_error_line("closed-peer-so-error", client);
+  send_line("closed-peer-send-again", client);
+  close(client);
+
+  // A peer that only shut its writes still takes bytes.
+  peer = connected_pair(&client);
+  if (shutdown(peer, SHUT_WR) != 0) fail("SHUT_WR");
+  wait_readable(client, "the FIN never arrived");
+  send_line("half-closed-send", client);
+  wait_readable(peer, "the byte never arrived");
+  poll_line("half-closed", client);
+  close(client);
+  close(peer);
+}
+
 // A Unix stream socket shuts like TCP, except that the peer's close shuts both directions.
 static void unix_rows(void) {
   int fresh = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -198,6 +306,7 @@ static void unix_rows(void) {
   close(pair[1]);
   wait_readable(pair[0], "the unread unix peer's close never arrived");
   poll_line("unix-peer-closed-unread", pair[0]);
+  send_line("unix-reset-send", pair[0]);
   read_line("unix-reset-read", pair[0]);
   poll_line("unix-after-reset", pair[0]);
   read_line("unix-after-reset-read", pair[0]);
@@ -232,11 +341,46 @@ static void udp_rows(void) {
   close(fd);
 }
 
+// A closing listener resets the connections it never accepted, TCP and Unix alike.
+static void listener_rows(void) {
+  struct sockaddr_in address;
+  int server = listener(&address);
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  if (client < 0) fail("socket");
+  if (connect(client, (struct sockaddr *)&address, sizeof address) != 0) fail("connect");
+  close(server);
+  wait_error(client, "the listener's close never reset");
+  poll_line("listener-closed", client);
+  read_line("listener-closed-read", client);
+  read_line("listener-closed-read-again", client);
+  close(client);
+
+  struct sockaddr_un name = {.sun_family = AF_UNIX};
+  static const char abstract[] = "\0libc-socket-poll-listener";
+  memcpy(name.sun_path, abstract, sizeof abstract - 1);
+  socklen_t length = offsetof(struct sockaddr_un, sun_path) + sizeof abstract - 1;
+  server = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (server < 0) fail("unix socket");
+  if (bind(server, (struct sockaddr *)&name, length) != 0) fail("unix bind");
+  if (listen(server, 4) != 0) fail("unix listen");
+  client = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (client < 0) fail("unix socket");
+  if (connect(client, (struct sockaddr *)&name, length) != 0) fail("unix connect");
+  close(server);
+  wait_error(client, "the unix listener's close never reset");
+  poll_line("unix-listener-closed", client);
+  read_line("unix-listener-closed-read", client);
+  read_line("unix-listener-closed-read-again", client);
+  close(client);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   shutdown_rows();
   refused_rows();
+  reset_rows();
   unix_rows();
   udp_rows();
+  listener_rows();
   return 0;
 }
