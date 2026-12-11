@@ -54,8 +54,8 @@ const workerSource = new URL("../browser/worker.ts", import.meta.url)
 const source = new Bun.Transpiler({ loader: "ts" })
   .transformSync(
     readFileSync(workerSource, "utf8")
-      .replace(/^import\s+[\s\S]*?;\r?\n/gm, "")
-      .replace(/^export \{[^}]*\} from [^\n]+;\r?\n/gm, "")
+      .replace(/^import\s+[\s\S]*?["'][^"'\n]+["'];?[ \t]*\r?\n/gm, "")
+      .replace(/^export \{[^}]*\} from [^\n]+\r?\n/gm, "")
       .replace(/^export /gm, ""),
   )
   .replace(/import\("(\.\.?\/[^"]+)"\)/g, (_, specifier: string) =>
