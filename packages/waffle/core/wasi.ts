@@ -79,6 +79,7 @@ import { DeviceEndpoint } from "./slot-kind.js"
 import { SyntheticName } from "./synthetic-names.js"
 import {
   createNullDevice,
+  nullDeviceStat,
   readVirtualFileBytes,
   seekVirtualFile,
   tellVirtualFile,
@@ -869,7 +870,7 @@ export class Wasi {
       node = resource.stat?.() ?? null
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
-      streamRdev = DeviceNumber.NULL
+      node = nullDeviceStat()
     } else if (
       resource.kind === NodeKinds.PIPE &&
       resource.fifo &&
@@ -916,6 +917,12 @@ export class Wasi {
       if (missed !== undefined && "source" in missed && follow) {
         const source = this.state.descriptors.get(missed.source)
         return source ? this.fdFilestat(source.resource, buf, record) : ENOENT
+      }
+      // `/dev/null` with no filesystem entry stats as an opened `/dev/null` does.
+      if (missed !== undefined && "device" in missed) {
+        const device = nullDeviceStat()
+        encode(this.filestatWriter(), buf, device, statFiletype(device))
+        return SUCCESS
       }
       if (missed === undefined || !("syntheticFile" in missed)) return ENOENT
       return this.syntheticFilestat(missed.syntheticFile, buf, record)
