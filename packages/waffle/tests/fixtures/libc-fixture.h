@@ -50,8 +50,9 @@ static inline void check_image_growth(void) {
   size_t before = __builtin_wasm_memory_size(0);
   check(__builtin_wasm_memory_grow(0, 1) == before, "grow successor memory");
   FILE *f = fopen("/proc/self/statm", "r");
-  size_t pages, resident;
-  check(f && fscanf(f, "%zu %zu", &pages, &resident) == 2, "read successor statm");
+  check(f != NULL, "open successor statm");
+  size_t pages = 0, resident = 0;
+  check(fscanf(f, "%zu %zu", &pages, &resident) == 2, "read successor statm");
   check(pages > before && resident == pages &&
             pages == __builtin_wasm_memory_size(0), "successor pages");
   check(fclose(f) == 0, "close successor statm");
