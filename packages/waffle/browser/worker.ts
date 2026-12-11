@@ -1,6 +1,7 @@
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
 import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
+import { runThreadEntry, threadSpawnNamespace, withThreadSpawn } from "./worker/thread-entry.js"
 export { preview1Executor } from "./worker/preview1.js"
 
 import {
@@ -445,8 +446,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let started = false
   const recording = operations ? await captureOperations(operations) : undefined
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined
-  // Every image this front-end starts is its process's main image, which claims catchable signals.
-  const signalClaim = SignalClaim.MAIN
+  // A process's main image claims its catchable signals; a secondary thread image never does.
+  const signalClaim = req.threadEntry ? SignalClaim.PROCESS_WIDE : SignalClaim.MAIN
   const fs = new FilesystemClient(req.filesystem, threadPark, {
     loadRelay: loads.loadRelay,
     loadSyntheticRelay: loads.loadSyntheticRelay,
@@ -777,7 +778,38 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       }),
     )
   }
+  /**
+   * A secondary thread image that returned, or failed before its permit's grant, ends alone: it
+   * forgets the process's descriptors without closing them and releases only its own lanes.
+   */
+  const finishThreadImage = (result: WorkerResult): void => {
+    const cleanupErrors: string[] = []
+    const attempt = (cleanup: () => void): void => {
+      try {
+        cleanup()
+      } catch (error) {
+        cleanupErrors.push(describeWorkerError(error))
+      }
+    }
+    jobStop.clear()
+    attempt(() => notifications?.dispose())
+    attempt(() => forkController?.dispose())
+    attempt(() => wasi?.dropWatches())
+    attempt(() => wasi?.descriptors.forget())
+    attempt(() => disposeKernelSockets(kernelSockets, releaseSocketLanePort))
+    attempt(() => closeOptionalPort(req.processOwner?.kick))
+    attempt(() => fs.dispose())
+    postToHost({
+      type: WorkerMessageType.THREAD_RETURNED,
+      ...("error" in result ? { error: describeWorkerError(result.error) } : {}),
+      ...(cleanupErrors.length ? { cleanupErrors } : {}),
+    })
+  }
   const finishOwned = async (result: WorkerResult): Promise<void> => {
+    if (req.threadEntry && ("threadReturned" in result || !started)) {
+      finishThreadImage(result)
+      return
+    }
     const replacing = "replaced" in result
     const decision = selectCompletion(result, replacing)
     const { settled, winner, runtimeDiagnostic, replacementFailure, startupFailure } = decision
@@ -1037,6 +1069,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       checkIoActive,
       hostOutput,
       req.runtimeProcess,
+      req.threadEntry !== undefined,
     )
     const stdio = initial.stdio
     discardedStdio = initial.discarded
@@ -1215,7 +1248,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalView,
       executor,
       forkController,
-      namespaces,
+      namespaces: withThreadSpawn(namespaces, threadSpawnNamespace(req.module, () => runtimeProcess)),
       groupMember,
       graphics,
       netImports,
@@ -1363,6 +1396,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     inherited = wasi.descriptors.inheritable()
     // The last step before guest code: bootstrap above overlaps the owner's permit decision.
     if (!startPermitted(req, runtimeState, checkFatal)) return
+    // From its grant a thread image's failure is its process's outcome, as any image's is.
+    if (req.threadEntry) started = true
     const instantiating = perfNow()
     const instanceImports = prepareGuestImports(executor, bindingsContext, bindMemory)
     if (instanceImports === undefined) return
@@ -1381,6 +1416,24 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const executionContext = bindGuestInstance(instance, context, bindMemory, instantiating)
     await Promise.race([executor.instantiated?.(executionContext), startupCancelled])
     if (done) return
+    if (req.threadEntry) {
+      finish(
+        runThreadEntry({
+          wasi,
+          instance,
+          entry: req.threadEntry,
+          parkLane: req.parkLane!,
+          reportStarted: () => postToHost({ type: WorkerMessageType.THREAD_STARTED }),
+          checkFatal,
+          entering: () => {
+            started = true
+            parkWhileJobStopped()
+            checkFatal()
+          },
+        }),
+      )
+      return
+    }
     const launched = launchGuest(executor, executionContext, instance, enter)
     if (!launched) return
     const { completion } = launched

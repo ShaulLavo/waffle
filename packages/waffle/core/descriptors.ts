@@ -1707,6 +1707,17 @@ export class DescriptorTable {
     )
     if (errors.length) throw createAggregateError(errors, "descriptor release failed")
   }
+  /**
+   * End a secondary thread image's view of its process's descriptors: forget every binding
+   * without closing its slot, which the process's other images and its kernel table still hold.
+   */
+  forget(): void {
+    const errors = this.cleanupFailures
+    this.cleanupFailures = []
+    this.#batchReleases(() => mapForEach(this.entries, (entry, fd) => this.#evictStale(fd, entry)))
+    this.#drainCleanupFailures(errors)
+    if (errors.length) throw createAggregateError(errors, "descriptor release failed")
+  }
   #closeCollecting(fd: number, errors: unknown[], drainCleanup: boolean): void {
     try {
       this.close(fd)

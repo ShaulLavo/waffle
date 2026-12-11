@@ -114,7 +114,6 @@ function createFixture(options: FixtureOptions = {}) {
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: {
       kind: "guest",
-      threads: "refuse",
       launch() {
         throw new Error("unused")
       },

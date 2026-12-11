@@ -2088,8 +2088,7 @@ Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the proce
 inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
 alone, and the process Worker loads the code that serves the profile only for a program that
-imports it. Threaded programs cannot import them yet (see
-[Threaded program imports](#threaded-program-imports)).
+imports it.
 
 ```text
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
@@ -2250,16 +2249,12 @@ when no root preopen is open.
 
 ## Threaded program imports
 
-A program that imports `wasi.thread-spawn` runs on the supervised thread route. Its source may
-import only `wasi.thread-spawn(i32) -> i32` and these Preview 1 functions, with their Preview 1
-signatures: `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`,
-`random_get`, `sched_yield`, `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`,
-`fd_fdstat_get`, `fd_filestat_get`, `fd_close` and `proc_exit`.
-
-The [libc profile imports](#libc-profile-imports) and `runtime_proc.cwd` are not among them yet.
-Spawning a threaded program that imports any other function fails with `ENOEXEC`. The error names
-the import, and its cause is a `WebAssembly.CompileError` that carries the import's `module` and
-`field`. A wrong signature for an accepted import fails with `ENOEXEC` too.
+A program that imports `wasi.thread-spawn(i32) -> i32` and a shared `env.memory` runs as a
+threaded process. Each thread is an image of that process: it maps the same shared memory and
+links the same Preview 1, libc profile and `runtime_proc` imports as the main thread. A source
+that imports `wasi.thread-spawn` more than once or with another signature, declares its own
+memory, or exports `_start` or `wasi_thread_start(i32, i32)` with another signature fails with
+`ENOEXEC`.
 
 ## Canonical path query
 

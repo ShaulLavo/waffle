@@ -239,6 +239,16 @@ export class OwnerThreads {
   }
 
   /**
+   * Let a granted thread image enter `wasi_thread_start`, once its spawn caller has its thread id.
+   * Its phase stays `GRANTED`: it is still in the stop quorum and teardown's join set.
+   */
+  enter(image: ThreadImage): void {
+    if (image.phase !== ThreadImagePhase.GRANTED || !image.permit) return
+    atomicsStore(image.permit, 0, PermitState.ENTERED)
+    wakeParkWord(image.park)
+  }
+
+  /**
    * The page retired the image. A permit still pending is refused, and every park-lane view is
    * dropped before this turn returns, so the owner's settlement can report the lane unmapped. A
    * granted image keeps only its quorum entry until its stop witness.

@@ -454,6 +454,27 @@ export class Wasi {
     }
   }
 
+  /**
+   * Runs a secondary thread's `wasi_thread_start(tid, startArg)` on the memory its imports bound;
+   * returns the `proc_exit` code, or null when the thread returned. Kernel waits inside it are
+   * supervised by the guest's wait control, as `launch` does for `_start`.
+   */
+  enterThread(instance: WebAssembly.Instance, tid: number, startArg: number): number | null {
+    const entry = instance.exports.wasi_thread_start
+    if (typeof entry !== "function") throw new TypeError("guest has no wasi_thread_start entry")
+    if (!this.boundMemory) throw new TypeError("thread entry has no bound memory")
+    this.descriptors.superviseKernelWaits(this.guestWait)
+    try {
+      entry(tid, startArg)
+      return null
+    } catch (err) {
+      if (err instanceof WasiExit) return err.code
+      throw err
+    } finally {
+      this.descriptors.superviseKernelWaits(undefined)
+    }
+  }
+
   /** Bind one process memory before reactors, side modules or host callbacks execute. */
   bindMemory(memory: WebAssembly.Memory): void {
     if (!(memory instanceof WebAssembly.Memory)) throw new TypeError("expected WebAssembly.Memory")

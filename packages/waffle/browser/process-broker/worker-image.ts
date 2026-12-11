@@ -499,6 +499,7 @@ function guestFinished(type: RuntimeWorkerMessage["type"] | undefined): boolean 
     type === WorkerMessageType.EXIT ||
     type === WorkerMessageType.ERROR ||
     type === WorkerMessageType.CLEANUP_ERROR ||
-    type === WorkerMessageType.OBSERVATION_ERROR
+    type === WorkerMessageType.OBSERVATION_ERROR ||
+    type === WorkerMessageType.THREAD_RETURNED
   )
 }

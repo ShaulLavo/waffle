@@ -34,11 +34,17 @@ export function initialStdio(
   checkIoActive: () => void,
   hostOutput: TerminalOutputWriter | undefined,
   transport?: WorkerProcessTransport,
+  /** A secondary thread image: its process's descriptors are already in the kernel table. */
+  threadImage = false,
 ): {
   stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined
   discarded: Stream[]
 } {
-  if (transport?.exactDescriptors === true || (runtimeState && runtimeState.parentPid !== 0))
+  if (
+    threadImage ||
+    transport?.exactDescriptors === true ||
+    (runtimeState && runtimeState.parentPid !== 0)
+  )
     return {
       stdio: { 0: null, 1: null, 2: null },
       discarded: ownedStreams(ownedStdio),

@@ -241,6 +241,32 @@ export class ThreadAttachmentEpoch {
 }
 
 /**
+ * A provider whose resource is each thread's own: `make` builds the thread's provider when it
+ * attaches, and its revoke and detach reach only that one. A refused attach keeps nothing.
+ */
+export function perThreadAttachment<Posted>(
+  name: string,
+  make: (thread: AttachedThread) => ThreadAttachmentProvider<Posted>,
+): ThreadAttachmentProvider<Posted> {
+  const providers = new Map<number, ThreadAttachmentProvider<Posted>>()
+  return {
+    name,
+    attach: (thread, witness) => {
+      const provider = make(thread)
+      const posted = provider.attach(thread, witness)
+      providers.set(thread.tid, provider)
+      return posted
+    },
+    revoke: (thread) => providers.get(thread.tid)?.revoke(thread),
+    detach: (thread, witness) => {
+      const provider = providers.get(thread.tid)
+      providers.delete(thread.tid)
+      provider?.detach(thread, witness)
+    },
+  }
+}
+
+/**
  * Wake a thread parked in a supervised wait (`interrupt/wait.ts`) without its cooperation:
  * notify the registered guest address, yielding between notifies, until the registration's
  * generation changes (the waiter left the wait) or `stopped()` reports the stop witness.
@@ -249,7 +275,7 @@ export class ThreadAttachmentEpoch {
  */
 export async function notifySupervisedWait(
   registration: Int32Array,
-  memory: SharedArrayBuffer,
+  memory: ArrayBufferLike,
   stopped: () => boolean,
 ): Promise<void> {
   const first = readWaitRegistration(registration)
@@ -263,7 +289,7 @@ export async function notifySupervisedWait(
   }
 }
 
-function waiterNotifier(memory: SharedArrayBuffer, address: number, width: WaitWidth): () => void {
+function waiterNotifier(memory: ArrayBufferLike, address: number, width: WaitWidth): () => void {
   if (width === WAIT64_BYTES) {
     const view = new BigInt64Array(memory)
     return () => void Atomics.notify(view, address / WAIT64_BYTES, Number.POSITIVE_INFINITY)
@@ -317,7 +343,7 @@ export function parkAttachment(
  */
 export function waitAttachment(
   lane: SharedArrayBuffer,
-  memory: () => SharedArrayBuffer | undefined,
+  memory: () => ArrayBufferLike | undefined,
   report: (error: unknown) => void,
 ): ThreadAttachmentProvider<Int32Array> {
   const cells = parkLaneWaitCells(lane)

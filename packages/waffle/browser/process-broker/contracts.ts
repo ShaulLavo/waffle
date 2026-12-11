@@ -67,11 +67,6 @@ export interface SpawnedFilesystem {
   readonly cwd?: string
 }
 /** Per-Worker 4-byte park word hold shared with the VFS kernel Worker for wakeups and I13 release. */
-export interface OwnerImageExtra {
-  readonly parkLane?: SharedArrayBuffer
-  readonly onAccepted?: () => void
-  readonly onSettled?: (proven: boolean) => void
-}
 export interface ParkKernelHold {
   readonly sab: SharedArrayBuffer
   /** Kernel proved it no longer maps `sab` (refusal, detach, process exit, or proven kernel stop). */

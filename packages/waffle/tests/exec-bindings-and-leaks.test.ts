@@ -579,7 +579,6 @@ test("rebind fence retry handles a second affected publication, exhausts to EAGA
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => ({ terminate() {} }),
     }),
   }
@@ -787,7 +786,6 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => ({ terminate() {} }),
     }),
   }

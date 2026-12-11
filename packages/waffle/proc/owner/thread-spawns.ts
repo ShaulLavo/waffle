@@ -101,13 +101,14 @@ export class OwnerThreadSpawns {
 
   /**
    * Image `key` reports that its start section ran. Answers its spawn with the thread id when the
-   * thread set accepts the report; any other report is ignored.
+   * thread set accepts the report, then lets the image enter; any other report is ignored.
    */
   ready(key: number): boolean {
     const spawn = this.#byImage.get(key)
     const image = spawn?.threads.ready(key, spawn.reservation.epoch)
     if (!spawn || !image) return false
     this.#finish(spawn, image.tid)
+    spawn.threads.enter(image)
     return true
   }
 

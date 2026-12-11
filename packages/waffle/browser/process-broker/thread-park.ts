@@ -274,12 +274,26 @@ export function allocateImageControlBuffers(
   laneId: number,
   pid: number,
 ): ImageControlBuffers {
+  const words = allocateImageWords()
+  const { hold: threadPark, preAttachedVfs } = threadParks.claimOrAllocate(laneId, pid)
+  return { ...words, threadPark, preAttachedVfs }
+}
+
+/** The image's memory sample and its bootstrap claim word. */
+function allocateImageWords(): Pick<ImageControlBuffers, "memory" | "claim"> {
   const memory = new BigInt64Array(allocateSharedControl(BigInt64Array.BYTES_PER_ELEMENT))
   Atomics.store(memory, 0, START_PROGRESS_INITIAL)
   const claim = new Int32Array(allocateSharedControl(Int32Array.BYTES_PER_ELEMENT))
   initializeBootstrapClaim(claim)
-  const { hold: threadPark, preAttachedVfs } = threadParks.claimOrAllocate(laneId, pid)
-  return { memory, claim, threadPark, preAttachedVfs }
+  return { memory, claim }
+}
+
+/** A secondary thread image's buffers: its own new park, never a lane's staged one. */
+export function allocateThreadImageBuffers(
+  threadParks: ThreadParkManager,
+  pid: number,
+): Omit<ImageControlBuffers, "preAttachedVfs"> {
+  return { ...allocateImageWords(), threadPark: threadParks.allocate(pid) }
 }
 
 /** Register an image with ProcessOwner while retaining and settling its `ThreadParkHold`. */

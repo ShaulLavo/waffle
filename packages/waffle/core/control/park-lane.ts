@@ -87,11 +87,16 @@ export const ParkLaneWord = objectFreeze({
 const PARK_LANE_WORDS = ParkLaneWord.STOP_ACK + 1
 export const PARK_LANE_BYTES = PARK_LANE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT
 
-/** An image's start permit: `PENDING` until an owner turn grants or revokes it. */
+/**
+ * An image's start permit: `PENDING` until an owner turn grants or revokes it. A secondary thread
+ * image moves on from `GRANTED` to `ENTERED` once the owner accepted its start report and answered
+ * its `thread-spawn` caller: only then does it enter `wasi_thread_start`.
+ */
 export const PermitState = objectFreeze({
   PENDING: 0,
   GRANTED: 1,
   REVOKED: 2,
+  ENTERED: 3,
 } as const)
 
 /** The image's job-stop acknowledgement cell in `lane`. */
@@ -125,6 +130,21 @@ export function awaitStartPermit(
     const permit = atomicsLoad(words, ParkLaneWord.PERMIT)
     if (permit === PermitState.REVOKED || stopped()) return false
     if (permit === PermitState.GRANTED) return admits()
+    atomicsWait(words, ParkLaneWord.PARK, parked)
+  }
+}
+
+/**
+ * Park a granted thread image, after its start report, until the owner lets it enter
+ * `wasi_thread_start`. Returns false when `stopped` reports the process ending first; the
+ * process's stop then ends the image.
+ */
+export function awaitThreadEnter(lane: SharedArrayBuffer, stopped: () => boolean): boolean {
+  const words = new Int32ArrayConstructor(lane, 0, ParkLaneWord.WAIT)
+  for (;;) {
+    const parked = atomicsLoad(words, ParkLaneWord.PARK)
+    if (stopped()) return false
+    if (atomicsLoad(words, ParkLaneWord.PERMIT) === PermitState.ENTERED) return true
     atomicsWait(words, ParkLaneWord.PARK, parked)
   }
 }

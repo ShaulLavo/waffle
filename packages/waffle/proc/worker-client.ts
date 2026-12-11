@@ -77,6 +77,7 @@ import {
   type RawItimerspec,
   type RawItimerval,
 } from "./owner/timer-codec.js"
+import { encodeOwnerThreadSpawn } from "./owner/thread-codec.ts"
 import {
   allocateForkCompletion,
   buildCompletionContext,
@@ -984,6 +985,15 @@ export class WorkerProcessClient {
       "claim_timer_signal refused",
     )
     return typedArrayByteLength(reply) === 0 ? null : decodeClaimTimerSignalReply(reply)
+  }
+  /**
+   * `wasi.thread-spawn`: the owner reserves a thread id and the page launches its image. Returns
+   * the thread id once the image ran its start section, or a negated errno.
+   */
+  threadSpawn(startArg: number): number {
+    if (!this.options.processOwner) return -ProcessErrno.NOTSUP
+    this.admit()
+    return this.runOwnerBlocking(encodeOwnerThreadSpawn(startArg))
   }
   killJob(job: number, signal: number): void {
     const sig = checkedKillSignal(signal)

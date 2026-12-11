@@ -52,6 +52,9 @@ function mountOwner() {
     type: OwnerControlType.ROOT,
     key: ROOT_KEY,
     directory: leader.directory,
+    slot: leader.slot,
+    pid: leader.pid,
+    contextKey: CALLER.contextKey,
     identity: leader.identity,
     pipeRegistry: pipes.handle(),
     vfsAllocator: new SharedArrayBuffer(8),
@@ -154,6 +157,17 @@ describe("owner thread-spawn", () => {
 
     owner.service.handle({ type: OwnerControlType.THREAD_READY, key: THREAD_IMAGE })
     expect(await owner.result(owner.main, id)).toBe(2)
+    // Only an accepted start report lets the image enter `wasi_thread_start`.
+    expect(image.permit()).toBe(PermitState.ENTERED)
+  })
+
+  test("a start report from an image the page retired lets nothing enter", async () => {
+    const owner = mountOwner()
+    const { payload } = await owner.spawn(owner.main)
+    const image = owner.admit(payload!, THREAD_IMAGE)
+    owner.service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: THREAD_IMAGE })
+    owner.service.handle({ type: OwnerControlType.THREAD_READY, key: THREAD_IMAGE })
+    expect(image.permit()).toBe(PermitState.GRANTED)
   })
 
   test("a thread asking for a thread launches into its epoch's main image", async () => {

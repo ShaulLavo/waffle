@@ -203,6 +203,18 @@ export const ImageHolder = objectFreeze({
 })
 export type ImageHolder = (typeof ImageHolder)[keyof typeof ImageHolder]
 
+/** What a guest image registers beside its request area. */
+export interface OwnerImageRegistration {
+  readonly parkLane?: SharedArrayBuffer
+  readonly onAccepted?: () => void
+  readonly onSettled?: (proven: boolean) => void
+  /**
+   * A secondary thread image: it binds the `thread-spawn` reservation `ticket` in the epoch of
+   * main image `mainImage`, with its own park lane, instead of registering a process image.
+   */
+  readonly thread?: Readonly<{ mainImage: number; ticket: number; parkLane: SharedArrayBuffer }>
+}
+
 /** The process owner faulted; the runtime's process layer is gone. */
 class ProcessOwnerFault extends Error {
   override readonly name = "ProcessOwnerFault"
@@ -673,11 +685,7 @@ export class ProcessOwnerHost {
     filesystem: VfsIdentity,
     holder: ImageHolder = ImageHolder.EMBEDDER,
     area: OwnerRequestArea = this.allocateArea(),
-    extra?: {
-      readonly parkLane?: SharedArrayBuffer
-      readonly onAccepted?: () => void
-      readonly onSettled?: (proven: boolean) => void
-    },
+    extra?: OwnerImageRegistration,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++
     const attachments = new MessageChannelConstructor()
@@ -701,14 +709,25 @@ export class ProcessOwnerHost {
     extra?.onAccepted?.()
     try {
       this.post(
-        {
-          ...this.image(key, root, transport, filesystem),
-          ...(holder === ImageHolder.COMMAND ? { hostCommand: true } : {}),
-          lane: area.lane,
-          body: area.body,
-          ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
-          kickPort: kickChannel.port1,
-        },
+        extra?.thread
+          ? {
+              type: OwnerControlType.ADMIT_THREAD,
+              key,
+              mainImage: extra.thread.mainImage,
+              ticket: extra.thread.ticket,
+              lane: area.lane,
+              body: area.body,
+              parkLane: extra.thread.parkLane,
+              kickPort: kickChannel.port1,
+            }
+          : {
+              ...this.image(key, root, transport, filesystem),
+              ...(holder === ImageHolder.COMMAND ? { hostCommand: true } : {}),
+              lane: area.lane,
+              body: area.body,
+              ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
+              kickPort: kickChannel.port1,
+            },
         [kickChannel.port1],
         this.launchBackings.get(transport),
       )

@@ -259,6 +259,7 @@ export class BrowserProcessBroker {
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
+      launchThread: (payload) => this.images.launchThread(payload),
       forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
@@ -401,6 +402,8 @@ export class BrowserProcessBroker {
       {
         suspended: () => this.suspended,
         processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
+        threadReady: (key) => this.owners.threadReady(key),
+        threadFailed: (ticket) => this.owners.threadFailed(ticket),
         retireProcessOwnerImage: (key) => {
           this.forkPrecommit.retirePending(key)
           return this.owners.host.retireImage(key)

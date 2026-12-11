@@ -1,11 +1,9 @@
 import {
-  WASM_FATAL_IMPORT,
   WASM_MEMORY_NAME,
   WasmCustomSection,
   WasmImportKind,
   WasmImportModule,
   WasmValType,
-  WasmWaitImport,
 } from "./wasm-format.ts"
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts"
 import { pages, type WasmPages } from "./reservations.js"
@@ -168,30 +166,6 @@ export function threadModuleDeclaration(
 }
 type Signature = { parameters: number[]; results: number[] }
 type ThreadFunctionImport = { module: string; name: string; type: number }
-/**
- * The imports a threaded source may declare: `wasi.thread-spawn` and these Preview 1 functions,
- * which the supervised thread route serves (docs/host-abi.md#threaded-program-imports). The libc
- * profile's `runtime_fs` and `runtime_proc` imports are not among them yet.
- */
-const threadSignatures: Readonly<Record<string, readonly number[]>> = {
-  args_get: [0x7f, 0x7f],
-  args_sizes_get: [0x7f, 0x7f],
-  environ_get: [0x7f, 0x7f],
-  environ_sizes_get: [0x7f, 0x7f],
-  clock_time_get: [0x7f, 0x7e, 0x7f],
-  random_get: [0x7f, 0x7f],
-  sched_yield: [],
-  fd_read: [0x7f, 0x7f, 0x7f, 0x7f],
-  fd_write: [0x7f, 0x7f, 0x7f, 0x7f],
-  fd_pread: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f],
-  fd_pwrite: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f],
-  fd_seek: [0x7f, 0x7e, 0x7f, 0x7f],
-  fd_tell: [0x7f, 0x7f],
-  fd_fdstat_get: [0x7f, 0x7f],
-  fd_filestat_get: [0x7f, 0x7f],
-  fd_close: [0x7f],
-  proc_exit: [0x7f],
-}
 function text(reader: Reader): string {
   return new TextDecoder("utf-8", { fatal: true }).decode(reader.take(reader.u32()))
 }
@@ -245,52 +219,18 @@ function threadImports(data: Uint8Array | undefined) {
   }
   return { functions, memories }
 }
-/** A threaded source imports a function the supervised thread route does not serve. */
-export class UnsupportedThreadImportError extends WebAssembly.CompileError {
-  constructor(
-    readonly module: string,
-    readonly field: string,
-  ) {
-    super(
-      `Threaded programs cannot import ${module}.${field}: the thread route serves only ` +
-        "wasi.thread-spawn and its listed Preview 1 functions",
-    )
-    this.name = "UnsupportedThreadImportError"
-  }
-}
-function threadImportParameters(value: ThreadFunctionImport): readonly number[] {
-  if (value.module === "wasi" && value.name === "thread-spawn") return [WasmValType.I32]
-  if (value.module === WasmImportModule.WasiPreview1 && Object.hasOwn(threadSignatures, value.name))
-    return threadSignatures[value.name]!
-  throw new UnsupportedThreadImportError(value.module, value.name)
-}
-/** The imports interrupt instrumentation adds, which a prepared module already has. */
-const INSTRUMENTATION_IMPORTS: ReadonlySet<string> = new Set<string>(
-  [WASM_FATAL_IMPORT].concat(Object.values(WasmWaitImport)),
-)
-
-function isInstrumentation(value: ThreadFunctionImport): boolean {
-  return value.module === WasmImportModule.RuntimeProc && INSTRUMENTATION_IMPORTS.has(value.name)
-}
-
-export interface ThreadSourceOptions {
-  /** The bytes are a prepared program, already instrumented: its instrumentation imports are
-   * the interrupt route's, not guest imports, and `hasRequiredImports` checks them. */
-  readonly prepared?: boolean
+function isThreadSpawn(value: ThreadFunctionImport): boolean {
+  return value.module === "wasi" && value.name === "thread-spawn"
 }
 
 /** Source-only admission. Reflection cannot certify imported memory limits or function types. */
-export function inspectThreadSource(
-  data: Uint8Array,
-  options: ThreadSourceOptions = {},
-): ThreadModuleDeclaration | undefined {
+export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration | undefined {
   const sections = threadSections(data)
   if (!sections) return undefined
   const imported = threadImports(sections.get(2))
   if (!imported) return undefined
   const { functions, memories } = imported
-  if (!functions.some((value) => value.module === "wasi" && value.name === "thread-spawn"))
-    return undefined
+  if (!functions.some(isThreadSpawn)) return undefined
   const fail = (): never => {
     throw new WebAssembly.CompileError("Unsupported threaded Preview 1 source shape or signature")
   }
@@ -303,20 +243,12 @@ export function inspectThreadSource(
     importedMemory.declaration.kind !== "shared"
   )
     fail()
-  if (
-    sections.has(5) ||
-    functions.filter((value) => value.module === "wasi" && value.name === "thread-spawn").length !==
-      1
-  )
-    fail()
+  const spawns = functions.filter(isThreadSpawn)
+  if (sections.has(5) || spawns.length !== 1) fail()
   const typesReader = new Reader(sections.get(1) ?? new Uint8Array([0]))
   const types = Array.from({ length: typesReader.u32() }, () => signature(typesReader))
-  for (const value of functions) {
-    if (options.prepared === true && isInstrumentation(value)) continue
-    const parameters = threadImportParameters(value)
-    const results = value.name === "proc_exit" ? [] : [0x7f]
-    if (!matchesSignature(types[value.type], parameters, results)) fail()
-  }
+  // Every other import links against the image's ordinary Preview 1 and runtime namespaces.
+  if (!matchesSignature(types[spawns[0]!.type], [WasmValType.I32], [WasmValType.I32])) fail()
   const functionReader = new Reader(sections.get(3) ?? new Uint8Array([0]))
   const indices = functions
     .map((value) => value.type)

@@ -16,6 +16,7 @@ import {
   GroupPlan,
   type ProcessGuestPlan,
   type ProcessPlan,
+  type RuntimeReservations,
 } from "../../memory/reservations.js"
 import type { NetworkEgress } from "../net/outbound.js"
 import { ProcessEgress } from "./network-egress.js"
@@ -26,12 +27,20 @@ import {
   registerOwnerWithThreadPark,
   ThreadParkManager,
 } from "./thread-park.js"
-import { threadModuleDeclaration, moduleMemoryDeclarations } from "../../memory/declarations.js"
+import {
+  threadModuleDeclaration,
+  moduleMemoryDeclarations,
+  type ThreadModuleDeclaration,
+} from "../../memory/declarations.js"
+import { WasiThreads } from "../../memory/wasm-format.js"
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts"
+import type { ThreadLaunchHost, ThreadProcessEnd } from "./threads/launch.js"
+import type { ProcessThreadImages } from "./threads/images.js"
 import { SenderAdmission, senderRevoked, type ChildExecAccessState } from "./sender-admission.js"
 import { TerminalOutputs } from "./terminal-outputs.js"
 import { CommandScopes } from "./command-scopes.js"
 import { RootDirectories } from "./root-directories.js"
-import { WorkerImage, type StopDrain } from "./worker-image.js"
+import { WorkerImage, type DetachedWorkerExit, type StopDrain } from "./worker-image.js"
 import { claimBootstrapCapabilities } from "./bootstrap-claims.js"
 import { ReadyWorkerPool } from "./worker-pool.js"
 import {
@@ -61,13 +70,20 @@ import {
   filesystemAttachment,
   ownerAttachment,
   parkAttachment,
+  perThreadAttachment,
   socketAttachment,
   ThreadAttachmentEpoch,
   waitAttachment,
   type OwnerRegistration,
   type PostedAttachments,
+  type ThreadAttachmentProvider,
 } from "./thread-attachments.js"
-import type { ImageHost, ImageLaunch, RuntimeChild } from "./image-records.js"
+import type {
+  ImageHost,
+  ImageLaunch,
+  RuntimeChild,
+  SharedGuestImages,
+} from "./image-records.js"
 import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
@@ -122,6 +138,17 @@ import { GroupIntent } from "./group-membership.js"
 /** The initial thread of a process image, the only thread attached in a non-threaded image. */
 const MAIN_THREAD = Object.freeze({ tid: MAIN_THREAD_ID })
 
+/** The thread component, once loaded: its image launcher and its process-wide stop. */
+interface ThreadComponent {
+  readonly images: ProcessThreadImages
+  readonly stop: (host: ThreadLaunchHost, main: RuntimeChild) => Promise<void>[]
+}
+
+/** The shared memory a supervised-wait revocation notifies: its group's or its process's. */
+function imageSharedMemory(child: RuntimeChild): ArrayBufferLike | undefined {
+  return child.group?.group.buffer() ?? child.sharedGuest?.memory?.buffer
+}
+
 /** Caps how long cooperative exec waits for the outgoing Worker's exit proof. */
 const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS
 
@@ -138,6 +165,8 @@ export class ProcessImages {
   readonly unproven = new UnprovenWorkers()
   readonly #imageStops = new Map<number, Promise<void>>()
   readonly #execUnmappingWaits = new ExecUnmappingWaiters()
+  /** The thread component, loaded on the runtime's first `thread-spawn`. */
+  #threadComponent?: Promise<ThreadComponent>
   #operations?: OperationOwner
   #operationsUnavailable = false
 
@@ -457,7 +486,14 @@ export class ProcessImages {
   canConfirmExit(pid: number): boolean | undefined {
     const child = this.children.get(pid)
     if (!child) return
-    return child.threads !== undefined || child.acknowledged || child.failed
+    // A threaded process stays unacknowledged until its stop fences every image's lanes; its exit
+    // is confirmed once the image that ended it reported.
+    return (
+      child.threads !== undefined ||
+      child.sharedGuest?.ended === true ||
+      child.acknowledged ||
+      child.failed
+    )
   }
 
   generation(pid: number): number | undefined {
@@ -626,8 +662,14 @@ export class ProcessImages {
     }
     return states
   }
-  private workerPlan(context: ProcessContext, options: WorkerLaunchOptions): ProcessPlan {
-    const guest = workerGuestPlan(options)
+  private workerPlan(
+    context: ProcessContext,
+    options: WorkerLaunchOptions,
+    shared?: SharedGuestImages,
+  ): ProcessPlan {
+    const guest: ProcessGuestPlan = shared
+      ? { kind: "shared-alias", alias: shared.alias, owner: shared.backing.owner }
+      : workerGuestPlan(options)
     const group = this.workerGroupPlan(options)
     return {
       pid: context.pid,
@@ -710,11 +752,12 @@ export class ProcessImages {
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker admission")
       const threaded = threadModuleDeclaration(options.request.module)
-      if (threaded && graphics) throw new Error("Threaded guests do not accept graphics grants")
-      if (threaded) return this.launchThreadWorker(context, options, threaded, egress)
+      if (threaded && (graphics || options.memoryGroup))
+        throw new Error("A threaded guest takes no graphics grant or memory group")
       if (
+        !threaded &&
         WebAssembly.Module.imports(options.request.module).some(
-          (entry) => entry.module === "wasi" && entry.name === "thread-spawn",
+          (entry) => entry.module === WasiThreads.Module && entry.name === WasiThreads.Spawn,
         )
       )
         throw new Error("Threaded Preview 1 requires validated source bytes")
@@ -723,6 +766,7 @@ export class ProcessImages {
         { ...options, network, graphics },
         options[preview1Launch] === true ? this.#operations : undefined,
         egress,
+        threaded,
       )
     } catch (error) {
       if (
@@ -845,6 +889,7 @@ export class ProcessImages {
     options: WorkerLaunchOptions<T>,
     diagnostics: OperationOwner | undefined,
     egress: NetworkEgress | undefined,
+    threaded?: ThreadModuleDeclaration,
   ): ProcessHandle {
     if (this.host.suspended()) {
       options.network?.dispose()
@@ -862,7 +907,14 @@ export class ProcessImages {
       )
     }
     const state = workerProcessState(transport)
-    const ticket = this.options.reservations.admit(this.workerPlan(context, options))
+    const sharedGuest = threaded && this.createSharedGuest(context, transport, threaded, options)
+    let ticket: ReturnType<RuntimeReservations["admit"]>
+    try {
+      ticket = this.options.reservations.admit(this.workerPlan(context, options, sharedGuest))
+    } catch (error) {
+      if (sharedGuest) this.abandonSharedGuest(sharedGuest)
+      throw error
+    }
     if (options.graphics) retainGraphicsControls(ticket, options.graphics)
     const filesystem = filesystemIdentity(transport)
     let buffers: ReturnType<typeof allocateImageControlBuffers>
@@ -870,6 +922,7 @@ export class ProcessImages {
       buffers = allocateImageControlBuffers(this.threadParks, filesystem.laneId, context.pid)
     } catch (error) {
       ticket.abort()
+      if (sharedGuest) this.abandonSharedGuest(sharedGuest)
       throw error
     }
     const { memory, claim, threadPark, preAttachedVfs } = buffers
@@ -914,6 +967,7 @@ export class ProcessImages {
       graphics: options.graphics,
       wake: options.wake,
       ...(options.executableName ? { executableName: options.executableName } : {}),
+      ...(sharedGuest ? { sharedGuest } : {}),
     }
     this.captureImageState(child)
     this.children.set(context.pid, child)
@@ -997,6 +1051,7 @@ export class ProcessImages {
       socketLane: this.socketLanes.connectionOf(child.socketLane),
       parkLane: posted[AttachmentName.PARK] as SharedArrayBuffer,
       graphics: options.graphics?.connection,
+      ...(sharedGuest ? { sharedMemory: this.transferSharedGuest(sharedGuest) } : {}),
     }
     const group = child.group?.launch()
     if (group) Object.assign(request, { memoryGroup: group.request })
@@ -1017,6 +1072,70 @@ export class ProcessImages {
     return { terminate: () => this.stopWorker(child) }
   }
   /**
+   * The shared memory of a threaded process's epoch, charged once at its declared maximum, and
+   * the main image's alias of it.
+   */
+  private createSharedGuest(
+    context: ProcessContext,
+    transport: WorkerProcessTransport,
+    declaration: ThreadModuleDeclaration,
+    launch: WorkerLaunchOptions,
+  ): SharedGuestImages {
+    const backing = this.options.reservations.sharedGuests.create({
+      ...declaration,
+      owner: {
+        directory: workerProcessDirectoryId(transport),
+        pid: context.pid,
+        generation: context.generation,
+      },
+    })
+    try {
+      const alias = backing.alias({
+        kind: "image",
+        thread: { ...backing.owner, tid: MAIN_THREAD_ID },
+      })
+      const shared: SharedGuestImages = {
+        backing,
+        alias,
+        launch,
+        threads: new Map(),
+        sealed: false,
+        ended: false,
+      }
+      // The outcome is readable until the incarnation is collected, which can precede the fence.
+      context.registerRevocation(() => this.sealSharedGuest(context, shared))
+      return shared
+    } catch (error) {
+      void backing.fence({ kind: "no-agent" }).finally(() => backing.retire())
+      throw error
+    }
+  }
+  /** A selected outcome closes the backing to new images; an exec replacement selects none. */
+  private sealSharedGuest(context: ProcessContext, shared: SharedGuestImages): void {
+    const winner = readOutcome(context.outcome)
+    if (!winner) return
+    shared.backing.seal(winner)
+    shared.sealed = true
+  }
+  /** No Worker ever received the backing: it retires at once. */
+  private abandonSharedGuest(shared: SharedGuestImages): void {
+    try {
+      shared.alias.abortBeforeTransfer()
+    } catch (error) {
+      this.host.report(error)
+    }
+    shared.retiring ??= shared.backing
+      .fence({ kind: "no-agent" })
+      .then(() => void shared.backing.retire())
+      .catch((error) => this.host.report(error))
+  }
+  /** The main image's alias, transferred once its ticket launched. */
+  private transferSharedGuest(shared: SharedGuestImages): WebAssembly.Memory {
+    const { memory } = shared.alias.transfer()
+    shared.memory = memory
+    return memory
+  }
+  /**
    * A start request that never reached its Worker: release what it would have carried. The park
    * hold is the guest's from allocation, before any attachment exists, so its unposted witness is
    * given here too (it is idempotent after the park attachment's own).
@@ -1025,6 +1144,7 @@ export class ProcessImages {
     child.failed = true
     child.attachments?.detach(MAIN_THREAD, DetachWitness.UNPOSTED)
     child.attachments?.retire()
+    if (child.sharedGuest && !child.sharedGuest.memory) this.abandonSharedGuest(child.sharedGuest)
     child.threadPark?.abortUnposted()
     this.disposeNotifications(child)
     this.disposeNetwork(child)
@@ -1041,12 +1161,10 @@ export class ProcessImages {
     const { context, transport, filesystem } = child
     const park = child.threadPark!
     const report = (error: unknown) => this.host.report(error)
-    return new ThreadAttachmentEpoch(
-      child.generation,
-      [
+    const mainProviders: ThreadAttachmentProvider[] = [
         parkAttachment(park, (view) => this.owners.signals.registerPark(context.pid, view)),
-        // The image's shared memory, which a revocation's waker notifies: its group's today.
-        waitAttachment(park.sab, () => child.group?.group.buffer(), report),
+        // The image's shared memory, which a revocation's waker notifies.
+        waitAttachment(park.sab, () => imageSharedMemory(child), report),
         socketAttachment(this.socketLanes, () => {
           child.socketLane = this.socketLanes.prepare(options, transport, filesystem)
           return child.socketLane
@@ -1076,9 +1194,88 @@ export class ProcessImages {
           retire: (key) => this.host.retireProcessOwnerImage(key),
           stopped: (key, proven) => this.host.processOwnerImageStopped(key, proven),
         }),
-      ],
+      ]
+    // Each thread attaches its own lanes; a threaded process's thread component provides them.
+    return new ThreadAttachmentEpoch(
+      child.generation,
+      mainProviders.map((provider) =>
+        perThreadAttachment(provider.name, (thread) => {
+          if (thread.tid === MAIN_THREAD_ID) return provider
+          const threadAttachment = child.sharedGuest?.threadAttachment
+          if (!threadAttachment)
+            throw new ProcessError(ProcessErrno.AGAIN, "process runs no thread images")
+          return threadAttachment(provider.name, thread)
+        }),
+      ),
       report,
     )
+  }
+  /**
+   * The owner reserved a thread for `thread-spawn` and asks for its image. The thread component
+   * builds it through the same launcher steps as its process's main image.
+   */
+  launchThread(payload: ThreadLaunchPayload): void {
+    this.#threadComponent ??= import("./threads/launch.js").then((module) => ({
+      images: module.createThreadImages(this.threadLaunchHost()),
+      stop: module.stopThreadImages,
+    }))
+    void this.#threadComponent.then(
+      (component) => component.images.launch(payload),
+      (error) => {
+        this.host.threadFailed(payload.ticket)
+        this.host.report(error)
+      },
+    )
+  }
+  private threadLaunchHost(): ThreadLaunchHost {
+    return (this.#threadHost ??= {
+      reservations: this.options.reservations,
+      threadParks: this.threadParks,
+      socketLanes: this.socketLanes,
+      filesystem: this.options.filesystem,
+      workers: this.owners.workers,
+      pipes: this.owners.pipes,
+      terminalOutputs: this.owners.terminalOutputs,
+      hostIdentity: this.owners.hostIdentity,
+      images: this.host,
+      registerPark: (pid, view) => this.owners.signals.registerPark(pid, view),
+      mainImage: (pid, key) => {
+        const child = this.children.get(pid)
+        return child?.ownerImage === key && this.currentChild(child) ? child : undefined
+      },
+      processMessage: (main, data) => this.threadProcessMessage(main, data),
+      processEnded: (main, data) => this.threadEndedProcess(main, data),
+      processFailed: (main, error) => {
+        if (!this.currentChild(main)) return
+        main.sharedGuest!.ended = true
+        main.context.fail(error)
+      },
+    })
+  }
+  #threadHost?: ThreadLaunchHost
+  /** A runtime-proc message from a thread image of `main`'s process. */
+  private threadProcessMessage(main: RuntimeChild, data: WorkerProcessMessage): void {
+    if (!this.currentChild(main)) return
+    let selected: ReturnType<typeof readOutcome>
+    try {
+      selected = readOutcome(main.context.outcome)
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error
+      selected = null
+    }
+    this.childProcessMessage(main, data, main.sharedGuest!.launch!, selected, isRevoked(main.filesystem))
+  }
+  /**
+   * A thread image ended its process: it claimed an exit, a fatal signal or a failure, or its
+   * Worker failed. The process's stop then ends every image, the main image's included.
+   */
+  private threadEndedProcess(main: RuntimeChild, data: ThreadProcessEnd): void {
+    if (!this.currentChild(main)) return
+    const context = main.context
+    main.sharedGuest!.ended = true
+    if (data.type === WorkerMessageType.EXIT && data.signal) context.defaultSignal(data.signal)
+    else if (data.type === WorkerMessageType.EXIT) context.exit(data.code)
+    else context.fail(new Error(data.message))
   }
   /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
   settleOwnerPorts(key: number): void {
@@ -1191,7 +1388,11 @@ export class ProcessImages {
     entered: boolean,
   ): void {
     const { context, filesystem } = child
-    child.acknowledged = true
+    // Another image of a threaded process may still be inside a lane section: the process's stop
+    // fences the lanes before anything is reaped.
+    const alone = !child.sharedGuest?.threads.size
+    child.acknowledged = alone
+    if (child.sharedGuest) child.sharedGuest.ended = true
     // The terminal claim comes first; resources retire after it.
     if (data.type === WorkerMessageType.EXIT && data.signal) context.defaultSignal(data.signal)
     else if (data.type === WorkerMessageType.EXIT) context.exit(data.code)
@@ -1200,7 +1401,7 @@ export class ProcessImages {
     else context.fail(new Error(data.message))
     this.disposeNotifications(child)
     this.disposeNetwork(child)
-    child.reaped = this.options.filesystem.reap(filesystem)
+    if (alone) child.reaped = this.options.filesystem.reap(filesystem)
     if (child.reaped) void child.reaped.catch(() => {})
     if (data.cleanupErrors?.length)
       this.host.report(new Error(`Worker cleanup: ${data.cleanupErrors.join("; ")}`))
@@ -1559,7 +1760,10 @@ export class ProcessImages {
     const token = child.directoryToken
     const ownerImage = child.ownerImage
     const detached = child.workerImage?.detachExitObserver()
-    const settleTicket = detached?.settleTicket
+    // A shared alias settles its ticket through its own stop, on the same exit proof.
+    const shared = child.sharedGuest
+    const settleTicket = shared ? undefined : detached?.settleTicket
+    if (shared && detached) this.retireSharedGuest(child, shared, detached.observer)
     const settle = (proven: boolean) => {
       settleTicket?.(proven)
       this.#directories.stopped(directory, token, proven)
@@ -1588,6 +1792,49 @@ export class ProcessImages {
     })
     return settled ? undefined : wait
   }
+  /**
+   * The main image of a threaded process stopped. Its alias settles once its Worker's exit is
+   * proven; an unproven exit keeps the backing charged as debt. The backing retires after the
+   * `images` fence, which needs every image's stop started first: the thread images' stops
+   * started with the main image's, and each starts its alias stop before it settles.
+   */
+  private retireSharedGuest(
+    child: RuntimeChild,
+    shared: SharedGuestImages,
+    observer: DetachedWorkerExit["observer"],
+  ): void {
+    const aliasStop = shared.alias.stop({
+      idle: () => {},
+      terminate: () =>
+        new Promise<void>((resolve, reject) =>
+          observer.whenExited((proven) =>
+            proven ? resolve() : reject(new Error("the main image's Worker exit is unproven")),
+          ),
+        ),
+      cleanup: () => {},
+    })
+    aliasStop.catch(() => {})
+    shared.retiring ??= this.fenceSharedGuest(child, shared, aliasStop)
+  }
+  private async fenceSharedGuest(
+    child: RuntimeChild,
+    shared: SharedGuestImages,
+    aliasStop: Promise<unknown>,
+  ): Promise<void> {
+    const threadStops = Array.from(shared.threads.values(), (record) => record.stopped.promise)
+    await Promise.allSettled(threadStops)
+    try {
+      if (!shared.sealed) throw new Error("a threaded process stopped without an outcome")
+      await shared.backing.fence({
+        kind: "images",
+        revoked: Promise.allSettled([child.revocation, aliasStop]),
+      })
+    } catch (error) {
+      shared.backing.fail(error)
+      this.host.report(error)
+    }
+    shared.backing.retire()
+  }
   /** The stop witness of the image's Worker: its attachments detach and the epoch closes. */
   private detachAttachments(child: RuntimeChild, witness: DetachWitness): void {
     child.attachments?.detach(MAIN_THREAD, witness)
@@ -1610,6 +1857,9 @@ export class ProcessImages {
     if (child.stopped) return
     child.stopped = true
     const errors: unknown[] = []
+    // A threaded process's other images stop beside its main image. A process with none takes no
+    // extra turn before its own stop.
+    const threadStops = child.sharedGuest?.threads.size ? await this.stopThreadImages(child) : []
     this.disposeNetwork(child)
     // Socket detach, filesystem quiescence and the owner's acknowledgement, before terminate's
     // counted-message drain. The image fence usually joined them already.
@@ -1631,7 +1881,15 @@ export class ProcessImages {
       errors,
     )
     await settleStop(() => child.cleanup?.(), errors)
+    for (const stopped of await Promise.allSettled(threadStops))
+      if (stopped.status === "rejected") this.host.report(stopped.reason)
     if (errors.length) throw new AggregateError(errors, "Child native resource stop failed")
+  }
+  /** Start the stop of every thread image of `child`'s process; none when it has none. */
+  private async stopThreadImages(child: RuntimeChild): Promise<Promise<void>[]> {
+    if (!this.#threadComponent) return []
+    const component = await this.#threadComponent
+    return component.stop(this.threadLaunchHost(), child)
   }
   /**
    * The owner refuses the image's requests once its outcome is published, its admission is
