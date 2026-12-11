@@ -18,7 +18,6 @@ import {
   GO,
   MAIN_FD,
   MAIN_FDSTAT,
-  NEVER,
   PATHS,
   READY,
   READ_BUFFER,
@@ -47,13 +46,16 @@ import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 // call that resolved the number before a renumber and reached the kernel after it must run on
 // the new slot, never fail EBADF: the number was open the whole time.
 //
-// Main pauses between renumbers, as a program moving a descriptor does. A back-to-back renumber
-// loop can make every rerun of a multi-request call lose again, until the call answers EBADF after
-// its last attempt (`REPLACED_CALL_ATTEMPTS`).
+// A replaced call runs again at most `REPLACED_CALL_ATTEMPTS` times; past that it answers EBADF.
+// Main renumbers again only once the thread finished a call since main last looked, so one call
+// loses to at most two renumbers (three attempts) however slowly the host runs it. A fixed pause
+// between renumbers is not enough: on a loaded host one request outlasts many pauses, and every
+// rerun can lose again.
 
 const RENUMBERS = 120
-const RENUMBER_PAUSE_NS = 100_000
 const CREATES = 200
+/** How often main, waiting for the thread's next call, looks again whether the thread is done. */
+const PROGRESS_RECHECK_NS = 1_000_000
 /** Answer slots. */
 const MAIN_FAILED = 0
 const SUCCEEDED = 1
@@ -73,6 +75,9 @@ const EVENT_ERROR = 8
 const THREAD_NAME = 2432
 const LETTERS = 26
 const LETTER_A = "a".charCodeAt(0)
+/** The thread's finished calls, and the count main last renumbered after. */
+const CALLS = 2448
+const SEEN = 2452
 const SEEK_SET = 0
 /** Descriptors the open count probes: every one the test opens is below this. */
 const PROBED_FDS = 64
@@ -98,10 +103,22 @@ const openAt = (path: number, oflags: number, rights: bigint, out: number) =>
 const countFailure = (expression: string) =>
   `(if ${expression} (then (i32.store (i32.const ${answer(MAIN_FAILED)}) (i32.add ${loaded(answer(MAIN_FAILED))} (i32.const 1)))))`
 
-/** Pause, open the target again and renumber the fresh descriptor onto the thread's number. */
+/** Main waits until the thread finished a call since main's last renumber, or is done. */
+const awaitProgress = `(block $moved (loop $progress
+    (br_if $moved (i32.ne (i32.atomic.load (i32.const ${CALLS})) ${loaded(SEEN)}))
+    (br_if $moved (i32.atomic.load (i32.const ${DONE})))
+    (drop (memory.atomic.wait32 (i32.const ${CALLS}) ${loaded(SEEN)} (i64.const ${PROGRESS_RECHECK_NS})))
+    (br $progress)))
+  (i32.store (i32.const ${SEEN}) (i32.atomic.load (i32.const ${CALLS})))`
+
+/** The thread counts a finished call and wakes main. */
+const progressed = `(drop (i32.atomic.rmw.add (i32.const ${CALLS}) (i32.const 1)))
+  (drop (memory.atomic.notify (i32.const ${CALLS}) (i32.const 1)))`
+
+/** After the thread's next call, open the target again and renumber it onto the thread's number. */
 const renumberOnce = (oflags: number, rights: bigint) =>
   [
-    `(drop (memory.atomic.wait32 (i32.const ${NEVER}) (i32.const 0) (i64.const ${RENUMBER_PAUSE_NS})))`,
+    awaitProgress,
     countFailure(openAt(PATHS, oflags, rights, SECOND_FD)),
     countFailure(`(call $fd_renumber ${loaded(SECOND_FD)} ${loaded(MAIN_FD)})`),
   ].join("\n")
@@ -224,6 +241,7 @@ for (const family of FAMILIES) {
         (block $stopped (loop $call
           ${family.call}
           ${tally}
+          ${progressed}
           (if (i32.eqz (local.get $i)) (then ${set(READY)}))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br_if $stopped (i32.atomic.load (i32.const ${GO})))
@@ -267,6 +285,7 @@ function creatingRace(create: string): Promise<unknown> {
       (i32.store8 (i32.const ${THREAD_NAME + 1}) ${letter(`(i32.rem_u (local.get $i) (i32.const ${LETTERS}))`)})
       ${create}
       ${tally}
+      ${progressed}
       (if (i32.eqz (local.get $i)) (then ${set(READY)}))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $create)))`,

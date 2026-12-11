@@ -33,7 +33,10 @@ descriptor.
 The retry is also bounded (`REPLACED_CALL_ATTEMPTS`). A thread that renumbers onto the descriptor
 back to back can make every attempt of a multi-request call lose again. The kernel serves lanes
 in turn, so the same interleaving repeats: a `path_open` or `mkdir` beneath a directory renumbered
-in a tight loop answers `EBADF` after its last attempt.
+in a tight loop answers `EBADF` after its last attempt. A fixed pause between renumbers does not
+prevent it on a loaded host, where one request outlasts many pauses: with a 0.1 ms pause, about
+1 in 100 runs of these race tests on one busy core failed this way. The race tests therefore
+renumber only after the thread finished another call.
 
 Waffle libc and Rust std never move a directory descriptor while another thread opens beneath
 it: `open` and Rust's `File::open` resolve against the preopen or the working directory, and
@@ -86,8 +89,8 @@ scope.
 
 ## Verification
 
-- `tests/thread-descriptor-races.test.ts` passes with main renumbering back to back (no pause),
-  and the exclusive-create test sees no `EBADF`.
+- `tests/thread-descriptor-races.test.ts` passes with main renumbering back to back (no wait for
+  the thread's progress), and the exclusive-create test sees no `EBADF`.
 - New two-thread tests for each row of the table: a renumber after the state change never fails
   the call.
 - Close and `dup2` of a descriptor another thread is reading: the read finishes on the old
