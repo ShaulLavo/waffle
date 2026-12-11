@@ -1,8 +1,6 @@
 import { PollEvent } from "../../core/wasi/poll-event.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 
-export { PollEvent }
-
 const POLL_ALWAYS_REPORTED = PollEvent.POLLERR | PollEvent.POLLHUP | PollEvent.POLLNVAL
 
 export interface PollTarget {

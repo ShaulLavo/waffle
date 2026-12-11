@@ -11,7 +11,7 @@ import {
   wasiRightsToKernelMask,
   type SlotGrant,
 } from "./grant.js"
-import { PollEvent } from "./readiness.js"
+import { PollEvent } from "../../core/wasi/poll-event.js"
 import {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,

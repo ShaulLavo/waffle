@@ -1,4 +1,5 @@
-import { EAGAIN, EHOSTUNREACH, EIO, ENOTSUP, EPIPE } from "../core/control/errno.js"
+import { EAGAIN, EBADF, EHOSTUNREACH, EIO, ENOTSUP, EPIPE } from "../core/control/errno.js"
+import { socketPollState } from "../core/wasi/poll-state.js"
 import { wasiErrnoFromCode } from "../core/control/errno-names.js"
 import { guardedStream } from "./guarded-stream.js"
 import {
@@ -52,21 +53,28 @@ class SocketStream implements Stream {
   }
   readiness(): Readiness {
     this.checkActive()
-    if (this.closed || this.initialError)
+    if (this.closed)
+      return { readable: true, writable: true, hangup: true, nbytes: 0, error: EBADF }
+    // A connect that failed when the socket opened shut both directions, with its error pending.
+    if (this.initialError)
       return {
         readable: true,
         writable: true,
         hangup: true,
         nbytes: 0,
-        error: this.initialError || 8,
+        poll: socketPollState({ readable: true, writable: true, hangup: true, error: true }),
+        error: this.initialError,
       }
     const state = this.host.socketState(this.handle)
-    return { ...state, error: state.error ? errno(state.error) : undefined }
+    const error = state.error ? errno(state.error) : undefined
+    // A handle the host no longer knows is a closed descriptor, not a socket error.
+    if (error === EBADF) return { ...state, error }
+    return { ...state, poll: socketPollState({ ...state, error: error !== undefined }), error }
   }
   private result(result: number): number {
     if (result >= 0) return result
     if (result === AGAIN) return -EAGAIN
-    if (result === BADF) return -8
+    if (result === BADF) return -EBADF
     return -errno(this.host.socketState(this.handle).error)
   }
   protected io(operation: () => number, blocking: boolean): number {
@@ -80,7 +88,7 @@ class SocketStream implements Stream {
     }
   }
   tryRead(chunks: readonly Uint8Array[]): number {
-    if (this.closed) return -8
+    if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     let total = 0
     for (let i = 0; i < chunks.length; i++) {
@@ -156,7 +164,7 @@ class SocketStream implements Stream {
   }
   shutdown(how: number): number {
     this.checkActive()
-    if (this.closed) return -8
+    if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     if (how & 1) this.host.shutdownRead(this.handle)
     if (how & 2) {
@@ -196,13 +204,13 @@ class ListenerStream extends SocketStream {
     return -(this.initialError || 53)
   }
   accept(flags: number): Stream | number {
-    if (this.closed) return -8
+    if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     const handle = this.io(
       () => {
         const result = this.host.accept(this.handle)
         if (result === AGAIN) return -EAGAIN
-        return result === BADF ? -8 : result
+        return result === BADF ? -EBADF : result
       },
       !(this.fdflags & 4),
     )
