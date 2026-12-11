@@ -122,7 +122,6 @@ test("startup onDemand installs metadata, exec loads once, and handles separate 
   expect(handle.state).toEqual({ kind: "registered" })
   expect(Array.from(owner.programs)).toEqual([handle])
   const seen: string[] = []
-  // oxlint-disable-next-line unicorn/no-array-for-each -- This checks the collection's public forEach.
   owner.programs.forEach((entry) => seen.push(entry.name))
   expect(seen).toEqual(["cat"])
   expect(owner.programs.get("/bin/cat")).toBe(handle)

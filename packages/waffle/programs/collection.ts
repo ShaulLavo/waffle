@@ -450,7 +450,6 @@ function programView(owner: ProgramCollection): RuntimePrograms {
     preload: (...targets: (ProgramPackage | string)[]) => owner.preload(...targets),
     get: (name: string) => owner.get(name),
     status: () => owner.status(),
-    // oxlint-disable-next-line unicorn/no-array-for-each -- Delegates the collection's public forEach.
     forEach: (callback: (program: ProgramHandle) => void) => owner.forEach(callback),
     [Symbol.iterator]: () => owner[Symbol.iterator](),
   })

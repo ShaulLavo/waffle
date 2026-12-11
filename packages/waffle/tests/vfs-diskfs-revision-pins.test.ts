@@ -156,7 +156,6 @@ describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
       // @ts-expect-error getRaw bytes keep their buffer inside the tree
       new DataView(raw.buffer).setUint8(0, 1)
       // @ts-expect-error getRaw bytes have no callbacks that would hand out the backing array
-      // oxlint-disable-next-line unicorn/no-array-for-each -- This checks that the type has no forEach.
       raw.forEach((_byte: number, _index: number, array: Uint8Array) => array.fill(0))
       // @ts-expect-error getRaw bytes have no slice; Buffer.slice would alias the cache
       raw.slice()
@@ -165,7 +164,6 @@ describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
       // @ts-expect-error visitAllNodes entry bytes keep their buffer inside the tree
       new DataView(entry.value.buffer).setUint8(0, 1)
       // @ts-expect-error visitAllNodes entry bytes have no callbacks that hand out the backing array
-      // oxlint-disable-next-line unicorn/no-array-for-each -- This checks that the type has no forEach.
       entry.key.forEach((_byte: number, _index: number, array: Uint8Array) => array.fill(0))
       return raw[0]! + entry.key.byteLength
     }
