@@ -39,6 +39,7 @@ import {
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
+  ROOT_PROCESS_CWD,
   checkedSignal,
   JobLifetime,
   type ProcessExit,
@@ -362,7 +363,7 @@ export function createInitialWorkerProcessTransport(
   } = {},
 ): WorkerProcessTransport {
   const capacity = options.capacity ?? 1024
-  const cwd = checkedProcessCwd(omittedOr(options.cwd, "/"))
+  const cwd = checkedProcessCwd(omittedOr(options.cwd, ROOT_PROCESS_CWD))
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 65536)
     throw new RangeError("invalid process directory capacity")
   const identities = new ProcessIdentityAllocator(options.identity)

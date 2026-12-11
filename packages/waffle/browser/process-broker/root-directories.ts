@@ -20,6 +20,7 @@ import type { ProcessSupervisor, RootProcessOptions } from "../../proc/superviso
 import {
   ProcessExitKind,
   checkedProcessCwd,
+  ROOT_PROCESS_CWD,
   snapshotLogicalProcessIdentity,
   ProcessErrno,
   ProcessError,
@@ -215,7 +216,7 @@ export class RootDirectories {
   reserve(root: RootProcessOptions, controller: ProcessController = {}): number {
     if (this.host.suspended()) throw new Error("Process broker is disposed")
     this.options.assertProgramsCoherent?.()
-    const cwd = checkedProcessCwd(omittedOr(root.cwd, "/"))
+    const cwd = checkedProcessCwd(omittedOr(root.cwd, ROOT_PROCESS_CWD))
     const pid = root.pid ?? this.options.identities.pid(),
       job = root.job ?? this.options.identities.job()
     this.options.identities.observePid(pid)

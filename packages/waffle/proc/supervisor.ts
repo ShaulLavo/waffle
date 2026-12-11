@@ -86,6 +86,7 @@ import {
   checkedCgroup,
   ownCgroup,
   checkedProcessCwd,
+  ROOT_PROCESS_CWD,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type AdmittedSpawnReservation,
@@ -331,7 +332,7 @@ export class ProcessSupervisor {
       this.table.job(options.job)?.jobLifetime === JobLifetime.CALLER_FATAL
     )
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs")
-    const cwd = checkedProcessCwd(omittedOr(options.cwd, "/"))
+    const cwd = checkedProcessCwd(omittedOr(options.cwd, ROOT_PROCESS_CWD))
     const pid = options.pid ?? this.table.identities.pid()
     this.table.checkPid(pid, options.outcome)
     const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(options),
