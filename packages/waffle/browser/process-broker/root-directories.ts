@@ -203,14 +203,6 @@ export class RootDirectories {
     if (this.host.suspended()) return
     for (const pid of this.#completedRoots) {
       if (this.#rootLeases.has(pid)) continue
-      // Control ancestry is compressed past exited parents. Immutable rootPid, not that
-      // mutable chain, owns controller/output lifetime until the last descendant is safe.
-      if (
-        Array.from(this.options.table.values()).some(
-          (record) => record.pid !== pid && record.rootPid === pid && !record.result,
-        )
-      )
-        continue
       const transport = this.#roots.get(pid),
         root = this.#reservedRoots.get(pid)
       if (transport && this.retainsRoot(transport, pid, root?.job)) continue

@@ -106,7 +106,8 @@ impl Outline {
 }
 
 /// Byte offsets the plain normal or resume body recorded: each item's start, and each arm's start
-/// and end.
+/// and end. They are offsets in the body once instrumented, so an item's size includes what
+/// instrumentation adds to it.
 pub struct Measure {
     pub items: Vec<Vec<Vec<u32>>>,
     pub arms: Vec<Vec<(u32, u32)>>,
@@ -200,7 +201,7 @@ fn positions(ir: &FunctionIr<'_>) -> Vec<u32> {
 }
 
 /// Chooses regions so the resume body and every region function come to at most `budget`
-/// bytes by the measured sizes.
+/// bytes besides their entries by the measured sizes.
 pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget: usize) -> Outline {
     let position = positions(ir);
     // A region inside a `try_table` body can't be cut out: an exception it throws would unwind

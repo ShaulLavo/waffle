@@ -68,6 +68,11 @@ import {
   loadI64,
   storeI64,
 } from "../vfs/transport/lane-layout.js"
+import { workerClock } from "../vfs/kernel/kernel-clock.js"
+import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
+
+/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
+const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -550,29 +555,33 @@ describe("VFS Phase 1 Transport & Ownership", () => {
   test("namespaceEpoch guest stat/ENOENT cache invalidates on every mutation, mount/unmount, metadata change, host write, virtual mount, and 31-bit wrap", async () => {
     const engine = new VfsEngine()
     await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
-    const procDriver = new ProcfsDriver({
-      listPids: () => [42],
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) =>
-        pid === 42
-          ? {
-              pid: 42,
-              ppid: 1,
-              uid: 0,
-              gid: 0,
-              pgid: 1,
-              sid: 1,
-              state: "R",
-              zombie: false,
-              image: 1n,
-              comm: enc.encode("sh"),
-              cmdline: enc.encode("sh"),
-              exePath: enc.encode("/bin/sh"),
-              started: 0,
-              fds: [],
-            }
-          : undefined,
-    })
+    const procDriver = new ProcfsDriver(
+      {
+        listPids: () => [42],
+        lastPid: () => 0,
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) =>
+          pid === 42
+            ? {
+                pid: 42,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                pgid: 1,
+                sid: 1,
+                state: "R",
+                zombie: false,
+                image: 1n,
+                comm: enc.encode("sh"),
+                cmdline: enc.encode("sh"),
+                exePath: enc.encode("/bin/sh"),
+                started: 0,
+                fds: [],
+              }
+            : undefined,
+      },
+      PROCFS_OPTIONS,
+    )
     await engine.mount({ at: "/proc", driver: procDriver, createMountPoint: true })
     await engine.mount({ at: "/dev", driver: new DevfsDriver(), createMountPoint: true })
 

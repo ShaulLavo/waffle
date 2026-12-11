@@ -22,7 +22,7 @@ for (const mode of ["stalled", "closed", "dispose"] as const)
   )
 
 test(
-  "startup diagnostic capability never delays EOF from a running normal child",
+  "the broker never delays stderr EOF from a running normal child",
   () =>
     browserStartupDiagnostic(
       new URL("./fixtures/startup-diagnostic-worker.ts", import.meta.url).href,

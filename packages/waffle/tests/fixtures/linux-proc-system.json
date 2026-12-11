@@ -1,0 +1,10 @@
+{
+  "kernel": "Linux 7.2.15, x86_64",
+  "captured": "Each file read with cat(1) on a 28-CPU machine; getconf CLK_TCK printed 100. stat keeps the cpu and cpu0 lines and the counters: cpu1 to cpu27 and the intr line, one count per interrupt, are left out. meminfo keeps its lines up to SUnreclaim. cpuinfo keeps the first line of the first block.",
+  "uptime": "414763.44 9886796.40\n",
+  "loadavg": "7.57 12.97 12.43 1/2488 4147393\n",
+  "stat": "cpu  143891058 54460 25038813 988679640 7826515 1671732 769205 0 83950 0\ncpu0 4568447 1147 789709 35709694 304654 54026 111475 0 2387 0\nctxt 27132567373\nbtime 1796560666\nprocesses 138302116\nprocs_running 1\nprocs_blocked 0\nsoftirq 3427383772 407760 178838128 5087792 294052756 177106266 0 35231266 1032883382 3580617 1700195805\n",
+  "meminfo": "MemTotal:       32580012 kB\nMemFree:        11595312 kB\nMemAvailable:   20662440 kB\nBuffers:             680 kB\nCached:          9274272 kB\nSwapCached:        46860 kB\nActive:          4745804 kB\nInactive:       10043444 kB\nActive(anon):    3823892 kB\nInactive(anon):  1694932 kB\nActive(file):     921912 kB\nInactive(file):  8348512 kB\nUnevictable:         128 kB\nMlocked:             128 kB\nSwapTotal:      65166380 kB\nSwapFree:       62342808 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:             15704 kB\nWriteback:             0 kB\nAnonPages:       5505600 kB\nMapped:          1024976 kB\nShmem:              4648 kB\nKReclaimable:    1763956 kB\nSlab:            2614284 kB\nSReclaimable:    1721492 kB\nSUnreclaim:       892792 kB\n",
+  "cpuinfo": "processor\t: 0\n",
+  "pid_max": "4194304\n"
+}

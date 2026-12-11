@@ -47,11 +47,17 @@ impl Context {
     /// A function index in the output: imports keep theirs, defined functions move past the
     /// added imports.
     pub fn shifted(&self, index: u32) -> u32 {
-        if index < self.imported_functions {
-            return index;
-        }
-        index + self.added_imports
+        shifted(index, self.imported_functions, self.added_imports)
     }
+}
+
+/// Function `index` in the output of a module with `imported_functions` imported functions,
+/// after `added_imports` more are appended to them.
+pub(super) fn shifted(index: u32, imported_functions: u32, added_imports: u32) -> u32 {
+    if index < imported_functions {
+        return index;
+    }
+    index + added_imports
 }
 
 /// `call $fatal; if; unreachable; end`: trap on a nonzero host result.
