@@ -239,6 +239,7 @@ export function createVfsDescriptorControl(
       }
       return requirements.length === 0 ? run() : client.withGrantRights(requirements, run)
     },
+    rerunReplaced: (call, args) => client.rerunReplaced(call, args),
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
     releaseHandles: (handles) => host.releaseOpenHandles(handles),

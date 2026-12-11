@@ -318,6 +318,41 @@ export const VfsOpcode = {
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode)
 
+/**
+ * Requests that change nothing another request can observe: they read a slot, a file's bytes at
+ * an offset, a directory page by cookie or the namespace. Every other request is a side effect.
+ */
+const READ_ONLY_OPCODES: ReadonlySet<number> = new Set<number>([
+  VfsOpcode.FSTAT,
+  VfsOpcode.PREAD,
+  VfsOpcode.GETCWD,
+  VfsOpcode.POLL,
+  VfsOpcode.READDIR_FD,
+  VfsOpcode.PROBE,
+  VfsOpcode.REALPATH,
+  VfsOpcode.STAT_AT,
+  VfsOpcode.READLINK_AT,
+  VfsOpcode.ACCESS_AT,
+  VfsOpcode.DESCRIBE_SLOT,
+])
+
+/**
+ * Whether a completed request with `opcode` and `flags` that answered `errno` may have changed
+ * state another request can observe (a file's bytes or offset, the namespace, a slot, a lock). A
+ * request that failed acted on nothing, except `CLOSE_MANY`, which closes every slot it can before
+ * it answers the first failure. A call whose requests changed nothing can run again from the
+ * start and answer as if it began later.
+ */
+export function requestChangedState(opcode: number, flags: number, errno: number): boolean {
+  if (errno !== ERRNO_NONE && opcode !== VfsOpcode.CLOSE_MANY) return false
+  if (READ_ONLY_OPCODES.has(opcode)) return false
+  if (opcode === VfsOpcode.FCNTL_FD)
+    return flags !== FcntlFdCmd.F_GETFD && flags !== FcntlFdCmd.F_GETFL
+  if (opcode === VfsOpcode.ENDPOINT_IO)
+    return flags !== EndpointIoOp.POLL && flags !== EndpointIoOp.TELL
+  return true
+}
+
 /** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
 export const READDIR_HAS_MORE_BIT = 1n << 32n
 

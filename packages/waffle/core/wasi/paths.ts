@@ -1060,7 +1060,15 @@ function openCreatedFile(
 ): number {
   const result = createFile(state, path, oflags, grant, fdflags, follow, mode)
   if (typeof result !== "number") return result.error
-  const createdStat = state.opts.fs.stat(result)
+  let createdStat: FileStat
+  try {
+    createdStat = state.opts.fs.stat(result)
+  } catch (error) {
+    // The kernel can refuse this stat after the create, when another thread replaced the
+    // directory descriptor: release the created file, or its slot stays open under no descriptor.
+    state.opts.fs.release(result)
+    throw error
+  }
   if (createdStat.kind === NodeKinds.DIRECTORY) {
     state.opts.fs.release(result)
     return EISDIR

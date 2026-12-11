@@ -21,12 +21,7 @@ import {
 import { concatBytes, encodeBytePath } from "../bytes.js"
 import { LaneReleaseSection } from "./release-section.js"
 import { dupSlot } from "./slot-description.js"
-import {
-  NO_GRANT_REQUIREMENTS,
-  carriesGrantRequirements,
-  storeGrantRequirements,
-  type GrantRequirement,
-} from "./grant-requirements.js"
+import { storeGrantRequirements, type GrantRequirement } from "./grant-requirements.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js"
 import {
   listSharedSlots,
@@ -78,7 +73,6 @@ import {
 } from "./codec.js"
 import {
   ATTACH_GENERATION_UNSET,
-  GRANT_REQUIREMENT_SLOTS,
   DoorbellState,
   ERRNO_OWNER_LOST,
   FcntlFdCmd,
@@ -138,6 +132,7 @@ import {
 import { OpenAccess } from "../../core/open-access.js"
 import { waitCancellableSync } from "./guest-sync-wait.js"
 import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js"
+import { CallScope } from "./call-scope.js"
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50
@@ -177,8 +172,8 @@ export class VfsGuestClient {
   private callerGeneration = 1
   private nextIncarnation = 1
   private activeIncarnation = 0
-  /** The WASI rights requests run under inside a `withGrantRights` scope. */
-  private grantRequirements = NO_GRANT_REQUIREMENTS
+  /** The guest call the lane's requests belong to and the WASI rights they run under. */
+  private readonly calls = new CallScope((fd) => this.readSlotStatus(fd))
   private activePinDescId = 0
   private inFlight = false
   private readonly statCache: GuestStatCache
@@ -1328,10 +1323,7 @@ export class VfsGuestClient {
     atomicsStore(ctrl, WORD_AUX_LEN, auxLen)
     atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE)
     atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START)
-    storeGrantRequirements(
-      ctrl,
-      carriesGrantRequirements(opcode) ? this.grantRequirements : NO_GRANT_REQUIREMENTS,
-    )
+    storeGrantRequirements(ctrl, this.calls.requirementsFor(opcode))
     atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc)
     atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY)
     this.ringDoorbell()
@@ -1463,6 +1455,9 @@ export class VfsGuestClient {
     const replyFlags = this.releases.claim(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS))
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH)
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE)
+    // The request's own header names what it was: the kernel writes neither word.
+    if (this.calls.open)
+      this.calls.note(atomicsLoad(ctrl, WORD_OPCODE), atomicsLoad(ctrl, WORD_FLAGS), errno)
     return { errno, res, payload, replyFlags, replyEpoch }
   }
 
@@ -1663,16 +1658,18 @@ export class VfsGuestClient {
    * holds its right. Slot bookkeeping requests are exempt (`carriesGrantRequirements`).
    */
   withGrantRights<T>(requirements: readonly GrantRequirement[], run: () => T): T {
-    if (requirements.length > GRANT_REQUIREMENT_SLOTS) {
-      throw new VfsErrnoError(Errno.EINVAL, "Too many grant requirements for one request")
-    }
-    const outer = this.grantRequirements
-    this.grantRequirements = requirements
-    try {
-      return run()
-    } finally {
-      this.grantRequirements = outer
-    }
+    return this.calls.withGrantRights(requirements, run)
+  }
+
+  /**
+   * Run guest call `call` with `args`, again from the start while another image of the process
+   * replaced a slot it named before any of its requests changed state (see `CallScope`).
+   */
+  rerunReplaced<Args extends unknown[], Result>(
+    call: (...args: Args) => Result,
+    args: Args,
+  ): Result {
+    return this.calls.run(call, args)
   }
 
   invokeSync(

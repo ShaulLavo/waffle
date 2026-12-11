@@ -598,11 +598,7 @@ export class Wasi {
 
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace
-    return (...args: never[]) => {
-      if (this.opts.guardImport) this.opts.guardImport(name)
-      if (name === "proc_exit" && this.descriptors.inForkChild) {
-        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
-      }
+    const call = (...args: never[]) => {
       try {
         const result = fn(...args)
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`)
@@ -615,6 +611,15 @@ export class Wasi {
         )
         return EIO
       }
+    }
+    return (...args: never[]) => {
+      if (this.opts.guardImport) this.opts.guardImport(name)
+      if (name === "proc_exit" && this.descriptors.inForkChild) {
+        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
+      }
+      // One guest call, run again while another thread replaced a descriptor it named before it
+      // changed state (`CallScope`): a refusal must reach the rerun as the errno it answers.
+      return this.descriptors.rerunReplaced(call, args)
     }
   }
 
@@ -1019,22 +1024,10 @@ export class Wasi {
     operation: (resource: Resource, ...args: Args) => number,
   ): (fd: number, ...args: Args) => number {
     return (fd, ...args) => {
-      let entry = this.descriptors.get(fd)
-      for (;;) {
-        if (!entry) return EBADF
-        if ((entry.rightsBase & right) !== right) return ENOTCAPABLE
-        const resource = entry.resource
-        const result = this.descriptors.withGrantRight(entry, right, () =>
-          operation(resource, ...args),
-        )
-        if (result !== EBADF) return result
-        // The kernel refused the slot this binding cached: another image of the process replaced
-        // or closed it after the lookup, before the request acted. Resolve `fd` again and run on
-        // what it names now, as if the call came after that change; a closed slot stays EBADF.
-        const current = this.descriptors.get(fd)
-        if (current === entry) return result
-        entry = current
-      }
+      const entry = this.descriptors.get(fd)
+      if (!entry) return EBADF
+      if ((entry.rightsBase & right) !== right) return ENOTCAPABLE
+      return this.descriptors.withGrantRight(entry, right, () => operation(entry.resource, ...args))
     }
   }
 
