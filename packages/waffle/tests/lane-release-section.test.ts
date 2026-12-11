@@ -340,7 +340,8 @@ for (const kind of kinds) {
 }
 
 // A FIFO end is a pipe end the kernel holds for every process: a lane reaches it through the
-// kernel's relay and owns no ring reference, so its close hands the lane no release. The kernel
+// kernel's relay and owns no ring reference, so its close hands the lane no release. Lane B opens
+// the FIFO read-write, as its only writer, so its open does not wait for a reader. The kernel
 // drops the end itself when the description's last reference goes, whether or not the lane's
 // image is stopping, and a stop of that image has no release of it to wait for or lose.
 test(
@@ -364,13 +365,15 @@ test(
             fdflags: FDFLAG_NONBLOCK,
           })
           expect(reader.errno).toBe(SUCCESS)
-          closeStopAdmission(claim)
+          // Admission stays open for the close: a release handed to the lane here would park it
+          // at the gate, so the close only answers if the kernel handed it none.
           expect(await b.run(RelayLaneOp.CLOSE, writer.fd)).toEqual({ errno: SUCCESS })
           expect(Atomics.load(gate, ReleaseGate.PARKED)).toBe(0)
           expect(releasesClaimed(claim)).toBe(false)
           // B's last writer is gone without another request from B: the reader sees EOF.
           expect(readText(a, reader.fd, 16)).toEqual({ errno: SUCCESS, text: "" })
           expect(a.call("fd_close", reader.fd)).toBe(SUCCESS)
+          closeStopAdmission(claim)
           const lane = launchedLane(bWorker, claim, {
             replacing: true,
             stopUnwindMs: SHORT_BOUND_MS,
