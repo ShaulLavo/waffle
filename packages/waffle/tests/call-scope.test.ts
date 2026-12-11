@@ -125,7 +125,7 @@ test("after a call made inside it, the outer call answers its own later refusal"
   expect(outer).toBe(1)
 })
 
-test("a call made inside a grant scope runs under no requirements, and the outer's return", () => {
+test("a nested umask starts without the write grant and restores it on return", () => {
   const scope = replacedScope()
   const outerRights = requirement(RIGHT_FD_WRITE)
   let inner = 0
@@ -134,14 +134,14 @@ test("a call made inside a grant scope runs under no requirements, and the outer
   // the replaced slot neither travels with its request nor turns its EBADF into a replacement.
   const handler = () => {
     inner++
-    seen.push(scope.requirementsFor(VfsOpcode.SEEK))
-    scope.note(VfsOpcode.SEEK, 0, Errno.EBADF)
+    seen.push(scope.requirementsFor(VfsOpcode.UMASK))
+    scope.note(VfsOpcode.UMASK, 0, Errno.EBADF)
   }
   scope.run(
     () =>
       scope.withGrantRights(outerRights, () => {
         scope.run(handler, [])
-        seen.push(scope.requirementsFor(VfsOpcode.SEEK))
+        seen.push(scope.requirementsFor(VfsOpcode.UMASK))
         return DONE
       }),
     [],

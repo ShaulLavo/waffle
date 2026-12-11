@@ -184,7 +184,7 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes)
 })
 
-test("a no-agent rollback of a launch no outcome sealed seals admission and retires", async () => {
+test("a no-agent rollback seals admission and retires without a process outcome", async () => {
   const { runtime, backing } = setup()
   // The main image's admission was refused after its backing was created: nothing launched.
   backing.alias(1).abortBeforeTransfer()
