@@ -12,11 +12,12 @@ import {
 import { navigateTestPage } from "../packages/waffle/testing/browser-navigation.ts"
 import { bounded } from "../packages/waffle/testing/page-runner/driver.ts"
 import { parseModuleMemory } from "../packages/waffle/memory/declarations.ts"
+import { FamilyBrowserRoute } from "./family-browser-routes.ts"
 import { programBytesIdentity } from "./program-derivation.ts"
 
 export type FamilyBrowser = keyof typeof engines
 
-const shell = '<!doctype html><body><script type="module" src="/app.js"></script>'
+const shell = `<!doctype html><body><script type="module" src="${FamilyBrowserRoute.APP}"></script>`
 const expectedWorkers = { created: 14, closed: 14, fs: 2, preview1: 12 }
 
 interface BrowserOptions {
@@ -52,14 +53,21 @@ async function focusControl(page: Page) {
   }
 }
 
+async function settlePage(page: Page, origin: string, workload: boolean) {
+  await navigateTestPage(page, origin, { timeout: 30_000 })
+  const focus = workload ? await focusControl(page) : null
+  await page.waitForSelector('body[data-done="true"]', { timeout: 90_000 })
+  return focus
+}
+
 async function runPage(page: Page, origin: string, workload: boolean) {
   const errors: string[] = []
   const workers = { created: 0, closed: 0, fs: 0, preview1: 0 }
   const nativeWorkersClosed = Promise.withResolvers<void>()
   page.on("worker", (worker) => {
     workers.created++
-    if (worker.url().endsWith("/fs-worker.js")) workers.fs++
-    if (worker.url().endsWith("/preview1-worker.js")) workers.preview1++
+    if (worker.url().endsWith(FamilyBrowserRoute.FS_WORKER)) workers.fs++
+    if (worker.url().endsWith(FamilyBrowserRoute.PREVIEW1_WORKER)) workers.preview1++
     worker.once("close", () => {
       workers.closed++
       if (workers.closed === expectedWorkers.closed) nativeWorkersClosed.resolve()
@@ -78,9 +86,14 @@ async function runPage(page: Page, origin: string, workload: boolean) {
       ? await page.context().newCDPSession(page)
       : undefined
   const heapBefore = cdp && (await cdp.send("Runtime.getHeapUsage"))
-  await navigateTestPage(page, origin, { timeout: 30_000 })
-  const focus = workload ? await focusControl(page) : null
-  await page.waitForSelector('body[data-done="true"]', { timeout: 90_000 })
+  // A page that never finishes still reports what it collected: a missing Worker script can leave
+  // the runtime waiting rather than faulting.
+  const focus = await settlePage(page, origin, workload).catch((error: unknown) => {
+    const pageErrors = JSON.stringify(errors, null, 2)
+    throw new Error(`The page did not finish (${String(error)}); page errors: ${pageErrors}`, {
+      cause: error,
+    })
+  })
   const result: unknown = JSON.parse(await page.locator("body").innerText())
   assert.ok(
     result && typeof result === "object" && "ok" in result && result.ok === true,
@@ -130,12 +143,12 @@ export async function runFamilyBrowser(options: BrowserOptions) {
     // Every Worker the page starts is bundled and served here: a bundled runtime's default
     // `new URL("../<worker>.ts", import.meta.url)` names a source file this server does not have.
     const entries: [string, string][] = [
-      ["/app.js", options.entry],
-      ["/fs-worker.js", options.fsWorker],
-      ["/preview1-worker.js", options.preview1Worker],
+      [FamilyBrowserRoute.APP, options.entry],
+      [FamilyBrowserRoute.FS_WORKER, options.fsWorker],
+      [FamilyBrowserRoute.PREVIEW1_WORKER, options.preview1Worker],
     ]
     if (options.processOwnerWorker)
-      entries.push(["/process-owner-worker.js", options.processOwnerWorker])
+      entries.push([FamilyBrowserRoute.PROCESS_OWNER_WORKER, options.processOwnerWorker])
     const bundled = await Promise.all(
       entries.map(async ([route, entry]) => [route, await bundleEntry(output, entry)] as const),
     )
