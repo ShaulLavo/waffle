@@ -110,7 +110,10 @@ export async function runThreadAdmission(images: Images) {
   check(refused === SPAWN_REFUSED, `spawn past the cap answered ${refused}`)
   check(images.threadImages === 4, "the refused spawn launched a thread image")
   images.signal(p.retry)
-  await until(() => images.word(p.replacementEntry) !== 0, "replacement entered")
+  await until(
+    () => images.word(p.replacementEntry) !== 0 && images.word(p.recorded) !== 0,
+    "replacement entered and main recorded its spawn",
+  )
   const replacement = images.word(p.replacement)
   check(
     replacement === 6 && images.word(p.replacementEntry) === replacement,

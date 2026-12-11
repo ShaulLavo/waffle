@@ -125,6 +125,7 @@ export async function runThreadsRuntime(
   selected: BrowserRuntimeThreadCase = "pair",
   local = false,
   expectedFixtureSha256?: string,
+  driver: typeof drive = drive,
 ) {
   const errors: string[] = []
   const images = new ThreadImageWorkers()
@@ -160,9 +161,10 @@ export async function runThreadsRuntime(
     const command = runtime.spawn(EXECUTABLE, [selected], { stdin })
     if (selected === "kill-start")
       images.onThreadBootstrap = () => void command.signal(Signal.SIGKILL)
-    const driving = drive(selected, images, command)
-    // A failed drive ends the run; it never outlives it.
-    driving.catch(() => command.kill())
+    const driving = driver(selected, images, command)
+    // A failed drive ends the run; it never outlives it. The kill settles as `command.result`,
+    // which the run awaits below, and the run's disposal may reject it first.
+    driving.catch(() => command.kill().catch(() => undefined))
     const [result, driven] = await Promise.all([
       deadline(command.result, `Runtime ${selected} deadline`),
       driving,

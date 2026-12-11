@@ -48,6 +48,16 @@ for (const selected of generated)
     expect(report.sharedGuests).toHaveLength(1)
   })
 
+test("a failed page control ends its run with the control's error and leaves no rejection behind", async () => {
+  // The program blocks until it is killed, so the run disposes while the kill is still pending.
+  const failed = async (): Promise<never> => {
+    throw new Error("control failed")
+  }
+  await expect(runThreadsRuntime("wait32", true, undefined, failed)).rejects.toThrow(
+    "control failed",
+  )
+})
+
 test("Runtime browser runner refuses a missing opt-in artifact without compiling one", async () => {
   const child = Bun.spawn(
     [

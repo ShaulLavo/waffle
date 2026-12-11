@@ -163,6 +163,8 @@ export const admissionLayout = {
   replacementEntry: 20,
   output: 24,
   entered: 28,
+  /** Main sets it once it stored the replacement spawn's answer. */
+  recorded: 56,
   /** A word nothing writes: the backoff between retries is a short timed wait on it. */
   backoff: 48,
 } as const
@@ -190,7 +192,9 @@ function retryWhileRefused(address: number, spawned: number[], backoff: number) 
 
 /**
  * Main fills the thread cap, one spawn past it is refused, one thread returns, and a later
- * spawn takes the freed place under a fresh tid.
+ * spawn takes the freed place under a fresh tid. A spawn answers once the new image ran its start
+ * section, so the thread may record its entry before main stores the answer: main says when it
+ * did.
  */
 export function admissionThreadModule() {
   const p = admissionLayout
@@ -204,6 +208,7 @@ export function admissionThreadModule() {
       signal(p.returnGate),
       wait32(p.retry),
       retryWhileRefused(p.replacement, spawn(REPLACEMENT_ROLE), p.backoff),
+      signal(p.recorded),
       wait32(p.entered),
       storeByte(p.output, 65),
       emit(1, 32, p.output),
