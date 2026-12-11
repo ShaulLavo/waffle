@@ -1,8 +1,11 @@
 import { lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { resolve } from "node:path"
-import { tmpdir } from "node:os"
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright"
-import { BROWSER_TMPDIR_MAX_BYTES } from "./browser-tmpdir.js"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  defaultScratchRoot,
+  scratchRootMaxBytes,
+} from "./browser-tmpdir.js"
 import { SerializableAggregateError } from "./error-serialization.js"
 import { boundWebKitError } from "./webkit-diagnostics.js"
 import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js"
@@ -90,21 +93,8 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
   }
 }
 const SCRATCH_PREFIX = "w-"
-/** Bytes `mkdtemp` adds under a scratch root: a separator, the prefix and six random characters. */
-const SCRATCH_SUFFIX_BYTES = Buffer.byteLength(`/${SCRATCH_PREFIX}XXXXXX`, "utf8")
 /** The longest real path a scratch root may have and still leave a short enough browser TMPDIR. */
-export const SCRATCH_ROOT_MAX_BYTES = BROWSER_TMPDIR_MAX_BYTES - SCRATCH_SUFFIX_BYTES
-
-/**
- * Where a runner keeps its scratch when the caller names no root: `STORAGE_SCRATCH_ROOT`, else the
- * system temporary directory, which honours `TMPDIR`.
- */
-export function defaultScratchRoot(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  temporary: () => string = tmpdir,
-): string {
-  return env.STORAGE_SCRATCH_ROOT ?? temporary()
-}
+export const SCRATCH_ROOT_MAX_BYTES = scratchRootMaxBytes(SCRATCH_PREFIX)
 
 /** Names the remedy: the variable when the root was the default, else the caller's own root. */
 function scratchTooLong(scratch: string, bytes: number, root: string | undefined): string {
@@ -206,7 +196,7 @@ export class BrowserRunnerLifecycle {
     this.ownedTmp = false
   }
   async init(root?: string): Promise<void> {
-    this.scratch = await this.directory(root ?? defaultScratchRoot(), SCRATCH_PREFIX)
+    this.scratch = await this.directory(root ?? defaultScratchRoot(SCRATCH_PREFIX), SCRATCH_PREFIX)
     // The remote dispatcher or an embedding caller already owns a physically short
     // TMPDIR. Do not add another profile component or mutate process-global TMPDIR.
     const keepExistingTmp =

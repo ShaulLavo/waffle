@@ -1943,6 +1943,12 @@ const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
  */
 const ownScratchRoots: Readonly<Record<string, string>> = {
   "packages/waffle/tests/c-threads-runtime-browser-runner.ts": "PROCESS_SCRATCH_ROOT",
+  "packages/waffle/tests/dns-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/fork-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/libc-fixture-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/signal-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/udp-egress-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/udp-relay-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
 }
 const RUNNER_ENTRY = /(?:-browser-runner|\/family-browser)\.ts$/
 
@@ -1953,24 +1959,39 @@ interface BunLaunch {
   readonly file?: string
 }
 
+/** A directory relative to the repository root, without a trailing separator. */
+function directoryUnder(base: string, path: string): string {
+  return join(base, path).replace(/(?<=.)\/+$/, "")
+}
+
+/**
+ * The first operand after any `--cwd` and `run` is the file or package script `bun` starts.
+ * Bun's own subcommands (`install`, `test`, `x`) read as scripts no suite is named after.
+ */
 function bunLaunch(args: readonly string[], workingDirectory: string): BunLaunch {
   let cwd = workingDirectory
   let run = false
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!
-    if (arg === "--cwd") cwd = join(workingDirectory, args[++index] ?? "")
-    else if (arg.startsWith("--cwd=")) cwd = join(workingDirectory, arg.slice("--cwd=".length))
+    if (arg === "--cwd") cwd = directoryUnder(workingDirectory, args[++index] ?? "")
+    else if (arg.startsWith("--cwd="))
+      cwd = directoryUnder(workingDirectory, arg.slice("--cwd=".length))
     else if (arg === "run" && !run) run = true
     else if (!arg.startsWith("-") && arg.endsWith(".ts")) return { cwd, file: arg }
-    else if (!arg.startsWith("-")) return run ? { cwd, script: arg } : { cwd }
+    else if (!arg.startsWith("-")) return { cwd, script: arg }
   }
   return { cwd }
 }
 
-/** Every `bun` invocation in a step's script, one per command, with its working directory. */
+/**
+ * Every `bun` invocation in a step's script, one per command, with its working directory.
+ * Backslash line continuations are joined first. A command held in a shell variable, or
+ * started by a script the step calls, is not followed.
+ */
 function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
-  const workingDirectory = join(".", String(step["working-directory"] ?? ""))
-  return Array.from(String(step.run ?? "").matchAll(/\bbun((?:[ \t]+[^\s|;&]+)+)/g), (match) =>
+  const workingDirectory = directoryUnder(".", String(step["working-directory"] ?? ""))
+  const run = String(step.run ?? "").replaceAll(/\\\n/g, " ")
+  return Array.from(run.matchAll(/\bbun((?:[ \t]+[^\s|;&]+)+)/g), (match) =>
     bunLaunch(match[1]!.trim().split(/[ \t]+/), workingDirectory),
   )
 }
@@ -2033,6 +2054,14 @@ test("browser suite steps keep their scratch under the runner's temp directory",
   expect(reads("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toEqual([
     "PROCESS_SCRATCH_ROOT",
   ])
+  expect(reads("bun packages/waffle/tests/dns-browser-runner.ts chromium")).toEqual([
+    "WASI_LIBC_SCRATCH_ROOT",
+  ])
+  // Trailing separators, line continuations and Bun's script shorthand.
+  expect(reads("bun run --cwd packages/waffle/ test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run test:browser", "packages/waffle/")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run \\\n  test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
   // Python's browser gates run their own Playwright pages.
   expect(reads("bun run --cwd packages/python test:browser -- chromium")).toEqual([])
   expect(reads("bun run test:browser -- chromium", "packages/python")).toEqual([])

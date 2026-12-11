@@ -7,7 +7,11 @@ import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { NO_SESSION_BUS } from "../testing/browser-session-bus.ts"
 import {
+  BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,
+  SHORT_TEMPORARY_DIRECTORY,
+} from "../testing/browser-tmpdir.ts"
+import {
   engines,
   BrowserRunnerLifecycle,
   SCRATCH_ROOT_MAX_BYTES,
@@ -263,11 +267,31 @@ async function fillProfile(profile: string): Promise<void> {
     for (let file = 0; file < 100; file++) await writeFile(resolve(cache, `f${file}`), "x")
   }
 }
-test("the default scratch root is STORAGE_SCRATCH_ROOT, else the system temporary directory", () => {
-  const temporary = () => "/system-temp"
-  expect(defaultScratchRoot({ STORAGE_SCRATCH_ROOT: "/chosen" }, temporary)).toBe("/chosen")
-  expect(defaultScratchRoot({}, temporary)).toBe("/system-temp")
-  expect(defaultScratchRoot({ TMPDIR: "/ignored-here" }, temporary)).toBe("/system-temp")
+test("the default scratch root keeps a short system temporary directory", () => {
+  const sources = { env: {}, temporary: () => "/short-temp", realpath: (path: string) => path }
+  expect(defaultScratchRoot("w-", sources)).toBe("/short-temp")
+})
+
+test("the default scratch root falls back to /tmp when the system one is too long", () => {
+  // The shape of macOS's per-user directory, whose real path is under /private.
+  const long = "/var/folders/xx/abcdefghijklmnopqrstuvwxyz012/T"
+  const sources = { env: {}, temporary: () => long, realpath: (path: string) => `/private${path}` }
+  expect(defaultScratchRoot("w-", sources)).toBe(SHORT_TEMPORARY_DIRECTORY)
+  // The budget follows the prefix: a root that fits `w-` can be one byte too long for `wt-`.
+  const edge = `/${"e".repeat(SCRATCH_ROOT_MAX_BYTES - 1)}`
+  const exact = { env: {}, temporary: () => edge, realpath: (path: string) => path }
+  expect(defaultScratchRoot("w-", exact)).toBe(edge)
+  expect(defaultScratchRoot("wt-", exact)).toBe(SHORT_TEMPORARY_DIRECTORY)
+})
+
+test("the default scratch root never replaces STORAGE_SCRATCH_ROOT", () => {
+  const chosen = `/${"c".repeat(80)}`
+  const sources = {
+    env: { STORAGE_SCRATCH_ROOT: chosen },
+    temporary: () => "/short-temp",
+    realpath: (path: string) => path,
+  }
+  expect(defaultScratchRoot("w-", sources)).toBe(chosen)
 })
 
 /**
@@ -308,7 +332,9 @@ test("a scratch root at the budget fits the browser TMPDIR and one byte more doe
       const fits = new BrowserRunnerLifecycle(60_000)
       try {
         await fits.init(await rootOfBytes(base, SCRATCH_ROOT_MAX_BYTES))
-        expect(Buffer.byteLength(await realpath(fits.scratch), "utf8")).toBe(48)
+        expect(Buffer.byteLength(await realpath(fits.scratch), "utf8")).toBe(
+          BROWSER_TMPDIR_MAX_BYTES,
+        )
       } finally {
         await fits.close()
       }

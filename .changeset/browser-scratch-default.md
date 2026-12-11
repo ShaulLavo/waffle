@@ -2,4 +2,4 @@
 "@waffle-os/runtime": patch
 ---
 
-`BrowserRunnerLifecycle` keeps its scratch under `STORAGE_SCRATCH_ROOT`, or the system temp directory when that is unset, in place of a fixed machine path. A scratch path too long for the browser's `TMPDIR` now fails with a message naming the 48-byte limit and the variable to set.
+`BrowserRunnerLifecycle` keeps its scratch under `STORAGE_SCRATCH_ROOT`, in place of a fixed machine path. When that is unset it uses the system temp directory if its path is short enough for a browser `TMPDIR`, else `/tmp`; on macOS, whose per-user temp directory is too long, that means `/tmp`. A scratch path over the browser's 48-byte `TMPDIR` limit fails with the root's byte budget (39 bytes, after the `/w-XXXXXX` suffix): it names `STORAGE_SCRATCH_ROOT` when the root came from the default, and the root itself when the caller passed one.
