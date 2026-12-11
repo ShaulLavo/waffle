@@ -522,7 +522,10 @@ export class ProcessOwnerService {
     if (this.faulted) return
     switch (message.type) {
       case WorkerLifetimeType.HOLD:
-        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply))
+        // A reply the page cannot receive faults the owner, as every other failed page post does.
+        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply)).catch(
+          (error: unknown) => this.faultOwner(error),
+        )
         return
       case OwnerControlType.DOORBELL:
         this.doorbell ??= new OwnerDoorbell(
