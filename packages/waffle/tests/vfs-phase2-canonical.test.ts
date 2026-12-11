@@ -17,6 +17,7 @@ import {
   pollDescriptors,
 } from "../vfs/kernel/index.js"
 import { ProcfsDriver } from "../vfs/procfs.js"
+import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import { ProcfsSource } from "../vfs/kernel/procfs-source.js"
 import {
   FcntlFdCmd,
@@ -142,6 +143,31 @@ async function runCanonicalCorpus(
   await laneB.rmdir(prefix)
 }
 
+/** Where a fork child's own context goes, clear of every context the tests name. */
+const FORK_CONTEXT_OFFSET = 10_000
+
+/**
+ * `fork()` then `exec`, as the kernel sees them: `parent` forks a child in fork-child mode, the
+ * child stages its exec successor in context `successor` and the exec commits. The successor keeps
+ * the child's task, so its pid is `successor`, and it shares the parent's open descriptions
+ * except the close-on-exec ones, which the exec drops. It then runs beside the parent.
+ */
+async function forkExec(table: FsContextTable, parent: number, successor: number): Promise<void> {
+  const { incarnation } = table.requireProcess(parent)
+  const forkContext = successor + FORK_CONTEXT_OFFSET
+  const fork = table.enterForkChild(parent, incarnation, forkContext, successor, 0)
+  await table.stageContext({
+    parentContextKey: fork.childContextKey,
+    childContext: successor,
+    sameTask: true,
+    dropCloexec: true,
+    includeCwd: false,
+    port: 0,
+  })
+  await table.exitForkChild(fork.childContextKey, ForkExitMode.EXEC_COMMIT)
+  table.publishProcess(successor)
+}
+
 describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("K5: single-thread vs multi-thread shared-process route parity", async () => {
     const h = await createPhase2Harness()
@@ -215,9 +241,11 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
         length: 5n,
       })
 
-      // Fork child pid 201 sharing OFDs with parent!
-      await h.processTable.forkProcess(200, 201, 201)
+      // Fork, then exec in the child: pid 201 shares OFDs with the parent, and the exec dropped
+      // the close-on-exec descriptor.
+      await forkExec(h.processTable, 200, 201)
       const child = h.spawnLane({ contextKey: 201, uid: 0, gid: 0, umask: 0o022 })
+      await expectErrno(child.fstat(fdCloexec), Errno.EBADF)
 
       // Child shares OFD offset with parent!
       const cbuf = new Uint8Array(4)
@@ -284,8 +312,11 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
         }),
       ).toBeUndefined()
 
-      // Exec, staged as a fork child's exec stages it: the successor context keeps fdKeep, drops
-      // fdCloexec.
+      // A second exec, by the exec successor 201: its own close-on-exec descriptor is dropped,
+      // and fdKeep survives.
+      const childCloexec = await child.open("/secret.txt", { access: "read", cloexec: true })
+      const held = h.processTable.requireProcess(201).fds.listEntries()
+      expect(held.map((entry) => entry.fd)).toContain(childCloexec)
       const predecessorKey = h.processTable.requireProcess(201).contextKey
       await h.processTable.stageContext({
         parentContext: 201,
@@ -297,12 +328,12 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       const successor = h.spawnLane({ contextKey: 203, uid: 0, gid: 0, umask: 0o022 })
       h.processTable.publishProcess(203)
       await h.processTable.retireContextByKey(predecessorKey)
-      await expectErrno(successor.fstat(fdCloexec), Errno.EBADF)
+      await expectErrno(successor.fstat(childCloexec), Errno.EBADF)
       expect((await successor.fstat(fdKeep)).size).toBe(10n)
       const successorFds = h.processTable.requireProcess(203).fds.listEntries()
       const kept = successorFds.map((entry) => entry.fd)
       expect(kept).toContain(fdKeep)
-      expect(kept).not.toContain(fdCloexec)
+      expect(kept).not.toContain(childCloexec)
 
       await outsider.closeFd(outFd)
       await successor.closeFd(fdKeep)
@@ -483,14 +514,14 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       await p1.write(fd, enc.encode("hi"))
 
       // Fork shares ONE CanonicalOfd: F_SETFL O_NONBLOCK and O_APPEND propagate across fork!
-      await h.processTable.forkProcess(810, 811, 811)
+      await forkExec(h.processTable, 810, 811)
       const child = h.spawnLane({ contextKey: 811, uid: 0, gid: 0, umask: 0o022 })
       await p1.fcntlFd(fd, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK | STATUS_FLAG_APPEND))
       const childFl = Number(await child.fcntlFd(fd, FcntlFdCmd.F_GETFL))
       expect((childFl & STATUS_FLAG_NONBLOCK) !== 0).toBe(true)
       expect((childFl & STATUS_FLAG_APPEND) !== 0).toBe(true)
 
-      await h.processTable.forkProcess(810, 812, 812)
+      await forkExec(h.processTable, 810, 812)
       const exitChild = h.spawnLane({ contextKey: 812, uid: 0, gid: 0, umask: 0o022 })
 
       // Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
