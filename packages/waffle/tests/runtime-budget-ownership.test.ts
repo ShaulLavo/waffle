@@ -954,7 +954,7 @@ test("a filesystem lane collected before its kernel exit resolves still returns 
 const handOuts = {
   // runtime.run reaches the process layer only through the private command-owner channel.
   none: { runtime: "", setup: "", install: "", program: "" },
-  // An embedder filesystem Worker receives process lanes, never a process directory.
+  // An embedder filesystem Worker receives process lanes and, for `/proc`, every root's directory.
   filesystemWorker: {
     runtime: `workers:{fs:()=>new Worker(fsUrl,{type:"module"})},`,
     setup: "",
@@ -1010,9 +1010,19 @@ const handOuts = {
 } as const
 
 /** Script prelude: a page ledger without finalization, a runtime, and an installed cat. */
-function commandRootScript(handOut: keyof typeof handOuts, body: string): string {
+/** How a command-root script builds its runtime; `prelude` runs before `createRuntime`. */
+interface HandOut {
+  readonly runtime: string
+  readonly setup: string
+  readonly install: string
+  readonly program: string
+  readonly prelude?: string
+}
+
+function commandRootScript(handOut: keyof typeof handOuts | HandOut, body: string): string {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
-  const { runtime, setup, install, program } = handOuts[handOut]
+  const config: HandOut = typeof handOut === "string" ? handOuts[handOut] : handOut
+  const { runtime, setup, install, program } = config
   return `
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1024,6 +1034,7 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
     const preview1Url=new URL(${url("../browser/preview1-worker.ts")});
     const ownerUrl=new URL(${url("../browser/process-owner-worker.ts")});
     const fsUrl=new URL(${url("../browser/fs-worker.ts")});
+    ${config.prelude ?? ""}
     const runtime=createRuntime({${runtime}sharedMemory:platform});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -1057,11 +1068,21 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
 /** The cases that never hand out the process service: their command roots' buffers return. */
 const handsNothingOut = new Set<keyof typeof handOuts>(["none", "filesystemWorker"])
 
+/**
+ * The process directories and pipe registries four runs leave charged. An embedder `workers.fs`
+ * Worker receives each root's directory for `/proc`, so the directories stay with their receipts.
+ */
+function retainedDirectoryCharges(handOut: keyof typeof handOuts): number {
+  if (handOut === "none") return 0
+  if (handOut === "filesystemWorker") return 4
+  return 8
+}
+
 function commandRootCase(handOut: keyof typeof handOuts): string {
   if (handOut === "none")
     return "return their roots' process directories with finalization withheld"
-  if (handsNothingOut.has(handOut))
-    return `return their roots' process directories with an embedder ${handOut}`
+  if (handOut === "filesystemWorker")
+    return "return their roots' pipe registries and keep the directories an embedder kernel maps"
   return `keep their roots' process directories once ${handOut} handed out the process service`
 }
 
@@ -1084,7 +1105,7 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
         }
         assert.equal(handedOut(),${!handsNothingOut.has(handOut)});
         assert.equal(launched,${handOut.startsWith("installProgramsLauncher") ? 4 : 0});
-        assert.equal(directories(),before+${handsNothingOut.has(handOut) ? 0 : 8});
+        assert.equal(directories(),before+${retainedDirectoryCharges(handOut)});
         // Each root's exec transfer returns with its directory, or stays with it.
         assert.equal(transfers.length,4);
         assert.equal(transfers.filter(charged).length,${handsNothingOut.has(handOut) ? 0 : 4});
@@ -1270,6 +1291,86 @@ for (const retry of [false, true])
       ),
     )
   }, 30_000)
+
+test("a command root's directory stays charged until the kernel drops its /proc mapping", () => {
+  runScript(
+    commandRootScript(
+      "none",
+      `
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
+      // The kernel maps each root's directory for /proc; hold back its answer to each drop.
+      const filesystem=Reflect.get(broker,"options").filesystem;
+      const post=filesystem.setProcessDirectory;
+      const held=[];
+      filesystem.setProcessDirectory=(root,directory)=>{
+        const answered=post(root,directory);
+        if (directory) return answered;
+        return new Promise((resolve)=>held.push(()=>answered.then(resolve)));
+      };
+      let directory;
+      const retire=broker.retireCommandRoot;
+      broker.retireCommandRoot=function(root){
+        directory=root.directory;
+        return retire.call(this,root);
+      };
+      assert.equal((await runtime.run("/usr/bin/cat",["/hello"])).exit.code,0);
+      await settled();
+      assert.equal(held.length,1);
+      assert.equal(charged(directory),true);
+      for (const release of held) release();
+      await settled();
+      assert.equal(charged(directory),false);
+    `,
+    ),
+  )
+}, 30_000)
+
+test("a /proc drop the kernel rejects keeps the directory charged until the kernel's stop is proven", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
+  // The runtime's own kernel, run in this realm, answers each /proc drop as a lost kernel would.
+  const lostDrops: HandOut = {
+    prelude: `
+      const {runtimeKernelWorker}=await import(${url("../browser/shared-fs.ts")});
+      const {kernelWorkerClass}=await import(${url("./fixtures/runtime-kernel-worker.ts")});
+      let rejected=0;
+      class LostDrops extends kernelWorkerClass() {
+        postMessage(message){
+          if (message.type!=="setProcessDirectory"||message.directory) return super.postMessage(message);
+          rejected++;
+          this.deliver({id:message.id,ok:false,message:"filesystem kernel lost"});
+        }
+      }
+      const lostDropsKernel=runtimeKernelWorker(()=>new LostDrops());
+    `,
+    runtime: "workers:{fs:lostDropsKernel},",
+    setup: "",
+    install: "",
+    program: "",
+  }
+  runScript(
+    commandRootScript(
+      lostDrops,
+      `
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
+      let directory;
+      const retire=broker.retireCommandRoot;
+      broker.retireCommandRoot=function(root){
+        directory=root.directory;
+        return retire.call(this,root);
+      };
+      assert.equal((await runtime.run("/usr/bin/cat",["/hello"])).exit.code,0);
+      await settled();
+      assert.equal(rejected,1);
+      // The kernel may still map the buffer: only its proven stop returns the charge.
+      assert.equal(charged(directory),true);
+      await runtime.dispose();
+      assert.equal(charged(directory),false);
+    `,
+    ),
+  )
+}, 30_000)
 
 /**
  * Every hand-out of a process's lanes, through the process service or the exported broker an

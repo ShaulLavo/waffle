@@ -234,6 +234,7 @@ test("setpgid on a child is EACCES after exec-commit even before generation 2 in
     slot: childTransport.slot,
     pid: child,
     generation: 1,
+    contextKey: 0,
   })
   expect(await tree.client(root).setpgidAsync(root, child, root)).toBe(-ProcessErrno.ACCES)
   expect(tree.membership(child).pgid).toBe(child)
@@ -262,6 +263,7 @@ test("execCommitted lives on the directory row and resets when a child dies post
     slot: firstTransport.slot,
     pid: first,
     generation: 1,
+    contextKey: 0,
   })
   expect(controlLoad(firstState.execCommitted)).toBe(1)
   expect(await tree.client(root).setpgidAsync(root, first, 0)).toBe(-ProcessErrno.ACCES)

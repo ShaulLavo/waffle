@@ -1362,6 +1362,9 @@ function createTestOwnerHarness(
     type: "root",
     key: 1,
     directory: ownerRoot.directory,
+    slot: ownerRoot.slot,
+    pid: ownerRoot.pid,
+    contextKey: 0,
     identity: ownerIds.buffer,
     pipeRegistry: pipeRegistry.handle(),
     vfsAllocator,
@@ -1465,7 +1468,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         parentIdentity.contextKey,
         okChildPid,
         [s1!.fd],
-        { taskPid: okChildPid, parentTaskPid: 0 },
+        { taskPid: okChildPid },
         [s1!.slotIncarnation],
       )
       expect(clonedOk).toEqual([0])

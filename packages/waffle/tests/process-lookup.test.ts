@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process"
 import { runInNewContext } from "node:vm"
 import type { PluginBuilder } from "bun"
 import type * as Provider from "./fixtures/process-lookup.ts"
+import { PROCESS_KIND } from "../proc/directory/admission.js"
 
 type Provider = typeof Provider
 type Counts = Record<string, number>
@@ -392,7 +393,7 @@ for (const query of ["directory", "wait"] as const)
       if (
         view.buffer !== raw.buffer ||
         view.byteOffset !== raw.byteOffset ||
-        index !== raw.length - 11
+        index !== PROCESS_KIND
       )
         return
       f.hook()

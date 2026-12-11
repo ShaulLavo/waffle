@@ -1,5 +1,8 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { controlExchange, controlLoad, controlStore } from "../proc/control.js"
 import { reserveDirectoryProcess } from "../proc/directory.js"
 import {
@@ -23,6 +26,7 @@ import {
   type SupervisorOptions,
 } from "../proc/index.js"
 import { publishSignal, requestSignal } from "../proc/signals.js"
+import { sourceGraphViolations } from "./helpers/source-graph.ts"
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
 
@@ -867,7 +871,24 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
   expect(supervisor.wait(root, pid)!.status).toBe(137)
 })
 
+test("the source-graph walk keeps a value import used only as a type, as Node does", () => {
+  const root = mkdtempSync(join(tmpdir(), "source-graph-"))
+  try {
+    writeFileSync(join(root, "thing.ts"), "export class Thing {}\n")
+    // tsc accepts this, but Node keeps the import and cannot resolve `./thing.js` from source.
+    writeFileSync(
+      join(root, "entry.ts"),
+      'import { Thing } from "./thing.js";\nexport type Named = Thing;\n',
+    )
+    expect(sourceGraphViolations(["entry.ts"], root)).toEqual(["entry.ts imports ./thing.js"])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("shared signal helper imports directly under Node strip-only TypeScript", () => {
+  // Every module these entries reach, including ones loaded only on some paths, loads under Node.
+  expect(sourceGraphViolations(["proc/signals.ts", "proc/outcome.ts"])).toEqual([])
   const url = new URL("../proc/signals.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";

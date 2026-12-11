@@ -788,6 +788,14 @@ export class VfsWorkerHostClient {
     return this.call({ type: KernelRequestType.PUBLISH_PROCESS, context }) as Promise<void>
   }
 
+  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    return this.call({
+      type: KernelRequestType.SET_PROCESS_DIRECTORY,
+      root,
+      directory,
+    }) as Promise<void>
+  }
+
   publishImage(context: number, argv: readonly string[], exePath?: string): Promise<void> {
     return this.call({
       type: KernelRequestType.PUBLISH_IMAGE,
