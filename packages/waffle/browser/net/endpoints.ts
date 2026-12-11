@@ -45,10 +45,10 @@ import {
   NET_TYPE_STREAM,
 } from "./socket-lane-layout.js"
 import {
+  type LoopbackSocket,
+  type NetNamespace,
   BACKLOG_FULL,
   BacklogWaitQueue,
-  LoopbackSocket,
-  NetNamespace,
   TCP_INVALID,
   TCP_IN_USE,
   TCP_PIPE,
@@ -367,7 +367,16 @@ export class KernelSocketEndpoint {
   shutRd = false
   shutWr = false
   peerEnded = false
+  /** A TCP connect was refused or failed, which shuts both directions until the next connect. */
+  connectFailed = false
   peerReset = false
+  /**
+   * The peer closed its socket. A Unix stream peer's close shuts both directions here; a TCP
+   * peer's close leaves this end open until a write draws the peer's reset, as in Linux.
+   */
+  peerClosed = false
+  /** A connection whose listener closed before accepting it; its close resets the peer. */
+  abandoned = false
   fdsClosed = false
   destroyed = false
 
@@ -435,6 +444,16 @@ export class KernelSocketEndpoint {
     const err = this.soError
     this.soError = 0
     return err
+  }
+
+  /**
+   * The pending error a send reports before it writes. A TCP send reports it once, as Linux's
+   * sk_stream_error and sk_stream_wait_connect do; a Unix stream send never takes it, leaving it
+   * for the read, as unix_stream_sendmsg does.
+   */
+  takeSendError(): number {
+    if (this.domain === NetDomain.UNIX) return 0
+    return this.takeSoError()
   }
 
   peekSoError(): number {
@@ -623,24 +642,36 @@ export class KernelSocketEndpoint {
       return { readable: false, writable: false, hangup: false, error: this.soError !== 0 }
     }
     if (this.state !== SocketState.Connected) {
+      // Linux's tcp_poll and unix_poll for a closed stream socket: writable and hung up, and
+      // readable too once a TCP connect failed, which shut both directions, or an error waits.
       const hasError = this.soError !== 0
       return {
-        readable: hasError,
-        writable: hasError,
-        hangup: hasError,
+        readable: hasError || this.connectFailed,
+        writable: true,
+        hangup: true,
         error: hasError,
       }
     }
-    const readable =
-      this.recvQueue.length > 0 ||
-      this.peerEnded ||
-      this.peerReset ||
-      this.shutRd ||
-      this.soError !== 0
-    const writable =
-      (!this.shutWr && !this.peerReset && this.transportWritableNow()) || this.soError !== 0
-    const hangup = this.peerReset || (this.peerEnded && this.shutWr)
-    return { readable, writable, hangup, error: this.soError !== 0 || this.peerReset }
+    // Linux's tcp_poll and unix_poll: readable once receives are shut, writable once sends are
+    // shut, and hung up when both are, a reset or a Unix stream peer's close shutting both.
+    const recvShut = this.peerEnded || this.shutRd || this.bothShut()
+    const sendShut = this.sendsShut()
+    const readable = this.recvQueue.length > 0 || recvShut || this.soError !== 0
+    // unix_writable looks only at send room, where tcp_poll also reports OUT once sends are shut.
+    const shutWritable = sendShut && this.domain !== NetDomain.UNIX
+    const writable = shutWritable || this.transportWritableNow() || this.soError !== 0
+    const hangup = recvShut && sendShut
+    return { readable, writable, hangup, error: this.soError !== 0 }
+  }
+
+  /** A reset, or a Unix stream peer's close, shuts both directions, as Linux's SHUTDOWN_MASK. */
+  private bothShut(): boolean {
+    return this.peerReset || (this.peerClosed && this.domain === NetDomain.UNIX)
+  }
+
+  /** Sends are shut, by `SHUT_WR` or by both directions shutting: Linux's SEND_SHUTDOWN. */
+  sendsShut(): boolean {
+    return this.shutWr || this.bothShut()
   }
 
   private transportWritableNow(): boolean {
@@ -686,7 +717,24 @@ export class KernelSocketEndpoint {
         this.setSoError(ECONNRESET)
         this.notifyChange()
       },
+      peerClosed: (reset) => {
+        this.peerClosed = true
+        if (reset) this.resetByPeer()
+        this.notifyChange()
+      },
     }
+  }
+
+  /**
+   * The peer's reset: Linux's tcp_reset and unix_release_sock shut both directions and leave
+   * `ECONNRESET` pending, or `EPIPE` for a TCP socket that had already received the peer's FIN.
+   * A TCP connection already shut both ways is closed, and tcp_reset ignores a reset there.
+   */
+  private resetByPeer(): void {
+    const tcp = this.domain !== NetDomain.UNIX
+    if (tcp && this.peerEnded && this.shutWr) return
+    this.peerReset = true
+    this.setSoError(tcp && this.peerEnded ? EPIPE : ECONNRESET)
   }
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
@@ -752,6 +800,7 @@ export class KernelSocketEndpoint {
         this.setSoError(errno)
         if (this.state === SocketState.Connecting) {
           this.state = this.registration ? SocketState.Bound : SocketState.Unbound
+          this.connectFailed = true
           this.transport = undefined
           if (attempt.outcome.kind === ConnectOutcome.Pending) {
             attempt.outcome = { kind: ConnectOutcome.Failed, errno }
@@ -846,7 +895,7 @@ export class KernelSocketEndpoint {
     const entry = this.pendingAccepts[idx]!
     if (this.fdsClosed || this.state !== SocketState.Listening) {
       this.pendingAccepts.splice(idx, 1)
-      this.table.onLastRef(entry.endpointId)
+      this.abandonAccept(entry.endpointId)
       return true
     }
     entry.claimedBy = undefined
@@ -938,8 +987,14 @@ export class KernelSocketEndpoint {
       return { kind: SocketCallResult.Error, errno: EBADF }
     if (this.state !== SocketState.Connected || !this.transport)
       return { kind: SocketCallResult.Error, errno: ENOTCONN }
-    if (this.shutWr) return { kind: SocketCallResult.Error, errno: EPIPE }
-    if (this.peerReset) return { kind: SocketCallResult.Error, errno: ECONNRESET }
+    // A pending error went first, through takeSendError; a socket whose sends are shut fails EPIPE.
+    if (this.sendsShut()) return { kind: SocketCallResult.Error, errno: EPIPE }
+    // A TCP peer that closed takes the bytes and answers with a reset, as Linux's peer does.
+    if (this.peerClosed && this.domain !== NetDomain.UNIX) {
+      this.resetByPeer()
+      this.notifyChange()
+      return { kind: SocketCallResult.Sent, count: bytes.byteLength }
+    }
     const written = this.transport.socket.write(bytes)
     if (written === AGAIN) return { kind: SocketCallResult.Again }
     if (written === TCP_PIPE) return { kind: SocketCallResult.Error, errno: EPIPE }
@@ -991,9 +1046,20 @@ export class KernelSocketEndpoint {
     this.closeUnclaimedAccepts()
     const transport = this.transport
     this.transport = undefined
-    transport?.socket.close()
+    if (transport?.kind === "loopback") transport.socket.close(this.closeResets())
+    else transport?.socket.close()
     this.datagram?.close()
     this.notifyChange()
+  }
+
+  /**
+   * Whether closing resets the peer: Linux's tcp_close sends RST when received bytes are unread or
+   * `SO_LINGER` is on with no time, unix_release_sock resets for unread bytes alone, and both reset
+   * a connection the listener never accepted.
+   */
+  private closeResets(): boolean {
+    if (this.abandoned || this.recvQueue.length > 0) return true
+    return this.domain !== NetDomain.UNIX && this.lingerOn && this.lingerSec === 0
   }
 
   /** Fired when the fs-kernel drops the final reference (`onLastRef`, after all pins release). */
@@ -1001,11 +1067,9 @@ export class KernelSocketEndpoint {
     if (this.destroyed) return
     this.markLastFdClosed(namespace)
     this.destroyed = true
-    // Any still-claimed accept entries belong to a dead owner; close them cleanly.
+    // Any still-claimed accept entries belong to a dead owner, which never accepted them.
     const remaining = this.pendingAccepts.splice(0)
-    for (let i = 0; i < remaining.length; i++) {
-      this.table.onLastRef(remaining[i]!.endpointId)
-    }
+    for (let i = 0; i < remaining.length; i++) this.abandonAccept(remaining[i]!.endpointId)
     this.recvQueue.clear()
     this.observers.clear()
   }
@@ -1025,6 +1089,16 @@ export class KernelSocketEndpoint {
     namespace.unlistenAbstract(this.table, this.id)
   }
 
+  /**
+   * Closes a connection this listener never accepted. Linux resets its peer, TCP through
+   * inet_csk_listen_stop and Unix streams through unix_release_sock.
+   */
+  private abandonAccept(endpointId: number): void {
+    const accepted = this.table.get(endpointId)
+    if (accepted) accepted.abandoned = true
+    this.table.onLastRef(endpointId)
+  }
+
   private closeUnclaimedAccepts(): void {
     const kept: PendingAcceptEntry[] = []
     for (let i = 0; i < this.pendingAccepts.length; i++) {
@@ -1033,7 +1107,7 @@ export class KernelSocketEndpoint {
         kept.push(entry)
         continue
       }
-      this.table.onLastRef(entry.endpointId)
+      this.abandonAccept(entry.endpointId)
     }
     this.pendingAccepts.length = 0
     for (let i = 0; i < kept.length; i++) this.pendingAccepts.push(kept[i]!)
@@ -1285,8 +1359,11 @@ export class KernelSocketTable {
         egress,
       )
       if (typeof connected === "number") {
-        return { kind: SocketCallResult.Error, errno: mapTcpConnectStatus(connected) }
+        const errno = mapTcpConnectStatus(connected)
+        if (errno === ECONNREFUSED) endpoint.connectFailed = true
+        return { kind: SocketCallResult.Error, errno }
       }
+      endpoint.connectFailed = false
       endpoint.setTransport({ kind: "loopback", socket: connected.socket })
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local)
       endpoint.peerAddr = peerAddrToKernel(endpoint.domain, connected.peer)
@@ -1308,6 +1385,7 @@ export class KernelSocketTable {
       names,
     )
     endpoint.setTransport({ kind: "outbound", socket: outbound })
+    endpoint.connectFailed = false
     endpoint.state = SocketState.Connecting
     outbound.start(outboundConnect)
     return { kind: ConnectOutcome.Pending, attempt }

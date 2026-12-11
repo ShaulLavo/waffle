@@ -684,7 +684,7 @@ test("3001 pipe-backed spawn/waitJob cycles recycle a two-slot runtime and root 
         throw new Error("pipe factory returned a non-pipe stream")
       childDescriptors.open(reader, 3n, 3n)
       childDescriptors.open(writer, 3n, 3n)
-      if (!stale) stale = attachPipeEndpoint(structuredClone(writer.handle()))
+      stale ??= attachPipeEndpoint(structuredClone(writer.handle()))
       await flush()
       expect(writer.tryWrite([encoder.encode("x")])).toBe(1)
       expect(output(reader)).toBe("x")
@@ -883,7 +883,9 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   const directory = filesystem.preopen("/")
   const resolved = filesystem.resolve(directory, "file")
   if (typeof resolved === "number" || resolved.node === undefined) {
-    throw new Error(`resolve failed: ${String(resolved)}`)
+    throw new Error(
+      `resolve failed: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+    )
   }
   const node = resolved.node
   filesystem.retain(node)

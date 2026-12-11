@@ -34,6 +34,8 @@ in one runtime, including a memory root, share a 512 MiB budget. A write past it
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` and the terminals, is a
 character device, as on Linux: `stat`, `fstat` and the directory entry report Preview 1 filetype 2
 (`CHARACTER_DEVICE`), which libc reports as `S_IFCHR` and `DT_CHR`.
+Device nodes have the page's mount time as their timestamps, which the terminal tables share. That
+is a file time, not the kernel's boot: `/proc` counts boot from the filesystem kernel's own clock.
 
 With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
 directories. Once created, those directories remain if opening or attaching the disk fails, as
@@ -153,9 +155,39 @@ or write waits on its process directory's wake word under the same stop and sign
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
-Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
-its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
-their ends release themselves on close as before.
+Exec and spawn carry a relayed end by its kernel slot, and fork copies it with the rest of the
+table. The kernel clones the slot into the child or exec successor and reserves a ring reference
+of the end for that process through the page's map of the pipe, which the new table holds as its
+own: the end stays open until every process that holds it has closed it, and the parent's close
+never unmaps the child's end. A fork child exits with its parent, so it uses the parent's reference
+and its close releases nothing; its exec successor reserves its own for the ends it keeps by slot.
+The child's lanes reach the end through the relay. A successor whose exec rolls back releases its
+references. The child's reads and writes each take an `ENDPOINT_IO` round trip, which a ring-mapped
+end does not. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no
+ring: their ends release themselves on close as before.
+
+A FIFO's ends are pipe ends the kernel itself holds. The kernel opens them in `vfs/kernel/fifo.ts`:
+the first open of a FIFO with no ends asks the page for a new pipe, charged to the opener's root,
+and every end of every process reserves on that pipe under one holder pid,
+`KERNEL_FIFO_HOLDER_PID` (`0x7fffffff`), which the process table never issues. The pipe's
+references are the FIFO's reader and writer counts, and the node keeps how many readers and
+writers have ever arrived. A blocking `O_RDONLY` waits until a writer arrives and a blocking
+`O_WRONLY` until a reader does; a reader or writer already open counts, and so does one parked on
+the other side, so an opener that arrives and leaves again still releases it. A handled signal ends
+the wait with `EINTR`, or restarts it when every handler is `SA_RESTART`, unless the partner already
+arrived, and a job stop parks the waiting opener until it continues. `O_WRONLY | O_NONBLOCK` with no reader
+fails with `ENXIO` before any pipe is made, `O_RDONLY | O_NONBLOCK` opens alone and polls without a
+hangup until a writer arrives, and `O_RDWR` never waits. Every lane, the opener's included, reaches
+a FIFO end with `ENDPOINT_IO`. When the last end closes the pipe retires, and its unread bytes go
+with it: the next open makes a fresh pipe. A reader sees end of file only once no writer is open,
+as on Linux, and a reader that stays open while writers come and go keeps reading each new writer's
+bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
+the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
+lives. Exec, spawn and fork carry a FIFO end by its kernel slot. Every copy refers to the one open
+file description, which holds the end's place in the reader and writer counts, so the other side
+sees end of file or `EPIPE` only when the last copy in any process closes. Every other open
+path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
+FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 
 A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
 shares only its open description's offset. The lane that opens the file posts the offset's 8-byte
@@ -236,6 +268,138 @@ them, and a physical file at the same path replaces the synthetic one. A memory 
 `/etc/machine-id` with a random machine ID for the runtime's lifetime; set `filesystem.machineId`
 to choose the value, or to serve it from a persistent root. The rules are in
 [Host ABI](host-abi.md#synthetic-etc-files).
+
+## `/proc`
+
+`/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
+and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
+directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/` and, once the program is
+known, `exe`. `/proc` reads
+the process owner's rows directly, so a process appears as soon as its row is live and leaves when
+its parent reaps it.
+
+`status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
+the process's row. The state is one of:
+
+| State | Meaning |
+| --- | --- |
+| `R (running)` | The process is running. |
+| `S (sleeping)` | A job-control stop is pending: the process is stopping but not every thread has stopped yet. |
+| `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
+| `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
+
+A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
+publishes a state only when it changes the process, not on every blocking call. `/proc` lists
+processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
+thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
+directory holds only `comm`, `stat`, `statm` and `status`, which keep its name, ids and start
+time until its parent reaps it. A `cmdline` opened before the exit reads empty from then on, as
+Linux's does once the image is gone.
+
+`stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
+between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
+Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
+`/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
+or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
+`stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
+thread. A process's controlling terminal and its foreground group live in the process layer's
+TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
+`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
+but `/proc` is read-only, so writing it fails with `EROFS`.
+
+The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
+`meminfo` and `cpuinfo`, with `sys/kernel/pid_max` and `sys/kernel/osrelease`. Their numbers come
+from the following sources.
+
+- `uptime`, `stat`'s CPU lines and its `btime` use the same kernel clock as process start times,
+  so `ps` computes the same start from `btime` and a process's start ticks. Nothing measures CPU
+  use yet, so every CPU counts as idle since boot.
+- `loadavg` reports load averages of 0, and counts running and listed processes from the process
+  rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
+  has run a process for; pids are issued in order and never reused, so it never goes down.
+- `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
+  and available, and 0 for the fields Waffle does not count. A page that declares no budget
+  reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
+  per-process limit, not the host's memory.
+- `cpuinfo` and `stat` list one CPU, the count Waffle's libc `sysconf` reports, and `cpuinfo`
+  says nothing about it beyond its `processor` number.
+- `pid_max` is one past the largest pid the kernel issues. `osrelease` is `0.0.0`, the release
+  Waffle's libc `uname` reports.
+
+`pid_max` has Linux's mode 0644, but writing it fails with `EROFS`. The files Linux makes
+`seq_file`s fail `SEEK_END` with `EINVAL`; the two `sys/kernel` files seek from their size of 0.
+
+A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
+across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
+up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
+`exec`, `/proc` keeps showing the old program until the new image binds its context. A render
+captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
+renders once more from a fresh capture, so a render never mixes two states of the process.
+
+An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
+whole file, and every later read of that open file, ranged or not, serves the same bytes until the
+next read at offset 0. A shell reading `status` a byte at a time therefore sees one state of the
+process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
+the open file and its render. To see the process again, seek back to 0 or open the file again.
+Once the process is reaped, the open file still finishes the render it holds; a new render fails
+with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
+every state of its process. While the process lives or is a zombie, the entry is owned by the
+process. A zombie's `cmdline`, `exe`, `fd` and `fd/N` used to fail with `ENOENT` and now stat
+too. An `fd/N` whose descriptor has closed reports size 0. Once the process is reaped, the entry
+keeps its kind and mode and reports root ownership and size 0, so `SEEK_END` on `cmdline`
+returns 0. A path lookup of a reaped pid fails with `ENOENT`.
+
+Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
+an offset other than where the last read stopped; Waffle serves the kept render for every offset
+but 0. Sequential readers, including `pread` at increasing offsets, see the same bytes either way.
+The single rule keeps every non-zero offset of one open file consistent with the others and needs
+no read position beside the file offset.
+
+As on Linux, a `/proc/<pid>` file reports size 0: it has no length until it is rendered. Readers
+read to end of file, and a whole-file read returns the render, bounded by its own length rather
+than the reported size. `lseek` with `SEEK_END` follows Linux per file: `status`, a `seq_file`
+there, fails with `EINVAL`, while `cmdline` and the directories seek from their size of 0.
+
+A spawned child's row goes live when the process owner commits the spawn, a moment before the
+page attaches the child and records the program it asked for. In that window the child shows its
+parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's
+image between `clone` and `execve`. A fork child that exits without exec ran in a copy of its
+parent's image, so its zombie names that image's context: `status` shows the name and ids the parent
+had at the fork, also after the parent execs or exits, until the zombie is reaped. Unlike Linux,
+where the child keeps its own copy, a parent that changes its ids without exec changes the zombie's
+too, and the zombie shows the forking image's ids, not ids the child set before it exited. A spawned child whose parent has exited is not listed until the attach,
+and a file opened in the window answers `ESRCH` if the parent exits before the attach: the only
+case where a live pid does. A new root is not listed until the owner binds its context. A read
+never waits for the attach. Once recorded, the program shows this way:
+
+- `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
+  `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
+  as `\n` and a backslash as `\\`, so a name cannot start a line of its own; other bytes print
+  as they are.
+- `cmdline` holds argv, each argument ending in a NUL byte. Once the program resolves, it holds
+  the argv the program runs with. For a `#!` script that is the interpreter, its argument and the
+  script path.
+- `exe` appears when the program resolves, just before it starts, and links to the file the
+  program was loaded from. For a `#!` script that is the interpreter's file. A registered program
+  or host command loaded from no file, with no VFS lease, has no `exe`.
+
+Until the program resolves, `readlink /proc/<pid>/exe` fails with `ENOENT` and `cmdline` holds
+the argv the spawn asked for, much as a Linux child shows its parent's image between `fork` and
+`execve`. The resolved record replaces the requested one whole, so a reader that sees `exe` also
+sees the resolved `cmdline`. Only the page that runs the process replaces it: `/proc` is
+read-only, and no request a guest can send changes another process's record or its own.
+
+An embedder that runs its own guest as a root names that program with
+`adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
+then show that name and argv until they exec. A root that runs no guest of its own, such as a
+command root, names none. `executable` must be a string and `argv` an array of strings, none
+holding a NUL byte; otherwise the adoption fails with `EINVAL` before anything is admitted. The
+name takes effect only when the adoption completes, so a failed adoption leaves no name behind, and
+a process that already runs a program keeps its own.
+
+`cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
+`ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program
+itself still receives its whole argv.
 
 See also [Persist the filesystem](guides/persist-the-filesystem.md),
 [Committed filesystem watches](filesystem-watch.md) and [Startup observation](runtime-startup.md).

@@ -15,6 +15,7 @@ import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs
 import { testReservations } from "./fixtures/shared-memory-platform.ts"
 import { WAIT_ADDR, WAIT_WIDTH, WAIT_EPOCH, WAIT_CLOSED } from "../group/protocol.ts"
 import { beginDirectoryAdmission } from "../proc/directory.ts"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 
 function pendingRoot(group: ReturnType<BrowserProcessBroker["admitRootMemoryGroup"]>) {
   const cells = new Int32Array(group.request.reply)
@@ -199,6 +200,7 @@ async function rootFixture(
     registry: new ExecutableRegistry(),
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect() {
         throw new Error("No connection is needed by a metadata root")
       },
@@ -446,8 +448,9 @@ for (const activated of [false, true]) {
       group.stopped()
       group.stopped()
       expect(f.observer.read().kind).toBe("selected")
-      helper()
+      const helperStopped = helper()
       expect(f.observer.read()).toEqual({ kind: "terminated" })
+      await helperStopped
       await f.broker.dispose()
       expect(calls).toBe(0)
     } finally {

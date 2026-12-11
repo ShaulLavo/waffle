@@ -60,6 +60,7 @@ import {
   RIGHT_FD_WRITE,
   RIGHT_POLL_FD_READWRITE,
 } from "../rights.js"
+import { pollErrorState, pollEventFlags, pollState, pollStateReports } from "./poll-state.js"
 import {
   EBADF,
   EFAULT,
@@ -70,9 +71,9 @@ import {
   ENOSYS,
   ENOTCAPABLE,
   ENOTSUP,
-  EVENTRWFLAGS_HANGUP,
   EVENTTYPE_CLOCK,
   EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_WRITE,
   isSupportedClock,
   nowNs,
   pollHangup,
@@ -84,6 +85,12 @@ import {
   type WasiState,
 } from "./constants.js"
 import { NodeKinds } from "../node-kinds.js"
+import {
+  EventRecord,
+  SubscriptionRecord,
+  SubscriptionClock,
+  SubscriptionFdReadwrite,
+} from "./layout.js"
 
 export function watchTable(state: WasiState): GuestWatchTable | undefined {
   const source = state.opts.fs.watches
@@ -178,7 +185,11 @@ function writeWatch(
   return SUCCESS
 }
 
-function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
+/**
+ * How a blocking kernel wait of this image ends: its fatal, job-stop and signal hooks. A lane's
+ * call that can park in the kernel takes it: a lock or a FIFO open.
+ */
+export function wasiWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   if (
     !opts.checkActive &&
     !opts.checkFatal &&
@@ -219,7 +230,7 @@ export function releasePosixHandle(state: WasiState, resource: Resource): void {
 export function releaseUninheritedPosixLocks(state: WasiState, keptFds: ReadonlySet<number>): void {
   state.descriptors.setOnClose(undefined)
   const closedResources: Resource[] = []
-  state.descriptors.forEach((entry, fd) => {
+  state.descriptors.visitEntries((entry, fd) => {
     if (!keptFds.has(fd)) closedResources.push(entry.resource)
   })
   for (let i = 0; i < closedResources.length; i++) {
@@ -248,7 +259,7 @@ export function fdFlock(state: WasiState, fd: number, operation: number): number
     if (err === SUCCESS && base !== LOCK_UN) markResourceOfdLocked(resource, owner)
     return err
   }
-  const control = lockWaitControl(state.opts)
+  const control = wasiWaitControl(state.opts)
   return runInterruptibleImport(
     state.opts.signalDispatcher,
     () => {
@@ -405,7 +416,7 @@ export function fdLock(
       granted(() => locks.setRangeLock(resource.handle, ofdId, pid, range, false, undefined)),
     )
   }
-  const control = lockWaitControl(state.opts)
+  const control = wasiWaitControl(state.opts)
   return runInterruptibleImport(
     state.opts.signalDispatcher,
     () => {
@@ -421,7 +432,7 @@ export function fdLock(
   )
 }
 
-function isInterruptPending(opts: WasiOptions): boolean {
+export function isInterruptPending(opts: WasiOptions): boolean {
   if (opts.interruptPending) return opts.interruptPending()
   return opts.interrupt !== undefined && controlLoad(opts.interrupt, 0) !== 0
 }
@@ -439,9 +450,8 @@ function pollFdEvent(
   watchedMap: Map<Stream, true>,
 ) {
   const entry = state.descriptors.get(sub.fd)
-  if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 }
-  if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE))
-    return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 }
+  if (!entry) return failedPollEvent(sub, EBADF)
+  if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE)) return failedPollEvent(sub, ENOTCAPABLE)
   const resource = entry.resource
   let readiness: Readiness
   if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
@@ -461,15 +471,18 @@ function pollFdEvent(
     }
     readiness = resource.readiness()
   }
-  const hangup = pollHangup(resource.kind, sub.type, readiness)
-  const readyDir = sub.type === EVENTTYPE_FD_READ ? readiness.readable : readiness.writable
-  if (!readyDir && !hangup && !readiness.error) return
+  const polled = pollState(resource.kind, entry.rightsBase, sub.type, readiness)
+  if (!pollStateReports(sub.type, polled)) return
   return {
     ...sub,
     error: readiness.error ?? SUCCESS,
     nbytes: BigInt(sub.type === EVENTTYPE_FD_READ ? (readiness.nbytes ?? 0) : 0),
-    flags: hangup ? EVENTRWFLAGS_HANGUP : 0,
+    flags: pollEventFlags(pollHangup(resource.kind, sub.type, readiness), polled),
   }
+}
+
+function failedPollEvent(sub: { userdata: bigint; type: number; fd: number }, error: number) {
+  return { ...sub, error, nbytes: 0n, flags: pollEventFlags(false, pollErrorState(error)) }
 }
 
 function isSharedSingleInt32(word?: ControlCells): word is Int32Array {
@@ -674,20 +687,24 @@ export function pollOneoff(
   const clocks: PollClock[] = []
   const subscriptions: PollSub[] = []
   for (let i = 0; i < nsubs; i++) {
-    const sub = inPtr + i * 48
+    const sub = inPtr + i * SubscriptionRecord.Bytes
     const userdata = view.getBigUint64(sub, true)
-    const type = view.getUint8(sub + 8)
+    const type = view.getUint8(sub + SubscriptionRecord.Type)
     if (type === EVENTTYPE_CLOCK) {
-      const clock = view.getUint32(sub + 16, true)
+      const clock = view.getUint32(sub + SubscriptionClock.Id, true)
       if (!isSupportedClock(clock)) {
         arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 })
         continue
       }
-      const timeout = view.getBigUint64(sub + 24, true)
-      const abs = (view.getUint16(sub + 40, true) & SUBCLOCK_ABSTIME) !== 0
+      const timeout = view.getBigUint64(sub + SubscriptionClock.Timeout, true)
+      const abs = (view.getUint16(sub + SubscriptionClock.Flags, true) & SUBCLOCK_ABSTIME) !== 0
       arrayAppend(clocks, { userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout })
-    } else if (type === EVENTTYPE_FD_READ || type === 2) {
-      arrayAppend(subscriptions, { userdata, type, fd: view.getUint32(sub + 16, true) })
+    } else if (type === EVENTTYPE_FD_READ || type === EVENTTYPE_FD_WRITE) {
+      arrayAppend(subscriptions, {
+        userdata,
+        type,
+        fd: view.getUint32(sub + SubscriptionFdReadwrite.Fd, true),
+      })
     } else arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 })
   }
   const initialCount = ready.length
@@ -725,14 +742,15 @@ export function pollOneoff(
       if (loopResult !== SUCCESS) return loopResult
       // A service may have reentered or grown memory while waiting.
       const output = state.memory.view()
-      attemptReady.forEach((ev, i) => {
-        const at = outPtr + i * 32
+      for (let i = 0; i < attemptReady.length; i++) {
+        const ev = attemptReady[i]!
+        const at = outPtr + i * EventRecord.Bytes
         output.setBigUint64(at, ev.userdata, true)
-        output.setUint16(at + 8, ev.error, true)
-        output.setUint8(at + 10, ev.type)
-        output.setBigUint64(at + 16, ev.nbytes, true)
-        output.setUint16(at + 24, ev.flags, true)
-      })
+        output.setUint16(at + EventRecord.Error, ev.error, true)
+        output.setUint8(at + EventRecord.Type, ev.type)
+        output.setBigUint64(at + EventRecord.Nbytes, ev.nbytes, true)
+        output.setUint16(at + EventRecord.Flags, ev.flags, true)
+      }
       output.setUint32(neventsPtr, attemptReady.length, true)
       return SUCCESS
     },

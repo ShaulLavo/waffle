@@ -181,7 +181,9 @@ function openFile(
   const root = client.preopen("/")
   const resolved = client.resolve(root, path, true, true)
   if (typeof resolved === "number" || resolved.node === undefined)
-    throw new Error(`failed to resolve ${path}: ${String(resolved)}`)
+    throw new Error(
+      `failed to resolve ${path}: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+    )
   const handle = resolved.node
   client.retain(handle)
   const resource = { kind: "file" as const, handle, append: false, fdflags: 0 }
@@ -773,7 +775,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       // An OFD lock request on this description conflicts with the process's POSIX lock.
       // An embedder identity runs for no owner task: the holder reports no pid.
       expect(probe()).toMatchObject({ type: F_WRLCK, pid: 0 })
-      // Closing via DescriptorTable.close directly (as ThreadService does) releases POSIX locks.
+      // Closing via DescriptorTable.close directly releases POSIX locks.
       expect(wasi.descriptors.close(fd2)).toBe(true)
       expect(probe()).toEqual({ type: F_UNLCK, pid: 0, start: 0, len: 16 })
       // Closing a dup releases them too, although the shared description stays open.
@@ -1267,7 +1269,7 @@ async function createKernelHarness() {
     if (options?.taskPid !== undefined && !processTable.getProcess(pid)) {
       processTable.createProcess({
         context: pid,
-        task: { taskPid: options.taskPid, parentTaskPid: 0 },
+        task: { taskPid: options.taskPid },
         caller,
       })
     }

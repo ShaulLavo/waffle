@@ -12,17 +12,21 @@ import {
 import { navigateTestPage } from "../packages/waffle/testing/browser-navigation.ts"
 import { bounded } from "../packages/waffle/testing/page-runner/driver.ts"
 import { parseModuleMemory } from "../packages/waffle/memory/declarations.ts"
+import { FamilyBrowserRoute } from "./family-browser-routes.ts"
 import { programBytesIdentity } from "./program-derivation.ts"
 
 export type FamilyBrowser = keyof typeof engines
 
-const shell = '<!doctype html><body><script type="module" src="/app.js"></script>'
-const expectedWorkers = { created: 14, closed: 14, fs: 2, preview1: 12 }
+const shell = `<!doctype html><body><script type="module" src="${FamilyBrowserRoute.APP}"></script>`
+// Each of the workload's two rounds starts one filesystem and one process-owner Worker, and six
+// program Workers.
+const expectedWorkers = { created: 16, closed: 16, fs: 2, processOwner: 2, preview1: 12 }
 
 interface BrowserOptions {
   readonly entry: string
   readonly assets: ReadonlyMap<string, URL>
   readonly fsWorker: string
+  readonly processOwnerWorker: string
   readonly preview1Worker: string
   readonly engine: FamilyBrowser
   readonly workload?: boolean
@@ -50,20 +54,32 @@ async function focusControl(page: Page) {
   }
 }
 
+async function settlePage(page: Page, origin: string, workload: boolean) {
+  await navigateTestPage(page, origin, { timeout: 30_000 })
+  const focus = workload ? await focusControl(page) : null
+  await page.waitForSelector('body[data-done="true"]', { timeout: 90_000 })
+  return focus
+}
+
 async function runPage(page: Page, origin: string, workload: boolean) {
   const errors: string[] = []
-  const workers = { created: 0, closed: 0, fs: 0, preview1: 0 }
+  const workers = { created: 0, closed: 0, fs: 0, processOwner: 0, preview1: 0 }
   const nativeWorkersClosed = Promise.withResolvers<void>()
   page.on("worker", (worker) => {
     workers.created++
-    if (worker.url().endsWith("/fs-worker.js")) workers.fs++
-    if (worker.url().endsWith("/preview1-worker.js")) workers.preview1++
+    if (worker.url().endsWith(FamilyBrowserRoute.FS_WORKER)) workers.fs++
+    if (worker.url().endsWith(FamilyBrowserRoute.PROCESS_OWNER_WORKER)) workers.processOwner++
+    if (worker.url().endsWith(FamilyBrowserRoute.PREVIEW1_WORKER)) workers.preview1++
     worker.once("close", () => {
       workers.closed++
       if (workers.closed === expectedWorkers.closed) nativeWorkersClosed.resolve()
     })
   })
   page.on("pageerror", (error) => errors.push(String(error)))
+  // A Worker script the server does not have fails without a message, so name the missing URL.
+  page.on("response", (response) => {
+    if (!response.ok()) errors.push(`${response.status()} ${response.url()}`)
+  })
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text())
   })
@@ -72,13 +88,20 @@ async function runPage(page: Page, origin: string, workload: boolean) {
       ? await page.context().newCDPSession(page)
       : undefined
   const heapBefore = cdp && (await cdp.send("Runtime.getHeapUsage"))
-  await navigateTestPage(page, origin, { timeout: 30_000 })
-  const focus = workload ? await focusControl(page) : null
-  await page.waitForSelector('body[data-done="true"]', { timeout: 90_000 })
+  // A page that never finishes still reports what it collected: a missing Worker script can leave
+  // the runtime waiting rather than faulting.
+  const focus = await settlePage(page, origin, workload).catch((error: unknown) => {
+    const pageErrors = JSON.stringify(errors, null, 2)
+    throw new Error(`The page did not finish (${String(error)}); page errors: ${pageErrors}`, {
+      cause: error,
+    })
+  })
   const result: unknown = JSON.parse(await page.locator("body").innerText())
   assert.ok(
     result && typeof result === "object" && "ok" in result && result.ok === true,
-    JSON.stringify(result),
+    // The page's own errors (a Worker fault, a missing script) come with the result, so a failure
+    // names its first cause rather than only the cases it broke later.
+    JSON.stringify({ result, pageErrors: errors }, null, 2),
   )
   const disposed = await page.locator("body").getAttribute("data-disposed")
   assert.equal(disposed, "true")
@@ -106,28 +129,32 @@ async function runWorkloadSamples(browser: Browser, origin: string) {
   return samples
 }
 
+async function bundleEntry(output: string, entry: string) {
+  const bundle = await Bun.build({ entrypoints: [entry], target: "browser", outdir: output })
+  assert.ok(bundle.success, String(bundle.logs))
+  const js = bundle.outputs.find((artifact) => artifact.kind === "entry-point")
+  assert.ok(js, "No bundled entry for " + entry)
+  return js
+}
+
 export async function runFamilyBrowser(options: BrowserOptions) {
   const lifecycle = new BrowserRunnerLifecycle()
   try {
     await lifecycle.init()
     const output = await lifecycle.directory(lifecycle.scratch, "bundle-")
-    const entrypoints = [options.entry, options.fsWorker, options.preview1Worker]
-    const [app, fsWorker, preview1Worker] = await Promise.all(
-      entrypoints.map(async (entry) => {
-        const bundle = await Bun.build({ entrypoints: [entry], target: "browser", outdir: output })
-        assert.ok(bundle.success, String(bundle.logs))
-        const js = bundle.outputs.find((artifact) => artifact.kind === "entry-point")
-        assert.ok(js, "No bundled entry for " + entry)
-        return js
-      }),
+    // Every Worker the page starts is bundled and served here: a bundled runtime's default
+    // `new URL("../<worker>.ts", import.meta.url)` names a source file this server does not have.
+    const entries: [string, string][] = [
+      [FamilyBrowserRoute.APP, options.entry],
+      [FamilyBrowserRoute.FS_WORKER, options.fsWorker],
+      [FamilyBrowserRoute.PROCESS_OWNER_WORKER, options.processOwnerWorker],
+      [FamilyBrowserRoute.PREVIEW1_WORKER, options.preview1Worker],
+    ]
+    const bundled = await Promise.all(
+      entries.map(async ([route, entry]) => [route, await bundleEntry(output, entry)] as const),
     )
-    assert.ok(app && fsWorker && preview1Worker)
-    const routes: Record<string, Blob | string> = {
-      "/": shell,
-      "/app.js": app,
-      "/fs-worker.js": fsWorker,
-      "/preview1-worker.js": preview1Worker,
-    }
+    const routes: Record<string, Blob | string> = Object.fromEntries(bundled)
+    routes["/"] = shell
     for (const [name, path] of options.assets)
       routes["/dist/" + name] = Bun.file(path, { type: "application/wasm" })
 
@@ -168,11 +195,12 @@ export async function runPackedWorkload(consumer: string, entry: string, engine:
   }
   const paths = await Promise.all([
     installedPath("@waffle-os/runtime/workers/fs"),
+    installedPath("@waffle-os/runtime/workers/process-owner"),
     installedPath("@waffle-os/runtime/workers/preview1"),
     installedPath("@waffle-os/coreutils"),
   ])
-  const [fsWorker, preview1Worker, coreutils] = paths
-  assert.ok(fsWorker && preview1Worker && coreutils)
+  const [fsWorker, processOwnerWorker, preview1Worker, coreutils] = paths
+  assert.ok(fsWorker && processOwnerWorker && preview1Worker && coreutils)
   const assets = new Map<string, URL>()
   const guests = []
   for (const name of ["cat", "sha256sum"]) {
@@ -197,6 +225,7 @@ export async function runPackedWorkload(consumer: string, entry: string, engine:
     entry,
     assets,
     fsWorker,
+    processOwnerWorker,
     preview1Worker,
     engine,
     workload: true,

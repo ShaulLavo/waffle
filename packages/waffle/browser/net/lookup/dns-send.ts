@@ -82,9 +82,9 @@ class QuerySend {
   /** Send every unanswered query, with a fresh SERVFAIL budget. */
   private round(): void {
     this.servfailRetries = SERVFAIL_RETRIES_PER_QUERY * this.queries.length
-    this.replies.forEach((reply, index) => {
-      if (reply === undefined) this.send(index)
-    })
+    for (let index = 0; index < this.replies.length; index++) {
+      if (this.replies[index] === undefined) this.send(index)
+    }
   }
 
   /** Every send, first, retry or SERVFAIL resend, comes here, and none goes out past the deadline. */

@@ -4,7 +4,7 @@ import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { DescriptorTable } from "../core/descriptors.js"
 import { createTestIdentity as createFilesystemIdentity } from "./fixtures/vfs-test-identity.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
-import { PipeController } from "../proc/pipes.js"
+import { PipeController, PipeErrno } from "../proc/pipes.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessTable } from "../proc/table.js"
 import {
@@ -128,10 +128,7 @@ export async function browserStartupDiagnostic(
         supervisor.wait(parent.pid, pid) === null,
         "child must still be running while stderr closes",
       )
-      assert(
-        reader.tryRead([new Uint8Array(1)]) === 0,
-        "diagnostic-only writer delayed normal stderr EOF",
-      )
+      assert(reader.tryRead([new Uint8Array(1)]) === 0, "the broker delayed normal stderr EOF")
       Atomics.store(gate, 0, 1)
       const result = await supervisor.waitForExit(parent.pid, pid)
       assert(result.kind === "exited" && result.code === 0, "normal child did not exit normally")
@@ -144,7 +141,9 @@ export async function browserStartupDiagnostic(
     assert(supervisor.startStatus(parent.pid, pid) > 0, "worker must have selected START_FAILED")
     assert(supervisor.wait(parent.pid, pid) === null, "wait preceded error acknowledgement")
     assert(!closed && !supervisor.get(pid)!.revoked, "stderr released before error acknowledgement")
-    assert(reader.tryRead([new Uint8Array(1)]) === -6, "diagnostic emitted before acknowledgement")
+    // The child's own stderr copy may already be closed (EOF); Waffle wrote nothing to it.
+    const early = reader.tryRead([new Uint8Array(1)])
+    assert(early === 0 || early === -PipeErrno.AGAIN, "diagnostic emitted before acknowledgement")
     if (mode === "closed") reader.close()
     Atomics.store(gate, 0, 1)
     const result = await supervisor.waitForExit(parent.pid, pid)

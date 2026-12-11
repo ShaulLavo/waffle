@@ -88,6 +88,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker logical job-control stop/continue state; guests never import it.",
   "proc/owner/threads.ts":
     "Process-owner Worker thread membership and start permits; guests never import it.",
+  "proc/owner/thread-spawns.ts":
+    "Process-owner Worker thread-spawn reservations held under tickets; guests never import it.",
   "proc/tty/discipline.ts": "Process-owner Worker TTY line discipline; guests never import it.",
   "proc/tty/controller.ts":
     "Process-owner Worker TTY controller and slot authority; guests never import it.",
@@ -99,6 +101,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Page-owned signal and job authorization probes, not imported by the guest bootstrap.",
   "proc/supervisor/helpers.ts":
     "Page-owned supervisor helpers, not imported by the guest bootstrap.",
+  "proc/supervisor/join-started.ts":
+    "Page-owned fence joining for the broker and retirement, not imported by the guest bootstrap.",
   "proc/supervisor/retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
   "proc/supervisor/spawn-finalizer.ts":
     "Page-owned one-shot spawn finalizer state machine, not imported by the guest bootstrap.",
@@ -111,7 +115,6 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/supervisor/worker-broker-helpers.ts":
     "Page-owned worker-broker helpers, not imported by the guest bootstrap.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",
-  "proc/node-wasi.ts": "Trusted Node embedding adapter, not imported by the guest bootstrap.",
   "vfs/worker/kernel-worker.ts":
     "VFS kernel runs in its dedicated trusted Worker, not the guest realm.",
   "vfs/engine.ts": "VFS engine owned by the dedicated kernel Worker.",
@@ -119,9 +122,6 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Kernel side of guest lanes, run only by the kernel Worker.",
   "vfs/diskfs/idb-disk.ts": "IndexedDB storage used only by the dedicated kernel Worker.",
   "vfs/diskfs/opfs-disk.ts": "OPFS storage used only by the dedicated kernel Worker.",
-  "thread/runtime-owner.ts": "Page-only aggregate ledger and Worker lifecycle owner.",
-  "thread/service-worker.ts": "Dedicated canonical service Worker, never a guest realm.",
-  "thread/service.ts": "Canonical asynchronous service, never imported by guest bootstrap.",
 }
 
 interface PayloadException {
@@ -201,12 +201,6 @@ export const enforcedModules = [
   "proc/tty/endpoint.ts",
   "proc/tty/relayed.ts",
   "proc/tty/client.ts",
-  "thread/guest-bootstrap.ts",
-  "thread/guest-worker.ts",
-  "thread/guest-imports.ts",
-  "thread/entry.ts",
-  "thread/lane.ts",
-  "thread/protocol.ts",
   "browser/worker.ts",
   "browser/worker/contracts.ts",
   "browser/worker/completion.ts",
@@ -243,6 +237,7 @@ export const enforcedModules = [
   "proc/directory/admission.ts",
   "proc/directory/state.ts",
   "proc/directory/arbiter.ts",
+  "proc/directory/procfs-rows.ts",
   "proc/filesystem-codec.ts",
   "proc/identity.ts",
   "proc/outcome.ts",
@@ -252,6 +247,7 @@ export const enforcedModules = [
   "proc/pipe/cursor-word.ts",
   "proc/pipe/registry.ts",
   "proc/pipe/ring.ts",
+  "proc/pipe/shared-pipe.ts",
   "proc/signals.ts",
   "proc/exec.ts",
   "proc/start-errno.ts",
@@ -265,6 +261,7 @@ export const enforcedModules = [
   "proc/owner/client-lane.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/timer-codec.ts",
+  "proc/owner/thread-codec.ts",
   "proc/owner/wire-io.ts",
   "proc/owner/worker-transport.ts",
   "proc/owner/attachment.ts",
@@ -280,7 +277,6 @@ export const enforcedModules = [
 const transportOnlyModules = new Set(["core/memory-views.ts"])
 
 const roots = [
-  "thread/guest-bootstrap.ts",
   "browser/preview1-worker.ts",
   "browser/worker.ts",
   "proc/worker-client.ts",

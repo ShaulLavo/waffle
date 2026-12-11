@@ -12,6 +12,7 @@ import {
   startupInventoryRouteId,
 } from "../scripts/build-tar.ts"
 import { waffleLibcProfileImports } from "../../../tools/program-build-tools.ts"
+import { preparedImportsOf } from "../../../tools/program-wafflify.ts"
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts"
 import {
   createReceiptedWasiRecipe,
@@ -149,12 +150,10 @@ test(
     const bytes = readFileSync(resolve(packageRoot, "dist/tar.wasm"))
     const receipt: unknown = JSON.parse(read("dist/tar.sizes.json"))
     assert.ok(receipt && typeof receipt === "object")
-    assert.ok("raw" in receipt && "stripped" in receipt && "brotli" in receipt && "gzip" in receipt)
+    assert.ok("raw" in receipt && "final" in receipt && "brotli" in receipt && "gzip" in receipt)
     assert.ok(receipt.raw && typeof receipt.raw === "object" && "sha256" in receipt.raw)
-    assert.ok(
-      receipt.stripped && typeof receipt.stripped === "object" && "sha256" in receipt.stripped,
-    )
-    assert.equal(sha256(bytes), receipt.stripped.sha256)
+    assert.ok(receipt.final && typeof receipt.final === "object" && "sha256" in receipt.final)
+    assert.equal(sha256(bytes), receipt.final.sha256)
     assert.ok("patchSha256" in receipt && receipt.patchSha256 === lock.patch.sha256)
     assert.ok(
       "libarchiveArchiveSha256" in receipt &&
@@ -194,8 +193,10 @@ test(
       .map((entry) => entry.name)
     assert.deepEqual(
       runtimeProcImports.toSorted(),
-      ["claim_signal", "cwd", "signal", "signal_mask"],
-      "tar must import only the shared waffle-command-cwd.o startup and libc signal/abort paths from runtime_proc",
+      ["claim_signal", "cwd", "signal", "signal_mask"]
+        .concat(preparedImportsOf(derivation))
+        .toSorted(),
+      "tar must import only the shared waffle-command-cwd.o startup, libc signal/abort paths and the interrupt instrumentation from runtime_proc",
     )
     const runtimeFsImports = imports
       .filter((entry) => entry.module === "runtime_fs")

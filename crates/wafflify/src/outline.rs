@@ -18,6 +18,12 @@
 //! shrinks each construct too large for any region until it fits one, then packs its items
 //! greedily into regions. A shrunk construct may itself sit in a region, so regions nest, and
 //! the number of regions grows with the body's size, not its depth.
+//!
+//! Each region leaves a call stub in its arm that passes and takes back every frame value, so
+//! with a wide frame the stubs alone can be over the room. Packing then groups consecutive
+//! stubs and items into a region that holds their stubs, and again until the arm fits. A group
+//! starts where the first region it holds starts: [`Outline::at`] keeps the regions that start
+//! at one item outermost first.
 
 use crate::ir::{Cut, FunctionIr, Item, Kind};
 use alloc::collections::BTreeMap;
@@ -89,24 +95,33 @@ impl Region {
 #[derive(Default)]
 pub struct Outline {
     pub regions: Vec<Region>,
-    /// Region by (node, arm, start).
-    at: BTreeMap<(u32, u32, u32), u32>,
+    /// The regions by (node, arm, start), outermost first: each holds the next one's stub.
+    at: BTreeMap<(u32, u32, u32), Vec<u32>>,
 }
 
 impl Outline {
-    pub fn at(&self, node: u32, arm: u32, item: usize) -> Option<u32> {
-        self.at.get(&(node, arm, item as u32)).copied()
+    /// The region that starts at this item and is called from `inside` (the body when `None`):
+    /// the outermost one, or the one after `inside` when `inside` starts here too.
+    pub fn at(&self, node: u32, arm: u32, item: usize, inside: Option<u32>) -> Option<u32> {
+        let chain = self.at.get(&(node, arm, item as u32))?;
+        let next = inside
+            .and_then(|region| chain.iter().position(|&held| held == region))
+            .map_or(0, |position| position + 1);
+        chain.get(next).copied()
     }
 
+    /// Adds a region. A group is added after the regions it holds, so it goes first.
     fn push(&mut self, region: Region) {
         let key = (region.node, region.arm, region.start);
-        self.at.insert(key, self.regions.len() as u32);
+        let chain = self.at.entry(key).or_default();
+        chain.insert(0, self.regions.len() as u32);
         self.regions.push(region);
     }
 }
 
 /// Byte offsets the plain normal or resume body recorded: each item's start, and each arm's start
-/// and end.
+/// and end. They are offsets in the body once instrumented, so an item's size includes what
+/// instrumentation adds to it.
 pub struct Measure {
     pub items: Vec<Vec<Vec<u32>>>,
     pub arms: Vec<Vec<(u32, u32)>>,
@@ -177,6 +192,16 @@ impl Measure {
     }
 }
 
+/// Items `start..end` of an arm that packing takes as one: an item, or the stub of a region cut
+/// from them.
+#[derive(Clone, Copy)]
+struct Unit {
+    start: usize,
+    end: usize,
+    size: usize,
+    sites: u32,
+}
+
 /// What selection needs besides the IR.
 pub struct Frame<'f> {
     /// Per node: its body joins its parent arm's check.
@@ -200,7 +225,7 @@ fn positions(ir: &FunctionIr<'_>) -> Vec<u32> {
 }
 
 /// Chooses regions so the resume body and every region function come to at most `budget`
-/// bytes by the measured sizes.
+/// bytes besides their entries by the measured sizes.
 pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget: usize) -> Outline {
     let position = positions(ir);
     // A region inside a `try_table` body can't be cut out: an exception it throws would unwind
@@ -315,61 +340,105 @@ impl Selector<'_, '_> {
         overhead + self.pack(node, arm, &sizes, room)
     }
 
-    /// Packs an arm's items into regions, each from a cut with an empty stack to the farthest
-    /// cut that fits a region, until the items come to at most `room` bytes. Returns their size
-    /// afterwards.
+    /// Packs an arm's items into regions until they come to at most `room` bytes, then, while
+    /// the regions' stubs keep it over, groups at least two stubs and items at a time into a
+    /// region that holds them. Returns the items' size afterwards.
     fn pack(&mut self, node: u32, arm: u32, sizes: &[usize], room: usize) -> usize {
-        let cuts = &self.ir.nodes[node as usize].arms[arm as usize].cuts;
-        let budget = self.region_items;
-        let mut rest: usize = sizes.iter().sum();
-        let mut total = 0;
-        let mut start = 0;
-        while start < sizes.len() && total + rest > room {
-            let region = self
-                .can_start(node, arm, start)
-                .then(|| self.longest(node, arm, start, sizes, cuts, budget))
-                .flatten();
-            let Some(region) = region else {
-                total += sizes[start];
-                rest -= sizes[start];
-                start += 1;
-                continue;
-            };
-            total += self.stub_bytes(&region);
-            rest -= sizes[start..region.end as usize].iter().sum::<usize>();
-            start = region.end as usize;
-            self.outline.push(region);
+        let mut units: Vec<Unit> = (0..sizes.len())
+            .map(|item| Unit {
+                start: item,
+                end: item + 1,
+                size: sizes[item],
+                sites: self.item_sites(node, arm, item).1,
+            })
+            .collect();
+        let mut fewest = 1;
+        loop {
+            let (packed, formed) = self.pack_units(node, arm, &units, room, fewest);
+            let total = packed.iter().map(|unit| unit.size).sum();
+            if total <= room || formed == 0 {
+                return total;
+            }
+            units = packed;
+            fewest = 2;
         }
-        total + rest
     }
 
-    /// The longest outlinable region from `start` within `budget`, or the shortest one when
-    /// even that is over it.
+    /// One packing pass: regions of at least `fewest` units, each from a cut with an empty stack
+    /// to the farthest cut that fits a region, until the units come to at most `room` bytes.
+    /// Returns the units afterwards, a region as its stub, and how many regions it cut.
+    fn pack_units(
+        &mut self,
+        node: u32,
+        arm: u32,
+        units: &[Unit],
+        room: usize,
+        fewest: usize,
+    ) -> (Vec<Unit>, usize) {
+        let mut rest: usize = units.iter().map(|unit| unit.size).sum();
+        let mut total = 0;
+        let mut packed = Vec::new();
+        let mut formed = 0;
+        let mut index = 0;
+        while index < units.len() && total + rest > room {
+            let region = self
+                .can_start(node, arm, units[index].start)
+                .then(|| self.longest(node, arm, &units[index..], fewest))
+                .flatten();
+            let Some((region, taken)) = region else {
+                total += units[index].size;
+                rest -= units[index].size;
+                packed.push(units[index]);
+                index += 1;
+                continue;
+            };
+            let stub = Unit {
+                start: region.start as usize,
+                end: region.end as usize,
+                size: self.stub_bytes(&region),
+                sites: region.sites,
+            };
+            total += stub.size;
+            rest -= units[index..index + taken]
+                .iter()
+                .map(|unit| unit.size)
+                .sum::<usize>();
+            packed.push(stub);
+            index += taken;
+            formed += 1;
+            self.outline.push(region);
+        }
+        packed.extend_from_slice(&units[index..]);
+        (packed, formed)
+    }
+
+    /// The longest outlinable region of at least `fewest` of `units` from their start within the
+    /// region budget, with how many units it takes. When even the shortest is over the budget,
+    /// a region of one unit is that one, and a group is none.
     fn longest(
         &self,
         node: u32,
         arm: u32,
-        start: usize,
-        sizes: &[usize],
-        cuts: &[Cut],
-        budget: usize,
-    ) -> Option<Region> {
+        units: &[Unit],
+        fewest: usize,
+    ) -> Option<(Region, usize)> {
+        let cuts = &self.ir.nodes[node as usize].arms[arm as usize].cuts;
         let mut ends = Vec::new();
         let mut size = 0;
-        for end in start + 1..=sizes.len() {
-            let (_, sites) = self.item_sites(node, arm, end - 1);
-            size += sizes[end - 1] + sites as usize * BYTES_PER_SITE;
-            if size > budget && !ends.is_empty() {
+        for (taken, unit) in (1..).zip(units) {
+            size += unit.size + unit.sites as usize * BYTES_PER_SITE;
+            if size > self.region_items && (fewest > 1 || !ends.is_empty()) {
                 break;
             }
-            if cuts[end] != Cut::Held {
-                ends.push(end);
+            if taken >= fewest && cuts[unit.end] != Cut::Held {
+                ends.push(taken);
             }
         }
-        ends.iter()
-            .rev()
-            .take(END_TRIES)
-            .find_map(|end| self.region(node, arm, start, *end))
+        let start = units.first()?.start;
+        ends.iter().rev().take(END_TRIES).find_map(|&taken| {
+            let region = self.region(node, arm, start, units[taken - 1].end)?;
+            Some((region, taken))
+        })
     }
 
     /// A region may start at an empty, reachable cut, but not before a block whose routing
@@ -542,5 +611,146 @@ impl Selector<'_, '_> {
                 Exit::Node(node)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, Measure, Region, select};
+    use crate::ir::{Arm, Cut, FunctionIr, Item, Kind, Node};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use wasmparser::Operator;
+
+    /// Frame values, so each region function adds 256 + 5 * 10 * 3 = 406 bytes besides its items
+    /// and each stub takes 10 * 2 * 3 + 32 = 92 bytes, 96 with a return exit.
+    const VALUES: usize = 10;
+    /// The budget that leaves a region function REGION_ITEMS bytes of items.
+    const BUDGET: usize = 1406;
+    const REGION_ITEMS: u32 = 1000;
+    /// The root arm's bytes besides its items, so it has 1,106 bytes of room for them.
+    const ARM_OVERHEAD: u32 = 300;
+    const PLAIN: usize = 10;
+    const RETURN_BYTES: u32 = 4;
+    /// Sites in each region of `sited_arm`, and the bytes of each, so five fill a region with
+    /// their routing: 5 * (196 + 4) = 1,000.
+    const SITES_PER_REGION: u32 = 5;
+    const SITE_BYTES: u32 = 196;
+    /// Regions in `sited_arm`: their 92-byte stubs are over the root arm's room.
+    const SITED_REGIONS: u32 = 20;
+
+    const FRAME: Frame<'static> = Frame {
+        merged: &[false],
+        values: VALUES,
+        returns: 0,
+    };
+
+    /// A function whose root arm holds `items`, with the stack `cuts` between them, and the
+    /// measured offsets the item `sizes` give after ARM_OVERHEAD bytes.
+    fn function(
+        ops: Vec<Operator<'static>>,
+        items: Vec<Item>,
+        cuts: Vec<Cut>,
+        sizes: &[u32],
+    ) -> (FunctionIr<'static>, Measure) {
+        let root = Node {
+            kind: Kind::Function,
+            open: None,
+            offset: 0,
+            arms: vec![Arm { items, cuts }],
+            parent: None,
+            dead: false,
+            has_site: false,
+            params: Vec::new(),
+            results: Vec::new(),
+            outer: Vec::new(),
+            catch_target: false,
+            first_site: 0,
+            sites: 0,
+        };
+        let ir = FunctionIr {
+            ops,
+            nodes: vec![root],
+            sites: Vec::new(),
+            locals: Vec::new(),
+            declared: Vec::new(),
+            results: Vec::new(),
+            site_live: Vec::new(),
+            all_live: false,
+        };
+        let mut measure = Measure::new(&ir);
+        let mut at = ARM_OVERHEAD;
+        for (start, size) in measure.items[0][0].iter_mut().zip(sizes) {
+            *start = at;
+            at += size;
+        }
+        measure.arms[0][0] = (0, at);
+        (ir, measure)
+    }
+
+    /// A function whose root arm is PLAIN `nop`s of REGION_ITEMS bytes each, a `return`, and a dead
+    /// `nop` of REGION_ITEMS bytes.
+    fn flat_arm() -> (FunctionIr<'static>, Measure) {
+        let ops: Vec<Operator<'static>> = (0..PLAIN)
+            .map(|_| Operator::Nop)
+            .chain([Operator::Return, Operator::Nop])
+            .collect();
+        let items = (0..ops.len() as u32).map(Item::Op).collect();
+        let mut cuts = vec![Cut::Empty; PLAIN + 1];
+        cuts.extend([Cut::Unreachable, Cut::Unreachable]);
+        let mut sizes = vec![REGION_ITEMS; PLAIN];
+        sizes.extend([RETURN_BYTES, REGION_ITEMS]);
+        function(ops, items, cuts, &sizes)
+    }
+
+    /// A function whose root arm is SITED_REGIONS * SITES_PER_REGION sites of SITE_BYTES each.
+    fn sited_arm() -> (FunctionIr<'static>, Measure) {
+        let sites = SITED_REGIONS * SITES_PER_REGION;
+        let items = (0..sites).map(Item::Site).collect();
+        let cuts = vec![Cut::Empty; sites as usize + 1];
+        function(Vec::new(), items, cuts, &vec![SITE_BYTES; sites as usize])
+    }
+
+    fn span(region: &Region) -> (u32, u32) {
+        (region.start, region.end)
+    }
+
+    /// Packing cuts each `nop` and the `return` into a region, then groups their stubs. The
+    /// `return` region's stub and the dead `nop` after it are over the region budget together, so
+    /// no group starts there; the next pass groups it with the first group's stub instead, and
+    /// the arm fits with the dead `nop` left in it.
+    #[test]
+    fn a_group_stays_within_the_region_budget() {
+        let (ir, measure) = flat_arm();
+        let outline = select(&ir, &FRAME, &measure, BUDGET);
+        let spans: Vec<(u32, u32)> = outline.regions.iter().map(span).collect();
+        let plain = PLAIN as u32;
+        let mut expected: Vec<(u32, u32)> = (0..plain).map(|item| (item, item + 1)).collect();
+        expected.extend([(plain, plain + 1), (0, plain), (0, plain + 1)]);
+        assert_eq!(spans, expected);
+        let outer = outline.at(0, 0, 0, None);
+        let first = (outline.regions.len() - 2) as u32;
+        assert_eq!(outer, Some(first + 1), "the body calls the outer group");
+        assert_eq!(outline.at(0, 0, 0, outer), Some(first));
+        assert_eq!(outline.at(0, 0, 0, Some(first)), Some(0));
+        assert_eq!(outline.at(0, 0, 0, Some(0)), None);
+    }
+
+    /// A group routes each site it holds, so its stubs count their sites' routing bytes: eight
+    /// stubs of five-site regions take 8 * (92 + 5 * 4) = 896 bytes and a ninth would be over the
+    /// budget, though nine stubs alone take 828. Two groups of eight leave the arm in its room.
+    #[test]
+    fn a_group_counts_the_routing_of_the_sites_it_holds() {
+        let (ir, measure) = sited_arm();
+        let outline = select(&ir, &FRAME, &measure, BUDGET);
+        let regions = SITED_REGIONS as usize;
+        assert!(
+            outline.regions[..regions]
+                .iter()
+                .all(|region| region.sites == SITES_PER_REGION)
+        );
+        let groups: Vec<(u32, u32)> = outline.regions[regions..].iter().map(span).collect();
+        let per_group = 8 * SITES_PER_REGION;
+        assert_eq!(groups, [(0, per_group), (per_group, 2 * per_group)]);
     }
 }

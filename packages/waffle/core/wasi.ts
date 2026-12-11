@@ -53,6 +53,7 @@ import {
   FilesystemError,
   type FileHandle,
   type FileStat,
+  type LockWaitControl,
   type ResolvedPath,
 } from "./filesystem.js"
 import { resolvePath } from "./embedder-paths.js"
@@ -64,7 +65,13 @@ import {
   type Stream,
 } from "./descriptors.js"
 import { memoryViews } from "./memory-views.js"
-import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js"
+import {
+  DataViewFilestatWriter,
+  PREVIEW1_FILESTAT,
+  filetype as statFiletype,
+  type FilestatRecord,
+} from "./wasi/filestat.js"
+import { Fdstat, Iovec, GuestPointer, Prestat, WasiSize } from "./wasi/layout.js"
 import { truncatePathIn } from "./wasi/truncate.js"
 import { type GuestWatchReadiness } from "./guest-watch.js"
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js"
@@ -72,12 +79,14 @@ import { DeviceEndpoint } from "./slot-kind.js"
 import { SyntheticName } from "./synthetic-names.js"
 import {
   createNullDevice,
+  NULL_DEVICE_PATH,
+  nullDeviceStat,
   readVirtualFileBytes,
   seekVirtualFile,
   tellVirtualFile,
 } from "./devices.js"
 import {
-  syntheticFileInode,
+  syntheticFileStat,
   syntheticFileText,
   validateMachineId,
   type SyntheticFileName,
@@ -135,6 +144,7 @@ import {
   watchOpen,
   watchRead,
   watchTable,
+  wasiWaitControl,
 } from "./wasi/poll-locks.js"
 import {
   createTarget,
@@ -163,6 +173,8 @@ function hasNonEmptyChunks(chunks: readonly Uint8Array[]): boolean {
 }
 
 const SEEK_WHENCE = [SeekWhence.Set, SeekWhence.Current, SeekWhence.End] as const
+/** The host-call trampoline's `sock_send` payload is i32 words: the slot, then its arguments. */
+const HOST_CALL_WORD_BYTES = 4
 
 type FdWrite = (fd: number, iovs: number, count: number, nwritten: number) => number
 
@@ -193,25 +205,13 @@ export class Wasi {
   readonly descriptors = new DescriptorTable()
   readonly state: WasiState
   private readonly filesystem: Readonly<FilesystemImports>
+  /** How the guest's kernel waits end; the descriptor table takes it once the guest starts. */
+  private readonly guestWait: LockWaitControl | undefined
   private importedMemory?: WebAssembly.Memory
   private boundMemory?: WebAssembly.Memory
   private hostWrite?: FdWrite
   private args: Uint8Array[]
   private env: Uint8Array[]
-  /** A synthetic `/etc` file (core/synthetic-files.ts) stats as a read-only regular file. */
-  private syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
-    return {
-      kind: NodeKinds.FILE,
-      ino: syntheticFileInode(file),
-      nlink: 1,
-      size,
-      atime: 0n,
-      mtime: 0n,
-      ctime: 0n,
-      mode: 0o444,
-    }
-  }
-
   private readStdin(iovecs: readonly Uint8Array[]): number {
     if (!this.opts.stdin) return 0
     const size = iovecs.reduce((n, chunk) => n + chunk.length, 0)
@@ -253,6 +253,7 @@ export class Wasi {
       reserved.add(fd)
     }
     this.descriptors.attachKernelControl(opts.fs.descriptorControl)
+    this.guestWait = wasiWaitControl(opts)
     // A `/dev/null` slot another lane opened is the same device here.
     this.descriptors.setDeviceMaterializer(DeviceEndpoint.NULL, () => createNullDevice())
     // The kernel never allocates the host-call number, so no descriptor can collide with it.
@@ -433,14 +434,38 @@ export class Wasi {
     this.state.memory = memoryViews(memory)
     // The final startup layout: exec has installed its bindings and closed unlisted preopens.
     this.state.rootedSnapshot = wasiRootNamespace(this.state)
+    return this.enter(() => start(), beforeStart)
+  }
+
+  /**
+   * Runs a secondary thread's `wasi_thread_start(tid, startArg)` on the memory its imports bound;
+   * returns the `proc_exit` code, or null when the thread returned. It enters as `launch` does.
+   */
+  enterThread(instance: WebAssembly.Instance, tid: number, startArg: number): number | null {
+    const entry = instance.exports.wasi_thread_start
+    if (typeof entry !== "function") throw new TypeError("guest has no wasi_thread_start entry")
+    if (!this.boundMemory) throw new TypeError("thread entry has no bound memory")
+    // The process's layout as this thread starts: its table adopts the process's slots on demand,
+    // so the snapshot looks the root preopen up here rather than trusting an earlier one.
+    this.state.rootedSnapshot = wasiRootNamespace(this.state)
+    return this.enter(() => entry(tid, startArg), undefined)
+  }
+
+  /** Enter guest code with `run`; returns the `proc_exit` code, or null when `run` returned. */
+  private enter(run: () => unknown, beforeStart: (() => void) | undefined): number | null {
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.()
+    // While the guest runs, a descriptor lookup's kernel wait unwinds on a fatal signal and parks
+    // for a job stop; the host's own lookups before and after wait without the guest's control.
+    this.descriptors.superviseKernelWaits(this.guestWait)
     try {
-      start()
+      run()
       return null
     } catch (err) {
       if (err instanceof WasiExit) return err.code
       throw err
+    } finally {
+      this.descriptors.superviseKernelWaits(undefined)
     }
   }
 
@@ -542,7 +567,9 @@ export class Wasi {
 
   /** Names of the preview1 functions this shim implements. */
   static implemented(): string[] {
-    return Object.keys(Wasi.prototype.functions()).sort()
+    const names = Object.keys(Wasi.prototype.functions())
+    names.sort()
+    return names
   }
 
   private guardSuppliedImport(
@@ -568,11 +595,7 @@ export class Wasi {
 
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace
-    return (...args: never[]) => {
-      if (this.opts.guardImport) this.opts.guardImport(name)
-      if (name === "proc_exit" && this.descriptors.inForkChild) {
-        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
-      }
+    const call = (args: never[]) => {
       try {
         const result = fn(...args)
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`)
@@ -585,6 +608,15 @@ export class Wasi {
         )
         return EIO
       }
+    }
+    return (...args: never[]) => {
+      if (this.opts.guardImport) this.opts.guardImport(name)
+      if (name === "proc_exit" && this.descriptors.inForkChild) {
+        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
+      }
+      // One guest call, run again while another thread replaced a descriptor it named before it
+      // changed state (`CallScope`): a refusal must reach the rerun as the errno it answers.
+      return this.descriptors.rerunReplaced(call, args)
     }
   }
 
@@ -608,11 +640,16 @@ export class Wasi {
   private iovecs(ptr: number, count: number): Uint8Array[] {
     const view = this.view()
     if (count === 1)
-      return [this.state.memory.range(view.getUint32(ptr, true), view.getUint32(ptr + 4, true))]
+      return [
+        this.state.memory.range(
+          view.getUint32(ptr, true),
+          view.getUint32(ptr + Iovec.BufLen, true),
+        ),
+      ]
     const out: Uint8Array[] = []
     for (let i = 0; i < count; i++) {
-      const buf = view.getUint32(ptr + i * 8, true)
-      const len = view.getUint32(ptr + i * 8 + 4, true)
+      const buf = view.getUint32(ptr + i * Iovec.Bytes, true)
+      const len = view.getUint32(ptr + i * Iovec.Bytes + Iovec.BufLen, true)
       out.push(this.state.memory.range(buf, len))
     }
     return out
@@ -667,14 +704,13 @@ export class Wasi {
     chunks: readonly Uint8Array[],
     result: number,
   ): number {
-    if (
-      result === -EPIPE &&
-      !resource.suppressSigpipe &&
-      (resource.kind === NodeKinds.PIPE || resource.kind === NodeKinds.SOCKET) &&
-      hasNonEmptyChunks(chunks)
-    ) {
-      this.opts.raiseSigpipe?.()
-    }
+    if (result !== -EPIPE || resource.suppressSigpipe) return result
+    // Linux's write on a socket reaches sendmsg, which signals even for no bytes, where
+    // pipe_write returns 0 for none before it looks for a reader.
+    const signals =
+      resource.kind === NodeKinds.SOCKET ||
+      (resource.kind === NodeKinds.PIPE && hasNonEmptyChunks(chunks))
+    if (signals) this.opts.raiseSigpipe?.()
     return result
   }
 
@@ -702,12 +738,12 @@ export class Wasi {
     count >>>= 0
     out >>>= 0
     const size = this.bytes().length
-    if (out + 4 > size || count * 8 > size - ptr || ptr > size) return EFAULT
+    if (out + 4 > size || count * Iovec.Bytes > size - ptr || ptr > size) return EFAULT
     if (flagsOut !== undefined && (flagsOut >>> 0) + 2 > size) return EFAULT
     const view = this.view()
     for (let i = 0; i < count; i++) {
-      const at = view.getUint32(ptr + i * 8, true)
-      const length = view.getUint32(ptr + i * 8 + 4, true)
+      const at = view.getUint32(ptr + i * Iovec.Bytes, true)
+      const length = view.getUint32(ptr + i * Iovec.Bytes + Iovec.BufLen, true)
       if (at + length > size) return EFAULT
     }
     return this.iovecs(ptr, count)
@@ -821,7 +857,7 @@ export class Wasi {
     const encode = record.encode
     if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
       const { file, data } = resource.virtualFile
-      encode(this.filestatWriter(), ptr, this.syntheticFileStat(file, data.length), FT_FILE)
+      encode(this.filestatWriter(), ptr, syntheticFileStat(file, data.length), FT_FILE)
       return SUCCESS
     }
     let streamType = FT_CHAR
@@ -836,10 +872,34 @@ export class Wasi {
       node = resource.stat?.() ?? null
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
-      streamRdev = DeviceNumber.NULL
+      node = this.nullDeviceNode()
+    } else if (
+      resource.kind === NodeKinds.PIPE &&
+      resource.fifo &&
+      resource.kernelHandle !== undefined
+    ) {
+      node = this.opts.fs.stat(resource.kernelHandle)
     }
     encode(this.filestatWriter(), ptr, node, streamType, streamRdev)
     return SUCCESS
+  }
+
+  /**
+   * The inode of every null device descriptor, however it was opened, inherited or passed. As on
+   * Linux, the device has no inode of its own: it is the filesystem's `/dev/null` node when that
+   * is a character device numbered 1:3, such as devfs's, so `fd_filestat_get` and
+   * `path_filestat_get` agree. With no entry there, or another kind of entry such as a regular
+   * file, it is the runtime's own; `path_open` opens the null device whatever the entry is.
+   */
+  private nullDeviceNode(): FileStat {
+    const root = this.state.descriptors.rootPreopen()?.resource
+    const directory = root?.kind === NodeKinds.DIRECTORY ? root.handle : this.opts.fs.preopen("/")
+    // The name beneath the root directory, looked up as path_filestat_get looks it up.
+    const name = NULL_DEVICE_PATH.slice(1)
+    const path = resolvePath(this.opts.fs, directory, name, true, wasiRooted(this.state))
+    if (typeof path === "number" || path.node === undefined) return nullDeviceStat()
+    const node = this.opts.fs.stat(path.node)
+    return node.rdev === DeviceNumber.NULL ? node : nullDeviceStat()
   }
 
   /** Write `record` for a path beneath a directory descriptor. */
@@ -878,17 +938,24 @@ export class Wasi {
         const source = this.state.descriptors.get(missed.source)
         return source ? this.fdFilestat(source.resource, buf, record) : ENOENT
       }
+      // `/dev/null` with no filesystem entry stats as an opened `/dev/null` does.
+      if (missed !== undefined && "device" in missed) {
+        const device = nullDeviceStat()
+        encode(this.filestatWriter(), buf, device, statFiletype(device))
+        return SUCCESS
+      }
       if (missed === undefined || !("syntheticFile" in missed)) return ENOENT
       return this.syntheticFilestat(missed.syntheticFile, buf, record)
     }
-    encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR)
+    const node = this.opts.fs.stat(path.node)
+    encode(this.filestatWriter(), buf, node, statFiletype(node))
     return SUCCESS
   }
 
   private syntheticFilestat(file: SyntheticFileName, buf: number, record: FilestatRecord): number {
     const text = syntheticFileText(file, wasiMachineId(this.state))
     if (text === undefined) return ENOENT
-    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_FILE)
+    record.encode(this.filestatWriter(), buf, syntheticFileStat(file, text.length), FT_FILE)
     return SUCCESS
   }
 
@@ -925,9 +992,9 @@ export class Wasi {
       return error.errno
     }
     const output = this.state.memory.range(buf, capacity)
-    const result = this.state.memory.range(used, 4)
+    const result = this.state.memory.range(used, WasiSize.Bytes)
     const count = writePathBytes(target, output)
-    new DataView(result.buffer, result.byteOffset, 4).setUint32(0, count, true)
+    new DataView(result.buffer, result.byteOffset, WasiSize.Bytes).setUint32(0, count, true)
     return SUCCESS
   }
 
@@ -999,11 +1066,12 @@ export class Wasi {
     const fill = (list: Uint8Array[], ptrs: number, buf: number) => {
       const view = this.view()
       const mem = this.bytes()
-      list.forEach((item, i) => {
-        view.setUint32(ptrs + i * 4, buf, true)
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!
+        view.setUint32(ptrs + i * GuestPointer.Bytes, buf, true)
         mem.set(item, buf)
         buf += item.length
-      })
+      }
       return SUCCESS
     }
 
@@ -1056,10 +1124,10 @@ export class Wasi {
           const target = resolvePathDir(this.state, fd)
           if (typeof target === "number") return target
           const view = this.view()
-          view.setUint8(ptr, FT_DIR)
-          view.setUint16(ptr + 2, 0, true)
-          view.setBigUint64(ptr + 8, target.entry.rightsBase, true)
-          view.setBigUint64(ptr + 16, target.entry.rightsInheriting, true)
+          view.setUint8(ptr + Fdstat.Filetype, FT_DIR)
+          view.setUint16(ptr + Fdstat.Flags, 0, true)
+          view.setBigUint64(ptr + Fdstat.RightsBase, target.entry.rightsBase, true)
+          view.setBigUint64(ptr + Fdstat.RightsInheriting, target.entry.rightsInheriting, true)
           return SUCCESS
         }
         const entry = this.descriptors.get(fd)
@@ -1087,10 +1155,10 @@ export class Wasi {
         } else if (resource.kind !== NodeKinds.DIRECTORY) {
           fdflags = resource.fdflags ?? 0
         }
-        view.setUint8(ptr, filetype)
-        view.setUint16(ptr + 2, fdflags, true)
-        view.setBigUint64(ptr + 8, entry.rightsBase, true)
-        view.setBigUint64(ptr + 16, entry.rightsInheriting, true)
+        view.setUint8(ptr + Fdstat.Filetype, filetype)
+        view.setUint16(ptr + Fdstat.Flags, fdflags, true)
+        view.setBigUint64(ptr + Fdstat.RightsBase, entry.rightsBase, true)
+        view.setBigUint64(ptr + Fdstat.RightsInheriting, entry.rightsInheriting, true)
         return SUCCESS
       },
       fd_fdstat_set_flags: this.descriptorCall(
@@ -1116,7 +1184,9 @@ export class Wasi {
             return SUCCESS
           }
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP
-          if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
+          // A kernel socket's and a FIFO end's flags are their kernel description's.
+          const kernelStatus = resource.kind === NodeKinds.SOCKET || resource.fifo === true
+          if (kernelStatus && resource.kernelHandle !== undefined) {
             const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags)
             if (err) return err
             if (resource.fdflags !== undefined) resource.fdflags = flags
@@ -1150,12 +1220,14 @@ export class Wasi {
           return typeof requestedTimes(atim, mtim, flags) === "number" ? EINVAL : SUCCESS
         },
       ),
+      // Linux's order (docs/host-abi.md): a negative offset is EINVAL before the descriptor's
+      // kind decides. Past the largest file offset a read finds the end and a write is EFBIG.
       fd_pread: this.descriptorCall(
         RIGHT_FD_READ | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nreadPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-            if (offset < 0n) return EINVAL
             return wasiWriteResult(
               this.state,
               readVirtualFileBytes(
@@ -1167,7 +1239,7 @@ export class Wasi {
             )
           }
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return wasiWriteResult(this.state, 0, nreadPtr)
           return this.runInterruptibleIo(
             () => this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
             nreadPtr,
@@ -1177,10 +1249,11 @@ export class Wasi {
       fd_pwrite: this.descriptorCall(
         RIGHT_FD_WRITE | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nwrittenPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return EFBIG
           return this.runInterruptibleIo(
             () => this.writeOut(resource, iovs, count, Number(offset)),
             nwrittenPtr,
@@ -1193,9 +1266,9 @@ export class Wasi {
           return EBADF
         ptr >>>= 0
         const view = this.view()
-        if (ptr + 8 > view.byteLength) return EFAULT
+        if (ptr + Prestat.Bytes > view.byteLength) return EFAULT
         view.setUint8(ptr, 0)
-        view.setUint32(ptr + 4, pathByteLength(entry.preopen), true)
+        view.setUint32(ptr + Prestat.DirNameLen, pathByteLength(entry.preopen), true)
         return SUCCESS
       },
       fd_prestat_dir_name: (fd: number, ptr: number, len: number) => {
@@ -1473,6 +1546,10 @@ export class Wasi {
         const status = code & 0xff
         this.opts.exiting?.(status)
         this.dropWatches()
+        if (this.opts.threaded) {
+          this.descriptors.forget()
+          throw new WasiExit(status)
+        }
         this.releasePosixLocks()
         this.descriptors.dispose()
         throw new WasiExit(status)
@@ -1526,7 +1603,7 @@ export class Wasi {
         if (!this.hostCall || siLen !== 5) return ENOTSUP
         const view = this.view()
         const at = siData >>> 0
-        const words = [0, 1, 2, 3, 4].map((i) => view.getInt32(at + 4 * i, true))
+        const words = [0, 1, 2, 3, 4].map((i) => view.getInt32(at + HOST_CALL_WORD_BYTES * i, true))
         const result = this.hostCall(words[0]!, words.slice(1))
         // Reacquire after reentry for hosts without length-tracking wasm views.
         this.view().setInt32(retPtr >>> 0, result, true)

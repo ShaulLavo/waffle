@@ -1,8 +1,7 @@
 import { controlLoad } from "../proc/control.js"
 import { rewriteInterrupts } from "../interrupt/rewriter"
 import { ExecutableRegistry } from "../proc/registry"
-import { ProcessSupervisor } from "../proc/supervisor"
-import { outcomeWord, readOutcome } from "../proc/outcome"
+import { outcomeWord, readOutcome, serializeOutcome } from "../proc/outcome"
 import {
   interruptFixtureMemory,
   interruptLoopFixture,
@@ -10,8 +9,13 @@ import {
   InterruptWord,
   type InterruptShape,
 } from "./fixtures/interrupt-browser-loops"
-import type { InterruptWorkerRequest } from "./fixtures/interrupt-browser-worker"
+import {
+  InterruptWorkerReply,
+  type InterruptWorkerRequest,
+  type InterruptWorkerResponse,
+} from "./fixtures/interrupt-worker-protocol"
 import { runInterruptBenchmarks } from "./interrupt-browser-benchmark"
+import { ownedSupervisor } from "./support/owned-supervisor"
 
 import {
   cleanInterruptWorkers,
@@ -32,12 +36,12 @@ async function rescueOriginal(module: WebAssembly.Module, shape: InterruptShape)
     owned = ownInterruptWorker(words)
   let returned = false,
     error = ""
-  owned.worker.onmessage = ({ data }) => {
-    if (data.kind === "returned") {
+  owned.worker.onmessage = ({ data }: MessageEvent<InterruptWorkerResponse>) => {
+    if (data.kind === InterruptWorkerReply.returned) {
       returned = true
       owned.settled = true
-    } else if (data.kind !== "running") {
-      error = data.error ?? data.kind
+    } else if (data.kind !== InterruptWorkerReply.running) {
+      error = "error" in data ? data.error : data.kind
       owned.settled = true
     }
   }
@@ -52,17 +56,16 @@ async function rescueOriginal(module: WebAssembly.Module, shape: InterruptShape)
       module,
       memory,
       shape,
-      interrupt: new Int32Array(new SharedArrayBuffer(4)),
-      outcome: outcomeWord(),
+      outcome: serializeOutcome(outcomeWord()),
     } satisfies InterruptWorkerRequest)
     await until(
-      () => !!error || Atomics.load(words, InterruptWord.heartbeat) !== 0,
+      () => Boolean(error) || Atomics.load(words, InterruptWord.heartbeat) !== 0,
       "original guest heartbeat",
     )
     check(!error, error)
     check(Atomics.load(words, InterruptWord.rescue) === 0, "original rescue fired before teardown")
     Atomics.store(words, InterruptWord.rescue, 1)
-    await until(() => !!error || returned, "original rescue return acknowledgement")
+    await until(() => Boolean(error) || returned, "original rescue return acknowledgement")
     check(!error, error)
     check(
       Atomics.load(words, InterruptWord.returned) === 1 &&
@@ -91,22 +94,22 @@ export async function cancellation(
     workerError = "",
     terminateRequests = 0,
     messageRescue = -1
-  const supervisor = new ProcessSupervisor({
+  const harness = ownedSupervisor({
     registry,
     launch(context) {
-      owned.worker.onmessage = ({ data }) => {
-        if (data.kind === "running") running = true
-        else if (data.kind === "trapped") {
+      owned.worker.onmessage = ({ data }: MessageEvent<InterruptWorkerResponse>) => {
+        if (data.kind === InterruptWorkerReply.running) running = true
+        else if (data.kind === InterruptWorkerReply.trapped) {
           trapped = true
           messageRescue = data.rescue
           owned.settled = true
           context.fail(new Error(data.error))
-        } else if (data.kind === "returned") {
+        } else if (data.kind === InterruptWorkerReply.returned) {
           owned.settled = true
           context.exit(0)
         } else {
           owned.settled = true
-          workerError = data.error
+          workerError = "error" in data ? data.error : `unexpected reply ${data.kind}`
           context.fail(new Error(workerError))
         }
       }
@@ -121,8 +124,7 @@ export async function cancellation(
         module: context.module,
         memory,
         shape,
-        interrupt: context.interrupt,
-        outcome: context.outcome,
+        outcome: serializeOutcome(context.outcome),
       } satisfies InterruptWorkerRequest)
       // Deliberately do NOT physically terminate on the supervisor's request. A passing test
       // must prove injected shared-flag cancellation, not depend on browser terminate().
@@ -133,19 +135,19 @@ export async function cancellation(
       }
     },
   })
-  const root = supervisor.createRoot()
-  const pid = supervisor.reserveSpawn(root, {
-    executable: "interrupt-fixture",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  const { supervisor, root } = harness
   try {
+    const pid = await harness.spawn({
+      executable: "interrupt-fixture",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+    })
     await supervisor.start(pid)
     await until(
-      () => !!workerError || (running && Atomics.load(words, InterruptWord.heartbeat) !== 0),
+      () => Boolean(workerError) || (running && Atomics.load(words, InterruptWord.heartbeat) !== 0),
       "guest heartbeat",
     )
     check(!workerError, workerError)
@@ -161,7 +163,7 @@ export async function cancellation(
       `wrong supervisor outcome ${JSON.stringify(result)}`,
     )
     await until(
-      () => !!workerError || (trapped && Atomics.load(words, InterruptWord.trapped) === 1),
+      () => Boolean(workerError) || (trapped && Atomics.load(words, InterruptWord.trapped) === 1),
       "shared trap AND message acknowledgement",
     )
     check(!workerError, workerError)
@@ -203,7 +205,7 @@ export async function cancellation(
     }
   } finally {
     await releaseInterruptWorker(owned)
-    supervisor.dispose()
+    harness.dispose()
   }
 }
 
@@ -252,7 +254,6 @@ async function runInterruptBrowserTests(
     await cleanInterruptWorkers()
   }
 }
-;(globalThis as any).interruptHarness = {
-  run: runInterruptBrowserTests,
-  clean: cleanInterruptWorkers,
-}
+Object.assign(globalThis, {
+  interruptHarness: { run: runInterruptBrowserTests, clean: cleanInterruptWorkers },
+})

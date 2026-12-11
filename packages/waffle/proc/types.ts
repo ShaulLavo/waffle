@@ -158,6 +158,8 @@ export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
   if (value === JobLifetime.INDEPENDENT || value === JobLifetime.CALLER_FATAL) return value
   throw new ProcessError(ProcessErrno.INVAL, "invalid job lifetime")
 }
+/** The cwd a root process starts in when its host omits one. */
+export const ROOT_PROCESS_CWD = "/"
 /** Request metadata is UTF-8, absolute, NUL-free and preserved without normalization. */
 export function checkedProcessCwd(value: unknown): string {
   if (
@@ -270,13 +272,9 @@ export interface SharedJobIdentity {
   readonly foreground: boolean
   readonly jobLifetime?: JobLifetime
 }
+/** The identity and shared cells a root or an adopted spawn may bring with it. */
 export interface SpawnReservation {
-  readonly processIdentity?: LogicalProcessIdentity
   readonly observation?: ProcessObservationTransfer
-  /** Captured owner callback, invoked only at successful native return or proved no-agent rollback. */
-  nativeReturn?(): void
-  controlParent?: number
-  rootPid?: number
   pid?: number
   job?: number
   interrupt?: ControlCells | SharedArrayBuffer
@@ -286,8 +284,16 @@ export interface SpawnReservation {
   jobStopAck?: ControlCells | SharedArrayBuffer
   outcome?: OutcomeWord | SharedArrayBuffer
 }
+/** An owner-admitted spawn's published row: the supervisor adopts these values unchanged. */
 export interface AdmittedSpawnReservation extends SpawnReservation {
   readonly processIdentity: LogicalProcessIdentity
+  readonly observation: ProcessObservationTransfer
+  /** Captured owner callback, invoked only at successful native return or proved no-agent rollback. */
+  nativeReturn(): void
+  pid: number
+  job: number
+  rootPid: number
+  controlParent?: number
 }
 export interface ProcessHandle {
   /** Physical teardown only: revoked shared buffers are never reused, even after this returns. */

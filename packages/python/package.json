@@ -4,7 +4,7 @@
   "private": true,
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/python"
   },
   "files": [
@@ -23,6 +23,9 @@
     ".": "./src/index.ts",
     "./payload": "./src/python-payload.ts",
     "./install": "./src/install.ts"
+  },
+  "imports": {
+    "#prepared/*": "./assets/*-prepared.ts"
   },
   "scripts": {
     "build": "node scripts/build-python.ts",
@@ -51,5 +54,5 @@
   "engines": {
     "node": ">=26.7.0"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

@@ -77,6 +77,7 @@ import {
   type RawItimerspec,
   type RawItimerval,
 } from "./owner/timer-codec.js"
+import { encodeOwnerThreadSpawn } from "./owner/thread-codec.ts"
 import {
   allocateForkCompletion,
   buildCompletionContext,
@@ -96,11 +97,11 @@ import {
   type ForkLaneContext,
 } from "./client-fork.js"
 import type { OwnerSpawnRequest } from "./owner/spawn.js"
-import { OwnerAttachmentPort, splitSpawnResources } from "./owner/attachment.js"
+import { type OwnerAttachmentPort, splitSpawnResources } from "./owner/attachment.js"
 import { type ControlCells, controlCas, controlLoad, isOwnerFaulted } from "./control.js"
 import {
+  type directoryJob,
   findDirectoryProcess,
-  directoryJob,
   findDirectoryJob,
   findOwnedDirectoryJobByLeader,
   probeDirectoryJob,
@@ -112,7 +113,7 @@ import {
   collectDirectoryJob,
   settleDirectoryJobLifetimes,
 } from "./directory.js"
-import { OpenDescription, type Descriptor, type Stream } from "../core/descriptors.js"
+import { type OpenDescription, type Descriptor, type Stream } from "../core/descriptors.js"
 import type { TtyDeviceIdentity } from "../core/filesystem.js"
 import { installWorkerBindings } from "./filesystem-codec.js"
 export { installWorkerBindings } from "./filesystem-codec.js"
@@ -198,6 +199,7 @@ import {
   type WorkerProcessOwner,
   type WorkerProcessTransport,
   type WorkerSpawnDescription,
+  WORKER_PROCESS_MESSAGE,
 } from "./owner/worker-transport.js"
 import { ProcOperation } from "./owner/proc-operation.js"
 export {
@@ -364,7 +366,7 @@ export class WorkerProcessClient {
         throw new ProcessError(ProcessErrno.NOTSUP, "an exec transfer is already pending")
       published = true
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.EXEC,
         transport: staged,
         request: {
@@ -438,7 +440,7 @@ export class WorkerProcessClient {
     }
     try {
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.EXEC_ACCESS,
         transport: this.options.transport,
         path,
@@ -711,7 +713,7 @@ export class WorkerProcessClient {
       () => this.getpgid(parentPid, 0),
       () => {
         this.options.postMessage({
-          type: "runtime-proc",
+          type: WORKER_PROCESS_MESSAGE,
           operation: ProcOperation.REAP_PROCESS,
           transport: this.options.transport,
         })
@@ -730,7 +732,7 @@ export class WorkerProcessClient {
         pid,
       })
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.REAP_PROCESS,
         transport: this.options.transport,
       })
@@ -790,7 +792,7 @@ export class WorkerProcessClient {
     if (!this.jobIsEmpty(group)) return null
     const result = collectDirectoryJob(this.options.transport.directory, group.slot, job)
     this.options.postMessage({
-      type: "runtime-proc",
+      type: WORKER_PROCESS_MESSAGE,
       operation: ProcOperation.REAP_JOB,
       transport: this.options.transport,
       job,
@@ -985,6 +987,15 @@ export class WorkerProcessClient {
     )
     return typedArrayByteLength(reply) === 0 ? null : decodeClaimTimerSignalReply(reply)
   }
+  /**
+   * `wasi.thread-spawn`: the owner reserves a thread id and the page launches its image. Returns
+   * the thread id once the image ran its start section, or a negated errno.
+   */
+  threadSpawn(startArg: number): number {
+    if (!this.options.processOwner) return -ProcessErrno.NOTSUP
+    this.admit()
+    return this.runOwnerBlocking(encodeOwnerThreadSpawn(startArg))
+  }
   killJob(job: number, signal: number): void {
     const sig = checkedKillSignal(signal)
     if (sig === 0) {
@@ -1101,7 +1112,7 @@ export class WorkerProcessClient {
       this.options.revokeProcess?.(target.pid, this.options.transport)
     wakeWorkerProcess(this.options.transport)
     this.options.postMessage({
-      type: "runtime-proc",
+      type: WORKER_PROCESS_MESSAGE,
       operation: ProcOperation.SIGNAL,
       transport: this.options.transport,
       targets: [target.pid],
@@ -1298,7 +1309,12 @@ export class WorkerProcessClient {
     const { pid, transport, notify } = this.completion
     wakeWorkerProcess(transport)
     settleDirectoryJobLifetimes(transport.directory)
-    notify({ type: "runtime-proc", operation: ProcOperation.EXIT, transport, targets: [pid] })
+    notify({
+      type: WORKER_PROCESS_MESSAGE,
+      operation: ProcOperation.EXIT,
+      transport,
+      targets: [pid],
+    })
   }
   /**
    * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and

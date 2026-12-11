@@ -2,11 +2,11 @@
 // receipt the tool wrote beside them. The loader compiles them without rewriting, after checking
 // the bytes and the profile against the receipt. See docs/host-abi.md#prepared-programs.
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
-import { ExecutableFormatError } from "../proc/start-failure.js"
+import { ExecutableFormatError } from "../proc/start-errno.js"
 import type { FunctionRun } from "./functions.js"
 
 /** Revision of the tool's output this runtime loads (`wafflify::REVISION`). */
-export const WAFFLIFY_REVISION = 1
+export const WAFFLIFY_REVISION = 3
 
 /** The fork profile a receipt names when the fork transform ran (`wafflify::abi::FORK_PROFILE`). */
 export const FORK_PROFILE = "continuation"
@@ -97,7 +97,8 @@ export function parsePreparedReceipt(value: unknown): PreparedReceipt {
         `revision ${WAFFLIFY_REVISION}. Rebuild the program package for this runtime.`,
     )
   }
-  if (fork !== null && fork !== FORK_PROFILE) refuse(`unknown fork profile ${String(fork)}`)
+  if (fork !== null && fork !== FORK_PROFILE)
+    refuse(`unknown fork profile ${typeof fork === "string" ? fork : typeof fork}`)
   return Object.freeze({
     revision: WAFFLIFY_REVISION,
     source: identity(source, "source"),

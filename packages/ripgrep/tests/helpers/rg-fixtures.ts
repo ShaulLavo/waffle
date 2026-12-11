@@ -104,6 +104,7 @@ export const rgCases = [
 ] as const;
 
 export const rgUnsupported = [
+  { args: ["--threads", "2"], error: "WASI supports only one search thread" },
   { args: ["--mmap"], error: "WASI does not support --mmap" },
   { args: ["--pre", "cat"], error: "WASI does not support --pre" },
   { args: ["--search-zip"], error: "WASI does not support --search-zip" },

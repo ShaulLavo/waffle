@@ -3,7 +3,17 @@ import { NodeKinds } from "../node-kinds.js"
 import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./preview1-flags.js"
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
-export const FILESTAT_BYTES = 64
+export enum Filestat {
+  Dev = 0,
+  Ino = 8,
+  Filetype = 16,
+  Nlink = 24,
+  Size = 32,
+  Atim = 40,
+  Mtim = 48,
+  Ctim = 56,
+  Bytes = 64,
+}
 /**
  * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
  * guest worker can use its own captured intrinsics and this module calls no global at runtime.
@@ -33,7 +43,7 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
-/** An inode's Preview 1 filetype. Every reader of a stat asks here, the thread service included. */
+/** An inode's Preview 1 filetype. Every reader of a stat asks here. */
 export function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN
   if (node.kind === NodeKinds.DIRECTORY) return FT_DIR
@@ -44,9 +54,9 @@ export function filetype(node: FileStat): number {
 }
 
 /** The inode fields a Preview 1 `filestat` carries besides its filetype. */
-export type FilestatFields = Pick<
+type FilestatFields = Pick<
   FileStat,
-  "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
+  "dev" | "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
 >
 
 /**
@@ -70,23 +80,26 @@ export function encodeFilestat(
   writeFilestat(write, ptr, node, node ? filetype(node) : streamType)
 }
 
-/** Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. */
-export function writeFilestat(
+/**
+ * Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. `dev` names
+ * the node's filesystem, so two files are the same file only when both `dev` and `ino` match.
+ */
+function writeFilestat(
   write: FilestatWriter,
   ptr: number,
   node: FilestatFields | null,
   type: number,
 ): void {
-  write.u64(ptr, 0n) // dev
-  if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64)
-  else write.u64Number(ptr + 8, node?.ino ?? 0)
+  write.u64Number(ptr + Filestat.Dev, node?.dev ?? 0)
+  if (node?.ino64 !== undefined) write.u64(ptr + Filestat.Ino, node.ino64)
+  else write.u64Number(ptr + Filestat.Ino, node?.ino ?? 0)
   // filetype is one byte, followed by seven padding bytes.
-  write.u64Number(ptr + 16, type)
-  write.u64Number(ptr + 24, node?.nlink ?? 1)
-  write.u64Number(ptr + 32, node?.size ?? 0)
-  write.u64(ptr + 40, node?.atime ?? 0n)
-  write.u64(ptr + 48, node?.mtime ?? 0n)
-  write.u64(ptr + 56, node?.ctime ?? 0n)
+  write.u64Number(ptr + Filestat.Filetype, type)
+  write.u64Number(ptr + Filestat.Nlink, node?.nlink ?? 1)
+  write.u64Number(ptr + Filestat.Size, node?.size ?? 0)
+  write.u64(ptr + Filestat.Atim, node?.atime ?? 0n)
+  write.u64(ptr + Filestat.Mtim, node?.mtime ?? 0n)
+  write.u64(ptr + Filestat.Ctim, node?.ctime ?? 0n)
 }
 
 /**
@@ -108,4 +121,4 @@ export interface FilestatRecord {
 }
 
 /** The Preview 1 `filestat` record. */
-export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: FILESTAT_BYTES, encode: encodeFilestat }
+export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: Filestat.Bytes, encode: encodeFilestat }

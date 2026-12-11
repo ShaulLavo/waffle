@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { existsSync, mkdtempSync } from "node:fs"
@@ -12,7 +13,7 @@ const cached =
   process.env.WAFFLE_LIBC_FIXTURES && join(process.env.WAFFLE_LIBC_FIXTURES, "socket.wasm")
 if (cached && !existsSync(cached)) throw Error("The libc fixture producer must build socket.wasm")
 const available =
-  !!cached ||
+  Boolean(cached) ||
   (existsSync(join(sdk, "bin/clang")) && existsSync(join(sysroot, "lib/wasm32-wasip1/libc.a")))
 let scratch: string | undefined
 let module: WebAssembly.Module
@@ -25,9 +26,7 @@ beforeAll(async () => {
   if (!available) return
   let fixture = cached
   if (!fixture) {
-    scratch = mkdtempSync(
-      join(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp", "waffle-n4-libc-"),
-    )
+    scratch = mkdtempSync(join(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir(), "waffle-n4-libc-"))
     fixture = join(scratch, "socket.wasm")
     const compiled = await budget
       .child("socket fixture", 100_000)

@@ -1,7 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
 import { BrowserObservation } from "../../testing/page-runner/browser-observation.js"
 import { loadBootstrap } from "./bootstrap-control.js"
 import { Collector } from "../../testing/page-runner/collector.js"
@@ -12,6 +11,7 @@ import {
   serveCollector,
   type SuiteAdapter,
 } from "../../testing/page-runner/suite-host.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 function collectorFixture() {
   const collector = new Collector("run", ["case"], ["case"], {
@@ -249,7 +249,7 @@ async function suiteFixture(
   control: (running: Promise<Awaited<ReturnType<typeof runPageSuite>>>) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "arrival-"))
+  const root = await mkdtemp(scratchTemplate("arrival-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const adapter: SuiteAdapter<null> = {
     suite: "arrival-unit",
     inventory: () => [

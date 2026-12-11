@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -9,7 +10,7 @@ import {
   withProgramAcceptance,
   type FamilyAcceptanceSession,
 } from "../../../tools/family-acceptance.ts"
-import { packProgramPackage } from "../../../tools/program-package.ts"
+import { packProgramPackage, readPackedProgram } from "../../../tools/program-package.ts"
 
 const root = resolve(import.meta.dirname, "../../..")
 const packageRoot = resolve(root, "packages/sed")
@@ -18,7 +19,7 @@ const workerUrl = new URL("../../waffle/browser/preview1-worker.ts", import.meta
 const decoder = new TextDecoder()
 
 function scratchBase(): string {
-  const base = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? "/work/tmp")
+  const base = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? tmpdir())
   mkdirSync(base, { recursive: true })
   return base
 }
@@ -52,10 +53,17 @@ function runNativeHarness(
 
 function loadPackedSed(archive: string, extractDir: string): ProgramPackage {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const sedBytes = readFileSync(resolve(extractDir, "package/dist/sed.wasm"))
+  const sed = readPackedProgram(extractDir, "sed")
   return {
     name: "sed-packed",
-    programs: [{ path: "/usr/bin/sed", aliases: ["/bin/sed"], source: async () => sedBytes }],
+    programs: [
+      {
+        path: "/usr/bin/sed",
+        aliases: ["/bin/sed"],
+        prepared: sed.prepared,
+        source: async () => sed.bytes,
+      },
+    ],
   }
 }
 

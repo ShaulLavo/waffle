@@ -1,5 +1,6 @@
-# The WebAssembly tool is its own workspace so program builds, their source archives and their
-# cache keys never depend on it (ADR 009).
+# The WebAssembly tool is its own workspace (ADR 009), so it never joins a program's Cargo graph or
+# license closure. Program builds run it as a build tool: a preparing family's source archive
+# carries this workspace with its vendored crates, and staged caches key on its revision.
 [workspace]
 resolver = "3"
 members = ["wafflify", "wafflify-cli"]

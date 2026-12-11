@@ -13,6 +13,7 @@ import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.
 import { attachOwner, inProcessOwner } from "../owner-page-helpers.js"
 import type { SpawnedFilesystem, StagedSuccessor } from "../../browser/process-broker/contracts.js"
 import { SpawnHost } from "../../vfs/worker/spawn-host.js"
+import { KernelRequestType } from "../../vfs/worker/protocol.js"
 import { localSpawnLanes } from "./authority-lane.js"
 import {
   createSpawnedVfsIdentity,
@@ -63,8 +64,32 @@ interface LocalKernel {
  */
 function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localProcessFilesystem>) {
   const table = kernel.processTable
-  const lanes = localSpawnLanes(new SpawnHost(kernel), kernel.supervisor)
+  const spawnHost = new SpawnHost(kernel)
+  const lanes = localSpawnLanes(spawnHost, kernel.supervisor)
+  const settleCwd = async (
+    type:
+      | typeof KernelRequestType.COMMIT_PROCESS_CWD
+      | typeof KernelRequestType.ROLLBACK_PROCESS_CWD,
+    txId: number,
+  ) => {
+    await spawnHost.handle({ id: 0, type, txId }, 0)
+  }
   return {
+    // The root's record, made at adoption as the kernel Worker makes it.
+    async initProcessCwd(identity: VfsIdentity, cwd: string) {
+      const request = {
+        id: 0,
+        type: KernelRequestType.INIT_PROCESS_CWD,
+        context: identity.contextKey,
+        caller: identity.caller,
+        cwd,
+      } as const
+      const txId = (await spawnHost.handle(request, 0)) as number
+      return {
+        commit: () => settleCwd(KernelRequestType.COMMIT_PROCESS_CWD, txId),
+        rollback: () => settleCwd(KernelRequestType.ROLLBACK_PROCESS_CWD, txId),
+      }
+    },
     openSpawnLane: lanes.openSpawnLane,
     fenceSpawnLane: lanes.fenceSpawnLane,
     releaseSpawnLane: lanes.releaseSpawnLane,
@@ -74,12 +99,13 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): Promise<StagedSuccessor> {
       const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller)
-      const mode = child.cloned ? "adopt" : "create"
       table.claimSpawned(
         child.contextKey,
-        mode,
+        child.cloned ? "adopt" : "create",
         child.parentContextKey,
         child.parentCaller,
+        child.task,
+        child.image,
       ).pendingPort = undefined
       localFs.stagePark(identity.laneId, park)
       return {
@@ -240,7 +266,23 @@ export async function runExecIntegration(options: {
     await seedFile.close()
   }
   const laneSupervisor = new LaneSupervisor()
-  const kernelProcessTable = new FsContextTable(engine)
+  // Every reading differs, so a context that took the clock never shares its start by chance.
+  let readings = 0
+  /** Each context made from another: both tasks and start times, in order. */
+  const inherited: {
+    readonly source: { readonly taskPid: number; readonly started: number }
+    readonly child: { readonly taskPid: number; readonly started: number }
+  }[] = []
+  const kernelProcessTable: FsContextTable = new FsContextTable(engine, {
+    clock: { sinceBoot: () => ++readings, bootEpochMs: 0 },
+    onContextInherited(source, child) {
+      const of = (context: number) => {
+        const proc = kernelProcessTable.getProcess(context)
+        return { taskPid: proc?.taskPid ?? 0, started: proc?.started ?? 0 }
+      }
+      inherited.push({ source: of(source), child: of(child) })
+    },
+  })
   const dispatcher = new VfsKernelDispatcher(engine, laneSupervisor, {
     processTable: kernelProcessTable,
     useWaitAsyncDoorbell: true,
@@ -435,6 +477,9 @@ export async function runExecIntegration(options: {
       controlFailure: failed?.result,
       events,
       budgetBytes: reservations.snapshot().budgetBytes,
+      // The start times of the contexts the exec'd process ran in, oldest first.
+      // Each exec successor of the process, against the context it replaced.
+      execs: inherited.filter((step) => step.child.taskPid === pid && step.source.taskPid === pid),
     }
   } finally {
     try {

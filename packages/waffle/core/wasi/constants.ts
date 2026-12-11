@@ -19,6 +19,7 @@ import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js"
 import { EFAULT, EINVAL, SUCCESS } from "../control/errno.js"
 import { NodeKinds } from "../node-kinds.js"
 import { LOOKUP_SYMLINK_FOLLOW } from "./preview1-flags.js"
+import { EventRecord, WasiSize, SubscriptionRecord } from "./layout.js"
 export {
   EACCES,
   EBADF,
@@ -92,6 +93,7 @@ export function isSupportedClock(id: number): id is SupportedClock {
 export const SUBCLOCK_ABSTIME = 1
 export const EVENTTYPE_CLOCK = 0
 export const EVENTTYPE_FD_READ = 1
+export const EVENTTYPE_FD_WRITE = 2
 export const EVENTRWFLAGS_HANGUP = 1
 
 export function pollHangup(kind: Resource["kind"], type: number, state: Readiness): boolean {
@@ -132,6 +134,12 @@ export interface WasiOptions {
    * closes descriptors. A terminal result selected earlier keeps winning.
    */
   exiting?(status: number): void
+  /**
+   * The image is one of several threads of its process. Its `proc_exit` ends the process without
+   * releasing locks or closing descriptors here: sibling threads still share them until they
+   * stop, and the kernel releases them when the process exits.
+   */
+  threaded?: boolean
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void
   /** Fatal-only check (never parks on job stop); used while a service request is live. */
@@ -155,7 +163,7 @@ export interface WasiOptions {
   wait?(word: ControlCells, expected: number, milliseconds: number): void
   /** Per-image signal dispatcher for interruptible blocking WASI / `runtime_fs` imports. */
   signalDispatcher?: SignalDispatcherHandle
-  /** Canonical `SIGPIPE` publisher invoked on non-empty broken pipe/socket writes returning `EPIPE`. */
+  /** Canonical `SIGPIPE` publisher for a socket write, or a non-empty pipe write, returning `EPIPE`. */
   raiseSigpipe?(): void
   /** Optional devfs TTY device opener backing `/dev/ptmx`, `/dev/tty`, and `/dev/pts/N`. */
   openTtyDevice?: TtyDeviceOpener
@@ -325,7 +333,8 @@ export function pollMemoryError(
   count: number,
   events: number,
 ): number {
-  if (count === 0 || count * 48 > byteLength - input) return EINVAL
-  if (output + count * 32 > byteLength || events + 4 > byteLength) return EFAULT
+  if (count === 0 || count * SubscriptionRecord.Bytes > byteLength - input) return EINVAL
+  if (output + count * EventRecord.Bytes > byteLength || events + WasiSize.Bytes > byteLength)
+    return EFAULT
   return SUCCESS
 }

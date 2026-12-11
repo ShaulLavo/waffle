@@ -1,5 +1,6 @@
 import type { MemberLease } from "../../group/state.js"
 import { directoryProcesses } from "../../proc/directory.js"
+import { joinStarted, type StartedPart } from "../../proc/supervisor/join-started.js"
 import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js"
 import { ProcessErrno, ProcessError } from "../../proc/types.js"
 import { attemptEach } from "../../proc/worker-broker.js"
@@ -166,29 +167,26 @@ export function stopManagedController(options: {
     })
 }
 
+/**
+ * A process's fence. Every part it begins is joined, even when a later part throws synchronously:
+ * the throw is the fence's rejection, and an earlier part's own rejection is still observed. The
+ * command exec joins last.
+ */
 export function buildProcessFence(options: {
   readonly revokeController: () => void
-  readonly threadFence: (pending: Promise<void>[]) => void | Promise<void> | undefined
-  readonly adapterQuiesce: () => void | Promise<void> | undefined
-  readonly controllerFilesystemFence: () => void | Promise<void> | undefined
-  readonly imageFilesystemFence: () => void | Promise<void> | undefined
-  readonly joinCommandExec: () => void | Promise<void> | undefined
+  readonly adapterQuiesce: () => StartedPart
+  readonly controllerFilesystemFence: () => StartedPart
+  readonly imageFilesystemFence: () => StartedPart
+  readonly joinCommandExec: () => StartedPart
 }): void | Promise<void> {
-  const pending: Promise<void>[] = []
-  options.revokeController()
-  const threadFence = options.threadFence(pending)
-  if (threadFence) return threadFence
-  const adapter = options.adapterQuiesce()
-  if (adapter) pending.push(adapter)
-  const controllerFs = options.controllerFilesystemFence()
-  if (controllerFs) pending.push(controllerFs)
-  const imageFs = options.imageFilesystemFence()
-  if (imageFs) pending.push(imageFs)
+  const started = joinStarted((pending) => {
+    options.revokeController()
+    pending.push(options.adapterQuiesce())
+    pending.push(options.controllerFilesystemFence())
+    pending.push(options.imageFilesystemFence())
+  })
   const join = options.joinCommandExec
-  if (pending.length) {
-    return Promise.all(pending).then(() => join())
-  }
-  return join()
+  return started ? started.then(() => join()) : join()
 }
 
 export function takeControllerBindings(
@@ -294,12 +292,16 @@ export function wrapExternalLaunchHandle(options: {
   return {
     terminate: () => {
       let pending: void | Promise<void>
+      let stopped: void | Promise<void> = undefined
       try {
-        const stopped = options.ownedHandle.terminate()
+        stopped = options.ownedHandle.terminate()
         const stopController = options.controllerStop()
         const stopCapturedController = () => stopController?.terminate()
         pending = stopped ? stopped.then(stopCapturedController) : stopCapturedController()
       } catch (error) {
+        // The synchronous failure is the termination's failure; an owned stop already under way
+        // still settles, and its own rejection is observed rather than left unhandled.
+        if (stopped) void stopped.catch(() => {})
         options.onSettled()
         throw error
       }
@@ -548,7 +550,6 @@ export interface BrokerDisposalContext {
   readonly suspend: () => void
   readonly activation?: Promise<unknown>
   readonly disposeSupervisor: () => void
-  readonly drains: () => Iterable<Promise<void>>
   readonly fenceAndSweep: () => Promise<void>
   readonly fenceReceipts: () => Promise<void>
   readonly quiesce: () => Promise<void>
@@ -590,7 +591,6 @@ export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promis
     }
     ctx.disposeSupervisor()
   }
-  await Promise.allSettled(ctx.drains())
   await ctx.fenceAndSweep()
   try {
     await ctx.fenceReceipts()

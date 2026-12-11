@@ -396,14 +396,19 @@ describe("TTY line discipline — strict byte-order ingress, OPOST, raw VMIN/VTI
     expect(d.fionreadBytes).toBe(0)
     expect(d.pendingOutputBytes).toBe(0)
 
-    // Master close -> slave drains remaining records, then returns EIO; slave writes -1 (EIO)
-    d.writeMaster(enc.encode("last\n"))
-    d.masterOpen = false
+    // Master close hangs the slave up: a new read ends with 0 bytes, a read parked across the
+    // close takes a queued record, the discard drops the rest so a parked read then fails EIO,
+    // and a slave write is -1 (EIO).
+    d.writeMaster(enc.encode("last\nrest\n"))
+    d.onMasterClose()
     expect(d.slaveReadiness().hangup).toBe(true)
-    const drained = d.readSlave(16)
-    expect(drained.kind).toBe("data")
-    if (drained.kind === "data") expect(dec.decode(drained.bytes)).toBe("last\n")
-    expect(d.readSlave(16)).toEqual({ kind: "eio" })
+    expect(d.readSlave(16)).toEqual({ kind: "data", bytes: new Uint8Array(0), signals: [] })
+    const parked = d.readHungUpSlave(16)
+    expect(parked.kind).toBe("data")
+    if (parked.kind === "data") expect(dec.decode(parked.bytes)).toBe("last\n")
+    d.discardSlaveInput()
+    expect(d.fionreadBytes).toBe(0)
+    expect(d.readHungUpSlave(16)).toEqual({ kind: "eio" })
     expect(d.writeSlave(enc.encode("x"))).toBe(-1)
 
     // Verify ingress cap is respected in raw mode
@@ -465,19 +470,19 @@ describe("TTY line discipline — strict byte-order ingress, OPOST, raw VMIN/VTI
     if (tail.kind === "data") expect(dec.decode(tail.bytes)).toBe("EN")
   })
 
-  test("master POLLOUT requires an open slave and setWinsize detects pixel-only changes", () => {
+  test("master stays writable without a slave, as on Linux, and setWinsize detects pixel-only changes", () => {
     const d = new TtyDiscipline()
-    // Never opened slave -> no hangup, but master writable requires an open slave
-    expect(d.masterReadiness()).toMatchObject({ writable: false, hangup: false })
+    // Never opened slave -> no hangup; the master's input still takes writes
+    expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: false })
 
-    // Open slave -> master becomes writable
+    // Open slave -> still writable
     d.hadSlave = true
     d.slaveHolds = 1
     expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: false })
 
-    // Last slave closes -> master reports hangup and writable=false
+    // Last slave closes -> master reports hangup and stays writable
     d.slaveHolds = 0
-    expect(d.masterReadiness()).toMatchObject({ writable: false, hangup: true })
+    expect(d.masterReadiness()).toMatchObject({ writable: true, hangup: true })
 
     // Reopen slave -> clears hangup and restores writable=true
     d.slaveHolds = 1

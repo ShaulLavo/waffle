@@ -205,10 +205,10 @@ test("CLOSE_MANY's kernel step skips slots already closed or reused", () => {
 function closePayload(slots: readonly SlotClose[]): Uint8Array {
   const payload = new Uint8Array(slots.length * 8)
   const view = new DataView(payload.buffer)
-  slots.forEach((slot, index) => {
+  for (const [index, slot] of slots.entries()) {
     view.setUint32(index * 8, slot.fd, true)
     view.setUint32(index * 8 + 4, slot.incarnation, true)
-  })
+  }
   return payload
 }
 
@@ -257,6 +257,7 @@ test("closeSlots sends every request and throws the first refusal", () => {
       counts.push(Number(count))
       return { errno: errnos[counts.length - 1]!, res: 0n, payload: new Uint8Array(0) }
     },
+    releasesRan() {},
   } as unknown as VfsGuestClient
   const slots = Array.from({ length: 5 }, (_, fd) => ({ fd, incarnation: 0 }))
   let errno: number | undefined

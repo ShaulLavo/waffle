@@ -5,7 +5,7 @@
   "description": "WASI ripgrep for Waffle runtimes.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/ripgrep"
   },
   "files": [
@@ -26,6 +26,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-rg.ts",
     "test:build-routes": "node --test ../../tools/test-family-build-routes.ts",
@@ -43,5 +46,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

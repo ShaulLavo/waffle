@@ -25,6 +25,7 @@ import {
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts"
 import lock from "../sources.lock.json" with { type: "json" }
 import { generateNotices, writeSourceMarker } from "./notices.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 export const packageRoot = resolve(import.meta.dirname, "..")
 export const workspaceRoot = resolve(packageRoot, "../..")
@@ -470,12 +471,15 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
   const directory = resolve(packageRoot, "dist")
   mkdirSync(directory, { recursive: true })
   const destination = resolve(directory, "tar.wasm")
-  const derivation = stageProgram(built.guest, destination, {
-    sdk: built.sdk,
-    commandCwd: "shared",
-  })
+  const derivation = stageProgram(
+    built.guest,
+    destination,
+    { sdk: built.sdk, commandCwd: "shared" },
+    undefined,
+    { prepare: wafflifyPreparation },
+  )
   const raw = readFileSync(built.guest)
-  const stripped = readFileSync(destination)
+  const final = readFileSync(destination)
   const brotli = readFileSync(`${destination}.br`)
   const gzip = readFileSync(`${destination}.gz`)
   const receipt = {
@@ -489,7 +493,7 @@ export function stageTar(built: Awaited<ReturnType<typeof buildWasi>>) {
     libcSha256: sha256(readFileSync(resolve(built.sysroot, "lib", wasiTarget, "libc.a"))),
     commandCwdObjectSha256: sha256(readFileSync(built.commandCwdObject)),
     raw: { bytes: raw.length, sha256: sha256(raw) },
-    stripped: { bytes: stripped.length, sha256: sha256(stripped) },
+    final: { bytes: final.length, sha256: sha256(final) },
     brotli: { bytes: brotli.length, sha256: sha256(brotli) },
     gzip: { bytes: gzip.length, sha256: sha256(gzip) },
     operation: derivation.operation,

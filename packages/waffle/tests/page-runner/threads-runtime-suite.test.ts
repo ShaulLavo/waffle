@@ -1,10 +1,11 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { tmpdir } from "node:os"
 import { runPageSuite } from "@waffle-os/runtime/testing/page-runner"
 import { parseRuntimeThreadCommand } from "../threads-runtime-browser-runner.js"
 import {
+  expectedRuntimeExit,
+  expectedRuntimeOutput,
   runtimeThreadCases,
   runtimeThreadRegressions,
   stockThreadCase,
@@ -19,6 +20,7 @@ import {
 import { FakeDriver } from "./fake-driver.js"
 import { record } from "../../testing/page-runner/protocol.js"
 import { SUBPROCESS_TEST_MS, testCap } from "../subprocess-caps.ts"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 
@@ -28,23 +30,17 @@ function resultFor(
   selected: (typeof runtimeThreadCases)[number],
   url = `https://fixture.invalid/${selected}`,
 ) {
-  const killed = ["kill-start", "cpu", "wait32", "wait64"].includes(selected)
   const stock = stockThreadCase(selected)
-  let output = ""
-  if (stock) output = `threads-ok mode=${selected} main-static=1369948382 main-tls=901\n`
-  else if (selected === "join") output = "c"
   return {
     selected,
     fixtureSha256,
     isolated: true,
     document: { url, timeOrigin: runtimeThreadCases.indexOf(selected) + 1 },
-    exit: killed ? { kind: "signaled", code: 9 } : { kind: "exited", code: 0 },
-    siblingExit: { kind: "exited", code: 0 },
+    exit: expectedRuntimeExit(selected),
     workers: 6,
     stopped: 6,
-    fenceBlocked: killed,
-    output,
-    backingObservation: { samples: 3, peakAliases: 3 },
+    threadImages: 2,
+    output: expectedRuntimeOutput(selected),
     sharedGuests: [
       {
         initialPages: stock ? 17 : 2,
@@ -54,11 +50,8 @@ function resultFor(
         phase: "awaiting-collection",
         fence: "passed",
         aliases: { reserved: 0, transferred: 0, retained: 0 },
-        continuations: { active: 0, retained: 0 },
       },
     ],
-    controlDebts: [80, 4],
-    debtBytes: 84,
   }
 }
 function adapter() {
@@ -121,7 +114,7 @@ test("native inventory requests literal case names, complete ordered inventory a
   })
 })
 
-test("native result checks reject wrong producer, memory, retirement, outcome and control debt", () => {
+test("native result checks reject wrong producer, memory, retirement, outcome and Workers", () => {
   const complete = resultFor("pair")
   checkThreadRuntimeResult("pair", fixtureSha256, complete)
   for (const patch of [
@@ -129,10 +122,9 @@ test("native result checks reject wrong producer, memory, retirement, outcome an
     { output: "wrong" },
     { isolated: false },
     { stopped: 1 },
+    { threadImages: 0 },
     { sharedGuests: [] },
-    { debtBytes: 0 },
-    { controlDebts: ["84"] },
-    { backingObservation: { peakAliases: 2 } },
+    { exit: { kind: "exited", code: 1 } },
     { selected: "join" },
   ])
     expect(() =>
@@ -146,7 +138,7 @@ test("native result checks reject wrong producer, memory, retirement, outcome an
     { phase: "debt" },
     { fence: "pending" },
     { aliases: { reserved: 1, transferred: 0, retained: 0 } },
-    { continuations: { active: 0, retained: 1 } },
+    { aliases: { reserved: 0, transferred: 0, retained: 1 } },
   ])
     expect(() =>
       checkThreadRuntimeResult("pair", fixtureSha256, {
@@ -155,7 +147,10 @@ test("native result checks reject wrong producer, memory, retirement, outcome an
       }),
     ).toThrow()
   expect(() =>
-    checkThreadRuntimeResult("cpu", fixtureSha256, { ...resultFor("cpu"), fenceBlocked: false }),
+    checkThreadRuntimeResult("cpu", fixtureSha256, {
+      ...resultFor("cpu"),
+      exit: { kind: "exited", code: 0 },
+    }),
   ).toThrow()
   const suite = adapter()
   suite.policy.check(ids[0]!, complete)
@@ -172,10 +167,10 @@ class ThreadFakeDriver extends FakeDriver {
 for (const mode of ["pass", "assertion", "driver-lost", "cleanup-fails"] as const) {
   test(`native host runs complete inventory and propagates ${mode} with owned cleanup`, async () => {
     const root = await mkdtemp(
-      join(
-        process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-        "wth-",
-      ),
+      scratchTemplate("wth-", {
+        layout: RUNNER_TMPDIR_LAYOUT,
+        root: process.env.PROCESS_SCRATCH_ROOT,
+      }),
     )
     const driver = new ThreadFakeDriver(mode, { list: { ids } })
     try {
@@ -208,10 +203,10 @@ test(
   "native CLI parses before Playwright or producer and records exact platform precondition",
   async () => {
     const root = await mkdtemp(
-      join(
-        process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-        "wtc-",
-      ),
+      scratchTemplate("wtc-", {
+        layout: RUNNER_TMPDIR_LAYOUT,
+        root: process.env.PROCESS_SCRATCH_ROOT,
+      }),
     )
     async function invoke(args: string[]) {
       const child = Bun.spawn(

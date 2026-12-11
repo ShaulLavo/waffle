@@ -33,12 +33,9 @@ import {
   type SharedGuestSource,
 } from "./shared-guest.js"
 export type {
-  BackingContinuation,
   BackingOwner,
   SharedGuestAlias,
-  SharedGuestAliasRole,
   SharedGuestBacking,
-  SharedGuestCallKey,
   SharedGuestFence,
   SharedGuestMemoryPlan,
   SharedGuestSafetyReceipt,
@@ -46,7 +43,6 @@ export type {
   SharedGuestSource,
   SharedGuestStop,
   SharedGuestStopReceipt,
-  SharedGuestThreadKey,
 } from "./shared-guest.js"
 
 import {
@@ -141,8 +137,8 @@ export interface ProcessPlan {
   readonly executable: string
   readonly guest: ProcessGuestPlan
   readonly group: GroupPlan | { readonly create: GroupMemoryShape }
-  /** The process gets a filesystem connection; adopted roots already own theirs. Among a
-   * shared guest's Workers, the service and every image have one; a thread-route guest has none. */
+  /** The process gets a filesystem connection; adopted roots already own theirs. Every image of
+   * a shared guest has one. */
   readonly connection: boolean
   readonly controls: boolean
 }
@@ -150,6 +146,8 @@ export interface Ticket {
   retainControlsForGraphics(): GraphicsControlRetention
   readonly control: SharedControlGrant
   readonly group: Headroom | null
+  /** How far the admission got: `abort` acts while `Admitted`, a stop after `Launched`. */
+  readonly admission: Exclude<AliasAdmission, typeof AliasAdmission.Unclaimed>
   abort(): void
   launched(): LaunchedTicket
 }
@@ -737,6 +735,9 @@ export class SharedMemoryLedger {
       },
       control: control.grant,
       group,
+      get admission() {
+        return phase
+      },
       abort: () => {
         if (phase !== AliasAdmission.Admitted) return
         phase = AliasAdmission.Settled
@@ -892,13 +893,8 @@ export class SharedMemoryLedger {
     if (!this.runtimes.has(runtime)) throw new Error("Reservation runtime is disposed")
     if (!claimsSharedAlias(plan)) return
     const alias = this.sharedGuests.reservedAlias(runtime, plan)
-    // The service and every image hold their own filesystem connection; a thread-route guest
-    // reaches the filesystem only through its service.
-    const connects = alias.role.kind !== "guest"
-    if (!plan.controls || plan.group !== GroupPlan.NONE || plan.connection !== connects)
-      throw new TypeError(
-        "Shared guest Workers require independent controls, and a connection unless a thread-route guest",
-      )
+    if (!plan.controls || plan.group !== GroupPlan.NONE || !plan.connection)
+      throw new TypeError("Shared guest images require independent controls and a connection")
     return alias
   }
   /**

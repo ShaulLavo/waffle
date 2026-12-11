@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
 import { Wasi } from "../core/index"
 import { TestVfs } from "./vfs-test-fs.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
+import { pollEventFlags } from "../core/wasi/poll-state.js"
 
 const filesystems: TestVfs[] = []
 class MemFS extends TestVfs {
@@ -58,7 +60,9 @@ test("only ready descriptors appear and hang-up is delivered", () => {
   expect(poll(2)).toBe(0)
   expect(view.getUint32(2048, true)).toBe(1)
   expect(view.getBigUint64(1024, true)).toBe(BigInt(ready))
-  expect(view.getUint16(1048, true)).toBe(1)
+  // Bytes left and no writer: readable and hung up, with Preview 1's hangup bit.
+  const { POLLIN, POLLHUP } = PollEvent
+  expect(view.getUint16(1048, true)).toBe(pollEventFlags(true, POLLIN | POLLHUP))
   expect(view.getBigUint64(1040, true)).toBe(12n)
 })
 test("blocked descriptors are checked again after waiting", () => {

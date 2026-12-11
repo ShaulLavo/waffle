@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { test } from "node:test"
+import type { FamilyAcceptanceSession } from "./family-acceptance.ts"
 
 const root = resolve(import.meta.dirname, "..")
 
@@ -30,7 +31,7 @@ const fixtures = [
   },
   {
     path: "packages/ripgrep/tests/helpers/rg-fixtures.ts",
-    sha256: "61cbb08ea2dad8caf9bc192a07404e1a2d25b92453a3684680d3e156181caddf",
+    sha256: "925892683d735764e9aaf27df44ac4eada77db130ebf8e183ac44f2502aef419",
   },
   {
     path: "packages/sed/provenance/bash/tests/sed-installed-app.ts",
@@ -376,5 +377,40 @@ test("canceled executions retire their input pipes and never hold up a later spa
     await fixture.idle()
   } finally {
     await fixture.dispose()
+  }
+})
+
+test("a callback that throws before returning a promise still disposes its session", async () => {
+  const { createRuntime } = await import("@waffle-os/runtime")
+  const { withProgramAcceptance } = await import("./family-acceptance.ts")
+  const runtime = createRuntime({
+    workers: { fs: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url) },
+    filesystem: { storage: "memory" },
+  })
+  const thrown = new Error("synchronous callback failure")
+  let session: FamilyAcceptanceSession | undefined
+  let open: readonly number[] = []
+  try {
+    await assert.rejects(
+      withProgramAcceptance(
+        {
+          runtime,
+          packages: [],
+          workerUrl: new URL("../packages/waffle/browser/preview1-worker.ts", import.meta.url),
+        },
+        (started) => {
+          session = started
+          started.filledPipe("held\n")
+          open = started.descriptors.inheritable()
+          throw thrown
+        },
+      ),
+      (error) => error === thrown,
+    )
+    // The callback held stdio and a pipe; cleanup released every one of them.
+    assert.equal(open.length, 4)
+    assert.deepEqual(session?.descriptors.inheritable(), [])
+  } finally {
+    await runtime.dispose()
   }
 })

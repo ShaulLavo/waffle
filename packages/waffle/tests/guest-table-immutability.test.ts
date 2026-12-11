@@ -11,7 +11,6 @@ import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js"
 import { FilesystemWait } from "../proc/abi/poll.js"
 import { GraphicsMessage } from "../browser/display/protocol.js"
 import { NetRequestType } from "../browser/net/protocol.js"
-import { GuestCommand, ThreadResultKind } from "../thread/protocol.js"
 import { OutputStream } from "../browser/worker/process-bindings.js"
 import { GuestWatchReadKind } from "../core/guest-watch.js"
 import { PosixTeardownKind } from "../browser/worker/stdio.js"
@@ -26,7 +25,7 @@ import { SignalDispatchKind } from "../core/control/signal-restart.js"
 import { WatchBatchKind, WatchDrainKind } from "../core/watch-batch-kind.js"
 import { Errno } from "../vfs/errno.js"
 import { GrantTarget } from "../vfs/kernel/grant.js"
-import { PollEvent } from "../vfs/kernel/readiness.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
 import { SlotAccess, SlotKind } from "../vfs/kernel/slot-table.js"
 import { StageGuestFdFlag } from "../vfs/kernel/staged-open.js"
 import {
@@ -126,8 +125,6 @@ const TABLES: Readonly<Record<string, object>> = {
   RemoteValueKind,
   NetRequestType,
   GraphicsMessage,
-  GuestCommand,
-  ThreadResultKind,
   GuestWatchReadKind,
   PosixTeardownKind,
   RowPublishKind,

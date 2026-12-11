@@ -62,23 +62,49 @@ The thread launch waits for this item. A thread on its own lane adopts the main 
 until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
 pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
-- Exec and spawn: a lane exports every slot of its process, and the descriptor codec has no token
-  for a stream the lane does not own, so an exec or spawn that carries an unmappable endpoint or a
-  relayed pipe end fails `ENOTSUP` until the relay exports it by slot. An exec successor's and a
-  fork child's cloned pipe slots hold no ring either: the successor and the child install no
-  endpoint, so the kernel cannot relay those ends to their other lanes. Exporting by slot gives the
-  child or successor the ring it installs.
+- Exec and spawn carry a relayed pipe end or FIFO end by its kernel slot (`ResourceKind.ENDPOINT`).
+  The kernel clones such a slot only when it relays the end by slot (`ProcessFdTable.relaysBySlot`):
+  a pipe end whose ring the parent's table holds, or a FIFO end. It gives the child's or successor's
+  table a ring reference of its own on a pipe end through the page map
+  (`ProcessFdTable.inheritHolds`, `PipeRingRelay.reserve`); the relay keys each mapping by that
+  reference's hold id, so the parent's close never unmaps the child's end. The child's lane adopts
+  the slot through the relay (`DescriptorTable.adoptEndpoint`). A rolled-back exec successor
+  releases its references. What still fails `ENOTSUP` is every unmappable endpoint: a relayed
+  terminal, a synthetic file another lane opened and a host stream. A spawned child that imported a
+  relayed end runs one lane and may fork. A Phase 1 fork child exits with its parent
+  (`FsContextTable.release`), so it borrows the parent's ring references with its slot table
+  (`FsContextTable.enterForkChild`), reserves none, and its close releases nothing; an ordinary fork
+  with open pipes pays no relay trip. The fork child's exec successor may outlive the forking
+  process, so it reserves its own references, only for the ends it keeps by slot: an exact exec's
+  `sourceFds`, or a legacy exec's kernel slot resources (`StageContextRequest.endpointFds`), never
+  an end its bindings carry by ring transfer. The kernel takes the sources before the first
+  reservation and pins each description until its reservation is held, so a close of the parent's
+  last slot meanwhile releases the parent's reference only after the child holds its own. A FIFO end
+  keeps its reservation on the description, so a child, successor or fork child shares it and takes
+  none. A page root's kernel context runs for no task (only a spawned child is bound to one, in
+  `browser/process-broker/spawn-receipts.ts`), so a root's exec successor has no pid to reserve for
+  and a root exec that carries a relayed end fails `ENOTSUP`. No root holds one until the thread
+  launch below, which must bind each root's context to its task first.
+- A child's relayed end pays an `ENDPOINT_IO` round trip per read or write. On Bun, a 1-byte or
+  64-byte write followed by a read takes 24 to 25 µs relayed against 2.2 to 2.9 µs on a ring the
+  lane maps itself (`tests/endpoint-relay-benchmark.ts`, 7 runs of 5000 rounds). That bounds a
+  pipeline spawned from a non-main thread by the number of calls, not the bytes. A child that maps
+  the ring itself, through the page, would remove it; measure the browsers first.
 - Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the `Wasi` callback
   terminal stay `ENOTSUP` for good; the default launcher uses neither.
-- No launcher calls `installRelayedEndpoints`, `installRuntimeTerminals` or
-  `installRelayedTerminals` yet, since every process still runs one lane. The thread launch admits
-  each thread image with the owner's `ADMIT_THREAD` and calls all three on its lane's descriptor
-  table: the first with the process directory's wake word, the guest's own stop check and a
-  signal probe that sees only process-wide work (a fatal signal, a stop, a continue, an exec's
-  quiesce), since a thread other than the main one takes no catchable signal, the second with the
-  lane's own terminal output buffer, and the third with the thread image's owner terminal
-  transport. A `WorkerProcessClient` with an owner channel names its `SignalClaim`, and every
-  non-main image's names `SignalClaim.PROCESS_WIDE`; the owner treats every image admitted by
+- Every process Worker's bootstrap installs the pipe-end relay (`fs.relayedEndpoints()`) before
+  guest code runs, so a FIFO open can adopt its end. No launcher installs the synthetic-file relay
+  (`fs.relayedSyntheticFiles()`), `installRuntimeTerminals` or `installRelayedTerminals` yet,
+  since every process still runs one lane. The thread launch admits each thread image with the
+  owner's `ADMIT_THREAD` and installs all four on its lane's descriptor table: the pipe-end relay
+  with the process directory's wake word, the guest's own stop check and a signal probe that sees
+  only process-wide work (a fatal signal, a stop, a continue, an exec's quiesce), since a thread
+  other than the main one takes no catchable signal; the synthetic-file relay, without which a
+  thread's read of an `/etc/hosts` or `/etc/resolv.conf` descriptor its main thread opened finds no
+  materializer and fails; the runtime terminals with the lane's own terminal output buffer; and
+  the relayed terminals with the thread image's owner terminal transport. A `WorkerProcessClient`
+  with an owner channel names its `SignalClaim`, and every non-main image's names
+  `SignalClaim.PROCESS_WIDE`; the owner treats every image admitted by
   `ADMIT_THREAD` the same way, so a catchable signal stays pending for the main thread. A relayed end of a pipe from another root rechecks every 10 ms, since its
   ring notifies a word the lane cannot map.
 - A lane releases a held endpoint itself after it claims the `RELEASE_HERE` reply of its close: a
@@ -99,7 +125,8 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
 another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
-ways.
+ways. Pipe ends and FIFO ends meet this (`tests/endpoint-relay-waits.test.ts`,
+`tests/endpoint-export.test.ts`, `tests/fifo-ends-across-processes.test.ts`).
 
 ## 4. An interruptible attach wait
 

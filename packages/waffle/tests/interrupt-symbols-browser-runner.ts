@@ -1,4 +1,3 @@
-import { resolve } from "node:path"
 import { sha256Hex } from "../interrupt/admitted-store.js"
 import {
   appendFixtureNameSection,
@@ -136,8 +135,6 @@ function closeStalledStreams(): void {
 
 await runIsolatedPages({
   label: "interrupt-symbols-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wsym-",
   port: 0,
   sources: {
     "/tests.js": "interrupt-symbols-browser.ts",

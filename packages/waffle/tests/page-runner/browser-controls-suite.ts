@@ -15,7 +15,6 @@ import { hostControl, hostControlModes } from "./host-drive-controls.js"
 import { consumerControl, consumerControlModes } from "./consumer-controls.js"
 import { storagePolicy } from "../../testing/page-runner/storage-policy.js"
 import { commandControl, commandControlModes, storagePageLabelControl } from "./command-controls.js"
-import { tmpdir } from "node:os"
 import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { join, resolve, isAbsolute } from "node:path"
 import { Collector } from "../../testing/page-runner/collector.js"
@@ -29,7 +28,13 @@ import {
 import { bounded } from "../../testing/page-runner/driver.js"
 import { storageWorker } from "../../testing/page-runner/storage-worker.js"
 import { withStorageCleanup } from "../../testing/storage-allocation.js"
-import { browserBundle, engines } from "../../testing/browser-runner-lifecycle.js"
+import { type engines, browserBundle } from "../../testing/browser-runner-lifecycle.js"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  defaultScratchRoot,
+  RUNNER_TMP_PREFIX,
+  scratchRootMaxBytes,
+} from "../../testing/browser-tmpdir.js"
 import { captureWebKitDiagnostics } from "../capture-webkit-diagnostics.js"
 function hangWorker(): void {
   globalThis.onmessage = () => {}
@@ -74,7 +79,7 @@ async function reporterControl(
   const workerTimeout = mode === "worker-timeout"
   const result = await runStorage((scratch) => new PlaywrightDriver(engine, scratch), {
     resultPath: join(root, `${mode}.json`),
-    scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
+    scratchRoot: defaultScratchRoot(RUNNER_TMP_PREFIX),
     filter: "IndexedDB diskfs commit survives",
     assets: {
       "/page.js": page,
@@ -142,7 +147,7 @@ async function storageControl(
     undefined,
     0,
   )
-  const scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prb-"))
+  const scratch = await mkdtemp(join(defaultScratchRoot(RUNNER_TMP_PREFIX), "prb-"))
   const driver = new PlaywrightDriver(engine, scratch)
   await withStorageCleanup(
     async () => {
@@ -212,7 +217,7 @@ async function malformedAllocationControl(
     undefined,
     0,
   )
-  const scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prb-"))
+  const scratch = await mkdtemp(join(defaultScratchRoot(RUNNER_TMP_PREFIX), "prb-"))
   const driver = new PlaywrightDriver(engine, scratch)
   const logical = `bun-wasm-opfs-test-${run}-foreign`
   const name = `foreign!!${btoa(JSON.stringify(logical)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")}`
@@ -316,7 +321,7 @@ function scheduleControls(tasks: readonly ControlTask[]): ControlTask[] {
       index,
       priority: slowControlPriority.get(task.control) ?? slowControlPriority.size,
     }))
-    .sort((left, right) => left.priority - right.priority || left.index - right.index)
+    .toSorted((left, right) => left.priority - right.priority || left.index - right.index)
     .map((entry) => entry.task)
 }
 
@@ -458,16 +463,22 @@ async function isShortExistingDir(path: string | undefined): Promise<boolean> {
   if (!path) return false
   try {
     const resolved = await realpath(path)
-    return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory()
+    return (
+      Buffer.byteLength(resolved, "utf8") <= BROWSER_TMPDIR_MAX_BYTES &&
+      (await stat(resolved)).isDirectory()
+    )
   } catch {
     return false
   }
 }
 
+const CONTROL_TMP_PREFIX = "wt-"
+const CONTROL_ROOT_MAX_BYTES = scratchRootMaxBytes(CONTROL_TMP_PREFIX)
+
 async function pinControlTmp(parent: string): Promise<() => Promise<void>> {
   const previousTmp = process.env.TMPDIR
   if (await isShortExistingDir(previousTmp)) return async () => {}
-  const owned = await mkdtemp(join(parent, "wt-"))
+  const owned = await mkdtemp(join(parent, CONTROL_TMP_PREFIX))
   const cleanup = async () => {
     if (previousTmp === undefined) delete process.env.TMPDIR
     else process.env.TMPDIR = previousTmp
@@ -475,7 +486,9 @@ async function pinControlTmp(parent: string): Promise<() => Promise<void>> {
   }
   if (!(await isShortExistingDir(owned))) {
     await cleanup()
-    throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR")
+    throw new Error(
+      `Control scratch ${owned} is over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${CONTROL_ROOT_MAX_BYTES} bytes`,
+    )
   }
   process.env.TMPDIR = owned
   return cleanup
@@ -515,7 +528,7 @@ async function main(controls: ControlRun): Promise<void> {
         (!selected || frameworkControlModes.some((mode) => `framework-${mode}`.includes(selected)))
       )
         await buildFrameworkBootstrap()
-      const scratchParent = process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
+      const scratchParent = defaultScratchRoot(CONTROL_TMP_PREFIX)
       releaseTmp = await pinControlTmp(scratchParent)
       root = await mkdtemp(join(scratchParent, "pr-results-"))
       await mkdir(root, { recursive: true })

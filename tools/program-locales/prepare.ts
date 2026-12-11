@@ -155,13 +155,16 @@ function inside(directory: string, path: string) {
   return offset !== "" && !offset.startsWith("..") && !offset.startsWith("/")
 }
 
+/** uutils packages vendored at the pinned revision; their catalogs are still checked by digest. */
+const vendoredPackages: ReadonlySet<string> = new Set(["uu_env", "uu_ls"])
+
 function pinned(entry: CargoPackage, version: string, owned: OwnedLocaleSource | undefined) {
   const identity = sourceIdentity(version)
   if (entry.source === identity.source) return true
   if (entry.source !== null) return false
   if (owned)
     return owned.revision === identity.revision && inside(owned.directory, entry.manifest_path)
-  return entry.name === "uu_env"
+  return vendoredPackages.has(entry.name)
 }
 
 function catalogInput(

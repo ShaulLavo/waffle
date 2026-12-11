@@ -2,6 +2,7 @@
   "files": [
     "dist/tar.wasm",
     "dist/tar-program.json",
+    "dist/tar-prepared.ts",
     "dist/tar.wasm.gz",
     "dist/tar.wasm.br",
     "dist/tar.sizes.json",

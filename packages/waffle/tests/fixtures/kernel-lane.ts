@@ -27,6 +27,10 @@ export interface KernelLaneOptions {
   readonly hostCallFd?: number
   /** Runs after each request the lane publishes, with its opcode. */
   readonly onRequest?: (opcode: number) => void
+  /** Runs once the lane claimed a reply's releases, before they run. */
+  readonly onReleasesClaimed?: () => void
+  /** Whether a signal is pending for the lane: a FIFO open parked in the kernel then ends EINTR. */
+  readonly interruptPending?: () => boolean
 }
 
 /**
@@ -38,7 +42,10 @@ export function createKernelLane(
   module: WebAssembly.Module,
   options: KernelLaneOptions = {},
 ): KernelLane {
-  const fs = new VfsRuntimeClient(connection.client, undefined, { onRequest: options.onRequest })
+  const fs = new VfsRuntimeClient(connection.client, undefined, {
+    onRequest: options.onRequest,
+    onReleasesClaimed: options.onReleasesClaimed,
+  })
   const memory = new WebAssembly.Memory({ initial: 4 })
   const wasi = new Wasi({
     args: [],
@@ -47,6 +54,7 @@ export function createKernelLane(
     preopens: options.sibling ? {} : { "/": "/" },
     ...(options.sibling ? { stdio: { 0: null, 1: null, 2: null } } : {}),
     ...(options.hostCallFd === undefined ? {} : { hostCallFd: options.hostCallFd }),
+    ...(options.interruptPending ? { interruptPending: options.interruptPending } : {}),
     namespaces: { env: { memory } },
     stdout() {},
     stderr() {},

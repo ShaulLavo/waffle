@@ -9,8 +9,9 @@ import { probeDocument } from "../../testing/page-runner/suite-host.js"
 import { Collector } from "../../testing/page-runner/collector.js"
 import { storageBudgets } from "../../testing/page-runner/protocol.js"
 import { withStorageCleanup } from "../../testing/storage-allocation.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 async function control(mode: FakeMode, filtered = true) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "pr-control-"))
+  const root = await mkdtemp(scratchTemplate("pr-control-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const driver = new FakeDriver(mode)
   let scratch = ""
   try {

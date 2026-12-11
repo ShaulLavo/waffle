@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
+import { copyBytesFrom } from "./bytes.js"
 import { OpenAccess } from "../core/open-access.js"
 import { SeekWhence } from "../core/seek-whence.js"
 import { absoluteLockRange, LockStyle, taskLessLockOwner, type VfsLockManager } from "./locks.js"
@@ -12,6 +13,7 @@ import {
   type CallerContext,
   type CommitReceipt,
   type ContentRoot,
+  type DescriptionAccess,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -52,6 +54,11 @@ export interface VfsOpenFile {
   readonly access: OpenOptions["access"]
   /** Whether the description names a directory (fixed for the inode's lifetime). */
   readonly directory: boolean
+  /**
+   * The description is a FIFO's retained inode, opened with `OpenOptions.fifo`: it moves no data,
+   * and the kernel's FIFO table owns it.
+   */
+  readonly fifo: boolean
   readonly append: boolean
   readonly syncOnWrite: boolean
   setAppend(value: boolean): void
@@ -139,7 +146,13 @@ export interface SharedOfdState {
   readonly mount: OfdMountView
   readonly inode: InodeId
   readonly access: OpenOptions["access"]
+  /**
+   * The access the driver's `openDescription` admitted, which its final close passes back to
+   * `closeDescription`. Undefined for a driver without the hook.
+   */
+  readonly description: DescriptionAccess | undefined
   readonly directory: boolean
+  readonly fifo: boolean
   append: boolean
   readonly syncOnWrite: boolean
   offset: bigint
@@ -148,6 +161,8 @@ export interface SharedOfdState {
   closingFinal: boolean
   finalReleaseDone: boolean
   cursorChain: Promise<void>
+  /** The copy of a generated file this description serves reads from; see `renderFile`. */
+  rendered: Promise<Uint8Array> | undefined
 }
 
 /** Per-inode write serializer so multi-frame writes/appends never interleave on the same inode. */
@@ -229,8 +244,30 @@ function runOnCursorQueue<T>(shared: SharedOfdState, fn: () => Promise<T>): Prom
 async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Promise<void> {
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return
   shared.finalReleaseDone = true
+  shared.rendered = undefined
+  if (shared.description)
+    closeDriverDescription(shared.mount.driver, shared.inode, shared.description)
   shared.mount.driver.releaseOpen(shared.inode)
   await host.releaseMountRef(shared.mount.id)
+}
+
+/**
+ * Start the driver's `closeDescription` without awaiting it, dropping any error it throws or
+ * rejects with. As Linux's `__fput` ignores `->release()`, the close and any operation still in
+ * flight keep their own results, and the VFS has no channel that reports driver errors.
+ */
+function closeDriverDescription(
+  driver: FilesystemDriver,
+  inode: InodeId,
+  access: DescriptionAccess,
+): void {
+  let closing: void | Promise<void>
+  try {
+    closing = driver.closeDescription?.(inode, access)
+  } catch {
+    return
+  }
+  if (closing instanceof Promise) closing.catch(() => undefined)
 }
 
 export function createOpenFileHandle(
@@ -271,6 +308,7 @@ export function createOpenFileHandle(
     inode: shared.inode,
     access: shared.access,
     directory: shared.directory,
+    fifo: shared.fifo,
     get append(): boolean {
       return shared.append
     },
@@ -392,13 +430,7 @@ export function createOpenFileHandle(
     seek: (offset, whence) =>
       withInFlight(() =>
         runOnCursorQueue(shared, async () => {
-          let next = offset
-          if (whence === SeekWhence.Current) {
-            next = shared.offset + offset
-          } else if (whence === SeekWhence.End) {
-            const { size } = await shared.mount.driver.getattr(caller, shared.inode)
-            next = size + offset
-          }
+          const next = await seekTarget(shared, caller, offset, whence)
           if (next < 0n) throw new VfsErrnoError(Errno.EINVAL, "Seek before start of file")
           if (next > MAX_I64) throw new VfsErrnoError(Errno.EOVERFLOW, "Seek offset overflows")
           shared.offset = next
@@ -559,7 +591,58 @@ async function readFromOfd(
   into: Uint8Array,
   offset: bigint,
 ): Promise<number> {
-  return shared.mount.driver.readRange(caller, shared.inode, offset, into)
+  const rendered = renderFor(shared, caller, offset)
+  if (!rendered) return shared.mount.driver.readRange(caller, shared.inode, offset, into)
+  return copyBytesFrom(await rendered, offset, into)
+}
+
+/**
+ * Where a seek lands. A sequence file has no end to seek from, so `SEEK_END` fails `EINVAL`, as
+ * Linux's `seq_lseek` refuses it.
+ */
+async function seekTarget(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  offset: bigint,
+  whence: Parameters<VfsOpenFile["seek"]>[1],
+): Promise<bigint> {
+  if (whence === SeekWhence.Current) return shared.offset + offset
+  if (whence !== SeekWhence.End) return offset
+  if (shared.mount.driver.isSequenceFile?.(shared.inode))
+    throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
+  const { size } = await shared.mount.driver.getattr(caller, shared.inode)
+  return size + offset
+}
+
+/** The render a read at `offset` serves, or undefined when the driver generates no files. */
+function renderFor(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  offset: bigint,
+): Promise<Uint8Array> | undefined {
+  const driver = shared.mount.driver
+  const renderFile = driver.renderFile
+  if (!renderFile) return undefined
+  return renderedCopy(shared, offset, () => renderFile.call(driver, caller, shared.inode))
+}
+
+/**
+ * The generated file `shared` reads from: rendered afresh for a read at offset 0 or when the
+ * description holds no copy, as Linux's `seq_read_iter` restarts at position 0. A failed render
+ * keeps nothing, so the next read renders again.
+ */
+function renderedCopy(
+  shared: SharedOfdState,
+  offset: bigint,
+  render: () => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  if (offset !== 0n && shared.rendered) return shared.rendered
+  const rendered = render()
+  shared.rendered = rendered
+  rendered.catch(() => {
+    if (shared.rendered === rendered) shared.rendered = undefined
+  })
+  return rendered
 }
 
 async function tryCaptureOfdRevision(
@@ -631,6 +714,7 @@ async function streamFromOfdLoop(
 ): Promise<number> {
   const available = computeAvailableBytes(rev, startOffset, maxBytes)
   if (available === 0) return 0
+  const readChunk = await framedChunkReader(shared, caller, rev, startOffset)
   const scratch = new Uint8Array(Math.min(chunkSize, available))
   let totalSent = 0
   let curOffset = startOffset
@@ -641,9 +725,7 @@ async function streamFromOfdLoop(
     }
     const want = Math.min(available - totalSent, scratch.byteLength)
     const slice = scratch.subarray(0, want)
-    const n = rev
-      ? await readFromRevision(shared.mount.driver, rev, slice, curOffset)
-      : await shared.mount.driver.readRange(caller, shared.inode, curOffset, slice)
+    const n = await readChunk(slice, curOffset)
     if (n === 0) break
     const isFinal = totalSent + n >= available || n < want
     const keepGoing = await onChunk(slice.subarray(0, n), isFinal)
@@ -654,6 +736,25 @@ async function streamFromOfdLoop(
     if (isFinal) break
   }
   return totalSent
+}
+
+/**
+ * How one framed read fills its chunks. It is chosen once, so every chunk comes from the same
+ * revision or the same render, even if a concurrent `pread` at 0 renders the file again.
+ */
+async function framedChunkReader(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  rev: ContentRoot | undefined,
+  startOffset: bigint,
+): Promise<(into: Uint8Array, offset: bigint) => Promise<number> | number> {
+  if (rev) return (into, offset) => readFromRevision(shared.mount.driver, rev, into, offset)
+  const rendered = renderFor(shared, caller, startOffset)
+  if (!rendered) {
+    return (into, offset) => shared.mount.driver.readRange(caller, shared.inode, offset, into)
+  }
+  const bytes = await rendered
+  return (into, offset) => copyBytesFrom(bytes, offset, into)
 }
 
 async function streamWriteToOfd(

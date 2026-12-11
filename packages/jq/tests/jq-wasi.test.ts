@@ -5,7 +5,6 @@ import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { spyOn, test } from "bun:test"
 import { createRuntime } from "@waffle-os/runtime"
-import { basePackages } from "../../base/src/index.ts"
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
@@ -262,7 +261,6 @@ async function proveJq(session: FamilyAcceptanceSession) {
 }
 
 test("optional jq catalog loads lazily and runs through the prepared runtime", async () => {
-  assert.ok(basePackages.every((pkg) => pkg.name !== jq.name))
   assert.equal(jq.pick("jq").programs.length, 1)
   assert.throws(() => jq.pick("not-jq"), /Unknown program/)
   const definition = jq.programs[0]
@@ -315,7 +313,6 @@ test("optional jq catalog loads lazily and runs through the prepared runtime", a
 
 function scratchRoot(): string {
   if (process.env.JQ_SCRATCH_ROOT) return process.env.JQ_SCRATCH_ROOT
-  if (existsSync("/work/tmp")) return "/work/tmp"
   return tmpdir()
 }
 

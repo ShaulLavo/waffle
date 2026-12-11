@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShaulLavo/waffle/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/ShaulLavo/waffle/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/waffle-computer/kernel/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/waffle-computer/kernel/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://www.npmjs.com/package/@waffle-os/runtime"><img alt="npm version" src="https://img.shields.io/npm/v/@waffle-os/runtime"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
@@ -22,7 +22,7 @@ Waffle is a browser kernel written directly for WebAssembly programs. A page cre
 
 Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: a WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
 
-Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.waffleos.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
+Shells ([Bash Web](https://github.com/waffle-computer/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.waffleos.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/waffle-overview.dark.svg">
@@ -170,7 +170,7 @@ Exact SPDX closures for each package live in its `sources.lock.json` under `pack
 
 Built on top of Waffle in separate repositories:
 
-- **[Bash Web](https://github.com/ShaulLavo/bash-web):** Interactive POSIX/Bash shell with pipelines, job control, and terminal integration.
+- **[Bash Web](https://github.com/waffle-computer/bash-web):** Interactive POSIX/Bash shell with pipelines, job control, and terminal integration.
 - **[Bun in the browser](https://bun.waffleos.dev/):** Browser build of Bun running TypeScript, tests, and dev servers as Waffle processes.
 - **[Sprockt](https://sprockt.dev/):** Browser IDE combining Waffle storage, Bash Web, Git, dev servers, and live previews.
 

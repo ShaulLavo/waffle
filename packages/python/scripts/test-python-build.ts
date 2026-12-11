@@ -1,5 +1,8 @@
 import { validateProgramDerivation } from "../../../tools/program-derivation.ts"
-import type { WasiGuestVerification } from "../../../tools/program-build-tools.ts"
+import {
+  stagedProgramFiles,
+  type WasiGuestVerification,
+} from "../../../tools/program-build-tools.ts"
 import {
   createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
@@ -28,6 +31,7 @@ import {
   pythonAuditScript,
   pythonGuestVerification,
   pythonHostRunnerTemplate,
+  pythonStagingOptions,
   pythonStartupRouteId,
   repositoryRoot,
   withPythonWorkspace,
@@ -38,6 +42,7 @@ import {
 import { pythonSource, regularFiles, sha256, verifyPythonSource } from "./python-source.ts"
 import { auditWaffleSource } from "./waffle-source.ts"
 import { cappedWasiFixture } from "./wasi-artifact-fixture.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 function wasmInteger(value: number): number[] {
   const bytes: number[] = []
@@ -404,11 +409,11 @@ test("a validated artifact stages without building and rejects legacy or altered
   put("artifact/python-build.json", JSON.stringify(receipt))
   const staged = resolve(directory, "staged")
   stagePythonArtifact(output, staged, sdk)
+  // The producer's files, what staging publishes for the interpreter, and the libc notices.
+  const published = stagedProgramFiles("python", pythonStagingOptions)
   assert.deepEqual(
     regularFiles(staged),
-    regularFiles(output)
-      .concat(["python-program.json", "python.wasm.gz", "python.wasm.br", "wasi-libc.NOTICES.txt"])
-      .sort(),
+    Array.from(new Set(regularFiles(output).concat(published, ["wasi-libc.NOTICES.txt"]))).sort(),
   )
   const finalBytes = readFileSync(resolve(staged, "python.wasm"))
   assert.ok(WebAssembly.validate(finalBytes))
@@ -425,6 +430,8 @@ test("a validated artifact stages without building and rejects legacy or altered
     JSON.parse(readFileSync(resolve(staged, "python-program.json"), "utf8")),
     finalBytes,
     readFileSync(resolve(output, "python-build.json")),
+    undefined,
+    wafflifyPreparation,
   )
   for (const path of regularFiles(output).filter((name) => name !== "python.wasm"))
     assert.deepEqual(readFileSync(resolve(staged, path)), readFileSync(resolve(output, path)), path)

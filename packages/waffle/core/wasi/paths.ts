@@ -1,4 +1,4 @@
-import { ELOOP, ENXIO } from "../control/errno.js"
+import { EINTR, ELOOP, ENXIO } from "../control/errno.js"
 import {
   finalLinkErrno,
   type OpenIntent,
@@ -17,6 +17,7 @@ import {
   type DescriptorPath,
 } from "../fd-reopen.js"
 import {
+  FilesystemError,
   permissionsFor,
   TtyDeviceKind,
   type CooperativePath,
@@ -26,6 +27,8 @@ import {
   type TtyDeviceIdentity,
   type WasiGrantRequest,
 } from "../filesystem.js"
+import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js"
+import { isInterruptPending, wasiWaitControl } from "./poll-locks.js"
 import { capturedCooperativePath, resolvePath } from "../embedder-paths.js"
 import { pathByteLength, writePathBytes } from "../path-bytes.js"
 import {
@@ -74,6 +77,7 @@ import {
   type WasiState,
 } from "./constants.js"
 import { NodeKinds } from "../node-kinds.js"
+import { CooperativeOpenRecord, PathPermissionsRecord } from "./layout.js"
 import { OpenAccess } from "../open-access.js"
 import { SyntheticKind, SyntheticName } from "../synthetic-names.js"
 import {
@@ -454,7 +458,7 @@ export function pathPermissions(
   ptr >>>= 0
   len >>>= 0
   out >>>= 0
-  if (ptr + len > bytes.length || out + 16 > bytes.length) return 21
+  if (ptr + len > bytes.length || out + PathPermissionsRecord.Bytes > bytes.length) return 21
   const path = guestPathname(bytes, ptr, len)
   if (!path) return EINVAL
   const follow = followsFinal(lookupFlags(flags), path)
@@ -485,9 +489,9 @@ function permissionsIn(
   if (!result) return ENOTSUP
   const view = state.memory.view()
   view.setUint32(out, result.mode, true)
-  view.setUint32(out + 4, result.modeSupported, true)
-  view.setUint32(out + 8, result.access, true)
-  view.setUint32(out + 12, result.accessSupported, true)
+  view.setUint32(out + PathPermissionsRecord.ModeSupported, result.modeSupported, true)
+  view.setUint32(out + PathPermissionsRecord.Access, result.access, true)
+  view.setUint32(out + PathPermissionsRecord.AccessSupported, result.accessSupported, true)
   return SUCCESS
 }
 
@@ -605,13 +609,17 @@ export function pathOpen(
   const invalidFlags = descriptorFlagError(fdflags)
   if (invalidFlags) return invalidFlags
   fdOut >>>= 0
-  if (expectedAlias !== undefined && fdOut + 8 > state.memory.bytes().length) return EFAULT
+  if (
+    expectedAlias !== undefined &&
+    fdOut + CooperativeOpenRecord.Bytes > state.memory.bytes().length
+  )
+    return EFAULT
   const name = wasiReadPathname(state, ptr, len)
   const exclusive = (baseOflags & O_CREAT && baseOflags & O_EXCL) !== 0
   const follow = !exclusive && followsFinal(lookupFlags(dirflags), name)
   if (expectedAlias !== undefined) {
     if (fd >>> 0 === WASI_AT_FDCWD || dir !== state.descriptors.rootPreopen()) return ENOTCAPABLE
-    return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () =>
+    const cooperative = () =>
       openCooperativePath(
         state,
         handle,
@@ -624,14 +632,16 @@ export function pathOpen(
         fdOut,
         expectedAlias,
         noctty,
-      ),
+      )
+    return restartableOpen(state, () =>
+      state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, cooperative),
     )
   }
   let finalLink: "exclusive-create" | "follow" | "nofollow" = "nofollow"
   if (exclusive) finalLink = "exclusive-create"
   else if (follow) finalLink = "follow"
   const authority = dir.resource.kind === NodeKinds.DIRECTORY ? dir.resource.handle : undefined
-  return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () => {
+  const named = () => {
     if (slashedCreate(baseOflags, name))
       return slashedCreateOpen(state, dir, handle, name, baseOflags)
     const alias = resolveDescriptorPath(
@@ -658,6 +668,18 @@ export function pathOpen(
       noctty,
       write,
     )
+  }
+  return restartableOpen(state, () => state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, named))
+}
+
+/**
+ * Run a whole open, its lookup included, as Linux restarts `open`: a FIFO open a handled signal
+ * interrupted runs again from the lookup when every handler is `SA_RESTART`, and otherwise fails
+ * `EINTR`. The interrupted attempt gave its inode handle to the kernel, which closed it.
+ */
+function restartableOpen(state: WasiState, open: () => number): number {
+  return runInterruptibleImport(state.opts.signalDispatcher, open, () => EINTR, {
+    postEffect: false,
   })
 }
 
@@ -688,7 +710,7 @@ function openCooperativePath(
       if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE
       // The descriptor name is a symbolic link on Linux; see openVirtualAlias.
       if (!follow) return unfollowedLinkError(oflags)
-      state.memory.view().setUint32(out + 4, result.logical, true)
+      state.memory.view().setUint32(out + CooperativeOpenRecord.Value, result.logical, true)
       state.memory.view().setUint32(out, 1, true)
       return SUCCESS
     }
@@ -710,7 +732,7 @@ function openCooperativePath(
       oflags,
       { base: rightsBase, inheriting: rightsInheriting, authority: handle },
       fdflags,
-      out + 4,
+      out + CooperativeOpenRecord.Value,
       resolved,
       undefined,
       noctty,
@@ -854,20 +876,45 @@ function openResolvedPath(
   if (oflags & O_CREAT && (stat === undefined || stat.kind === NodeKinds.FILE)) {
     return openCreatedFile(state, path, oflags, grant, fdflags, follow, mode, fdOut)
   }
-  return wasiWriteResult(
-    state,
-    openInode(
+  return wasiWriteResult(state, openExisting(state, node!, stat!, oflags, fdflags, grant), fdOut)
+}
+
+/**
+ * Open the inode a lookup found. A FIFO's open parks in the kernel until a partner arrives, as
+ * Linux's `fifo_open` sleeps, and a job stop parks it until the process continues. A handled
+ * signal interrupts it: `RestartError` sends the whole open back to `restartableOpen`.
+ */
+function openExisting(
+  state: WasiState,
+  node: FileHandle,
+  stat: FileStat,
+  oflags: number,
+  fdflags: number,
+  grant: WasiGrantRequest,
+): number {
+  const kind = stat.kind === NodeKinds.DIRECTORY ? "directory" : "file"
+  const fifoWait = stat.kind === NodeKinds.FIFO ? wasiWaitControl(state.opts) : undefined
+  try {
+    return openInode(
       state.descriptors,
       state.opts.fs,
-      node!,
-      stat!.kind === NodeKinds.DIRECTORY ? "directory" : "file",
+      node,
+      kind,
       oflags,
       fdflags,
       grant,
       stat,
-    ),
-    fdOut,
-  )
+      fifoWait,
+    )
+  } catch (error) {
+    if (fifoWait && interruptedOpen(state, error)) throw new RestartError(RestartClass.SYS)
+    throw error
+  }
+}
+
+/** Whether a FIFO open failed `EINTR` because a signal is pending for the guest. */
+function interruptedOpen(state: WasiState, error: unknown): boolean {
+  return error instanceof FilesystemError && error.errno === EINTR && isInterruptPending(state.opts)
 }
 
 /** Whether an open is `O_CREAT` of a name ending in '/'. */
@@ -1013,7 +1060,15 @@ function openCreatedFile(
 ): number {
   const result = createFile(state, path, oflags, grant, fdflags, follow, mode)
   if (typeof result !== "number") return result.error
-  const createdStat = state.opts.fs.stat(result)
+  let createdStat: FileStat
+  try {
+    createdStat = state.opts.fs.stat(result)
+  } catch (error) {
+    // The kernel can refuse this stat after the create, when another thread replaced the
+    // directory descriptor: release the created file, or its slot stays open under no descriptor.
+    state.opts.fs.release(result)
+    throw error
+  }
   if (createdStat.kind === NodeKinds.DIRECTORY) {
     state.opts.fs.release(result)
     return EISDIR

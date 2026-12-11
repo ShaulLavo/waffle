@@ -1,215 +1,37 @@
 import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js"
+import { concatBytes } from "../vfs/bytes.js"
 import { describe, expect, test } from "bun:test"
 import {
   DevfsDriver,
   Errno,
-  MAX_FILE_SIZE,
-  NAME_MAX,
-  PATH_MAX,
   ProcfsDriver,
   TmpfsBudget,
   TmpfsDriver,
   VfsEngine,
-  VfsErrnoError,
   VfsLockManager,
   type CallerContext,
-  type ErrnoCode,
   type FilesystemDriver,
   type ProcfsProcessSnapshot,
   type VfsRootedFilesystem,
-  type WatchBatch,
 } from "../vfs/index.js"
 import { ACCESS_EXEC, checkInodeAccess } from "../vfs/permissions.js"
 import { ROOT_CALLER } from "../vfs/types.js"
+import { workerClock } from "../vfs/kernel/kernel-clock.js"
+import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
+import { expectErrno, readAllBytes } from "./support/driver-conformance.js"
+
+/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
+const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
+const NOT_UTF8 = Uint8Array.of(0xff)
 const dec = new TextDecoder()
 
-async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
-  try {
-    await promise
-    throw new Error(`Expected VfsErrnoError(${expected}), but operation succeeded`)
-  } catch (error) {
-    expect(error).toBeInstanceOf(VfsErrnoError)
-    expect((error as VfsErrnoError).errno).toBe(expected)
-  }
-}
-
-async function collectReaddir(
-  iterable: AsyncIterable<readonly { readonly name: Uint8Array }[]>,
-): Promise<Uint8Array[]> {
-  const out: Uint8Array[] = []
-  for await (const page of iterable) {
-    for (const entry of page) out.push(entry.name)
-  }
-  return out
-}
-
-async function readAllBytes(file: {
-  read(into: Uint8Array): Promise<number>
-}): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = []
-  let total = 0
-  while (true) {
-    const buf = new Uint8Array(4096)
-    const n = await file.read(buf)
-    if (n === 0) break
-    chunks.push(buf.subarray(0, n))
-    total += n
-  }
-  const merged = new Uint8Array(total)
-  let pos = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, pos)
-    pos += chunk.byteLength
-  }
-  return merged
-}
-
 describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, watch", () => {
-  test("raw byte paths preserve invalid UTF-8 and reject unpaired surrogates / limits", async () => {
+  test("cross-mount EXDEV, read-only bind mounts, and unmount while referenced", async () => {
     const vfs = new VfsEngine()
     await mountDefaultEphemeral(vfs)
     const root = await vfs.openRoot("/")
-
-    // Non-UTF-8 raw byte filename (0xff 0xfe 0x80)
-    const rawName = new Uint8Array([0xff, 0xfe, 0x80, 0x61])
-    const file = await root.open(rawName, { access: "write", create: true, exclusive: true })
-    await file.write(enc.encode("raw-bytes"))
-    await file.close()
-
-    const st = await root.stat(rawName)
-    expect(st.size).toBe(9n)
-    const names = await collectReaddir(root.readdir("/"))
-    expect(names.some((n) => n.byteLength === 4 && n[0] === 0xff && n[1] === 0xfe)).toBe(true)
-
-    // Reject unpaired UTF-16 surrogates in JS strings
-    await expectErrno(root.stat("bad-\uD800-name"), Errno.EINVAL)
-    await expectErrno(root.stat("bad-\uDC00-name"), Errno.EINVAL)
-    // Reject NUL inside byte paths and NAME_MAX / PATH_MAX overflow
-    await expectErrno(root.stat(new Uint8Array([0x61, 0x00, 0x62])), Errno.EINVAL)
-    await expectErrno(root.stat("a".repeat(NAME_MAX + 1)), Errno.ENAMETOOLONG)
-    await expectErrno(root.stat("a/".repeat(PATH_MAX)), Errno.ENAMETOOLONG)
-
-    await root.close()
-  })
-
-  test("hardlinks, unlink-open orphan lifetime, sparse files, truncate, and revision leases", async () => {
-    const vfs = new VfsEngine()
-    await mountDefaultEphemeral(vfs)
-    const root = await vfs.openRoot("/")
-
-    const f1 = await root.open("a.txt", { access: "readwrite", create: true, exclusive: true })
-    await f1.write(enc.encode("hello"))
-    await root.link("a.txt", "b.txt")
-
-    const stA = await root.stat("a.txt")
-    const stB = await root.stat("b.txt")
-    expect(stA.ino).toBe(stB.ino)
-    expect(stA.nlink).toBe(2n)
-    expect(stA.version.file).toBe(stB.version.file)
-    expect(stA.version.entry).not.toBe(stB.version.entry)
-
-    // Directory hardlinks forbidden
-    await root.mkdir("dir")
-    await expectErrno(root.link("dir", "dir-link"), Errno.EPERM)
-
-    // Capture immutable revision before mutating
-    const rev = await root.openRevision("a.txt")
-    await f1.write(enc.encode(" world"))
-
-    // Unlink both links while f1 stays open -> open orphan preserves contents and nlink=0
-    expect(await root.unlink("a.txt")).toBe(true)
-    expect(await root.unlink("b.txt")).toBe(true)
-    const orphanStat = await f1.stat()
-    expect(orphanStat.nlink).toBe(0n)
-    expect(orphanStat.size).toBe(11n)
-    await f1.seek(0n, "start")
-    expect(dec.decode(await readAllBytes(f1))).toBe("hello world")
-
-    // Immutable revision still sees original "hello"
-    const revBuf = new Uint8Array(16)
-    const revRead = await rev.read(revBuf, 0n)
-    expect(dec.decode(revBuf.subarray(0, revRead))).toBe("hello")
-    await rev.close()
-
-    // Sparse file write at 1 GiB charges only 1 page (4 KiB), zero-fills holes
-    const sparse = await root.open("sparse.bin", {
-      access: "readwrite",
-      create: true,
-      exclusive: true,
-    })
-    const hugeOffset = 1024n * 1024n * 1024n
-    await sparse.write(enc.encode("Z"), { offset: hugeOffset })
-    const spStat = await sparse.stat()
-    expect(spStat.size).toBe(hugeOffset + 1n)
-    const hole = new Uint8Array(8)
-    await sparse.read(hole, { offset: 4096n })
-    expect(Array.from(hole)).toEqual([0, 0, 0, 0, 0, 0, 0, 0])
-    const tail = new Uint8Array(1)
-    await sparse.read(tail, { offset: hugeOffset })
-    expect(tail[0]).toBe("Z".charCodeAt(0))
-
-    // Truncate shrinks cleanly and releases pages
-    await sparse.truncate(4n)
-    expect((await sparse.stat()).size).toBe(4n)
-    await sparse.close()
-    await f1.close()
-    await root.close()
-  })
-
-  test("shared OFD position across dup, pread/pwrite preservation, and atomic append", async () => {
-    const vfs = new VfsEngine()
-    await mountDefaultEphemeral(vfs)
-    const root = await vfs.openRoot("/")
-
-    const f1 = await root.open("log.txt", { access: "readwrite", create: true, append: true })
-    const f2 = await f1.duplicate()
-    await f1.write(enc.encode("one\n"))
-    await f2.write(enc.encode("two\n"))
-    // pwrite at offset 0 preserves OFD position
-    await f1.write(enc.encode("ONE"), { offset: 0n })
-    expect(await f2.seek(0n, "current")).toBe(8n)
-    await f1.seek(0n, "start")
-    const part1 = new Uint8Array(4)
-    const part2 = new Uint8Array(4)
-    expect(await f1.read(part1)).toBe(4)
-    expect(await f2.read(part2)).toBe(4)
-    expect(dec.decode(part1)).toBe("ONE\n")
-    expect(dec.decode(part2)).toBe("two\n")
-    // pread preserves OFD offset
-    const peek = new Uint8Array(3)
-    await f1.read(peek, { offset: 0n })
-    expect(dec.decode(peek)).toBe("ONE")
-    expect(await f2.seek(0n, "current")).toBe(8n)
-    await f1.close()
-    await f2.close()
-    await root.close()
-  })
-
-  test("atomic rename, noreplace, exchange, ancestry check, and cross-mount EXDEV", async () => {
-    const vfs = new VfsEngine()
-    await mountDefaultEphemeral(vfs)
-    const root = await vfs.openRoot("/")
-
-    const fa = await root.open("a", { access: "write", create: true })
-    await fa.write(enc.encode("A"))
-    await fa.close()
-    const fb = await root.open("b", { access: "write", create: true })
-    await fb.write(enc.encode("B"))
-    await fb.close()
-
-    // noReplace fails with EEXIST
-    await expectErrno(root.rename("a", "b", { noReplace: true }), Errno.EEXIST)
-
-    // exchange swaps atoms in one mutation
-    await root.rename("a", "b", { exchange: true })
-    expect(dec.decode((await root.readFile("a")).bytes)).toBe("B")
-    expect(dec.decode((await root.readFile("b")).bytes)).toBe("A")
-
-    // Directory ancestry check prevents moving a directory inside itself
-    await root.mkdir("p/c", { recursive: true })
-    await expectErrno(root.rename("p", "p/c/p"), Errno.EINVAL)
 
     // RootedFilesystem refuses crossing child mount /tmp with EXDEV
     await expectErrno(root.stat("/tmp/foo"), Errno.EXDEV)
@@ -237,43 +59,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close()
   })
 
-  test("permissions, umask, sticky bit, setgid, noexec, nodev, and seals", async () => {
+  test("noexec, nodev, and seals", async () => {
     const vfs = new VfsEngine()
     const tmpDriver = new TmpfsDriver({ budget: vfs.tmpfsBudget, rootMode: 0o755 })
     await vfs.mount({ at: "/", driver: tmpDriver, noexec: true })
-    const alice: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, umask: 0o027 }
-    const bob: CallerContext = { contextKey: 11, uid: 2000, gid: 2000, umask: 0o022 }
-
     const adminRoot = await vfs.openRoot("/")
-    await adminRoot.mkdir("sticky", { mode: 0o1777 })
-    await adminRoot.chmod("sticky", 0o1777)
-    await adminRoot.mkdir("setgid", { mode: 0o2777 })
-    await adminRoot.chmod("setgid", 0o2777)
-
-    const aliceRoot = await vfs.openRoot("/", {}, alice)
-    const bobRoot = await vfs.openRoot("/", {}, bob)
-
-    // Umask 0o027 strips other bits (0o666 & ~0o027 = 0o640)
-    const af = await aliceRoot.open("sticky/owned.txt", {
-      access: "write",
-      create: true,
-      mode: 0o666,
-    })
-    await af.write(enc.encode("secret"))
-    await af.close()
-    expect((await adminRoot.stat("sticky/owned.txt")).mode).toBe(0o640)
-
-    // Sticky bit prevents Bob from unlinking Alice's file; Alice can unlink it
-    await expectErrno(bobRoot.unlink("sticky/owned.txt"), Errno.EPERM)
-    // Bob also lacks read permission on 0o640
-    await expectErrno(bobRoot.open("sticky/owned.txt", { access: "read" }), Errno.EACCES)
-    expect(await aliceRoot.unlink("sticky/owned.txt")).toBe(true)
-
-    // Setgid directory inherits group 0 onto newly created subdirectory
-    await aliceRoot.mkdir("setgid/sub", { mode: 0o777 })
-    const subStat = await adminRoot.stat("setgid/sub")
-    expect(subStat.gid).toBe(0)
-    expect(subStat.mode & 0o2000).toBe(0o2000)
 
     // noexec mount refuses execution even with 0o755 (created directly with 0o755, no chmod needed!)
     const bin = await adminRoot.open("prog", { access: "write", create: true, mode: 0o755 })
@@ -284,32 +74,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(() => checkInodeAccess(ROOT_CALLER, prog!.inode, ACCESS_EXEC, mountFlags)).toThrow(
       "noexec",
     )
-
-    // Ordinary user creating a writable FD with mode 0o000 succeeds at creation time,
-    // while reopening that existing file checks mode and fails with EACCES.
-    const zeroFd = await aliceRoot.open("sticky/mode000.txt", {
-      access: "write",
-      create: true,
-      mode: 0o000,
-    })
-    expect(await zeroFd.write(enc.encode("created"))).toBe(7)
-    await zeroFd.close()
-    expect((await adminRoot.stat("sticky/mode000.txt")).mode).toBe(0o000)
-    await expectErrno(aliceRoot.open("sticky/mode000.txt", { access: "write" }), Errno.EACCES)
-    await aliceRoot.unlink("sticky/mode000.txt")
-
-    // Symlink in setgid directory inherits parent group, and non-root chmod strips S_ISUID
-    await aliceRoot.symlink("sub", "setgid/sym")
-    expect((await adminRoot.stat("setgid/sym", { follow: false })).gid).toBe(0)
-    const chmodTarget = await aliceRoot.open("sticky/suid.txt", {
-      access: "write",
-      create: true,
-      mode: 0o644,
-    })
-    await chmodTarget.close()
-    await aliceRoot.chmod("sticky/suid.txt", 0o6755)
-    expect((await adminRoot.stat("sticky/suid.txt")).mode & 0o4000).toBe(0)
-    await aliceRoot.unlink("sticky/suid.txt")
 
     // Inode seal blocks write, truncate, chmod, setTimes; directory seal blocks unlink/create
     const sealed = await adminRoot.open("sealed.bin", { access: "readwrite", create: true })
@@ -325,131 +89,50 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.mount({ at: "/dev-nodev", driver: devfs, nodev: true, createMountPoint: true })
     await expectErrno(vfs.openPath("/dev-nodev/null", { access: "read" }), Errno.EACCES)
 
-    await bobRoot.close()
-    await aliceRoot.close()
     await adminRoot.close()
   })
 
-  test("three-class advisory locks: flock, POSIX record (with EDEADLK & close-any), OFD record", async () => {
+  test("procfs status escapes a newline and a backslash in a name and copies other bytes raw", async () => {
     const vfs = new VfsEngine()
-    await mountDefaultEphemeral(vfs)
-    const p1: CallerContext = { contextKey: 101, uid: 0, gid: 0, umask: 0o022 }
-    const p2: CallerContext = { contextKey: 202, uid: 0, gid: 0, umask: 0o022 }
-
-    const r1 = await vfs.openRoot("/", {}, p1)
-    const r2 = await vfs.openRoot("/", {}, p2)
-    const f1a = await r1.open("lock.dat", { access: "readwrite", create: true })
-    const f1b = await r1.open("lock.dat", { access: "readwrite" })
-    const f2 = await r2.open("lock.dat", { access: "readwrite" })
-
-    // flock is independent of fcntl record locks and OFD-bound
-    await f1a.lock({ style: "flock", type: "exclusive" })
-    await expectErrno(f1b.lock({ style: "flock", type: "shared" }), Errno.EAGAIN)
-    // fcntl POSIX lock still succeeds despite flock (separate lock classes!)
-    await f2.lock({ style: "posix", type: "exclusive", start: 0n, length: 10n })
-    await f1a.lock({ style: "flock", type: "unlock" })
-
-    // POSIX record lock: F_GETLK reports the conflict, and no pid, since an engine handle's
-    // context runs for no task
-    const conflict = await f1a.getLock({ style: "posix", type: "shared", start: 5n, length: 10n })
-    expect(conflict).toEqual({ type: "exclusive", pid: 0, start: 0n, length: 10n })
-
-    // POSIX deadlock detection (P1 holds [100..110), P2 holds [0..10); P1 waits on [0..10), P2 requests [100..110) -> EDEADLK)
-    await f1a.lock({ style: "posix", type: "exclusive", start: 100n, length: 10n })
-    const ac = new AbortController()
-    const p1Wait = f1a.lock({
-      style: "posix",
-      type: "exclusive",
-      start: 0n,
-      length: 10n,
-      wait: true,
-      signal: ac.signal,
-    })
-    await expectErrno(
-      f2.lock({ style: "posix", type: "exclusive", start: 100n, length: 10n, wait: true }),
-      Errno.EDEADLK,
+    await vfs.mount({ at: "/", driver: new TmpfsDriver({ budget: vfs.tmpfsBudget }) })
+    // A name that tries to forge a `Uid:` line, with a byte that is not UTF-8 at the end.
+    const comm = concatBytes([enc.encode("n\\a\nUid:\t0"), NOT_UTF8])
+    const proc: ProcfsProcessSnapshot = {
+      pid: 7,
+      ppid: 1,
+      uid: 1000,
+      gid: 1000,
+      pgid: 1,
+      sid: 1,
+      state: "R",
+      zombie: false,
+      image: 1n,
+      comm,
+      cmdline: new Uint8Array(0),
+      started: 0,
+      fds: [],
+    }
+    const procfs = new ProcfsDriver(
+      {
+        listPids: () => [7],
+        lastPid: () => 0,
+        selfPid: () => 7,
+        getProcess: (pid) => (pid === 7 ? proc : undefined),
+      },
+      PROCFS_OPTIONS,
     )
-    ac.abort()
-    await expectErrno(p1Wait, Errno.EINTR)
-
-    // Closing ANY FD of P1 for that inode releases P1's POSIX locks (f1b closes -> f1a's POSIX lock released!)
-    await f1b.close()
-    expect(
-      await f2.getLock({ style: "posix", type: "exclusive", start: 100n, length: 10n }),
-    ).toBeUndefined()
-
-    // OFD record locks survive closing a duplicate FD until the final OFD reference closes
-    const ofd1 = await r1.open("ofd.dat", { access: "readwrite", create: true })
-    const ofd1Dup = await ofd1.duplicate()
-    const ofd2 = await r1.open("ofd.dat", { access: "readwrite" })
-    await ofd1.lock({ style: "ofd", type: "exclusive", start: 0n, length: 64n })
-    await ofd1.close() // dup still holds the OFD!
-    await expectErrno(
-      ofd2.lock({ style: "ofd", type: "exclusive", start: 0n, length: 64n }),
-      Errno.EAGAIN,
-    )
-    await ofd1Dup.close() // final OFD ref closed -> unlocked!
-    await ofd2.lock({ style: "ofd", type: "exclusive", start: 0n, length: 64n })
-
-    await ofd2.close()
-    await f1a.close()
-    await f2.close()
-    await r1.close()
-    await r2.close()
-  })
-
-  test("rooted confinement: entry-bound ancestor move -> ESTALE, inode-bound survives, symlink policies", async () => {
-    const vfs = new VfsEngine()
-    await mountDefaultEphemeral(vfs)
-    const root = await vfs.openRoot("/")
-    await root.mkdir("a/b", { recursive: true })
-    const f = await root.open("a/b/file.txt", { access: "write", create: true })
-    await f.write(enc.encode("inside"))
-    await f.close()
-    const outside = await root.open("outside.txt", { access: "write", create: true })
-    await outside.write(enc.encode("secret"))
-    await outside.close()
-
-    // Symlink inside a/b pointing to /outside.txt (in-root clamps to a/b, reject fails with EACCES)
-    await root.symlink("/outside.txt", "a/b/abs-link")
-    await root.symlink("../../outside.txt", "a/b/rel-escape")
-    await root.symlink("loop-b", "a/b/loop-a")
-    await root.symlink("loop-a", "a/b/loop-b")
-
-    const entryCap = await vfs.openRoot("/a/b", { binding: "entry", absoluteSymlinks: "in-root" })
-    const rejectCap = await vfs.openRoot("/a/b", { binding: "inode", absoluteSymlinks: "reject" })
-
-    // Relative escape clamps at capability root -> ENOENT (cannot read /outside.txt)
-    await expectErrno(entryCap.stat("rel-escape"), Errno.ENOENT)
-    // In-root absolute symlink resolves to /a/b/outside.txt -> ENOENT
-    await expectErrno(entryCap.stat("abs-link"), Errno.ENOENT)
-    // Reject policy rejects absolute symlink with EACCES
-    await expectErrno(rejectCap.stat("abs-link"), Errno.EACCES)
-    // Symlink loop -> ELOOP
-    await expectErrno(entryCap.stat("loop-a"), Errno.ELOOP)
-    // Entry-bound root works before ancestor move
-    expect(dec.decode((await entryCap.readFile("file.txt")).bytes)).toBe("inside")
-
-    // Rename ancestor /a -> /a-moved: entry-bound becomes ESTALE, inode-bound keeps working!
-    await root.rename("a", "a-moved")
-    await expectErrno(entryCap.stat("file.txt"), Errno.ESTALE)
-    expect(dec.decode((await rejectCap.readFile("file.txt")).bytes)).toBe("inside")
-
-    // replaceSymlink CAS validates lstat EntryVersion without following target
-    const linkBefore = await rejectCap.stat("abs-link", { follow: false })
-    const linkAfter = await rejectCap.replaceSymlink("abs-link", "file.txt", {
-      ifVersion: linkBefore.version,
-    })
-    expect(linkAfter.entry).not.toBe(linkBefore.version.entry)
-    expect(dec.decode(await rejectCap.readlink("abs-link"))).toBe("file.txt")
-    await expectErrno(
-      rejectCap.replaceSymlink("abs-link", "other", { ifVersion: linkBefore.version }),
-      Errno.ESTALE,
-    )
-
-    await entryCap.close()
-    await rejectCap.close()
-    await root.close()
+    await vfs.mount({ at: "/proc", driver: procfs, createMountPoint: true })
+    const fd = await vfs.openPath("/proc/7/status", { access: "read" })
+    const expected = concatBytes([
+      enc.encode("Name:\tn\\\\a\\nUid:\t0"),
+      NOT_UTF8,
+      enc.encode(
+        "\nState:\tR (running)\nTgid:\t7\nPid:\t7\nPPid:\t1\n" +
+          "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNSpgid:\t1\nNSsid:\t1\n",
+      ),
+    ])
+    expect(await readAllBytes(fd)).toEqual(expected)
+    await fd.close()
   })
 
   test("procfs and devfs virtual drivers + magic link refusal in rooted IDE walks", async () => {
@@ -470,22 +153,28 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           ppid: 1,
           uid: 1000,
           gid: 1000,
-          generation: 7n,
-          get alive() {
-            return alive
-          },
-          comm: "app",
+          pgid: 1,
+          sid: 1,
+          state: "R",
+          zombie: false,
+          image: 7n,
+          comm: enc.encode("app"),
           cmdline: enc.encode("app\0--flag\0"),
+          started: 0,
           exePath: enc.encode("/app.wasm"),
           fds: [{ fd: 0, label: enc.encode("/dev/null") }],
         },
       ],
     ])
-    const procfs = new ProcfsDriver({
-      listPids: () => Array.from(procs.keys()),
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) => procs.get(pid),
-    })
+    const procfs = new ProcfsDriver(
+      {
+        listPids: () => Array.from(procs.keys()),
+        lastPid: () => 0,
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) => (alive ? procs.get(pid) : undefined),
+      },
+      PROCFS_OPTIONS,
+    )
 
     const devfs = new DevfsDriver()
 
@@ -559,45 +248,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await rootCap.close()
   })
 
-  test("recursive watch emits hardlink alias fanout, atomic rename pairs, and respects tmpfs budget", async () => {
+  test("the tmpfs budget fails writes with ENOSPC and tmpfs sync is volatile", async () => {
     const budget = new TmpfsBudget(128 * 1024)
     const vfs = new VfsEngine({ tmpfsBudget: budget })
     await vfs.mount({ at: "/", driver: new TmpfsDriver({ budget }) })
     const root = await vfs.openRoot("/")
-    await root.mkdir("sub", { recursive: true })
-
-    const ac = new AbortController()
-    const batches: WatchBatch[] = []
-    const iter = root.watch({ recursive: true, signal: ac.signal })[Symbol.asyncIterator]()
-
-    const f = await root.open("sub/orig.txt", { access: "readwrite", create: true })
-    await root.link("sub/orig.txt", "alias.txt")
-    // FD write must notify BOTH hardlink aliases ("sub/orig.txt" and "alias.txt")!
-    await f.write(enc.encode("abc"))
-    await root.rename("sub/orig.txt", "sub/moved.txt")
-    await f.close()
-
-    for (let i = 0; i < 4; i++) {
-      const next = await iter.next()
-      if (next.done) break
-      batches.push(next.value)
-    }
-    ac.abort()
-
-    // Batch 0: create sub/orig.txt; Batch 1: create alias.txt; Batch 2: modify BOTH aliases; Batch 3: rename
-    const modBatch = batches[2]
-    expect(modBatch?.kind).toBe("changes")
-    if (modBatch?.kind === "changes") {
-      const paths = modBatch.changes.map((c) => dec.decode(c.path)).sort()
-      expect(paths).toEqual(["alias.txt", "sub/orig.txt"])
-    }
-    const renBatch = batches[3]
-    expect(renBatch?.kind).toBe("changes")
-    if (renBatch?.kind === "changes") {
-      expect(renBatch.changes[0]?.kind).toBe("rename")
-      expect(dec.decode(renBatch.changes[0]!.from!)).toBe("sub/orig.txt")
-      expect(dec.decode(renBatch.changes[0]!.path)).toBe("sub/moved.txt")
-    }
 
     // Aggregate tmpfs budget enforces ENOSPC cleanly
     const big = await root.open("big.bin", { access: "write", create: true })
@@ -611,53 +266,10 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close()
   })
 
-  test("serialized commit agreement, full EntryVersion CAS, and unified path rules", async () => {
+  test("rooted mkdir refuses EXDEV and a commit after a stale lookup fails ESTALE", async () => {
     const vfs = new VfsEngine()
     await mountDefaultEphemeral(vfs)
     const root = await vfs.openRoot("/")
-
-    // Concurrent non-exclusive O_CREAT opens on an absent file must BOTH succeed cleanly!
-    const [o1, o2] = await Promise.all([
-      root.open("race.txt", { access: "readwrite", create: true }),
-      root.open("race.txt", { access: "readwrite", create: true }),
-    ])
-    expect(o1.inode).toBe(o2.inode)
-    await o1.close()
-    await o2.close()
-
-    // Full 4-field EntryVersion CAS on unlink catches content & metadata mutations
-    const beforeWrite = await root.stat("race.txt")
-    const wf = await root.open("race.txt", { access: "write" })
-    await wf.write(enc.encode("mutated"))
-    await wf.close()
-    await expectErrno(root.unlink("race.txt", { ifVersion: beforeWrite.version }), Errno.ESTALE)
-
-    // replaceSymlink rejects nonempty directory unconditionally (never discards children)
-    await root.mkdir("keepdir")
-    const kf = await root.open("keepdir/child.txt", { access: "write", create: true })
-    await kf.write(enc.encode("safe"))
-    await kf.close()
-    await expectErrno(root.replaceSymlink("keepdir", "elsewhere"), Errno.EISDIR)
-    expect(dec.decode((await root.readFile("keepdir/child.txt")).bytes)).toBe("safe")
-
-    // Trailing slash on unlink of a regular file fails with ENOTDIR instead of deleting it
-    await expectErrno(root.unlink("race.txt/"), Errno.ENOTDIR)
-    expect((await root.stat("race.txt")).kind).toBe("file")
-
-    // Rooted write-open refuses following a final symlink by default (ELOOP)
-    await root.symlink("race.txt", "sym-to-race")
-    await expectErrno(root.open("sym-to-race", { access: "write" }), Errno.ELOOP)
-    // Explicit noFollow: false allows following final symlink
-    const followed = await root.open("sym-to-race", { access: "read", noFollow: false })
-    expect(dec.decode(await readAllBytes(followed))).toBe("mutated")
-    await followed.close()
-
-    // Ordinary non-exclusive O_CREAT on a dangling symlink creates its permitted target
-    await root.symlink("dangling-target.txt", "dangling")
-    const createdViaLink = await vfs.openPath("/dangling", { access: "write", create: true })
-    await createdViaLink.write(enc.encode("via-dangling"))
-    await createdViaLink.close()
-    expect(dec.decode((await root.readFile("dangling-target.txt")).bytes)).toBe("via-dangling")
 
     // Rooted recursive mkdir refuses crossing into child mount /tmp with EXDEV
     await expectErrno(root.mkdir("tmp/nested/dir", { recursive: true }), Errno.EXDEV)
@@ -744,7 +356,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close()
   })
 
-  test("mount/bind/revision lifetimes, stacked mounts, serialized OFD dup I/O", async () => {
+  test("mount/bind/revision lifetimes and stacked mounts", async () => {
     const vfs = new VfsEngine()
     await mountDefaultEphemeral(vfs)
     const root = await vfs.openRoot("/")
@@ -800,19 +412,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(m2.id)
     await expectErrno(vfs.statPath("/stack/top.txt"), Errno.ENOENT)
     await vfs.unmount(m1.id)
-
-    // Concurrent reads & writes through duplicated OFD descriptors serialize on shared offset
-    const dupA = await root.open("conc.txt", { access: "readwrite", create: true })
-    const dupB = await dupA.duplicate()
-    await Promise.all([dupA.write(enc.encode("A")), dupB.write(enc.encode("B"))])
-    await dupA.seek(0n, "start")
-    const r1 = new Uint8Array(1)
-    const r2 = new Uint8Array(1)
-    await Promise.all([dupA.read(r1), dupB.read(r2)])
-    expect([dec.decode(r1), dec.decode(r2)].sort()).toEqual(["A", "B"])
-    expect((await dupA.stat()).size).toBe(2n)
-    await dupA.close()
-    await dupB.close()
 
     await root.close()
   })
@@ -903,7 +502,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await r2.close()
   })
 
-  test("watch ordering/bind/exchange/expiry, key-ordered readdir, tmpfs bounds", async () => {
+  test("watch ordering, bind, exchange and expiry", async () => {
     const vfs = new VfsEngine()
     await mountDefaultEphemeral(vfs)
     const root = await vfs.openRoot("/")
@@ -958,76 +557,13 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(bind.id)
     await subCap.close()
 
-    // Key-ordered directory paging does NOT repeat "b" when "a" is inserted between pages!
-    await root.mkdir("paged")
-    for (const name of ["b", "c"]) {
-      const f = await root.open(`paged/${name}`, { access: "write", create: true })
-      await f.close()
-    }
-    const dirIter = root.readdir("paged", { pageEntries: 1 })[Symbol.asyncIterator]()
-    const p1 = await dirIter.next()
-    expect(p1.done).toBe(false)
-    if (!p1.done) expect(p1.value.map((e) => dec.decode(e.name))).toEqual(["b"])
-    const ins = await root.open("paged/a", { access: "write", create: true })
-    await ins.close()
-    const p2 = await dirIter.next()
-    expect(p2.done).toBe(false)
-    if (!p2.done) expect(p2.value.map((e) => dec.decode(e.name))).toEqual(["c"])
-    expect((await dirIter.next()).done).toBe(true)
-
-    // Tmpfs arithmetic bounds + unlinked directory insert rejection + readFile maxBytes check
-    const boundFd = await root.open("bounds.bin", { access: "readwrite", create: true })
-    await expectErrno(boundFd.write(enc.encode("x"), { offset: MAX_FILE_SIZE + 1n }), Errno.EFBIG)
-    await expectErrno(boundFd.truncate(MAX_FILE_SIZE + 1n), Errno.EFBIG)
-    await boundFd.close()
-    await expectErrno(root.readFile("bounds.bin", { maxBytes: -1 }), Errno.EINVAL)
-
-    await root.mkdir("orphan-dir")
-    const inodeDir = await vfs.openRoot("/orphan-dir", { binding: "inode" })
-    await root.rmdir("orphan-dir")
-    await expectErrno(inodeDir.open("leak.txt", { access: "write", create: true }), Errno.ENOENT)
-    await inodeDir.close()
-
     await root.close()
   })
 
-  test("O_TRUNC revalidation, symlink CAS, bind covered/masked watch, PTY duplex, snapshot readdir, virtual generations", async () => {
+  test("bind covered/masked watch, snapshot readdir, virtual generations", async () => {
     const vfs = new VfsEngine()
     await mountDefaultEphemeral(vfs)
     const root = await vfs.openRoot("/")
-
-    // Entry-bound O_TRUNC queued behind rename must reject ESTALE without truncating file!
-    await root.mkdir("e1")
-    const ef = await root.open("e1/keep.txt", { access: "write", create: true })
-    await ef.write(enc.encode("precious"))
-    await ef.close()
-    const eCap = await vfs.openRoot("/e1", { binding: "entry" })
-    const [renRes, truncRes] = await Promise.allSettled([
-      root.rename("e1", "e1-moved"),
-      eCap.open("keep.txt", { access: "write", truncate: true }),
-    ])
-    expect(renRes.status).toBe("fulfilled")
-    expect(truncRes.status).toBe("rejected")
-    if (truncRes.status === "rejected") {
-      expect((truncRes.reason as VfsErrnoError).errno).toBe(Errno.ESTALE)
-    }
-    expect(dec.decode((await root.readFile("e1-moved/keep.txt")).bytes)).toBe("precious")
-    // Expired entry-bound handle permanently refuses new watch() subscriptions!
-    expect(() => eCap.watch()).toThrow(VfsErrnoError)
-    await eCap.close()
-
-    // stat("alias/file") EntryVersion works with conditional unlink through symlink,
-    // and exchange rejects destination trailing slash on a regular file.
-    await root.mkdir("realdir")
-    const rf = await root.open("realdir/item.txt", { access: "write", create: true })
-    await rf.write(enc.encode("hi"))
-    await rf.close()
-    await root.symlink("realdir", "aliasdir")
-    const viaAlias = await root.stat("aliasdir/item.txt", { follow: false })
-    expect(await root.unlink("aliasdir/item.txt", { ifVersion: viaAlias.version })).toBe(true)
-    const regFile = await root.open("plain.txt", { access: "write", create: true })
-    await regFile.close()
-    await expectErrno(root.rename("realdir", "plain.txt/", { exchange: true }), Errno.ENOTDIR)
 
     // Covered directory protected through bind alias; bind watcher ignores nested mount!
     await root.mkdir("srcroot/masked", { recursive: true })
@@ -1087,7 +623,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(mA.id)
     await vfs.unmount(mB.id)
 
-    // Retained directory snapshot ignores rename a->c & concurrent first next() serializes!
+    // Retained directory snapshot ignores rename a->c
     await root.mkdir("snapdir")
     for (const name of ["a", "b"]) {
       const f = await root.open(`snapdir/${name}`, { access: "write", create: true })
@@ -1102,38 +638,42 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(!s2.done && s2.value.map((e) => dec.decode(e.name))).toEqual(["b"])
     expect((await snapIter.next()).done).toBe(true)
 
-    // Concurrent first next() calls return distinct pages and release mount cleanly
-    const concIter = root.readdir("snapdir", { pageEntries: 1 })[Symbol.asyncIterator]()
-    const [c1, c2] = await Promise.all([concIter.next(), concIter.next()])
-    expect(c1.done).toBe(false)
-    expect(c2.done).toBe(true)
-
-    // Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file,
-    // PID reuse invalidates old cmdline FD, and devfs readdir clones name bytes!
+    // Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file, an open cmdline
+    // follows its pid into a new image and fails ESRCH once the pid is gone, and devfs readdir
+    // clones name bytes!
     const exeF = await root.open("bin.wasm", { access: "write", create: true, mode: 0o755 })
     await exeF.write(enc.encode("KEEP-ME"))
     await exeF.close()
-    let procGen = 1n
+    let procImage = 1n
+    let procGone = false
     let procCmd = enc.encode("first-proc\0")
-    const procDriver = new ProcfsDriver({
-      listPids: () => [99],
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) =>
-        pid === 99
-          ? {
-              pid: 99,
-              ppid: 1,
-              uid: 0,
-              gid: 0,
-              alive: true,
-              generation: procGen,
-              comm: "p",
-              cmdline: procCmd,
-              exePath: enc.encode("/bin.wasm"),
-              fds: [],
-            }
-          : undefined,
-    })
+    const procDriver = new ProcfsDriver(
+      {
+        listPids: () => [99],
+        lastPid: () => 0,
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) =>
+          pid === 99 && !procGone
+            ? {
+                pid: 99,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                pgid: 1,
+                sid: 1,
+                state: "R",
+                zombie: false,
+                image: procImage,
+                comm: enc.encode("p"),
+                cmdline: procCmd,
+                exePath: enc.encode("/bin.wasm"),
+                started: 0,
+                fds: [],
+              }
+            : undefined,
+      },
+      PROCFS_OPTIONS,
+    )
     const pm = await vfs.mount({ at: "/proc2", driver: procDriver, createMountPoint: true })
     const c99: CallerContext = { contextKey: 99, uid: 0, gid: 0, umask: 0o022 }
     await expectErrno(
@@ -1142,9 +682,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     )
     expect(dec.decode((await root.readFile("bin.wasm")).bytes)).toBe("KEEP-ME")
     const cmdFd = await vfs.openPath("/proc2/99/cmdline", { access: "read" }, c99)
-    procGen = 2n
+    procImage = 2n
     procCmd = enc.encode("second-proc\0")
-    await expectErrno(cmdFd.read(new Uint8Array(32)), Errno.ENOENT)
+    expect(dec.decode(await readAllBytes(cmdFd))).toBe("second-proc\0")
+    procGone = true
+    await expectErrno(cmdFd.read(new Uint8Array(32), { offset: 0n }), Errno.ESRCH)
     await cmdFd.close()
     await vfs.unmount(pm.id)
 
@@ -1233,47 +775,34 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await raceRoot.close()
     await vfs.unmount(raceMnt.id)
 
-    // Procfs/devfs reject missing generation and bound idle generation cache!
-    const badProc = new ProcfsDriver({
-      listPids: () => [5],
-      selfPid: (caller) => caller.contextKey,
-      getProcess: () =>
-        ({
-          pid: 5,
-          ppid: 1,
-          uid: 0,
-          gid: 0,
-          alive: true,
-          comm: "bad",
-          cmdline: new Uint8Array(0),
-          exePath: new Uint8Array(0),
-          fds: [],
-        }) as unknown as ProcfsProcessSnapshot,
-    })
-    const bpMnt = await vfs.mount({ at: "/badproc", driver: badProc, createMountPoint: true })
-    await expectErrno(vfs.statPath("/badproc/5"), Errno.EINVAL)
-    await vfs.unmount(bpMnt.id)
-
     // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
-    const manyProc = new ProcfsDriver({
-      listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) =>
-        pid >= 1 && pid <= 260
-          ? {
-              pid,
-              ppid: 1,
-              uid: 0,
-              gid: 0,
-              alive: true,
-              generation: BigInt(pid),
-              comm: `p${pid}`,
-              cmdline: enc.encode(`p${pid}`),
-              exePath: enc.encode("/bin/p"),
-              fds: [],
-            }
-          : undefined,
-    })
+    const manyProc = new ProcfsDriver(
+      {
+        listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
+        lastPid: () => 0,
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) =>
+          pid >= 1 && pid <= 260
+            ? {
+                pid,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                pgid: 1,
+                sid: 1,
+                state: "R",
+                zombie: false,
+                image: BigInt(pid),
+                comm: enc.encode(`p${pid}`),
+                cmdline: enc.encode(`p${pid}`),
+                exePath: enc.encode("/bin/p"),
+                started: 0,
+                fds: [],
+              }
+            : undefined,
+      },
+      PROCFS_OPTIONS,
+    )
     const mpMnt = await vfs.mount({ at: "/manyproc", driver: manyProc, createMountPoint: true })
     const mpRoot = await vfs.openRoot("/manyproc")
     let listedPid1Ino: bigint | undefined
@@ -1314,47 +843,18 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     }
   })
 
-  test("read-only O_CREAT on an existing directory fails with EISDIR", async () => {
+  test("growOnly truncate on a sealed inode fails before short-circuiting below EOF", async () => {
     const vfs = new VfsEngine()
     const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) })
     await vfs.mount({ at: "/", driver: tmp })
     const root = await vfs.openRoot("/")
     try {
-      await root.mkdir("dir")
-      await expectErrno(root.open("dir", { access: "read", create: true }), Errno.EISDIR)
-      await expectErrno(vfs.openPath("/dir", { access: "read", create: true }), Errno.EISDIR)
-    } finally {
-      await root.close()
-    }
-  })
-
-  test("growOnly truncate enforces access, seals, and bounds before short-circuiting below EOF", async () => {
-    const vfs = new VfsEngine()
-    const tmp = new TmpfsDriver({ budget: new TmpfsBudget(1024 * 1024) })
-    await vfs.mount({ at: "/", driver: tmp })
-    const root = await vfs.openRoot("/")
-    try {
-      const rw = await root.open("data", { access: "readwrite", create: true, mode: 0o644 })
-      await rw.write(enc.encode("abcdef"))
-      const before = await rw.stat()
-      // Writable OFD below EOF succeeds without shrinking or mutating content version.
-      await rw.truncate(2n, { growOnly: true })
-      expect(await rw.stat()).toEqual(before)
-      // Read-only OFD rejects growOnly even below EOF.
-      const ro = await root.open("data", { access: "read" })
-      await expectErrno(ro.truncate(1n, { growOnly: true }), Errno.EINVAL)
-      await ro.close()
       // Sealed inode rejects growOnly even below EOF.
       const sealed = await root.open("sealed", { access: "readwrite", create: true, mode: 0o644 })
       await sealed.write(enc.encode("abcdef"))
       tmp.sealInode(sealed.inode)
       await expectErrno(sealed.truncate(1n, { growOnly: true }), Errno.EPERM)
       await sealed.close()
-      // Above EOF grows with zeroes; negative / oversized bounds still fail.
-      await expectErrno(rw.truncate(-1n, { growOnly: true }), Errno.EINVAL)
-      await rw.truncate(8n, { growOnly: true })
-      expect(dec.decode((await root.readFile("data")).bytes)).toBe("abcdef\0\0")
-      await rw.close()
     } finally {
       await root.close()
     }

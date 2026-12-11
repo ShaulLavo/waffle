@@ -1,6 +1,8 @@
+import { omittedOr } from "../core/control/omitted.js"
 import { initializeCommandExec } from "./command-transfer.js"
+import { refuseUnmappableEndpoint } from "../core/descriptor-adopt.js"
 import {
-  DescriptorTable,
+  type DescriptorTable,
   MAX_DESCRIPTOR,
   isKernelSocket,
   type Descriptor,
@@ -37,6 +39,7 @@ import {
   ProcessErrno,
   ProcessError,
   checkedProcessCwd,
+  ROOT_PROCESS_CWD,
   checkedSignal,
   JobLifetime,
   type ProcessExit,
@@ -343,6 +346,7 @@ export function resolveSpawnSources(
     if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor")
     if (source.resource.kind === NodeKinds.SOCKET && !isKernelSocket(source))
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported")
+    refuseUnmappableEndpoint(source.resource)
     arrayAppend(sources, source)
   }
   return sources
@@ -359,7 +363,7 @@ export function createInitialWorkerProcessTransport(
   } = {},
 ): WorkerProcessTransport {
   const capacity = options.capacity ?? 1024
-  const cwd = checkedProcessCwd(options.cwd === undefined ? "/" : options.cwd)
+  const cwd = checkedProcessCwd(omittedOr(options.cwd, ROOT_PROCESS_CWD))
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 65536)
     throw new RangeError("invalid process directory capacity")
   const identities = new ProcessIdentityAllocator(options.identity)
@@ -510,7 +514,7 @@ export function revokeProcessTargets(
     try {
       revokeProcess(siblings[index]!, source)
     } catch (error) {
-      if (!first) first = { error }
+      first ??= { error }
     }
   }
   return first

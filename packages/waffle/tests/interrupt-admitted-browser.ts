@@ -9,45 +9,39 @@ import {
 } from "../interrupt/admitted-store.js"
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js"
 import { cancellation } from "./interrupt-browser.js"
-import { cleanInterruptWorkers, until } from "./interrupt-browser-control.js"
-import { Wasi } from "../core/wasi.js"
-import { TestVfs as MemFS } from "./vfs-test-fs.js"
+import { cleanInterruptWorkers, runWasiWorker, until } from "./interrupt-browser-control.js"
+import { SharedFilesystem } from "../browser/shared-fs.js"
+import { ADMITTED_PROGRAM_PATH, ADMITTED_PROGRAM_TEXT } from "./interrupt-admitted-fixture.js"
+
+const PROGRAM_TIMEOUT_MS = 30_000
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message)
 }
 
 async function source(): Promise<Uint8Array<ArrayBuffer>> {
-  const response = await fetch("/ls.wasm")
-  check(response.ok, `ls fixture HTTP ${response.status}`)
+  const response = await fetch(ADMITTED_PROGRAM_PATH)
+  check(response.ok, `program fixture HTTP ${response.status}`)
   return new Uint8Array(await response.arrayBuffer())
 }
 
-function runLs(module: WebAssembly.Module) {
-  const fs = new MemFS()
-  fs.mkdirp("/work")
-  fs.writeFile("/work/fixture.txt", new TextEncoder().encode("persistent cache control"))
-  let stdout = "",
-    stderr = ""
-  const wasi = new Wasi({
-    args: ["ls", "/work"],
-    env: {},
-    sleep: () => {
-      throw new Error("ls unexpectedly slept")
-    },
-    fs,
-    preopens: { "/": "/" },
-    namespaces: { runtime_proc: { __waffle_fatal: () => 0 } },
-    stdout: (bytes) => {
-      stdout += new TextDecoder().decode(bytes)
-    },
-    stderr: (bytes) => {
-      stderr += new TextDecoder().decode(bytes)
-    },
+/** The harness serves the kernel Worker bundle at /fs-worker.js. */
+async function runProgram(module: WebAssembly.Module) {
+  const filesystem = new SharedFilesystem({
+    storage: "memory",
+    worker: new URL("/fs-worker.js", location.href),
   })
-  const code = wasi.start(new WebAssembly.Instance(module, wasi.imports(module)))
-  check(code === 0 && stdout.includes("fixture.txt"), `ls failed ${code}: ${stderr}`)
-  return { code, stdout, stderr }
+  try {
+    const { code, stdout, stderr } = await runWasiWorker(
+      filesystem,
+      { module, args: ["greeting"], env: {} },
+      PROGRAM_TIMEOUT_MS,
+    )
+    check(code === 0 && stdout === ADMITTED_PROGRAM_TEXT, `program failed ${code}: ${stderr}`)
+    return { code, stdout, stderr }
+  } finally {
+    await filesystem.dispose()
+  }
 }
 
 async function load(cancel: boolean) {
@@ -57,7 +51,7 @@ async function load(cancel: boolean) {
   const end = performance.now()
   programStage("source", start, { bytes: bytes.length }, end)
   const module = await compileInterruptible(bytes)
-  const output = runLs(module)
+  const output = await runProgram(module)
   const outputMs = performance.now() - start
   const loop = await compileInterruptible(interruptLoopFixture())
   const interrupted = cancel ? await cancellation(loop, "tight-backedge", 2, 0) : null
@@ -81,7 +75,7 @@ async function load(cancel: boolean) {
       })),
     fetches: performance
       .getEntriesByType("resource")
-      .filter((entry) => entry.name.endsWith("/ls.wasm"))
+      .filter((entry) => entry.name.endsWith(ADMITTED_PROGRAM_PATH))
       .map((entry) => ({
         name: entry.name,
         transferSize: entry instanceof PerformanceResourceTiming ? entry.transferSize : null,

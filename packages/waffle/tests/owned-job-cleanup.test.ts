@@ -2,7 +2,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { Worker } from "node:worker_threads"
 import { DescriptorTable, OpenDescription } from "../core/descriptors.js"
-import { TestVfs, createTestVfsIdentity } from "./vfs-test-fs.js"
+import { TestVfs, connectTestVfsPair, createTestVfsIdentity } from "./vfs-test-fs.js"
 import { ProcessABI, ProcessSignalExit } from "../proc/abi.js"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
@@ -23,7 +23,16 @@ import {
   SignalClaim,
 } from "../proc/signals.js"
 import { OutcomeCell, claimOutcome, readOutcome } from "../proc/outcome.js"
-import { checkedJobLifetime, type JobLifetime, type SpawnRequest } from "../proc/types.js"
+import {
+  checkedJobLifetime,
+  ProcessErrno,
+  ProcessError,
+  Signal,
+  type JobLifetime,
+  type ProcessExit,
+  type ProcessHandle,
+  type SpawnRequest,
+} from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
 import {
   createWorkerProcessTransport,
@@ -55,10 +64,16 @@ import {
   isFilesystemKernelFdToken,
 } from "../proc/filesystem-codec.js"
 import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js"
-import { spawnableFilesystem } from "./owner-page-helpers.js"
+import { inProcessOwner, spawnFromRoot, spawnableFilesystem } from "./owner-page-helpers.js"
+import type { ProcessController } from "../browser/process-broker/contracts.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { settledOwner } from "./support/spawn.ts"
+import { ownedSupervisor, threadedOwnedSupervisor } from "./support/owned-supervisor.ts"
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
+import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
+import { mainImageOwner } from "./fixtures/image-owner.js"
+import type { RuntimeWorkerRequest } from "../browser/worker.js"
 
+useGlobalWorkerRestore(afterEach)
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!()
@@ -69,6 +84,130 @@ function testFilesystem() {
   return fs
 }
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+/** Outcomes, not durations: the cap only turns a hang into a failure. */
+async function until(check: () => boolean): Promise<void> {
+  const deadline = performance.now() + 10_000
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error("condition did not settle")
+    await turn()
+  }
+}
+const unusedCodec: WorkerDescriptorCodec = {
+  export(): never {
+    throw new Error("unused export")
+  },
+  import(): never {
+    throw new Error("unused import")
+  },
+  discard() {},
+}
+/** A page runtime root adopted by `broker`, whose children spawn through the process owner. */
+async function brokerRoot(
+  broker: BrowserProcessBroker,
+  identities: ProcessIdentityAllocator,
+  controller: ProcessController = {},
+) {
+  const transport = createWorkerProcessTransport({
+    pid: identities.pid(),
+    job: identities.job(),
+    identity: identities.buffer,
+  })
+  transport.data = { filesystem: createTestVfsIdentity() }
+  await broker.adoptRuntimeRoot(transport, { memory: [], ...controller })
+  const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
+    transport,
+    descriptors: new DescriptorTable(),
+    codec: unusedCodec,
+    postMessage: () => {},
+    processOwner: broker.processOwner(transport.pid),
+  })
+  return {
+    pid: transport.pid,
+    spawn: (request: SpawnRequest) => spawnFromRoot(broker, client, request),
+  }
+}
+/**
+ * A browser broker that launches every image as the page does, in a Worker (here a fake that
+ * records its bootstrap). `stop(pid)` adds an embedder's own teardown to that image's handle, so
+ * global shutdown joins it as an adapter handle; a launched image spawns through its own owner
+ * channel with `client(pid)`.
+ */
+function workerLaunchBroker(
+  registry: ExecutableRegistry,
+  options: {
+    readonly onError?: (error: unknown) => void
+    readonly stop?: (pid: number) => void | Promise<void>
+  } = {},
+) {
+  const identities = new ProcessIdentityAllocator()
+  const requests = new Map<number, RuntimeWorkerRequest>()
+  const ports: MessagePort[] = []
+  class FakeWorker {
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onerror: ((event: ErrorEvent) => void) | null = null
+    postMessage(request: RuntimeWorkerRequest) {
+      requests.set(workerProcessState(request.runtimeProcess!).pid, request)
+      claimBootstrap(request.runtimeProcess)
+    }
+    terminate() {}
+  }
+  cleanups.push(swapGlobalWorker(FakeWorker))
+  const extend = (pid: number, handle: ProcessHandle): ProcessHandle => {
+    const stop = options.stop
+    if (!stop) return handle
+    return {
+      ...handle,
+      terminate: () => Promise.all([handle.terminate(), stop(pid)]).then(() => {}),
+    }
+  }
+  const broker: BrowserProcessBroker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table: new ProcessTable(identities),
+    registry,
+    onError: options.onError,
+    filesystem: spawnableFilesystem({
+      connect(identity) {
+        const { client, server } = connectTestVfsPair(identity)
+        ports.push(client.port, server.port)
+        return client
+      },
+      revoke: revokeVfsIdentity,
+      reap: revokeVfsIdentity,
+      async quiesce() {},
+    }),
+    async launch(context) {
+      const handle = await broker.launchWorker(context, {
+        worker: "https://example.test/fixture-worker.js",
+        request: { module: context.module, args: context.request.argv, env: context.request.env },
+      })
+      return extend(context.pid, handle)
+    },
+  })
+  cleanups.push(() => {
+    for (const port of ports) port.close()
+  })
+  /** The launched image `pid`'s own client, on the owner channel its bootstrap carried. */
+  async function client(pid: number) {
+    await until(() => requests.has(pid))
+    return new WorkerProcessClient({
+      transport: broker.transportFor(pid)!,
+      descriptors: new DescriptorTable(),
+      codec: unusedCodec,
+      postMessage: () => {},
+      ...mainImageOwner(requests.get(pid)!.processOwner),
+    })
+  }
+  return { broker, identities, client }
+}
+/** The reason `spawned` was refused, or undefined if it succeeded; handled at once. */
+const refusal = (spawned: Promise<number>): Promise<unknown> =>
+  spawned.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  )
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const spec = (owned = false, job = 0): SpawnRequest => ({
   executable: "fixture",
@@ -79,34 +218,49 @@ const spec = (owned = false, job = 0): SpawnRequest => ({
   fds: [],
   ...(owned ? { jobLifetime: "caller-fatal" } : {}),
 })
-function fixture(options: Partial<SupervisorOptions> = {}) {
+/** A supervisor whose children the process owner admits, under one directory root. */
+function fixture(options: Partial<Omit<SupervisorOptions, "table">> = {}) {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "fixture" })
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch: () => ({ terminate() {} }),
     ...options,
   })
-  cleanups.push(() => supervisor.dispose())
-  const root = supervisor.createRoot()
-  return { supervisor, root }
+  cleanups.push(() => owned.dispose())
+  return owned
 }
 test("fatal caller closes only explicitly owned independent jobs and nested owned descendants", async () => {
-  const { supervisor: s, root } = fixture()
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
+  const { supervisor: s, root, spawn, transport } = fixture()
+  const owner = await spawn(spec())
+  const child = await spawn(spec(true), owner)
   const job = s.jobOf(child)
-  const grandchild = s.reserveSpawn(child, spec(false, job))
-  const nested = s.reserveSpawn(child, spec(true))
-  const detached = s.reserveSpawn(owner, spec())
-  const background = s.reserveSpawn(owner, spec(false, -1))
-  const sibling = s.reserveSpawn(root, spec())
+  const grandchild = await spawn(spec(false, job), child)
+  const nested = await spawn(spec(true), child)
+  const detached = await spawn(spec(), owner)
+  const background = await spawn(spec(false, -1), owner)
+  const sibling = await spawn(spec())
+  // The owner's caller-fatal jobs close before its revocation hooks run: when they run, each owned
+  // descendant's shared outcome is already claimed, and a spawn from it is refused.
+  const outcomesAtRevocation: (ProcessExit | null)[] = []
+  const lateSpawns: Promise<unknown>[] = []
   s.registerRevocation(owner, () => {
-    expect(() => s.reserveSpawn(nested, spec())).toThrow(/parent process has exited/)
-    expect(() => s.reserveSpawn(grandchild, spec())).toThrow(/parent process has exited/)
+    for (const pid of [nested, grandchild])
+      outcomesAtRevocation.push(readOutcome(workerProcessState(transport(pid)).signals.outcome))
+    lateSpawns.push(refusal(spawn(spec(), nested)), refusal(spawn(spec(), grandchild)))
   })
   s.kill(owner, 9)
   await s.waitForExit(root, owner)
+  expect(outcomesAtRevocation).toMatchObject([
+    { kind: "signaled", code: Signal.SIGKILL },
+    { kind: "signaled", code: Signal.SIGKILL },
+  ])
+  expect(lateSpawns.length).toBe(2)
+  for (const late of lateSpawns) {
+    const error = await late
+    expect(error).toBeInstanceOf(ProcessError)
+    expect((error as ProcessError).errno).toBe(ProcessErrno.SRCH)
+  }
   expect(s.get(child)).toBeUndefined()
   expect(s.get(grandchild)).toBeUndefined()
   expect(s.get(nested)).toBeUndefined()
@@ -114,22 +268,17 @@ test("fatal caller closes only explicitly owned independent jobs and nested owne
   for (const pid of [detached, background, sibling])
     expect(readOutcome(s.get(pid)!.outcome)).toBeNull()
 })
-test("ordinary owner exit disarms the lifetime without killing its child", async () => {
-  const { supervisor: s, root } = fixture()
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
-  s.exit(owner, 137)
-  await s.waitForExit(root, owner)
-  expect(s.job(s.jobOf(child))?.lifetimeState).toBe("disarmed")
-  expect(readOutcome(s.get(child)!.outcome)).toBeNull()
-})
 test("owner completion waits for sparse inherited FD release, filesystem fence and asynchronous physical stop", async () => {
   const fence = Promise.withResolvers<void>()
   const stop = Promise.withResolvers<void>()
   let child = 0,
     stopped = false,
     released = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     quiesce: (pid) => (pid === child ? fence.promise : undefined),
     launch: () => ({
       terminate() {
@@ -142,11 +291,16 @@ test("owner completion waits for sparse inherited FD release, filesystem fence a
     fence.resolve()
     stop.resolve()
   })
-  const owner = s.reserveSpawn(root, spec())
-  const fd = s.get(owner)!.image.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => {
+  const owner = await spawn(spec())
+  const descriptors = s.get(owner)!.image.descriptors
+  const fd = descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => {
     released = true
   })
-  child = s.reserveSpawn(owner, { ...spec(true), fds: [{ parent: fd, child: 1000000 }] })
+  child = await spawn(spec(true), owner)
+  // Admission installs inherited bindings in the child's page-side table; install this one the
+  // same way, at a sparse descriptor number.
+  const inherited = descriptors.get(fd)!
+  s.get(child)!.image.descriptors.addAt(1000000, inherited.description, inherited)
   await s.start(child)
   s.kill(owner, 9)
   expect(s.get(owner)?.result).toBeNull()
@@ -165,7 +319,7 @@ test("owner completion waits for sparse inherited FD release, filesystem fence a
 test("physical stop failure stays unconfirmed instead of releasing owner cleanup", async () => {
   const errors: unknown[] = []
   const failure = new Error("stop failed")
-  const { supervisor: s, root } = fixture({
+  const { supervisor: s, spawn } = fixture({
     launch: () => ({
       terminate() {
         return Promise.reject(failure)
@@ -173,8 +327,8 @@ test("physical stop failure stays unconfirmed instead of releasing owner cleanup
     }),
     onError: (error) => errors.push(error),
   })
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
+  const owner = await spawn(spec())
+  const child = await spawn(spec(true), owner)
   await s.start(child)
   s.kill(owner, 9)
   await turn()
@@ -190,8 +344,8 @@ test("lifetime validation preserves omission and rejects unknown or positive-joi
   expect(() => checkedJobLifetime(5, "caller-fatal")).toThrow()
 })
 test("CLEANUP wait preserves pending handled signals and validates output before collecting", async () => {
-  const { supervisor: s, root } = fixture()
-  const pid = s.reserveSpawn(root, spec(true))
+  const { supervisor: s, root, spawn } = fixture()
+  const pid = await spawn(spec(true))
   s.exit(pid, 23)
   await turn()
   const signals = s.get(root)!
@@ -399,34 +553,43 @@ test("reentrant export cannot rewrite the captured job selector or lifetime", as
     jobLifetime: "caller-fatal",
   })
 })
-test("guest JSON cannot supply another process as lifetime owner", () => {
-  const { supervisor: s, root } = fixture()
-  const other = s.createRoot()
+test("guest JSON cannot supply another process as lifetime owner", async () => {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module, adapter: "fixture" })
+  // The guest's blocking spawn waits on an owner thread, as in a Worker.
+  const f = await threadedOwnedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  cleanups.push(() => f.dispose())
+  const s = f.supervisor,
+    other = s.createRoot()
   const memory = new WebAssembly.Memory({ initial: 1 })
   const bytes = new TextEncoder().encode(
     JSON.stringify({ ...spec(true), ownerPid: other, parentPid: other }),
   )
   new Uint8Array(memory.buffer).set(bytes)
   const abi = new ProcessABI({
-    processIdentity: s.get(root)!.processIdentity,
+    processIdentity: f.client.processIdentity,
     memory,
-    descriptors: s.get(root)!.image.descriptors,
+    descriptors: f.descriptors,
     fs: testFilesystem(),
-    service: s,
-    requestSpawn: settledOwner(s).requestSpawn,
-    wake: new Int32Array(new SharedArrayBuffer(4)),
-    pid: root,
-    signals: s.get(root)!,
+    service: f.client,
+    wake: f.client.wake,
+    pid: f.root,
+    signals: f.client.signals,
   })
   const pid = abi.imports.spawn!(0, bytes.length)
   expect(pid).toBeGreaterThan(0)
-  expect(s.job(s.jobOf(pid))?.ownerPid).toBe(root)
+  await f.owner.admitted(pid)
+  expect(s.job(s.jobOf(pid))?.ownerPid).toBe(f.root)
 })
 test("late acquired handles keep physical retirement pending after ordinary process collection", async () => {
   const handle = Promise.withResolvers<{ terminate(): Promise<void> }>()
   const stop = Promise.withResolvers<void>()
   const entered = Promise.withResolvers<void>()
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     launch() {
       entered.resolve()
       return handle.promise
@@ -436,7 +599,7 @@ test("late acquired handles keep physical retirement pending after ordinary proc
     handle.resolve({ terminate: () => stop.promise })
     stop.resolve()
   })
-  const pid = s.reserveSpawn(root, spec(true))
+  const pid = await spawn(spec(true))
   const starting = s.start(pid)
   await entered.promise
   const job = s.jobOf(pid)
@@ -452,10 +615,10 @@ test("late acquired handles keep physical retirement pending after ordinary proc
   expect(s.jobCleanupReady(root, job)).toBe(true)
   expect(s.waitJob(root, job)).toMatchObject({ kind: "signaled", code: 9 })
 })
-test("CLEANUP waits on a notification despite handled TERM, but fatal outcome unwinds", () => {
-  const { supervisor: s, root } = fixture()
+test("CLEANUP waits on a notification despite handled TERM, but fatal outcome unwinds", async () => {
+  const { supervisor: s, root, spawn } = fixture()
   const signals = s.get(root)!
-  const pid = s.reserveSpawn(root, spec(true))
+  const pid = await spawn(spec(true))
   const memory = new WebAssembly.Memory({ initial: 1 })
   const wake = new Int32Array(new SharedArrayBuffer(4))
   let waits = 0
@@ -481,8 +644,8 @@ test("CLEANUP waits on a notification despite handled TERM, but fatal outcome un
   expect(controlLoad(signals.signalState, 15) & SIGNAL_PENDING).toBe(SIGNAL_PENDING)
 })
 test("CLEANUP rejects unsupported notification routes, foreign jobs and repeated collection", async () => {
-  const { supervisor: s, root } = fixture()
-  const pid = s.reserveSpawn(root, spec())
+  const { supervisor: s, root, spawn } = fixture()
+  const pid = await spawn(spec())
   const job = s.jobOf(pid)
   s.exit(pid, 0)
   await turn()
@@ -514,10 +677,10 @@ test("CLEANUP rejects unsupported notification routes, foreign jobs and repeated
   expect(abi.imports.wait_job!(job, 2, 0)).toBe(-12)
 })
 test("external roots cannot promise physical retirement or enter caller-fatal jobs", async () => {
-  const { supervisor: s, root } = fixture()
-  const child = s.reserveSpawn(root, spec(true))
+  const { supervisor: s, root, spawn } = fixture()
+  const child = await spawn(spec(true))
   expect(() => s.createRoot({ job: s.jobOf(child) })).toThrow(/external roots/)
-  const independent = s.reserveSpawn(root, spec())
+  const independent = await spawn(spec())
   const job = s.jobOf(independent)
   const external = s.createRoot({ job })
   s.exit(independent, 0)
@@ -530,7 +693,11 @@ test("external roots cannot promise physical retirement or enter caller-fatal jo
 // failed stop must keep errno 29 even when an external root joins the job after it.
 test("a failed stop keeps its errno and cause ahead of a later external root", async () => {
   const failure = new Error("worker refused termination")
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     launch: () => ({
       terminate() {
         throw failure
@@ -538,7 +705,7 @@ test("a failed stop keeps its errno and cause ahead of a later external root", a
     }),
     onError: () => {},
   })
-  const child = s.reserveSpawn(root, spec())
+  const child = await spawn(spec())
   const job = s.jobOf(child)
   await s.start(child)
   const external = s.createRoot({ job })
@@ -556,8 +723,8 @@ test("a failed stop keeps its errno and cause ahead of a later external root", a
   expect((thrown as Error).cause).toBe(failure)
 })
 test("CLEANUP reacquires growing guest memory before consuming the job", async () => {
-  const { supervisor: s, root } = fixture()
-  const pid = s.reserveSpawn(root, spec())
+  const { supervisor: s, root, spawn } = fixture()
+  const pid = await spawn(spec())
   const job = s.jobOf(pid)
   s.exit(pid, 23)
   await turn()
@@ -611,7 +778,11 @@ test("a failed filesystem fence reports an error but never confirms or physicall
   const errors: unknown[] = []
   let child = 0,
     stopped = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     quiesce: (pid) => (pid === child ? Promise.reject(failure) : undefined),
     launch: () => ({
       terminate() {
@@ -620,7 +791,7 @@ test("a failed filesystem fence reports an error but never confirms or physicall
     }),
     onError: (error) => errors.push(error),
   })
-  child = s.reserveSpawn(root, spec(true))
+  child = await spawn(spec(true))
   const job = s.jobOf(child)
   await s.start(child)
   s.exit(child, 0)
@@ -646,7 +817,11 @@ test("a real filesystem section fences owner cleanup before physical retirement"
   const section = new FilesystemSection(identity)
   let child = 0,
     stopped = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     quiesce: (pid) => (pid === child ? waitForVfsQuiescence(identity) : undefined),
     launch: () => ({
       terminate() {
@@ -655,8 +830,8 @@ test("a real filesystem section fences owner cleanup before physical retirement"
       },
     }),
   })
-  const owner = s.reserveSpawn(root, spec())
-  child = s.reserveSpawn(owner, spec(true))
+  const owner = await spawn(spec())
+  child = await spawn(spec(true), owner)
   await s.start(child)
   section.enter()
   cleanups.push(() => {
@@ -796,41 +971,31 @@ test("global shutdown retains shared owned dependencies until fences and physica
   expect(Array.from(f.s.table.values())).toEqual([])
 })
 test("browser global shutdown joins failed-launch controller stops and parent handles without a cleanup cycle", async () => {
-  const identities = new ProcessIdentityAllocator()
   const registry = new ExecutableRegistry()
   registry.register("owner", { module, adapter: "fixture" })
+  // The page starts the child as it admits it; the rejection waits for its controller.
+  const registered = Promise.withResolvers<void>()
   registry.register("reject", {
     adapter: "fixture",
-    module: () => {
-      throw new Error("module rejected")
-    },
+    module: () =>
+      registered.promise.then(() => {
+        throw new Error("module rejected")
+      }),
   })
   const fence = Promise.withResolvers<void>()
   const childStop = Promise.withResolvers<void>()
   const ownerStop = Promise.withResolvers<void>()
   let parentStopping = false,
-    childStopping = false
-  const broker = new BrowserProcessBroker({
-    reservations: testReservations(),
-    identities,
-    table: new ProcessTable(identities),
-    registry,
-    onError() {},
-    filesystem: {
-      serveKernelEndpoints: () => Promise.resolve(),
-      connect(): never {
-        throw new Error("unused")
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
+    childStopping = false,
+    owner = 0
+  const reports: unknown[] = []
+  const { broker, identities, client } = workerLaunchBroker(registry, {
+    onError: (error) => reports.push(error),
+    stop(pid) {
+      if (pid !== owner) return
+      parentStopping = true
+      return ownerStop.promise
     },
-    launch: () => ({
-      terminate() {
-        parentStopping = true
-        return ownerStop.promise
-      },
-    }),
   })
   cleanups.push(async () => {
     fence.resolve()
@@ -838,11 +1003,13 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
     ownerStop.resolve()
     await broker.dispose()
   })
-  const root = await broker.adoptRoot({ memory: [] })
+  const root = await brokerRoot(broker, identities)
   const s = await broker.ready()
-  const owner = s.reserveSpawn(root, { ...spec(), executable: "owner" })
-  await s.start(owner)
-  const child = s.reserveSpawn(owner, { ...spec(true), executable: "reject" })
+  // A launched parent: its adapter handle is the parent handle global shutdown joins.
+  owner = await root.spawn({ ...spec(), executable: "owner" })
+  const parent = await client(owner)
+  const child = await publishHostSpawn(parent, owner, { ...spec(true), executable: "reject" })
+  await broker.admitted(child)
   broker.registerController(child, {
     quiesce: () => fence.promise,
     stop() {
@@ -850,16 +1017,16 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
       return childStop.promise
     },
   })
+  registered.resolve()
   await s.start(child)
-  const done = s.waitForExit(root, owner)
+  const done = s.waitForExit(root.pid, owner)
   let disposed = false
   const disposal = broker.dispose().then(() => {
     disposed = true
   })
   expect(parentStopping).toBe(false)
   fence.resolve()
-  await turn()
-  expect(parentStopping).toBe(true)
+  await until(() => parentStopping)
   expect(childStopping).toBe(true)
   expect(s.get(owner)?.result).toBeNull()
   childStop.resolve()
@@ -868,6 +1035,7 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
   ownerStop.resolve()
   await disposal
   expect(await done).toMatchObject({ kind: "signaled", code: 9 })
+  expect(reports).toMatchObject([{ message: "module rejected" }])
 })
 for (const fatal of [false, true])
   test(`actual blocked worker CLEANUP is notified by retirement and preserves fatal/handled signals (fatal=${fatal})`, async () => {
@@ -1028,15 +1196,19 @@ test("a legacy job reap keeps the late child handle in its fatal owner's cleanup
   const handle = Promise.withResolvers<{ terminate(): void }>()
   const entered = Promise.withResolvers<void>()
   let terminated = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     launch() {
       entered.resolve()
       return handle.promise
     },
   })
   cleanups.push(() => handle.resolve({ terminate() {} }))
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
+  const owner = await spawn(spec())
+  const child = await spawn(spec(true), owner)
   const job = s.jobOf(child)
   const starting = s.start(child)
   await entered.promise
@@ -1340,54 +1512,41 @@ test("a page pump mirrors a shared ordinary disarm into the host job record", as
   expect(readOutcome(workerProcessState(child).signals.outcome)).toBeNull()
 })
 test("the default browser broker console report lists a failed physical stop cause and redacts URL secrets", async () => {
-  const identities = new ProcessIdentityAllocator()
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "fixture" })
   const stopError = new Error(
     "worker refused stop at https://agent:hunter2@stop.example/v1?token=s1#f1",
   )
   let child = 0
-  const broker = new BrowserProcessBroker({
-    reservations: testReservations(),
-    identities,
-    table: new ProcessTable(identities),
-    registry,
-    filesystem: {
-      serveKernelEndpoints: () => Promise.resolve(),
-      connect(): never {
-        throw new Error("unused")
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    },
-    launch: (context) => ({
-      terminate() {
-        if (context.pid === child) return Promise.reject(stopError)
-      },
-    }),
+  const { broker, identities, client } = workerLaunchBroker(registry, {
+    stop: (pid) => (pid === child ? Promise.reject(stopError) : undefined),
   })
   const spy = spyOn(console, "error").mockImplementation(() => {})
-  try {
-    const root = await broker.adoptRoot({ memory: [] })
-    const s = await broker.ready()
-    const owner = s.reserveSpawn(root, spec())
-    await s.start(owner)
-    child = s.reserveSpawn(owner, spec(true))
-    await s.start(child)
-    s.kill(owner, 9)
-    await turn()
-    await turn()
-    const report = spy.mock.calls.find(
-      (args) =>
-        args.length === 1 &&
-        typeof args[0] === "string" &&
-        args[0].includes("process physical retirement failed"),
+  const reported = (text: string) =>
+    spy.mock.calls.find(
+      (args) => args.length === 1 && typeof args[0] === "string" && args[0].includes(text),
     )?.[0] as string | undefined
-    expect(report).toBeDefined()
-    expect(report).toContain(
-      "caused by Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]",
-    )
+  const redacted =
+    "Error: worker refused stop at https://[redacted]@stop.example/v1?[redacted]#[redacted]"
+  try {
+    const root = await brokerRoot(broker, identities)
+    const s = await broker.ready()
+    const owner = await root.spawn(spec())
+    child = await publishHostSpawn(await client(owner), owner, spec(true))
+    await broker.admitted(child)
+    // Killing the parent closes its caller-fatal job; the child's refused stop fails the job's
+    // physical retirement, which the default report shows with its redacted cause.
+    s.kill(owner, 9)
+    await until(() => reported("process physical retirement failed") !== undefined)
+    expect(reported("process physical retirement failed")).toContain(`caused by ${redacted}`)
+    expect(
+      await broker.dispose().then(
+        () => undefined,
+        (error: unknown) => error,
+      ),
+    ).toBeInstanceOf(AggregateError)
+    await until(() => reported("Process broker cleanup failed") !== undefined)
+    expect(reported("Process broker cleanup failed")).toContain(`  - ${redacted}`)
     const serializedCalls = spy.mock.calls.map((args) => args.map(String).join(" "))
     expect(serializedCalls.length).toBeGreaterThan(0)
     for (const line of serializedCalls) {

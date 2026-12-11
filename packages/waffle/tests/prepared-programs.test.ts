@@ -2,7 +2,7 @@
 // For a module without the fork intrinsic the tool's output equals the TypeScript rewriter's byte
 // for byte (crates/wafflify/tests/interrupt_differential.rs), so these fixtures prepare with the
 // rewriter. The fork-profile receipt is tested against the tool itself, in the crate's job.
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
 import { createRuntime, type Runtime } from "../index.js"
@@ -25,15 +25,20 @@ import { WasmImportKind, WasmSection } from "../memory/wasm-format.js"
 import { ExecutableFormatError } from "../proc/start-failure.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { programLauncher } from "../programs/preview1.js"
+import { eventually } from "./fixtures/relay-lanes.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
-import { guestModule, wait32 } from "./threads-guest-module.js"
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
+import { guestModule } from "./threads-guest-module.js"
+
+// A runtime's first spawn starts a process Worker that loads Waffle's source, which can wait seconds
+// for a core on a loaded runner; each test starts at most one such runtime at a time.
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null } as const
+const ok = { kind: "exited", code: 0, status: 0 } as const
+/** A threaded image whose main thread returns at once. */
 const threaded = () =>
-  guestModule({
-    imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }],
-    initial: wait32(0),
-  })
+  guestModule({ imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }] })
 
 let runtime: Runtime | undefined
 afterEach(async () => {
@@ -70,12 +75,8 @@ async function prepare(
   return { bytes, receipt }
 }
 
-function resolveProfile(prepared: boolean) {
-  return (snapshot: Uint8Array<ArrayBuffer>) =>
-    inspectThreadSource(snapshot, { prepared })
-      ? InterruptProfile.Supervised
-      : InterruptProfile.Ordinary
-}
+const resolveProfile = (snapshot: Uint8Array<ArrayBuffer>) =>
+  inspectThreadSource(snapshot) ? InterruptProfile.Supervised : InterruptProfile.Ordinary
 
 async function installCat(bytes: Uint8Array<ArrayBuffer>, prepared: unknown) {
   runtime = createRuntime()
@@ -99,65 +100,87 @@ test("the prepared path records every loader fact the rewrite path records", asy
   const source = wasiCat()
   const { bytes, receipt } = await prepare(source)
   const rewritten = await compileInterruptibleOwned(source, InterruptProfile.Ordinary)
-  const prepared = await compileInterruptibleOwned(bytes, resolveProfile(true), {
+  const prepared = await compileInterruptibleOwned(bytes, resolveProfile, {
     prepared: receipt,
   })
   expect(prepared).not.toBe(rewritten)
   expect(defaultLauncherAbiSummary(prepared)).toEqual(defaultLauncherAbiSummary(rewritten)!)
   expect(moduleMemoryDeclarations(prepared)).toEqual(moduleMemoryDeclarations(rewritten)!)
   // The in-page cache holds the prepared module under its own key.
-  const again = await compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: receipt })
+  const again = await compileInterruptibleOwned(bytes, resolveProfile, { prepared: receipt })
   expect(again).toBe(prepared)
 })
 
-test("a prepared threaded program keeps its thread declaration and its launcher's refusal", async () => {
+test("a prepared threaded program keeps its thread declaration and runs", async () => {
   const source = threaded()
   const { bytes, receipt } = await prepare(source, InterruptProfile.Supervised)
   expect(receipt.functions.length).toBe(1)
-  // Thread inspection of prepared bytes admits only the instrumentation imports.
-  expect(inspectThreadSource(bytes, { prepared: true })).toEqual(inspectThreadSource(source)!)
-  expect(() => inspectThreadSource(bytes)).toThrow(/runtime_proc\.__waffle_fatal/)
+  // Instrumentation imports leave the thread declaration as the source declared it.
+  expect(inspectThreadSource(bytes)).toEqual(inspectThreadSource(source)!)
   runtime = createRuntime()
+  const ledger = runtime.sharedMemory
+  const earlier = new Set(ledger.snapshot().sharedGuests.map(({ id }) => id))
   const program = { path: "/bin/threaded", source: async () => bytes, prepared: receipt }
   await runtime.programs.onDemand(defineProgramPackage({ name: "threaded", programs: [program] }))
   await runtime.programs.preload("/bin/threaded")
   expect(runtime.programs.get("/bin/threaded")?.state.kind).toBe("loaded")
-  // As for the unprepared image, the default Preview 1 launcher refuses a threaded one.
-  expect((await runtime.spawn("/bin/threaded", []).result).exit).toEqual(refused)
+  // The default Preview 1 launcher runs it as it runs the unprepared image.
+  expect((await runtime.spawn("/bin/threaded", []).result).exit).toEqual(ok)
+  // The result can come before the backing's images fence finishes. Disposing the runtime then
+  // leaves the backing in debt in the page's ledger, which later tests in this realm would see.
+  const retired = () =>
+    ledger
+      .snapshot()
+      .sharedGuests.filter(({ id }) => !earlier.has(id))
+      .every((backing) => backing.phase === "awaiting-collection")
+  await eventually(retired, true)
 })
 
-test("a receipt that doesn't match its bytes, its profile or this runtime is ENOEXEC", async () => {
-  const source = wasiCat()
-  const { bytes, receipt } = await prepare(source)
-  // The in-page cache already holds these bytes, prepared: no other receipt may reach that module.
-  await compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: receipt })
-  const otherSha = { ...receipt.output, sha256: "0".repeat(64) }
-  const mismatches: unknown[] = [
-    { ...receipt, output: otherSha },
-    { ...receipt, output: { ...receipt.output, bytes: receipt.output.bytes + 1 } },
-    { ...receipt, revision: WAFFLIFY_REVISION + 1 },
-    { ...receipt, profile: InterruptProfile.Supervised },
-    { ...receipt, fork: FORK_PROFILE },
-    { ...receipt, fork: "asyncify" },
-    { ...receipt, functions: [[3, 1, 0]] },
-    {
-      ...receipt,
+/** Receipts for prepared bytes `receipt` describes, each wrong in one way, by what is wrong. */
+const mismatches: readonly (readonly [string, (receipt: PreparedReceipt) => unknown])[] = [
+  [
+    "a receipt with another output sha256",
+    (r) => ({ ...r, output: { ...r.output, sha256: "0".repeat(64) } }),
+  ],
+  [
+    "a receipt with another output size",
+    (r) => ({ ...r, output: { ...r.output, bytes: r.output.bytes + 1 } }),
+  ],
+  ["a receipt with another tool revision", (r) => ({ ...r, revision: WAFFLIFY_REVISION + 1 })],
+  ["a receipt with another profile", (r) => ({ ...r, profile: InterruptProfile.Supervised })],
+  ["a receipt with a fork profile the bytes lack", (r) => ({ ...r, fork: FORK_PROFILE })],
+  ["a receipt with an unknown fork profile", (r) => ({ ...r, fork: "asyncify" })],
+  ["a receipt with an empty function run", (r) => ({ ...r, functions: [[3, 1, 0]] })],
+  [
+    "a receipt with function runs out of order",
+    (r) => ({
+      ...r,
       functions: [
         [9, 1, 2],
         [4, 1, 2],
       ],
-    },
-    { ...receipt, extra: true },
-    { ...receipt, source: { sha256: receipt.source.sha256 } },
-    [],
-  ]
-  for (const prepared of mismatches) {
-    const started = await installCat(bytes, prepared)
+    }),
+  ],
+  ["a receipt with an unknown key", (r) => ({ ...r, extra: true })],
+  [
+    "a receipt with a source without its size",
+    (r) => ({ ...r, source: { sha256: r.source.sha256 } }),
+  ],
+  ["an array as the receipt", () => []],
+]
+
+for (const [wrong, mismatch] of mismatches)
+  test(`${wrong} is ENOEXEC`, async () => {
+    const { bytes, receipt } = await prepare(wasiCat())
+    // The in-page cache already holds these bytes, prepared: no other receipt may reach that module.
+    await compileInterruptibleOwned(bytes, resolveProfile, { prepared: receipt })
+    const started = await installCat(bytes, mismatch(receipt))
     expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
-    await started.dispose()
-    runtime = undefined
-  }
-  // Unprepared bytes given a receipt are refused too: the receipt names other bytes.
+  })
+
+test("unprepared bytes given a receipt are ENOEXEC: the receipt names other bytes", async () => {
+  const source = wasiCat()
+  const { receipt } = await prepare(source)
   const started = await installCat(source, { ...receipt })
   expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
 })
@@ -182,33 +205,33 @@ test("a receipt is no proof of instrumentation: uninstrumented bytes are ENOEXEC
   const { receipt } = await prepare(source)
   // The receipt describes the plain bytes exactly; their missing interrupt imports refuse them.
   const plain = { ...receipt, output: await identity(source) }
-  const compiling = compileInterruptibleOwned(source, resolveProfile(true), { prepared: plain })
+  const compiling = compileInterruptibleOwned(source, resolveProfile, { prepared: plain })
   await expect(compiling).rejects.toBeInstanceOf(ExecutableFormatError)
   await expect(compiling).rejects.toThrow(/lacks the interrupt imports/)
 })
 
 test("a module exporting the fork ABI global needs a receipt naming the fork profile", async () => {
   const { bytes, receipt } = await prepare(forkExporting())
-  const unforked = compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: receipt })
+  const unforked = compileInterruptibleOwned(bytes, resolveProfile, { prepared: receipt })
   await expect(unforked).rejects.toBeInstanceOf(ExecutableFormatError)
   await expect(unforked).rejects.toThrow(/fork profile does not match/)
   const forked = { ...receipt, fork: FORK_PROFILE }
-  const module = await compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: forked })
+  const module = await compileInterruptibleOwned(bytes, resolveProfile, { prepared: forked })
   expect(module).toBeInstanceOf(WebAssembly.Module)
 })
 
-test("one source loader registered with and without a receipt loads each way", async () => {
-  const { bytes, receipt } = await prepare(wasiCat())
-  // Package programs each get their own loader; a page registering one loader twice shares it.
-  const load = async () => bytes
-  const definitions = {
-    "/bin/cat": { adapter: "cat", source: load, prepared: receipt },
-    "/bin/plain": { adapter: "cat", source: load },
-  }
-  for (const order of [
-    ["/bin/cat", "/bin/plain"],
-    ["/bin/plain", "/bin/cat"],
-  ] as const) {
+for (const order of [
+  ["/bin/cat", "/bin/plain"],
+  ["/bin/plain", "/bin/cat"],
+] as const)
+  test(`one source loader registered with and without a receipt loads each way, ${order[0]} first`, async () => {
+    const { bytes, receipt } = await prepare(wasiCat())
+    // Package programs each get their own loader; a page registering one loader twice shares it.
+    const load = async () => bytes
+    const definitions = {
+      "/bin/cat": { adapter: "cat", source: load, prepared: receipt },
+      "/bin/plain": { adapter: "cat", source: load },
+    }
     runtime = createRuntime()
     runtime.registerAdapter("cat", programLauncher(runtime))
     await runtime.filesystem.writeFile("/hello", "prepared")
@@ -221,15 +244,41 @@ test("one source loader registered with and without a receipt loads each way", a
     // Without its receipt, the same loader's bytes go through the rewriter, which refuses
     // instrumented bytes.
     expect((await runtime.spawn("/bin/plain", ["/hello"]).result).exit).toEqual(refused)
-    await runtime.dispose()
-    runtime = undefined
-  }
+  })
+
+test("registration checks a frozen copy of the receipt, not the page's object", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  const page = structuredClone(receipt) as { -readonly [K in keyof PreparedReceipt]: unknown }
+  const started = await installCat(bytes, page)
+  // Changed after registration and before the first exec, which is when the loader reads it.
+  page.output = { bytes: 1, sha256: "0".repeat(64) }
+  page.revision = WAFFLIFY_REVISION + 1
+  const result = await started.spawn("/bin/cat", ["/hello"]).result
+  expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
+})
+
+test("a receipt that is not plain data is a TypeError at registration", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  runtime = createRuntime()
+  runtime.registerAdapter("cat", programLauncher(runtime))
+  const prepared = { ...receipt, profile: () => InterruptProfile.Ordinary } as never
+  expect(() =>
+    runtime!.registerProgram("/bin/cat", { adapter: "cat", source: async () => bytes, prepared }),
+  ).toThrow(TypeError)
+})
+
+test("a receipt that refers back to itself registers, and its program is refused at exec", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  const cyclic: Record<string, unknown> = { ...receipt }
+  cyclic.self = cyclic
+  const started = await installCat(bytes, cyclic)
+  expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
 })
 
 test("a receipt from another tool revision names the rebuild", async () => {
   const { bytes, receipt } = await prepare(wasiCat())
   const stale = { ...receipt, revision: WAFFLIFY_REVISION + 1 }
-  const compiling = compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: stale })
+  const compiling = compileInterruptibleOwned(bytes, resolveProfile, { prepared: stale })
   await expect(compiling).rejects.toBeInstanceOf(ExecutableFormatError)
   await expect(compiling).rejects.toThrow(/Rebuild the program package/)
 })
@@ -237,7 +286,7 @@ test("a receipt from another tool revision names the rebuild", async () => {
 test("a symbol sidecar binds to a prepared module through its receipt", async () => {
   const source = wasiCat()
   const { bytes, receipt } = await prepare(source)
-  const module = await compileInterruptibleOwned(bytes, resolveProfile(true), {
+  const module = await compileInterruptibleOwned(bytes, resolveProfile, {
     prepared: receipt,
     symbolDiagnostics: true,
   })

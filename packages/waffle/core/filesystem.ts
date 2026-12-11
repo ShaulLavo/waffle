@@ -85,6 +85,23 @@ function makedev(major: number, minor: number): bigint {
   )
 }
 
+/**
+ * The `st_dev` numbers set aside before vfs/device-ids.ts numbers the filesystem instances. Both
+ * are major 0, as Linux numbers the filesystems it makes up itself, so `major()` reads 0 and
+ * `minor()` the value.
+ */
+export const ReservedDevice = objectFreeze({
+  /** The files the runtime answers itself: the synthetic `/etc` files and a bare `/dev/null`. */
+  RUNTIME: 1,
+  /**
+   * devfs. Like Linux's devtmpfs it is one filesystem however often it is mounted, so a terminal's
+   * descriptor reports it without asking the kernel.
+   */
+  DEVFS: 2,
+})
+/** The first device number vfs/device-ids.ts gives a filesystem instance. */
+export const FIRST_FILESYSTEM_DEVICE = 3
+
 /** The number each Waffle character device reports in `st_rdev`, as Linux numbers it. */
 export const DeviceNumber = objectFreeze({
   NULL: makedev(DeviceMajor.MEM, 3),
@@ -111,7 +128,8 @@ export type TtyDeviceIdentity =
 
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink" | "fifo"
-  dev?: number
+  /** The filesystem holding the inode (`st_dev`); see docs/host-abi.md, "File identity". */
+  dev: number
   ino: number
   /** Exact 64-bit unsigned inode number when `ino` may exceed `Number.MAX_SAFE_INTEGER`. */
   readonly ino64?: bigint
@@ -268,6 +286,15 @@ export interface FileSystem {
    * the source description has.
    */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle
+  /**
+   * Open an end of the FIFO `handle` names, a lookup this call consumes, with exactly `intent`'s
+   * access: the kernel parks the open until a partner arrives when POSIX says so, and returns the
+   * kernel slot it installed, which the descriptor table adopts as a relayed pipe end. Only a
+   * filesystem whose kernel holds FIFO ends has it. `control` is the lane's blocking-wait hooks, as
+   * a lock wait takes them: a pending signal cancels a parked open (`EINTR`), and a job stop
+   * cancels it and runs it again once the process continues.
+   */
+  openFifo?(handle: FileHandle, intent: RetainIntent, control?: LockWaitControl): number
   release(handle: FileHandle): void
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -502,6 +529,11 @@ export interface AdoptedSlot {
   readonly directoryWake: boolean
   /** A terminal description opened through `/dev/tty` (`KernelEndpoint.viaCtty`). */
   readonly viaCtty: boolean
+  /**
+   * Only the kernel serves the endpoint, to every lane (a FIFO end): its status flags
+   * (`O_NONBLOCK`) are the kernel description's.
+   */
+  readonly kernelStatus: boolean
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -526,6 +558,11 @@ export interface DescriptorControl {
    * checks each against the exact grant of its handle's slot when each request starts.
    */
   withGrantRights<T>(checks: readonly GrantRightCheck[], run: () => T): T
+  /**
+   * Run guest call `call` with `args`, again from the start while another image of the process
+   * replaced a descriptor it named before any of its kernel requests changed state.
+   */
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
@@ -573,15 +610,17 @@ export interface DescriptorControl {
   ): KernelBinding | number
   /**
    * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged
-   * the lane's attach; before that, the read first waits for the acknowledgement.
+   * the lane's attach; before that, the read first waits for the acknowledgement. That wait is
+   * kernel-internal and killable only: `wait`'s fatal signal unwinds it and its job stop parks it
+   * until continue. Any other signal stays pending, so no lookup fails with `EINTR`.
    */
-  slotOccupied(fd: number): boolean
+  slotOccupied(fd: number, wait?: LockWaitControl): boolean
   /**
    * The guest-numbered fds the kernel may hold a slot at, ascending, read without a kernel call
-   * once the kernel has acknowledged the lane's attach. A superset: confirm each with
-   * `slotOccupied` or `adoptSlot`.
+   * once the kernel has acknowledged the lane's attach, waiting for it as `slotOccupied` does. A
+   * superset: confirm each with `slotOccupied` or `adoptSlot`.
    */
-  listSlots(): readonly number[]
+  listSlots(wait?: LockWaitControl): readonly number[]
   /**
    * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
    * table never bound. Negative = -WASI errno.

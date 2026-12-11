@@ -10,6 +10,7 @@ import {
 } from "../proc/owner/lane.js"
 import { ProcessErrno } from "../proc/types.js"
 import type { DeliveryRun } from "./fixtures/attachment-delivery-worker.js"
+import { describeValue } from "./support/describe-value.js"
 
 /**
  * blocked and spinning: the page terminates the image as soon as it counted its messages.
@@ -125,7 +126,7 @@ async function one(run: number, mode: DeliveryMode): Promise<Outcome> {
     const payload = joins.payload(KEY, 1, true).then(
       (attachment) => (settled = malformed(run, attachment!) ?? "delivered"),
       (error: { errno?: number }) =>
-        (settled = error?.errno === ProcessErrno.SRCH ? "refused" : String(error)),
+        (settled = error?.errno === ProcessErrno.SRCH ? "refused" : describeValue(error)),
     )
     worker.postMessage("go")
     if (!spinUntilCounted(view)) return `run ${run}: the image never counted its messages`

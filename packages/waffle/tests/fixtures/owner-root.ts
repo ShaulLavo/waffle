@@ -1,0 +1,35 @@
+import { OWNER_DOORBELL_BYTES } from "../../proc/owner/lane.js"
+import { OwnerControlType } from "../../proc/owner/message-types.js"
+import { ProcessOwnerService, type OwnerPageMessage } from "../../proc/owner/service.js"
+import { PipePublicationRegistry } from "../../proc/pipe/registry.js"
+import { createWorkerProcessTransport } from "../../proc/worker-client.js"
+
+/**
+ * An owner service with its doorbell and a session leader's root, recording every page message it
+ * posts. `cleanup` receives the service's stop.
+ */
+export function mountOwnerRoot(
+  root: { readonly key: number; readonly contextKey: number },
+  cleanup: (() => void)[],
+) {
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
+  const leader = createWorkerProcessTransport({ capacity: 8 })
+  const pipes = new PipePublicationRegistry()
+  pipes.registerProcess(leader.pid)
+  const pages: OwnerPageMessage[] = []
+  const service = new ProcessOwnerService({ postMessage: (message) => pages.push(message) })
+  cleanup.push(() => service.stop())
+  service.handle({ type: OwnerControlType.DOORBELL, doorbell })
+  service.handle({
+    type: OwnerControlType.ROOT,
+    key: root.key,
+    directory: leader.directory,
+    slot: leader.slot,
+    pid: leader.pid,
+    contextKey: root.contextKey,
+    identity: leader.identity,
+    pipeRegistry: pipes.handle(),
+    vfsAllocator: new SharedArrayBuffer(8),
+  })
+  return { doorbell, leader, pages, service }
+}

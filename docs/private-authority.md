@@ -109,8 +109,7 @@ with captured atomics before dropping its transfer fence. A tagged cell for the 
 staged exec generation until the broker confirms transfer or discard.
 
 The page-only supervisor, table, registry, broker and lazy facade are named in
-`trustedModules`. The Node WASI descriptor adapter is also trusted because it is an explicit
-Node embedding leaf and is not imported by the guest bootstrap. `WorkerPipeBroker` alone is
+`trustedModules`. `WorkerPipeBroker` alone is
 page-owned; the codec and endpoint adapters in the same file remain checked. The intrinsic module is a manually
 reviewed capture-time trust root; its native-conversion arguments are also checked.
 The VFS kernel Worker, its engine, lane dispatcher and storage drivers are not
@@ -187,19 +186,6 @@ known calls, and check that real process lifecycles expose zero private values.
 `proc/command-runner.ts` and `proc/command-stdio.ts` run only on the page and are lazy-loaded for host commands. Their trusted-module classification does not extend to guest bootstrap. The command context borrows asynchronous stdio and copied root-local process data. It never receives the descriptor table, filesystem connection, process service, or raw supervisor. Host commands remain trusted JavaScript in the page realm, not a sandbox.
 
 Delegated command signals are broker-created closures bound to the actual admitted holder, its root record, the root controller's captured package grant, and the target found at delivery. No command field supplies an anchor or a caller PID. Installation alone grants nothing. Root-local copied queries and a `send` method are the only process operations in the command context. The existing guest authority checks are unchanged.
-
-## Internal threaded process boundary
-
-The source-admitted threaded path keeps `thread/runtime-owner.ts` on the page and
-`thread/service-worker.ts` with `thread/service.ts` in the dedicated canonical service
-Worker. Neither executes guest code. The guest entry, imports, terminal adapter and
-lane implementation are checked through the `thread/guest-bootstrap.ts` root. This
-classification does not exempt their buffers, collections or callbacks.
-
-Argument and environment byte arrays are copied immutable launch payload, not process
-controls. Their construction and byte-length reads still use captured array and typed-array
-operations. Terminal wait timers use captured scheduling and cancellation functions because
-the callbacks retain private wait ownership. No payload exception is added for either path.
 
 ## Operation diagnostics
 

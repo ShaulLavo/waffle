@@ -27,6 +27,8 @@ export interface ImportEdge {
   readonly typeOnly: boolean
   /** True for `new Worker(new URL(...))` and `new SharedWorker(new URL(...))` entries. */
   readonly workerEntry: boolean
+  /** An `import()`, inline `import("…").Type` or Worker entry: nothing the module loads eagerly. */
+  readonly dynamic: boolean
 }
 
 /** Pure text-derived import specifier before filesystem path resolution. */
@@ -36,6 +38,7 @@ export interface RawImportSpecifier {
   readonly names: readonly string[]
   readonly typeOnly: boolean
   readonly workerEntry: boolean
+  readonly dynamic: boolean
 }
 
 /** Top-level declaration extracted purely from one parsed module's text. */
@@ -168,8 +171,9 @@ function extractRawImports(source: string, parsed: Parsed): RawImportSpecifier[]
     names: readonly string[],
     typeOnly: boolean,
     workerEntry = false,
+    dynamic = false,
   ) => {
-    raw.push({ specifier, line: lineAt(source, start), names, typeOnly, workerEntry })
+    raw.push({ specifier, line: lineAt(source, start), names, typeOnly, workerEntry, dynamic })
   }
   for (const item of parsed.module.staticImports) {
     const names = item.entries.map((entry) => loaded(entry.importName))
@@ -185,7 +189,7 @@ function extractRawImports(source: string, parsed: Parsed): RawImportSpecifier[]
     const specifier = literalValue(specNode)
     const typeOnly = node.type === "TSImportType"
     const names = typeOnly ? [qualifierName(node.qualifier)] : ["*"]
-    if (specifier) add(specifier, node.start, names, typeOnly, workerEntry)
+    if (specifier) add(specifier, node.start, names, typeOnly, workerEntry, true)
   }
   return raw
 }
@@ -206,6 +210,7 @@ export function resolveImportEdges(
         names: raw.names,
         typeOnly: raw.typeOnly,
         workerEntry: raw.workerEntry,
+        dynamic: raw.dynamic,
       })
     }
   }
@@ -316,13 +321,23 @@ function readEdges(
   return edges
 }
 
+/** Which edges a walk follows. */
+type EdgeFilter = (edge: ImportEdge) => boolean
+/** Every edge, type-only ones included. */
+const anyEdge: EdgeFilter = () => true
+/** Edges that load code: value imports, `import()` and Worker entries. */
+const loadsCode: EdgeFilter = (edge) => !edge.typeOnly
+/** Edges that load code before any dynamic import runs. */
+const loadsEagerly: EdgeFilter = (edge) => !edge.typeOnly && !edge.dynamic
+
 function walkReachable(
   roots: readonly string[],
   root: string,
   cache: Map<string, readonly ImportEdge[]>,
-  includeTypeOnly: boolean,
+  follows: EdgeFilter,
   workers?: Set<string>,
   contentCache?: ParsedContentCache,
+  importers?: Map<string, string>,
 ): Set<string> {
   const visited = new Set<string>()
   const pending = Array.from(roots)
@@ -333,9 +348,10 @@ function walkReachable(
     if (!edges) continue
     visited.add(path)
     for (const edge of edges) {
-      if (!includeTypeOnly && edge.typeOnly) continue
+      if (!follows(edge)) continue
       if (workers && edge.workerEntry && existsSync(join(root, edge.target)))
         workers.add(edge.target)
+      if (importers && !importers.has(edge.target)) importers.set(edge.target, path)
       pending.push(edge.target)
     }
   }
@@ -346,9 +362,9 @@ function walkReachable(
 export function reachableGraph(roots: readonly string[], root = packageRoot): ReachableGraph {
   const cache = new Map<string, readonly ImportEdge[]>()
   const workerSet = new Set<string>()
-  const files = walkReachable(roots, root, cache, false, workerSet)
-  const allFiles = walkReachable(roots, root, cache, true)
-  return { files, allFiles, workers: Array.from(workerSet).sort() }
+  const files = walkReachable(roots, root, cache, loadsCode, workerSet)
+  const allFiles = walkReachable(roots, root, cache, anyEdge)
+  return { files, allFiles, workers: Array.from(workerSet).toSorted() }
 }
 
 /** Files that code loaded from `roots` can load, following every edge that loads code. */
@@ -357,5 +373,22 @@ export function reachableFiles(
   root = packageRoot,
   contentCache?: ParsedContentCache,
 ): Set<string> {
-  return walkReachable(roots, root, new Map(), false, undefined, contentCache)
+  return walkReachable(roots, root, new Map(), loadsCode, undefined, contentCache)
+}
+
+/**
+ * Files a module graph loads before any dynamic import runs: static value imports and re-exports
+ * only, as the generated entry points load them unbundled. A bundler may inline a constant and
+ * drop its module; this graph keeps it. Each file maps to the file whose import first reached it,
+ * and a root to `undefined`. It over-approximates: an import with any specifier not marked `type`
+ * counts even when its names are used only as types, which the entry points elide; the fix is to
+ * write `import type`.
+ */
+export function eagerFiles(
+  roots: readonly string[],
+  root = packageRoot,
+): Map<string, string | undefined> {
+  const importers = new Map<string, string>()
+  const files = walkReachable(roots, root, new Map(), loadsEagerly, undefined, undefined, importers)
+  return new Map(Array.from(files, (file) => [file, importers.get(file)]))
 }

@@ -18,7 +18,7 @@ bun scripts/program-release.ts --tag "$PROGRAM_TAG" --out "$OUTPUT" \
 
 The script derives program family asset URLs under
 `https://github.com/<repository>/releases/download/<tag>/`. The default repository is
-`ShaulLavo/waffle`. `--asset-origin URL` instead places them under `<URL>/<tag>/`, for example
+`waffle-computer/kernel`. `--asset-origin URL` instead places them under `<URL>/<tag>/`, for example
 `https://packages.waffleos.dev/v1/program-releases`. The origin must be a plain HTTPS prefix. The
 release then packs every family-to-family edge and corresponding-source URL against that origin.
 The npm and GitHub release publisher accepts only GitHub-origin releases, so the workflow's
@@ -246,13 +246,13 @@ For releases built by `.github/workflows/program-release.yml`, those staged GitH
 bun scripts/program-rebind.ts \
   --from-tag programs-v0.0.13 \
   --from-manifest-sha256 <source-manifest-sha256> \
-  --from-assets /work/tmp/programs-v0.0.13 \
+  --from-assets /absolute/path/programs-v0.0.13 \
   --tag "$NEW_PROGRAM_TAG" --out "$OUTPUT" \
   --runtime-url "https://registry.npmjs.org/@waffle-os/runtime/-/runtime-${RUNTIME_VERSION}.tgz" \
   --runtime-sha256 "$RUNTIME_SHA256" \
   --runtime-tarball "$RUNTIME_ARCHIVE" --host-interface "$HOST_INTERFACE" \
   --runtime-source-commit "$RUNTIME_SOURCE_COMMIT" \
-  --historical-root /work/worktrees/waffle/checker-3050f69 \
+  --historical-root /absolute/path/checker-3050f69 \
   --acceptance "$PWD/tools/family-packed-app.ts"
 ```
 

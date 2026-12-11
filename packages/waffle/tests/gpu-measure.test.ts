@@ -220,7 +220,7 @@ test("Safari capability rejection deletes only the allocated session and closes 
     expect(deleted).toEqual(["/session/owned-session"])
   } finally {
     await runner.close()
-    server.stop(true)
+    await server.stop(true)
   }
 })
 
@@ -251,7 +251,7 @@ test("a definitive Safari session rejection leaves no session to clean up", asyn
     expect(deleted).toEqual([])
   } finally {
     await runner.close().catch(() => {})
-    server.stop(true)
+    await server.stop(true)
   }
 })
 
@@ -279,6 +279,6 @@ test("unknown Safari allocation failures keep cleanup uncertainty visible", asyn
     await expect(runner.close()).rejects.toThrow("cleanup failed")
   } finally {
     await runner.close().catch(() => {})
-    server.stop(true)
+    await server.stop(true)
   }
 })

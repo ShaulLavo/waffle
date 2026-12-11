@@ -1,9 +1,8 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
-// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo,
-// create-slash and open-slash cases print the same lines natively on Linux
-// under umask 022; stat-blocks, principal, spawn-umask and fifo-open are
-// Waffle-only.
+// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open, fifo-peers,
+// poll-hangups, pty-hangup, readdir-types, create-slash and open-slash cases print the same
+// lines natively on Linux under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
 // `plain` case on stock Preview 1 hosts.
@@ -11,12 +10,17 @@
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
 #include <wasi/libc-find-relpath.h>
@@ -28,6 +32,21 @@ static const char *at(int slot, const char *dir, const char *name) {
   snprintf(path_buffer[slot], sizeof path_buffer[slot], "%s/%s", dir, name);
   return path_buffer[slot];
 }
+
+static const char *access_name(int flags) {
+  switch (flags & O_ACCMODE) {
+  case O_RDONLY:
+    return "rdonly";
+  case O_WRONLY:
+    return "wronly";
+  case O_RDWR:
+    return "rdwr";
+  default:
+    return "other";
+  }
+}
+
+static int nonblocking(int fd) { return (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0; }
 
 static const char *error_name(int error) {
   switch (error) {
@@ -57,8 +76,18 @@ static const char *error_name(int error) {
     return "ELOOP";
   case ERANGE:
     return "ERANGE";
+  case ENXIO:
+    return "ENXIO";
+  case EAGAIN:
+    return "EAGAIN";
+  case ESPIPE:
+    return "ESPIPE";
   case EPERM:
     return "EPERM";
+  case EPIPE:
+    return "EPIPE";
+  case ENOTTY:
+    return "ENOTTY";
   default:
     return strerror(error);
   }
@@ -519,23 +548,230 @@ static void fifo_case(const char *dir) {
   close(parent);
 }
 
-// Opening a FIFO is not implemented yet: whatever the flags, the open fails
-// ENOTSUP before it takes a descriptor or changes the node. Linux blocks or
-// opens instead, so the case is Waffle's own.
+// Opening a FIFO within one process: with no reader a nonblocking writer fails
+// ENXIO, a nonblocking reader opens alone, a nonblocking writer then finds it,
+// bytes pass, and EOF follows the last writer. O_RDWR never waits, and O_TRUNC
+// and O_CREAT change nothing. Blocking opens need a partner in another process.
 static void fifo_open_case(const char *dir) {
   const char *fifo = at(0, dir, "fifo");
   if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
-  refused_line("open-read", open(fifo, O_RDONLY));
-  refused_line("open-read-nonblock", open(fifo, O_RDONLY | O_NONBLOCK));
-  refused_line("open-write-trunc", open(fifo, O_WRONLY | O_TRUNC));
-  refused_line("open-creat", open(fifo, O_RDWR | O_CREAT, 0600));
+  refused_line("open-write-nonblock-alone", open(fifo, O_WRONLY | O_NONBLOCK));
+  int reader = open(fifo, O_RDONLY | O_NONBLOCK);
+  if (reader < 0) fail("open reader");
+  char buffer[16];
+  printf("read-before-writer %zd\n", read(reader, buffer, sizeof buffer));
+  int writer = open(fifo, O_WRONLY | O_NONBLOCK | O_TRUNC);
+  if (writer < 0) fail("open writer");
+  printf("getfl reader=%s writer=%s nonblock=%d\n", access_name(fcntl(reader, F_GETFL)),
+         access_name(fcntl(writer, F_GETFL)), nonblocking(reader));
+  printf("write %zd\n", write(writer, "fifo", 4));
+  ssize_t got = read(reader, buffer, sizeof buffer);
+  printf("read %zd %.*s\n", got, (int)(got > 0 ? got : 0), buffer);
+  refused_line("read-empty", (int)read(reader, buffer, sizeof buffer));
+  if (fcntl(reader, F_SETFL, 0) != 0) fail("clear O_NONBLOCK");
+  printf("setfl nonblock=%d", nonblocking(reader));
+  if (fcntl(reader, F_SETFL, O_NONBLOCK) != 0) fail("set O_NONBLOCK");
+  printf(" restored=%d\n", nonblocking(reader));
+  close(writer);
+  printf("read-after-last-writer %zd\n", read(reader, buffer, sizeof buffer));
+  close(reader);
+  int both = open(fifo, O_RDWR | O_CREAT, 0600);
+  if (both < 0) fail("open O_RDWR");
+  printf("rdwr getfl=%s write=%zd", access_name(fcntl(both, F_GETFL)), write(both, "xy", 2));
+  got = read(both, buffer, sizeof buffer);
+  printf(" read=%zd %.*s\n", got, (int)(got > 0 ? got : 0), buffer);
+  struct stat st;
+  if (fstat(both, &st) != 0) fail("fstat fifo");
+  printf("fstat fifo=%d\n", S_ISFIFO(st.st_mode));
+  errno = 0;
+  off_t sought = lseek(both, 0, SEEK_SET);
+  printf("lseek %lld %s\n", (long long)sought, error_name(errno));
+  close(both);
   refused_line("open-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
   refused_line("open-directory", open(fifo, O_RDONLY | O_DIRECTORY));
   kind_line("fifo-unchanged", fifo);
-  struct stat st;
   if (stat(fifo, &st) != 0) fail("stat fifo");
   printf("fifo-size %lld\n", (long long)st.st_size);
 }
+
+#ifndef POSIX_MODES_PLAIN
+// Every revents bit by name, in this order. wasi-libc defines POLLIN as
+// POLLRDNORM and POLLOUT as POLLWRNORM, so a bit prints under its first name
+// only, and a bit with no name here prints in hex.
+static const struct {
+  short bit;
+  const char *name;
+} poll_bits[] = {
+    {POLLIN, "IN"},         {POLLPRI, "PRI"},       {POLLOUT, "OUT"},
+    {POLLERR, "ERR"},       {POLLHUP, "HUP"},       {POLLNVAL, "NVAL"},
+    {POLLRDNORM, "RDNORM"}, {POLLWRNORM, "WRNORM"},
+};
+
+static void poll_line(const char *label, int fd, short events) {
+  struct pollfd entry = {.fd = fd, .events = events};
+  if (poll(&entry, 1, 0) < 0) fail("poll");
+  printf("%s", label);
+  int rest = entry.revents;
+  const char *separator = " ";
+  for (size_t i = 0; i < sizeof poll_bits / sizeof poll_bits[0]; i++) {
+    if ((rest & poll_bits[i].bit) == 0) continue;
+    printf("%s%s", separator, poll_bits[i].name);
+    rest &= ~poll_bits[i].bit;
+    separator = "|";
+  }
+  if (rest != 0) printf("%s0x%x", separator, rest);
+  if (entry.revents == 0) printf(" 0");
+  printf("\n");
+}
+
+static void read_line(const char *label, int fd) {
+  char buffer[16];
+  errno = 0;
+  ssize_t got = read(fd, buffer, sizeof buffer);
+  if (got < 0) {
+    refused_line(label, (int)got);
+    return;
+  }
+  printf("%s %zd%s%.*s\n", label, got, got ? " " : "", (int)got, buffer);
+}
+
+static int open_or_fail(const char *path, int flags, const char *what) {
+  int fd = open(path, flags);
+  if (fd < 0) fail(what);
+  return fd;
+}
+
+// A FIFO's peers within one process. A reader polls no hangup before any writer
+// came, a hangup once the last writer left, alone once the bytes are read, as
+// Linux's pipe_poll reports it, and none while a later writer is open, when a
+// read would block rather than end. An unlinked FIFO keeps serving its open
+// ends, and a new FIFO at the path is a separate pipe. A writer is writable,
+// and in error too once no reader is left, when a write fails EPIPE with
+// SIGPIPE ignored.
+static void fifo_peers_case(const char *dir) {
+  const char *fifo = at(0, dir, "fifo");
+  if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
+  int reader = open_or_fail(fifo, O_RDONLY | O_NONBLOCK, "open reader");
+  poll_line("poll-before-writer", reader, POLLIN);
+  int first = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open first writer");
+  printf("first-write %zd\n", write(first, "a", 1));
+  close(first);
+  poll_line("poll-after-writer", reader, POLLIN);
+  read_line("read-first", reader);
+  poll_line("poll-drained", reader, POLLIN);
+  read_line("read-no-writer", reader);
+  int second = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open second writer");
+  poll_line("poll-second-writer", reader, POLLIN);
+  read_line("read-second-writer", reader);
+  int third = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open third writer");
+  printf("second-write %zd\n", write(second, "b", 1));
+  close(second);
+  read_line("read-second", reader);
+  read_line("read-third-writer", reader);
+  poll_line("poll-third-writer", reader, POLLIN);
+  if (unlink(fifo) != 0) fail("unlink fifo");
+  printf("unlinked-write %zd\n", write(third, "c", 1));
+  read_line("read-unlinked", reader);
+  if (mkfifo(fifo, 0644) != 0) fail("mkfifo again");
+  int fresh = open_or_fail(fifo, O_RDONLY | O_NONBLOCK, "open fresh reader");
+  printf("old-write %zd\n", write(third, "d", 1));
+  read_line("read-fresh", fresh);
+  read_line("read-old", reader);
+  close(fresh);
+  if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) fail("ignore SIGPIPE");
+  poll_line("poll-writer", third, POLLOUT);
+  close(reader);
+  poll_line("poll-writer-no-reader", third, POLLOUT);
+  errno = 0;
+  ssize_t written = write(third, "e", 1);
+  printf("write-no-reader %zd %s\n", written, error_name(errno));
+  close(third);
+}
+
+static int open_pty_pair(int *slave, int raw) {
+  int master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) fail("posix_openpt");
+  *slave = open_or_fail(ptsname(master), O_RDWR | O_NOCTTY, "open slave");
+  if (!raw) return master;
+  struct termios settings;
+  if (tcgetattr(*slave, &settings) != 0) fail("tcgetattr");
+  cfmakeraw(&settings);
+  if (tcsetattr(*slave, TCSANOW, &settings) != 0) fail("tcsetattr");
+  return master;
+}
+
+static char label_buffer[64];
+
+static const char *labelled(const char *prefix, const char *name) {
+  snprintf(label_buffer, sizeof label_buffer, "%s-%s", prefix, name);
+  return label_buffer;
+}
+
+// Once its master closes, a pty slave is hung up, as Linux's tty_vhangup leaves
+// it: input still queued is discarded, every read ends with 0, blocking or not,
+// a write fails EIO, and so does every ioctl but TIOCSPGRP, which fails ENOTTY.
+static void pty_hangup_mode(const char *prefix, int raw) {
+  int slave;
+  int master = open_pty_pair(&slave, raw);
+  if (write(master, "ab\n", 3) != 3) fail("master write");
+  struct pollfd arrival = {.fd = slave, .events = POLLIN};
+  if (poll(&arrival, 1, 5000) != 1) fail("slave never became readable");
+  close(master);
+  read_line(labelled(prefix, "pending-read"), slave);
+  read_line(labelled(prefix, "read-again"), slave);
+  errno = 0;
+  ssize_t written = write(slave, "x", 1);
+  printf("%s %zd %s\n", labelled(prefix, "write"), written, error_name(errno));
+  struct termios settings;
+  refused_line(labelled(prefix, "tcgetattr"), tcgetattr(slave, &settings));
+  // Any group: the slave refuses TIOCSPGRP before it reads one.
+  refused_line(labelled(prefix, "tcsetpgrp"), tcsetpgrp(slave, 1));
+  close(slave);
+  master = open_pty_pair(&slave, raw);
+  close(master);
+  read_line(labelled(prefix, "empty-read"), slave);
+  if (fcntl(slave, F_SETFL, O_NONBLOCK) != 0) fail("slave O_NONBLOCK");
+  read_line(labelled(prefix, "nonblocking-read"), slave);
+  close(slave);
+}
+
+static void pty_hangup_case(void) {
+  pty_hangup_mode("canonical", 0);
+  pty_hangup_mode("raw", 1);
+}
+
+// Pseudoterminal hangups as Linux's poll reports them, asking for one direction at a
+// time as most programs do. A master is writable before its slave opens; once the slave
+// closed it is hung up, readable only while the slave's bytes remain, still writable,
+// and a read of the drained master fails EIO (n_tty_poll). A slave whose master closed
+// is hung up and in error both ways (hung_up_tty_poll). libc-process.c covers a pipe.
+static void poll_hangups_case(void) {
+  int master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) fail("posix_openpt");
+  if (fcntl(master, F_SETFL, O_NONBLOCK) != 0) fail("master O_NONBLOCK");
+  poll_line("master-alone-in", master, POLLIN);
+  poll_line("master-alone-out", master, POLLOUT);
+  int slave = open_or_fail(ptsname(master), O_RDWR | O_NOCTTY, "open slave");
+  printf("slave-write %zd\n", write(slave, "ab", 2));
+  // The slave's bytes reach the master asynchronously on Linux.
+  struct pollfd arrival = {.fd = master, .events = POLLIN};
+  if (poll(&arrival, 1, 5000) != 1) fail("master never became readable");
+  close(slave);
+  poll_line("master-hangup-in", master, POLLIN);
+  poll_line("master-hangup-out", master, POLLOUT);
+  read_line("master-read", master);
+  poll_line("master-drained-in", master, POLLIN);
+  read_line("master-read-drained", master);
+  close(master);
+  master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) fail("posix_openpt again");
+  slave = open_or_fail(ptsname(master), O_RDWR | O_NOCTTY | O_NONBLOCK, "open second slave");
+  close(master);
+  poll_line("slave-hangup-in", slave, POLLIN);
+  poll_line("slave-hangup-out", slave, POLLOUT);
+  close(slave);
+}
+#endif
 
 // A call that creates its final component finds an existing entry EEXIST even
 // behind a trailing slash, where a lookup of the same name says ENOTDIR.
@@ -970,6 +1206,43 @@ static void cwd_case(const char *dir) {
 }
 #endif
 
+#ifndef POSIX_MODES_PLAIN
+static const char *entry_type_name(int type) {
+  switch (type) {
+  case DT_REG:
+    return "reg";
+  case DT_FIFO:
+    return "fifo";
+  case DT_SOCK:
+    return "sock";
+  case DT_UNKNOWN:
+    return "unknown";
+  default:
+    return "other";
+  }
+}
+
+// How readdir and lstat name a regular file, a FIFO and a bound Unix socket side by side.
+static void readdir_types_case(const char *dir) {
+  int file = open(at(0, dir, "file"), O_CREAT | O_WRONLY, 0644);
+  if (file < 0) fail("create file");
+  close(file);
+  if (mkfifo(at(0, dir, "fifo"), 0644) != 0) fail("mkfifo");
+  struct sockaddr_un address = {.sun_family = AF_UNIX};
+  snprintf(address.sun_path, sizeof address.sun_path, "%s/sock", dir);
+  int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (sock < 0) fail("socket");
+  if (bind(sock, (struct sockaddr *)&address, sizeof address) != 0) fail("bind");
+  printf("readdir-types file=%s fifo=%s sock=%s\n", entry_type_name(entry_type(dir, "file")),
+         entry_type_name(entry_type(dir, "fifo")), entry_type_name(entry_type(dir, "sock")));
+  struct stat fifo_st, sock_st;
+  if (lstat(at(0, dir, "fifo"), &fifo_st) != 0) fail("lstat fifo");
+  if (lstat(address.sun_path, &sock_st) != 0) fail("lstat sock");
+  printf("readdir-types-lstat fifo=%d sock=%d\n", S_ISFIFO(fifo_st.st_mode), S_ISSOCK(sock_st.st_mode));
+  close(sock);
+}
+#endif
+
 // The glibc and musl dev_t layout, decoded here because wasi-libc installs no <sys/sysmacros.h>.
 static unsigned device_major(dev_t d) {
   return (unsigned)(((d >> 32) & 0xfffff000u) | ((d >> 8) & 0xfffu));
@@ -1018,6 +1291,10 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);
+  else if (strcmp(mode, "fifo-peers") == 0) fifo_peers_case(dir);
+  else if (strcmp(mode, "poll-hangups") == 0) poll_hangups_case();
+  else if (strcmp(mode, "pty-hangup") == 0) pty_hangup_case();
+  else if (strcmp(mode, "readdir-types") == 0) readdir_types_case(dir);
 #endif
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)

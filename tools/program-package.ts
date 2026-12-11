@@ -15,8 +15,15 @@ import { basename, dirname, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 import { brotliDecompressSync, gunzipSync } from "node:zlib"
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
+import {
+  preparedModuleSuffix,
+  preparedReceiptOf,
+  preparedReference,
+  wafflifyPreparation,
+} from "./program-wafflify.ts"
 import { assertNoRetiredRuntimeFsImports, stripWasmNames } from "./program-build-tools.ts"
 import { programSymbolsReference } from "./program-symbols.ts"
+import type { PreparedReceipt } from "../packages/waffle/interrupt/prepared.ts"
 import { noticeFile, wasiLibcNoticePaths, wasmFile } from "./program-notices.ts"
 import { assertWaffleFamilyManifest } from "../packages/waffle/tooling/host-interface.ts"
 
@@ -169,6 +176,23 @@ function admitProgramSymbols(
   }
 }
 
+/** The package index imports each program's receipt from the generated module beside it, which
+ * must be exactly the receipt the validated derivation records. */
+function admitPreparedReference(
+  root: string,
+  files: readonly string[],
+  wasm: string,
+  derivation: Record<string, unknown>,
+) {
+  const reference = wasm.replace(/\.wasm$/, preparedModuleSuffix)
+  assert.ok(files.includes(reference), `Missing declared prepared receipt: ${reference}`)
+  assert.equal(
+    requiredFile(root, reference).toString(),
+    preparedReference(basename(wasm, ".wasm"), preparedReceiptOf(derivation)),
+    `Prepared receipt reference differs: ${reference}`,
+  )
+}
+
 /** Admission consumes prepared artifacts only; it never builds or fetches them. */
 export function admitProgramPackage(root: string, options: AdmitProgramOptions = {}): string[] {
   return admitProgram(root, options).files
@@ -240,9 +264,10 @@ function admitProgram(
       name === "assets/python.wasm" ? requiredFile(root, "assets/python-build.json") : undefined
     const receipt = record(JSON.parse(requiredFile(root, sidecar).toString()))
     const symbols = admitProgramSymbols(root, files, name, receipt, (symbolBytes) =>
-      validateProgramDerivation(receipt, bytes, producer, symbolBytes),
+      validateProgramDerivation(receipt, bytes, producer, symbolBytes, wafflifyPreparation),
     )
     for (const symbol of symbols.names.concat(symbols.companions)) boundSymbols.add(symbol)
+    admitPreparedReference(root, files, name, receipt)
     const discovered = admitProgramCompanions(root, name, bytes, requireCompanions).concat(
       symbols.companions,
     )
@@ -291,6 +316,26 @@ export function verifyProgramTarball(root: string, archive: string): void {
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+/**
+ * One program from an extracted package archive, for the packed-package tests: its guest bytes and
+ * the validated receipt its shipped derivation records. Packing admits a package only when the
+ * generated module its index imports renders exactly that receipt.
+ */
+export function readPackedProgram(
+  extractDir: string,
+  name: string,
+): { readonly bytes: Uint8Array; readonly prepared: PreparedReceipt } {
+  assert.equal(basename(name), name, `Expected a program name, not a path: ${name}`)
+  const dist = resolve(extractDir, "package/dist")
+  const derivation: unknown = JSON.parse(
+    readFileSync(resolve(dist, `${name}-program.json`), "utf8"),
+  )
+  return {
+    bytes: readFileSync(resolve(dist, `${name}.wasm`)),
+    prepared: preparedReceiptOf(derivation),
   }
 }
 

@@ -16,7 +16,7 @@ export function catalogMountHarness(register: typeof afterEach) {
   const releases: (() => void)[] = []
   register(async () => {
     for (const release of releases.splice(0)) release()
-    for (const stop of cleanup.splice(0).reverse())
+    for (const stop of cleanup.splice(0).toReversed())
       await Promise.resolve()
         .then(stop)
         .catch(() => {})

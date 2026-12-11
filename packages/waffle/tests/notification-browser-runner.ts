@@ -3,9 +3,12 @@ import { navigateTestPage } from "../testing/browser-navigation.js"
 import { chromium } from "playwright"
 import { launchTracked } from "../testing/browser-processes.js"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
 import { fileURLToPath } from "node:url"
+import {
+  checkBrowserTmpdir,
+  RUNNER_TMP_PREFIX,
+  scratchTemplate,
+} from "../testing/browser-tmpdir.js"
 import {
   closeBrowserResources,
   type BrowserResourceOwner,
@@ -23,7 +26,7 @@ let cleaning: Promise<void> | undefined
 function cleanup(): Promise<void> {
   return (cleaning ??= (async () => {
     const errors = await closeBrowserResources(contexts, browsers)
-    server?.stop(true)
+    await server?.stop(true)
     if (scratch && browsers.size === 0) await rm(scratch, { recursive: true, force: true })
     if (errors.length) throw new AggregateError(errors, "notification browser cleanup")
   })())
@@ -35,7 +38,9 @@ process.once("SIGTERM", stop)
 process.once("SIGINT", stop)
 const deadline = setTimeout(stop, 60000)
 try {
-  scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wnotify-"))
+  scratch = await mkdtemp(scratchTemplate(RUNNER_TMP_PREFIX))
+  // No caller root: like the isolated runner, a failure names STORAGE_SCRATCH_ROOT.
+  await checkBrowserTmpdir(scratch, undefined, RUNNER_TMP_PREFIX)
   console.log(
     JSON.stringify({
       resources: "notification-browser",

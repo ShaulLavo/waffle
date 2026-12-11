@@ -106,7 +106,7 @@ export interface MountFlags {
   readonly nodev: boolean
 }
 
-export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind"
+export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "host" | "bind"
 
 /** The filesystem drivers a mount can name and a driver reports as its `kind`. */
 export const DriverKind = objectFreeze({
@@ -114,6 +114,7 @@ export const DriverKind = objectFreeze({
   DISKFS: "diskfs",
   PROCFS: "procfs",
   DEVFS: "devfs",
+  HOST: "host",
 } as const)
 
 /** Where the root filesystem keeps its data. */
@@ -164,6 +165,11 @@ export interface OpenOptions {
   readonly noFollow?: boolean
   readonly directory?: boolean
   readonly mode?: number
+  /**
+   * The caller opens a FIFO end through the kernel's FIFO table: a FIFO target then opens as the
+   * node's retained inode, and `VfsOpenFile.fifo` says so. Without it every FIFO target is refused.
+   */
+  readonly fifo?: boolean
 }
 
 export interface LockRequest {
@@ -294,6 +300,11 @@ export interface ContentRoot {
   readonly revisionToken: bigint
   /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
   readonly verifiedDigest?: string
+  /**
+   * `false` when `fileIdentity` and `contentVersion` do not prove this revision's bytes, so a
+   * result keyed on them must not be reused for another capture. Absent means `true`.
+   */
+  readonly reusable?: boolean
 }
 
 export interface VfsExecutableProbe {
@@ -304,12 +315,22 @@ export interface VfsExecutableProbe {
   readonly entryVersion: NamespaceVersion
   readonly size: bigint
   readonly verifiedDigest?: string
+  /** As `ContentRoot.reusable`. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
 }
 
 export interface VfsExecutableLease extends VfsExecutableProbe {
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
   release(): Promise<void>
+}
+
+/** How a new open file description may use its inode, fixed at the open. */
+export interface DescriptionAccess {
+  readonly read: boolean
+  readonly write: boolean
+  /** `O_APPEND` at the open; `fcntl(F_SETFL)` can change the description's flag later. */
+  readonly append: boolean
 }
 
 export interface ParentLink {
@@ -476,9 +497,11 @@ export interface AppliedMutation {
  * Canonical driver boundary (Spec Section 3.2).
  * VFS owns traversal, credentials, mounts, OFDs, locks and watch routing;
  * drivers own inode/directory storage and backing I/O.
+ * Drivers are leaves: the engine calls them inside its own serialized mutations and open paths,
+ * so no driver method may call back into the VFS.
  */
 export interface FilesystemDriver {
-  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs"
+  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs" | "host"
   readonly volumeId: VolumeId
   readonly devId: bigint
   readonly rootInode: InodeId
@@ -502,6 +525,14 @@ export interface FilesystemDriver {
     offset: bigint,
     into: Uint8Array,
   ): Promise<number>
+  /**
+   * Up to `limit` entries of a directory, in a total order over names that the driver fixes (tmpfs
+   * compares name bytes; diskfs compares length, then bytes). A page starts strictly after
+   * `cursor.afterName` in that order, or at the first entry when it is absent. Across one listing,
+   * every entry present for its whole duration is returned exactly once. An entry added, removed
+   * or renamed while the listing runs may or may not appear, so a snapshot and a live read both
+   * conform.
+   */
   readDirectory(
     context: CallerContext,
     inode: InodeId,
@@ -522,6 +553,23 @@ export interface FilesystemDriver {
   captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>
   releaseRevision(revision: ContentRoot): void
 
+  /**
+   * A new open file description of `inode`, of any kind, awaited before the VFS builds it; a
+   * rejection or a synchronous throw fails the open. `access` is the description's access as of
+   * the open. An `O_CREAT` open awaits it inside the engine's namespace mutation.
+   * Descriptions shared by `dup`, fork, spawn or descriptor passing call neither hook, and reads or
+   * writes made outside a description (rooted `readFile`, archive maps) never pass through it.
+   */
+  openDescription?(context: CallerContext, inode: InodeId, access: DescriptionAccess): Promise<void>
+  /**
+   * The final close of a description `openDescription` admitted, with the same `access`. As
+   * Linux's `->release()`, its outcome is ignored: an error it throws is dropped, neither `close`
+   * nor an operation still in flight fails, and the release always completes. It may be async;
+   * the VFS does not await it and drops its rejection too. The VFS has no channel for driver
+   * errors, so a driver that must report close-time failures does so itself.
+   */
+  closeDescription?(inode: InodeId, access: DescriptionAccess): void | Promise<void>
+
   /** Retain/release open references so unlinked open files stay alive as orphans. */
   retainOpen(inode: InodeId): void
   /** Atomically retain an open reference unless the inode is actively being reclaimed. */
@@ -540,6 +588,26 @@ export interface FilesystemDriver {
     readonly links: readonly ParentLink[]
     readonly truncated: boolean
   }>
+
+  /**
+   * The whole content of a file the driver generates as it is read, such as a `/proc` file. An
+   * open file description renders it on a read at offset 0 or when it holds no copy, and serves
+   * every other read from that copy until its last close; a reader that seeks back to 0 sees a new
+   * render. Unlike Linux's `seq_file`, a seek or `pread` to another offset does not render again,
+   * so every non-zero offset of one open file reads the same render. One framed read serves all
+   * its chunks from one render. Such a file may report size 0, as Linux's `/proc` files do, so
+   * whole-file reads take the render and read to end of file rather than trusting the size. A
+   * driver without it serves each read from `readRange`.
+   */
+  renderFile?(context: CallerContext, inode: InodeId): Promise<Uint8Array>
+
+  /**
+   * Whether `inode` is a sequence the driver renders with no end to seek from, like a Linux
+   * `seq_file`: `lseek` with `SEEK_END` fails `EINVAL`, as `seq_lseek` refuses it. Every other
+   * file seeks from its reported size. Only a driver that also has `renderFile` has it, and it
+   * answers from the inode alone, with no I/O.
+   */
+  isSequenceFile?(inode: InodeId): boolean
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>

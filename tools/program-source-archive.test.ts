@@ -9,10 +9,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
 import { collectPackageSpdxClosure } from "./program-license-closure.ts"
 import { wasiLibcNotices } from "./program-notices.ts"
 import { readWasiLibcPin } from "./wasi-libc-install.ts"
@@ -20,8 +23,10 @@ import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
   ensurePinnedUpstreamPayloads,
+  familyRunsPreparingStep,
   importedToolPaths,
   prepareExtractedOfflineBuild,
+  preparingStepInputs,
   readDeterministicTarGz,
   readDeterministicTarGzEntries,
   reconstructFromSourceArchive,
@@ -34,6 +39,7 @@ import {
   type CorrespondingSourceReceipt,
   type TarEntry,
 } from "./program-source-archive.ts"
+import { preparedReference, wafflifyPreparation } from "./program-wafflify.ts"
 
 const repository = resolve(import.meta.dirname, "..")
 let scratch = ""
@@ -232,7 +238,7 @@ describe("content-addressed corresponding source archive", () => {
       packedRoot: packed,
       spdx,
       artifacts,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: await readCache(),
     }
 
@@ -312,7 +318,7 @@ describe("content-addressed corresponding source archive", () => {
     const manifestOnlyReceipt: CorrespondingSourceReceipt = {
       ...receiptA,
       filename: sourceArchiveFilename("@waffle-os/demo", manifestOnlySha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/demo", manifestOnlySha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/demo", manifestOnlySha)}`,
       bytes: manifestOnlyTar.length,
       sha256: manifestOnlySha,
       manifestSha256: sha256(strippedManifestBytes),
@@ -377,7 +383,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const archivePath = resolve(outDir, receipt.filename)
     const verified = verifyCorrespondingSourceArchive(
@@ -453,7 +459,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/git", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/git", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/git", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(forgedManifestBytes),
@@ -646,7 +652,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: sedUpstreamPayloads,
     })
 
@@ -699,7 +705,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/sed", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/sed", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/sed", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(forgedManifestBytes),
@@ -833,7 +839,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -907,7 +913,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(strippedBytes),
@@ -943,7 +949,7 @@ describe("content-addressed corresponding source archive", () => {
     const tamperedSdkReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha)}`,
       bytes: tamperedSdkOuter.length,
       sha256: tamperedSdkSha,
       manifestSha256: sha256(tamperedSdkBytes),
@@ -1049,7 +1055,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -1095,7 +1101,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/diffutils", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/diffutils", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/diffutils", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(strippedBytes),
@@ -1237,7 +1243,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -1277,7 +1283,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(strippedBytes),
@@ -1338,7 +1344,7 @@ describe("content-addressed corresponding source archive", () => {
     const unsealedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", unsealedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", unsealedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", unsealedSha)}`,
       bytes: unsealedOuter.length,
       sha256: unsealedSha,
       manifestSha256: sha256(unsealedManifestBytes),
@@ -1396,7 +1402,7 @@ describe("content-addressed corresponding source archive", () => {
     const noInputsReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", noInputsSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", noInputsSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", noInputsSha)}`,
       bytes: noInputsOuter.length,
       sha256: noInputsSha,
       manifestSha256: sha256(noInputsManifestBytes),
@@ -1574,7 +1580,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -1630,7 +1636,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/ripgrep", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(tamperedManifestBytes),
@@ -1667,7 +1673,7 @@ describe("content-addressed corresponding source archive", () => {
     const missingCrateReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha)}`,
       bytes: missingCrateOuter.length,
       sha256: missingCrateSha,
       manifestSha256: sha256(missingCrateManifestBytes),
@@ -1781,6 +1787,76 @@ describe("content-addressed corresponding source archive", () => {
     )
   })
 
+  test("the preparing step's inputs are derived from its module graph, never listed", () => {
+    const sources = new Map([
+      [
+        "tools/program-wafflify.ts",
+        'import { x } from "./runtime-source.ts";\nconst a = require("../packages/waffle/a.ts");\n',
+      ],
+      ["tools/runtime-source.ts", "export const x = 1;\n"],
+      [
+        "packages/waffle/a.ts",
+        'import { b } from "./b.js";\nimport type { T } from "./t.js";\nexport { b };\n',
+      ],
+      ["packages/waffle/b.ts", "export const b = 1;\n"],
+      ["packages/waffle/t.ts", "export type T = 1;\n"],
+      ["packages/waffle/c.ts", 'export * from "./b.js";\n'],
+      ["crates/Cargo.toml", '[workspace]\nmembers = ["wafflify", "wafflify-cli"]\n'],
+      ["crates/Cargo.lock", ""],
+      [
+        "packages/f/scripts/build.ts",
+        'import { wafflifyPreparation } from "../../../tools/program-wafflify.ts";\n',
+      ],
+      [
+        "packages/g/scripts/build.ts",
+        'import { stageProgram } from "../../../tools/program-build-tools.ts";\n',
+      ],
+    ])
+    const read = (path: string) => {
+      const text = sources.get(path)
+      return text === undefined ? undefined : Buffer.from(text)
+    }
+    expect(preparingStepInputs(read)).toEqual({
+      files: [
+        "tools/program-wafflify.ts",
+        "tools/runtime-source.ts",
+        "packages/waffle/a.ts",
+        "packages/waffle/b.ts",
+        "packages/waffle/t.ts",
+      ],
+      workspace: ["crates/Cargo.toml", "crates/Cargo.lock"],
+      members: ["crates/wafflify", "crates/wafflify-cli"],
+    })
+    // A new runtime module the step loads joins the archive without anyone editing a list.
+    sources.set(
+      "tools/program-wafflify.ts",
+      `${sources.get("tools/program-wafflify.ts")}const c = require("../packages/waffle/c.ts");\n`,
+    )
+    expect(preparingStepInputs(read).files).toContain("packages/waffle/c.ts")
+    sources.set("tools/program-wafflify.ts", "const name = 'x';\nconst m = require(name);\n")
+    expect(() => preparingStepInputs(read)).toThrow(/non-literal require/)
+    // A module the step loads that the tree lacks is still named, so verification reports it.
+    sources.set("tools/program-wafflify.ts", 'const m = require("../packages/waffle/gone.ts");\n')
+    expect(preparingStepInputs(read).files).toContain("packages/waffle/gone.ts")
+    const paths = Array.from(sources.keys())
+    expect(familyRunsPreparingStep(paths, "packages/f", read)).toBe(true)
+    expect(familyRunsPreparingStep(paths, "packages/g", read)).toBe(false)
+
+    // The real step loads the runtime's receipt parser and profile inference.
+    const files = preparingStepInputs((path) => {
+      const full = resolve(repository, path)
+      return existsSync(full) && statSync(full).isFile() ? readFileSync(full) : undefined
+    }).files
+    for (const path of [
+      "tools/runtime-source.ts",
+      "packages/waffle/interrupt/prepared.ts",
+      "packages/waffle/interrupt/rewriter-internal.ts",
+      "packages/waffle/memory/declarations.ts",
+      "packages/waffle/core/interrupt-profile.ts",
+    ])
+      expect(files).toContain(path)
+  })
+
   test("a tracked link among the build tools is archived as the bytes of its target and the tools load from the extracted archive", async () => {
     const repo = resolve(scratch, "linked-tool-repo")
     mkdirSync(resolve(repo, "packages/sample"), { recursive: true })
@@ -1833,7 +1909,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts: [],
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const archive = resolve(outDir, receipt.filename)
     verifyCorrespondingSourceArchive(archive, "@waffle-os/sample", receipt, [], spdx, {
@@ -1907,7 +1983,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts: [],
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const verified = verifyCorrespondingSourceArchive(
       resolve(outDir, receipt.filename),
@@ -2020,7 +2096,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx: sedSpdx,
       artifacts: sedArtifacts,
       destinationDir: sedOutDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: sedUpstreamPayloads,
     })
     const sedArchive = resolve(sedOutDir, sedReceipt.filename)
@@ -2183,7 +2259,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx: gitSpdx,
       artifacts: [],
       destinationDir: gitOutDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const gitArchive = resolve(gitOutDir, gitReceipt.filename)
     const npmDep = gitSpdx.components.find((item) => item.role === "npm-dependency")!
@@ -2258,7 +2334,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx: sedSpdx,
       artifacts: sedArtifacts,
       destinationDir: sedOutDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: sedUpstreamPayloads,
     })
     const sedArchive = resolve(sedOutDir, sedReceipt.filename)
@@ -2497,7 +2573,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: payloads,
     })
     const archivePath = resolve(outDir, receipt.filename)
@@ -2546,4 +2622,209 @@ describe("content-addressed corresponding source archive", () => {
       },
     )
   }, 60_000)
+  test("a preparing family's archive carries the wafflify step, its runtime source and the CLI's vendored crates", async () => {
+    const commit = git(repository, ["rev-parse", "HEAD"])
+    const payloads = await ensurePinnedUpstreamPayloads(repository, commit, "packages/sed", [], {
+      download: false,
+    })
+    const readTree = (path: string) => {
+      const full = resolve(repository, path)
+      return existsSync(full) && statSync(full).isFile() ? readFileSync(full) : undefined
+    }
+    const inputs = preparingStepInputs(readTree)
+    const crateFiles = git(repository, ["ls-files", "--"].concat(inputs.members)).split("\n")
+
+    // A self-contained repository whose family build imports the step and ships one prepared guest.
+    const repo = resolve(scratch, "preparing-repo")
+    const pkgDir = resolve(repo, "packages/prep-guest")
+    const copied = wasmBuildToolsAt(repository).concat(
+      ["packages/waffle/LICENSE", "rust-toolchain.toml"],
+      inputs.files,
+      inputs.workspace,
+      crateFiles,
+    )
+    for (const rel of copied) {
+      mkdirSync(resolve(repo, rel, ".."), { recursive: true })
+      cpSync(resolve(repository, rel), resolve(repo, rel), { dereference: true })
+    }
+    mkdirSync(resolve(pkgDir, "scripts"), { recursive: true })
+    mkdirSync(resolve(pkgDir, "src"), { recursive: true })
+    cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(pkgDir, "LICENSE"))
+    writeFileSync(
+      resolve(pkgDir, "scripts/prepare.ts"),
+      'export { preparedReference, wafflifyPreparation } from "../../../tools/program-wafflify.ts";\n',
+    )
+    writeFileSync(resolve(pkgDir, "src/guest.wasm"), cappedWasiFixture)
+    const pkgManifest = {
+      name: "@waffle-os/prep-guest-fixture",
+      version: "0.0.0",
+      private: true,
+      license: "MIT",
+    }
+    writeFileSync(resolve(pkgDir, "package.json"), `${JSON.stringify(pkgManifest, null, 2)}\n`)
+    writeFileSync(resolve(repo, "package.json"), '{"name":"fixture","private":true}\n')
+    git(repo, ["init", "-q"])
+    git(repo, ["add", "."])
+    git(repo, [
+      "-c",
+      "user.name=Waffle Test",
+      "-c",
+      "user.email=test@waffle.invalid",
+      "commit",
+      "-qm",
+      "preparing fixture",
+    ])
+
+    const step = wafflifyPreparation.prepare(cappedWasiFixture)
+    const packed = resolve(scratch, "preparing-packed")
+    mkdirSync(resolve(packed, "dist"), { recursive: true })
+    cpSync(resolve(pkgDir, "LICENSE"), resolve(packed, "LICENSE"))
+    const outputs: Record<string, Uint8Array> = {
+      "dist/guest.wasm": step.bytes,
+      "dist/guest-prepared.ts": Buffer.from(preparedReference("guest", step.operation.receipt)),
+      "dist/THIRD_PARTY_NOTICES.txt": Buffer.from(wasiLibcNotices()),
+    }
+    for (const [path, bytes] of Object.entries(outputs)) writeFileSync(resolve(packed, path), bytes)
+    const artifacts = Object.entries(outputs).map(([path, bytes]) => ({
+      path,
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+    }))
+    const spdx = collectPackageSpdxClosure({
+      repoRoot: repo,
+      packageName: pkgManifest.name,
+      packageDirectory: "prep-guest",
+      sourceRoot: pkgDir,
+      packedRoot: packed,
+      manifest: pkgManifest,
+      artifacts,
+      inBaseClosure: true,
+      allowCopyleftFamilies: new Set(),
+    })
+    const outDir = resolve(scratch, "preparing-archive-out")
+    const receipt = buildCorrespondingSourceArchive({
+      repoRoot: repo,
+      packageName: pkgManifest.name,
+      sourceDirectory: "packages/prep-guest",
+      sourceCommit: git(repo, ["rev-parse", "HEAD"]),
+      sourceTree: git(repo, ["rev-parse", "HEAD:packages/prep-guest"]),
+      packedRoot: packed,
+      manifest: pkgManifest,
+      spdx,
+      artifacts,
+      destinationDir: outDir,
+      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      upstreamPayloads: payloads,
+    })
+    const archivePath = resolve(outDir, receipt.filename)
+    const entries = readDeterministicTarGz(readFileSync(archivePath))
+    const manifest = JSON.parse(
+      entries.get("source-manifest.json")!.toString("utf8"),
+    ) as CorrespondingSourceManifest
+    const inputPaths = new Set(manifest.buildInputs.map((item) => item.path))
+    for (const path of inputs.files.concat(inputs.workspace, ["crates/wafflify-cli/src/main.rs"]))
+      expect(inputPaths.has(path), path).toBe(true)
+    expect(manifest.cargoVendorConfig).not.toBeNull()
+    expect(
+      manifest.dependencyArchives.some(
+        (item) => item.ecosystem === "cargo" && item.name === "wasmparser",
+      ),
+    ).toBe(true)
+    // The CLI is a build tool: its crates never join the program's license closure.
+    expect(spdx.components.some((item) => item.name === "wasmparser")).toBe(false)
+
+    // Each preparing input is required: an archive without it fails even when resealed.
+    const verifyWithout = (path: string) => {
+      const forged = readDeterministicTarGz(readFileSync(archivePath))
+      forged.delete(`repo/${path}`)
+      const { outer, receipt: forgedReceipt } = resealSourceArchive(
+        forged,
+        {
+          ...manifest,
+          buildInputs: manifest.buildInputs.filter((item) => item.path !== path),
+          lockedDependencies: {
+            ...manifest.lockedDependencies,
+            cargoLocks: manifest.lockedDependencies.cargoLocks.filter((item) => item.path !== path),
+          },
+        },
+        receipt,
+      )
+      return () =>
+        verifyCorrespondingSourceBytes(outer, pkgManifest.name, forgedReceipt, artifacts, spdx)
+    }
+    expect(verifyWithout("tools/program-wafflify.ts")).toThrow(/missing the preparing step/)
+    for (const path of [
+      "tools/runtime-source.ts",
+      "packages/waffle/memory/declarations.ts",
+      "crates/Cargo.lock",
+      "crates/wafflify-cli/Cargo.toml",
+    ])
+      expect(verifyWithout(path)).toThrow(`missing preparing-step input ${path}`)
+    const wasmparser = manifest.dependencyArchives.find((item) => item.name === "wasmparser")!
+    const withoutCrate = readDeterministicTarGz(readFileSync(archivePath))
+    withoutCrate.delete(wasmparser.path)
+    const crateForgery = resealSourceArchive(
+      withoutCrate,
+      {
+        ...manifest,
+        dependencyArchives: manifest.dependencyArchives.filter((item) => item !== wasmparser),
+      },
+      receipt,
+    )
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        crateForgery.outer,
+        pkgManifest.name,
+        crateForgery.receipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/missing lockfile Cargo crate source wasmparser@.* from crates\/Cargo\.lock/)
+
+    // Build the CLI from the archive alone, offline with an empty CARGO_HOME, and reproduce the
+    // processed bytes and receipt module with the archived step under Node. Like the other
+    // offline rebuilds, it runs only when asked.
+    if (process.env.WAFFLE_VERIFY_OFFLINE_REBUILDS !== "1") return
+    reconstructFromSourceArchive(
+      archivePath,
+      pkgManifest.name,
+      receipt,
+      artifacts,
+      (extractedRoot, _manifest, ctx) => {
+        const cargoHome = resolve(extractedRoot, "empty-cargo-home")
+        const target = resolve(extractedRoot, "cli-target")
+        mkdirSync(cargoHome, { recursive: true })
+        execFileSync(
+          "cargo",
+          ["build", "--offline", "--locked", "--release", "-p", "wafflify-cli"],
+          {
+            cwd: resolve(ctx.repoRoot, "crates"),
+            env: { ...process.env, CARGO_HOME: cargoHome, CARGO_TARGET_DIR: target },
+            stdio: "pipe",
+            timeout: 600_000,
+          },
+        )
+        const pkg = resolve(ctx.repoRoot, "packages/prep-guest")
+        const script = `
+          import { readFileSync, writeFileSync } from "node:fs";
+          const { preparedReference, wafflifyPreparation } = await import(${JSON.stringify(
+            pathToFileURL(resolve(pkg, "scripts/prepare.ts")).href,
+          )});
+          const step = wafflifyPreparation.prepare(readFileSync("src/guest.wasm"));
+          writeFileSync("guest.wasm", step.bytes);
+          writeFileSync("guest-prepared.ts", preparedReference("guest", step.operation.receipt));
+        `
+        execFileSync("node", ["--input-type=module", "--eval", script], {
+          cwd: pkg,
+          env: { ...process.env, WAFFLIFY_EXECUTABLE: resolve(target, "release/wafflify") },
+          stdio: "pipe",
+        })
+        return {
+          "dist/guest.wasm": readFileSync(resolve(pkg, "guest.wasm")),
+          "dist/guest-prepared.ts": readFileSync(resolve(pkg, "guest-prepared.ts")),
+          "dist/THIRD_PARTY_NOTICES.txt": Buffer.from(wasiLibcNotices()),
+        }
+      },
+    )
+  }, 900_000)
 })

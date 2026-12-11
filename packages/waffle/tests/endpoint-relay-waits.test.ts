@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
-import { EAGAIN, EBADF, EINTR, ENOTCAPABLE, ENOTSUP } from "../core/control/errno.js"
+import { EAGAIN, EBADF, EINTR, ENOTCAPABLE } from "../core/control/errno.js"
 import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js"
+import { ResourceKind } from "../proc/owner/resource-kind.js"
 import {
   RelayControl,
   RelayIo,
@@ -18,7 +19,7 @@ import {
   type ReadResult,
 } from "./fixtures/relay-lanes.js"
 
-// Lane B's relayed pipe ends wait, fail and refuse export as a local pipe end does.
+// Lane B's relayed pipe ends wait and fail as a local pipe end does, and export by their slot.
 
 /** Wake every waiter on `word`, as a signal or a job-control change does. */
 function ring(word: Int32Array, index = 0): void {
@@ -132,19 +133,24 @@ test(
 )
 
 test(
-  "B's exact spawn and exec refuse a relayed pipe end with NOTSUP until it closes",
+  "B's exact spawn and exec carry a relayed pipe end by its kernel slot",
   async () => {
     await withRelayLanes(async ({ a, b, pipe }) => {
-      // A's stdio are host streams B could not export either: only the pipe is left.
+      // A's stdio are host streams B could not export: only the pipe is left.
       for (const fd of [0, 1, 2]) expect(a.call("fd_close", fd)).toBe(0)
       const { read, write } = pipe()
       await b.run(RelayLaneOp.READINESS, read)
-      const refused = { errno: ENOTSUP, posted: 0 } satisfies ProcessAttempt
-      expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, read)).toEqual(refused)
-      expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, read)).toEqual(refused)
+      // Both ends travel as endpoint slots, beside the root preopen.
+      const endpoints = (attempt: ProcessAttempt) =>
+        attempt.resources?.filter((kind) => kind === ResourceKind.ENDPOINT).length
+      const spawned = await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, read)
+      expect(spawned.errno).toBe(0)
+      expect(endpoints(spawned)).toBe(2)
+      const execed = await b.run<ProcessAttempt>(RelayLaneOp.EXEC, read)
+      expect(execed).toMatchObject({ errno: 0, posted: 1 })
+      expect(endpoints(execed)).toBe(2)
       expect(a.call("fd_close", read)).toBe(0)
       expect(a.call("fd_close", write)).toBe(0)
-      expect((await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, read)).errno).toBe(0)
     })
   },
   TEST_CAP_MS,

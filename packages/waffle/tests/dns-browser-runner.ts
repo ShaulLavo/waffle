@@ -36,8 +36,7 @@ function check(engine: string | undefined, report: DnsCaseReport): void {
 
 await runIsolatedPages({
   label: "dns-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wdns-",
+  scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
   port: 0,
   sources: {
     "/tests.js": "dns-browser.ts",

@@ -4,7 +4,7 @@ waffle runs WebAssembly programs inside a page and gives them a shared filesyste
 
 ## Report a vulnerability
 
-Use GitHub's private vulnerability reporting. Open the repository's **Security** tab and choose **Report a vulnerability**, or go to <https://github.com/ShaulLavo/waffle/security/advisories/new>.
+Use GitHub's private vulnerability reporting. Open the repository's **Security** tab and choose **Report a vulnerability**, or go to <https://github.com/waffle-computer/kernel/security/advisories/new>.
 
 Include the commit or version, what you did, what happened, and what you expected. Redact real hostnames, keys, and tokens.
 

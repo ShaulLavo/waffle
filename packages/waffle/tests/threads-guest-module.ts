@@ -12,7 +12,7 @@ const signed = (value: bigint): number[] => {
   for (;;) {
     const byte = Number(value & 127n)
     value >>= 7n
-    const done = (value === 0n && !(byte & 64)) || (value === -1n && !!(byte & 64))
+    const done = (value === 0n && !(byte & 64)) || (value === -1n && Boolean(byte & 64))
     bytes.push(byte | (done ? 0 : 128))
     if (done) return bytes
   }

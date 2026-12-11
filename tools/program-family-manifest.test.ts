@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { basePackages, basePrograms } from "../packages/base/src/index.ts"
 import { coreutils } from "../packages/coreutils/src/index.ts"
 import { findutils } from "../packages/findutils/src/index.ts"
 import { grep } from "../packages/grep/src/index.ts"
@@ -7,6 +8,19 @@ import { ripgrep } from "../packages/ripgrep/src/index.ts"
 import { sed } from "../packages/sed/src/index.ts"
 
 const families = [coreutils, findutils, grep, ripgrep, sed]
+
+test("base composes exactly the five base families and all of their programs", () => {
+  // Opt-in families such as awk, diffutils, jq and gh install on their own, never through base.
+  assert.deepEqual(
+    basePackages.map((family) => family.name),
+    families.map((family) => family.name),
+  )
+  for (const [index, family] of basePackages.entries()) assert.equal(family, families[index])
+  assert.deepEqual(
+    basePrograms,
+    families.flatMap((family) => family.programs),
+  )
+})
 
 test("base family sources cover unique canonical programs", () => {
   const programs = families.flatMap((family) => family.programs)

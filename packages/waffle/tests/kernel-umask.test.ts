@@ -9,7 +9,7 @@ const caller: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: []
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 function table() {
@@ -27,15 +27,15 @@ test("umask exchanges the process's live mask and returns the previous one", () 
   expect(maskOf(processes, 10)).toBe(0o077)
 })
 
-test("a child staged with cloned descriptors starts with its parent's live mask", () => {
+test("a child staged with cloned descriptors starts with its parent's live mask", async () => {
   const processes = table()
   processes.exchangeUmask(10, 0o027)
-  processes.spawnProcess(10, 11, [], 1)
+  await processes.spawnProcess(10, 11, [], 1)
   expect(maskOf(processes, 11)).toBe(0o027)
   // The child's own change reaches its children, not its parent.
   processes.publishProcess(11)
   processes.exchangeUmask(11, 0o077)
-  processes.spawnProcess(11, 12, [], 1)
+  await processes.spawnProcess(11, 12, [], 1)
   expect(maskOf(processes, 12)).toBe(0o077)
   expect(maskOf(processes, 10)).toBe(0o027)
 })

@@ -16,7 +16,6 @@ import type { ProcessABI } from "../../proc/abi.js"
 import type { ControlCells } from "../../proc/control.js"
 import type { ProcessObservationTransfer } from "../../proc/observation.js"
 import type { OutcomeTransfer, OutcomeWord } from "../../proc/outcome.js"
-import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import type { StartFailure } from "../../proc/start-failure.js"
 import type { ProcessExit } from "../../proc/types.js"
 import type {
@@ -55,8 +54,6 @@ export interface RuntimeWorkerRequest {
   runtimeProcess?: WorkerProcessTransport
   /** This image's process-owner port, lane and fault word; spawns go through it. */
   processOwner?: ProcessOwnerChannel
-  /** Broker-owned diagnostic lifetime. Close synchronously at entry, not on startup failure. */
-  startupStderr?: PipeEndpointHandle
   /** Authoritative terminal word available before loading process adapters. */
   outcome?: OutcomeTransfer
   observation?: ProcessObservationTransfer
@@ -64,6 +61,16 @@ export interface RuntimeWorkerRequest {
   terminalOutput?: TerminalOutputConnection
   /** Broker-owned memory group membership. Its PIE image links into the shared group memory. */
   memoryGroup?: MemoryGroupMemberRequest
+  /**
+   * A threaded process's shared memory, this image's alias of the process backing. The module
+   * imports it as `env.memory`; every image of the process maps the same one.
+   */
+  sharedMemory?: WebAssembly.Memory
+  /**
+   * Present for a secondary thread image: it enters `wasi_thread_start(tid, startArg)` instead of
+   * `_start`, once the owner answered its spawn.
+   */
+  threadEntry?: ThreadEntry
   /** Broker-owned exit-proof arm; held until this Worker thread exits. */
   lifetime?: LifetimeArm
   /** Admitted code with fatal-only instrumentation, not an admission bypass. */
@@ -108,6 +115,15 @@ export type RuntimeWorkerMessage =
     }
   | { type: typeof WorkerMessageType.OBSERVATION_ERROR; message: string; cleanupErrors: string[] }
   | { type: typeof WorkerMessageType.DEFAULT_SIGNAL; signal: number }
+  /** A secondary thread image ran its start section and waits for the owner to let it enter. */
+  | { type: typeof WorkerMessageType.THREAD_STARTED }
+  /** A secondary thread returned from `wasi_thread_start` and released its own resources. */
+  | {
+      type: typeof WorkerMessageType.THREAD_RETURNED
+      /** The image failed before its start permit was granted; the process goes on. */
+      error?: string
+      cleanupErrors?: string[]
+    }
 
 export interface RuntimeWorkerHost {
   readonly crossOriginIsolated: boolean
@@ -126,10 +142,18 @@ export interface WorkerTerminalEvent {
   reason?: unknown
   preventDefault(): void
 }
+/** A secondary thread image's entry: its thread id and the guest's start argument, unread. */
+export interface ThreadEntry {
+  readonly tid: number
+  readonly startArg: number
+}
+
 export type WorkerResult =
   | { code: number; signal?: number }
   | { error: unknown }
   | { replaced: true }
+  /** A secondary thread returned from `wasi_thread_start`: only its image ends. */
+  | { threadReturned: true }
 export type RuntimeWorkerState = ReturnType<typeof workerProcessState>
 
 export interface WorkerSetupContext<R extends RuntimeWorkerRequest = RuntimeWorkerRequest> {

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { MAIN_THREAD_ID } from "../proc/directory/arbiter.ts"
 import {
   Field,
   MAX_VALUE,
@@ -28,7 +29,7 @@ function setup(start?: OperationOwnerStart) {
     start,
   )
   function enroll(pid: number, generation = 1) {
-    const binding = owner.enroll(pid, generation)
+    const binding = owner.enroll(pid, generation, MAIN_THREAD_ID)
     if (binding) live.set(pid, { generation, captureId: binding.captureId })
     return binding
   }
@@ -92,6 +93,7 @@ test("retirement uses the last stable sample and rejects every old writer after 
   expect(departed[0]).toMatchObject({
     pid: 7,
     generation: 1,
+    tid: MAIN_THREAD_ID,
     captureId: old.captureId,
     pipeReadWait: {
       latest: { phase: "completed" },
@@ -283,6 +285,6 @@ test("an optional backing allocation can fail without throwing from enrollment",
     },
     () => true,
   )
-  expect(owner.enroll(1, 1)).toBeUndefined()
+  expect(owner.enroll(1, 1, MAIN_THREAD_ID)).toBeUndefined()
   expect(owner.snapshot()).toEqual({ status: "unavailable" })
 })

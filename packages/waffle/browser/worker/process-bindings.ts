@@ -13,7 +13,6 @@ import {
   setAdd,
   unlistenAbort,
 } from "../../proc/intrinsics.ts"
-import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import { controlWait, type ControlCells } from "../../proc/control.js"
 import { selectOutcome } from "../../proc/outcome.js"
 import { isCollectedProcess } from "../../proc/directory.js"
@@ -21,10 +20,10 @@ import { ExecutableFormatError } from "../../proc/start-failure.js"
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js"
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
 import {
+  SignalClaim,
   claimedSignalPending,
   requestSignal,
   SignalAction,
-  SignalClaim,
   type SignalView,
 } from "../../proc/signals.js"
 import { ProcessError, ProcessExitKind, Signal } from "../../proc/types.js"
@@ -125,7 +124,12 @@ export function processBindingOptions(
     : undefined
   // So are synthetic files' offset cells, which the kernel relays to the process's other lanes.
   if (attachments) fs.publishCursors(attachments.cursors)
-  const fsCodecOptions = options.importSocket ? { importSocket: options.importSocket } : undefined
+  const descriptors = wasi.descriptors
+  // A spawned or exec'd image adopts a kernel-backed endpoint its parent exported by slot.
+  const fsCodecOptions = {
+    ...(options.importSocket ? { importSocket: options.importSocket } : {}),
+    importEndpoint: (kernelFd: number) => descriptors.adoptEndpoint(kernelFd),
+  }
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
@@ -135,7 +139,6 @@ export function processBindingOptions(
     fallback: createFilesystemDescriptorCodec(fs, fsCodecOptions),
     registry: workerProcessPipeRegistry(transport),
   })
-  const descriptors = wasi.descriptors
 
   // Exec describes its descriptors and holds nothing new: the page mints the successor's
   // identity and lane, clones its kernel fds and retains its pipe ends before the commit.
@@ -289,6 +292,8 @@ export function installProcessImports(
 }
 export interface RaiseSigpipeOptions {
   readonly isThreadMember: boolean
+  /** An image that takes no catchable signal discards its `SIGPIPE`; its write still fails. */
+  readonly signalClaim: SignalClaim
   readonly isDiagnosticWrite?: () => boolean
   readonly signalView: SignalView | undefined
   readonly defaultSignal: (signal: number) => void
@@ -305,6 +310,7 @@ export interface RaiseSigpipeOptions {
 export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
   return () => {
     if (options.isThreadMember || options.isDiagnosticWrite?.()) return
+    if (options.signalClaim === SignalClaim.PROCESS_WIDE) return
     const view = options.signalView
     if (!view) {
       options.defaultSignal(Signal.SIGPIPE)
@@ -407,12 +413,6 @@ export function captureNetworkPort(
     closed = true
     closePort(port)
   }
-}
-
-export async function attachStartupStderr(handle: PipeEndpointHandle): Promise<() => void> {
-  const { attachPipeEndpoint } = await import("../../proc/pipes.js")
-  const endpoint = attachPipeEndpoint(handle)
-  return () => endpoint.close()
 }
 
 export async function attachWorkerSockets(
@@ -551,7 +551,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     args: req.args,
     env: options.env,
     fs: options.fs,
-    preopens: initialPreopens(req.runtimeProcess),
+    preopens: initialPreopens(req.runtimeProcess, req.threadEntry !== undefined),
     reservedFds: options.reservedFds,
     stdio: options.stdio,
     stdout: (data) => {
@@ -565,6 +565,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
     ...(options.runtimeState ? { exiting: selectRowExit(options.runtimeState) } : {}),
+    threaded: req.sharedMemory !== undefined,
     checkActive,
     checkFatal: options.checkFatal,
     isJobStopped: options.isJobStopped,

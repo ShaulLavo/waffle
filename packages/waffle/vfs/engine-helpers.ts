@@ -22,6 +22,7 @@ import {
   MutationKind,
   SYMLOOP_MAX,
   type CallerContext,
+  type DescriptionAccess,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -144,8 +145,9 @@ export interface WasiEngineHost {
     inode: InodeRecord,
     options: OpenOptions,
     caller: CallerContext,
+    description: DescriptionAccess | undefined,
   ): VfsOpenFile
-  emitMutation(event: MutationWatchEvent): void
+  emitMutation(event: MutationWatchEvent): Promise<void>
   runMutation<T>(fn: () => Promise<T>): Promise<T>
   /** Empty the file an `O_TRUNC` open reached; a failure closes `file` and throws. */
   truncateOpened(file: VfsOpenFile, target: OpenTruncation): Promise<VfsOpenFile>
@@ -364,36 +366,39 @@ function existingEntry(kind: SpecialNodeKind): VfsErrnoError {
     : new VfsErrnoError(Errno.EEXIST, "Path already exists")
 }
 
-/** Construct a fresh `SharedOfdState` for `VfsEngine.openInner`. */
-export function buildSharedOfdState(params: {
-  readonly id: bigint
-  readonly mountId: MountId
-  readonly fsId: string
-  readonly driver: FilesystemDriver
-  readonly flags: MountFlags
-  readonly inode: InodeId
-  readonly directory: boolean
-  readonly options: OpenOptions
-}): SharedOfdState {
+/**
+ * The shared state of a new description `id` of `inode` on `mount`. `description` is the access
+ * `openDescription` admitted, undefined for a driver without the hook.
+ */
+export function buildSharedOfdState(
+  id: bigint,
+  mount: MountNode,
+  inode: InodeRecord,
+  options: OpenOptions,
+  description: DescriptionAccess | undefined,
+): SharedOfdState {
   return {
-    id: params.id,
+    id,
     mount: {
-      id: params.mountId,
-      fsId: params.fsId,
-      driver: params.driver,
-      flags: params.flags,
+      id: mount.id,
+      fsId: mount.driverRef.fsId,
+      driver: mount.driver,
+      flags: mount.flags,
     },
-    inode: params.inode,
-    access: params.options.access,
-    directory: params.directory,
-    append: Boolean(params.options.append),
-    syncOnWrite: Boolean(params.options.sync),
+    inode: inode.ino,
+    access: options.access,
+    description,
+    directory: inode.kind === NodeKinds.DIRECTORY,
+    fifo: inode.kind === NodeKinds.FIFO,
+    append: Boolean(options.append),
+    syncOnWrite: Boolean(options.sync),
     offset: 0n,
     refs: 1,
     inFlightOps: 0,
     closingFinal: false,
     finalReleaseDone: false,
     cursorChain: Promise.resolve(),
+    rendered: undefined,
   }
 }
 
@@ -689,6 +694,54 @@ function accessMaskFor(access: OpenOptions["access"]): number {
   return ACCESS_READ | ACCESS_WRITE
 }
 
+/** The open-time access of a new description, as `FilesystemDriver.openDescription` receives it. */
+function descriptionAccessOf(options: OpenOptions): DescriptionAccess {
+  return {
+    read: options.access === OpenAccess.READ || options.access === OpenAccess.READWRITE,
+    write: options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE,
+    append: options.append === true,
+  }
+}
+
+/** A pending `openDescription` call and the access it was given. */
+export interface DescriptionAdmission {
+  readonly access: DescriptionAccess
+  readonly admitted: Promise<void>
+}
+
+/**
+ * Tell the driver about a new description before it exists. Undefined for a driver without the
+ * hook, so its opens take no extra await and allocate nothing.
+ */
+export function admitDriverDescription(
+  driver: FilesystemDriver,
+  caller: CallerContext,
+  inode: InodeId,
+  options: OpenOptions,
+): DescriptionAdmission | undefined {
+  if (!driver.openDescription) return undefined
+  const access = descriptionAccessOf(options)
+  return {
+    access,
+    admitted: callOpenDescription(driver.openDescription, driver, caller, inode, access),
+  }
+}
+
+/** Call `hook`, turning a synchronous throw into a rejection so every caller cleans up one way. */
+function callOpenDescription(
+  hook: NonNullable<FilesystemDriver["openDescription"]>,
+  driver: FilesystemDriver,
+  caller: CallerContext,
+  inode: InodeId,
+  access: DescriptionAccess,
+): Promise<void> {
+  try {
+    return hook.call(driver, caller, inode, access)
+  } catch (err) {
+    return Promise.reject(err)
+  }
+}
+
 /** What a kernel open asks of the file it reaches, for the shared open rules. */
 export function openIntentOf(
   options: OpenOptions,
@@ -755,10 +808,10 @@ export function validateOpenTarget(params: {
   if (params.inode.kind === NodeKinds.DEVICE && isTtyDeviceId(params.inode.deviceId)) {
     throw new VfsErrnoError(Errno.ENOTSUP, "Character device requires TTY transport")
   }
-  // Every open of a FIFO inode ends here until FIFO open exists, before any description,
-  // reservation or rendezvous is made.
-  if (params.inode.kind === NodeKinds.FIFO) {
-    throw new VfsErrnoError(Errno.ENOTSUP, "FIFO open is not implemented")
+  // Only the kernel's FIFO open passes the intent: every other route fails closed here, before
+  // any description, reservation or rendezvous is made, instead of opening the FIFO as data.
+  if (params.inode.kind === NodeKinds.FIFO && !params.options.fifo) {
+    throw new VfsErrnoError(Errno.ENOTSUP, "This open path cannot open a FIFO")
   }
 }
 

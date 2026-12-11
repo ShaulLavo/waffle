@@ -126,6 +126,8 @@ export type LogEvent =
   | {
       readonly event: "denied"
       readonly carrier: Carrier
+      /** Present when the refusal came after the token named a destination, as a post-dial one does. */
+      readonly destination?: { readonly host: string; readonly port: number }
       readonly reason: string
     }
 

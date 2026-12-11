@@ -1,4 +1,3 @@
-import { resolve } from "node:path"
 import type { Page } from "playwright"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 import type { FastExitOptions } from "./fast-exit-browser.js"
@@ -32,8 +31,6 @@ async function liveAfterRetirement(page: Page): Promise<number> {
 
 await runIsolatedPages({
   label: "fast-exit-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wfast-exit-",
   port: 0,
   sources: {
     "/tests.js": "fast-exit-browser.ts",

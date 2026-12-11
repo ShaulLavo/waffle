@@ -121,10 +121,10 @@
     },
     {
       "id": "repo-view-json",
-      "argv": ["gh", "repo", "view", "ShaulLavo/waffle", "--json", "nameWithOwner,url"],
+      "argv": ["gh", "repo", "view", "waffle-computer/kernel", "--json", "nameWithOwner,url"],
       "execution": "oracle-online",
-      "transport": {"method": "POST", "path": "/graphql", "operation": "RepositoryInfo", "variables": {"owner": "ShaulLavo", "name": "waffle"}},
-      "expect": {"exit": 0, "stdout": {"kind": "json", "value": {"nameWithOwner": "ShaulLavo/waffle", "url": "https://github.com/ShaulLavo/waffle"}}, "stderr": {"kind": "empty"}},
+      "transport": {"method": "POST", "path": "/graphql", "operation": "RepositoryInfo", "variables": {"owner": "waffle-computer", "name": "kernel"}},
+      "expect": {"exit": 0, "stdout": {"kind": "json", "value": {"nameWithOwner": "waffle-computer/kernel", "url": "https://github.com/waffle-computer/kernel"}}, "stderr": {"kind": "empty"}},
       "provenance": {"kind": "actual-oracle", "artifact": "oracle-online.json", "observation": "repo-view-json"}
     },
     {
@@ -153,15 +153,15 @@
     },
     {
       "id": "pr-view-json",
-      "argv": ["gh", "pr", "view", "231", "-R", "ShaulLavo/waffle", "--json", "number,title,state"],
+      "argv": ["gh", "pr", "view", "231", "-R", "waffle-computer/kernel", "--json", "number,title,state"],
       "execution": "oracle-online",
-      "transport": {"method": "POST", "path": "/graphql", "operation": "PullRequestByNumber", "variables": {"owner": "ShaulLavo", "repo": "waffle", "pr_number": 231}},
+      "transport": {"method": "POST", "path": "/graphql", "operation": "PullRequestByNumber", "variables": {"owner": "waffle-computer", "repo": "kernel", "pr_number": 231}},
       "expect": {"exit": 0, "stdout": {"kind": "json", "value": {"number": 231, "title": "Optimize verified program releases for size", "state": "OPEN"}}, "stderr": {"kind": "empty"}},
       "provenance": {"kind": "actual-oracle", "artifact": "oracle-online.json", "observation": "pr-view-json"}
     },
     {
       "id": "pr-view-jq",
-      "argv": ["gh", "pr", "view", "231", "-R", "ShaulLavo/waffle", "--json", "number,title", "--jq", ".title"],
+      "argv": ["gh", "pr", "view", "231", "-R", "waffle-computer/kernel", "--json", "number,title", "--jq", ".title"],
       "execution": "oracle-online",
       "transport": {"method": "POST", "path": "/graphql", "operation": "PullRequestByNumber"},
       "expect": {"exit": 0, "stdout": {"kind": "text", "value": "Optimize verified program releases for size\n"}, "stderr": {"kind": "empty"}},
@@ -178,7 +178,7 @@
     },
     {
       "id": "pr-list-filter",
-      "argv": ["gh", "pr", "list", "-R", "ShaulLavo/waffle", "--state", "all", "--limit", "2", "--json", "number,state,title"],
+      "argv": ["gh", "pr", "list", "-R", "waffle-computer/kernel", "--state", "all", "--limit", "2", "--json", "number,state,title"],
       "execution": "oracle-online",
       "transport": {"method": "POST", "path": "/graphql", "operation": "PullRequestList"},
       "expect": {"exit": 0, "stdout": {"kind": "jsonArray", "minItems": 0, "maxItems": 2}, "stderr": {"kind": "empty"}},
@@ -255,9 +255,9 @@
     },
     {
       "id": "run-list-filter",
-      "argv": ["gh", "run", "list", "-R", "ShaulLavo/waffle", "--branch", "main", "--limit", "2", "--json", "databaseId,status,conclusion"],
+      "argv": ["gh", "run", "list", "-R", "waffle-computer/kernel", "--branch", "main", "--limit", "2", "--json", "databaseId,status,conclusion"],
       "execution": "oracle-online",
-      "transport": {"method": "GET", "path": "/repos/ShaulLavo/waffle/actions/runs", "query": {"branch": "main", "exclude_pull_requests": "true", "per_page": 2}},
+      "transport": {"method": "GET", "path": "/repos/waffle-computer/kernel/actions/runs", "query": {"branch": "main", "exclude_pull_requests": "true", "per_page": 2}},
       "expect": {"exit": 0, "stdout": {"kind": "jsonArray", "minItems": 0, "maxItems": 2}, "stderr": {"kind": "empty"}},
       "provenance": {"kind": "actual-oracle", "artifact": "oracle-online.json", "observation": "run-list-filter"}
     },
@@ -278,17 +278,17 @@
     },
     {
       "id": "run-view-json-exit-status",
-      "argv": ["gh", "run", "view", "41036415169", "-R", "ShaulLavo/waffle", "--json", "databaseId,status,conclusion", "--exit-status"],
+      "argv": ["gh", "run", "view", "41036415169", "-R", "waffle-computer/kernel", "--json", "databaseId,status,conclusion", "--exit-status"],
       "execution": "oracle-online",
-      "transport": {"method": "GET", "path": "/repos/ShaulLavo/waffle/actions/runs/41036415169", "query": {"exclude_pull_requests": "true"}},
+      "transport": {"method": "GET", "path": "/repos/waffle-computer/kernel/actions/runs/41036415169", "query": {"exclude_pull_requests": "true"}},
       "expect": {"exit": 0, "stdout": {"kind": "json", "value": {"databaseId": 41036415169, "status": "completed", "conclusion": "failure"}}, "stderr": {"kind": "empty"}},
       "provenance": {"kind": "actual-oracle", "artifact": "oracle-online.json", "observation": "run-view-json-exit-status"}
     },
     {
       "id": "run-view-plain-failed-exit-status",
-      "argv": ["gh", "run", "view", "41036415169", "-R", "ShaulLavo/waffle", "--exit-status"],
+      "argv": ["gh", "run", "view", "41036415169", "-R", "waffle-computer/kernel", "--exit-status"],
       "execution": "oracle-online",
-      "transport": {"method": "GET", "path": "/repos/ShaulLavo/waffle/actions/runs/41036415169", "query": {"exclude_pull_requests": "true"}},
+      "transport": {"method": "GET", "path": "/repos/waffle-computer/kernel/actions/runs/41036415169", "query": {"exclude_pull_requests": "true"}},
       "expect": {"exit": 1, "stdout": {"kind": "any"}, "stderr": {"kind": "empty"}},
       "provenance": {"kind": "actual-oracle", "artifact": "oracle-online.json", "observation": "run-view-plain-exit-status"}
     },

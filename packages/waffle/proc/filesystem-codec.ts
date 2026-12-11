@@ -9,6 +9,8 @@ import {
   type Stream,
 } from "../core/descriptors.js"
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts"
+import { ENOTSUP } from "../core/control/errno.js"
+import { isSlotRelayedEndpoint } from "../core/descriptor-adopt.js"
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
 import { shareDirectoryOfd } from "../core/open-file.js"
@@ -27,6 +29,7 @@ import {
   setHas,
 } from "./intrinsics.ts"
 import { ProcessErrno, ProcessError } from "./types.js"
+import { ResourceKind } from "./owner/resource-kind.js"
 import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { resolveSocketDatagram } from "../core/filesystem.js"
@@ -76,12 +79,24 @@ export interface SocketKernelFdToken {
   readonly slotIncarnation?: number
 }
 
-export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdToken {
+/**
+ * A kernel-backed endpoint's own kernel fd, such as a pipe end another lane holds the ring of.
+ * Spawn's owner and exec's page clone the slot into the child's table, whose kernel takes the
+ * child's own reference to the endpoint, and rewrite `kernelFd` to the clone.
+ */
+export interface EndpointKernelFdToken {
+  readonly kind: typeof ResourceKind.ENDPOINT
+  readonly kernelFd: number
+  readonly slotIncarnation?: number
+}
+
+/** A token of `kind` that names one kernel slot: a non-negative fd and an optional incarnation. */
+function isKernelSlotToken(token: unknown, kind: string): boolean {
   return (
     typeof token === "object" &&
     token !== null &&
     "kind" in token &&
-    token.kind === NodeKinds.SOCKET &&
+    token.kind === kind &&
     "kernelFd" in token &&
     Number.isSafeInteger(token.kernelFd) &&
     (token.kernelFd as number) >= 0 &&
@@ -89,14 +104,27 @@ export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdTo
   )
 }
 
+export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdToken {
+  return isKernelSlotToken(token, NodeKinds.SOCKET)
+}
+
+export function isEndpointKernelFdToken(token: unknown): token is EndpointKernelFdToken {
+  return isKernelSlotToken(token, ResourceKind.ENDPOINT)
+}
+
 export interface FilesystemDescriptorCodecOptions {
   readonly importSocket?: (kernelFd: number, handle: number) => Stream
+  /**
+   * The description of the endpoint slot a spawn or exec staged at `kernelFd` in this process's
+   * table, adopted and served through the lane's relay (`DescriptorTable.adoptEndpoint`). Without
+   * it a guest lane's codec refuses endpoint tokens.
+   */
+  readonly importEndpoint?: (kernelFd: number) => OpenDescription
 }
 
 /**
- * A socket a realm holds without a socket lane: the thread service and page-side hosts. A guest
- * import resolves the socket's type once, when it adopts the descriptor, so `filetype()` stays a
- * constant on the thread service's non-blocking fast path.
+ * A socket a realm holds without a socket lane, as page-side hosts do. A guest import resolves the
+ * socket's type once, when it adopts the descriptor, so `filetype()` stays a constant.
  */
 function passiveKernelSocketStream(handle: number, datagram?: boolean): Stream {
   const stream: Stream = {
@@ -125,8 +153,11 @@ export function createFilesystemDescriptorCodec(
   const client = isInstance(filesystem, VfsRuntimeClient) ? filesystem : undefined
   const identity = client?.connection ?? (filesystem as VfsIdentity | undefined)
   return {
-    export(descriptor: Descriptor): FilesystemKernelFdToken | SocketKernelFdToken {
+    export(
+      descriptor: Descriptor,
+    ): FilesystemKernelFdToken | SocketKernelFdToken | EndpointKernelFdToken {
       const resource = descriptor.resource
+      if (isSlotRelayedEndpoint(resource)) return exportEndpoint(descriptor, client)
       if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
         if (!client) throw new TypeError("socket export requires a client")
         const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.kernelHandle)
@@ -167,6 +198,7 @@ export function createFilesystemDescriptorCodec(
     },
     import(token: unknown): OpenDescription {
       if (!client) requireBootstrapClaim(identity)
+      if (isEndpointKernelFdToken(token)) return importEndpoint(token, client, options)
       if (isSocketKernelFdToken(token)) {
         if (!identity) throw new TypeError("socket import requires a process identity")
         if (!client) {
@@ -194,11 +226,59 @@ export function createFilesystemDescriptorCodec(
         client.release(handle)
       })
     },
-    // The clone is reaped with the child's kernel record.
+    // The clone, and an endpoint's reference, are reaped with the child's kernel record.
     discard(token: unknown) {
-      if (!isFilesystemKernelFdToken(token) && !isSocketKernelFdToken(token))
+      if (
+        !isFilesystemKernelFdToken(token) &&
+        !isSocketKernelFdToken(token) &&
+        !isEndpointKernelFdToken(token)
+      )
         throw new TypeError("not a filesystem descriptor token")
     },
+  }
+}
+
+/**
+ * The page's copy of a spawned child's table records an endpoint slot without serving it: the
+ * kernel record holds the endpoint's reference, and the child's own lane adopts the slot through
+ * its relay when it installs the same bindings.
+ */
+function importEndpoint(
+  token: EndpointKernelFdToken,
+  client: VfsRuntimeClient | undefined,
+  options: FilesystemDescriptorCodecOptions | undefined,
+): OpenDescription {
+  if (!client) return new OpenDescription(passiveKernelEndpointStream())
+  if (!options?.importEndpoint) {
+    throw new ProcessError(ProcessErrno.NOTSUP, "endpoint import requires a relaying lane")
+  }
+  return options.importEndpoint(token.kernelFd)
+}
+
+/** A pipe end the page records for a child whose lane serves it; the page never does I/O on it. */
+function passiveKernelEndpointStream(): Stream {
+  return {
+    kind: NodeKinds.PIPE,
+    read: () => -ENOTSUP,
+    write: () => -ENOTSUP,
+    readiness: () => ({ readable: false, writable: false, hangup: false }),
+  }
+}
+
+/** An endpoint relayed by slot travels as that slot: its kernel fd and incarnation. */
+function exportEndpoint(
+  descriptor: Descriptor,
+  client: VfsRuntimeClient | undefined,
+): EndpointKernelFdToken {
+  const kernelFd = descriptorKernelFd(descriptor)
+  if (!client || kernelFd === undefined) {
+    throw new ProcessError(ProcessErrno.BADF, "endpoint export requires its kernel slot")
+  }
+  const slotIncarnation = descriptorSlotIncarnation(descriptor)
+  return {
+    kind: ResourceKind.ENDPOINT,
+    kernelFd,
+    ...(slotIncarnation !== undefined && slotIncarnation > 0 ? { slotIncarnation } : {}),
   }
 }
 
@@ -350,7 +430,7 @@ export function installWorkerBindings(
 function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
   const bound = new SetConstructor<number>(installed)
   const placed: number[] = []
-  descriptors.forEach((entry, fd) => {
+  descriptors.visitEntries((entry, fd) => {
     if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd)
   })
   placed.sort((a, b) => a - b)

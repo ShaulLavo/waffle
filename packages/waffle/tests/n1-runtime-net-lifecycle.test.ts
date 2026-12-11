@@ -43,6 +43,7 @@ import {
   type SocketForkResumeTarget,
   type SocketKernelBridge,
 } from "../browser/net/socket-router.js"
+import { SOCKET_DROP_SEQUENCE_BYTES } from "../browser/net/socket-drop-fence.js"
 import { SignalDispatch } from "../browser/process-broker/signal-dispatch.js"
 import { SocketLaneManager } from "../browser/process-broker/socket-lanes.js"
 import { createRuntimeNetwork } from "../browser/net/runtime.js"
@@ -95,6 +96,8 @@ import { wasiCat } from "./fixtures/wasi-cat.js"
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
+/** A router charges its pin table and its drop sequence. */
+const ROUTER_CONTROL_BYTES = PAGE_PIN_TABLE_BYTES + SOCKET_DROP_SEQUENCE_BYTES
 const BOUNDED_COUNTS = { fixedBuffer: true, sharedMemory: true, privateMemory: true }
 const ALLOCATIONS: ReservationAllocator = {
   buffer(shape) {
@@ -256,6 +259,9 @@ test("I10 managed ProcessOwnerService + SignalDispatch wakes NET_WORD_PARK on ow
       type: "root",
       key: 1,
       directory: rootTransport.directory,
+      slot: rootTransport.slot,
+      pid: rootTransport.pid,
+      contextKey: 0,
       identity: rootTransport.identity,
       pipeRegistry: pipeRegistry.handle(),
       vfsAllocator,
@@ -688,7 +694,7 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
       commitSocketPath: async () => {},
       rollbackSocketPath: async () => {},
       connectProcessSocketPath: async () => ({ rootIno: 1, mountKey: 1, ino: 1 }),
-      registerPinTable: async () => {},
+      registerPinTable: async () => 0,
       unregisterPinTable: async () => {},
       onKernelStopped: () => () => false,
       onSocketLastFdClosed: () => () => {},
@@ -698,15 +704,15 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
       KernelSocketRouter.create({
         sockets,
         fs: stubFs,
-        allocatePinTable: (len) => {
+        allocateControl: (len) => {
           constructed++
           return tinyLedger.buffer("control", { kind: "fixed-buffer", length: bytes(len) })
         },
-        releasePinTable: (buf) => tinyLedger.release("control", buf),
+        releaseControl: (buf) => tinyLedger.release("control", buf),
       }),
     ).rejects.toBeInstanceOf(SharedMemoryAdmissionError)
     expect(tinyLedger.snapshot().reservedBytes).toBe(0)
-    expect(constructed).toBe(1) // called allocatePinTable which rejected BEFORE constructing SAB
+    expect(constructed).toBe(1) // called allocateControl which rejected BEFORE constructing SAB
 
     // 2. Exact 4,096 B delta, retained while unregisterPinTable ack is held open, released on ack.
     const boundedPlatform = declareSharedMemoryPlatform({
@@ -719,15 +725,15 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
     const router1 = await KernelSocketRouter.create({
       sockets,
       fs: { ...stubFs, unregisterPinTable: () => unregisterGate.promise },
-      allocatePinTable: (len) =>
+      allocateControl: (len) =>
         ledger.buffer("control", { kind: "fixed-buffer", length: bytes(len) }),
-      releasePinTable: (buf) => ledger.release("control", buf),
+      releaseControl: (buf) => ledger.release("control", buf),
     })
-    expect(ledger.snapshot().reservedBytes).toBe(PAGE_PIN_TABLE_BYTES)
+    expect(ledger.snapshot().reservedBytes).toBe(ROUTER_CONTROL_BYTES)
     const disposing1 = router1.dispose()
     await new Promise((r) => setTimeout(r, 15))
     // Still reserved while unregisterPinTable ack is pending!
-    expect(ledger.snapshot().reservedBytes).toBe(PAGE_PIN_TABLE_BYTES)
+    expect(ledger.snapshot().reservedBytes).toBe(ROUTER_CONTROL_BYTES)
     unregisterGate.resolve()
     await disposing1
     expect(ledger.snapshot().reservedBytes).toBe(0)
@@ -746,13 +752,13 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
           return () => true
         },
       },
-      allocatePinTable: (len) =>
+      allocateControl: (len) =>
         ledger.buffer("control", { kind: "fixed-buffer", length: bytes(len) }),
-      releasePinTable: (buf) => ledger.release("control", buf),
+      releaseControl: (buf) => ledger.release("control", buf),
     })
-    expect(ledger.snapshot().reservedBytes).toBe(PAGE_PIN_TABLE_BYTES)
+    expect(ledger.snapshot().reservedBytes).toBe(ROUTER_CONTROL_BYTES)
     await router2.dispose()
-    expect(ledger.snapshot().reservedBytes).toBe(PAGE_PIN_TABLE_BYTES)
+    expect(ledger.snapshot().reservedBytes).toBe(ROUTER_CONTROL_BYTES)
     stopListener!()
     expect(ledger.snapshot().reservedBytes).toBe(0)
   } finally {
@@ -777,18 +783,18 @@ test("DNS activation: a failed forwarder load leaves no router or pin table, and
   const owner = await createRuntimeNetwork(() => {}, undefined, {
     fs: {
       ...bridge,
-      registerPinTable: (id, buffer) => {
+      registerPinTable: (id, buffer, drops) => {
         registered++
-        return bridge.registerPinTable(id, buffer)
+        return bridge.registerPinTable(id, buffer, drops)
       },
       unregisterPinTable: (id) => {
         registered--
         return bridge.unregisterPinTable(id)
       },
     },
-    allocatePinTable: (length) =>
+    allocateControl: (length) =>
       ledger.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
-    releasePinTable: (buffer) => ledger.release("control", buffer),
+    releaseControl: (buffer) => ledger.release("control", buffer),
     loadDns: (hints) => {
       loads++
       return loads === 1
@@ -805,7 +811,7 @@ test("DNS activation: a failed forwarder load leaves no router or pin table, and
     expect(router).toBeDefined()
     expect(owner.currentSocketRouter()).toBe(router)
     expect(loads).toBe(2)
-    expect(ledger.snapshot().reservedBytes).toBe(PAGE_PIN_TABLE_BYTES)
+    expect(ledger.snapshot().reservedBytes).toBe(ROUTER_CONTROL_BYTES)
     expect(registered).toBe(1)
   } finally {
     await owner.dispose()
@@ -993,6 +999,9 @@ test("I7 failed forkEnterChild resumes the parent socket lane instead of leaving
       type: "root",
       key: 1,
       directory: rootTransport.directory,
+      slot: rootTransport.slot,
+      pid: rootTransport.pid,
+      contextKey: 0,
       identity: rootTransport.identity,
       pipeRegistry: pipeRegistry.handle(),
       vfsAllocator,

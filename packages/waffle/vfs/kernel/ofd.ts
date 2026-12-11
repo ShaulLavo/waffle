@@ -11,7 +11,7 @@ import {
   wasiRightsToKernelMask,
   type SlotGrant,
 } from "./grant.js"
-import { PollEvent } from "./readiness.js"
+import { PollEvent } from "../../core/wasi/poll-event.js"
 import {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -28,15 +28,13 @@ import {
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
   STATUS_FLAG_SYNC,
-  SlotAccess,
-  SlotKind,
   rightsToSlotAccess,
   sameSlotTableBacking,
   type PinWordRegistry,
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js"
-import { DeviceEndpoint, deviceEndpointId, PipeDirection } from "../../core/slot-kind.js"
+import { PipeDirection } from "../../core/slot-kind.js"
 import {
   allocatePipeId,
   endpointResource,
@@ -47,14 +45,18 @@ import {
 } from "./endpoint-resource.js"
 import { boundEndpointGrant } from "./endpoint-grant.js"
 import { OfdResourceKind } from "./ofd-resource-kind.js"
+import { FD_FLAG_CLOEXEC } from "../fcntl-fd-flags.js"
 import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js"
 import {
   EndpointHolds,
   HeldEndpointKind,
   type EndpointHoldHooks,
   type EndpointRelease,
+  type HeldPipeRing,
   type PipeRingBinding,
 } from "./endpoint-holds.js"
+import type { FifoEnd } from "./fifo.js"
+import { slotMetaForResource } from "./ofd-slot-meta.js"
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -105,7 +107,6 @@ export function openRightsForAccess(
   return rights
 }
 
-export const FD_FLAG_CLOEXEC = 1
 const STATUS_FLAG_RDONLY = 0x0
 const STATUS_FLAG_WRONLY = 0x1
 const STATUS_FLAG_RDWR = 0x2
@@ -118,6 +119,11 @@ export type CanonicalOfdResource =
       readonly kind: "pipe-end"
       readonly endpointId: number
       readonly direction: PipeDirection
+      /**
+       * A FIFO end the kernel holds: every lane reaches it through the relay, and `direction` names
+       * its endpoint id (read for any end that can read), not everything it can do.
+       */
+      readonly fifo?: FifoEnd
     }
   | { readonly kind: "socket-end"; readonly endpointId: number; readonly datagram: boolean }
   | {
@@ -159,21 +165,15 @@ export interface CanonicalOfdOptions {
 }
 
 const MAX_SLOT_DESC_ID = 0x7fffffff
-const SLOT_ACCESS_ALL =
-  SlotAccess.READ |
-  SlotAccess.WRITE |
-  SlotAccess.SEEK |
-  SlotAccess.STAT |
-  SlotAccess.DUP |
-  SlotAccess.IOCTL |
-  SlotAccess.CONNECT |
-  SlotAccess.SYNC |
-  SlotAccess.POLL |
-  SlotAccess.LOCK |
-  SlotAccess.SHUTDOWN |
-  SlotAccess.SET_FLAGS
-
 let nextCanonicalOfdId = 1n
+
+/**
+ * A new id from the description id space, for a kernel user of a pipe mapping that is not a
+ * description, such as a FIFO's node: no description ever has it.
+ */
+export function allocateDescriptionId(): bigint {
+  return nextCanonicalOfdId++
+}
 let nextSlotDescId = 1
 
 function allocateSlotDescId(): number {
@@ -210,76 +210,6 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
     descriptionId: ofd.id,
     slotDescId: ofd.slotDescId,
     ...(res.cursor === undefined ? {} : { cursor: res.cursor.id }),
-  }
-}
-
-function accessMaskForDirection(direction: PipeDirection): number {
-  if (direction === PipeDirection.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE
-  return SLOT_ACCESS_ALL & ~SlotAccess.READ
-}
-
-function accessMaskForVfs(access: VfsOpenFile["access"]): number {
-  if (access === OpenAccess.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE
-  if (access === OpenAccess.WRITE) return SLOT_ACCESS_ALL & ~SlotAccess.READ
-  return SLOT_ACCESS_ALL
-}
-
-function slotMetaForResource(resource: CanonicalOfdResource): {
-  readonly kind: SlotKindValue
-  readonly endpointId: number
-  readonly append: boolean
-  readonly datagram: boolean
-  readonly accessMask: number
-  readonly relay: boolean
-} {
-  switch (resource.kind) {
-    case OfdResourceKind.VFS:
-      return {
-        kind: SlotKind.VFS,
-        endpointId: 0,
-        append: resource.file.append,
-        datagram: false,
-        accessMask: accessMaskForVfs(resource.file.access),
-        relay: false,
-      }
-    case OfdResourceKind.PIPE_END:
-      return {
-        kind: SlotKind.PIPE,
-        endpointId: resource.endpointId,
-        append: false,
-        datagram: false,
-        accessMask: accessMaskForDirection(resource.direction),
-        relay: false,
-      }
-    case OfdResourceKind.SOCKET_END:
-      return {
-        kind: SlotKind.SOCKET,
-        endpointId: resource.endpointId,
-        append: false,
-        datagram: resource.datagram,
-        accessMask: SLOT_ACCESS_ALL,
-        relay: false,
-      }
-    case OfdResourceKind.TTY:
-      return {
-        kind: SlotKind.TTY,
-        endpointId: resource.endpointId,
-        append: false,
-        datagram: false,
-        accessMask: SLOT_ACCESS_ALL,
-        relay: false,
-      }
-    case OfdResourceKind.DEVICE:
-      return {
-        kind: SlotKind.DEVICE,
-        endpointId: deviceEndpointId(resource.deviceKind, resource.unit),
-        append: false,
-        datagram: false,
-        accessMask: SLOT_ACCESS_ALL,
-        // A host stream's callbacks live in the realm that made it, and a synthetic file's shared
-        // cursor in the realm that opened it: another lane reaches them only some other way.
-        relay: resource.deviceKind === DeviceEndpoint.HOST_STREAM || resource.cursor !== undefined,
-      }
   }
 }
 
@@ -340,11 +270,6 @@ export class CanonicalOfd {
       return
     }
     this.boundTables.set(table, count - 1)
-  }
-
-  /** Slots of this OFD in `table`, counted for slot-table-backed tables only. */
-  boundIn(table: object): number {
-    return this.boundTables.get(table as ProcessFdTable) ?? 0
   }
 
   /** An operation in flight pins this OFD: a kernel I/O pin or a lane's slot pin. */
@@ -509,6 +434,11 @@ export interface SlotDescription {
   readonly directoryWake: boolean
   /** A terminal description opened through `/dev/tty`. */
   readonly viaCtty: boolean
+  /**
+   * Only the kernel serves the endpoint, to every lane (a FIFO end): its status flags
+   * (`O_NONBLOCK`) are the kernel description's, which every lane reads and sets.
+   */
+  readonly kernelStatus: boolean
   /** A filesystem slot naming a directory. */
   readonly directory: boolean
   /** A filesystem slot whose description appends. */
@@ -529,6 +459,11 @@ function isSocketResource(ofd: CanonicalOfd): boolean {
   return ofd.resource.kind === OfdResourceKind.SOCKET_END
 }
 
+/** Whether `ofd` is a FIFO end, whose status flags and ring reservation are the description's. */
+function isFifoDescription(ofd: CanonicalOfd): boolean {
+  return ofd.resource.kind === OfdResourceKind.PIPE_END && ofd.resource.fifo !== undefined
+}
+
 /** The grant a new slot holds: the requested one (or unrestricted), within its kernel rights. */
 function installGrant(ofd: CanonicalOfd, rights: bigint, requested?: SlotGrant): SlotGrant {
   return grantWithinKernelRights(requested ?? UNRESTRICTED_GRANT, rights, grantTargetOf(ofd))
@@ -542,7 +477,7 @@ function grantTargetOf(ofd: CanonicalOfd): GrantTargetValue {
 }
 
 /** The install options of endpoint `resource`: its grant bounded by its kind, and their rights. */
-function endpointInstallOptions(
+export function endpointInstallOptions(
   resource: CanonicalOfdResource,
   requested: SlotGrant,
   cloexec: boolean,
@@ -563,6 +498,9 @@ export interface FdSlotReservation {
 
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource
+  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
+    return STATUS_FLAG_RDWR
+  }
   if (res.kind === OfdResourceKind.PIPE_END) {
     return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
   }
@@ -638,6 +576,12 @@ export class ProcessFdTable {
   private reclaimFailures: unknown[] = []
   private readonly holdHooks: EndpointHoldHooks | undefined
   private readonly holds: EndpointHolds<CanonicalOfd> | undefined
+  /**
+   * The table whose ring references a Phase 1 fork child borrows, as it borrows that table's slot
+   * table: the parent's, which the kernel exits the child with. Once the parent's exit detaches its
+   * table, the child resolves no borrowed ring.
+   */
+  private lender: ProcessFdTable | undefined
 
   constructor(locks: VfsLockManager | undefined, options: ProcessFdTableOptions) {
     this.lockOwnerPid = options.lockOwnerPid
@@ -647,7 +591,9 @@ export class ProcessFdTable {
     this.onLastFdClosed = options.onLastFdClosed
     this.onLastRef = options.onLastRef
     this.holdHooks = options.endpointHolds
-    this.holds = options.endpointHolds ? new EndpointHolds(this, options.endpointHolds) : undefined
+    this.holds = options.endpointHolds
+      ? new EndpointHolds((ofd) => this.slotsOf(ofd), options.endpointHolds)
+      : undefined
     this.maxFds = this._slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this._slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS
@@ -843,9 +789,9 @@ export class ProcessFdTable {
 
   /** Guest-visible entries in fd order; runtime-band slots stay out of every listing. */
   listEntries(): readonly ProcessFdEntry[] {
-    return Array.from(this.entries.values())
-      .filter((entry) => !isRuntimeFd(entry.fd))
-      .sort((a, b) => a.fd - b.fd)
+    const entries = Array.from(this.entries.values()).filter((entry) => !isRuntimeFd(entry.fd))
+    entries.sort((a, b) => a.fd - b.fd)
+    return entries
   }
 
   /** Reserve one free descriptor slot >= `minFd` synchronously before dequeueing/creating resources. */
@@ -975,7 +921,11 @@ export class ProcessFdTable {
       return
     }
     if (ofd.resource.kind !== OfdResourceKind.TTY || !this.holds || !this.acceptingHolds()) return
-    this.holds.hold(ofd, { kind: HeldEndpointKind.TERMINAL, ...request.terminal })
+    this.holds.hold(ofd, {
+      kind: HeldEndpointKind.TERMINAL,
+      ...request.terminal,
+      holdId: allocateDescriptionId(),
+    })
   }
 
   /**
@@ -990,6 +940,7 @@ export class ProcessFdTable {
       kind: HeldEndpointKind.PIPE_RING,
       ...binding,
       direction: resource.direction,
+      holdId: allocateDescriptionId(),
     })
   }
 
@@ -1011,19 +962,41 @@ export class ProcessFdTable {
   }
 
   /**
-   * The held ring of the pipe end slot `fd` binds at `incarnation`, and its OFD, once the slot's
-   * exact grant holds WASI `right`: `EBADF` when the slot is gone or replaced, `ENOTCAPABLE` when
-   * its grant lacks the right, `undefined` when this table does not hold the end's ring.
+   * This table's hold of the ring of the pipe end slot `fd` binds at `incarnation`, and its OFD,
+   * once the slot's exact grant holds WASI `right`: `EBADF` when the slot is gone or replaced,
+   * `ENOTCAPABLE` when its grant lacks the right, `undefined` when this table does not hold the
+   * end's ring.
    */
   heldRing(
     fd: number,
     incarnation: number,
     right: bigint,
-  ): ({ readonly ofd: CanonicalOfd } & PipeRingBinding) | undefined {
+  ): ({ readonly ofd: CanonicalOfd } & HeldPipeRing) | undefined {
     this.requireWasiRight(fd, incarnation, right)
     const ofd = this.require(fd).ofd
-    const binding = this.holds?.ring(ofd)
+    const binding = this.ringOf(ofd)
     return binding === undefined ? undefined : { ofd, ...binding }
+  }
+
+  /** The ring reference this table holds or borrows for pipe end `ofd`. */
+  private ringOf(ofd: CanonicalOfd): HeldPipeRing | undefined {
+    return this.holds?.ring(ofd) ?? this.lender?.ringOf(ofd)
+  }
+
+  /**
+   * The FIFO end the caller's slot `fd` binds at `incarnation`, and its OFD, once the slot's exact
+   * grant holds WASI `right`; `undefined` for any other endpoint.
+   */
+  heldFifo(
+    fd: number,
+    incarnation: number,
+    right: bigint,
+  ): { readonly ofd: CanonicalOfd; readonly fifo: FifoEnd } | undefined {
+    this.requireWasiRight(fd, incarnation, right)
+    const ofd = this.require(fd).ofd
+    const resource = ofd.resource
+    if (resource.kind !== OfdResourceKind.PIPE_END || resource.fifo === undefined) return undefined
+    return { ofd, fifo: resource.fifo }
   }
 
   /**
@@ -1318,8 +1291,8 @@ export class ProcessFdTable {
   describe(fd: number, expectedIncarnation?: number): SlotDescription {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation)
     const meta = slotMetaForResource(entry.ofd.resource)
-    const ring = this.holds?.ring(entry.ofd)?.ring
-    const held = this.holds?.holds(entry.ofd) === true
+    const ring = this.ringOf(entry.ofd)?.ring
+    const held = this.holds?.holds(entry.ofd) === true || ring !== undefined
     return {
       fd,
       generation: this.slotGeneration(fd),
@@ -1335,6 +1308,7 @@ export class ProcessFdTable {
       directoryWake: ring?.directoryWake === true,
       viaCtty:
         entry.ofd.resource.kind === OfdResourceKind.TTY && entry.ofd.resource.viaCtty === true,
+      kernelStatus: isFifoDescription(entry.ofd),
       directory:
         entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
       append: meta.append,
@@ -1399,6 +1373,11 @@ export class ProcessFdTable {
        * it opened, so the child keeps them at the same numbers and incarnations.
        */
       readonly keepRuntimeBand?: boolean
+      /**
+       * A Phase 1 fork child exits with its parent, so it borrows the parent's ring references
+       * rather than reserving its own (`lender`).
+       */
+      readonly borrowHolds?: boolean
     },
   ): ProcessFdTable {
     const child = this.retainInto(
@@ -1417,13 +1396,15 @@ export class ProcessFdTable {
     if (options.keepReservations) {
       for (const fd of this.lifetimeReserved) child.lifetimeReserved.add(fd)
     }
+    if (options.borrowHolds) child.lender = this
     return child
   }
 
   /**
-   * Spawn: a fresh table holding the listed file, directory, and canonical socket descriptors at
-   * the child fds `targets` names (fds 0..n-1 without it), keeping each entry's own rights. Every
-   * entry is checked before any OFD is retained.
+   * Spawn: a fresh table holding the listed file, directory, canonical socket, held pipe end and
+   * FIFO end descriptors (`exportsBySlot`) at the child fds `targets` names (fds 0..n-1 without
+   * it), keeping each entry's own rights. Every entry is checked before any OFD is retained; the
+   * pipe ends' references come after (`inheritHolds`).
    */
   cloneSelected(
     fds: readonly number[],
@@ -1445,8 +1426,7 @@ export class ProcessFdTable {
       if (expectedInc !== undefined && expectedInc !== 0 && entry.slotIncarnation !== expectedInc) {
         throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`)
       }
-      const kind = entry.ofd.resource.kind
-      if (kind !== OfdResourceKind.VFS && kind !== OfdResourceKind.SOCKET_END) {
+      if (!this.exportsBySlot(entry)) {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
       }
       return entry
@@ -1482,9 +1462,10 @@ export class ProcessFdTable {
   }
 
   /**
-   * Exact staging: a fresh table holding ONLY the listed VFS and canonical socket descriptors at
-   * their original kernel fd numbers, keeping each entry's own cloexec flag and rights. Every entry
-   * is checked before any OFD is retained.
+   * Exact staging: a fresh table holding ONLY the listed VFS, canonical socket, held pipe end and
+   * FIFO end descriptors (`exportsBySlot`) at their original kernel fd numbers, keeping each
+   * entry's own cloexec flag and rights. Every entry is checked before any OFD is retained; the
+   * pipe ends' references come after (`inheritHolds`).
    */
   cloneSelectedExact(fds: readonly number[], options: ProcessFdTableOptions): ProcessFdTable {
     const seen = new Set<number>()
@@ -1494,8 +1475,7 @@ export class ProcessFdTable {
       if (seen.has(fd)) continue
       seen.add(fd)
       const entry = this.require(fd)
-      const kind = entry.ofd.resource.kind
-      if (kind !== OfdResourceKind.VFS && kind !== OfdResourceKind.SOCKET_END) {
+      if (!this.exportsBySlot(entry)) {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
       }
       entries.push(entry)
@@ -1508,6 +1488,121 @@ export class ProcessFdTable {
       onLastRef: options.onLastRef ?? this.onLastRef,
       endpointHolds: this.holdHooks,
     })
+  }
+
+  /**
+   * Whether a spawn or exec may clone `entry` by its slot: a VFS, socket, ring-held, or FIFO
+   * description. Any other endpoint reaches a child only through the lane that bound it.
+   */
+  private exportsBySlot(entry: ProcessFdEntry): boolean {
+    const kind = entry.ofd.resource.kind
+    if (kind === OfdResourceKind.VFS || kind === OfdResourceKind.SOCKET_END) return true
+    return this.relaysBySlot(entry.ofd)
+  }
+
+  /**
+   * The slots of `ofd` in this table, staged or attached. Only a held endpoint's close asks, so the
+   * walk costs nothing on any other close.
+   */
+  private slotsOf(ofd: CanonicalOfd): number {
+    let slots = 0
+    for (const entry of this.entries.values()) if (entry.ofd === ofd) slots++
+    return slots
+  }
+
+  /**
+   * Whether `ofd` is an endpoint this table's lanes reach through the kernel's relay, which a clone
+   * carries by its slot: a pipe end whose ring this table holds or borrows, whose clone then holds
+   * a reference of its own (`inheritHolds`), or a FIFO end, whose reservation is the description's
+   * and which the clone shares.
+   */
+  relaysBySlot(ofd: CanonicalOfd): boolean {
+    return this.ringOf(ofd) !== undefined || isFifoDescription(ofd)
+  }
+
+  /**
+   * The step after a spawn, exec or K7 fork clone: `child`, the clone, holds a ring reference of
+   * its own, for process `pid`, on every pipe end it shares with this table whose ring this table
+   * holds or borrows, or only on those at the fds `keep` names. Its lanes then reach the end
+   * through the relay, and its own last close of the end releases that reference whoever else
+   * still holds the description, as each process's close does in Linux. The sources are taken
+   * before the first reservation, and each description stays pinned until its reservation is held,
+   * so a close of this table's last slot meanwhile retires this table's reference only after the
+   * child holds its own. One reservation per description, in clone order and one at a time, so two
+   * reservations for `pid` on one pipe never race in the kernel; none once `child` exited. A FIFO
+   * end keeps its ring reservation on the description, not here, so the child shares it and takes
+   * none. Rejects with `ENOTSUP` for a context that runs for no task, which has no pid to reserve
+   * for; the caller retires `child`, which releases what was inherited.
+   */
+  async inheritHolds(child: ProcessFdTable, pid: number, keep?: readonly number[]): Promise<void> {
+    const hooks = this.holdHooks
+    if (!hooks) return
+    const sources = this.inheritedSources(child, keep)
+    if (sources.length === 0) return
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
+    }
+    for (const { ofd } of sources) ofd.pinIo()
+    let next = 0
+    try {
+      while (next < sources.length && !child.exited) {
+        const { ofd, source } = sources[next]!
+        const holdId = allocateDescriptionId()
+        const ring = await hooks.inherit(source, pid, holdId)
+        child.holdInherited(ofd, {
+          ...source,
+          ring: { ...ring, directoryWake: source.ring.directoryWake },
+          holdId,
+        })
+        // Past this one before its unpin settles, so a rejected unpin never runs twice.
+        next++
+        await ofd.unpinIo()
+      }
+    } finally {
+      for (let index = next; index < sources.length; index++) await sources[index]!.ofd.unpinIo()
+    }
+  }
+
+  /**
+   * Each description `child` shares with this table, at an fd `keep` names when given, whose ring
+   * this table holds or borrows, once each.
+   */
+  private inheritedSources(
+    child: ProcessFdTable,
+    keep: readonly number[] | undefined,
+  ): { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] {
+    const sources: { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] = []
+    const kept = keep === undefined ? undefined : new Set(keep)
+    const seen = new Set<CanonicalOfd>()
+    for (const entry of child.entries.values()) {
+      if (kept !== undefined && !kept.has(entry.fd)) continue
+      const ofd = entry.ofd
+      const source = seen.has(ofd) ? undefined : this.ringOf(ofd)
+      if (!source) continue
+      seen.add(ofd)
+      sources.push({ ofd, source })
+    }
+    return sources
+  }
+
+  /**
+   * Release every ring reference this table holds, once unpinned: a record whose inheritance
+   * failed gives back what it took, whether or not its pid lives on.
+   */
+  retireHolds(): void {
+    this.holds?.retireAll()
+  }
+
+  /**
+   * Hold an inherited ring reference for `ofd`. A table that exited or dropped every slot of `ofd`
+   * while the reference was being reserved retires it at once, so it never leaks.
+   */
+  private holdInherited(ofd: CanonicalOfd, held: HeldPipeRing): void {
+    if (!this.exited && this.holds && this.slotsOf(ofd) > 0) {
+      this.holds.hold(ofd, held)
+      return
+    }
+    this.holdHooks?.retire({ ...held, unpinned: ofd.whenUnpinned() })
   }
 
   /**
@@ -1527,7 +1622,8 @@ export class ProcessFdTable {
         throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached")
       }
     }
-    entries.forEach((entry, index) => {
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!
       entry.ofd.retain()
       entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef, child.onLastFdClosed)
       const fd = targets ? targets[index]! : entry.fd
@@ -1544,7 +1640,7 @@ export class ProcessFdTable {
       child.entries.set(fd, cloned)
       entry.ofd.bindSlotTable(child)
       child.syncSlot(cloned)
-    })
+    }
     return child
   }
 
@@ -1648,12 +1744,20 @@ export class ProcessFdTable {
     throw new AggregateError(failures, "descriptor reclamation failed")
   }
 
-  /** Synchronously detach all descriptors and release task-scoped POSIX locks when exiting the last live context. */
-  detachAllForExit(options?: { readonly releaseTaskLocks?: boolean }): ProcessFdEntry[] {
+  /**
+   * Synchronously detach all descriptors and release task-scoped POSIX locks when exiting the last
+   * live context. With `retireHolds`, a staged context that never ran (a rolled-back exec
+   * successor, whose pid lives on in its source) releases the ring references it inherited;
+   * otherwise the process's endpoints are revoked as it stops, and none is released here.
+   */
+  detachAllForExit(options?: {
+    readonly releaseTaskLocks?: boolean
+    readonly retireHolds?: boolean
+  }): ProcessFdEntry[] {
     this.exited = true
     this.deferredLockReleases.clear()
-    // The process's endpoints are revoked as it stops; none is released for it here.
-    this.holds?.forget()
+    if (options?.retireHolds) this.holds?.retireAll()
+    else this.holds?.forget()
     const all = Array.from(this.entries.values())
     this.entries.clear()
     this.reserved.clear()

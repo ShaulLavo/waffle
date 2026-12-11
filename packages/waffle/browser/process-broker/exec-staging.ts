@@ -1,15 +1,21 @@
 import { checkedProcessCwd, ProcessErrno, ProcessError } from "../../proc/types.js"
 import type { ExecutableCwdContext } from "../../vfs/types.js"
-import { isFilesystemKernelFdToken, isSocketKernelFdToken } from "../../proc/filesystem-codec.js"
+import {
+  isEndpointKernelFdToken,
+  isFilesystemKernelFdToken,
+  isSocketKernelFdToken,
+} from "../../proc/filesystem-codec.js"
+import { ResourceKind } from "../../proc/owner/resource-kind.js"
 import type { TtyTransferRecord } from "../../proc/tty/controller.js"
 import type { WorkerProcessTransport } from "../../proc/worker-client.js"
 import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import { RollbackError } from "../rollback-error.js"
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js"
-import type { ThreadParkManager } from "./thread-park.js"
+import type { ThreadParkManager } from "./threads/park.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { slotTargets } from "../../core/fd-numbering.js"
+import type { ImageRecord } from "../../vfs/kernel/image-record.js"
 
 export interface StagedExecResult {
   readonly resources: unknown[]
@@ -53,6 +59,7 @@ export class ExecStaging {
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
+    image?: ImageRecord,
   ): Promise<StagedExecResult> {
     if (!this.filesystem.stageSuccessor)
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor")
@@ -61,11 +68,11 @@ export class ExecStaging {
     const keptReferences: number[] = []
     for (let reference = 0; reference < described.length; reference++) {
       const token = described[reference]
-      if (isFilesystemKernelFdToken(token) || isSocketKernelFdToken(token)) {
+      if (isKeptKernelSlot(token)) {
         kept.push(token.kernelFd)
         keptIncarnations.push(token.slotIncarnation ?? 0)
         keptReferences.push(reference)
-      } else if (claimsFilesystem(token) || claimsSocket(token)) {
+      } else if (claimsKernelSlot(token)) {
         throw new ProcessError(ProcessErrno.INVAL, "exec kernel descriptor is malformed")
       }
     }
@@ -80,6 +87,7 @@ export class ExecStaging {
         park?.vfsHold(),
         // Each clone lands at the successor's own number for it, so its guest fd is its slot.
         slotTargets(transport.bindings, keptReferences),
+        image,
       )
       .catch((error: unknown) => {
         if (!(error instanceof RollbackError)) throw error
@@ -124,7 +132,11 @@ export class ExecStaging {
     }
   }
 
-  /** A kept kernel fd takes the next clone; a pipe or TTY end gets the successor's own hold. */
+  /**
+   * A kept kernel fd takes the next clone, and a kernel-backed endpoint's clone carries the
+   * successor's own ring reference the kernel took as it staged it. A pipe or TTY end the page
+   * owns gets the successor's own hold here.
+   */
   private async successorToken(
     token: unknown,
     source: WorkerProcessTransport,
@@ -140,8 +152,8 @@ export class ExecStaging {
         ...(token.ofd ? { ofd: token.ofd } : {}),
       }
     }
-    if (isSocketKernelFdToken(token)) {
-      return { kind: NodeKinds.SOCKET, kernelFd: clones.next().value }
+    if (isSocketKernelFdToken(token) || isEndpointKernelFdToken(token)) {
+      return { kind: token.kind, kernelFd: clones.next().value }
     }
     if (isWorkerTtyDescriptorToken(token)) {
       if (!this.tty)
@@ -188,14 +200,23 @@ export class ExecStaging {
   }
 }
 
-/** Any description naming the filesystem must be a well-formed kernel fd description. */
-function claimsFilesystem(token: unknown): boolean {
-  return typeof token === "object" && token !== null && Reflect.get(token, "kind") === "filesystem"
+/** A description the successor keeps as a kernel slot the kernel clones for it. */
+function isKeptKernelSlot(
+  token: unknown,
+): token is { readonly kernelFd: number; readonly slotIncarnation?: number } {
+  return (
+    isFilesystemKernelFdToken(token) ||
+    isSocketKernelFdToken(token) ||
+    isEndpointKernelFdToken(token)
+  )
 }
 
-/** Any description naming a socket must be a well-formed socket kernel fd description. */
-function claimsSocket(token: unknown): boolean {
-  return (
-    typeof token === "object" && token !== null && Reflect.get(token, "kind") === NodeKinds.SOCKET
-  )
+/**
+ * Any description naming the filesystem, a socket or a kernel-backed endpoint must be a
+ * well-formed kernel fd description.
+ */
+function claimsKernelSlot(token: unknown): boolean {
+  if (typeof token !== "object" || token === null) return false
+  const kind = Reflect.get(token, "kind")
+  return kind === "filesystem" || kind === NodeKinds.SOCKET || kind === ResourceKind.ENDPOINT
 }

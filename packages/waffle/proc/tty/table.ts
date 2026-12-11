@@ -1,4 +1,5 @@
 import type { Readiness } from "../../core/descriptors.js"
+import { PollEvent } from "../../core/wasi/poll-event.js"
 import {
   checkedTtyTableWords,
   MAX_PTYS,
@@ -531,9 +532,29 @@ export class TtyTableView {
   }
   readiness(slot: number, expectedGeneration: number, role: TtyRole): Readiness {
     const snap = this.readSlot(slot)
-    if (!snap.live || snap.generation !== expectedGeneration >>> 0) return DEAD_READINESS
-    return role === TtyRole.MASTER ? snap.master : snap.slave
+    const live = snap.live && snap.generation === expectedGeneration >>> 0
+    let readiness = DEAD_READINESS
+    if (live) readiness = role === TtyRole.MASTER ? snap.master : snap.slave
+    return { ...readiness, poll: ttyPollState(role, readiness) }
   }
+}
+
+/**
+ * A pseudoterminal end's state as Linux's poll reports it. The master reads what the slave
+ * writes: it is readable while those bytes wait, writable while its input has room, and hung up
+ * once the last slave closed (`n_tty_poll`). A slave whose master closed is hung up, and every
+ * call on it returns at once (`hung_up_tty_poll`).
+ */
+function ttyPollState(role: TtyRole, readiness: Readiness): number {
+  const { POLLIN, POLLOUT, POLLERR, POLLHUP } = PollEvent
+  if (role === TtyRole.MASTER) {
+    let state = (readiness.nbytes ?? 0) > 0 ? POLLIN : 0
+    if (readiness.writable) state |= POLLOUT
+    return readiness.hangup ? state | POLLHUP : state
+  }
+  if (readiness.hangup) return POLLIN | POLLOUT | POLLERR | POLLHUP
+  const readable = readiness.readable ? POLLIN : 0
+  return readiness.writable ? readable | POLLOUT : readable
 }
 
 export function ttyIoctlOutputLength(req: number): number {

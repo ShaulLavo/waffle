@@ -21,7 +21,11 @@ import {
   deviceKindOf,
   SlotKind,
 } from "./slot-kind.js"
-import { type SlotMaterializer, unmappableEndpoint } from "./descriptor-adopt.js"
+import {
+  isSlotRelayedEndpoint,
+  type SlotMaterializer,
+  unmappableEndpoint,
+} from "./descriptor-adopt.js"
 import {
   FilesystemError,
   type AdoptedSlot,
@@ -30,11 +34,12 @@ import {
   type FileStat,
   type GrantRightCheck,
   type KernelBinding,
+  type LockWaitControl,
   type KernelEndpoint,
   type SlotCacheSnapshot,
   type SlotGrantView,
 } from "./filesystem.js"
-import { EBADF, EMFILE, ESTALE } from "./control/errno.js"
+import { EBADF, EMFILE, ENOTSUP, ESTALE } from "./control/errno.js"
 import { NodeKinds } from "./node-kinds.js"
 import { SLOT_CLOSED } from "./slot-closed.js"
 import { isRuntimeFd, RUNTIME_FD_BASE } from "./fd-numbering.js"
@@ -60,12 +65,18 @@ export interface Readiness {
   writable: boolean
   hangup: boolean
   /**
-   * Bytes a read would return now. A pipe stream must set it while readable: libc's `poll`
+   * Bytes a read would return now. A pipe stream must set it while readable: `poll_oneoff`
    * reports a hung-up pipe with `nbytes` 0 as drained (`POLLHUP` without `POLLIN`).
-   * See docs/host-abi.md#pipe-read-readiness.
+   * See docs/host-abi.md#poll-state.
    */
   nbytes?: number
   error?: number
+  /**
+   * The stream's whole state as Linux's poll(2) reports it, in `PollEvent` bits, for a stream
+   * whose state the other fields cannot say, such as a pseudoterminal end. Without it
+   * `poll_oneoff` derives the state from them (core/wasi/poll-state.ts).
+   */
+  poll?: number
 }
 export interface VirtualFileState {
   readonly ino: number
@@ -113,6 +124,8 @@ export interface Stream {
   close?(): void
   /** Present on kernel-backed streams (such as sockets) owned by the fs-kernel slot table. */
   readonly kernelHandle?: FileHandle
+  /** A FIFO end: its status flags and `fstat` are its kernel description's (`kernelHandle`). */
+  readonly fifo?: boolean
   /** Preview 1 launch sockets return documented `EPIPE` rather than raising `SIGPIPE`. */
   readonly suppressSigpipe?: boolean
   /** Return a per-binding view bound to `handle` while sharing the underlying stream transport. */
@@ -244,9 +257,21 @@ export class DescriptorTable {
   readonly #tableId = nextTableId++
   readonly #forkStack: ForkTableSnapshot[] = []
   #control?: DescriptorControl
+  /**
+   * The guest's wait control while it runs, for a descriptor lookup's kernel-internal wait: a fatal
+   * signal unwinds it and a job stop parks it. Host setup and cleanup wait without it.
+   */
+  #wait?: LockWaitControl
   /** Handles a bulk close releases together, in one kernel call, once it finishes. */
   #pendingReleases: FileHandle[] | undefined
   #onClose?: (entry: Descriptor) => void
+  /**
+   * While the guest runs, a lookup's kernel-internal wait ends on `wait`'s fatal signal and parks
+   * for its job stop; `undefined` once it returns. Other signals never interrupt it.
+   */
+  superviseKernelWaits(wait: LockWaitControl | undefined): void {
+    this.#wait = wait
+  }
   /** True while executing inside a Phase 1 fork child descriptor layer. */
   get inForkChild(): boolean {
     return this.#forkStack.length > 0
@@ -495,7 +520,7 @@ export class DescriptorTable {
   #unboundSlotAt(fd: number): boolean {
     const control = this.#control
     if (!control || mapHas(this.#reserved, fd) || isRuntimeFd(fd)) return false
-    return control.slotOccupied(fd)
+    return control.slotOccupied(fd, this.#wait)
   }
   /** Publish a direct-plane hazard-pointer pin for `fd`'s underlying kernel slot, if backed. */
   pinSlot(fd: number, requiredAccess = 0): SlotCacheSnapshot | undefined {
@@ -767,6 +792,27 @@ export class DescriptorTable {
         : mapGet(this.#materializers, slot.slotKind)
     return describeResource(materialize?.(slot) ?? unmappableEndpoint(slot.slotKind))
   }
+  /**
+   * The open description of the endpoint slot a spawn or exec staged at `kernelFd` for this
+   * process, such as a pipe end another lane holds the ring of. It is served through the kernel's
+   * endpoint relay and owns the handle it adopts, which its last reference releases.
+   */
+  adoptEndpoint(kernelFd: number): OpenDescription {
+    const control = this.#control
+    if (!control) throw new FilesystemError(ENOTSUP, "endpoint adoption requires a kernel")
+    const slot = control.adoptSlot(kernelFd)
+    if (typeof slot === "number") throw bindFailure(slot)
+    const handle = slot.binding.handle
+    const stream =
+      slot.slotKind === SlotKind.DEVICE
+        ? undefined
+        : mapGet(this.#materializers, slot.slotKind)?.(slot)
+    if (stream === undefined || !isSlotRelayedEndpoint(stream)) {
+      control.releaseHandle(handle)
+      throw new FilesystemError(ENOTSUP, "the endpoint is not relayed to this lane")
+    }
+    return new OpenDescription(stream, () => control.releaseHandle(handle))
+  }
   #ownHandleOf(source: Descriptor): FileHandle | undefined {
     if (ownValue(source, "tableId") !== this.#tableId) return undefined
     if (descriptorKernelFd(source) === undefined) return undefined
@@ -967,8 +1013,11 @@ export class DescriptorTable {
       if (pending.length > 0) control.releaseHandles(pending)
     }
   }
-  /** Iterate raw table entries without slot eviction (for teardown/cleanup callers). */
-  forEach(callback: (entry: Descriptor, fd: number) => void): void {
+  /**
+   * Visit raw table entries without slot eviction (for teardown/cleanup callers). The walk uses
+   * the captured Map iteration, never the table's own or `Array.prototype` iteration.
+   */
+  visitEntries(callback: (entry: Descriptor, fd: number) => void): void {
     mapForEach(this.entries, callback)
   }
   hasResource(resource: Resource): boolean {
@@ -1000,6 +1049,15 @@ export class DescriptorTable {
       kernelChecks = kernelChecks.concat({ handle, right, anyOf })
     }
     return kernelChecks.length === 0 ? run() : control.withGrantRights(kernelChecks, run)
+  }
+  /**
+   * Run guest call `call` with `args` as one call on the kernel's descriptors: again from the start
+   * while another image of the process replaced a descriptor it named before any of its requests
+   * changed state (`CallScope`). Without a kernel it runs once.
+   */
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
+    const control = this.#control
+    return control ? control.rerunReplaced(call, args) : call(args)
   }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {
@@ -1056,7 +1114,7 @@ export class DescriptorTable {
   #processDescriptors(): number[] {
     const numbers = new MapConstructor<number, true>()
     mapForEach(this.entries, (_entry, fd) => mapSet(numbers, fd, true))
-    const slots = this.#control?.listSlots() ?? []
+    const slots = this.#control?.listSlots(this.#wait) ?? []
     for (let index = 0; index < slots.length; index++) mapSet(numbers, slots[index]!, true)
     const fds: number[] = []
     mapForEach(numbers, (_present, fd) => arrayAppend(fds, fd))
@@ -1235,7 +1293,7 @@ export class DescriptorTable {
   /** Whether the kernel holds a slot at `fd` other than `binding`'s own. */
   #kernelSlotTaken(fd: number, binding: Binding): boolean {
     const control = this.#control
-    if (!control?.slotOccupied(fd)) return false
+    if (!control?.slotOccupied(fd, this.#wait)) return false
     const handle = bindingHandle(binding)
     return handle === undefined || control.inspectHandle(handle)?.kernelFd !== fd
   }
@@ -1690,6 +1748,17 @@ export class DescriptorTable {
     this.#batchReleases(() =>
       mapForEach(this.entries, (_entry, fd) => this.#closeCollecting(fd, errors, true)),
     )
+    if (errors.length) throw createAggregateError(errors, "descriptor release failed")
+  }
+  /**
+   * End a secondary thread image's view of its process's descriptors: forget every binding
+   * without closing its slot, which the process's other images and its kernel table still hold.
+   */
+  forget(): void {
+    const errors = this.cleanupFailures
+    this.cleanupFailures = []
+    this.#batchReleases(() => mapForEach(this.entries, (entry, fd) => this.#evictStale(fd, entry)))
+    this.#drainCleanupFailures(errors)
     if (errors.length) throw createAggregateError(errors, "descriptor release failed")
   }
   #closeCollecting(fd: number, errors: unknown[], drainCleanup: boolean): void {

@@ -3,11 +3,8 @@ import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { test } from "bun:test"
 import { createRuntime, type Runtime } from "@waffle-os/runtime"
-import {
-  PipeErrno,
-  type DescriptorBinding,
-  type PipeEndpoint,
-} from "@waffle-os/runtime/adapter/host"
+import { PipeErrno, Signal, type PipeEndpoint } from "@waffle-os/runtime/adapter/host"
+import type { DescriptorBinding } from "@waffle-os/runtime/adapter/host"
 import type { ProgramPackage } from "@waffle-os/runtime/programs"
 import {
   withProgramAcceptance,
@@ -52,6 +49,7 @@ function utilitiesPackage(loaded: string[]): ProgramPackage {
       return {
         path: program.path,
         aliases: program.aliases,
+        prepared: program.prepared,
         source: async () => {
           loaded.push(name)
           const response = await fetch(url)
@@ -119,6 +117,15 @@ function expectOk(result: Execution, expected: string | Uint8Array, label: strin
 function expectFail(result: Execution, code: number, label: string) {
   assert.equal(result.exit.kind, "exited", `${label}: ${JSON.stringify(result.exit)}`)
   assert.equal(result.exit.code, code, `${label}: expected ${code}, got ${result.exit.code}`)
+}
+
+/** No SIGINT handler: the default action ends the process, and a shell reports 128 + SIGINT. */
+function expectInterrupted(exit: Execution["exit"], label: string) {
+  assert.deepEqual(
+    exit,
+    { kind: "signaled", code: Signal.SIGINT, status: 128 + Signal.SIGINT },
+    `${label} SIGINT exit: ${JSON.stringify(exit)}`,
+  )
 }
 
 function expectBrokenPipe(result: Execution, label: string) {
@@ -634,7 +641,7 @@ async function testHead(session: FamilyAcceptanceSession) {
     await running.interrupt()
     const exit = await running.exit
     exited = true
-    assert.equal(exit.status, 130, `head SIGINT exit: ${JSON.stringify(exit)}`)
+    expectInterrupted(exit, "head")
   } finally {
     intWriter.close?.()
     if (running && !exited) {
@@ -874,7 +881,7 @@ async function testTail(session: FamilyAcceptanceSession) {
     await running.interrupt()
     const exit = await running.exit
     exited = true
-    assert.equal(exit.status, 130, `tail SIGINT exit: ${JSON.stringify(exit)}`)
+    expectInterrupted(exit, "tail")
   } finally {
     intWriter.close?.()
     if (running && !exited) {

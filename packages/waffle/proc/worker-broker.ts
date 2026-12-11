@@ -9,9 +9,11 @@ import { describeStartError } from "./start-diagnostic.ts"
 import {
   collectDirectoryProcess,
   collectDirectoryJob,
+  directoryJobIdentity,
   directoryProcesses,
   directoryGroups,
   directoryState,
+  directoryWake,
   findDirectoryJob,
   isCollectedProcess,
   releaseDirectoryStampUnit,
@@ -72,6 +74,7 @@ import {
 } from "./supervisor/worker-broker-helpers.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { ProcOperation } from "./owner/proc-operation.js"
+import { requestedImage, type ImageRecord } from "../vfs/kernel/image-record.js"
 
 export { attemptEach, throwFailures }
 
@@ -118,6 +121,8 @@ export interface WorkerProcessBrokerOptions {
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
+    /** The program the exec asked for, which `/proc` shows until the page resolves it. */
+    image: ImageRecord,
   ): Promise<{
     readonly resources: unknown[]
     readonly stagedCwd?: string | null
@@ -563,7 +568,7 @@ export class WorkerProcessBroker {
       let authenticated = false
       try {
         authenticated =
-          !!sender &&
+          sender !== undefined &&
           !this.disposed &&
           sender.pid === message.transport.pid &&
           sender.generation === message.transport.generation &&
@@ -675,6 +680,13 @@ export class WorkerProcessBroker {
       return false
     }
   }
+  /**
+   * The transport `pid`'s exec staged its successor into, from staging until the successor
+   * installs or the exec is released. It carries the successor's filesystem identity.
+   */
+  execSuccessor(pid: number): WorkerProcessTransport | undefined {
+    return this.execOwners.get(pid)
+  }
   private ownsExec(transport: WorkerProcessTransport): boolean {
     const owner = this.execOwners.get(transport.pid)
     return !owner || owner === transport
@@ -737,7 +749,7 @@ export class WorkerProcessBroker {
       const sender = this.get(senderPid ?? transport.pid)
       const live = () =>
         !this.disposed &&
-        !!sender &&
+        sender !== undefined &&
         sender.pid === transport.pid &&
         workerProcessDirectoryId(sender) === workerProcessDirectoryId(transport) &&
         !readOutcome(workerProcessState(sender).signals.outcome)
@@ -758,7 +770,13 @@ export class WorkerProcessBroker {
       // retiring only after the staged holds settle.
       release = supervisor.stageReplacement(transport.pid, staging.promise)
       this.execOwners.set(transport.pid, transport)
-      const stagedExec = await this.options.stageExec(transport, sender, described, live)
+      const stagedExec = await this.options.stageExec(
+        transport,
+        sender,
+        described,
+        live,
+        requestedImage(message.request.executable, message.request.argv),
+      )
       transport.resources = stagedExec.resources
       // A kill during the staging waits rolls the staged holds back through discardExec.
       if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
@@ -930,15 +948,7 @@ export class WorkerProcessBroker {
           rootPid: state.rootPid,
           ...state.signals,
         },
-        new DescriptorTable(),
-        {
-          ownerPid: state.jobOwner,
-          controlParent: controlLoad(state.jobControlParent),
-          leaderPid: state.jobLeaderPid,
-          outcome: state.jobOutcome,
-          foreground: state.jobForeground,
-          jobLifetime: state.jobLifetime,
-        },
+        directoryJobIdentity(state),
         {
           finalizer,
           confirmDirect: () => {
@@ -1226,7 +1236,7 @@ export class WorkerProcessBroker {
     root: WorkerProcessTransport,
     group: NonNullable<ReturnType<typeof findDirectoryJob>>,
   ): Promise<boolean> {
-    const wake = new Int32Array(root.directory, 4, 1)
+    const wake = directoryWake(root.directory)
     for (;;) {
       const expected = Atomics.load(wake, 0)
       this.pump()
@@ -1570,7 +1580,8 @@ export class WorkerProcessBroker {
       return
     }
     rejected.resourcesReleased = true
-    if (rejected.fenced) this.finishRejectedProcess(transport, pid, rejected.job, rejected)
+    // The finalizer observes its own `done`, which is all this returns.
+    if (rejected.fenced) void this.finishRejectedProcess(transport, pid, rejected.job, rejected)
   }
   private trace(
     transport: WorkerProcessTransport,

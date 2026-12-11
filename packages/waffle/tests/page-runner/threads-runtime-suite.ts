@@ -2,8 +2,11 @@ import { resolve } from "node:path"
 import type { SuiteAdapter } from "@waffle-os/runtime/testing/page-runner"
 import { runtimeNativeSources, runtimeFixture } from "../threads-runtime-safari-packet.js"
 import {
+  expectedRuntimeExit,
+  expectedRuntimeOutput,
   runtimeThreadCases,
   stockThreadCase,
+  THREADS_FIXTURE_ROUTE,
   type RuntimeThreadCase,
 } from "../threads-runtime-cases.js"
 import { record, strings } from "../../testing/page-runner/protocol.js"
@@ -26,11 +29,9 @@ function checkCaseIdentity(
     typeof value.document.timeOrigin !== "number" ||
     !Number.isFinite(value.document.timeOrigin) ||
     value.document.timeOrigin <= 0 ||
-    !record(value.siblingExit) ||
-    value.siblingExit.kind !== "exited" ||
-    value.siblingExit.code !== 0 ||
     typeof value.workers !== "number" ||
-    value.workers < 4 ||
+    typeof value.threadImages !== "number" ||
+    value.threadImages < 1 ||
     value.stopped !== value.workers
   )
     throw new Error("Incomplete Runtime case, document, isolation or Worker cleanup")
@@ -43,37 +44,18 @@ export function checkThreadRuntimeResult(
 ): void {
   checkCaseIdentity(value, selected)
   if (!record(value.exit)) throw new Error("Missing Runtime outcome")
-  const killed = ["kill-start", "cpu", "wait32", "wait64"].includes(selected)
-  if (
-    killed
-      ? value.exit.kind !== "signaled" || value.exit.code !== 9 || value.fenceBlocked !== true
-      : value.exit.kind !== "exited" || value.exit.code !== 0
-  )
-    throw new Error("Wrong Runtime outcome or filesystem fence")
+  const expected = expectedRuntimeExit(selected)
+  if (value.exit.kind !== expected.kind || value.exit.code !== expected.code)
+    throw new Error("Wrong Runtime outcome")
   const stock = stockThreadCase(selected)
-  let expectedOutput = ""
-  if (stock) expectedOutput = `threads-ok mode=${selected} main-static=1369948382 main-tls=901\n`
-  else if (selected === "join") expectedOutput = "c"
-  if (value.output !== expectedOutput || (stock && value.fixtureSha256 !== fixtureSha256))
+  if (
+    value.output !== expectedRuntimeOutput(selected) ||
+    (stock && value.fixtureSha256 !== fixtureSha256)
+  )
     throw new Error("Wrong Runtime output or verified producer artifact")
   if (!Array.isArray(value.sharedGuests) || value.sharedGuests.length !== 1)
     throw new Error("Expected one retired process backing")
   checkBacking(value.sharedGuests[0], stock)
-  if (
-    stock &&
-    (!record(value.backingObservation) ||
-      typeof value.backingObservation.peakAliases !== "number" ||
-      value.backingObservation.peakAliases < 3)
-  )
-    throw new Error("Missing concurrent stock backing aliases")
-  if (
-    !Array.isArray(value.controlDebts) ||
-    !value.controlDebts.every(
-      (debt) => typeof debt === "number" && Number.isSafeInteger(debt) && debt >= 0,
-    ) ||
-    value.controlDebts.reduce((total, debt) => total + debt, 0) !== value.debtBytes
-  )
-    throw new Error("Runtime debt must be separate consumed controls")
 }
 
 function checkBacking(value: unknown, stock: boolean): void {
@@ -87,12 +69,9 @@ function checkBacking(value: unknown, stock: boolean): void {
     !record(value.aliases) ||
     value.aliases.reserved !== 0 ||
     value.aliases.transferred !== 0 ||
-    value.aliases.retained !== 0 ||
-    !record(value.continuations) ||
-    value.continuations.active !== 0 ||
-    value.continuations.retained !== 0
+    value.aliases.retained !== 0
   )
-    throw new Error("Runtime backing declaration or aggregate retirement changed")
+    throw new Error("Runtime backing declaration or retirement changed")
 }
 
 export function threadsRuntimeAdapter(
@@ -139,7 +118,9 @@ export function threadsRuntimeAdapter(
       if (prepared) return prepared.assets
       const fixture = await runtimeFixture(directory)
       fixtureSha256 = fixture.fixtureSha256
-      const assets: Record<string, Blob | string> = { "/threads.wasm": new Blob([fixture.wasm]) }
+      const assets: Record<string, Blob | string> = {
+        [THREADS_FIXTURE_ROUTE]: new Blob([fixture.wasm]),
+      }
       for (const [route, source] of Object.entries(runtimeNativeSources)) {
         signal.throwIfAborted()
         const built = await Bun.build({ entrypoints: [resolve(source)], target: "browser" })

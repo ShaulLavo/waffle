@@ -31,6 +31,8 @@ export const NODE_HOST_LIBC_FIXTURES = [
   "libc-posix-spawn-exec",
   "libc-posix-wiring",
   "libc-pipe-fstat",
+  "libc-descriptor-io",
+  "libc-socket-poll",
   "libc-sjlj",
   "s1b-signal-dispatch",
   "s2a-sigchld-waitid",

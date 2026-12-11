@@ -17,6 +17,7 @@ if (process.argv[2] === "--page-controls") {
 const { navigateTestPage } = await import("../testing/browser-navigation.js")
 const { mkdir, mkdtemp, rm } = await import("node:fs/promises")
 const { resolve } = await import("node:path")
+const { tmpdir } = await import("node:os")
 const { chromium, firefox, webkit } = await import("playwright")
 const { launchTracked } = await import("../testing/browser-processes.js")
 const { installClientWorker } = await import("./process-recycling-browser.js")
@@ -138,7 +139,7 @@ function cleanup(): Promise<void> {
     } finally {
       await stopCapture()
       try {
-        server?.stop(true)
+        await server?.stop(true)
       } catch (error) {
         errors.push(error)
       }
@@ -283,7 +284,7 @@ try {
     if (!Object.hasOwn(engines, name)) throw new Error(`Unknown browser: ${name}`)
     selected.push(name as Engine)
   }
-  const scratchRoot = resolve(process.env.PROCESS_SCRATCH_ROOT ?? "/work/tmp")
+  const scratchRoot = resolve(process.env.PROCESS_SCRATCH_ROOT ?? tmpdir())
   // Pre-existing directories, services, browser installations and caches are borrowed.
   // Only the named mkdtemp directories, port-0 server and launched browsers are ours.
   console.log(

@@ -1,5 +1,5 @@
 import { BrowserProcessBroker } from "../browser/process-broker.js"
-import type { ProcessFilesystem } from "../browser/process-broker/contracts.js"
+import type { ProcessFilesystem, ProgramRequest } from "../browser/process-broker/contracts.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import type { RuntimeWorkerRequest } from "../browser/worker.js"
 import { DescriptorTable, type Resource } from "../core/descriptors.js"
@@ -77,6 +77,8 @@ export interface OwnerVfsOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void
   readonly command?: HostCommand
   readonly beforeStart?: (fs: SharedFilesystem, kernel: VfsKernelWorkerHost) => Promise<void>
+  /** The program the root names as its own, as an embedder that runs a guest root does. */
+  readonly rootProgram?: ProgramRequest
 }
 
 /** Describes descriptors as a guest's codec does: kernel fds, never transfer tokens. */
@@ -112,7 +114,9 @@ const FILESYSTEM_METHODS = [
   "releaseLanes",
   "exposeProcess",
   "stageSuccessor",
+  "publishImage",
   "initProcessCwd",
+  "setProcessDirectory",
   "attachSpawned",
   "exitSpawned",
   "openSpawnLane",
@@ -223,7 +227,10 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   pipeRegistry.registerProcess(root.pid)
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipeRegistry.handle() }
   await options.beforeStart?.(fs, host.kernel)
-  await broker.adoptRuntimeRoot(root, { memory: [] })
+  await broker.adoptRuntimeRoot(root, {
+    memory: [],
+    ...(options.rootProgram ? { program: options.rootProgram } : {}),
+  })
   const rootClient = new WorkerProcessClient({
     signalClaim: SignalClaim.MAIN,
     transport: root,
@@ -329,6 +336,20 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     fs,
     /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
     spawnCalls: () => ({ ...spawns.calls }),
+    /** Register `name` as another guest program, whose admission waits for `ready`. */
+    registerGuest(name: string, ready: Promise<void>) {
+      registry.register(name, {
+        adapter: "fixture",
+        module: async () => {
+          await ready
+          return guestModule
+        },
+        interruptible: true,
+        execution: { kind: "guest", launch: (context) => launch(context) },
+      })
+    },
+    /** Lanes attached to staged records, and to records the attach created. */
+    spawnAttaches: () => ({ ...spawns.attaches }),
     kernel,
     engine,
     processTable,
@@ -365,7 +386,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
       for (const worker of owner.workers) worker.payloads.delete(stopped.pid)
     },
     async dispose() {
-      for (const step of cleanup.splice(0).reverse()) await step()
+      for (const step of cleanup.splice(0).toReversed()) await step()
     },
   }
 }

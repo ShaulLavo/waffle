@@ -26,18 +26,29 @@ export interface TerminalBinding {
   readonly installer: number
 }
 
+/**
+ * One hold of a pipe end's ring: the ring, its installer, the direction it reserves in, and the
+ * hold's own id. Each descriptor table that holds a description's ring holds its own reference
+ * under an id of its own, so a parent and the child it spawned, which share the description,
+ * release and unmap independently.
+ */
+export type HeldPipeRing = PipeRingBinding & {
+  readonly kind: typeof HeldEndpointKind.PIPE_RING
+  readonly direction: PipeDirection
+  /** This hold's id, from the description id space (`allocateDescriptionId`). */
+  readonly holdId: bigint
+}
+
 /** An endpoint a descriptor table holds for its lanes. */
 export type HeldEndpoint =
-  | (PipeRingBinding & {
-      readonly kind: typeof HeldEndpointKind.PIPE_RING
-      readonly direction: PipeDirection
+  | HeldPipeRing
+  | (TerminalBinding & {
+      readonly kind: typeof HeldEndpointKind.TERMINAL
+      readonly holdId: bigint
     })
-  | (TerminalBinding & { readonly kind: typeof HeldEndpointKind.TERMINAL })
 
 /** An endpoint the kernel releases: the process's last slot of it is gone. */
 export type EndpointRetirement = HeldEndpoint & {
-  /** The endpoint's description (`CanonicalOfd.id`). */
-  readonly descriptionId: bigint
   /** Settles once no operation pins the endpoint, the moment its reference may go (T-I8). */
   readonly unpinned: Promise<void>
 }
@@ -54,15 +65,24 @@ export interface EndpointHoldHooks {
   holdsEndpoints(): boolean
   /** Release a retired endpoint's reference once it is unpinned. */
   retire(retirement: EndpointRetirement): void
-  /** The kernel no longer holds description `descriptionId`'s endpoint and never releases it. */
-  ended(descriptionId: bigint): void
+  /** The kernel no longer holds hold `holdId`'s endpoint and never releases it. */
+  ended(holdId: bigint): void
+  /**
+   * One more reference on held pipe end `source`'s pipe for process `pid`, in `source`'s
+   * direction, as the new hold `holdId`: the ring that reference names. A spawn child or an exec
+   * successor whose table cloned the slot holds it, so its lanes reach the end through the relay
+   * and its last close releases it. The ring's wake word is the source's, which the table copies.
+   * Rejects with the kernel's errno when the pipe is not served or `pid` cannot reserve on it.
+   */
+  inherit(
+    source: HeldPipeRing,
+    pid: number,
+    holdId: bigint,
+  ): Promise<Omit<PipeRing, "directoryWake">>
 }
 
 /** The part of a held description these holds read. */
 export interface HeldDescription {
-  readonly id: bigint
-  /** Slots of this description in `table`. */
-  boundIn(table: object): number
   /** An operation in flight pins the description. */
   readonly pinned: boolean
   whenUnpinned(): Promise<void>
@@ -99,9 +119,12 @@ export class EndpointHolds<D extends HeldDescription> {
   /** The process exited: its pipe ends' revocation releases every ring it held. */
   private exited = false
 
-  /** `table` is the descriptor table whose slots these holds count. */
+  /**
+   * `slotsOf` counts the slots of a description in the descriptor table these holds belong to,
+   * staged or attached.
+   */
   constructor(
-    private readonly table: object,
+    private readonly slotsOf: (description: D) => number,
     private readonly hooks: EndpointHoldHooks,
   ) {}
 
@@ -119,8 +142,8 @@ export class EndpointHolds<D extends HeldDescription> {
     return this.held.has(description)
   }
 
-  /** The ring a held pipe end's reads and writes go to, and the context that installed it. */
-  ring(description: D): PipeRingBinding | undefined {
+  /** The ring a held pipe end's reads and writes go to, its installer and its hold id. */
+  ring(description: D): HeldPipeRing | undefined {
     const held = this.held.get(description)
     return held?.kind === HeldEndpointKind.PIPE_RING ? held : undefined
   }
@@ -148,26 +171,27 @@ export class EndpointHolds<D extends HeldDescription> {
   /** One slot of `description` left the table. */
   unbound(description: D): void {
     const endpoint = this.held.get(description)
-    if (endpoint === undefined || description.boundIn(this.table) > 0) return
+    if (endpoint === undefined || this.slotsOf(description) > 0) return
     this.held.delete(description)
     const verdict = this.verdict
     if (verdict?.held && !verdict.release && !description.pinned) {
       verdict.release = { reclaim: () => this.reclaim(description, endpoint) }
-      this.hooks.ended(description.id)
+      this.hooks.ended(endpoint.holdId)
       return
     }
     this.retire(description, endpoint)
   }
 
   /**
-   * The context retired (an exec predecessor): release every held ring once unpinned. Its
-   * terminal holds go with the predecessor's epoch in the process owner.
+   * The context retired (an exec predecessor, or a staged exec successor rolled back while its pid
+   * lives on): release every held ring once unpinned. Its terminal holds go with the epoch in the
+   * process owner.
    */
   retireAll(): void {
     const held = Array.from(this.held)
     this.held.clear()
     for (const [description, endpoint] of held) {
-      if (endpoint.kind === HeldEndpointKind.TERMINAL) this.hooks.ended(description.id)
+      if (endpoint.kind === HeldEndpointKind.TERMINAL) this.hooks.ended(endpoint.holdId)
       else this.retire(description, endpoint)
     }
   }
@@ -175,9 +199,9 @@ export class EndpointHolds<D extends HeldDescription> {
   /** The process exited: its endpoints are revoked with it, so none is released here. */
   forget(): void {
     this.exited = true
-    const descriptions = Array.from(this.held.keys())
+    const endpoints = Array.from(this.held.values())
     this.held.clear()
-    for (const description of descriptions) this.hooks.ended(description.id)
+    for (const endpoint of endpoints) this.hooks.ended(endpoint.holdId)
   }
 
   private reclaim(description: HeldDescription, endpoint: HeldEndpoint): void {
@@ -185,10 +209,6 @@ export class EndpointHolds<D extends HeldDescription> {
   }
 
   private retire(description: HeldDescription, endpoint: HeldEndpoint): void {
-    this.hooks.retire({
-      ...endpoint,
-      descriptionId: description.id,
-      unpinned: description.whenUnpinned(),
-    })
+    this.hooks.retire({ ...endpoint, unpinned: description.whenUnpinned() })
   }
 }

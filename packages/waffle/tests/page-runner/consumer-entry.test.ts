@@ -1,7 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { tmpdir } from "node:os"
 import {
   runPageSuite,
   ownedDatabase,
@@ -32,6 +31,7 @@ import {
 } from "../../testing/page-runner/suite-host.js"
 import { SteppedHost } from "./stepped-host.js"
 import type { Body } from "../../testing/page-runner/protocol.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const id = "consumer: default"
 const policy: CollectorPolicy = {
@@ -58,7 +58,7 @@ function adapter(): SuiteAdapter<{ databaseName: string }> {
   }
 }
 async function fixture(run: (root: string) => Promise<void>): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "w1-"))
+  const root = await mkdtemp(scratchTemplate("w1-", { layout: RUNNER_TMPDIR_LAYOUT }))
   try {
     await run(root)
   } finally {
@@ -170,7 +170,8 @@ test("sequential exact-name reuse keeps one ledger entry", () => {
     kind: "allocation",
     entry: { kind: "indexeddb", name: "waffle-diskfs-consumer-r" },
   }))
-  bodies.concat(allocations).forEach((body, seq) => c.receive({ run: "r", doc: "d", seq, ...body }))
+  for (const [seq, body] of bodies.concat(allocations).entries())
+    c.receive({ run: "r", doc: "d", seq, ...body })
   expect(c.ledger).toEqual([{ kind: "indexeddb", name: "waffle-diskfs-consumer-r" }])
 })
 for (const startedAt of [NaN, Infinity, -Infinity, performance.now() + 1e9]) {
@@ -1269,8 +1270,9 @@ test("public entries expose authoritative host domain types without widening dri
       const callback: AssetHoldCallback = async (request: HeldAssetRequest) => {
         const continued: Promise<void> = request.continue()
         await continued
+        // These calls only check type errors; their settlements are not part of the test.
         // @ts-expect-error ordinary requests cannot be replaced
-        request.continue({ body: "replacement" })
+        void request.continue({ body: "replacement" })
         // @ts-expect-error private HTTP authority never enters the callback
         void request.headers
       }
@@ -1287,14 +1289,15 @@ test("public entries expose authoritative host domain types without widening dri
       await host.press("Home")
       await host.press("ArrowUp")
       await host.press("ArrowRight")
+      // These calls only check type errors; their settlements are not part of the test.
       // @ts-expect-error shortcuts are unsupported
-      host.press("Control+c")
+      void host.press("Control+c")
       // @ts-expect-error arbitrary actions are unsupported
-      host.press({ actions: [] })
+      void host.press({ actions: [] })
       // @ts-expect-error whole-text insertion is separate
       host.insertText("text")
       // @ts-expect-error no optional modifiers or target
-      host.press("Enter", { target: "textarea" })
+      void host.press("Enter", { target: "textarea" })
       await host.script("return null")
       await host.task("await Promise.resolve()")
       const peer = await host.openPeer()

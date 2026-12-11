@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/tar"
   },
   "files": [
@@ -27,6 +27,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
+  },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
   },
   "scripts": {
     "build": "node scripts/build-tar.ts",
@@ -49,5 +52,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

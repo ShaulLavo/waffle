@@ -1,8 +1,11 @@
 import type { PipeSharedHandle } from "../../proc/pipes.js"
+import type { FifoPipe, FifoPipes } from "../kernel/fifo.js"
+import type { PipeRing } from "../../core/filesystem.js"
 import {
   HeldEndpointKind,
   type EndpointHoldHooks,
   type EndpointRetirement,
+  type HeldPipeRing,
 } from "../kernel/endpoint-holds.js"
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js"
 import type { PageRequests } from "./page-request.js"
@@ -48,8 +51,46 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
       .catch((error: unknown) => this.fault(error))
   }
 
-  ended(descriptionId: bigint): void {
-    this.loaded?.ended(descriptionId)
+  ended(holdId: bigint): void {
+    this.loaded?.ended(holdId)
+  }
+
+  /** A spawn child's or exec successor's own reference, reserved through the pipe relay. */
+  async inherit(
+    source: HeldPipeRing,
+    pid: number,
+    holdId: bigint,
+  ): Promise<Omit<PipeRing, "directoryWake">> {
+    const relay = await this.server()
+    const { ring, installer, direction } = source
+    return relay.reserve({ ring, installer, direction }, pid, holdId)
+  }
+
+  /** Where FIFO pipes come from, once the page serves its pipes. */
+  fifoPipes(): FifoPipes | undefined {
+    return this.holdsEndpoints() ? this.fifos : undefined
+  }
+
+  private readonly fifos: FifoPipes = {
+    create: (opener, user) => this.createFifo(opener, user),
+    releaseHeld: async (user, reservation, unpinned) =>
+      (await this.server()).releaseHeld(user, reservation, unpinned),
+    ended: (user) => this.ended(user),
+    fault: (error) => this.fault(error),
+  }
+
+  /**
+   * A new FIFO pipe from the page, mapped for `user` alone. The relay loads first, so a pipe the
+   * page made and charged is always adopted, and ending `user` returns it.
+   */
+  private async createFifo(opener: number, user: bigint): Promise<FifoPipe | undefined> {
+    const relay = await this.server()
+    const handle = await this.page.ask<PipeSharedHandle>((request) => ({
+      type: PipeRingEventType.CREATE,
+      opener,
+      request,
+    }))
+    return handle && relay.adoptFifo(handle, user)
   }
 
   /** The pipe relay, loaded on first use. */

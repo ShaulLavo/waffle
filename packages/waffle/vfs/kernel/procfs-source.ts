@@ -1,0 +1,210 @@
+import type { ProcfsHooks } from "../procfs.js"
+import type { ProcfsProcessSnapshot } from "../procfs-files.js"
+import type { CallerContext } from "../types.js"
+import type { FsContext, FsContextTable } from "./process-table.js"
+import { NO_TASK } from "./task-binding.js"
+
+type ProcRows = typeof import("../../proc/directory/procfs-rows.js")
+type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow
+
+const utf8Encoder = new TextEncoder()
+const EMPTY_BYTES = new Uint8Array(0)
+
+/** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
+export interface ProcIdentity {
+  readonly comm: Uint8Array
+  readonly uid: number
+  readonly gid: number
+  /** The process's start time, in kernel-clock milliseconds since boot. */
+  readonly started: number
+}
+
+/** Where a row's files come from: a live context, a kept identity, or neither. */
+interface RowView {
+  /** The context whose image the row shows, while it is live. */
+  readonly context?: FsContext
+  readonly identity?: ProcIdentity
+  /** The context the view comes from, which versions the row's files. */
+  readonly version: number
+  /** The row shows its parent's view: its own context has no record yet. */
+  readonly borrowed: boolean
+}
+
+/**
+ * `/proc`'s view: the process owner's rows say which processes exist, how they relate and what
+ * state they are in; the filesystem context each row names supplies the image and descriptors.
+ * Each root's process directory is mapped here read-only while the root lives.
+ */
+export class ProcfsSource implements ProcfsHooks {
+  private readonly directories = new Map<number, SharedArrayBuffer>()
+  /** Loaded with the first root, so a page that runs no process never loads it. */
+  private rows: ProcRows | undefined
+  /**
+   * @param left The identities of contexts that left while a row still names them. A process
+   * frees its descriptors at exit but, as Linux keeps `comm` and credentials until reap, its
+   * zombie keeps its name. Each context exit drops the entries no row names any more, so the map
+   * never holds more than the rows plus the context that just left.
+   */
+  constructor(
+    private readonly contexts: FsContextTable,
+    private readonly left = new Map<number, ProcIdentity>(),
+  ) {
+    contexts.onContextLeaving((proc) => this.keepLeaving(proc))
+  }
+
+  /** Map `root`'s process directory, or drop it with `null`. */
+  async setDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    if (!directory) {
+      this.directories.delete(root)
+      return
+    }
+    // Mapped before the first load yields, so a drop that arrives meanwhile is never undone.
+    this.directories.set(root, directory)
+    this.rows ??= await import("../../proc/directory/procfs-rows.js")
+  }
+
+  /** Drop every mapping, as the kernel Worker stops. */
+  clear(): void {
+    this.directories.clear()
+    this.left.clear()
+  }
+
+  listPids(): readonly number[] {
+    const rows = this.rows
+    if (!rows) return []
+    return Array.from(this.directories.values()).flatMap((directory) => {
+      // One walk of the table per listing; a borrowed view finds its parent in the same capture.
+      const captured = rows.captureProcRows(directory)
+      const byPid = new Map(captured.map((row) => [row.pid, row]))
+      return captured
+        .filter((row) => this.viewOf(rows, row, (pid) => byPid.get(pid)) !== undefined)
+        .map((row) => row.pid)
+    })
+  }
+
+  lastPid(): number {
+    return this.contexts.lastTaskPid()
+  }
+
+  selfPid(caller: CallerContext): number | undefined {
+    const proc = this.contexts.getProcess(caller.contextKey)
+    return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
+  }
+
+  getProcess(pid: number): ProcfsProcessSnapshot | undefined {
+    const rows = this.rows
+    if (!rows) return undefined
+    for (const directory of this.directories.values()) {
+      const first = rows.captureProcRow(directory, pid)
+      if (!first) continue
+      const snapshot = this.render(rows, directory, first)
+      if (rows.procRowCurrent(directory, first)) return snapshot
+      // The row moved while it was read: render once more from a fresh capture. Only a row that
+      // is gone, or not yet shown, answers nothing.
+      const second = rows.captureProcRow(directory, pid)
+      return second ? this.render(rows, directory, second) : undefined
+    }
+    return undefined
+  }
+
+  /**
+   * One synchronous render from a row capture and the view it names, or none while the row has
+   * nothing to show. It never waits: a child the page has not attached yet shows its parent.
+   */
+  private render(
+    rows: ProcRows,
+    directory: SharedArrayBuffer,
+    row: ProcRow,
+  ): ProcfsProcessSnapshot | undefined {
+    const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
+    if (!view) return undefined
+    const zombie = row.state === rows.ProcState.ZOMBIE
+    const { context, identity } = view
+    const image = context?.image
+    return {
+      pid: row.pid,
+      ppid: row.ppid,
+      pgid: row.pgid,
+      sid: row.sid,
+      state: row.state,
+      zombie,
+      uid: identity?.uid ?? 0,
+      gid: identity?.gid ?? 0,
+      image: BigInt(view.version),
+      comm: identity?.comm ?? EMPTY_BYTES,
+      started: identity?.started ?? 0,
+      cmdline: image?.cmdline ?? EMPTY_BYTES,
+      ...(image?.exePath ? { exePath: image.exePath } : {}),
+      // A borrowed view names its parent's program, never its parent's descriptors.
+      fds:
+        context && !zombie && !view.borrowed
+          ? context.fds.listEntries().map((entry) => ({
+              fd: entry.fd,
+              label: utf8Encoder.encode(entry.ofd.label),
+            }))
+          : [],
+    }
+  }
+
+  /**
+   * What `row` shows: its own context, live or kept past its exit. A row with no record of its
+   * own yet shows its parent's, as a Linux child shows its parent's image between `clone` and
+   * `execve`: a spawned child before the page attaches its lane, a fork child that exits without
+   * exec. Unlike Linux, that view's start time is its parent's too, until the child's own record
+   * is published. The parent word is written once, at publication, so it names the spawner. With no live
+   * parent, such as a root before the owner binds its context, the row is not shown yet.
+   */
+  private viewOf(
+    rows: ProcRows,
+    row: ProcRow,
+    rowOf: (pid: number) => ProcRow | undefined,
+  ): RowView | undefined {
+    const own = this.contextOf(rows, row.context)
+    if (own)
+      return { context: own, identity: identityOf(own), version: row.context, borrowed: false }
+    // A context that already left still names its zombie; its descriptors are gone.
+    const kept = this.left.get(row.context)
+    if (kept) return { identity: kept, version: row.context, borrowed: false }
+    const parentRow = rowOf(row.ppid)
+    const parent = parentRow ? this.contextOf(rows, parentRow.context) : undefined
+    if (!parentRow || !parent) return undefined
+    return {
+      context: parent,
+      identity: identityOf(parent),
+      version: parentRow.context,
+      borrowed: true,
+    }
+  }
+
+  private contextOf(rows: ProcRows, context: number): FsContext | undefined {
+    return context === rows.NO_CONTEXT ? undefined : this.contexts.getProcess(context)
+  }
+
+  /**
+   * Keep a leaving context's identity, and drop every kept one no row names any more. The kernel
+   * does not see a reap, so a reaped zombie's entry goes here, at the next context exit, not at
+   * the reap itself; the map holds at most the rows plus the context that just left.
+   */
+  private keepLeaving(proc: Readonly<FsContext>): void {
+    const rows = this.rows
+    if (!rows) return
+    this.left.set(proc.context, identityOf(proc))
+    const named = new Set(
+      Array.from(this.directories.values()).flatMap((directory) =>
+        rows.captureProcRows(directory).map((row) => row.context),
+      ),
+    )
+    for (const context of this.left.keys()) {
+      if (!named.has(context)) this.left.delete(context)
+    }
+  }
+}
+
+function identityOf(proc: Readonly<FsContext>): ProcIdentity {
+  return {
+    comm: proc.image?.comm ?? EMPTY_BYTES,
+    uid: proc.caller.uid,
+    gid: proc.caller.gid,
+    started: proc.started,
+  }
+}

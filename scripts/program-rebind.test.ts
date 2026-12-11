@@ -1,5 +1,5 @@
 import runtimeManifest from "../packages/waffle/package.json" with { type: "json" }
-import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -32,11 +32,13 @@ import { wasiLibcNotices } from "../tools/program-notices.ts"
 import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
+  ensurePinnedUpstreamPayloads,
   formatSourceSums,
   wasmBuildToolsAt,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   type CorrespondingSourceManifest,
+  type UpstreamPayloadInput,
 } from "../tools/program-source-archive.ts"
 
 const mitFixtureLicense =
@@ -53,9 +55,42 @@ const requiredWasmTools = wasmBuildToolsAt(repository)
 const fromTag = "programs-v0.0.13"
 const targetTag = "programs-v0.0.14"
 const sourceRuntimeUrl =
-  "https://github.com/ShaulLavo/waffle/releases/download/waffle-v0.0.105/waffle-os-runtime-0.0.105.tgz"
+  "https://github.com/waffle-computer/kernel/releases/download/waffle-v0.0.105/waffle-os-runtime-0.0.105.tgz"
 const targetRuntimeUrl = runtimeReleaseUrl("0.0.106")
 let scratch = ""
+let wasmUpstreamPayloads: readonly UpstreamPayloadInput[] = []
+
+/**
+ * A fixture package that ships Wasm carries the pinned wasi-libc source and sysroot in its
+ * corresponding-source archive. Resolve them once from the real pin: verified cache hits, or a
+ * hash-checked download on an empty cache.
+ */
+async function pinnedWasmUpstreamPayloads(): Promise<UpstreamPayloadInput[]> {
+  const root = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-upstream-"))
+  try {
+    const pin = "packages/waffle/scripts/wasi-libc.json"
+    mkdirSync(resolve(root, dirname(pin)), { recursive: true })
+    cpSync(resolve(repository, pin), resolve(root, pin))
+    mkdirSync(resolve(root, "packages/child"), { recursive: true })
+    writeFileSync(
+      resolve(root, "packages/child/package-artifacts.json"),
+      JSON.stringify({ files: ["dist/tool.wasm"] }) + "\n",
+    )
+    git(root, ["init", "-q"])
+    commit(root, "wasm upstream payloads")
+    return await ensurePinnedUpstreamPayloads(
+      root,
+      git(root, ["rev-parse", "HEAD"]),
+      "packages/child",
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+beforeAll(async () => {
+  wasmUpstreamPayloads = await pinnedWasmUpstreamPayloads()
+}, 300_000)
 
 function sha256(path: string) {
   return createHash("sha256").update(readFileSync(path)).digest("hex")
@@ -172,7 +207,7 @@ function sourcePackage(
     sourceVersion: "0.0.13",
     version: "0.0.13",
     filename,
-    url: `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}/${filename}`,
+    url: `https://github.com/waffle-computer/kernel/releases/download/${fromTag}/${filename}`,
     bytes: readFileSync(archive).length,
     sha256: sha256(archive),
     closureDependencies: Object.fromEntries(
@@ -274,7 +309,7 @@ function createFixture(
         {
           ...(schema === 1 ? { "@waffle-os/runtime": sourceRuntimeUrl } : {}),
           "waffle-child":
-            "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.13/waffle-child-0.0.13.tgz",
+            "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.13/waffle-child-0.0.13.tgz",
         },
         { "@waffle-os/runtime": sourcePeer },
       ),
@@ -298,7 +333,7 @@ function createFixture(
   const base = sourcePackage(root, "base", "@waffle-os/base", false, archiveRoot)
   if (config.mutate) config.mutate(root, archiveRoot)
   const sourceCommit = git(root, ["rev-parse", "HEAD"])
-  const sourceAssetBase = `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}`
+  const sourceAssetBase = `https://github.com/waffle-computer/kernel/releases/download/${fromTag}`
   const licenseGate = {
     schema: "waffle-license-gate/1" as const,
     baseStrictPermissive: true,
@@ -335,6 +370,7 @@ function createFixture(
       artifacts: item.artifacts,
       destinationDir: schema === 3 ? assets : sourceProofDir,
       assetBase: sourceAssetBase,
+      upstreamPayloads: item.artifacts.length > 0 ? wasmUpstreamPayloads : [],
     })
     proofPackages[item.name] = { spdx, correspondingSource }
     orderedSources.push(correspondingSource)
@@ -423,7 +459,7 @@ function createFixture(
     fromTag,
     fromManifestSha256: initialManifestSha,
     tag: targetTag,
-    repository: "ShaulLavo/waffle",
+    repository: "waffle-computer/kernel",
     runtime: { url: targetRuntimeUrl, sha256: sha256(runtimeArchive), tarball: runtimeArchive },
     hostInterface: config.targetHostInterface ?? 1,
     historicalRoot: root,
@@ -1073,7 +1109,7 @@ describe("program peer rebind", () => {
       version: "0.0.14",
       sourceDirectory: "packages/base",
       sourceTree: git(fixture.root, ["rev-parse", "HEAD:packages/base"]),
-      url: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.14/waffle-os-base-0.0.14.tgz",
+      url: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.14/waffle-os-base-0.0.14.tgz",
     })
     expect(result.sourceCommit).toBe(git(fixture.root, ["rev-parse", "HEAD"]))
   }, 60_000)
@@ -1149,7 +1185,7 @@ describe("program peer rebind", () => {
     const result = await buildRebind({
       root: repository,
       historicalRoot: root,
-      repository: "ShaulLavo/waffle",
+      repository: "waffle-computer/kernel",
       fromTag,
       fromManifestSha256: sha256(resolve(fromOut, "assets/program-release.json")),
       fromAssets: fromOut,
@@ -1261,7 +1297,7 @@ describe("program peer rebind", () => {
     childEntry.correspondingSource = {
       ...childReceipt,
       filename: fakeFilename,
-      url: `https://github.com/ShaulLavo/waffle/releases/download/${fromTag}/${fakeFilename}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/${fromTag}/${fakeFilename}`,
       bytes: fakeTar.length,
       sha256: fakeSha,
       manifestSha256: createHash("sha256").update(strippedManifestBytes).digest("hex"),

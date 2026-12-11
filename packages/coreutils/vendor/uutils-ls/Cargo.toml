@@ -1,0 +1,52 @@
+[package]
+name = "uu_ls"
+version = "0.13.0"
+edition = "2024"
+rust-version = "1.88.0"
+license = "MIT"
+publish = false
+autobins = false
+
+[lib]
+path = "src/ls.rs"
+doctest = false
+
+[dependencies]
+ansi-width = "0.1.1"
+clap = { version = "4.5", features = ["wrap_help", "cargo", "color", "env"] }
+fluent = "0.17.0"
+glob = "0.3.1"
+lscolors = { version = "0.21.0", default-features = false, features = ["gnu_legacy"] }
+rustc-hash = "2.1.1"
+terminal_size = "0.4.0"
+thiserror = "2.0.3"
+uucore = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b", features = [
+  "colors",
+  "entries",
+  "format",
+  "fs",
+  "fsext",
+  "i18n-collator",
+  "parser-size",
+  "parser-glob",
+  "quoting-style",
+  "time",
+  "version-cmp",
+] }
+uutils_term_grid = "0.8"
+
+[target.'cfg(any(target_os = "freebsd", target_os = "hurd", target_os = "linux", target_os = "macos", target_os = "netbsd"))'.dependencies]
+uucore = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b", features = ["fsxattr"] }
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+hostname = "0.4"
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
+
+[features]
+diagnostics = ["uucore/diagnostics"]
+
+# Upstream's SELinux and SMACK features are not vendored; their gated code stays inert.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("selinux", "smack"))'] }

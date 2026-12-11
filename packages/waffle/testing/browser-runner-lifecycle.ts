@@ -1,13 +1,20 @@
 import { lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { resolve } from "node:path"
-import { homedir } from "node:os"
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  checkBrowserTmpdir,
+  defaultScratchRoot,
+  RUNNER_TMP_PREFIX,
+  scratchRootMaxBytes,
+} from "./browser-tmpdir.js"
 import { SerializableAggregateError } from "./error-serialization.js"
 import { boundWebKitError } from "./webkit-diagnostics.js"
 import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js"
 import { browserLaunchTimeoutMs } from "./browser-timeouts.js"
 import { launchTracked } from "./browser-processes.js"
 import {
+  fencedOrphanWait,
   stopBrowserResource,
   type BrowserResourceOwner,
   type OrphanWait,
@@ -24,6 +31,13 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
 /** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
 const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }
 const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000
+/** A standalone cleanup that has not settled by then exits the process. */
+const CLEANUP_FENCE_MS = 60_000
+/**
+ * The end of the fence an orphan wait leaves for the rest of cleanup: the failed wait's process
+ * listing, the server stop and the report of the scratch it then retains.
+ */
+const CLEANUP_FENCE_RESERVE_MS = 5000
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
   if (engine === "webkit") boundWebKitError(error)
@@ -88,6 +102,9 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
     if (allocated === resource) await stopBrowserResource(owners, owner, undefined, orphans)
   }
 }
+/** The longest real path a scratch root may have and still leave a short enough browser TMPDIR. */
+export const SCRATCH_ROOT_MAX_BYTES = scratchRootMaxBytes(RUNNER_TMP_PREFIX)
+
 /** Register ownership before allocation. Unconfirmed shutdown stops admission;
  * bounded cleanup attempts every resource, retaining profiles for outer teardown. */
 export class BrowserRunnerLifecycle {
@@ -109,6 +126,13 @@ export class BrowserRunnerLifecycle {
   /** Ends teardown's wait for a browser's orphaned processes: aborted by an interruption or by
    * the signal `close()` was given. */
   private readonly teardown = new AbortController()
+  /**
+   * How teardown waits for a browser's orphaned processes. The wait reads `deadline` as it runs,
+   * so a stop that began before cleanup is still held to the fence cleanup sets later.
+   */
+  private readonly orphans: OrphanWait = fencedOrphanWait(() => this.fenceDeadline, {
+    signal: this.teardown.signal,
+  })
   private interrupted = () => {
     if (this.controllerInterruption) return
     this.controllerInterruption = true
@@ -118,6 +142,8 @@ export class BrowserRunnerLifecycle {
       .finally(() => process.exit(1))
   }
   private deadline: ReturnType<typeof setTimeout> | undefined
+  /** The `performance.now()` time an orphan wait must end by, once a standalone cleanup starts. */
+  private fenceDeadline = Infinity
   scratch = ""
   get controllerInterrupted(): boolean {
     return this.controllerInterruption
@@ -163,7 +189,10 @@ export class BrowserRunnerLifecycle {
     if (!process.env.TMPDIR) return false
     try {
       const resolved = await realpath(process.env.TMPDIR)
-      return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory()
+      return (
+        Buffer.byteLength(resolved, "utf8") <= BROWSER_TMPDIR_MAX_BYTES &&
+        (await stat(resolved)).isDirectory()
+      )
     } catch {
       return false
     }
@@ -174,20 +203,18 @@ export class BrowserRunnerLifecycle {
     else process.env.TMPDIR = this.previousTmp
     this.ownedTmp = false
   }
-  async init(
-    root = process.env.STORAGE_SCRATCH_ROOT ??
-      process.env.TMPDIR ??
-      (process.platform === "darwin" ? resolve(homedir(), "tmp") : "/work/tmp"),
-  ): Promise<void> {
-    this.scratch = await this.directory(root, "w-")
+  async init(root?: string): Promise<void> {
+    this.scratch = await this.directory(
+      root ?? defaultScratchRoot(RUNNER_TMP_PREFIX),
+      RUNNER_TMP_PREFIX,
+    )
     // The remote dispatcher or an embedding caller already owns a physically short
     // TMPDIR. Do not add another profile component or mutate process-global TMPDIR.
     const keepExistingTmp =
       this.interruption === "caller" ||
       (Boolean(process.env.TMPDIR) && process.env.TMPDIR === process.env.SCRATCH)
     if (keepExistingTmp && (await this.hasShortTmpDir())) return
-    if (Buffer.byteLength(await realpath(this.scratch), "utf8") > 48)
-      throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR")
+    await checkBrowserTmpdir(this.scratch, root, RUNNER_TMP_PREFIX)
     this.assertLive()
     this.previousTmp = process.env.TMPDIR
     this.ownedTmp = true
@@ -410,19 +437,21 @@ export class BrowserRunnerLifecycle {
   private async cleanup(): Promise<void> {
     // Keep interruption armed until cleanup settles; the host queue remains
     // the outer kill fence if a native process cannot be confirmed stopped.
-    const hardStop =
-      this.interruption === "standalone"
-        ? setTimeout(() => {
-            console.error("Browser cleanup exceeded its 60-second fence")
-            process.exit(1)
-          }, 60000)
-        : undefined
+    const standalone = this.interruption === "standalone"
+    if (standalone)
+      this.fenceDeadline = performance.now() + CLEANUP_FENCE_MS - CLEANUP_FENCE_RESERVE_MS
+    const hardStop = standalone
+      ? setTimeout(() => {
+          console.error(`Browser cleanup exceeded its ${CLEANUP_FENCE_MS} ms fence`)
+          process.exit(1)
+        }, CLEANUP_FENCE_MS)
+      : undefined
     const failures: unknown[] = []
     try {
       await this.stopContexts(failures)
       await this.stopBrowsers(failures)
       try {
-        this.server?.stop(true)
+        await this.server?.stop(true)
       } catch (error) {
         failures.push(error)
       }
@@ -441,9 +470,6 @@ export class BrowserRunnerLifecycle {
       if (this.interruption === "standalone")
         for (const signal of SIGNALS) process.removeListener(signal, this.interrupted)
     }
-  }
-  private get orphans(): OrphanWait {
-    return { signal: this.teardown.signal }
   }
   /** Stops every owned resource. `signal` ends the wait for a browser's orphaned processes. */
   close(signal?: AbortSignal): Promise<void> {

@@ -6,7 +6,6 @@ import { wasiWorkerCases } from "./fixtures/process-recycling-wasi-cases.js"
 import type { WasiWorkerReply } from "./fixtures/process-recycling-wasi-worker.js"
 import {
   browserQuietStartFailure,
-  hostRootStartFailure,
   type QuietFailureStage,
   type QuietFailureSink,
 } from "./start-failure-quiet-browser.js"
@@ -77,6 +76,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js"
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { SignalClaim } from "../proc/signals.js"
 
 type Command =
@@ -911,11 +911,6 @@ const cases: BrowserCase[] = quietFailureCases.concat(
   ],
   [
     {
-      label: "startup diagnostic: embedder root keeps generic stderr",
-      standalone: true,
-      run: hostRootStartFailure,
-    },
-    {
       label: "startup diagnostic: registered child controller still runs",
       standalone: true,
       run: () => browserQuietStartFailure("adapter-entry", "pipe", undefined, true),
@@ -1664,6 +1659,7 @@ async function rootCleanupCase(): Promise<void> {
       connect() {
         throw new Error("Root fixture must not allocate filesystem channels")
       },
+      initProcessCwd: noRootRecord,
       revoke: revokeFilesystem,
       reap: revokeFilesystem,
       async quiesce() {},

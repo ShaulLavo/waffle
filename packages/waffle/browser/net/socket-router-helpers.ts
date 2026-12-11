@@ -1,4 +1,4 @@
-import { EBADF, ECONNRESET } from "../../core/control/errno.js"
+import { EBADF } from "../../core/control/errno.js"
 import { isVfsErrnoError } from "../../vfs/errno.js"
 import {
   FD_RIGHT_POLL,
@@ -103,25 +103,37 @@ export interface SocketKernelBridge {
     readonly contextIncarnation: bigint
     readonly path: string
   }): Promise<PosixSocketKey>
-  registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void>
+  /**
+   * Map the router's pin table and its one-word drop sequence, which the kernel publishes each
+   * socket drop's number into once the drop's event is posted. Resolves the number the sequence
+   * starts at, the last drop before the router registered.
+   */
+  registerPinTable(
+    tableId: number,
+    sab: SharedArrayBuffer,
+    drops: SharedArrayBuffer,
+  ): Promise<number>
   unregisterPinTable(tableId: number): Promise<void>
   onKernelStopped(listener: () => void): () => boolean
   /**
-   * Immediate `refs: 1 -> 0` close notifications for socket descriptors. Pipe, terminal and
-   * device slots drop too, but their endpoint ids are not socket ids.
+   * Immediate `refs: 1 -> 0` close notifications for socket descriptors, each with its number
+   * in the kernel's drop sequence.
    */
-  onSocketLastFdClosed(listener: (endpointId: number) => void): () => void
+  onSocketLastFdClosed(listener: SocketDropListener): () => void
   /** Post-unpin `onLastRef` teardown notifications for socket descriptors. */
-  onSocketLastRefDrop(listener: (endpointId: number) => void): () => void
+  onSocketLastRefDrop(listener: SocketDropListener): () => void
 }
+
+/** A socket drop for `endpointId`, numbered `sequence` in the kernel's drop sequence. */
+export type SocketDropListener = (endpointId: number, sequence: number) => void
 
 export interface KernelSocketRouterOptions {
   readonly sockets: KernelSocketTable
   readonly fs: SocketKernelBridge
-  /** Ticketed 4 KiB control buffer allocation (I13). */
-  allocatePinTable(length: number): SharedArrayBuffer
-  /** Release 4 KiB control buffer charge once both Page and fs kernel have dropped it. */
-  releasePinTable(buffer: SharedArrayBuffer): void
+  /** Ticketed control buffer allocation: the 4 KiB pin table (I13) and the drop sequence. */
+  allocateControl(length: number): SharedArrayBuffer
+  /** Release a control buffer's charge once both Page and fs kernel have dropped it. */
+  releaseControl(buffer: SharedArrayBuffer): void
 }
 
 export interface AttachSocketLaneOptions {
@@ -187,11 +199,13 @@ export function isEndpointTerminal(ep: KernelSocketEndpoint): boolean {
   return ep.peerEnded || ep.shutRd || ep.peerReset || ep.peekSoError() !== 0
 }
 
+/**
+ * A drained stream's read: a pending error once, then end of file. Linux's tcp_recvmsg reports a
+ * received FIN before the error, which stays pending; a Unix stream read reports the error first.
+ */
 export function recvTerminalReply(ep: KernelSocketEndpoint, eofStopAfter: number): ReplySpec {
-  if (ep.peerReset || ep.peekSoError() !== 0) {
-    const err = ep.takeSoError()
-    return doneReply(err || ECONNRESET)
-  }
+  const finFirst = ep.peerEnded && ep.domain !== NetDomain.UNIX
+  if (!finFirst && ep.peekSoError() !== 0) return doneReply(ep.takeSoError())
   return doneReply(0, 0, eofStopAfter)
 }
 

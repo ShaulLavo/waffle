@@ -39,7 +39,8 @@ async function names(root: RootedFilesystem, path: string): Promise<string[]> {
   for await (const page of root.readdir(path)) {
     for (const entry of page) out.push(dec.decode(entry.name))
   }
-  return out.sort()
+  out.sort()
+  return out
 }
 
 async function withFilesystem(

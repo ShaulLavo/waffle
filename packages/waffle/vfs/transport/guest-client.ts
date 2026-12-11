@@ -19,13 +19,9 @@ import {
   setPortMessageHandler,
 } from "../../proc/intrinsics/host.js"
 import { concatBytes, encodeBytePath } from "../bytes.js"
+import { LaneReleaseSection } from "./release-section.js"
 import { dupSlot } from "./slot-description.js"
-import {
-  NO_GRANT_REQUIREMENTS,
-  carriesGrantRequirements,
-  storeGrantRequirements,
-  type GrantRequirement,
-} from "./grant-requirements.js"
+import { storeGrantRequirements, type GrantRequirement } from "./grant-requirements.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js"
 import {
   listSharedSlots,
@@ -40,6 +36,7 @@ import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } 
 import {
   FLOCK_MODE_CODE,
   GuestStatCache,
+  LaneWaitEnd,
   SEEK_WHENCE_CODE,
   createSlotTableCells,
   decodeFcntlGetLockReply,
@@ -76,7 +73,6 @@ import {
 } from "./codec.js"
 import {
   ATTACH_GENERATION_UNSET,
-  GRANT_REQUIREMENT_SLOTS,
   DoorbellState,
   ERRNO_OWNER_LOST,
   FcntlFdCmd,
@@ -115,7 +111,6 @@ import {
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
   WORD_REPLY_KICK_ARMED,
-  ReplyFlagBit,
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
@@ -132,10 +127,12 @@ import {
   LaneCancel,
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
+  READDIR_HAS_MORE_BIT,
 } from "./lane-layout.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { waitCancellableSync } from "./guest-sync-wait.js"
 import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js"
+import { CallScope } from "./call-scope.js"
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50
@@ -148,20 +145,6 @@ const ignoreEvent = (): void => {}
  * sequences on continuations/terminal replies, binds guest-local stat cache fills to both
  * `namespaceEpoch` and `callerGeneration`, and never supplies untrusted identity over SAB.
  */
-/**
- * Take the ring releases a reply hands this lane (`ReplyFlagBit.RELEASE_HERE`). A kernel retiring
- * the lane before it collects the reply clears the bit itself and releases them instead; one
- * compare-and-swap on the word decides which side does.
- */
-function claimReleases(ctrl: Int32Array, replyFlags: number): number {
-  if ((replyFlags & ReplyFlagBit.RELEASE_HERE) === 0) return replyFlags
-  const unclaimed = replyFlags & ~ReplyFlagBit.RELEASE_HERE
-  if (atomicsCompareExchange(ctrl, WORD_REPLY_FLAGS, replyFlags, unclaimed) === replyFlags) {
-    return replyFlags
-  }
-  return unclaimed
-}
-
 export class VfsGuestClient {
   readonly view: LaneView
   readonly ownerEpoch: number
@@ -176,6 +159,8 @@ export class VfsGuestClient {
   private readonly onAttachReady: () => void
   private readonly beforeWriteFrame: (frameSeq: number) => void
   private readonly onRequest: (opcode: number) => void
+  /** The lane's release section, marked on its image's bootstrap claim word. */
+  private readonly releases: LaneReleaseSection
   private readonly attachGeneration: number
   private attachReady: boolean
   private cancelAttachWait: (() => void) | undefined
@@ -187,8 +172,8 @@ export class VfsGuestClient {
   private callerGeneration = 1
   private nextIncarnation = 1
   private activeIncarnation = 0
-  /** The WASI rights requests run under inside a `withGrantRights` scope. */
-  private grantRequirements = NO_GRANT_REQUIREMENTS
+  /** The guest call the lane's requests belong to and the WASI rights they run under. */
+  private readonly calls = new CallScope((fd) => this.readSlotStatus(fd))
   private activePinDescId = 0
   private inFlight = false
   private readonly statCache: GuestStatCache
@@ -207,6 +192,7 @@ export class VfsGuestClient {
     this.onAttachReady = options.onAttachReady ?? ignoreEvent
     this.beforeWriteFrame = options.beforeWriteFrame ?? ignoreEvent
     this.onRequest = options.onRequest ?? ignoreEvent
+    this.releases = new LaneReleaseSection(options.bootstrapClaim, options.onReleasesClaimed)
     this.ownerEpoch = options.ownerEpoch
     this.attachGeneration =
       (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0
@@ -319,15 +305,16 @@ export class VfsGuestClient {
    * Wait until the owner acknowledges this lane's attach, as the lane's next request would; at once
    * when it already has. False when the owner was lost or a newer attach replaced this one instead.
    * A lane's lock-free slot reads see nothing until then, so a read that came back empty settles
-   * and reads again.
+   * and reads again. The wait is kernel-internal and killable only (`LaneWaitEnd.KILLABLE`):
+   * `control`'s fatal signal unwinds it and its job stop parks it; any other signal stays pending.
    */
-  settleAttachSync(): boolean {
+  settleAttachSync(control?: SyncWaitControl): boolean {
     try {
       // A lane attached without a target generation sends requests at once, which the kernel
       // serves once attached; its slot reads still see nothing until the kernel acknowledges.
       if (this.attachGeneration === ATTACH_GENERATION_UNSET)
-        this.waitUntilSync(() => this.acknowledgedAny())
-      else this.waitForAttachSync()
+        this.waitUntilSync(() => this.acknowledgedAny(), control, LaneWaitEnd.KILLABLE)
+      else this.waitForAttachSync(control, LaneWaitEnd.KILLABLE)
       return true
     } catch (error) {
       if (error instanceof VfsOwnerLostError) return false
@@ -357,7 +344,16 @@ export class VfsGuestClient {
     this.replyWake?.()
   }
 
+  /**
+   * The releases the last reply handed this lane have run (or never will): leave the image's
+   * release section, so a stop waiting on it ends the Worker.
+   */
+  releasesRan(): void {
+    this.releases.end()
+  }
+
   close(): void {
+    this.releasesRan()
     this.unpinSlot()
     this.statCache.clear()
     this.ownerLost = true
@@ -835,7 +831,7 @@ export class VfsGuestClient {
         const page = decodeDirectoryEntries(res.payload)
         if (page.length === 0) break
         all.push(...(page.length > room ? page.slice(0, room) : page))
-        if ((res.res & (1n << 32n)) === 0n) break
+        if ((res.res & READDIR_HAS_MORE_BIT) === 0n) break
         after = page[page.length - 1]!.name
       }
       return all
@@ -1067,6 +1063,8 @@ export class VfsGuestClient {
   // ---- Exclusive Lane Lock & Protocol Helpers ----
 
   private acquireLane(): number {
+    // Releases a caller left unrun are gone by the next request; never hold a stop on them.
+    this.releasesRan()
     this.assertOwnerLive()
     if (this.inFlight) {
       throw new VfsErrnoError(Errno.EBUSY, "VFS lane already has an active request")
@@ -1102,13 +1100,20 @@ export class VfsGuestClient {
     }
   }
 
-  private waitForAttachSync(control?: SyncWaitControl): void {
+  private waitForAttachSync(
+    control?: SyncWaitControl,
+    ends: LaneWaitEnd = LaneWaitEnd.INTERRUPTIBLE,
+  ): void {
     if (this.attachReady) return
-    this.waitUntilSync(() => this.checkAttachReady(), control)
+    this.waitUntilSync(() => this.checkAttachReady(), control, ends)
   }
 
   /** Park on this lane's wake word until `ready` holds; the kernel wakes it on every attach. */
-  private waitUntilSync(ready: () => boolean, control?: SyncWaitControl): void {
+  private waitUntilSync(
+    ready: () => boolean,
+    control: SyncWaitControl | undefined,
+    ends: LaneWaitEnd = LaneWaitEnd.INTERRUPTIBLE,
+  ): void {
     const ctrl = this.view.ctrl
     const park = this.park
     while (true) {
@@ -1121,7 +1126,7 @@ export class VfsGuestClient {
           control.parkIfJobStopped?.()
           continue
         }
-        if (control.interruptPending?.() === true) {
+        if (ends === LaneWaitEnd.INTERRUPTIBLE && control.interruptPending?.() === true) {
           throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach")
         }
       }
@@ -1318,10 +1323,7 @@ export class VfsGuestClient {
     atomicsStore(ctrl, WORD_AUX_LEN, auxLen)
     atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE)
     atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START)
-    storeGrantRequirements(
-      ctrl,
-      carriesGrantRequirements(opcode) ? this.grantRequirements : NO_GRANT_REQUIREMENTS,
-    )
+    storeGrantRequirements(ctrl, this.calls.requirementsFor(opcode))
     atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc)
     atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY)
     this.ringDoorbell()
@@ -1450,9 +1452,12 @@ export class VfsGuestClient {
     const res = loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)
     const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(ctrl, WORD_FRAME_LEN)))
     const payload = this.view.payload.slice(0, len)
-    const replyFlags = claimReleases(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS))
+    const replyFlags = this.releases.claim(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS))
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH)
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE)
+    // The request's own header names what it was: the kernel writes neither word.
+    if (this.calls.open)
+      this.calls.note(atomicsLoad(ctrl, WORD_OPCODE), atomicsLoad(ctrl, WORD_FLAGS), errno)
     return { errno, res, payload, replyFlags, replyEpoch }
   }
 
@@ -1653,16 +1658,15 @@ export class VfsGuestClient {
    * holds its right. Slot bookkeeping requests are exempt (`carriesGrantRequirements`).
    */
   withGrantRights<T>(requirements: readonly GrantRequirement[], run: () => T): T {
-    if (requirements.length > GRANT_REQUIREMENT_SLOTS) {
-      throw new VfsErrnoError(Errno.EINVAL, "Too many grant requirements for one request")
-    }
-    const outer = this.grantRequirements
-    this.grantRequirements = requirements
-    try {
-      return run()
-    } finally {
-      this.grantRequirements = outer
-    }
+    return this.calls.withGrantRights(requirements, run)
+  }
+
+  /**
+   * Run guest call `call` with `args`, again from the start while another image of the process
+   * replaced a slot it named before any of its requests changed state (see `CallScope`).
+   */
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
+    return this.calls.run(call, args)
   }
 
   invokeSync(
@@ -1672,8 +1676,9 @@ export class VfsGuestClient {
     arg1: bigint,
     arg2: bigint,
     payload: Uint8Array = EMPTY,
+    control?: SyncWaitControl,
   ): TerminalReply {
-    return this.runSimpleSync(opcode, flags, arg0, arg1, arg2, payload)
+    return this.runSimpleSync(opcode, flags, arg0, arg1, arg2, payload, control)
   }
 }
 

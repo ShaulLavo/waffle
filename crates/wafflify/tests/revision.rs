@@ -7,12 +7,12 @@
 mod common;
 
 use wafflify::interrupt::{InterruptOptions, Profile};
-use wafflify::{ProcessOptions, process};
+use wafflify::{ProcessOptions, TransformOptions, process};
 
 /// The revision and the digest its output has. Bump both together.
-const PINNED: (u32, u64) = (1, 0x20c2_36c8_3a84_eb4d);
+const PINNED: (u32, u64) = (3, 0xcde9_bad2_1060_ef04);
 
-fn modules() -> Vec<(Profile, String)> {
+fn modules() -> Vec<(Profile, TransformOptions, String)> {
     let fork = format!(
         r#"(module {}
             (type $t (func (result i32)))
@@ -29,7 +29,10 @@ fn modules() -> Vec<(Profile, String)> {
                 (else (i32.add (local.get 0) (i32.wrap_i64 (local.get 1))))))
             (func $other (result i32) (call_indirect (type $t) (i32.const 0)))
             (func $plain (result i32) (i32.const 9))
-            (func (export "_start") (drop (call $other)) (drop (call $plain))))"#,
+            (func $two (result i32) (local i32)
+              (local.set 0 (call $suspend (i32.const 1024) (i32.const 65536)))
+              (i32.add (local.get 0) (call $suspend (i32.const 1024) (i32.const 65536))))
+            (func (export "_start") (drop (call $other)) (drop (call $plain)) (drop (call $two))))"#,
         common::SUSPEND
     );
     let plain = r#"(module
@@ -50,11 +53,41 @@ fn modules() -> Vec<(Profile, String)> {
         (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
         (func (export "wait") (param i32) (result i32)
           (memory.atomic.wait32 offset=8 (local.get 0) (i32.const 0) (i64.const -1))))"#;
+    let whole = TransformOptions::default();
     vec![
-        (Profile::Ordinary, fork),
-        (Profile::Ordinary, String::from(plain)),
-        (Profile::Supervised, String::from(supervised)),
+        (Profile::Ordinary, whole, fork),
+        (Profile::Ordinary, whole, String::from(plain)),
+        (Profile::Supervised, whole, String::from(supervised)),
+        (Profile::Ordinary, wide_limits(), wide_frame()),
     ]
+}
+
+/// A split and outline limit low enough that `wide_frame`'s region stubs alone are over it, so
+/// the outliner groups them.
+const WIDE_LIMIT: u32 = 8_000;
+
+fn wide_limits() -> TransformOptions {
+    TransformOptions {
+        split_copies_above: WIDE_LIMIT,
+        outline_above: WIDE_LIMIT,
+        ..TransformOptions::default()
+    }
+}
+
+/// A fork program whose `$work` function has 100 locals and a flat body of 12,000 statements.
+fn wide_frame() -> String {
+    let declared = "(local i32) ".repeat(100);
+    let statements: String = (0..12_000)
+        .map(|n| format!("(local.set 1 (i32.add (local.get 1) (i32.const {n})))\n"))
+        .collect();
+    format!(
+        r#"(module {}
+            (memory (export "memory") 1)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) {declared} (drop (call $fork)) {statements} (local.get 1))
+            (func (export "_start") (drop (call $work))))"#,
+        common::SUSPEND
+    )
 }
 
 /// FNV-1a, 64 bits: a stable digest, not a security check.
@@ -68,16 +101,20 @@ fn fnv(digest: &mut u64, bytes: &[u8]) {
 #[test]
 fn the_revision_names_the_output() {
     let mut digest = 0xcbf2_9ce4_8422_2325;
-    for (profile, wat) in modules() {
+    let mut compact = 0;
+    for (profile, transform, wat) in modules() {
         let options = ProcessOptions {
+            transform,
             interrupt: InterruptOptions {
                 profile,
                 ..InterruptOptions::default()
             },
-            ..ProcessOptions::default()
         };
         let processed = process(&common::module(&wat), &options).unwrap();
         assert_eq!(processed.fork.is_some(), wat.contains(common::SUSPEND));
+        if let Some(fork) = &processed.fork {
+            compact += fork.compact_functions;
+        }
         assert_eq!(
             processed.interrupt.waits,
             u32::from(profile == Profile::Supervised)
@@ -90,6 +127,7 @@ fn the_revision_names_the_output() {
             }
         }
     }
+    assert!(compact > 0, "the digest covers the compact form");
     assert_eq!(
         (wafflify::REVISION, digest),
         PINNED,

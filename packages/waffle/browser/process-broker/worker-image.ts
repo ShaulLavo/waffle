@@ -17,16 +17,32 @@ import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js"
 import type { ReadyWorkerPool } from "./worker-pool.js"
 import {
   clearPipeReservation,
-  closePipeReservationAdmission,
+  closeStopAdmission,
   pipeReservationOwner,
+  releasesClaimed,
   retireBootstrap,
+  stopSectionsLeft,
 } from "../../core/control/bootstrap-claim.ts"
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import type { WorkerSource } from "../worker/source.js"
 import { WorkerMessageType } from "../worker/message-types.js"
 
-/** Caps the grace periods for guest unwind and an in-flight pipe reservation. */
-const STOP_UNWIND_MS = 1000
+/**
+ * Caps the grace periods for guest unwind, and for the Worker to leave its pipe reservation and
+ * its claimed releases.
+ */
+const DEFAULT_STOP_UNWIND_MS = 1000
+
+export interface WorkerImageOptions {
+  /** The grace-period cap; `DEFAULT_STOP_UNWIND_MS` unless a test shortens it. */
+  readonly stopUnwindMs?: number
+  /**
+   * The stop ended the Worker inside its claimed releases: they never ran here. A re-attach
+   * cannot reclaim them, because they were claimed; their ring references wait for the process's
+   * endpoint revocation at exit, and a terminal hold ends with the replaced image's owner epoch.
+   */
+  readonly releasesLost?: () => void
+}
 
 interface ImageMessages {
   message(data: RuntimeWorkerMessage): void
@@ -69,12 +85,14 @@ function ticketSettler(launched: LaunchedTicket | undefined): (proven: boolean) 
  * Tracks one non-group Worker's physical exit proof independently of the live `WorkerImage`,
  * so a pending proof never retains launch state, shared buffers, or process records.
  */
-class WorkerExitObserver {
+export class WorkerExitObserver {
   private outcome: boolean | undefined
   private waiters: ((proven: boolean) => void)[] = []
   private watch: GuestExitWatch | undefined
   private watchingClose = false
   private detachClose: (() => void) | undefined
+  /** Resolves when the Worker reports its lifetime; every concurrent `awaitIdentified` shares it. */
+  private identified: ReturnType<typeof Promise.withResolvers<void>> | undefined
 
   /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
   watchClose(worker: Worker): void {
@@ -97,6 +115,8 @@ class WorkerExitObserver {
   identify({ name, client }: WorkerLifetimeReply): void {
     const watch = this.watch
     if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return
+    this.identified?.resolve()
+    this.identified = undefined
     if (!client) {
       this.releaseWatch()
       return
@@ -108,6 +128,20 @@ class WorkerExitObserver {
       () => this.settle(false),
       false,
     )
+  }
+
+  /**
+   * A Worker posted its bootstrap moments ago may not have reported its lifetime yet, and one
+   * ended before it does can never prove its exit. Wait, within `boundMs`, for that report; no
+   * wait when there is no lifetime to report or it already came.
+   */
+  awaitIdentified(boundMs: number): Promise<void> | undefined {
+    if (!this.watch || this.watch.ready) return undefined
+    this.identified ??= Promise.withResolvers<void>()
+    const bounded = Promise.withResolvers<void>()
+    const cap = setTimeout(bounded.resolve, boundMs)
+    void this.identified.promise.then(bounded.resolve)
+    return bounded.promise.finally(() => clearTimeout(cap))
   }
 
   /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
@@ -151,6 +185,9 @@ class WorkerExitObserver {
   releaseWatch(): void {
     this.watch?.lifetime.release()
     this.watch = undefined
+    // No lifetime is left to report: nothing waits for one.
+    this.identified?.resolve()
+    this.identified = undefined
   }
 
   cancel(): void {
@@ -176,6 +213,25 @@ class WorkerExitObserver {
   }
 }
 
+/**
+ * Wait, within `boundMs`, until a Worker whose stop admission closed in `state` has left its
+ * pipe reservation and its claimed releases. Either may still be open when the bound runs out.
+ */
+async function leaveStopSections(
+  claim: Int32Array<SharedArrayBuffer>,
+  inSection: number,
+  boundMs: number,
+): Promise<void> {
+  let state = inSection
+  const deadline = performance.now() + boundMs
+  while (!stopSectionsLeft(state)) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) return
+    await atomicsWaitAsyncFor(claim, 0, state, remaining).value
+    state = Atomics.load(claim, 0)
+  }
+}
+
 /** Owns one native Worker and the allocation receipt for that image. */
 export class WorkerImage {
   #start?: ProcessStartRecord
@@ -196,6 +252,8 @@ export class WorkerImage {
   /** What that terminate() returned: a host such as Node reports the thread's end with it. */
   #stopped?: unknown
   #endGuest?: () => void
+  readonly #stopUnwindMs: number
+  readonly #releasesLost: (() => void) | undefined
 
   constructor(
     start: ProcessStartRecord,
@@ -203,7 +261,10 @@ export class WorkerImage {
     claim: Int32Array<SharedArrayBuffer>,
     outcome: OutcomeWord,
     pipes: Pick<WorkerPipeBroker, "recoverReservations">,
+    options: WorkerImageOptions = {},
   ) {
+    this.#stopUnwindMs = options.stopUnwindMs ?? DEFAULT_STOP_UNWIND_MS
+    this.#releasesLost = options.releasesLost
     this.#start = start
     this.#memory = memory
     this.#claim = claim
@@ -355,9 +416,15 @@ export class WorkerImage {
       const unwinding = this.guestUnwound(group)
       if (unwinding) await unwinding
     }
+    // Ended before it reports its lifetime, a posted Worker's exit stays unproven for good.
+    const identifying = this.#retiredUnstarted
+      ? undefined
+      : this.#exit.awaitIdentified(this.#stopUnwindMs)
+    if (identifying) await identifying
     try {
-      const active = closePipeReservationAdmission(claim)
-      if (active !== undefined) await atomicsWaitAsyncFor(claim, 0, active, STOP_UNWIND_MS).value
+      // A Worker inside neither section is ended in this same turn.
+      const inSection = closeStopAdmission(claim)
+      if (inSection !== undefined) await leaveStopSections(claim, inSection, this.#stopUnwindMs)
       const draining = attachments?.drain()
       if (draining) await draining
       ended = this.endWorker(worker)
@@ -370,6 +437,8 @@ export class WorkerImage {
     worker.onmessage = null
     worker.onerror = null
     this.#worker = undefined
+    // A lost release is reported on its own; the Worker's exit proof still frees its memory.
+    if (releasesClaimed(claim)) this.#releasesLost?.()
     this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped)
     this.clearLiveState()
   }
@@ -425,7 +494,7 @@ export class WorkerImage {
     // wake before terminate() throws instead of resuming guest code.
     if (group?.closeParked()) return
     const unwound = Promise.withResolvers<void>()
-    const cap = setTimeout(unwound.resolve, STOP_UNWIND_MS)
+    const cap = setTimeout(unwound.resolve, this.#stopUnwindMs)
     this.#endGuest = unwound.resolve
     return unwound.promise.finally(() => {
       clearTimeout(cap)
@@ -456,6 +525,7 @@ function guestFinished(type: RuntimeWorkerMessage["type"] | undefined): boolean 
     type === WorkerMessageType.EXIT ||
     type === WorkerMessageType.ERROR ||
     type === WorkerMessageType.CLEANUP_ERROR ||
-    type === WorkerMessageType.OBSERVATION_ERROR
+    type === WorkerMessageType.OBSERVATION_ERROR ||
+    type === WorkerMessageType.THREAD_RETURNED
   )
 }

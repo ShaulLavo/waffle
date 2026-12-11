@@ -1,20 +1,17 @@
 import { expect, test } from "bun:test"
 import { createRuntime } from "../../waffle/runtime.ts"
 import { ExecutableRegistry } from "../../waffle/proc/registry.ts"
-import { ProcessSupervisor } from "../../waffle/proc/supervisor.ts"
 import { checkedSignal } from "../../waffle/proc/types.ts"
-import { supervisedHost } from "../../waffle/tests/support/process-host.ts"
+import { ownedSupervisor } from "../../waffle/tests/support/owned-supervisor.ts"
 import { processRows } from "../src/index.ts"
 
 // These controls distinguish incomplete Wasm definitions from the supported command contract.
 test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host commands", async () => {
-  const host = supervisedHost()
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       storage: "memory",
     },
-    processHost: host.processHost,
   })
   let launched = 0
   let loaded = 0
@@ -39,18 +36,12 @@ test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host
         { adapter: "procps-gap-control", cooperative: true },
       ]),
     ).toThrow("Program module must provide a compiled WebAssembly.Module")
-    const supervisor = await host.supervisor(runtime)
-    const root = supervisor.createRoot()
-    const child = supervisor.reserveSpawn(root, {
-      executable: "/usr/bin/ps",
-      argv: ["ps", "-e", "-o", "pid"],
-      cwd: "/",
-      env: {},
-      job: -1,
-      fds: [],
+    // Neither refused definition registered the path: under the runtime's byte-backed program
+    // policy the plain text file is not runnable, and no adapter launches.
+    expect((await runtime.run("/usr/bin/ps", ["-e", "-o", "pid"])).exit).toMatchObject({
+      kind: "start-failed",
+      error: "EACCES",
     })
-    await supervisor.start(child)
-    expect(supervisor.get(child)?.result).toMatchObject({ kind: "start-failed", error: "ENOEXEC" })
     expect(launched).toBe(0)
     const release = runtime.registerProgram("/usr/bin/procps-contract-control", {
       command: {
@@ -69,15 +60,14 @@ test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host
   expect(runtime.disposed).toBe(true)
 }, 15_000)
 
-test("ordinary supervisor authority still denies a pkill sibling without delegated signals", () => {
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch: () => {
-      throw new Error("no guest is launched by this reservation control")
-    },
-  })
+test("ordinary supervisor authority still denies a pkill sibling without delegated signals", async () => {
+  const registry = new ExecutableRegistry()
+  const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
+  for (const name of ["/bin/fixture", "/usr/bin/pkill"])
+    registry.register(name, { module, adapter: "preview1" })
+  const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  const { supervisor, root } = owned
   try {
-    const root = supervisor.createRoot()
     const request = {
       executable: "/bin/fixture",
       argv: ["fixture", "owned"],
@@ -86,8 +76,8 @@ test("ordinary supervisor authority still denies a pkill sibling without delegat
       job: -1,
       fds: [],
     }
-    const target = supervisor.reserveSpawn(root, request)
-    const pkill = supervisor.reserveSpawn(root, {
+    const target = await owned.spawn(request)
+    const pkill = await owned.spawn({
       ...request,
       executable: "/usr/bin/pkill",
       argv: ["pkill", "-P", String(root), "fixture"],
@@ -100,7 +90,7 @@ test("ordinary supervisor authority still denies a pkill sibling without delegat
     expect(supervisor.canSignal(root, target)).toBe(true)
     expect(supervisor.get(target)?.result).toBeNull()
   } finally {
-    supervisor.dispose()
+    owned.dispose()
   }
   expect(Array.from(supervisor.table.values())).toEqual([])
 })

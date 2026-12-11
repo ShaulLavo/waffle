@@ -1,7 +1,6 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import {
   ExecutableRegistry,
-  ProcessSupervisor,
   readOutcome,
   claimOutcome,
   type ProcessContext,
@@ -15,6 +14,19 @@ import {
   revokeVfsIdentity as revokeFilesystem,
   waitForVfsQuiescence as waitForFilesystemQuiescence,
 } from "../vfs/runtime-bridge.js"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
+import { CommandPrograms } from "../proc/types.js"
+
+/** Every owned supervisor a test makes is disposed after it, even when a spawn or check fails. */
+const owners: OwnedSupervisor[] = []
+afterEach(() => {
+  for (const owned of owners.splice(0)) owned.dispose()
+})
+function trackedOwner(options: Parameters<typeof ownedSupervisor>[0]): OwnedSupervisor {
+  const owned = ownedSupervisor(options)
+  owners.push(owned)
+  return owned
+}
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request: SpawnRequest = {
@@ -48,7 +60,7 @@ for (const completion of ["kill", "exit", "dispose"] as const)
     const stoppedWithActiveSection: number[] = []
     let child = 0
     let context!: ProcessContext
-    const supervisor = new ProcessSupervisor({
+    const owned = trackedOwner({
       registry: registry(),
       launch(value) {
         context = value
@@ -61,8 +73,8 @@ for (const completion of ["kill", "exit", "dispose"] as const)
       },
       quiesce: (pid) => (pid === child ? waitForFilesystemQuiescence(identity) : undefined),
     })
-    const root = supervisor.createRoot()
-    child = supervisor.reserveSpawn(root, request)
+    const { supervisor, root } = owned
+    child = await owned.spawn(request)
     let entered = false
     try {
       await supervisor.start(child)
@@ -84,7 +96,7 @@ for (const completion of ["kill", "exit", "dispose"] as const)
       expect(stoppedWithActiveSection).toEqual([0])
     } finally {
       if (entered) section.exit()
-      supervisor.dispose()
+      owned.dispose()
       await turn()
     }
   })
@@ -96,7 +108,7 @@ for (const release of ["before-fence", "after-fence"] as const)
     const fence = deferred<void>()
     let child = 0,
       stops = 0
-    const supervisor = new ProcessSupervisor({
+    const owned = trackedOwner({
       registry: registry(),
       launch() {
         launched.resolve()
@@ -104,8 +116,8 @@ for (const release of ["before-fence", "after-fence"] as const)
       },
       quiesce: (pid) => (pid === child ? fence.promise : undefined),
     })
-    const root = supervisor.createRoot()
-    child = supervisor.reserveSpawn(root, request)
+    const { supervisor, root } = owned
+    child = await owned.spawn(request)
     const starting = supervisor.start(child)
     const handle = {
       terminate() {
@@ -134,7 +146,7 @@ for (const release of ["before-fence", "after-fence"] as const)
       admission.resolve(handle)
       fence.resolve()
       await starting
-      supervisor.dispose()
+      owned.dispose()
     }
   })
 
@@ -152,7 +164,7 @@ for (const failure of ["throw", "reject"] as const)
           stops++
         },
       }
-      const supervisor = new ProcessSupervisor({
+      const owned = trackedOwner({
         registry: registry(),
         launch() {
           launched.resolve()
@@ -165,8 +177,8 @@ for (const failure of ["throw", "reject"] as const)
         },
         onError: (error) => errors.push(error),
       })
-      const root = supervisor.createRoot()
-      child = supervisor.reserveSpawn(root, request)
+      const { supervisor } = owned
+      child = await owned.spawn(request)
       const starting = supervisor.start(child)
       try {
         await launched.promise
@@ -188,7 +200,7 @@ for (const failure of ["throw", "reject"] as const)
       } finally {
         admission.resolve(handle)
         await starting
-        supervisor.dispose()
+        owned.dispose()
       }
     })
 
@@ -207,7 +219,7 @@ test("safe logical exit never waits for the custom handle's physical stop promis
   const fence = deferred<void>()
   let child = 0,
     stops = 0
-  const supervisor = new ProcessSupervisor({
+  const owned = trackedOwner({
     registry: registry(),
     launch: () => ({
       terminate() {
@@ -217,8 +229,8 @@ test("safe logical exit never waits for the custom handle's physical stop promis
     }),
     quiesce: (pid) => (pid === child ? fence.promise : undefined),
   })
-  const root = supervisor.createRoot()
-  child = supervisor.reserveSpawn(root, request)
+  const { supervisor, root } = owned
+  child = await owned.spawn(request)
   try {
     await supervisor.start(child)
     supervisor.kill(child, 9)
@@ -229,7 +241,7 @@ test("safe logical exit never waits for the custom handle's physical stop promis
   } finally {
     fence.resolve()
     stopping.resolve()
-    supervisor.dispose()
+    owned.dispose()
   }
 })
 
@@ -241,7 +253,7 @@ for (const selected of ["host-failure", "guest-exit", "signal"] as const)
       fences = 0,
       acknowledged = false
     let context!: ProcessContext
-    const supervisor = new ProcessSupervisor({
+    const owned = trackedOwner({
       registry: registry(),
       launch(value) {
         context = value
@@ -259,8 +271,8 @@ for (const selected of ["host-failure", "guest-exit", "signal"] as const)
         return fence.promise
       },
     })
-    const root = supervisor.createRoot()
-    child = supervisor.reserveSpawn(root, request)
+    const { supervisor, root } = owned
+    child = await owned.spawn(request)
     try {
       await supervisor.start(child)
       const record = supervisor.get(child)!
@@ -283,7 +295,7 @@ for (const selected of ["host-failure", "guest-exit", "signal"] as const)
       expect(stops).toBe(1)
     } finally {
       fence.resolve()
-      supervisor.dispose()
+      owned.dispose()
     }
   })
 
@@ -298,38 +310,121 @@ test("page shutdown: a fence rejecting after the physical stop completed still f
   const errors: unknown[] = []
   let first = 0
   let second = 0
-  const supervisor = new ProcessSupervisor({
+  const owned = trackedOwner({
     registry,
     launch: (context) => ({ terminate: () => (context.pid === second ? never : undefined) }),
     quiesce: (pid) => (pid === first ? fence.promise : undefined),
     onError: (error) => errors.push(error),
   })
-  const root = supervisor.createRoot()
-  first = supervisor.reserveSpawn(root, request)
-  const job = supervisor.get(first)!.job
-  second = supervisor.reserveSpawn(root, { ...request, job })
-  await supervisor.start(first)
-  await supervisor.start(second)
-  const record = supervisor.get(first)!
-  supervisor.dispose()
-  void supervisor.retireFencedProcesses()
-  await turn()
-  await turn()
-  expect(record.retirement).toEqual({ kind: "complete" })
-  expect(supervisor.jobRetired(job)).toBe(false)
-  const failure = new Error("late fence")
-  fence.reject(failure)
-  await turn()
-  expect(record.retirement).toMatchObject({ kind: "failed" })
-  let retired: unknown
+  const { supervisor } = owned
   try {
-    supervisor.jobRetired(job)
-  } catch (error) {
-    retired = error
+    first = await owned.spawn(request)
+    const job = supervisor.get(first)!.job
+    second = await owned.spawn({ ...request, job })
+    await supervisor.start(first)
+    await supervisor.start(second)
+    const record = supervisor.get(first)!
+    supervisor.dispose()
+    void supervisor.retireFencedProcesses()
+    await turn()
+    await turn()
+    expect(record.retirement).toEqual({ kind: "complete" })
+    expect(supervisor.jobRetired(job)).toBe(false)
+    const failure = new Error("late fence")
+    fence.reject(failure)
+    await turn()
+    expect(record.retirement).toMatchObject({ kind: "failed" })
+    let retired: unknown
+    try {
+      supervisor.jobRetired(job)
+    } catch (error) {
+      retired = error
+    }
+    expect(retired).toBeInstanceOf(Error)
+    expect((retired as Error).message).toBe("process physical retirement failed")
+    // The report names what failed, not only that something did.
+    expect((retired as Error).cause).toBe(failure)
+    expect(errors).toContain(failure)
+  } finally {
+    owned.dispose()
   }
-  expect(retired).toBeInstanceOf(Error)
-  expect((retired as Error).message).toBe("process physical retirement failed")
-  // The report names what failed, not only that something did.
-  expect((retired as Error).cause).toBe(failure)
-  expect(errors).toContain(failure)
+})
+
+/** Retires a started child whose owned-job cleanups begin `earlier`, then throw `thrown`. */
+async function retireThroughThrowingCleanup(options: {
+  earlier: Promise<void>
+  thrown: Error
+  imageFailure?: Error
+}) {
+  const errors: unknown[] = []
+  // A command tree admits only guest programs, so the fixture's adapter child starts outside one;
+  // the tree's rule is switched on for its retirement, which is the path this checks.
+  let commandTree = false
+  const owned = trackedOwner({
+    registry: registry(),
+    launch: () => ({ terminate() {} }),
+    onError: (error) => errors.push(error),
+    commandPrograms: () => (commandTree ? CommandPrograms.GUEST : undefined),
+  })
+  const { supervisor } = owned
+  const child = await owned.spawn(request)
+  await supervisor.start(child)
+  const record = supervisor.get(child)!
+  if (options.imageFailure) {
+    const imageFailure = options.imageFailure
+    record.image.descriptors.open({ kind: "directory", handle: 1 }, 1n, 1n, () => {
+      throw imageFailure
+    })
+  }
+  supervisor.registerOwnedJobCleanup((pid) => (pid === child ? options.earlier : undefined))
+  supervisor.registerOwnedJobCleanup((pid) => {
+    if (pid === child) throw options.thrown
+  })
+  commandTree = options.imageFailure !== undefined
+  supervisor.kill(child, 9)
+  await turn()
+  return { errors, record }
+}
+
+// An owned-job cleanup that throws fails the retirement with its throw, and a cleanup begun
+// before it stays joined: its later rejection is observed, never unhandled.
+test("an owned cleanup that throws synchronously fails retirement and joins the cleanup begun before it", async () => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    const earlier = deferred<void>()
+    const thrown = new Error("owned cleanup threw")
+    const { errors, record } = await retireThroughThrowingCleanup({
+      earlier: earlier.promise,
+      thrown,
+    })
+    expect(record.retirement).toEqual({ kind: "failed", error: thrown })
+    expect(record.result).toBeNull()
+    earlier.reject(new Error("begun cleanup failed"))
+    await turn()
+    expect(unhandled).toEqual([])
+    expect(errors.filter((error) => error === thrown)).toHaveLength(1)
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
+  }
+})
+
+// When releasing the image has already failed the retirement, a different later failure of its
+// fence is still reported, once, and the recorded failure is not reported again.
+test("a fence failure after an image release failure is reported once beside it", async () => {
+  const imageFailure = new Error("descriptor release failed")
+  const thrown = new Error("owned cleanup threw")
+  const { errors, record } = await retireThroughThrowingCleanup({
+    earlier: Promise.resolve(),
+    thrown,
+    imageFailure,
+  })
+  expect(record.retirement).toMatchObject({ kind: "failed" })
+  expect(record.result).toBeNull()
+  const flattened = errors.flatMap((error) =>
+    error instanceof AggregateError ? error.errors : [error],
+  )
+  expect(flattened.filter((error) => error === imageFailure)).toHaveLength(1)
+  expect(flattened.filter((error) => error === thrown)).toHaveLength(1)
 })

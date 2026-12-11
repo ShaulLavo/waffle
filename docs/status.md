@@ -65,7 +65,7 @@ Sizes measured on 2026-12-02 and timings on 2026-11-29 (Bun 1.4.4, Linux x64):
 | WebKit (Playwright, Linux)         | Tested in CI                      | Browser runtime matrix; Vite plugin disables split workers for WebKit; `site/scripts/smoke.ts` runs locally on site changes |
 | Desktop Safari 26.4 (macOS)        | Tested via separate native runner | 9-case WASI threads fixture runner ([threads-runtime-runner.md](threads-runtime-runner.md))                                 |
 | iPhone Simulator Safari 26.5 (iOS) | Tested via separate native runner | 9-case WASI threads fixture runner and memory-reservation tests; see [Shared memory](shared-memory.md)                      |
-| Node / Bun                         | Tested in CI                      | Unit tests, conformance suites, Node WASI adapter (`@waffle-os/runtime/adapter/node`)                                       |
+| Node / Bun                         | Tested in CI                      | Unit tests, conformance suites, `nodeWorkers()` host (`@waffle-os/runtime/adapter/node`)                                       |
 
 ## Known limits
 

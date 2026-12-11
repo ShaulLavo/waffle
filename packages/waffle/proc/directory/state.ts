@@ -2,7 +2,7 @@ import { allocateSharedControl } from "../../memory/control.ts"
 import { requireBootstrapClaim, type BootstrapClaimed } from "../../core/control/bootstrap-claim.ts"
 import { TaggedCells, packedControl, controlLoad, type CellValidity } from "../control.js"
 import {
-  HEADER_BYTES,
+  HEADER_WORDS,
   MEMBERSHIP_SEQ_OFFSET,
   SLOTS_USED,
   PROCESS_ID,
@@ -14,6 +14,8 @@ import {
   STAMP_WITNESS,
   PROCESS_JOB_STOP,
   PROCESS_ARBITER,
+  PROCESS_RUN_STATE,
+  PROCESS_CONTEXT,
   PROCESS_JOB_STOP_ACK,
   PROCESS_SIGCHLD_FLAGS,
   PROCESS_SIGCHLD_INFO,
@@ -31,7 +33,12 @@ import {
   directoryCapacity,
   directoryRow as row,
   wakeDirectory,
+  directoryBytes,
+  directoryDomain,
+  directoryDomainWords,
+  directoryWake,
   type DirectoryStampUnit,
+  ProcessKindWord,
 } from "./admission.js"
 import { OutcomeCell, readOutcome } from "../outcome.js"
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts"
@@ -41,6 +48,7 @@ import {
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type ProcessKind,
+  type SharedJobIdentity,
   ProcessErrno,
   ProcessError,
 } from "../types.js"
@@ -71,9 +79,9 @@ export interface DirectoryHandle extends BootstrapClaimed {
 }
 
 export function createDirectory(capacity: number): SharedArrayBuffer {
-  const directory = allocateSharedControl(HEADER_BYTES + capacity * (PROCESS_WORDS + JOB_WORDS) * 8)
+  const directory = allocateSharedControl(directoryBytes(capacity))
   typedArraySet(
-    new Uint32ArrayConstructor(directory, 8, 2),
+    directoryDomainWords(directory),
     cryptoGetRandomValues(new Uint32ArrayConstructor(2)),
   )
   return directory
@@ -86,11 +94,7 @@ export function initializeDirectoryLifetime(
   lifetime: SharedArrayBuffer,
 ): SharedArrayBuffer {
   const observation = new BigInt64ArrayConstructor(lifetime)
-  atomicsStore(
-    observation,
-    ObservationWord.DOMAIN,
-    atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0),
-  )
+  atomicsStore(observation, ObservationWord.DOMAIN, directoryDomain(directory))
   atomicsStore(observation, ObservationWord.STATE, packedControl(pid, ObservationState.ACTIVE))
   return lifetime
 }
@@ -126,7 +130,7 @@ export function slotTable(directory: SharedArrayBuffer, job: boolean): SlotTable
     capacity,
     used: used < capacity ? used : capacity,
     stride: job ? JOB_WORDS : PROCESS_WORDS,
-    base: HEADER_BYTES / 8 + (job ? capacity * PROCESS_WORDS : 0),
+    base: HEADER_WORDS + (job ? capacity * PROCESS_WORDS : 0),
     words,
   }
 }
@@ -258,8 +262,8 @@ export function directoryJob(directory: SharedArrayBuffer, slot: number, expecte
 }
 
 function directoryProcessKind(kind: number): ProcessKind {
-  if (kind === 1) return "thread"
-  if (kind === 0) return "process"
+  if (kind === ProcessKindWord.THREAD) return "thread"
+  if (kind === ProcessKindWord.LEADER) return "process"
   return checkedProcessKind(kind)
 }
 
@@ -300,6 +304,14 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get execCommitted() {
       return liveCells(raw, pid, PROCESS_EXEC_COMMITTED)
     },
+    /** The logical process's `RunState`; only `publishRunState` writes it, on the anchor row. */
+    get runState() {
+      return liveCells(raw, pid, PROCESS_RUN_STATE)
+    },
+    /** The filesystem context key of the image on this row; `NO_CONTEXT` names none. */
+    get context() {
+      return liveCells(raw, pid, PROCESS_CONTEXT)
+    },
     /** Owner-owned SIGCHLD flags (`SA_NOCLDSTOP | SA_NOCLDWAIT`); zeroed on exec and reuse. */
     get sigchldFlags() {
       return liveCells(raw, pid, PROCESS_SIGCHLD_FLAGS)
@@ -339,11 +351,23 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
       jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),
       sigchldInfo: typedArraySubarray(raw, PROCESS_SIGCHLD_INFO, PROCESS_SIGCHLD_INFO + 1),
     } satisfies SignalTransport,
-    wake: new Int32ArrayConstructor(handle.directory, 4, 1),
+    wake: directoryWake(handle.directory),
   }
   if (!valid(raw, pid))
     throw new ProcessError(ProcessErrno.SRCH, "process incarnation was collected")
   return state
+}
+
+/** The shared job identity a published row carries for its job. */
+export function directoryJobIdentity(state: ReturnType<typeof directoryState>): SharedJobIdentity {
+  return {
+    ownerPid: state.jobOwner,
+    controlParent: controlLoad(state.jobControlParent),
+    leaderPid: state.jobLeaderPid,
+    outcome: state.jobOutcome,
+    foreground: state.jobForeground,
+    jobLifetime: state.jobLifetime,
+  }
 }
 
 /** Collected incarnations retain their metadata until both cleanup and native return. */
@@ -692,7 +716,7 @@ export function directoryObservationLocation(handle: DirectoryHandle): {
     identity: typedArraySubarray(raw, 0, 1),
     outcome: typedArraySubarray(raw, ProcessRow.OUTCOME, ProcessRow.OUTCOME + 1),
     nativeReturn: typedArraySubarray(raw, ProcessRow.NATIVE_RETURN, ProcessRow.NATIVE_RETURN + 1),
-    domain: atomicsLoad(new BigInt64ArrayConstructor(handle.directory, 8, 1), 0),
+    domain: directoryDomain(handle.directory),
   }
 }
 

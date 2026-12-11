@@ -42,7 +42,7 @@ const dec = new TextDecoder()
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 function makeRuntime(): Runtime {
@@ -859,7 +859,6 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => ({ terminate() {} }),
     }),
   })

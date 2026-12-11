@@ -5,7 +5,7 @@
   "description": "The One True Awk as an optional WASI program for Waffle runtimes.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/awk"
   },
   "files": [
@@ -27,6 +27,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
+  },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
   },
   "scripts": {
     "build": "node scripts/build-awk.ts",
@@ -50,5 +53,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

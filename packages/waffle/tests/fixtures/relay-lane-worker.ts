@@ -1,5 +1,6 @@
 import { ProcessError } from "../../core/control/errors.js"
 import {
+  describeResource,
   descriptorKernelFd,
   descriptorSlotIncarnation,
   type Stream,
@@ -9,31 +10,55 @@ import {
   installRuntimeTerminals,
   type TerminalOutputConnection,
 } from "../../browser/terminal-output.js"
+import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js"
+import { processBindingOptions } from "../../browser/worker/process-bindings.js"
 import { hostOutputWriter } from "../../browser/worker/stdio.js"
-import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js"
+import {
+  createFilesystemDescriptorCodec,
+  installWorkerBindings,
+} from "../../proc/filesystem-codec.js"
+import { ResourceKind } from "../../proc/owner/resource-kind.js"
+import type { OwnerSpawnPlan } from "../../proc/owner/worker-transport.js"
+import { attachPipeEndpoint, PipePublicationRegistry } from "../../proc/pipes.js"
+import { SignalClaim } from "../../proc/signals.js"
 import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js"
 import { installRelayedTerminals } from "../../proc/tty/relayed.js"
-import { createWorkerPipeCodec } from "../../proc/worker-pipes.js"
+import { allocateTtyTable } from "../../proc/tty/table.js"
+import { createWorkerPipeCodec, WorkerPipeHost } from "../../proc/worker-pipes.js"
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
+  ownerAttachmentPort,
+  workerProcessPipeRegistry,
+  workerProcessTtyTable,
   type WorkerProcessMessage,
+  type WorkerProcessTransport,
 } from "../../proc/worker-client.js"
 import type { VfsConnection } from "../../vfs/runtime-bridge.js"
 import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js"
+import type { StageFileAction } from "../../vfs/kernel/process-table.js"
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
 import { createKernelLane, type KernelLane } from "./kernel-lane.js"
+import { openLanePty } from "./lane-pty.js"
 import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js"
 import {
   fdstatLane,
+  fifoProfile,
   filestatLane,
   ioctlLane,
+  PIPE_READ_RIGHTS,
+  PIPE_WRITE_RIGHTS,
+  mkfifoLane,
   openLane,
   relayLanePreview1,
+  ReleaseGate,
   seekLane,
   tellLane,
   RelayControl,
   RelayIo,
   RelayLaneOp,
+  type DescribedImage,
+  type PipeFds,
   type PollResult,
   type ProcessAttempt,
   type RelayIoResult,
@@ -52,6 +77,14 @@ interface Start {
    * through it, by the process's hold.
    */
   readonly tty?: TtyLaneArea
+  /** Lane B's image's bootstrap claim word, which marks its release section. */
+  readonly bootstrapClaim?: SharedArrayBuffer
+  /** Where lane B stops between claiming a reply's releases and running them (`ReleaseGate`). */
+  readonly releaseGate?: SharedArrayBuffer
+  /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
+  readonly own?: boolean
+  /** The lane makes FIFOs: it links the libc profile with `path_mkfifo`. */
+  readonly fifos?: boolean
 }
 
 /**
@@ -83,6 +116,14 @@ const text = new TextDecoder()
 
 let lane: KernelLane | undefined
 let relay: EndpointRelay | undefined
+/** The control cells whose `SERVED` count this lane bumps; an opener lane has none. */
+let served: Int32Array | undefined
+
+/** The lane's current operation was answered, or found nothing to move and waits. */
+function bumpServed(control: Int32Array): void {
+  Atomics.add(control, RelayControl.SERVED, 1)
+  Atomics.notify(control, RelayControl.SERVED)
+}
 /** Lane B's owner terminal transport, when the process holds terminals. */
 let tty: OwnerTtyTransport | undefined
 
@@ -99,7 +140,8 @@ function read(target: KernelLane, fd: number, count: number) {
   const length = errno === 0 ? view.getUint32(NBYTES, true) : 0
   return {
     errno,
-    // A copy: WebKit's decoder refuses a view of Wasm memory, which it backs with a resizable buffer.
+    // A copy: WebKit's decoder refuses a view of Wasm memory, which WebKit backs with a resizable
+    // buffer.
     text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
   }
 }
@@ -159,9 +201,13 @@ function poll(target: KernelLane, fd: number): PollResult {
   }
 }
 
-function processClient(target: KernelLane, posted: WorkerProcessMessage[]): WorkerProcessClient {
+function processClient(
+  target: KernelLane,
+  posted: WorkerProcessMessage[],
+  transport = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
+): WorkerProcessClient {
   return new WorkerProcessClient({
-    transport: createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
+    transport,
     descriptors: target.wasi.descriptors,
     // A thread's codec exports terminals through its own owner transport, as a launched one does.
     codec: createWorkerPipeCodec({
@@ -174,26 +220,189 @@ function processClient(target: KernelLane, posted: WorkerProcessMessage[]): Work
   })
 }
 
-/** An exact spawn or exec of the process's descriptors: refused, or planned and posted. */
-function attempt(target: KernelLane, exec: boolean): ProcessAttempt {
-  const posted: WorkerProcessMessage[] = []
-  const request = {
+/** The spawn or exec every attempt makes: of the exact descriptors, or `fd` as fd 1 (`legacy`). */
+function nextImage(fd: number, legacy: boolean) {
+  return {
     executable: "/bin/next",
     argv: ["next"],
     env: {},
     cwd: "/",
-    fds: [],
+    ...(legacy ? { fds: [{ parent: fd, child: 1 }] } : { fds: [], exactDescriptors: true }),
+  }
+}
+
+/** The bindings and descriptor tokens an exact exec of the process's descriptors posts. */
+function describeExec(target: KernelLane): DescribedImage {
+  const posted: WorkerProcessMessage[] = []
+  processClient(target, posted).exec(PID, nextImage(0, false))
+  const { bindings, resources } = (posted[0] as { transport: WorkerProcessTransport }).transport
+  return { bindings, resources }
+}
+
+/**
+ * The owner request a spawn publishes on `transport`'s lane: an exact one of the process's
+ * descriptors, or with `legacy` one that names `fd` and stages a file action, `dup2(from, fd)` when
+ * `from` is given.
+ */
+function planSpawn(
+  target: KernelLane,
+  transport: WorkerProcessTransport,
+  fd: number,
+  legacy: boolean,
+  from: number | undefined,
+): OwnerSpawnPlan {
+  const action: StageFileAction =
+    from === undefined
+      ? { kind: StageActionKind.CHDIR, path: "/" }
+      : { kind: StageActionKind.DUP2, oldFd: from, newFd: fd }
+  return processClient(target, [], transport).ownerRequest(transport.pid, {
+    ...nextImage(fd, legacy),
+    ...(legacy ? { fileActions: [action] } : {}),
+    job: -1,
+  })
+}
+
+/**
+ * Install a launched image's `bindings` and joined `resources` in `target`'s table, through the
+ * process bindings a starting Worker builds, as `browser/worker.ts` does.
+ */
+function installBindings(
+  target: KernelLane,
+  request: RelayLaneRequest,
+): { readonly errno: number } {
+  const registry = new PipePublicationRegistry()
+  registry.registerProcess(PID)
+  const transport: WorkerProcessTransport = {
+    ...createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
+    data: {
+      pipeRegistry: registry.handle(),
+      ttyTable: { buffer: allocateTtyTable() },
+    },
+    bindings: request.bindings!.slice(),
+    resources: request.resources!.slice(),
     exactDescriptors: true,
   }
+  const options = processBindingOptions(
+    {
+      fs: target.fs,
+      transport,
+      wasi: target.wasi,
+      executor: {},
+      hostOutput: undefined,
+      output: (_stream, data) => data.length,
+      cancellation: new AbortController(),
+      signalClaim: SignalClaim.MAIN,
+      allocateShared: (length) => new SharedArrayBuffer(length),
+      postMessage() {},
+      checkActive() {},
+      checkIoActive() {},
+      onExecCommit() {},
+      onThreadSpawn() {},
+    },
+    {
+      WorkerPipeHost,
+      createFilesystemDescriptorCodec,
+      createRuntimeTerminalCodec,
+      workerProcessPipeRegistry,
+      workerProcessTtyTable,
+      ownerAttachmentPort,
+    },
+  )
+  try {
+    new WorkerProcessClient(options).installBindings()
+  } catch (error) {
+    if (!(error instanceof ProcessError)) throw error
+    return { errno: error.errno }
+  }
+  return { errno: 0 }
+}
+
+/** A spawn or exec of the process's descriptors: refused, or planned and posted. */
+function attempt(target: KernelLane, exec: boolean, request: RelayLaneRequest): ProcessAttempt {
+  const posted: WorkerProcessMessage[] = []
+  const image = nextImage(request.fd, request.legacy === true)
+  let resources: readonly unknown[]
   try {
     const client = processClient(target, posted)
-    if (exec) client.exec(PID, request)
-    else client.ownerRequest(PID, { ...request, job: -1 })
+    if (exec) {
+      client.exec(PID, image)
+      resources = (posted[0] as { transport: { resources: readonly unknown[] } }).transport
+        .resources
+    } else {
+      resources = client.ownerRequest(PID, { ...image, job: -1 }).request.resources
+    }
   } catch (error) {
     if (!(error instanceof ProcessError)) throw error
     return { errno: error.errno, posted: posted.length }
   }
-  return { errno: 0, posted: posted.length }
+  return {
+    errno: 0,
+    posted: posted.length,
+    resources: resources.map((token) => (token as { kind?: unknown } | null)?.kind),
+  }
+}
+
+/** `count` rounds of writing `value` to `writeFd` and reading it back from `readFd`. */
+function echoLoop(
+  target: KernelLane,
+  writeFd: number,
+  readFd: number,
+  value: string,
+  count: number,
+): { readonly errno: number; readonly ms: number } {
+  const start = performance.now()
+  for (let round = 0; round < count; round++) {
+    const wrote = write(target, writeFd, value)
+    if (wrote.errno !== 0) return { errno: wrote.errno, ms: 0 }
+    const got = read(target, readFd, value.length)
+    if (got.errno !== 0) return { errno: got.errno, ms: 0 }
+  }
+  return { errno: 0, ms: performance.now() - start }
+}
+
+/** Bind the endpoint slot `slot` at guest fd `fd` through the codec's endpoint import. */
+function importEndpoint(
+  target: KernelLane,
+  slot: number,
+  fd: number,
+  rightsBase: bigint,
+): { readonly errno: number } {
+  const transport = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" })
+  const bindings = [{ fd, reference: 0, rightsBase, rightsInheriting: 0n }]
+  try {
+    installWorkerBindings(
+      { ...transport, bindings, resources: [{ kind: ResourceKind.ENDPOINT, kernelFd: slot }] },
+      target.wasi.descriptors,
+      createFilesystemDescriptorCodec(target.fs, {
+        importEndpoint: (kernelFd) => target.wasi.descriptors.adoptEndpoint(kernelFd),
+      }),
+    )
+  } catch (error) {
+    if (!(error instanceof ProcessError)) throw error
+    return { errno: error.errno }
+  }
+  return { errno: 0 }
+}
+
+/** Install both ends of `request`'s pipe in `target`'s own table. */
+function installPipe(target: KernelLane, request: RelayLaneRequest): PipeFds {
+  const ends = request.pipe!
+  const end = (handle: typeof ends.read) =>
+    describeResource(attachPipeEndpoint(handle, { sharedDirectoryWake: true }))
+  const [read, write] = target.wasi.descriptors.addPipe(end(ends.read), end(ends.write), {
+    readBase: PIPE_READ_RIGHTS,
+    writeBase: PIPE_WRITE_RIGHTS,
+  })
+  return { read, write }
+}
+
+/** Stop at `gate` until the test opens it, once the lane claimed a reply's releases. */
+function parkAt(gate: Int32Array): () => void {
+  return () => {
+    Atomics.store(gate, ReleaseGate.PARKED, 1)
+    Atomics.notify(gate, ReleaseGate.PARKED)
+    while (Atomics.load(gate, ReleaseGate.OPEN) === 0) Atomics.wait(gate, ReleaseGate.OPEN, 0)
+  }
 }
 
 function run(target: KernelLane, request: RelayLaneRequest): unknown {
@@ -222,9 +431,21 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
     case RelayLaneOp.POLL:
       return poll(target, request.fd)
     case RelayLaneOp.SPAWN:
-      return attempt(target, false)
+      return attempt(target, false, request)
     case RelayLaneOp.EXEC:
-      return attempt(target, true)
+      return attempt(target, true, request)
+    case RelayLaneOp.DESCRIBE_EXEC:
+      return describeExec(target)
+    case RelayLaneOp.PLAN_SPAWN:
+      return planSpawn(
+        target,
+        request.transport!,
+        request.fd,
+        request.legacy === true,
+        request.target,
+      )
+    case RelayLaneOp.INSTALL_BINDINGS:
+      return installBindings(target, request)
     case RelayLaneOp.SEEK:
       return seekLane(target, request.fd, request.offset ?? 0n, request.whence ?? 0)
     case RelayLaneOp.TELL:
@@ -233,6 +454,8 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return filestatLane(target, request.fd)
     case RelayLaneOp.FDSTAT:
       return fdstatLane(target, request.fd)
+    case RelayLaneOp.CLOEXEC:
+      return { errno: target.wasi.descriptors.setCloexec(request.fd, true) }
     case RelayLaneOp.IOCTL:
       return ioctlLane(
         target,
@@ -241,19 +464,54 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
         request.request ?? 0,
         request.payload,
       )
+    case RelayLaneOp.PIPE:
+      return installPipe(target, request)
+    case RelayLaneOp.OPEN_PTY:
+      return openLanePty(target, tty!, request.pid!)
     case RelayLaneOp.OPEN:
       return openLane(target, request.text ?? "", request)
+    case RelayLaneOp.MKFIFO:
+      return { errno: mkfifoLane(target, request.text ?? "") }
+    case RelayLaneOp.IMPORT_ENDPOINT:
+      return importEndpoint(
+        target,
+        request.fd,
+        request.target ?? 0,
+        request.rights ?? PIPE_WRITE_RIGHTS,
+      )
+    case RelayLaneOp.FORK_ENTER:
+      target.wasi.descriptors.enterForkChild()
+      return { errno: 0 }
+    case RelayLaneOp.FORK_EXIT:
+      target.wasi.descriptors.exitForkChild()
+      return { errno: 0 }
+    case RelayLaneOp.ECHO_LOOP:
+      return echoLoop(
+        target,
+        request.fd,
+        request.target ?? 0,
+        request.text ?? "",
+        request.count ?? 0,
+      )
   }
 }
 
 async function start(data: Start): Promise<void> {
-  lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
-    sibling: true,
+  const control = new Int32Array(data.control)
+  served = control
+  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0
+  const client = data.bootstrapClaim
+    ? { ...data.connection, bootstrapClaim: data.bootstrapClaim }
+    : data.connection
+  lane = createKernelLane({ client, dispose() {} }, relayLanePreview1(), {
+    sibling: data.own !== true,
+    ...(data.fifos ? { profile: fifoProfile() } : {}),
+    ...(data.releaseGate ? { onReleasesClaimed: parkAt(new Int32Array(data.releaseGate)) } : {}),
+    // A pending signal also ends a FIFO open parked in the kernel, as a guest's does.
+    interruptPending: interrupted,
   })
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl)
-  const control = new Int32Array(data.control)
-  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0
   const output = hostOutputWriter(data.terminal, {
     checkActive() {},
     interrupted,
@@ -265,7 +523,8 @@ async function start(data: Start): Promise<void> {
     tty = ownerTtyTransport(data.tty, { parkOnStop: true })
     installRelayedTerminals(lane.wasi.descriptors, tty)
   }
-  await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
+  ;(await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors)
+  ;(await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {
@@ -273,7 +532,12 @@ async function start(data: Start): Promise<void> {
         Atomics.wait(control, RelayControl.STOP, 1)
       }
     },
-    interrupted,
+    // Its only caller is `RelayedPipe.block` (core/relay/pipe.ts), which asks after a transfer
+    // found nothing to move, just before the lane waits.
+    interrupted: () => {
+      bumpServed(control)
+      return interrupted()
+    },
   })
 }
 
@@ -293,20 +557,27 @@ function startOpener(data: StartOpener): void {
 // the test's thread, creates, and runs each operation the test posts. Started as the opener, it is
 // lane A instead, for a browser page, whose own thread cannot make a lane's blocking calls.
 self.onmessage = async ({ data }: MessageEvent<Start | StartOpener | RelayLaneRequest>) => {
+  const reply = await answer(data)
+  // Served before the reply is posted, so a test blocked on `SERVED` never misses the answer.
+  if (data.type === "op" && served) bumpServed(served)
+  postMessage(reply)
+}
+
+async function answer(
+  data: Start | StartOpener | RelayLaneRequest,
+): Promise<{ readonly result: unknown } | { readonly error: string }> {
   try {
     if (data.type === "start-opener") {
       startOpener(data)
-      postMessage({ result: true })
-      return
+      return { result: true }
     }
     if (data.type === "start") {
       await start(data)
-      postMessage({ result: true })
-      return
+      return { result: true }
     }
     if (!lane) throw new Error("relay lane is not started")
-    postMessage({ result: run(lane, data) })
+    return { result: run(lane, data) }
   } catch (error) {
-    postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) })
+    return { error: error instanceof Error ? `${error}\n${error.stack}` : String(error) }
   }
 }

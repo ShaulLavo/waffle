@@ -237,6 +237,9 @@ test("guest spawn forging hostTerminalSlave is rejected with EPERM", async () =>
       type: "root",
       key: 1,
       directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      contextKey: 0,
       identity: root.identity,
       pipeRegistry: registry.handle(),
       ttyTable,
@@ -666,8 +669,7 @@ test("pre-open output cancel, immediate close, and early cmd.kill settle cleanly
     ttyEarlyKill.resize(100, 30)
     ttyEarlyKill.resize(80, 24)
     const cmd = runtime.spawn(TTY.hostCpuLoop, [], { terminal: ttyEarlyKill })
-    cmd.kill()
-    const result = await cmd.result
+    const result = await cmd.kill()
     expect(result.exit).toBeNull()
     ttyEarlyKill.close()
   } finally {
@@ -776,6 +778,9 @@ test("host attachment reservation excludes guest open/TIOCSCTTY, releases on rol
       type: "root",
       key: 1,
       directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      contextKey: 0,
       identity: root.identity,
       pipeRegistry: pipes.handle(),
       ttyTable,

@@ -51,7 +51,7 @@ const BYTES = new Uint8Array([1, 2, 3, 4])
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 const tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))

@@ -1,12 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
+import { defaultScratchRoot, RUNNER_TMP_PREFIX } from "../../testing/browser-tmpdir.js"
 import {
   runPageSuite,
   type HostCase,
   type SuiteAdapter,
 } from "../../testing/page-runner/consumer.js"
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js"
-import { engines } from "../../testing/browser-runner-lifecycle.js"
+import type { engines } from "../../testing/browser-runner-lifecycle.js"
 
 const original = [0, 97, 115, 109, 1, 0, 255, 0]
 const ids = ["shell", "unheld-shell", "unheld-guest", "guest"]
@@ -91,7 +92,7 @@ async function control(engine: keyof typeof engines, root: string): Promise<void
     }),
   }
   const result = await runPageSuite(adapter, (scratch) => new PlaywrightDriver(engine, scratch), {
-    scratchRoot: root,
+    scratchRoot: defaultScratchRoot(RUNNER_TMP_PREFIX),
     resultPath: join(root, `${engine}.json`),
     port: "ephemeral",
     cleanupTimeoutMs: 3000,
@@ -118,7 +119,8 @@ async function control(engine: keyof typeof engines, root: string): Promise<void
   )
 }
 async function main(): Promise<void> {
-  const root = await mkdtemp("/work/tmp/wah-")
+  // Results only: the browser TMPDIR goes under the shared default root, one level deep.
+  const root = await mkdtemp(join(defaultScratchRoot(RUNNER_TMP_PREFIX), "wah-"))
   let complete = false
   try {
     for (const engine of process.argv.slice(2)) {

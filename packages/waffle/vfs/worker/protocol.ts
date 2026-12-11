@@ -16,6 +16,7 @@ import type { WorkspaceBusy } from "../diskfs/workspace-lock.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js"
 import { objectFreeze } from "../../proc/intrinsics/core.js"
+import type { ImageRecord } from "../kernel/image-record.js"
 import type { TaskBinding } from "../kernel/task-binding.js"
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED"
@@ -73,6 +74,11 @@ export interface KernelWorkerInitConfig {
   readonly reloadGraceMs?: number
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number
+  /**
+   * The page's shared-memory budget, which `/proc/meminfo` reports as `MemTotal`. Unset when the
+   * platform declares no budget.
+   */
+  readonly memoryBytes?: number
   /**
    * Set when the page answers release requests: how long a takeover waits for its answer before
    * counting the silence as a decline. Without it, a takeover releases at once.
@@ -191,10 +197,12 @@ export const KernelRequestType = objectFreeze({
   ROLLBACK_PROCESS_CWD: "rollbackProcessCwd",
   DETACH_LANE: "detachLane",
   SET_TTY_TABLE: "setTtyTable",
+  SET_PROCESS_DIRECTORY: "setProcessDirectory",
   EXIT_PROCESS: "exitProcess",
   SPAWN_FDS: "spawnFds",
   ATTACH_SPAWNED_LANE: "attachSpawnedLane",
   PUBLISH_PROCESS: "publishProcess",
+  PUBLISH_IMAGE: "publishImage",
   ATTACH_AUTHORITY_LANE: "attachAuthorityLane",
   FENCE_SPAWN_LANE: "fenceSpawnLane",
   STAT: "stat",
@@ -266,9 +274,10 @@ export type KernelWorkerRequest =
     }
   | {
       /**
-       * The page's one answer to the kernel's request `request` (a pipe ring's or a cursor's
-       * `REQUEST`). It comes as a request of its own, not on a one-shot reply port: Firefox fails
-       * to deliver a `SharedArrayBuffer` posted on a port its sender closes in the same task.
+       * The page's one answer to the kernel's request `request` (a pipe ring's `REQUEST` or
+       * `CREATE`, or a cursor's `REQUEST`). It comes as a request of its own, not on a one-shot
+       * reply port: Firefox fails to deliver a `SharedArrayBuffer` posted on a port its sender
+       * closes in the same task.
        */
       readonly id: number
       readonly type: typeof KernelRequestType.ANSWER_PAGE_REQUEST
@@ -305,6 +314,8 @@ export type KernelWorkerRequest =
       readonly context: number
       readonly caller?: CallerContext
       readonly cwd: string
+      /** The image of the program the root runs, applied when the adoption commits. */
+      readonly image?: ImageRecord
     }
   | {
       readonly id: number
@@ -334,20 +345,27 @@ export type KernelWorkerRequest =
       readonly context: number
       readonly retiresChildContextKey?: bigint
     }
-  /** Clone `fds` of live `sourceContext` into a new staged record pending under the sending port. */
+  /**
+   * Clone `fds` of live `sourceContext` into a new staged record pending under the sending port.
+   * The page's clone is always an exec successor, which keeps its source's task. A spawn names
+   * its child's task over the authority lane or, with no fds to clone, on the page's attach.
+   */
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.SPAWN_FDS
       readonly sourceContext: number
       readonly childContext: number
-      /** Absent: the child is the source's exec successor and keeps its task. */
-      readonly task?: TaskBinding
+      /** The program the child runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord
       readonly fds: readonly number[]
       readonly expectedIncarnations?: readonly number[]
       /** The child fd each clone lands at; `0..n-1` in request order when absent. */
       readonly targets?: readonly number[]
     }
-  /** Attach a spawned lane: `adopt` a pending record, or `create` one for a context never used. */
+  /**
+   * Attach a spawned lane: `adopt` the pending record a spawn or exec staged, or `create` one for
+   * a context never used: a spawned child's, which runs for `task`, or an exec successor's.
+   */
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.ATTACH_SPAWNED_LANE
@@ -359,6 +377,8 @@ export type KernelWorkerRequest =
       readonly sourceContext: number
       /** The task a `create` record runs for; absent, it is the source's exec successor. */
       readonly task?: TaskBinding
+      /** The program a `create` record runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord
       readonly parentCaller: CallerContext
       readonly generation?: number
       readonly slotTable?: SharedArrayBuffer
@@ -370,6 +390,21 @@ export type KernelWorkerRequest =
       readonly id: number
       readonly type: typeof KernelRequestType.PUBLISH_PROCESS
       readonly context: number
+    }
+  /** Map a process root's directory read-only for `/proc`, or drop it with `null`. */
+  | {
+      readonly id: number
+      readonly type: typeof KernelRequestType.SET_PROCESS_DIRECTORY
+      readonly root: number
+      readonly directory: SharedArrayBuffer | null
+    }
+  /** The page resolved a context's image: the argv it runs and the file it leased. */
+  | {
+      readonly id: number
+      readonly type: typeof KernelRequestType.PUBLISH_IMAGE
+      readonly context: number
+      readonly argv: readonly string[]
+      readonly exePath?: string
     }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
   | {
@@ -633,6 +668,8 @@ export type KernelWorkerRequest =
       readonly type: typeof KernelRequestType.REGISTER_PIN_TABLE
       readonly tableId: number
       readonly sab: SharedArrayBuffer
+      /** The router's one-word drop sequence the kernel publishes into (`SocketDropSequence`). */
+      readonly drops: SharedArrayBuffer
     }
   | {
       readonly id: number
@@ -700,6 +737,23 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: typeof KernelRequestType.END_PARKED_WAITS }
   | { readonly id: number; readonly type: typeof KernelRequestType.DISPOSE }
 
+/** The kernel requests whose `type` is one of `T`. */
+export type KernelRequestOf<T extends KernelWorkerRequest["type"]> = Extract<
+  KernelWorkerRequest,
+  { readonly type: T }
+>
+
+/**
+ * A guard for one owner's subset of kernel requests, so each owner's dispatch switch covers
+ * exactly its own requests and the dispatcher narrows what remains by exclusion.
+ */
+export function kernelRequestGuard<T extends KernelWorkerRequest["type"]>(
+  types: readonly T[],
+): (req: KernelWorkerRequest) => req is KernelRequestOf<T> {
+  const members: ReadonlySet<string> = new Set(types)
+  return (req): req is KernelRequestOf<T> => members.has(req.type)
+}
+
 /**
  * `init`'s answer. `rootBackend`: where the diskfs root at `/` is stored, which the catalog may
  * choose over the requested storage; absent without a diskfs root. Unless it is `"opfs"`, the
@@ -755,11 +809,15 @@ interface HostReleaseRequestNotification {
 interface HostLastFdClosedNotification {
   readonly type: "last-fd-closed"
   readonly drop: LastRefDrop
+  /** The drop's number in `SocketDropSequence`, published before this event posts. */
+  readonly sequence: number
 }
 
 interface HostLastRefDropNotification {
   readonly type: "last-ref-drop"
   readonly drop: LastRefDrop
+  /** The drop's number in `SocketDropSequence`, published before this event posts. */
+  readonly sequence: number
 }
 
 /** The notifications the kernel sends the page about the pipe rings it holds. */
@@ -767,6 +825,7 @@ export const PipeRingEventType = objectFreeze({
   REQUEST: "pipe-ring-request",
   RELEASED: "pipe-ring-released",
   FAULT: "pipe-ring-fault",
+  CREATE: "pipe-ring-create",
 } as const)
 type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventType]
 
@@ -788,6 +847,19 @@ interface HostPipeRingRequestNotification {
 interface HostPipeRingReleasedNotification {
   readonly type: typeof PipeRingEventType.RELEASED
   readonly pipeId: string
+}
+
+/**
+ * The kernel needs a new FIFO pipe for an opener in fs context `opener`. The page creates it under
+ * the kernel FIFO holder row of that context's root, charges it to the root's process directory,
+ * and answers its `PipeSharedHandle`, or `undefined` when the root is not adopted, as
+ * `ANSWER_PAGE_REQUEST` for `request`. The
+ * kernel maps the pipe from then until `RELEASED`.
+ */
+interface HostPipeRingCreateNotification {
+  readonly type: typeof PipeRingEventType.CREATE
+  readonly opener: number
+  readonly request: number
 }
 
 /** The kernel could not release a pipe ring reference it holds; the page reports it. */
@@ -857,6 +929,7 @@ export type KernelWorkerNotification =
   | HostPipeRingRequestNotification
   | HostPipeRingReleasedNotification
   | HostPipeRingFaultNotification
+  | HostPipeRingCreateNotification
   | HostCursorRequestNotification
   | HostCursorReleasedNotification
   | HostTerminalReleasedNotification
@@ -927,6 +1000,8 @@ export interface HostExecutableProbe {
   readonly entryVersion: NamespaceVersion
   readonly size: number
   readonly verifiedDigest?: string
+  /** As `ContentRoot.reusable`. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
 }
 

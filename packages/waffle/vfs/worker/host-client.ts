@@ -9,6 +9,7 @@ import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js"
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js"
 import type { LastRefDrop } from "../kernel/ofd.js"
+import type { ImageRecord } from "../kernel/image-record.js"
 import type { TaskBinding } from "../kernel/task-binding.js"
 import type { PipeSharedHandle } from "../../proc/pipes.js"
 import type {
@@ -82,6 +83,9 @@ type MountMutation = DistributiveOmit<
   "id"
 >
 
+/** A socket drop event with its number in the kernel's drop sequence (`SocketDropSequence`). */
+export type SocketDropListener = (drop: LastRefDrop, sequence: number) => void
+
 interface PendingRequest {
   readonly resolve: (value: unknown) => void
   readonly reject: (err: Error) => void
@@ -128,8 +132,8 @@ export class VfsWorkerHostClient {
   private readonly releaseAnswers = new Set<AbortController>()
   private parkedWaitsEnded = false
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>()
-  private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>()
-  private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>()
+  private readonly lastFdClosedListeners = new Set<SocketDropListener>()
+  private readonly lastRefDropListeners = new Set<SocketDropListener>()
   private endpointServer: KernelEndpointServer | undefined
   /** Each pipe's last event still being served (`inPipeOrder`). */
   private readonly pipeEvents = new Map<string, Promise<void>>()
@@ -300,13 +304,13 @@ export class VfsWorkerHostClient {
     }
     if (data.type === "last-fd-closed") {
       for (const listener of Array.from(this.lastFdClosedListeners)) {
-        isolate(() => listener(data.drop))
+        isolate(() => listener(data.drop, data.sequence))
       }
       return
     }
     if (data.type === "last-ref-drop") {
       for (const listener of Array.from(this.lastRefDropListeners)) {
-        isolate(() => listener(data.drop))
+        isolate(() => listener(data.drop, data.sequence))
       }
       return
     }
@@ -461,6 +465,10 @@ export class VfsWorkerHostClient {
       )
       return
     }
+    if (data.type === PipeRingEventType.CREATE) {
+      void this.answerPage(data.request, () => this.endpointServer?.create(data.opener))
+      return
+    }
     const server = this.endpointServer
     if (!server) return
     if (data.type === PipeRingEventType.RELEASED) {
@@ -517,10 +525,12 @@ export class VfsWorkerHostClient {
    * delivered after all, the kernel drops the second by its id.
    */
   private answer(request: number, value: unknown): void {
-    const post = (answer: unknown) =>
+    const post = (answer: unknown): void => {
+      // Only a synchronous throw needs the fallback; a failed delivery has no one else to tell.
       this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value: answer }).catch(
         () => {},
       )
+    }
     try {
       post(value)
     } catch {
@@ -690,12 +700,18 @@ export class VfsWorkerHostClient {
     }) as Promise<void>
   }
 
-  initProcessCwd(context: number, cwd: string, caller?: CallerContext): Promise<number> {
+  initProcessCwd(
+    context: number,
+    cwd: string,
+    caller?: CallerContext,
+    image?: ImageRecord,
+  ): Promise<number> {
     return this.call({
       type: KernelRequestType.INIT_PROCESS_CWD,
       context,
       cwd,
       ...(caller ? { caller } : {}),
+      ...(image ? { image } : {}),
     }) as Promise<number>
   }
 
@@ -717,8 +733,8 @@ export class VfsWorkerHostClient {
 
   /**
    * Clone `fds` of `sourceContext` into new staged context `childContext`, each at its `targets`
-   * entry (`0..n-1` when absent); resolves to its fds. Without `task` the child is the source's
-   * exec successor and keeps its task.
+   * entry (`0..n-1` when absent); resolves to its fds. The child is the source's exec successor:
+   * it keeps the source's task, and runs `image` (the source's program when absent).
    */
   spawnFds(
     sourceContext: number,
@@ -726,13 +742,13 @@ export class VfsWorkerHostClient {
     fds: readonly number[],
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
-    task?: TaskBinding,
+    image?: ImageRecord,
   ): Promise<number[]> {
     return this.call({
       type: KernelRequestType.SPAWN_FDS,
       sourceContext,
       childContext,
-      ...(task ? { task } : {}),
+      ...(image ? { image } : {}),
       fds,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
       ...(targets ? { targets } : {}),
@@ -752,6 +768,7 @@ export class VfsWorkerHostClient {
     retiresChildContextKey?: bigint,
     cwd?: string,
     park?: SharedArrayBuffer,
+    image?: ImageRecord,
     task?: TaskBinding,
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
@@ -763,6 +780,7 @@ export class VfsWorkerHostClient {
         doorbellPort,
         mode,
         sourceContext,
+        ...(image ? { image } : {}),
         ...(task ? { task } : {}),
         parentCaller,
         ...(generation !== undefined ? { generation } : {}),
@@ -777,6 +795,23 @@ export class VfsWorkerHostClient {
 
   publishProcess(context: number): Promise<void> {
     return this.call({ type: KernelRequestType.PUBLISH_PROCESS, context }) as Promise<void>
+  }
+
+  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    return this.call({
+      type: KernelRequestType.SET_PROCESS_DIRECTORY,
+      root,
+      directory,
+    }) as Promise<void>
+  }
+
+  publishImage(context: number, argv: readonly string[], exePath?: string): Promise<void> {
+    return this.call({
+      type: KernelRequestType.PUBLISH_IMAGE,
+      context,
+      argv,
+      ...(exePath === undefined ? {} : { exePath }),
+    }) as Promise<void>
   }
 
   /** Admit the process owner's authority lane; its id tags the records it clones. */
@@ -1063,14 +1098,14 @@ export class VfsWorkerHostClient {
     return this.call({ type: KernelRequestType.CLOSE_SOCKET_SCOPE, scopeId }) as Promise<void>
   }
 
-  onLastFdClosed(listener: (drop: LastRefDrop) => void): () => void {
+  onLastFdClosed(listener: SocketDropListener): () => void {
     this.lastFdClosedListeners.add(listener)
     return () => {
       this.lastFdClosedListeners.delete(listener)
     }
   }
 
-  onLastRefDrop(listener: (drop: LastRefDrop) => void): () => void {
+  onLastRefDrop(listener: SocketDropListener): () => void {
     this.lastRefDropListeners.add(listener)
     return () => {
       this.lastRefDropListeners.delete(listener)
@@ -1175,8 +1210,18 @@ export class VfsWorkerHostClient {
     }) as Promise<PosixSocketKey>
   }
 
-  registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void> {
-    return this.call({ type: KernelRequestType.REGISTER_PIN_TABLE, tableId, sab }) as Promise<void>
+  /** Map a router's pin table and drop sequence; resolves the number the sequence starts at. */
+  registerPinTable(
+    tableId: number,
+    sab: SharedArrayBuffer,
+    drops: SharedArrayBuffer,
+  ): Promise<number> {
+    return this.call({
+      type: KernelRequestType.REGISTER_PIN_TABLE,
+      tableId,
+      sab,
+      drops,
+    }) as Promise<number>
   }
 
   unregisterPinTable(tableId: number): Promise<void> {
@@ -1586,6 +1631,11 @@ export interface KernelEndpointServer {
    * it, attached it; held for the kernel until `unmap`. `undefined` once nothing will serve it.
    */
   map(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined>
+  /**
+   * A new FIFO pipe for an opener in fs context `opener`, held for the kernel until `unmap`, under
+   * the kernel FIFO holder row of that context's root; `undefined` when the root is not adopted.
+   */
+  create(opener: number): PipeSharedHandle | undefined
   /** The kernel no longer maps pipe `pipeId`. */
   unmap(pipeId: string): void
   /** The kernel could not release a ring reference it held, so the reference leaked. */

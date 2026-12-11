@@ -1,6 +1,5 @@
 import { ErrnoName } from "../core/control/errno-name.ts"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
-import { threadModuleDeclaration } from "../memory/declarations.js"
 import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js"
 import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js"
 import type { ExecutableBindingStore } from "./bindings.js"
@@ -24,11 +23,6 @@ export type ExecutionKind = (typeof ExecutionKind)[keyof typeof ExecutionKind]
 export interface AdapterExecution {
   readonly kind: ExecutionKind
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>
-  /**
-   * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
-   * script launcher that runs the runtime's own dispatch to its interpreter's adapter.
-   */
-  readonly threads?: "refuse" | "interpreter"
 }
 
 /** Page-side refcounted handle to a VFS kernel executable revision lease. */
@@ -37,6 +31,8 @@ export interface ExecutableLeaseHandle {
   readonly fileIdentity: FileIdentity
   readonly contentVersion: ContentVersion
   readonly size: number
+  /** As `ContentRoot.reusable`: `false` when `fileIdentity` and `contentVersion` do not prove the bytes. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
   retain(): void
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
@@ -82,6 +78,7 @@ export function createExecutableLeaseHandle(
     fileIdentity: acquired.fileIdentity,
     contentVersion: acquired.contentVersion,
     size: acquired.size,
+    ...(acquired.reusable === false ? { reusable: false } : {}),
     prefix: acquired.prefix,
     retain() {
       if (released) throw new Error("Cannot retain a released executable lease")
@@ -292,11 +289,6 @@ function validateResolvedModulePrecommit(name: string, resolved: ResolvedModule)
         `${name}: ${summary?.reason ?? "missing static Preview 1 ABI summary"}`,
       )
     }
-  }
-  if (resolved.execution?.threads === "refuse" && threadModuleDeclaration(resolved.module)) {
-    throw new ExecutableFormatError(
-      `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
-    )
   }
 }
 
@@ -1160,7 +1152,7 @@ export class ExecutableRegistry {
       const entry: RegisteredModule = Object.freeze({
         ...selected,
         adapter: executable.adapter,
-        execution: scriptExecution(executable.execution, selected.execution),
+        execution: executable.execution,
         interpreter: Object.freeze({
           adapter: selected.adapter,
           execution: selected.execution,
@@ -1183,7 +1175,7 @@ export class ExecutableRegistry {
       },
       interruptible: true,
       adapter: executable.adapter,
-      execution: scriptExecution(executable.execution, admitted.execution),
+      execution: executable.execution,
       interpreter: Object.freeze({
         adapter: admitted.adapter,
         execution: admitted.execution,
@@ -1255,15 +1247,6 @@ function awaitAbortable<T>(
 function joinSearchCandidate(dir: string, name: string): string {
   if (dir.length === 0) return name
   return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`
-}
-
-/** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
-function scriptExecution(
-  script: AdapterExecution | undefined,
-  interpreter: AdapterExecution | undefined,
-): AdapterExecution | undefined {
-  if (script?.threads !== "interpreter" || interpreter?.threads !== "refuse") return script
-  return Object.freeze({ ...script, threads: "refuse" })
 }
 
 interface Shebang {

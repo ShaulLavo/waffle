@@ -1,4 +1,3 @@
-import { resolve } from "node:path"
 import { compileProcessGroupGuests } from "./fixtures/process-groups-guests.js"
 import { processGroupFailures, type ProcessGroupReports } from "./fixtures/process-groups-e2e.js"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -9,8 +8,6 @@ const guests = await compileProcessGroupGuests()
 
 await runIsolatedPages({
   label: "process-groups-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wprocess-groups-",
   port: 0,
   sources: {
     "/tests.js": "fixtures/process-groups-e2e.ts",

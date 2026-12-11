@@ -35,25 +35,7 @@ const receipt = createHash("sha256")
 if (artifact !== cThreadArtifactSha256) throw new Error(`C artifact changed: ${artifact}`)
 if (receipt !== cThreadReceiptSha256) throw new Error(`C receipt changed: ${receipt}`)
 
-if (args[0] === "--embedding") {
-  const { runCThreadsEmbedding } = await import("./c-threads-embedding-runner.js")
-  const report = await runCThreadsEmbedding(wasm)
-  console.log(
-    JSON.stringify({
-      engine: "bun-low-level",
-      version: Bun.version,
-      artifactSha256: artifact,
-      receiptSha256: receipt,
-      report,
-    }),
-  )
-  if (
-    report.resolution.kind !== "resolved" ||
-    report.outcome?.kind !== "exited" ||
-    report.outcome.code !== 0
-  )
-    process.exitCode = 1
-} else if (args[0] === "--bun") {
+if (args[0] === "--bun") {
   const report = await runCThreadsRuntime(wasm, selected, true)
   console.log(
     JSON.stringify({
@@ -74,7 +56,6 @@ if (args[0] === "--embedding") {
   await runIsolatedPages({
     label: "c-threads-runtime",
     scratchRoot,
-    scratchPrefix: "cthread-",
     port,
     names: args.length ? args : ["chromium"],
     sources: packet

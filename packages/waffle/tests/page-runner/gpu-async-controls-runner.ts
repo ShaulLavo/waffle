@@ -76,9 +76,11 @@ export async function runGpuAsyncControls(
 async function runGpuAsyncCiControls(engines: readonly string[]): Promise<void> {
   const { isAbsolute, join } = await import("node:path")
   const { mkdir, mkdtemp, rm } = await import("node:fs/promises")
-  const { tmpdir } = await import("node:os")
+  const { scratchParent, SUITE_TMPDIR_LAYOUT } = await import("../../testing/browser-tmpdir.js")
   const { runGpuAsyncFailureControls } = await import("./gpu-async-failure-controls.js")
-  const parent = process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
+  // Each control owns a one-letter directory, `g` or `f`, whose runner makes its browser TMPDIR
+  // below it: the suite layout every host budgets for.
+  const parent = scratchParent(SUITE_TMPDIR_LAYOUT)
   if (!isAbsolute(parent) || !engines.length)
     throw new Error("Pass an absolute scratch parent and at least one engine")
   await mkdir(parent, { recursive: true })

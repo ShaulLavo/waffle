@@ -67,7 +67,7 @@ const SI_USER = 0
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) await fn()
+  for (const fn of cleanups.splice(0).toReversed()) await fn()
 })
 
 function spawnChildRow(
@@ -148,6 +148,9 @@ async function startSpinWaiter(directory: SharedArrayBuffer, parentPid: number, 
   await new Promise((resolve) => setTimeout(resolve, 2))
   return { worker, done }
 }
+
+/** The filesystem context an exec stages for its successor. */
+const SUCCESSOR_CONTEXT = 4242
 
 describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical waitid", () => {
   test("zero-window auto-reap under SIG_IGN and SA_NOCLDWAIT: real concurrent spinning Worker waiter never observes child", async () => {
@@ -483,8 +486,11 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
       env.image.handle.slot,
       env.root.pid,
       env.image.generation,
+      SUCCESSOR_CONTEXT,
     )
     expect(execRes.ok).toBe(true)
+    // The commit binds the successor's filesystem context to the row.
+    expect(controlLoad(parentState.context, 0)).toBe(SUCCESSOR_CONTEXT)
     controlStore(parentState.imageAdmission, 0, env.image.generation + 1)
     expect(controlLoad(parentState.sigchldFlags, 0)).toBe(0)
     expect(signalDisposition(parentState.signals.signalState, Signal.SIGCHLD)).toBe(

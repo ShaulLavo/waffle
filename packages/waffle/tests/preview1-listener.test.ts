@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { createRuntimeNetwork } from "../browser/net/runtime.js"
 import { createPreview1Network } from "../browser/preview1-network.js"
 import { networkPeers } from "./network-worker-peer.js"
+import { ERROR } from "../browser/net/protocol.js"
 import {
   socketGuest,
   socketModule,
@@ -10,6 +11,8 @@ import {
   uint,
   type SocketGuest,
 } from "./preview1-socket-support.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
+import { pollEventFlags } from "../core/wasi/poll-state.js"
 
 const networkPeer = networkPeers(afterEach)
 
@@ -91,7 +94,12 @@ test("listener pending readiness is non-consuming, nonblocking accept does not c
     expect(await poll(guest)).toEqual([])
     expect(await poll(guest, 3, 2)).toEqual([])
     expect(await f.connect()).toBeGreaterThan(0)
-    expect((await poll(guest))[0]).toEqual({ type: 1, error: 0, bytes: 0n, flags: 0 })
+    expect((await poll(guest))[0]).toEqual({
+      type: 1,
+      error: 0,
+      bytes: 0n,
+      flags: pollEventFlags(false, PollEvent.POLLIN),
+    })
     expect((await poll(guest))[0]?.type).toBe(1)
     const fd = await accepted(guest)
     expect(fd).toBe(5)
@@ -213,14 +221,18 @@ test("listener and accepted descriptor duplication preserve final-close, EOF and
   }
 })
 
-test("last listener close ends unaccepted peers but accepted descriptors survive", async () => {
+test("last listener close resets unaccepted peers but accepted descriptors survive", async () => {
   const f = await fixture()
   try {
     const first = await f.connect()
     const fd = await accepted(f.guest)
     const queued = await f.connect()
     expect(await f.guest.call("fd_close", 3)).toBe(0)
-    expect(await readPeer(f.peer, queued)).toBe(0)
+    // As in Linux, a connection the listener never accepted is reset, not ended.
+    expect(await readPeer(f.peer, queued)).toBe(ERROR)
+    expect(JSON.parse(String(await f.peer.call({ op: "error", handle: queued }))).code).toBe(
+      "ECONNRESET",
+    )
     await io(f.guest, "survives", 8)
     expect(await f.guest.call("fd_write", fd, 0, 1, 32)).toBe(0)
     expect(await readPeer(f.peer, first)).toEqual(bytes("survives"))

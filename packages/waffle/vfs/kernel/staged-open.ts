@@ -32,6 +32,7 @@ import { CanonicalOfd, type LastRefDrop, type ProcessFdTable, OfdResourceKind } 
 import type { PinWordRegistry } from "./slot-table.js"
 import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./socket-rights.js"
 import { NodeKinds } from "../../core/node-kinds.js"
+import { ENDPOINT_RESOURCE } from "../../core/slot-kind.js"
 import {
   finalLinkErrno,
   refusesDirectoryOpen,
@@ -943,7 +944,7 @@ export async function openInStagedNamespace(
 export type StageVfsEntry =
   | {
       readonly fd: number
-      readonly resource: "file" | "directory" | "socket"
+      readonly resource: "file" | "directory" | "socket" | typeof ENDPOINT_RESOURCE
       readonly rights: bigint
       readonly wasiRightsBase?: bigint
       readonly wasiRightsInheriting?: bigint
@@ -1009,6 +1010,15 @@ export async function collectStagedVfsEntries(
       vfsEntries.push({
         fd: entry.fd,
         resource: "socket",
+        rights: entry.rights,
+        ...wasiRights,
+      })
+      continue
+    }
+    if (fds.relaysBySlot(entry.ofd)) {
+      vfsEntries.push({
+        fd: entry.fd,
+        resource: ENDPOINT_RESOURCE,
         rights: entry.rights,
         ...wasiRights,
       })
@@ -1090,7 +1100,7 @@ export function applyGuestDup2(
   guestFds.set(newFd, {
     guestFd: newFd,
     flags: source.flags,
-    ref: kernelFd !== undefined ? kernelFd : source.ref,
+    ref: kernelFd ?? source.ref,
     rightsBase: source.rightsBase,
     rightsInheriting: source.rightsInheriting,
   })

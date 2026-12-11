@@ -12,12 +12,13 @@ import {
 import { existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { runBrowserSuite } from "../scripts/browser-command.js"
+import { SHORT_TEMPORARY_DIRECTORY } from "../testing/browser-tmpdir.ts"
 
 for (const dispatcher of [false, true])
   test.skipIf(process.platform !== "linux")(
     `bootstrap runner shares its outer supervisor, dispatcher TMPDIR=${dispatcher}`,
     async () => {
-      const base = await realpath(existsSync("/work/tmp") ? "/work/tmp" : "/tmp")
+      const base = await realpath(SHORT_TEMPORARY_DIRECTORY)
       const prefix = join(base, "bha-")
       const length = dispatcher ? 47 : "/home/runner/work/_temp".length
       const root = await mkdtemp(prefix + "x".repeat(length - prefix.length - 6))
@@ -81,7 +82,7 @@ test("actual lifecycle accepts the runner's physical scratch", async () => {
         })
         if (dispatcher) expect(observed).toMatchObject({ tmp: root, scratch: root })
         expect(await readFile(join(root, "owner-data"), "utf8")).toBe("retained")
-        expect((await readdir(root)).sort()).toEqual([
+        expect((await readdir(root)).toSorted()).toEqual([
           "observed.json",
           "owner-data",
           "scripts",

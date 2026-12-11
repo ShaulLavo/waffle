@@ -61,7 +61,7 @@ import { ProcessErrno, ProcessError, Signal } from "../proc/types.js"
 import { createRuntime } from "../runtime.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts"
-import { compileWat } from "./fixtures/stop-runtime.js"
+import { compileWat } from "./fixtures/preview1-runtime.js"
 import { withoutResizableBuffer } from "./fixtures/memory-conversion.js"
 import { TestVfs } from "./vfs-test-fs.js"
 
@@ -73,7 +73,7 @@ const WAIT_JOB_CLEANUP = 2
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 function makeTransport(): SignalTransport {

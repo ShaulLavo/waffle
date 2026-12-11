@@ -34,11 +34,17 @@ export function initialStdio(
   checkIoActive: () => void,
   hostOutput: TerminalOutputWriter | undefined,
   transport?: WorkerProcessTransport,
+  /** A secondary thread image: its process's descriptors are already in the kernel table. */
+  threadImage = false,
 ): {
   stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined
   discarded: Stream[]
 } {
-  if (transport?.exactDescriptors === true || (runtimeState && runtimeState.parentPid !== 0))
+  if (
+    threadImage ||
+    transport?.exactDescriptors === true ||
+    (runtimeState && runtimeState.parentPid !== 0)
+  )
     return {
       stdio: { 0: null, 1: null, 2: null },
       discarded: ownedStreams(ownedStdio),
@@ -65,10 +71,15 @@ export function initialStdio(
   }
 }
 
+/**
+ * The preopens an image places. A secondary thread image places none: its process's preopens are
+ * already in the kernel table, and placing another would bind a new descriptor per thread.
+ */
 export function initialPreopens(
   transport: WorkerProcessTransport | undefined,
+  threadImage = false,
 ): Record<string, string> {
-  return transport?.exactDescriptors === true ? {} : { "/": "/" }
+  return threadImage || transport?.exactDescriptors === true ? {} : { "/": "/" }
 }
 
 function tableOwnedStdio(
@@ -107,12 +118,18 @@ export function closeDiscardedStdio(
 export const PosixTeardownKind = objectFreeze({
   PROCESS_EXIT: "process-exit",
   THREAD_MEMBER: "thread-member",
+  /**
+   * An image of a threaded process: its sibling threads share the descriptors and locks until they
+   * stop, and the kernel releases both when the process exits, so the image only forgets them.
+   */
+  THREADED_PROCESS: "threaded-process",
   EXEC: "exec",
 } as const)
 
 export type PosixTeardownMode =
   | { readonly kind: typeof PosixTeardownKind.PROCESS_EXIT }
   | { readonly kind: typeof PosixTeardownKind.THREAD_MEMBER }
+  | { readonly kind: typeof PosixTeardownKind.THREADED_PROCESS }
   | { readonly kind: typeof PosixTeardownKind.EXEC; readonly keptFds: ReadonlySet<number> }
 
 export function disposeProcessDescriptors(
@@ -123,16 +140,18 @@ export function disposeProcessDescriptors(
   const tableOwned = tableOwnedStdio(wasi.descriptors, discarded)
   const errors: unknown[] = []
   wasi.dropWatches()
+  const threaded = posixMode.kind === PosixTeardownKind.THREADED_PROCESS
   try {
     if (posixMode.kind === PosixTeardownKind.EXEC)
       wasi.releaseUninheritedPosixLocks(posixMode.keptFds)
     else if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose()
-    else wasi.releasePosixLocks()
+    else if (!threaded) wasi.releasePosixLocks()
   } catch (error) {
     errors.push(error)
   }
   try {
-    wasi.descriptors.dispose()
+    if (threaded) wasi.descriptors.forget()
+    else wasi.descriptors.dispose()
   } catch (error) {
     errors.push(error)
   }

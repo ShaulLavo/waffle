@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 import { fileURLToPath } from "node:url"
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,8 +23,10 @@ import { assertExactImports } from "../scripts/fixture-sysroot.ts"
 import { inspectCThreadFixture } from "./c-threads-fixture-inspect.ts"
 import { SubprocessBudget } from "./owned-subprocess.ts"
 
+const configuredScratch = process.env.C_THREADS_SCRATCH_ROOT
+// An unset or empty variable falls back to the platform default.
 const scratchRoot =
-  process.env.C_THREADS_SCRATCH_ROOT || (existsSync("/work/tmp") ? "/work/tmp" : tmpdir())
+  configuredScratch === undefined || configuredScratch === "" ? tmpdir() : configuredScratch
 const source = readFileSync(new URL("./fixtures/threads-c.c", import.meta.url), "utf8")
 
 const minimalSharedMemory = new Uint8Array([

@@ -63,6 +63,13 @@ store. It still checks and records everything the rewrite path does:
 Any mismatch, a malformed receipt, or a receipt from another tool revision is `ENOEXEC`.
 Prepared bytes can't be prepared again, so a receipt from another revision names the rebuild.
 
+Registration copies the receipt and freezes the copy, so a page that changes its receipt object
+afterwards doesn't change what the loader checks. Registration only copies it: a receipt that
+isn't plain data, such as one holding a function, is a `TypeError` when the program is
+registered, while a receipt with a wrong shape is `ENOEXEC` when the program loads. This keeps
+the load path the one place that reads a receipt, at the cost of reporting a malformed receipt
+on first exec rather than at registration.
+
 A receipt pins the bytes, the way a subresource integrity hash does, but it does not prove they
 are the tool's output: that is the page's claim. The import check shows the instrumentation
 imports are there, not that the checkpoints are. A prepared module stays interruptible, so the
@@ -77,12 +84,11 @@ imports the rewriter added.
 
 ## WASI clocks
 
-The browser WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
+The WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
 return `EINVAL` (28) for process/thread CPU clocks (2/3) and unknown clock IDs,
-without changing the output. Browsers expose no CPU-time clock. Invalid output
+without changing the output. Waffle keeps no per-guest CPU-time clock. Invalid output
 spans return `EFAULT` (21). Poll clock subscriptions use the same supported IDs;
-unsupported clocks produce events with `EINVAL`. Native Node WASI clock getters
-remain provided by Node and measure host process/thread time, not per-guest totals.
+unsupported clocks produce events with `EINVAL`.
 
 ## File times
 
@@ -229,14 +235,63 @@ the browser's signal-only worker namespace also exposes it without activating th
 process service. The descriptor number itself (including stdio 0, 1 and 2) never
 determines its kind.
 
-### Pipe read readiness
+### Poll state
 
-A `Stream` with `kind: "pipe"` reports the bytes it holds in `Readiness.nbytes` whenever it is
-readable, and `poll_oneoff` copies that count into the FD_READ event. libc's `poll` reports a
-hung-up pipe whose event carries `nbytes` 0 as `POLLHUP` alone, as Linux's `pipe_poll` does, and
-one with bytes left as `POLLIN | POLLHUP`. A host-supplied pipe stream that leaves `nbytes` out
-reads as drained once its writers close, and loses `POLLIN` while bytes remain. Waffle's own
-pipes report it. Sockets and terminals keep `POLLIN` with `POLLHUP` whatever the count.
+`poll_oneoff` marks every fd event it writes with a poll state, in `eventrwflags` bits that
+Preview 1 leaves unused. Bit 0 keeps its Preview 1 meaning, `HANGUP`.
+
+| Bit      | Name      | Meaning                           |
+| -------- | --------- | --------------------------------- |
+| `0x8000` | `REVENTS` | The event carries the state below |
+| `0x0100` | `IN`      | `POLLIN`                          |
+| `0x0400` | `OUT`     | `POLLOUT`                         |
+| `0x0800` | `ERR`     | `POLLERR`                         |
+| `0x1000` | `HUP`     | `POLLHUP`                         |
+| `0x2000` | `NVAL`    | `POLLNVAL`                        |
+
+Each state bit is Linux's `poll` value shifted left by 8, and `0x0200`, Linux's `POLLPRI`, stays
+clear. A subscription fires when its state holds its own direction's bit, `ERR`, `HUP` or `NVAL`.
+libc's `poll` joins the events of one `pollfd` and masks them to the requested events as Linux
+does. A failed event is marked too: a closed descriptor is `NVAL` and one without the poll right is
+`ERR`.
+
+- A pipe or FIFO reports its whole state as Linux's `pipe_poll` computes it, for the ends its
+  rights open, whichever direction was subscribed. A reading end is `IN` while bytes are queued
+  and `HUP` once no writer is left. A writing end is `OUT` while the buffer has room and `ERR` once
+  no reader is left. A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`;
+  one that leaves it out reads as drained once its writers close.
+- A pseudoterminal end reports its whole state as `n_tty_poll` computes it. The master is `IN`
+  while the slave's output waits, `OUT` while its input has room, with or without a slave, and
+  `HUP` once the last slave closed. A slave whose master closed is `IN | OUT | ERR | HUP`, as
+  `hung_up_tty_poll` reports it. The terminal table sets this state in `Readiness.poll`.
+- A stream socket, kernel or Preview 1 host, reports its whole state as Linux's `tcp_poll` and
+  `unix_poll` compute it. It is `IN` while bytes wait or once its receives are shut, by the peer's
+  FIN, a reset or `SHUT_RD`; `OUT` while it can send; `HUP` once both directions are shut; and
+  `ERR` while an error waits for `SO_ERROR` or a read. A TCP socket is also `OUT` once its sends
+  are shut, by `SHUT_WR` or a reset, where a Unix stream socket stays `OUT` only while its send
+  buffer has room. A Unix stream peer's close shuts both directions, and resets the survivor with
+  `ECONNRESET` when the closing end left bytes unread. A loopback TCP close resets the peer in
+  place of its FIN, as `tcp_close` does, when the closing end left bytes unread or set `SO_LINGER`
+  to zero seconds, and a listener's close, TCP or Unix, resets the connections it never accepted.
+  The reset leaves `ECONNRESET` pending: a read reports it once, after any queued bytes, then end
+  of file, and a TCP write reports it once, then fails with `EPIPE`. Once the peer's FIN had
+  arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
+  Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
+  shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
+  open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
+  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
+  A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
+  can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
+  make it `IN`, as `datagram_poll` reports.
+- Any other stream reports the subscribed direction only: `IN` when readable for a read
+  subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
+  `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
+  `EPIPE` and `ERR` for any other error.
+
+Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
+`docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
+mapping for its events.
 
 ## Guest pseudoterminals (TTY)
 
@@ -322,11 +377,11 @@ modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. None of the three ca
 flag, before anything else reads the request. A program that wants such a descriptor in the
 new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
 bindings in the child or successor start without the flag. The flag is set inside the call
-that creates or duplicates the binding, and a process's table has one guest thread, so no
-`spawn` or `exec` can see a binding before its flag. `path_open` takes no close-on-exec
-flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on the new descriptor straight after it.
-That is atomic in effect on the Preview 1 image route, because no guest code runs between the
-two imports. The typed thread route supplies neither `path_open` nor these three imports.
+that creates or duplicates the binding, so no `spawn` or `exec` can see a binding before its
+flag. `path_open` takes no close-on-exec flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on
+the new descriptor straight after it. That is atomic in effect in a single-threaded process,
+because no guest code runs between the two imports. In a threaded process another thread can
+spawn between them, as with `open` followed by `fcntl(FD_CLOEXEC)` on Linux.
 
 ## Inherited descriptor list
 
@@ -352,12 +407,8 @@ are zero for this import. `fd_kind` on success reports the source's kind.
 For regular files, the new description retains the same inode, even after unlink, starts
 at offset zero, and owns its flags independently of the source description. `TRUNC` resizes
 the inode to zero, `APPEND` selects EOF for each write, and fdstat retains `NONBLOCK`.
-Browser `path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
-(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors. The Node WASI
-adapter permits `DSYNC` and `SYNC` at open when Node exposes the corresponding host flags.
-It returns `ENOTSUP` for `RSYNC` and unavailable synchronous flags before opening the file,
-and for any change to synchronous flags via `fd_fdstat_set_flags`. It reports WASI flags
-for the shared open description.
+`path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
+(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors.
 Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` or `EXCL` returns `EINVAL` (28),
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
@@ -409,7 +460,16 @@ names, a stat with the follow flag reports what `fd_filestat_get` reports for th
 following Linux's `/proc/self/fd` links reaches the open file. A stat without the follow flag
 does not reach the descriptor unless a trailing slash follows the name. Because `path_open` checks
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
-open.
+open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
+`fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
+device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode on the device
+number of the runtime's own files, described with [file identity](#file-identity). When the
+entry there is a character device numbered 1:3, such as devfs's node, every null device descriptor
+is that node: `fd_filestat_get` of one, however it was opened, inherited or passed, reports what
+`path_filestat_get` of the name does, as Linux reports the device node's inode. `fd_filestat_get`
+looks the name up when it runs, through the same lookup `path_filestat_get` uses. Any other entry
+there, such as a regular file, leaves the descriptor on the runtime's own null inode, while
+`path_filestat_get` reports the entry.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -796,7 +856,7 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, file on a `noexec` mount, denied ancestor search, missing launchability, or command-root policy refusal (script, host command, host adapter, non-Wasm file, or disallowed cooperative module) |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
 | ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                               |
-| ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
+| ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, or absent/noncallable `_start` or non-memory `memory` export |
 | ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
 | EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
 | EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
@@ -875,43 +935,26 @@ an observed worker failure). The supervisor handles the selected startup failure
 regardless of which producer selected the result; a competing exit or signal emits none.
 The generic worker does not also emit this startup diagnostic.
 
-For a child spawned through `runtime_proc`, the typed START_FAILED outcome and the optional
-`spawn_error` query let its guest parent inspect the failure. Waffle's generic startup fallback writes zero
-bytes to that child's stdio, pipes or terminal, including failures during registry resolution,
-lazy loading, invalid Wasm, missing `_start` and adapter entry. The full error and stack are
-reported once through the broker's host-side diagnostic channel (`onError`, or `console.error`
-by default), the same channel used for worker cleanup errors. A registered controller's
-`startFailed(error, active)` hook still runs unchanged; adapters own any output from that hook.
-The parent owns its user-facing diagnostic and may print a shell error or emit a spawn error.
-This policy applies to every generation, including grandchildren and retained orphan spawns.
+Every launched image is a child its process owner admitted, so a parent always consumes its
+START_FAILED. The typed outcome and the optional `spawn_error` query let that parent inspect the
+failure. Waffle's generic startup fallback writes zero bytes to the child's stdio, pipes or
+terminal, including failures during registry resolution, lazy loading, invalid Wasm, missing
+`_start` and adapter entry. The full error and stack are reported once through the broker's
+host-side diagnostic channel (`onError`, or `console.error` by default), the same channel used for
+worker cleanup errors. A registered controller's `startFailed(error, active)` hook still runs
+unchanged; adapters own any output from that hook. The parent owns its user-facing diagnostic and
+may print a shell error or emit a spawn error. This policy applies to every generation, including
+grandchildren and retained orphan spawns. There is no configuration switch.
+The page releases the child's inherited descriptors, stderr included, only after the error
+acknowledgement. The child's Worker may close its own copy of a pipe earlier, so a reader can see
+EOF before the acknowledgement, but it never receives bytes from Waffle.
 
-The broker identifies these children by **both** a nonzero immutable process-table `parentPid`
-and an admitted worker-process transport (`transportFor(pid)`). `controlParent` is not suitable:
-it can be compressed to zero when ancestors are reaped. An adopted runtime root has
-`parentPid === 0`, even though it has a transport. Embedder-controlled launches via the host
-supervisor have no admitted `runtime_proc` transport, even when they have a nonzero bookkeeping
-parent PID. Those roots keep the generic `runtime: process start failed: ...` line on stderr
-unless their controller supplies its own hook; they have no runtime_proc parent consuming it.
-There is no configuration switch.
-
-For an inherited pipe, the broker retains an independent diagnostic-only writer lifetime:
-the worker may release its imported endpoint before the final error acknowledgement. Bootstrap
-closes the diagnostic-only lifetime synchronously when executable entry commits, before guest
-code runs; normal guest stderr closure therefore produces EOF without an extra broker turn.
-A selected startup failure instead retains that lifetime through error acknowledgement and cleanup;
-for a suppressed runtime_proc child it is released without writing any diagnostic bytes.
-
-Controller hooks and the generic fallback for embedder roots may return a promise. The supervisor retains finishing ownership
-and stderr until it settles or disposal cancels it. Sinks receive an `active()` predicate and
-must stop writing when it becomes false. Disposal reports ECANCELED and releases ownership
-even if a custom sink never settles; late settlement cannot repeat cleanup or change the result.
-The browser broker uses only `tryWrite` (missing immediate I/O reports ENOTSUP), draining partial
-writes without blocking its page or pipe relay. A closed reader fails immediately; a live reader
-that never drains is bounded to **five seconds without write progress** (each positive write
-resets the deadline), and cancellation stops the drain on its next task turn.
-Undelivered bytes are reported to the host error sink as a `ProcessError` (the stream's errno
-or EAGAIN at the deadline), with the unwritten byte count when known. Delivery failure never
-replaces the selected child outcome or prevents descriptor cleanup.
+A controller's `startFailed` hook may return a promise. The supervisor keeps finishing ownership
+and the child's descriptors until it settles or disposal cancels it. The hook receives an
+`active()` predicate and must stop writing when it becomes false. A rejected promise or a thrown
+error is reported to the host error sink. Disposal reports ECANCELED and releases ownership even
+if the hook never settles; late settlement cannot repeat cleanup or change the result, and the
+selected child outcome is never replaced.
 
 A shell maps START_FAILED ENOENT (WASI 44) to status 127, other startup errors to
 126, signals to 128 + signal, and actual exit codes unchanged. A Node/Bun-style
@@ -1010,8 +1053,8 @@ already had its only failure condition (a missing memory export) checked.
 A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
 record the bootstrap carries holds one claim word for that Worker image: the process
 transport, the filesystem connection and the filesystem identity nested in the transport,
-the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, the startup stderr
-endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
+the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, and the
+serialized outcome and its tagged diagnostic. The broker publishes user
 spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
 constructing `WorkerProcessClient`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
@@ -1258,6 +1301,30 @@ transition below is one compare-and-swap of one cell:
 
 A spawned child inherits its parent's mask, with default dispositions and nothing pending.
 
+### Kernel-internal waits are killable only
+
+Some imports wait on the kernel's own state, not on the operation the guest asked for. The main
+case is the descriptor lookup that runs before a filesystem lane's attach is acknowledged. Every
+import that takes a descriptor runs that lookup first, including `fd_read`, `fd_write`,
+`fd_close`, `fd_seek`, `fd_filestat_get`, the directory of `path_open`, and the descriptor
+snapshot of `runtime_proc.spawn` and `runtime_proc.exec`.
+
+These waits are killable only:
+
+- A signal whose action ends the process unwinds the wait, and the process ends.
+- A job-control stop parks the wait until `SIGCONT`.
+- A caught or ignored signal does not interrupt it. The signal stays pending, and the host
+  dispatches it at the guest's next delivery point after the wait ends.
+
+No import returns `EINTR` for such a wait, and none restarts because of one. POSIX never
+lets these calls fail with `EINTR`, and the wait always ends when the kernel acknowledges the
+attach or the owner is lost. Linux waits on internal kernel state the same way, with
+`TASK_KILLABLE` primitives such as `mutex_lock_killable`, and gVisor's internal waits likewise
+ignore catchable signals. Only the lookup phase is killable only: once the lookup returns, a
+blocking operation the guest asked for, such as a `fd_read` on an empty pipe, a blocking
+`fd_lock`, or a `path_open` of a FIFO that waits for its other side, keeps the dispatch and restart
+rules above.
+
 ### Process timers and interruptible sleep
 
 Process timers are serialized on ProcessOwner per logical process, using JS timeout handles
@@ -1359,8 +1426,8 @@ therefore asks guests to stop through the process outcome, which they poll:
   exit-time flush: that output was not all delivered. Exec replacement is the exception: the
   old image is stopped inside its exec call, which never returns into guest code once the
   replacement is committed.
-- Threaded (wasi-threads) processes stop through their thread owner instead, which neither
-  selects `SIGKILL` first nor waits for an exit report.
+- A threaded (wasi-threads) process stops each thread's Worker the same way. Its shared memory
+  stays charged until every one of those Workers has proven its exit.
 - Then the broker waits, up to about a second, for the worker to report that its guest finished
   (its `exit`, `error`, `cleanup-error` or `observation-error` message, or a worker error), and
   only then calls `terminate()`. A
@@ -1545,8 +1612,8 @@ fields use `OutcomeWord` (`BigInt64Array | OutcomeCell`). Import `ControlCells`,
 `TaggedCells` and the `controlLoad`/`controlStore`/other control helpers from
 `@waffle-os/runtime/adapter/host`; they accept both standalone and tagged words. `claimOutcome` and
 `readOutcome` accept that union, so consumers must use those helpers rather than
-raw atomics on outcome fields. `SpawnReservation` also carries optional
-`controlParent` and `rootPid`; `SharedJobIdentity` carries optional `controlParent`.
+raw atomics on outcome fields. `AdmittedSpawnReservation` also carries the published row's
+`rootPid` and optional `controlParent`; `SharedJobIdentity` carries optional `controlParent`.
 Cells are local class instances, not worker messages. Use `serializeOutcome` /
 `reviveOutcome` and `serializeTaggedCells` /
 `reviveTaggedCells` from `@waffle-os/runtime/adapter/node` for Node transports when carrying them in `postMessage`,
@@ -1581,7 +1648,7 @@ blocking writes, this drain uses only immediate `tryWrite` stream operations. Sh
 writes preserve byte order; `EAGAIN` yields to the event loop. Every positive write
 resets a five-second no-progress deadline, so a reader that keeps draining receives
 the complete diagnostic even when delivery takes longer than five seconds overall.
-The startup broker and post-entry worker use the same `drainDiagnostic` helper and
+The post-entry worker uses the `drainDiagnostic` helper and
 `DIAGNOSTIC_STALL_TIMEOUT_MS` constant, publicly available from
 `@waffle-os/runtime/adapter/worker` and `@waffle-os/runtime/adapter/node` without loading browser globals.
 Redirected regular-file stderr uses the same bounded policy: acquire its shared offset
@@ -1886,7 +1953,7 @@ Accept validates flags and the entire output span before consuming a connection 
 socket descriptor. Errors leave the output and pending accept unchanged. Listener read, write and
 shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
-Closing the last listener reference closes queued unaccepted connections but preserves accepted
+Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close
 rules. Revocation interrupts a blocking accept through the existing worker liveness check.
 
@@ -1909,6 +1976,8 @@ Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 
 synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
 The 96-byte extended filestat, which adds a character device's number, requires
 `waffleHostInterface` 7.
+Prepared programs from wafflify revision 3, whose compact captures and grouped region stubs
+change `process()` output, require `waffleHostInterface` 8.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -2064,8 +2133,7 @@ Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the proce
 inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
 alone, and the process Worker loads the code that serves the profile only for a program that
-imports it. Threaded programs cannot import them yet (see
-[Threaded program imports](#threaded-program-imports)).
+imports it.
 
 ```text
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
@@ -2119,13 +2187,19 @@ set-group-ID and sticky bits only on directories and set-user-ID on no inode, an
 them on a FIFO with `ENOTSUP`. It reports
 errors in Linux's order: a walk error, then `EEXIST` for any existing entry (a dangling symbolic
 link included, never followed), then `ENOENT` for a trailing slash, then `EROFS` for a read-only
-mount, then `EACCES` without write and search permission on the parent. Opening a FIFO is not
-implemented yet: every open of a FIFO inode fails with `ENOTSUP` before it takes a descriptor,
-after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`. As on Linux,
-`O_TRUNC` does not truncate a FIFO, and truncating one by name fails with `EINVAL` before any
-permission check, without opening it. A
-read-only mount never refuses that open with `EROFS`, because, as on Linux, it refuses writes to
-files, directories and links only.
+mount, then `EACCES` without write and search permission on the parent. `path_open` opens a
+FIFO as POSIX does, after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`:
+read-only and write-only opens wait for the other side, `O_WRONLY | O_NONBLOCK` with no reader
+fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A handled
+signal ends a waiting open with `EINTR`, or restarts it when every handler is `SA_RESTART`, and a
+job stop stops the process while its open waits. Exec, spawn and fork carry the end by its kernel
+slot, as one open file description. The descriptor is a pipe end: `fd_filestat_get` reports the
+FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
+description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
+open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not
+truncate a FIFO, and truncating one by name fails with `EINVAL` before any permission check,
+without opening it. A read-only mount never refuses a FIFO open with `EROFS`, because, as on
+Linux, it refuses writes to files, directories and links only.
 
 `path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
 names, following a final symbolic link, without opening it. `dirfd` must hold
@@ -2162,8 +2236,29 @@ record and its padding are unchanged. `fd_filestat_ext` and `path_filestat_ext` 
 
 Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
 filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
-profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO reports
-filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
+profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO
+reports filetype 0 (unknown) too, so wasi-libc's `readdir` stats the entry and reports `DT_FIFO` from
+the extended filestat. A Unix socket's entry reports filetype 6 (`SOCKET_STREAM`), which `readdir`
+reports as `DT_SOCK`, as it does filetype 5 (`SOCKET_DGRAM`).
+
+### File identity
+
+The Preview 1 record's `dev` names the filesystem that holds the inode, and `ino` the inode
+within it, so two names are the same file only when both match, as on Linux. Every device number
+is on major 0, as Linux numbers the filesystems it makes up itself:
+
+| `dev` | Filesystem                                                                                 |
+| ----- | ------------------------------------------------------------------------------------------ |
+| 0:1   | The files the runtime answers itself: the synthetic `/etc` files and `/dev/null` with no filesystem entry |
+| 0:2   | devfs, however often it is mounted, as Linux's devtmpfs is one filesystem                  |
+| 0:3 … | Each other filesystem instance in the order it is created: the root store, each tmpfs mount such as `/tmp` and `/run`, and procfs |
+
+Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
+differ in `dev`. A device has no inode of its own: its devfs node is the inode both a stat of the
+name and an fstat of an open descriptor report, so `fd_filestat_get` of `/dev/null`, `/dev/ptmx`,
+`/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of the name. Pipes and sockets report
+device 0, which no filesystem takes, so they never match a file. Linux instead gives them nonzero
+devices on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,
@@ -2172,8 +2267,9 @@ from the main thread and from a thread alike.
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
 stream or socket, reports zero words, and flags zero apart from a pipe's bit 3 and a character
-device's bit 4. The rights, lookup flags and errors are those of `fd_filestat_get` and
-`path_filestat_get`.
+device's bit 4. The null device without devfs also sets bit 0 (`FILESTAT_EXT_MODE`) with mode
+`0666`, as devfs's `/dev/null` does. The rights, lookup flags and errors are those of
+`fd_filestat_get` and `path_filestat_get`.
 
 Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gives it, so libc's
 `st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same
@@ -2220,16 +2316,18 @@ when no root preopen is open.
 
 ## Threaded program imports
 
-A program that imports `wasi.thread-spawn` runs on the supervised thread route. Its source may
-import only `wasi.thread-spawn(i32) -> i32` and these Preview 1 functions, with their Preview 1
-signatures: `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`,
-`random_get`, `sched_yield`, `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`,
-`fd_fdstat_get`, `fd_filestat_get`, `fd_close` and `proc_exit`.
+A program that imports `wasi.thread-spawn(i32) -> i32` and a shared `env.memory` runs as a
+threaded process. Each thread is an image of that process: it maps the same shared memory and
+links the same Preview 1, libc profile and `runtime_proc` imports as the main thread. A source
+that imports `wasi.thread-spawn` more than once or with another signature, declares its own
+memory, or exports `_start` or `wasi_thread_start(i32, i32)` with another signature fails with
+`ENOEXEC`.
 
-The [libc profile imports](#libc-profile-imports) and `runtime_proc.cwd` are not among them yet.
-Spawning a threaded program that imports any other function fails with `ENOEXEC`. The error names
-the import, and its cause is a `WebAssembly.CompileError` that carries the import's `module` and
-`field`. A wrong signature for an accepted import fails with `ENOEXEC` too.
+A spawned thread takes no catchable signal, so the process's signals reach its main thread. Its
+`signal_mask` always reports every catchable signal blocked, and unblocking one returns `-28`
+(`EINVAL`), as do its `claim_signal` and `sigsuspend`. Its raise of a catchable signal is
+discarded, except that `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process.
+A write to a pipe with no reader returns `EPIPE` without raising `SIGPIPE`.
 
 ## Canonical path query
 
@@ -2355,6 +2453,24 @@ and then the new one, both as type 2. A file watch follows its node wherever it 
 renames and unlinks, with a null name. An event identical to the newest unread one merges into it.
 More than 128 unread events on one watch become a single overflow record, which ends that watch.
 A registration that races its process's exit fails and leaves no subscription behind.
+
+## Positioned reads and writes
+
+`fd_pread` and `fd_pwrite` read and write at an offset without moving the descriptor's own. Their
+checks run in Linux `pread64(2)`'s and `pwrite64(2)`'s order:
+
+- A descriptor that is not open returns `EBADF` (`8`). A descriptor without `RIGHT_FD_READ` or
+  `RIGHT_FD_WRITE` together with `RIGHT_FD_SEEK` returns `ENOTCAPABLE` (`76`). This is a WASI
+  rights check with no Linux counterpart; a pipe never holds `RIGHT_FD_SEEK`.
+- A negative offset returns `EINVAL` (`28`). The offset is a `u64` passed as an `i64`, so one of
+  2^63 or more arrives negative and counts as negative.
+- Then the descriptor's kind: a directory returns `EISDIR` (`31`), a write to a synthetic `/etc`
+  file `EACCES` (`2`), and any other descriptor that is not a regular file `ESPIPE` (`70`). A
+  synthetic `/etc` file reads like a regular file.
+- Offsets above 2^53−1 (`Number.MAX_SAFE_INTEGER`), the largest file offset the runtime holds,
+  are past the end of any file. A read there returns 0 bytes, as Linux's read past `s_maxbytes`
+  does. A write returns `EFBIG` (`22`), as `fd_allocate` and `fd_filestat_set_size` do for a size
+  past the same bound.
 
 ## Advisory file locks
 
@@ -2534,10 +2650,18 @@ Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYP
 `SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`; on datagram sockets `SO_BROADCAST` `6`, which reads `0` and
 refuses `1` with `EOPNOTSUPP`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`, TCP only), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
-non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non-empty broken pipe
-or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
-`runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
-discarded on non-main threads and host diagnostic writes).
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. A send whose socket's
+sends are shut fails with `EPIPE` even when it is empty, as Linux checks that before the size;
+a connected socket's empty send returns 0. Broken socket writes and non-empty broken pipe writes
+through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and `runtime_net.send` without
+`MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are discarded on non-main threads
+and host diagnostic writes). An empty write on such a socket through `Wasi.fd_write`,
+`Wasi.sock_send` or `runtime_net.send` fails with `EPIPE` and raises `SIGPIPE` as well, as Linux's
+`write` on a socket reaches `sendmsg`; an empty pipe write returns 0, as `pipe_write` does for no
+bytes. `runtime_proc.write` returns 0 for any empty write before it looks at the descriptor, so it
+neither fails nor raises `SIGPIPE`. `Wasi.fd_write` cannot tell an empty `writev` from an empty
+`write`: Linux returns 0 for a `writev` whose vectors hold no bytes, while `fd_write` fails it with
+`EPIPE` and raises `SIGPIPE` on a socket whose sends are shut.
 
 ### Outbound egress
 

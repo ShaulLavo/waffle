@@ -1,5 +1,12 @@
-import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js"
-import { Errno, VfsErrnoError } from "./errno.js"
+import {
+  RetainedDirCursorTable,
+  bytesEqual,
+  compareBytes,
+  copyBytesFrom,
+  parseDecimalUint,
+} from "./bytes.js"
+import { allocateDeviceId } from "./device-ids.js"
+import { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js"
 import {
   type AppliedMutation,
   type CallerContext,
@@ -19,43 +26,62 @@ import {
   DriverKind,
 } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
+import {
+  isRunning,
+  renderComm,
+  renderStat,
+  renderStatm,
+  renderStatus,
+  type ProcfsProcessSnapshot,
+} from "./procfs-files.js"
+import {
+  INO_ROOT,
+  INO_SELF,
+  systemChild,
+  systemChildren,
+  systemEntry,
+  type ProcfsSystem,
+  type ProcfsTally,
+  type SystemEntry,
+} from "./procfs-system.js"
 
 const utf8Encoder = new TextEncoder()
 
 const NAME_SELF = utf8Encoder.encode("self")
 const NAME_CMDLINE = utf8Encoder.encode("cmdline")
+const NAME_COMM = utf8Encoder.encode("comm")
 const NAME_EXE = utf8Encoder.encode("exe")
 const NAME_FD = utf8Encoder.encode("fd")
+const NAME_STAT = utf8Encoder.encode("stat")
+const NAME_STATM = utf8Encoder.encode("statm")
 const NAME_STATUS = utf8Encoder.encode("status")
-
-export interface ProcfsProcessSnapshot {
-  readonly pid: number
-  readonly ppid: number
-  readonly uid: number
-  readonly gid: number
-  readonly alive: boolean
-  readonly generation: bigint
-  readonly comm: string
-  readonly cmdline: Uint8Array
-  readonly exePath: Uint8Array
-  readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
-}
 
 export interface ProcfsHooks {
   listPids(): readonly number[]
   /** The pid `/proc/self` names for `caller`'s context, or none when it runs for no process. */
   selfPid(caller: CallerContext): number | undefined
+  /** One consistent snapshot of `pid`, zombie included, or none once it is reaped. */
   getProcess(pid: number): ProcfsProcessSnapshot | undefined
+  /** The last pid issued among the processes the kernel has run; it never goes down. */
+  lastPid(): number
 }
 
-const INO_ROOT = 1n
-const INO_SELF = 2n
+const NS_PER_MS = 1_000_000n
 const MAX_PROC_PID = 0x7fff_ffff
 const MAX_PROC_FD = 0x0fff_ffff
 
-type ProcTag = "dir" | "exe" | "status" | "cmdline" | "fd_dir" | "fd_entry"
+type ProcTag =
+  | "dir"
+  | "exe"
+  | "status"
+  | "cmdline"
+  | "fd_dir"
+  | "fd_entry"
+  | "stat"
+  | "statm"
+  | "comm"
 
-const PROC_TAGS: readonly ProcTag[] = ["dir", "exe", "status", "cmdline", "fd_dir", "fd_entry"]
+/** Each tag's code in an inode's low four bits. */
 const PROC_TAG_CODE: Readonly<Record<ProcTag, bigint>> = {
   dir: 0n,
   exe: 1n,
@@ -63,45 +89,92 @@ const PROC_TAG_CODE: Readonly<Record<ProcTag, bigint>> = {
   cmdline: 3n,
   fd_dir: 4n,
   fd_entry: 5n,
+  stat: 6n,
+  statm: 7n,
+  comm: 8n,
+}
+/** The tags by code, so an inode decodes back to its tag. */
+const PROC_TAGS: readonly ProcTag[] = procTagsByCode()
+
+function procTagsByCode(): ProcTag[] {
+  const tags = Object.keys(PROC_TAG_CODE).filter(isProcTag)
+  tags.sort((a, b) => Number(PROC_TAG_CODE[a] - PROC_TAG_CODE[b]))
+  return tags
 }
 
+/**
+ * What a `/proc/<pid>` inode names. It binds to the pid, which names one process for its whole
+ * life because pids are never reused: an open file outlives exec, as on Linux, and fails once
+ * the process is reaped.
+ */
 interface ProcBinding {
   readonly pid: number
-  readonly generation: bigint
   readonly tag: ProcTag
   readonly fd: number
 }
 
-function requireProcGeneration(proc: ProcfsProcessSnapshot): bigint {
-  if (typeof proc.generation !== "bigint" || proc.generation <= 0n) {
-    throw new VfsErrnoError(
-      Errno.EINVAL,
-      "Procfs process snapshot requires positive bigint generation",
-    )
-  }
-  return proc.generation
-}
+/**
+ * The entries a zombie keeps, as Linux's do until the reap: its name, state and counters. Its
+ * image, descriptors and other directories are gone.
+ */
+const ZOMBIE_TAGS: ReadonlySet<ProcTag> = new Set(["dir", "status", "stat", "statm", "comm"])
+/** Linux's `seq_file` entries, whose `seq_lseek` refuses `SEEK_END`. */
+const SEQUENCE_TAGS: ReadonlySet<ProcTag> = new Set(["status", "stat", "statm", "comm"])
+/**
+ * The version an entry reports once its process is gone. Every shown process has a filesystem
+ * context, and no context key is 0 (`NO_CONTEXT`), so no live image shares it.
+ */
+const GONE_VERSION = 0n
+/** Linux's `GLOBAL_ROOT_UID`/`GLOBAL_ROOT_GID`: owns `/proc` and every entry whose task is gone. */
+const ROOT_ID = 0
+/** The version of every machine-wide entry, which names no process and so no image. */
+const SYSTEM_VERSION = 1n
 
-/** Bijective stateless packing of (generation, pid, fd, tag) into an InodeId (zero map growth). */
-function encodeProcIno(pid: number, generation: bigint, tag: ProcTag, fd: number): InodeId {
-  return (generation << 64n) | (BigInt(pid) << 32n) | (BigInt(fd) << 4n) | PROC_TAG_CODE[tag]
+/** What an entry is, by its tag: its kind, mode and link count, which outlive its process. */
+interface ProcEntryShape {
+  readonly kind: InodeRecord["kind"]
+  readonly mode: number
+  readonly nlink: bigint
+  readonly magicLink?: true
+}
+const ENTRY_SHAPES: Readonly<Record<ProcTag, ProcEntryShape>> = {
+  dir: { kind: "directory", mode: 0o555, nlink: 2n },
+  fd_dir: { kind: "directory", mode: 0o500, nlink: 2n },
+  exe: { kind: "symlink", mode: 0o777, nlink: 1n, magicLink: true },
+  // A generated file reports size 0, as on Linux; readers read it to end of file.
+  status: { kind: "file", mode: 0o444, nlink: 1n },
+  cmdline: { kind: "file", mode: 0o444, nlink: 1n },
+  stat: { kind: "file", mode: 0o444, nlink: 1n },
+  statm: { kind: "file", mode: 0o444, nlink: 1n },
+  // Linux lets the owner write `comm`; Waffle's `/proc` is read-only, so the write fails EROFS.
+  comm: { kind: "file", mode: 0o644, nlink: 1n },
+  fd_entry: { kind: "symlink", mode: 0o500, nlink: 1n, magicLink: true },
+}
+/** What a zombie's other files render once its image is gone. */
+const EMPTY = new Uint8Array(0)
+
+/** Bijective stateless packing of (pid, fd, tag) into an InodeId (zero map growth). */
+function encodeProcIno(pid: number, tag: ProcTag, fd: number): InodeId {
+  return (BigInt(pid) << 32n) | (BigInt(fd) << 4n) | PROC_TAG_CODE[tag]
 }
 
 function decodeProcIno(ino: InodeId): ProcBinding | undefined {
-  const generation = ino >> 64n
-  if (generation <= 0n) return undefined
+  if (ino >> 64n !== 0n) return undefined
   const pid = Number((ino >> 32n) & 0xffff_ffffn)
   if (pid <= 0 || pid > MAX_PROC_PID) return undefined
   const fd = Number((ino >> 4n) & 0x0fff_ffffn)
   if (fd > MAX_PROC_FD) return undefined
   const tag = PROC_TAGS[Number(ino & 0xfn)]
   if (!tag || (tag !== "fd_entry" && fd !== 0)) return undefined
-  return { pid, generation, tag, fd }
+  return { pid, tag, fd }
 }
 
 let nextProcfsId = 1
 
-/** Read-only virtual /proc filesystem with generation-bound process identity (Spec Section 4.3). */
+/**
+ * Read-only virtual /proc filesystem; each `/proc/<pid>` file binds to the pid's lifetime. The
+ * machine-wide files come from `procfs-system.ts`.
+ */
 export class ProcfsDriver implements FilesystemDriver {
   readonly kind = DriverKind.PROCFS
   readonly volumeId: VolumeId
@@ -109,16 +182,27 @@ export class ProcfsDriver implements FilesystemDriver {
   readonly rootInode: InodeId = INO_ROOT
   readonly readOnlyDriver = true
 
-  private readonly bootTimeNs = BigInt(Date.now()) * 1_000_000n
+  /** Every entry's timestamps: the kernel's boot, on the clock `/proc` counts time with. */
+  private readonly bootTimeNs: bigint
   private readonly dirCursors = new RetainedDirCursorTable()
+  private readonly system: ProcfsSystem
+  /** The highest last pid reported, so `loadavg` and `stat` never report a lower one. */
+  private lastPidReported = 0
 
   constructor(
     private readonly hooks: ProcfsHooks,
-    options: { readonly volumeId?: VolumeId; readonly devId?: bigint } = {},
+    options: {
+      readonly volumeId?: VolumeId
+      readonly devId?: bigint
+      /** What the machine-wide files report, on the clock process start times use. */
+      readonly system: ProcfsSystem
+    },
   ) {
     const seq = nextProcfsId++
+    this.system = options.system
+    this.bootTimeNs = BigInt(Math.floor(this.system.clock.bootEpochMs)) * NS_PER_MS
     this.volumeId = options.volumeId ?? `procfs-${seq}`
-    this.devId = options.devId ?? 0x3000n + BigInt(seq)
+    this.devId = options.devId ?? allocateDeviceId()
   }
 
   async lookup(
@@ -127,8 +211,10 @@ export class ProcfsDriver implements FilesystemDriver {
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
     if (directory === INO_ROOT) return this.lookupRoot(context, name)
+    const system = systemEntry(directory)
+    if (system) return this.lookupSystem(system, name)
     const binding = this.requireBinding(directory)
-    const proc = this.requireLiveProcess(binding.pid, binding.generation)
+    const proc = this.requireProcess(binding, Errno.ENOENT)
     if (binding.tag === "dir") return this.lookupPidDir(proc, name)
     if (binding.tag === "fd_dir") return this.lookupFdDir(proc, name)
     throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
@@ -136,24 +222,38 @@ export class ProcfsDriver implements FilesystemDriver {
 
   async getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord> {
     if (inode === INO_ROOT) {
-      return this.makeRecord(INO_ROOT, "directory", 0o555, 0, 0, 0n, 2n, 1n)
+      return this.makeRecord(INO_ROOT, "directory", 0o555, ROOT_ID, ROOT_ID, 0n, 2n, 1n)
     }
     if (inode === INO_SELF) {
-      const target = this.requireSelfTarget(context)
-      return this.makeRecord(INO_SELF, "symlink", 0o777, 0, 0, BigInt(target.byteLength), 1n, 1n)
+      return this.selfRecord(this.requireSelfTarget(context))
     }
+    const system = systemEntry(inode)
+    if (system) return this.systemRecord(system)
     const binding = this.requireBinding(inode)
-    const proc = this.requireLiveProcess(binding.pid, binding.generation)
+    // A zombie's open files keep their owner, as Linux's task does until it is reaped.
+    const proc = this.hooks.getProcess(binding.pid)
+    if (!proc) return this.goneEntry(inode, binding)
     return this.statProcEntry(proc, inode, binding)
+  }
+
+  /**
+   * An entry an open file still names after its process was reaped. As Linux's `pid_getattr`
+   * does once the task is gone, it keeps its kind and mode and reports root ownership and size 0.
+   * A path lookup no longer finds it.
+   */
+  private goneEntry(ino: InodeId, binding: ProcBinding): InodeRecord {
+    return this.shapedRecord(ino, ENTRY_SHAPES[binding.tag], ROOT_ID, ROOT_ID, 0n, GONE_VERSION)
   }
 
   async readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
     if (inode === INO_SELF) {
       return { target: this.requireSelfTarget(context), magicLink: false }
     }
+    if (systemEntry(inode)) throw new VfsErrnoError(Errno.EINVAL, "Not a symlink")
     const binding = this.requireBinding(inode)
-    const proc = this.requireLiveProcess(binding.pid, binding.generation)
+    const proc = this.requireProcess(binding, Errno.ENOENT)
     if (binding.tag === "exe") {
+      if (!proc.exePath) throw new VfsErrnoError(Errno.ENOENT, "Process image has no executable")
       return { target: new Uint8Array(proc.exePath), magicLink: true }
     }
     if (binding.tag === "fd_entry") {
@@ -175,14 +275,32 @@ export class ProcfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset")
+    return copyBytesFrom(await this.renderFile(_context, inode), offset, into)
+  }
+
+  /**
+   * `status`, `stat`, `statm` and `comm` are Linux `seq_file`s, whose `seq_lseek` refuses
+   * `SEEK_END`. `cmdline` and the directories use `generic_file_llseek`, which seeks from their
+   * size of 0. Each machine-wide entry says which it is.
+   */
+  isSequenceFile(inode: InodeId): boolean {
+    const system = systemEntry(inode)
+    if (system) return system.sequence
+    const tag = decodeProcIno(inode)?.tag
+    return tag !== undefined && SEQUENCE_TAGS.has(tag)
+  }
+
+  /** One whole render of a `/proc` file; an open file description keeps it (`seq_file`). */
+  async renderFile(_context: CallerContext, inode: InodeId): Promise<Uint8Array> {
+    const system = systemEntry(inode)
+    if (system) return this.renderSystemFile(system)
     const binding = this.requireBinding(inode)
-    const proc = this.requireLiveProcess(binding.pid, binding.generation)
-    const bytes = this.materializeFile(proc, binding.tag)
-    if (offset >= BigInt(bytes.byteLength) || into.byteLength === 0) return 0
-    const start = Number(offset)
-    const count = Math.min(into.byteLength, bytes.byteLength - start)
-    into.set(bytes.subarray(start, start + count), 0)
-    return count
+    // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
+    const proc = this.hooks.getProcess(binding.pid)
+    if (!proc) throw new VfsErrnoError(Errno.ESRCH, "Process does not exist")
+    // A file opened before the exit reads empty, as Linux's cmdline does once the image is gone.
+    if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return EMPTY
+    return this.materializeFile(proc, binding.tag)
   }
 
   async readDirectory(
@@ -196,33 +314,21 @@ export class ProcfsDriver implements FilesystemDriver {
         entries: this.snapshotRootEntries(),
       }))
     }
+    const system = systemEntry(inode)
+    if (system) {
+      if (system.kind !== NodeKinds.DIRECTORY) {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
+      }
+      return this.dirCursors.readPage(inode, cursor, limit, () => ({
+        entries: systemChildren(inode).map(systemDirectoryEntry),
+      }))
+    }
     const binding = this.requireBinding(inode)
-    const proc = this.requireLiveProcess(binding.pid, binding.generation)
-    const gen = requireProcGeneration(proc)
+    // Linux's proc_pident_readdir fails ENOENT once the task is gone; only reads give ESRCH.
+    const proc = this.requireProcess(binding, Errno.ENOENT)
     if (binding.tag === "dir") {
       return this.dirCursors.readPage(inode, cursor, limit, () => ({
-        entries: [
-          {
-            name: new Uint8Array(NAME_CMDLINE),
-            ino: this.internIno(proc.pid, gen, "cmdline", 0),
-            kind: NodeKinds.FILE,
-          },
-          {
-            name: new Uint8Array(NAME_EXE),
-            ino: this.internIno(proc.pid, gen, "exe", 0),
-            kind: NodeKinds.SYMLINK,
-          },
-          {
-            name: new Uint8Array(NAME_FD),
-            ino: this.internIno(proc.pid, gen, "fd_dir", 0),
-            kind: NodeKinds.DIRECTORY,
-          },
-          {
-            name: new Uint8Array(NAME_STATUS),
-            ino: this.internIno(proc.pid, gen, "status", 0),
-            kind: NodeKinds.FILE,
-          },
-        ],
+        entries: this.snapshotPidEntries(proc),
       }))
     }
     if (binding.tag === "fd_dir") {
@@ -255,16 +361,17 @@ export class ProcfsDriver implements FilesystemDriver {
 
   async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
     if (inode === INO_ROOT) return undefined
+    const system = systemEntry(inode)
+    if (system?.kind === NodeKinds.DIRECTORY) {
+      return { parent: system.parent, name: new Uint8Array(system.name) }
+    }
     const binding = decodeProcIno(inode)
     if (!binding) return undefined
     if (binding.tag === "dir") {
       return { parent: INO_ROOT, name: utf8Encoder.encode(String(binding.pid)) }
     }
     if (binding.tag === "fd_dir") {
-      return {
-        parent: encodeProcIno(binding.pid, binding.generation, "dir", 0),
-        name: new Uint8Array(NAME_FD),
-      }
+      return { parent: encodeProcIno(binding.pid, "dir", 0), name: new Uint8Array(NAME_FD) }
     }
     return undefined
   }
@@ -280,10 +387,6 @@ export class ProcfsDriver implements FilesystemDriver {
     this.dirCursors.clear()
   }
 
-  private internIno(pid: number, generation: bigint, tag: ProcTag, fd: number): InodeId {
-    return encodeProcIno(pid, generation, tag, fd)
-  }
-
   /** `/proc/self`'s target for `context`; a caller that runs for no process has none. */
   private requireSelfTarget(context: CallerContext): Uint8Array {
     const self = this.hooks.selfPid(context)
@@ -297,63 +400,98 @@ export class ProcfsDriver implements FilesystemDriver {
     return binding
   }
 
+  /** The process `binding` names, failing with `gone` once it is reaped. */
+  private requireProcess(binding: ProcBinding, gone: ErrnoCode): ProcfsProcessSnapshot {
+    const proc = this.hooks.getProcess(binding.pid)
+    if (!proc) throw new VfsErrnoError(gone, "Process does not exist")
+    if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) {
+      throw new VfsErrnoError(Errno.ENOENT, "An exited process keeps only its status")
+    }
+    return proc
+  }
+
   private lookupRoot(context: CallerContext, name: Uint8Array): LookupResult | undefined {
     if (bytesEqual(name, NAME_SELF)) {
       const self = this.hooks.selfPid(context)
       if (self === undefined) return undefined
       const target = utf8Encoder.encode(String(self))
-      return {
-        inode: this.makeRecord(INO_SELF, "symlink", 0o777, 0, 0, BigInt(target.byteLength), 1n, 1n),
-        entryVersion: `proc:self:${self}`,
-      }
+      return { inode: this.selfRecord(target), entryVersion: `proc:self:${self}` }
     }
+    const system = systemChild(INO_ROOT, name)
+    if (system)
+      return { inode: this.systemRecord(system), entryVersion: systemEntryVersion(system) }
     const pid = parseDecimalUint(name, 10)
     if (pid === undefined || pid <= 0 || pid > MAX_PROC_PID) return undefined
     const proc = this.hooks.getProcess(pid)
-    if (!proc || !proc.alive) return undefined
-    const gen = requireProcGeneration(proc)
-    const ino = this.internIno(pid, gen, "dir", 0)
+    if (!proc) return undefined
+    const ino = encodeProcIno(pid, "dir", 0)
     return {
-      inode: this.makeRecord(ino, "directory", 0o555, proc.uid, proc.gid, 0n, 2n, gen),
-      entryVersion: `proc:pid:${pid}:${gen.toString(16)}`,
+      inode: this.statProcEntry(proc, ino, { pid, tag: "dir", fd: 0 }),
+      entryVersion: `proc:pid:${pid}`,
     }
   }
 
+  private lookupSystem(directory: SystemEntry, name: Uint8Array): LookupResult | undefined {
+    if (directory.kind !== NodeKinds.DIRECTORY) {
+      throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
+    }
+    const entry = systemChild(directory.ino, name)
+    if (!entry) return undefined
+    return { inode: this.systemRecord(entry), entryVersion: systemEntryVersion(entry) }
+  }
+
+  /**
+   * A machine-wide entry: owned by root, size 0 like every generated file, and one link. The only
+   * machine-wide directories are sysctl's, which Linux's `proc_sys_make_inode` leaves at one link.
+   */
+  private systemRecord(entry: SystemEntry): InodeRecord {
+    const { ino, kind, mode } = entry
+    return this.makeRecord(ino, kind, mode, ROOT_ID, ROOT_ID, 0n, 1n, SYSTEM_VERSION)
+  }
+
+  private renderSystemFile(entry: SystemEntry): Uint8Array {
+    if (!entry.render) throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
+    return utf8Encoder.encode(entry.render(this.system, () => this.tally()))
+  }
+
+  /** The listed processes as the machine-wide files count them; read only by those that need it. */
+  private tally(): ProcfsTally {
+    const pids = this.hooks.listPids()
+    const running = pids.filter((pid) => {
+      const proc = this.hooks.getProcess(pid)
+      return proc !== undefined && isRunning(proc)
+    })
+    // A listed process whose context the kernel has not seen yet still counts as issued.
+    const lastPid = pids.reduce((last, pid) => Math.max(last, pid), this.hooks.lastPid())
+    this.lastPidReported = Math.max(this.lastPidReported, lastPid)
+    return { processes: pids.length, running: running.length, lastPid: this.lastPidReported }
+  }
+
+  /** `/proc/self`: a plain symlink to the caller's pid, owned by root. */
+  private selfRecord(target: Uint8Array): InodeRecord {
+    const size = BigInt(target.byteLength)
+    return this.makeRecord(INO_SELF, "symlink", 0o777, ROOT_ID, ROOT_ID, size, 1n, 1n)
+  }
+
   private lookupPidDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
-    const gen = requireProcGeneration(proc)
-    let tag: ProcTag | undefined
-    if (bytesEqual(name, NAME_EXE)) tag = "exe"
-    else if (bytesEqual(name, NAME_STATUS)) tag = "status"
-    else if (bytesEqual(name, NAME_CMDLINE)) tag = "cmdline"
-    else if (bytesEqual(name, NAME_FD)) tag = "fd_dir"
+    const tag = pidEntryTag(proc, name)
     if (!tag) return undefined
-    const ino = this.internIno(proc.pid, gen, tag, 0)
+    const binding: ProcBinding = { pid: proc.pid, tag, fd: 0 }
+    const ino = encodeProcIno(proc.pid, tag, 0)
     return {
-      inode: this.statProcEntry(proc, ino, { pid: proc.pid, generation: gen, tag, fd: 0 }),
-      entryVersion: `proc:${proc.pid}:${gen.toString(16)}:${tag}`,
+      inode: this.statProcEntry(proc, ino, binding),
+      entryVersion: `proc:${proc.pid}:${tag}`,
     }
   }
 
   private lookupFdDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
     const fdNum = parseDecimalUint(name, 10)
     if (fdNum === undefined || fdNum > MAX_PROC_FD) return undefined
-    const entry = proc.fds.find((item) => item.fd === fdNum)
-    if (!entry) return undefined
-    const gen = requireProcGeneration(proc)
-    const ino = this.internIno(proc.pid, gen, "fd_entry", fdNum)
+    if (!proc.fds.some((item) => item.fd === fdNum)) return undefined
+    const ino = encodeProcIno(proc.pid, "fd_entry", fdNum)
     return {
-      inode: this.makeRecord(
-        ino,
-        "symlink",
-        0o500,
-        proc.uid,
-        proc.gid,
-        BigInt(entry.label.byteLength),
-        1n,
-        gen,
-        true,
-      ),
-      entryVersion: `proc:${proc.pid}:${gen.toString(16)}:fd:${fdNum}`,
+      inode: this.statProcEntry(proc, ino, { pid: proc.pid, tag: "fd_entry", fd: fdNum }),
+      entryVersion: `proc:${proc.pid}:fd:${fdNum}`,
     }
   }
 
@@ -362,105 +500,76 @@ export class ProcfsDriver implements FilesystemDriver {
     ino: InodeId,
     binding: ProcBinding,
   ): InodeRecord {
-    const gen = binding.generation
-    if (binding.tag === "dir") {
-      return this.makeRecord(ino, "directory", 0o555, proc.uid, proc.gid, 0n, 2n, gen)
-    }
-    if (binding.tag === "fd_dir") {
-      return this.makeRecord(ino, "directory", 0o500, proc.uid, proc.gid, 0n, 2n, gen)
-    }
-    if (binding.tag === "exe") {
-      return this.makeRecord(
-        ino,
-        "symlink",
-        0o777,
-        proc.uid,
-        proc.gid,
-        BigInt(proc.exePath.byteLength),
-        1n,
-        gen,
-        true,
-      )
-    }
-    if (binding.tag === "status" || binding.tag === "cmdline") {
-      const bytes = this.materializeFile(proc, binding.tag)
-      return this.makeRecord(
-        ino,
-        "file",
-        0o444,
-        proc.uid,
-        proc.gid,
-        BigInt(bytes.byteLength),
-        1n,
-        gen,
-      )
-    }
+    const size = this.entrySize(proc, binding)
+    return this.shapedRecord(ino, ENTRY_SHAPES[binding.tag], proc.uid, proc.gid, size, proc.image)
+  }
+
+  /**
+   * A live entry's size: a link's target length, and 0 for directories and generated files. An
+   * open descriptor link whose descriptor has closed, as all of a zombie's have, still stats with
+   * size 0, as Linux's `fd/N` inode answers `stat` for as long as it is held.
+   */
+  private entrySize(proc: ProcfsProcessSnapshot, binding: ProcBinding): bigint {
+    if (binding.tag === "exe") return BigInt(proc.exePath?.byteLength ?? 0)
+    if (binding.tag !== "fd_entry") return 0n
     const entry = proc.fds.find((item) => item.fd === binding.fd)
-    if (!entry) throw new VfsErrnoError(Errno.ENOENT, "Descriptor does not exist")
-    return this.makeRecord(
-      ino,
-      "symlink",
-      0o500,
-      proc.uid,
-      proc.gid,
-      BigInt(entry.label.byteLength),
-      1n,
-      gen,
-      true,
-    )
+    return BigInt(entry?.label.byteLength ?? 0)
+  }
+
+  private shapedRecord(
+    ino: InodeId,
+    shape: ProcEntryShape,
+    uid: number,
+    gid: number,
+    size: bigint,
+    version: bigint,
+  ): InodeRecord {
+    const { kind, mode, nlink, magicLink } = shape
+    return this.makeRecord(ino, kind, mode, uid, gid, size, nlink, version, magicLink)
   }
 
   private snapshotRootEntries(): readonly DirectoryEntry[] {
-    const items: DirectoryEntry[] = [
-      { name: new Uint8Array(NAME_SELF), ino: INO_SELF, kind: "symlink" },
-    ]
+    const self: DirectoryEntry = { name: new Uint8Array(NAME_SELF), ino: INO_SELF, kind: "symlink" }
+    const items = [self].concat(systemChildren(INO_ROOT).map(systemDirectoryEntry))
     for (const pid of this.hooks.listPids()) {
       if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_PROC_PID) continue
-      const proc = this.hooks.getProcess(pid)
-      if (!proc || !proc.alive) continue
       items.push({
         name: utf8Encoder.encode(String(pid)),
-        ino: this.internIno(pid, requireProcGeneration(proc), "dir", 0),
+        ino: encodeProcIno(pid, "dir", 0),
         kind: NodeKinds.DIRECTORY,
       })
     }
-    return items.sort((a, b) => compareBytes(a.name, b.name))
+    items.sort((a, b) => compareBytes(a.name, b.name))
+    return items
+  }
+
+  private snapshotPidEntries(proc: ProcfsProcessSnapshot): readonly DirectoryEntry[] {
+    const entries = PID_ENTRIES.filter((entry) => pidEntryTag(proc, entry.name) === entry.tag)
+    return entries.map((entry) => ({
+      name: new Uint8Array(entry.name),
+      ino: encodeProcIno(proc.pid, entry.tag, 0),
+      kind: entry.kind,
+    }))
   }
 
   private snapshotFdEntries(proc: ProcfsProcessSnapshot): readonly DirectoryEntry[] {
-    const gen = requireProcGeneration(proc)
     const items: DirectoryEntry[] = []
     for (const entry of proc.fds) {
       if (!Number.isInteger(entry.fd) || entry.fd < 0 || entry.fd > MAX_PROC_FD) continue
       items.push({
         name: utf8Encoder.encode(String(entry.fd)),
-        ino: this.internIno(proc.pid, gen, "fd_entry", entry.fd),
+        ino: encodeProcIno(proc.pid, "fd_entry", entry.fd),
         kind: NodeKinds.SYMLINK,
       })
     }
-    return items.sort((a, b) => compareBytes(a.name, b.name))
+    items.sort((a, b) => compareBytes(a.name, b.name))
+    return items
   }
 
   private materializeFile(proc: ProcfsProcessSnapshot, tag: ProcTag): Uint8Array {
-    if (tag === "cmdline") return proc.cmdline
-    if (tag === "status") {
-      const text =
-        `Name:\t${proc.comm}\n` +
-        `Pid:\t${proc.pid}\n` +
-        `PPid:\t${proc.ppid}\n` +
-        `Uid:\t${proc.uid}\n` +
-        `Gid:\t${proc.gid}\n`
-      return utf8Encoder.encode(text)
-    }
-    throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
-  }
-
-  private requireLiveProcess(pid: number, generation: bigint): ProcfsProcessSnapshot {
-    const proc = this.hooks.getProcess(pid)
-    if (!proc || !proc.alive || requireProcGeneration(proc) !== generation) {
-      throw new VfsErrnoError(Errno.ENOENT, "Process does not exist")
-    }
-    return proc
+    const render = FILE_RENDERS[tag]
+    if (!render) throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
+    return render(proc)
   }
 
   private makeRecord(
@@ -471,7 +580,7 @@ export class ProcfsDriver implements FilesystemDriver {
     gid: number,
     size: bigint,
     nlink: bigint,
-    generation: bigint,
+    version: bigint,
     magicLink?: boolean,
   ): InodeRecord {
     return {
@@ -487,13 +596,62 @@ export class ProcfsDriver implements FilesystemDriver {
       atimeNs: this.bootTimeNs,
       mtimeNs: this.bootTimeNs,
       ctimeNs: this.bootTimeNs,
-      fileIdentity: `${this.volumeId}:${ino.toString(16)}:${generation.toString(16)}`,
-      contentVersion: `proc:c:${generation.toString(16)}`,
-      metadataVersion: `proc:m:${generation.toString(16)}`,
+      fileIdentity: `${this.volumeId}:${ino.toString(16)}`,
+      contentVersion: `proc:c:${version.toString(16)}`,
+      metadataVersion: `proc:m:${version.toString(16)}`,
       dirRevision: 1n,
       inodeSealed: true,
       treeSealed: true,
       ...(magicLink ? { magicLink: true } : {}),
     }
   }
+}
+
+/** The entries of `/proc/<pid>`, in name order. */
+const PID_ENTRIES: readonly {
+  readonly name: Uint8Array
+  readonly tag: ProcTag
+  readonly kind: DirectoryEntry["kind"]
+}[] = [
+  { name: NAME_CMDLINE, tag: "cmdline", kind: NodeKinds.FILE },
+  { name: NAME_COMM, tag: "comm", kind: NodeKinds.FILE },
+  { name: NAME_EXE, tag: "exe", kind: NodeKinds.SYMLINK },
+  { name: NAME_FD, tag: "fd_dir", kind: NodeKinds.DIRECTORY },
+  { name: NAME_STAT, tag: "stat", kind: NodeKinds.FILE },
+  { name: NAME_STATM, tag: "statm", kind: NodeKinds.FILE },
+  { name: NAME_STATUS, tag: "status", kind: NodeKinds.FILE },
+]
+
+/** How each generated file renders; links and directories have no render. */
+const FILE_RENDERS: Readonly<
+  Partial<Record<ProcTag, (proc: ProcfsProcessSnapshot) => Uint8Array>>
+> = {
+  cmdline: (proc) => proc.cmdline,
+  status: renderStatus,
+  stat: renderStat,
+  statm: renderStatm,
+  comm: renderComm,
+}
+
+/** The `/proc/<pid>` entry `name` names for `proc`, if it has that entry now. */
+function pidEntryTag(proc: ProcfsProcessSnapshot, name: Uint8Array): ProcTag | undefined {
+  const entry = PID_ENTRIES.find((candidate) => bytesEqual(candidate.name, name))
+  if (!entry) return undefined
+  if (proc.zombie && !ZOMBIE_TAGS.has(entry.tag)) return undefined
+  // A program that has not resolved, or runs from no file, has no `exe` to name.
+  if (entry.tag === "exe" && proc.exePath === undefined) return undefined
+  return entry.tag
+}
+
+/** The lookup cache's version of a machine-wide entry, which never changes. */
+function systemEntryVersion(entry: SystemEntry): string {
+  return `proc:sys:${entry.ino}`
+}
+
+function systemDirectoryEntry(entry: SystemEntry): DirectoryEntry {
+  return { name: new Uint8Array(entry.name), ino: entry.ino, kind: entry.kind }
+}
+
+function isProcTag(name: string): name is ProcTag {
+  return Object.hasOwn(PROC_TAG_CODE, name)
 }

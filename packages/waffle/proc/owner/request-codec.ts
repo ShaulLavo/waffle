@@ -38,6 +38,12 @@ import {
   TimerOwnerRequestKind,
   type DecodedTimerOwnerRequest,
 } from "./timer-codec.ts"
+import {
+  decodeThreadOwnerRequestFrame,
+  isThreadOwnerRequestKind,
+  ThreadOwnerRequestKind,
+  type DecodedThreadOwnerRequest,
+} from "./thread-codec.ts"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-files.js"
@@ -137,6 +143,7 @@ export const OwnerRequestKind = objectFreeze({
   TIMER_GETOVERRUN: TimerOwnerRequestKind.TIMER_GETOVERRUN,
   TIMER_DELETE: TimerOwnerRequestKind.TIMER_DELETE,
   CLAIM_TIMER_SIGNAL: TimerOwnerRequestKind.CLAIM_TIMER_SIGNAL,
+  THREAD_SPAWN: ThreadOwnerRequestKind.THREAD_SPAWN,
 } as const)
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -252,6 +259,7 @@ export type DecodedOwnerRequest =
   | { readonly kind: typeof OwnerRequestKind.START_STATUS; readonly pid: number }
   | { readonly kind: typeof OwnerRequestKind.RELEASE_START_STATUS; readonly pid: number }
   | DecodedTimerOwnerRequest
+  | DecodedThreadOwnerRequest
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn
@@ -338,6 +346,7 @@ const RESOURCE_PLAIN = 5
 const RESOURCE_PLAIN_ATTACHED = 6
 const RESOURCE_SOCKET = 7
 const RESOURCE_UNTRANSFERABLE = 8
+const RESOURCE_ENDPOINT = 9
 
 const VALUE_UNDEFINED = 0
 const VALUE_NULL = 1
@@ -461,8 +470,8 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writeIndex(writer, resource.kernelFd)
     return writeOptionalIncarnation(writer, resource.slotIncarnation)
   }
-  if (resource.kind === NodeKinds.SOCKET) {
-    writer.u8(RESOURCE_SOCKET)
+  if (resource.kind === NodeKinds.SOCKET || resource.kind === ResourceKind.ENDPOINT) {
+    writer.u8(resource.kind === NodeKinds.SOCKET ? RESOURCE_SOCKET : RESOURCE_ENDPOINT)
     writeIndex(writer, resource.kernelFd)
     return writeOptionalIncarnation(writer, resource.slotIncarnation)
   }
@@ -518,11 +527,11 @@ function readResource(reader: Reader): WireResource {
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
     }
   }
-  if (kind === RESOURCE_SOCKET) {
+  if (kind === RESOURCE_SOCKET || kind === RESOURCE_ENDPOINT) {
     const kernelFd = readIndex(reader)
     const slotIncarnation = reader.u32()
     return {
-      kind: NodeKinds.SOCKET,
+      kind: kind === RESOURCE_SOCKET ? NodeKinds.SOCKET : ResourceKind.ENDPOINT,
       kernelFd,
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
     }
@@ -1301,6 +1310,7 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       if (isTimerOwnerRequestKind(kind)) {
         return decodeTimerOwnerRequestFrame(kind, bytes, frameLength)
       }
+      if (isThreadOwnerRequestKind(kind)) return decodeThreadOwnerRequestFrame(bytes, frameLength)
       throw malformed()
   }
 }

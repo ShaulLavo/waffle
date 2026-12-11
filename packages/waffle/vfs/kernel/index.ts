@@ -1,6 +1,5 @@
 export {
   CanonicalOfd,
-  FD_FLAG_CLOEXEC,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
@@ -22,7 +21,8 @@ export {
   type ProcessFdEntry,
 } from "./ofd.js"
 export { FsContextTable, type EnterForkChildResult } from "./process-table.js"
-export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js"
+export { PollEvent } from "../../core/wasi/poll-event.js"
+export { pollDescriptors, type PollTarget } from "./readiness.js"
 export {
   PinWordRegistry,
   SLOT_BYTES,

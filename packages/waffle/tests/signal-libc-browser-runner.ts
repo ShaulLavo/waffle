@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { join } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 import { runtimeSignalCases } from "./signal-libc-runtime.js"
 
@@ -18,8 +18,7 @@ const guests = new Map(
 
 await runIsolatedPages({
   label: "signal-libc-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"),
-  scratchPrefix: "wsignal-libc-",
+  scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
   port: 0,
   sources: {
     "/signal-page.js": "signal-libc-runtime.ts",

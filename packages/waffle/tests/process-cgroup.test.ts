@@ -5,7 +5,6 @@ import { createRing } from "../browser/net/ring.js"
 import { DescriptorTable } from "../core/descriptors.js"
 import { ProcessABI } from "../proc/abi.js"
 import { ExecutableRegistry } from "../proc/registry.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 import { ProcessErrno, type ProcessContext, type SpawnRequest } from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
 import {
@@ -21,7 +20,7 @@ import { encodeOwnerRequest } from "../proc/owner/request-codec.js"
 import { publishRaw } from "./owner-page-helpers.js"
 import { SignalClaim } from "../proc/signals.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { settledOwner } from "./support/spawn.ts"
+import { ownedSupervisor, threadedOwnedSupervisor } from "./support/owned-supervisor.js"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -45,42 +44,33 @@ function fixture() {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "fixture" })
   const launched = new Map<number, ProcessContext>()
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch: (context) => {
       launched.set(context.pid, context)
       return { terminate() {} }
     },
   })
-  cleanups.push(() => supervisor.dispose())
-  const root = supervisor.createRoot()
-  function reserve(parent: number, job: number, cgroup?: unknown) {
-    const spec = {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job,
-      fds: [],
-      cgroup,
-    }
-    return supervisor.reserveSpawn(parent, spec as SpawnRequest)
-  }
+  cleanups.push(() => owned.dispose())
+  const { supervisor, root } = owned
+  const spec = (job: number, cgroup?: unknown) =>
+    ({ executable: "fixture", argv: [], env: {}, cwd: "/", job, fds: [], cgroup }) as SpawnRequest
+  /** The owner's answer to `parent`'s spawn: a refusal rejects with its errno. */
+  const publish = (parent: number, job: number, cgroup?: unknown) =>
+    owned.publish(spec(job, cgroup), parent)
   async function spawn(parent: number, job: number, cgroup?: string) {
-    const pid = reserve(parent, job, cgroup)
+    const pid = await owned.spawn(spec(job, cgroup), parent)
     await supervisor.start(pid)
     return pid
   }
-  return { supervisor, root, launched, reserve, spawn }
+  return { supervisor, root, launched, publish, spawn }
 }
-function expectErrno(run: () => unknown, errno: number) {
-  try {
-    run()
-  } catch (error) {
-    expect((error as { errno?: unknown }).errno).toBe(errno)
-    return
-  }
-  throw new Error("expected a process error")
+async function expectRefusal(pending: Promise<unknown>, errno: number) {
+  const error = await pending.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  )
+  expect((error as { errno?: unknown } | undefined)?.errno).toBe(errno)
 }
 
 test("every descendant inherits the cgroup across jobs, and members cannot leave it", async () => {
@@ -98,13 +88,13 @@ test("every descendant inherits the cgroup across jobs, and members cannot leave
   const jobs = [leader, background, subshell].map((pid) => f.launched.get(pid)!.job)
   expect(new Set(jobs).size).toBe(3)
   expect(f.launched.get(grandchild)!.job).toBe(jobs[0]!)
-  expectErrno(() => f.reserve(grandchild, 0, "elsewhere"), ProcessErrno.PERM)
-  expectErrno(() => f.reserve(leader, -1, "submission-2"), ProcessErrno.PERM)
+  await expectRefusal(f.publish(grandchild, 0, "elsewhere"), ProcessErrno.PERM)
+  await expectRefusal(f.publish(leader, -1, "submission-2"), ProcessErrno.PERM)
   const unrelated = await f.spawn(f.root, -1)
   expect(f.supervisor.get(f.root)!.cgroup).toBeUndefined()
   expect(f.launched.get(unrelated)!.cgroup).toBeUndefined()
   for (const invalid of ["", "x".repeat(257), 7])
-    expectErrno(() => f.reserve(f.root, 0, invalid), ProcessErrno.INVAL)
+    await expectRefusal(f.publish(f.root, 0, invalid), ProcessErrno.INVAL)
 })
 
 test("Preview 1 listeners opened by a labelled grandchild report its cgroup; an unrelated one does not", async () => {
@@ -151,26 +141,34 @@ test("Preview 1 listeners opened by a labelled grandchild report its cgroup; an 
   ).toThrow(/cgroup/)
 })
 
-test("guest exec cannot select a cgroup and guest spawn validates it", () => {
-  const f = fixture()
+test("guest exec cannot select a cgroup and guest spawn validates it", async () => {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module, adapter: "fixture" })
+  const f = await threadedOwnedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  cleanups.push(() => f.dispose())
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
   const fs = new TestVfs()
   cleanups.push(() => fs.close())
   const abi = new ProcessABI({
-    processIdentity: f.supervisor.get(f.root)!.processIdentity,
+    processIdentity: f.client.processIdentity,
     memory,
     fs,
-    descriptors: f.supervisor.get(f.root)!.image.descriptors,
-    service: f.supervisor,
-    requestSpawn: settledOwner(f.supervisor).requestSpawn,
-    wake: new Int32Array(new SharedArrayBuffer(4)),
+    descriptors: f.descriptors,
+    service: f.client,
+    wake: f.client.wake,
     pid: f.root,
-    signals: f.supervisor.get(f.root)!,
+    signals: f.client.signals,
   })
   const write = (value: object) => {
     const bytes = new TextEncoder().encode(JSON.stringify(value))
     new Uint8Array(memory.buffer).set(bytes, 0)
     return bytes.length
+  }
+  /** The guest's blocking spawn, then the page's admission of the child it committed. */
+  const admitted = async (pid: number) => {
+    expect(pid).toBeGreaterThan(0)
+    await f.owner.admitted(pid)
+    return f.supervisor.get(pid)!
   }
   const base = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] }
   expect(abi.imports.exec!(0, write({ ...base, cgroup: "escape" }))).toBe(-ProcessErrno.INVAL)
@@ -183,19 +181,21 @@ test("guest exec cannot select a cgroup and guest spawn validates it", () => {
       return "inherited"
     },
   })
+  let plain: number
   try {
     expect(abi.imports.exec!(0, write(base))).not.toBe(-ProcessErrno.INVAL)
-    const plain = abi.imports.spawn!(0, write({ ...base, job: 0 }))
-    expect(plain).toBeGreaterThan(0)
-    expect(Object.hasOwn(f.supervisor.get(plain)!, "cgroup")).toBe(true)
+    plain = abi.imports.spawn!(0, write({ ...base, job: 0 }))
     expect(inherited).toBe(0)
-    expect(f.supervisor.get(plain)!.cgroup).toBeUndefined()
   } finally {
     Reflect.deleteProperty(Object.prototype, "cgroup")
   }
-  const pid = abi.imports.spawn!(0, write({ ...base, job: 0, cgroup: "guest" }))
-  expect(pid).toBeGreaterThan(0)
-  expect(f.supervisor.get(pid)!.cgroup).toBe("guest")
+  const record = await admitted(plain)
+  expect(Object.hasOwn(record, "cgroup")).toBe(true)
+  expect(record.cgroup).toBeUndefined()
+  const labelled = await admitted(
+    abi.imports.spawn!(0, write({ ...base, job: 0, cgroup: "guest" })),
+  )
+  expect(labelled.cgroup).toBe("guest")
 })
 
 test("worker-spawned descendants carry the cgroup through transport, broker admission and exec", async () => {

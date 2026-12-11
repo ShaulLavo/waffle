@@ -17,7 +17,7 @@ import {
 import { wasiErrnoName } from "../core/control/errno-names.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
-import { FILESTAT_BYTES } from "../core/wasi/filestat.js"
+import { Filestat } from "../core/wasi/filestat.js"
 import { Wasi } from "../core/wasi.js"
 import {
   LOOKUP_SYMLINK_FOLLOW,
@@ -36,8 +36,9 @@ import { TestVfs } from "./vfs-test-fs.js"
 
 // Preview 1 calls on FIFOs and on names a create call makes. A call that creates its final
 // component reports an existing entry as EEXIST even behind a trailing slash, while a plain lookup
-// of the same name keeps ENOTDIR, and an O_CREAT open of it is EISDIR. Every open of a FIFO fails ENOTSUP after the errors Linux reports
-// first, and truncating one fails EINVAL without opening it. Expected values come from Linux 7.2.
+// of the same name keeps ENOTDIR, and an O_CREAT open of it is EISDIR. Without a page that makes
+// FIFO pipes, every open of a FIFO fails ENOTSUP after the errors Linux reports first, and
+// truncating one fails EINVAL without opening it. Expected values come from Linux 7.2.
 const ROOT = 3
 const PATH = 128
 const OTHER = 512
@@ -119,7 +120,8 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
     /** The descriptor the last successful open wrote. */
     opened: () => new DataView(memory.buffer).getUint32(OUT, true),
     mkdir: (name: string) => call("path_create_directory", ROOT, PATH, put(name)),
-    mkfifo: (name: string) => guestFunction(extension, "path_mkfifo")(ROOT, PATH, put(name), 0o644),
+    mkfifo: (name: string, mode = 0o644) =>
+      guestFunction(extension, "path_mkfifo")(ROOT, PATH, put(name), mode),
     symlink: (name: string) =>
       call("path_symlink", OTHER, put("target", OTHER), ROOT, PATH, put(name)),
     link: (name: string, source = "file") =>
@@ -130,7 +132,7 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
       call("path_filestat_get", ROOT, lookup, PATH, put(name), OUT),
     fdStat: (fd: number) => call("fd_filestat_get", fd, OUT),
     /** The Preview 1 filestat the last successful stat wrote. */
-    statRecord: () => Array.from(new Uint8Array(memory.buffer, OUT, FILESTAT_BYTES)),
+    statRecord: () => Array.from(new Uint8Array(memory.buffer, OUT, Filestat.Bytes)),
     truncate: (name: string, size: bigint) =>
       guestFunction(extension, "path_truncate")(ROOT, PATH, put(name), size),
     openMode: (name: string, oflags: number, lookup = FOLLOW) =>
@@ -248,7 +250,7 @@ test("link looks its source up before the new name", () => {
   expect(g.stat("new")).toBe(ENOENT)
 })
 
-test("every open of a FIFO fails without changing it", () => {
+test("without a page that makes pipes, every open of a FIFO fails without changing it", () => {
   const g = guest()
   expect(g.mkfifo("fifo")).toBe(SUCCESS)
   const opens: [string, number, bigint, number][] = [
@@ -266,6 +268,22 @@ test("every open of a FIFO fails without changing it", () => {
   const fifo = g.fs.resolve(g.fs.preopen("/"), "fifo", true, true)
   if (typeof fifo === "number" || fifo.node === undefined) throw new Error("missing FIFO")
   expect(g.fs.stat(fifo.node)).toMatchObject({ kind: NodeKinds.FIFO, size: 0 })
+})
+
+test("the kernel decides a FIFO open's access, with a read-only mount refusing no FIFO", () => {
+  const g = guest({ readOnlyBindAt: "/ro" })
+  expect(g.mkfifo("locked", 0o444)).toBe(SUCCESS)
+  expect(g.mkfifo("open")).toBe(SUCCESS)
+  // As Linux's build_open_flags, O_TRUNC asks for write permission, which the owner lacks here.
+  expect(g.open("locked", O_TRUNC, RIGHT_FD_READ)).toBe(EACCES)
+  expect(g.openMode("locked", O_WRITE)).toBe(EACCES)
+  // An open the kernel allows reaches its FIFO open, which has no page to make the pipe here.
+  expect(g.open("locked", 0, RIGHT_FD_READ)).toBe(ENOTSUP)
+  // As Linux's sb_permission, a read-only mount refuses a write open of a file, not of a FIFO.
+  expect(g.openMode("ro/file", O_WRITE)).toBe(EROFS)
+  expect(g.openMode("ro/open", O_WRITE)).toBe(ENOTSUP)
+  expect(g.open("ro/open", O_TRUNC, RIGHT_FD_READ)).toBe(ENOTSUP)
+  expect(g.openMode("ro/locked", O_WRITE)).toBe(EACCES)
 })
 
 test("truncating a FIFO by name fails EINVAL without opening it", () => {

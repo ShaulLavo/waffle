@@ -2,11 +2,24 @@ import { swiftShaderArgs } from "./gpu-browser-qualification.js"
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test"
 import { existsSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { NO_SESSION_BUS } from "../testing/browser-session-bus.ts"
-import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  defaultScratchRoot,
+  RUNNER_TMPDIR_LAYOUT,
+  scratchParent,
+  scratchTemplate,
+  SHORT_TEMPORARY_DIRECTORY,
+  SUITE_TMPDIR_LAYOUT,
+} from "../testing/browser-tmpdir.ts"
+import {
+  engines,
+  BrowserRunnerLifecycle,
+  SCRATCH_ROOT_MAX_BYTES,
+} from "../testing/browser-runner-lifecycle.ts"
 import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts"
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts"
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
@@ -171,12 +184,14 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
   for (const args of [undefined, swiftShaderArgs] as const) {
     test(`persistent ${engine} preserves profile and owned paths with ${args ? "explicit" : "default"} args`, async () => {
       const lifecycle = new BrowserRunnerLifecycle()
-      lifecycle.scratch = "/work/tmp/gpu-async-launch"
+      // Placeholders only: the launch is mocked, so neither path is created.
+      lifecycle.scratch = resolve(tmpdir(), "gpu-async-launch")
+      const exactProfile = resolve(tmpdir(), "exact-profile")
       const launch = spyOn(engines[engine], "launchPersistentContext").mockRejectedValue(
         new Error("launch boundary"),
       )
       try {
-        await expect(lifecycle.persistent(engine, "/work/tmp/exact-profile", args)).rejects.toThrow(
+        await expect(lifecycle.persistent(engine, exactProfile, args)).rejects.toThrow(
           "launch boundary",
         )
         const options = {
@@ -196,7 +211,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
         const tagSwitch = engine === "chromium" ? [`--waffle-browser-process=${tag}`] : []
         const expectedArgs = Array.from(args ?? []).concat(tagSwitch)
         expect(launch.mock.calls[0]).toEqual([
-          "/work/tmp/exact-profile",
+          exactProfile,
           {
             ...options,
             env: {
@@ -256,6 +271,135 @@ async function fillProfile(profile: string): Promise<void> {
     for (let file = 0; file < 100; file++) await writeFile(resolve(cache, `f${file}`), "x")
   }
 }
+test("the default scratch root keeps a short system temporary directory", () => {
+  const sources = { env: {}, temporary: () => "/short-temp", realpath: (path: string) => path }
+  expect(defaultScratchRoot("w-", sources)).toBe("/short-temp")
+})
+
+test("the default scratch root falls back to /tmp when the system one is too long", () => {
+  // The shape of macOS's per-user directory, whose real path is under /private.
+  const long = "/var/folders/xx/abcdefghijklmnopqrstuvwxyz012/T"
+  const sources = { env: {}, temporary: () => long, realpath: (path: string) => `/private${path}` }
+  expect(defaultScratchRoot("w-", sources)).toBe(SHORT_TEMPORARY_DIRECTORY)
+  // The budget follows the prefix: a root that fits `w-` can be one byte too long for `wt-`.
+  const edge = `/${"e".repeat(SCRATCH_ROOT_MAX_BYTES - 1)}`
+  const exact = { env: {}, temporary: () => edge, realpath: (path: string) => path }
+  expect(defaultScratchRoot("w-", exact)).toBe(edge)
+  expect(defaultScratchRoot("wt-", exact)).toBe(SHORT_TEMPORARY_DIRECTORY)
+})
+
+test("the default scratch root never replaces STORAGE_SCRATCH_ROOT", () => {
+  const chosen = `/${"c".repeat(80)}`
+  const sources = {
+    env: { STORAGE_SCRATCH_ROOT: chosen },
+    temporary: () => "/short-temp",
+    realpath: (path: string) => path,
+  }
+  expect(defaultScratchRoot("w-", sources)).toBe(chosen)
+})
+
+test("a scratch template budgets its parent for the whole layout down to the browser TMPDIR", () => {
+  // `/fx-XXXXXX/w-XXXXXX` is 19 bytes, which leaves 29 for the parent.
+  const fits = `/${"f".repeat(28)}`
+  const over = `/${"o".repeat(29)}`
+  const at = (root: string) => ({
+    env: {},
+    temporary: () => root,
+    realpath: (path: string) => path,
+  })
+  const runner = { layout: RUNNER_TMPDIR_LAYOUT }
+  expect(scratchTemplate("fx-", { ...runner, sources: at(fits) })).toBe(`${fits}/fx-`)
+  expect(scratchTemplate("fx-", { ...runner, sources: at(over) })).toBe(
+    `${SHORT_TEMPORARY_DIRECTORY}/fx-`,
+  )
+  // Without a layout the directory is the TMPDIR itself, so the same parent fits.
+  expect(scratchTemplate("fx-", { sources: at(over) })).toBe(`${over}/fx-`)
+  // A caller's own root and STORAGE_SCRATCH_ROOT are used as given.
+  expect(scratchTemplate("fx-", { ...runner, root: over, sources: at(fits) })).toBe(`${over}/fx-`)
+  const chosen = { ...at(fits), env: { STORAGE_SCRATCH_ROOT: over } }
+  expect(scratchTemplate("fx-", { ...runner, sources: chosen })).toBe(`${over}/fx-`)
+  // A parent holding the suite layout `/x/w-XXXXXX` (11 bytes) directly may have 37 bytes.
+  const suiteFits = `/${"s".repeat(36)}`
+  expect(scratchParent(SUITE_TMPDIR_LAYOUT, { sources: at(suiteFits) })).toBe(suiteFits)
+  expect(scratchParent(SUITE_TMPDIR_LAYOUT, { sources: at(`${suiteFits}s`) })).toBe(
+    SHORT_TEMPORARY_DIRECTORY,
+  )
+})
+
+/**
+ * Runs `body` with the given variables set (or unset, for `undefined`) and restores them after.
+ * `SCRATCH` is always cleared: a dispatcher's short TMPDIR equal to it skips the length check.
+ */
+async function withScratchEnv(
+  vars: Readonly<Record<string, string | undefined>>,
+  body: () => Promise<void>,
+): Promise<void> {
+  const names = Object.keys(vars).concat("SCRATCH")
+  const previous = new Map(names.map((name) => [name, process.env[name]]))
+  const assign = (name: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  assign("SCRATCH", undefined)
+  for (const [name, value] of Object.entries(vars)) assign(name, value)
+  try {
+    await body()
+  } finally {
+    for (const [name, value] of previous) assign(name, value)
+  }
+}
+
+/** A directory under `/tmp` whose real path is exactly `bytes` long. */
+async function rootOfBytes(base: string, bytes: number): Promise<string> {
+  const real = await realpath(base)
+  const padding = bytes - Buffer.byteLength(real, "utf8") - 1
+  if (padding < 1) throw new Error(`${real} leaves no room for a ${bytes}-byte root`)
+  return resolve(real, "x".repeat(padding))
+}
+
+test("a scratch root at the budget fits the browser TMPDIR and one byte more does not", async () => {
+  const base = await mkdtemp(resolve("/tmp", "w-root-"))
+  try {
+    await withScratchEnv({}, async () => {
+      const fits = new BrowserRunnerLifecycle(60_000)
+      try {
+        await fits.init(await rootOfBytes(base, SCRATCH_ROOT_MAX_BYTES))
+        expect(Buffer.byteLength(await realpath(fits.scratch), "utf8")).toBe(
+          BROWSER_TMPDIR_MAX_BYTES,
+        )
+      } finally {
+        await fits.close()
+      }
+      const root = await rootOfBytes(base, SCRATCH_ROOT_MAX_BYTES + 1)
+      const over = new BrowserRunnerLifecycle(60_000)
+      try {
+        await expect(over.init(root)).rejects.toThrow(
+          `over the 48-byte browser TMPDIR limit: the scratch root ${root} is too long; its real path may have at most ${SCRATCH_ROOT_MAX_BYTES} bytes`,
+        )
+      } finally {
+        await over.close()
+      }
+    })
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test("a default scratch root too long for a browser TMPDIR names the variable to set", async () => {
+  const base = await mkdtemp(resolve(tmpdir(), "vfs-long-"))
+  const lifecycle = new BrowserRunnerLifecycle(60_000)
+  try {
+    await withScratchEnv({ STORAGE_SCRATCH_ROOT: resolve(base, "x".repeat(48)) }, async () => {
+      await expect(lifecycle.init()).rejects.toThrow(
+        `set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${SCRATCH_ROOT_MAX_BYTES} bytes`,
+      )
+    })
+  } finally {
+    await lifecycle.close()
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
 test("concurrent removal of a profile and its scratch directory removes both", async () => {
   const root = await mkdtemp(resolve(tmpdir(), "vfs-remove-"))
   try {
@@ -575,7 +719,7 @@ test("a child can keep writing to stdout after ready", async () => {
   const watch = watchChild(child)
   try {
     await watch.ready
-    child.stdin.end()
+    await child.stdin.end()
     expect(await watch.done).toBe(0)
     expect(watch.stdout.text).toBe("ready\ncleanup\n")
     expect(watch.stderr.text).toBe("")

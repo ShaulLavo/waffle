@@ -702,6 +702,63 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     controller.dispose()
   })
 
+  test("a raw read parked across the master's close keeps its bytes; later slave reads end with 0", () => {
+    const { controller } = makeController()
+    const c = makeCaller()
+    const m = controller.openPtmx(c, 0)
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0))
+    const s = controller.openPeerByMaster(c, m.endpointId, 0)
+    const t = createDefaultTermios()
+    t.lflag &= ~(TermiosLFlag.ICANON | TermiosLFlag.ECHO)
+    t.cc[TermiosCC.VMIN] = 5
+    t.cc[TermiosCC.VTIME] = 0
+    const tb = new Uint8Array(TERMIOS_BYTES)
+    encodeTermios(t, tb)
+    controller.ioctl(c, s.endpointId, TtyIoctl.TCSETS, 0, tb)
+
+    const parked = makeParkHarness()
+    expect(controller.read(c, s.endpointId, 16, false, parked.park)).toEqual({ kind: "parked" })
+    controller.write(c, m.endpointId, enc.encode("ab"), true)
+    expect(parked.completed).toBeUndefined()
+    controller.closeHold(c.imageKey, m.endpointId)
+    expect(parked.completed?.result).toBe(2)
+    expect(dec.decode(parked.completed?.payload)).toBe("ab")
+
+    const late = makeParkHarness()
+    expect(controller.read(c, s.endpointId, 16, false, late.park)).toEqual({
+      kind: "done",
+      result: 0,
+      payload: new Uint8Array(0),
+    })
+    expect(controller.read(c, s.endpointId, 16, true)).toEqual({
+      kind: "done",
+      result: 0,
+      payload: new Uint8Array(0),
+    })
+    controller.dispose()
+  })
+
+  test("a hung-up slave refuses every ioctl with EIO, and TIOCSPGRP with ENOTTY", () => {
+    const { controller } = makeController()
+    const c = makeCaller()
+    const m = controller.openPtmx(c, 0)
+    controller.ioctl(c, m.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0))
+    const s = controller.openPeerByMaster(c, m.endpointId, TtyOpenFlag.NOCTTY)
+    controller.closeHold(c.imageKey, m.endpointId)
+    const refusal = (request: number) => {
+      try {
+        controller.ioctl(c, s.endpointId, request, 0, new Uint8Array(TERMIOS_BYTES))
+      } catch (e) {
+        return (e as ProcessError).errno
+      }
+      return 0
+    }
+    expect(refusal(TtyIoctl.TCGETS)).toBe(EIO)
+    expect(refusal(TtyIoctl.TIOCGWINSZ)).toBe(EIO)
+    expect(refusal(TtyIoctl.TIOCSPGRP)).toBe(ENOTTY)
+    controller.dispose()
+  })
+
   test("TCSADRAIN & TCSAFLUSH park until master drains pending output, then apply atomically", () => {
     const { controller } = makeController()
     const c = makeCaller()
@@ -890,6 +947,9 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       type: "root",
       key: 1,
       directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      contextKey: 0,
       identity: root.identity,
       pipeRegistry: registry.handle(),
       ttyTable,
@@ -1473,6 +1533,9 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       type: "root",
       key: 1,
       directory: root.directory,
+      slot: root.slot,
+      pid: root.pid,
+      contextKey: 0,
       identity: root.identity,
       pipeRegistry: registry.handle(),
       ttyTable,
@@ -1512,6 +1575,9 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         type: "root",
         key: 10,
         directory: badRoot.directory,
+        slot: badRoot.slot,
+        pid: badRoot.pid,
+        contextKey: 0,
         identity: badRoot.identity,
         pipeRegistry: registry.handle(),
         ttyTable: allocateTtyTable(),
@@ -1748,12 +1814,13 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     descriptors.add = () => {
       throw new ProcessError(48, "injected ENOMEM")
     }
+    // A slave hold released on failure leaves the master hung up; a leaked one would not.
     expect(abi.imports.tty_open_peer!(masterFd, 0, 1028)).toBe(-48)
     expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined()
-    expect(master.readiness().writable).toBe(false)
+    expect(master.readiness().hangup).toBe(true)
     expect(abi.imports.tty_ioctl!(masterFd, TtyIoctl.TIOCGPTPEER, 0)).toBe(-48)
     expect(controller.controllingSlotOf(c.logicalPid)).toBeUndefined()
-    expect(master.readiness().writable).toBe(false)
+    expect(master.readiness().hangup).toBe(true)
     descriptors.add = origAdd
 
     // Death between peer open commit and descriptor install reclaims slave hold on retireImage (no ctty acquired)!
@@ -1764,11 +1831,11 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     const tr = controller.retainTransfer(c2.imageKey, m2.endpointId)
     const m2InC3 = controller.adoptTransfer(c3.imageKey, tr.transferId)
     controller.openPeerByMaster(c3, m2InC3.endpointId, TtyOpenFlag.NOCTTY)
-    // Slave is open now -> master sees writable; c3 dies before installing descriptor or calling TIOCSCTTY
-    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.writable).toBe(true)
+    // Slave is open now -> master is not hung up; c3 dies before installing descriptor or calling TIOCSCTTY
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.hangup).toBe(false)
     controller.retireImage(c3.imageKey)
     expect(controller.controllingSlotOf(c3.logicalPid)).toBeUndefined()
-    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.writable).toBe(false)
+    expect(new TtyTableView(tableBuf).readSlot(m2.slot).master.hangup).toBe(true)
     controller.retireImage(c2.imageKey)
     expect(controller.liveCount).toBe(1)
     expect(new TtyTableView(tableBuf).readSlot(m2.slot).live).toBe(false)

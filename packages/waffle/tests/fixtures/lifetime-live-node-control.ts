@@ -13,9 +13,10 @@ let rechecks = 0
 const rechecked = Promise.withResolvers<void>()
 useLifetimeRecheckClock(locks, {
   schedule(run) {
-    const timer = setImmediate(async () => {
-      await run()
-      if (++rechecks === RECHECKS) rechecked.resolve()
+    const timer = setImmediate(() => {
+      void run().then(() => {
+        if (++rechecks === RECHECKS) rechecked.resolve()
+      }, rechecked.reject)
     })
     return () => clearImmediate(timer)
   },

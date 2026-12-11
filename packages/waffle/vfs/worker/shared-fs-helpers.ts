@@ -1,4 +1,5 @@
 import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js"
+import type { ImageRecord } from "../kernel/image-record.js"
 import { decodePathBytes } from "../../core/path-bytes.js"
 import { Errno, isVfsErrnoError } from "../errno.js"
 import type { MountSpec } from "../public/types.js"
@@ -34,6 +35,12 @@ import { WatchBatchKind } from "../../core/watch-batch-kind.js"
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "fifo" | "symlink"
+  /**
+   * The filesystem holding the node: each mount, such as the root store, `/tmp`, `/proc` or
+   * `/dev`, has its own. Two paths name one node only when both `dev` and `ino` match.
+   */
+  readonly dev: number
+  /** The node's number within its filesystem. */
   readonly ino: number
   readonly nlink: number
   readonly size: number
@@ -121,6 +128,7 @@ function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
 function toPublicPathStat(st: VfsPathStat): PathStat {
   return {
     kind: mapKind(st.kind),
+    dev: Number(st.dev),
     ino: Number(st.ino),
     nlink: Number(st.nlink),
     size: Number(st.size),
@@ -239,12 +247,9 @@ function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
   let disposed = false
   return {
     async asyncCall(operation: string, args: unknown[]): Promise<unknown> {
-      if (operation === "bindSocketPath") {
-        return host.scopeBindSocket(scopeId, String(args[1] ?? ""))
-      }
-      if (operation === "connectSocket") {
-        return host.scopeConnectSocket(scopeId, String(args[1] ?? ""))
-      }
+      const path = typeof args[1] === "string" ? args[1] : ""
+      if (operation === "bindSocketPath") return host.scopeBindSocket(scopeId, path)
+      if (operation === "connectSocket") return host.scopeConnectSocket(scopeId, path)
       if (operation === "unbindSocket") {
         const binding = args[0]
         const bindingId =
@@ -581,10 +586,11 @@ export async function initProcessCwdOnHost(
   identity: VfsIdentity,
   cwd: string,
   isDisposed: () => boolean,
+  image?: ImageRecord,
 ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
   let txId: number
   try {
-    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller)
+    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller, image)
   } catch (error) {
     if (isVfsErrnoError(error)) {
       throw new FilesystemError(fsErrno(error), error.message)

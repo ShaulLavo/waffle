@@ -1,4 +1,3 @@
-import { tmpdir } from "node:os"
 import { createServer } from "node:http"
 import { expect, spyOn, test } from "bun:test"
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
@@ -8,6 +7,7 @@ import {
   createFrameworkControl,
   type FrameworkOptions,
 } from "@waffle-os/runtime/testing/page-runner/framework"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 const options = (resultPath: string): FrameworkOptions => ({
   suite: "framework-unit",
   native: { udid: "not-launched" },
@@ -25,7 +25,7 @@ const options = (resultPath: string): FrameworkOptions => ({
 })
 async function fixture(run: (root: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(
-    join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-framework-unit-"),
+    scratchTemplate("waffle-framework-unit-", { layout: RUNNER_TMPDIR_LAYOUT }),
   )
   const prior = process.env.STORAGE_SCRATCH_ROOT
   process.env.STORAGE_SCRATCH_ROOT = root
@@ -421,11 +421,12 @@ function providerSignatures(
   )
   void viewport
   void screenshot
+  // These calls only check type errors; their settlements are not part of the test.
   // @ts-expect-error viewport is callback-free
-  host.provider({ kind: "viewport", width: 800, height: 600 }, async () => {})
+  void host.provider({ kind: "viewport", width: 800, height: 600 }, async () => {})
   // @ts-expect-error screenshot requires the original callback
-  host.provider({ kind: "screenshot", file: "original.ts" })
+  void host.provider({ kind: "screenshot", file: "original.ts" })
   // @ts-expect-error lifecycle strings still require their callbacks
-  host.provider("test-frame")
+  void host.provider("test-frame")
 }
 void providerSignatures

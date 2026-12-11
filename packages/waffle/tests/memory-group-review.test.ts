@@ -13,6 +13,7 @@ import { ProcessTable } from "../proc/table.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { createWorkerProcessTransport } from "../proc/worker-client.js"
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 
 // Regressions for memory-group boundary cases: budget bypass, wake-one starvation, failed output
 // spans, and settled root leases.
@@ -156,7 +157,7 @@ test("concurrent wakers claim each pending watch once", async () => {
   request.port.close()
   const shared = createGroupMember(request, { checkActive() {} })
   try {
-    for (let index = 0; index < 40; index++) expect(shared.imports.futex_watch!(64, 0, 0)).toBe(0)
+    for (let index = 0; index < 40; index++) expect(shared.imports.futex_watch(64, 0, 0)).toBe(0)
     const entry = new URL("./fixtures/memory-group-wake-worker.ts", import.meta.url).href
     const workers = [new Worker(entry), new Worker(entry)]
     const totals = await Promise.all(
@@ -255,6 +256,7 @@ test("a settled external root no longer retains its group lease", async () => {
     reap: quiet,
     quiesce: async () => {},
     serveKernelEndpoints: () => Promise.resolve(),
+    initProcessCwd: noRootRecord,
   }
   const table = new ProcessTable(identities)
   const registry = new ExecutableRegistry()

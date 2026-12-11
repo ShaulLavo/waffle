@@ -31,13 +31,14 @@ import {
   type NativeClearOracle,
 } from "../scripts/build-clear.ts"
 import { packageRoot, workspaceRoot } from "../scripts/build-config.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 const decoder = new TextDecoder()
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 function scratchRoot(): string {
   const configured =
-    process.env.CLEAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? "/work/tmp"
+    process.env.CLEAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? tmpdir()
   return existsSync(configured) ? configured : tmpdir()
 }
 
@@ -148,7 +149,7 @@ async function preparePackedConsumer(scratch: string): Promise<PackedConsumer> {
   const receipt: unknown = JSON.parse(
     readFileSync(resolve(installedRoot, "dist/clear-program.json"), "utf8"),
   )
-  validateProgramDerivation(receipt, packedBytes)
+  validateProgramDerivation(receipt, packedBytes, undefined, undefined, wafflifyPreparation)
   assert.ok(
     gunzipSync(readFileSync(`${wasmPath}.gz`)).equals(packedBytes),
     "Packed clear.wasm.gz readback mismatch",

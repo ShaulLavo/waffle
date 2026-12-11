@@ -244,26 +244,3 @@ test("inventory stock route admits the actual VFS benchmark guest and rejects ru
     rmSync(root, { recursive: true, force: true })
   }
 })
-
-test("a standalone route may name the startup object only through a same-builder shared-crt sibling", () => {
-  const byId = new Map(WASI_COMMAND_STARTUP_INVENTORY.map((route) => [route.id, route]))
-  const control = byId.get("waffle-c-thread-fixture")
-  assert.equal(control?.status, "standalone-stock-wasi")
-  assert.equal(byId.get("waffle-c-thread-cwd-probe")?.status, "shared-crt")
-  if (control?.status !== "standalone-stock-wasi") return
-  const replaced = (route: WasiCommandStartupRoute) =>
-    WASI_COMMAND_STARTUP_INVENTORY.map((entry) => (entry.id === route.id ? route : entry))
-  const withoutSibling = replaced({ ...control, startupLinkedSibling: undefined })
-  assert.throws(
-    () => verifyWasiCommandStartupInventory(repoRoot, withoutSibling),
-    /standalone stock-WASI route must not link waffle-command-cwd\.o/,
-  )
-  const foreignSibling = replaced({
-    ...control,
-    startupLinkedSibling: "waffle-proof-c-command-cwd",
-  })
-  assert.throws(
-    () => verifyWasiCommandStartupInventory(repoRoot, foreignSibling),
-    /startup-linked sibling must be a shared-crt route built by/,
-  )
-})

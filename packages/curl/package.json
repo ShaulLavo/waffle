@@ -5,7 +5,7 @@
   "description": "Optional Fetch-based curl command for caller-owned Waffle runtimes.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/curl"
   },
   "files": [
@@ -45,5 +45,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

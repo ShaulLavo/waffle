@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test"
 import { createRuntime, type Runtime } from "../index.js"
 import { defineProgramPackage } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { supervisedHost, type ProcessHostFactory } from "./support/process-host.js"
+import { adoptPageRoot } from "./support/page-root.js"
+import { inProcessOwner } from "./owner-page-helpers.ts"
 
 let runtime: Runtime | undefined
 let tables: DescriptorTable[] = []
-let cleanups: Array<() => void> = []
+let cleanups: Array<() => void | Promise<void>> = []
 const originalFetch = globalThis.fetch
 let fetchSpy: Mock<(...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>>
 beforeEach(() => {
@@ -16,7 +18,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
-  for (const cleanup of cleanups) cleanup()
+  for (const cleanup of cleanups) await cleanup()
   await runtime?.dispose()
   runtime = undefined
   for (const table of tables) table.dispose()
@@ -29,6 +31,7 @@ async function create(
   maxDownloadBytes?: number,
   url = new URL("https://program.invalid/cat.wasm"),
   processHost?: ProcessHostFactory,
+  processOwner?: () => Worker,
 ) {
   const pkg = defineProgramPackage({
     name: "download",
@@ -42,7 +45,7 @@ async function create(
     ],
   })
   runtime = createRuntime({
-    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url), processOwner },
     filesystem: { storage: "memory" },
     programs: { onDemand: [pkg] },
     processHost,
@@ -260,7 +263,7 @@ test("removal aborts native fetch while headers are stalled", async () => {
   })
   cleanups.push(() => {
     reply.resolve(new Response())
-    server.stop(true)
+    return server.stop(true)
   })
   fetchSpy.mockImplementation(originalFetch)
   const owner = await create(undefined, new URL("/cat.wasm", server.url))
@@ -357,18 +360,12 @@ test("canceling one execution leaves a joined preload alive", async () => {
     return new Response(fixture.body)
   })
   const host = supervisedHost()
-  const owner = await create(undefined, undefined, host.processHost)
-  const service = await owner.processes()
+  const owner = await create(undefined, undefined, host.processHost, inProcessOwner().source)
   const supervisor = await host.supervisor(owner)
-  const root = supervisor.createRoot()
-  const child = supervisor.reserveSpawn(root, {
-    executable: "/bin/cat",
-    argv: ["cat"],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  const page = await adoptPageRoot(owner)
+  const { service } = page
+  const root = page.pid
+  const child = await page.spawn({ executable: "/bin/cat", argv: ["cat"] })
   const start = supervisor.start(child)
   await fixture.reading
   const preload = owner.programs.preload("cat")

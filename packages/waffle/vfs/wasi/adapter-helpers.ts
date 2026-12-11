@@ -3,6 +3,7 @@ import {
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
+  type LockWaitControl,
   type RetainIntent,
   type WatchBatch,
   type WatchDrainResult,
@@ -24,15 +25,17 @@ import { ExecutionUnwind } from "../../core/unwind.js"
 import { EBADF } from "../../core/control/errno.js"
 import type { SlotDescription } from "../kernel/ofd.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
+import { Errno, VfsErrnoError } from "../errno.js"
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js"
 import {
   LaneState,
   OpenFlagBit,
+  VfsOwnerLostError,
   openAccessFlags,
   VfsOpcode,
   WORD_OWNER_EPOCH,
   WORD_STATE,
-  WORD_WATCH_CELLS_BASE,
+  laneWatchCells,
   WORD_WATCH_KICK_ARMED,
 } from "../transport/lane-layout.js"
 import { KickFlag } from "../../proc/intrinsics/host.js"
@@ -42,6 +45,29 @@ import { posixToWasiErrno, toWasiDirent, wasiErrnoFromError, type WasiDirent } f
 import { NodeKinds } from "../../core/node-kinds.js"
 import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js"
 export { wasiErrnoFromError as mapErrno }
+
+/**
+ * An error a best-effort close may drop: the kernel refused the close because the slot is already
+ * gone or replaced (`EBADF`), or the lane's owner is gone. The client's own errors (a busy lane, an
+ * interrupted attach, a transport mismatch) and anything else, such as a page main thread refusing
+ * the blocking wait, mean the close never ran and the descriptor is still open.
+ */
+export function isLaneCloseError(error: unknown): boolean {
+  return (
+    (error instanceof VfsErrnoError && error.errno === Errno.EBADF) ||
+    error instanceof VfsOwnerLostError
+  )
+}
+
+/** `operation`'s result, with a kernel errno it fails with as the matching WASI filesystem error. */
+export async function wasiErrors<T>(operation: Promise<T>): Promise<T> {
+  try {
+    return await operation
+  } catch (err) {
+    if (err instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(err.errno))
+    throw err
+  }
+}
 
 /**
  * Cookies one open directory has handed out, each naming the entry it resumes after. An entry
@@ -248,6 +274,8 @@ export interface RelativeOpenOptions {
   /** A lookup base only the adapter holds: allocated in the runtime band (`OpenFlagBit.RUNTIME`). */
   readonly runtime?: boolean
   readonly grant?: WasiGrantRequest | undefined
+  /** The blocking-wait hooks of an open that can park in the kernel (a FIFO's). */
+  readonly control?: LockWaitControl
 }
 
 /** A kernel fd an `OPENAT` produced, with the slot description its reply carried, if any. */
@@ -362,7 +390,7 @@ export function createVfsWatchAdapter(
   client: VfsGuestClient,
   requireOpenFd: (handle: FileHandle) => number | null,
 ): WatchFileSystem {
-  const cells = new Int32Array(client.view.sab, WORD_WATCH_CELLS_BASE * 4, 4)
+  const cells = laneWatchCells(client.view.sab)
   const ctrl = client.view.ctrl
   const ownerEpoch = client.ownerEpoch
   const decoder = new TextDecoder()

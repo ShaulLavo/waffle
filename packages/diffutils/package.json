@@ -6,7 +6,7 @@
   "license": "MIT AND GPL-3.0-or-later",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/diffutils"
   },
   "files": [
@@ -28,6 +28,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-diffutils.ts",
     "test": "node scripts/test-diffutils.ts",
@@ -48,5 +51,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { WasmImportModule } from "../memory/wasm-format.ts"
 import assert from "node:assert/strict"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -22,6 +23,7 @@ import {
 } from "../../../tools/wasi-command-startup-inventory.ts"
 import { rewriteInterrupts } from "../interrupt/rewriter.ts"
 import { createRuntime } from "../runtime.ts"
+import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.ts"
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts"
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts"
 import { GuestIO, guestFixture } from "./vfs-guest.ts"
@@ -61,7 +63,7 @@ const defaultWasmOpt = resolve(monorepoRoot, ".build/binaryen-version_133/bin/wa
 const wasmOptExecutable =
   process.env.WASM_OPT ??
   (existsSync(defaultWasmOpt) ? defaultWasmOpt : "/work/cache/wasm-tools/binaryen/bin/wasm-opt")
-const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"
+const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()
 let root = ""
 let temporary = ""
 let fixtures = ""
@@ -315,9 +317,20 @@ function assertCompleted(result: OwnedResult): void {
   assert.equal(result.exitCode, 0, result.stderr)
 }
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
-const nativeComparedFixtures = ["libc-posix-wiring", "libc-pipe-fstat"] as const
-// The native-compared fixtures that spawn and wait, so their Waffle build links the process object.
-const spawningComparedFixtures: ReadonlySet<string> = new Set(["libc-pipe-fstat"])
+const nativeComparedFixtures = [
+  "libc-posix-wiring",
+  "libc-pipe-fstat",
+  "libc-descriptor-io",
+  "libc-socket-poll",
+] as const
+// The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
+// process object.
+const processComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-pipe-fstat",
+  "libc-descriptor-io",
+])
+// The native-compared fixtures that open sockets, so their Waffle build links the sockets object.
+const socketComparedFixtures: ReadonlySet<string> = new Set(["libc-socket-poll"])
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj"
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`
@@ -474,6 +487,7 @@ async function buildFixtures(): Promise<void> {
         "-Wl,--max-memory=268435456",
         posixModes,
         commandCwdObject,
+        join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o"),
         "-o",
         join(root, "posix-modes.wasm"),
       ]),
@@ -588,8 +602,10 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   await run(
     wasm.concat([
       "-D_GNU_SOURCE",
+      `-DFIFO_HOLDER=${KERNEL_FIFO_HOLDER_PID}`,
       join(repo, "tests/fixtures/process-groups-guest.c"),
       processObject,
+      commandCwdObject,
       "-o",
       join(root, "process-groups.wasm"),
     ]),
@@ -951,11 +967,13 @@ async function runProcessFixtures(): Promise<void> {
 
 async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
   const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o")
+  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o")
   for (const name of nativeComparedFixtures) {
     const source = join(repo, `tests/fixtures/${name}.c`)
-    const objects = spawningComparedFixtures.has(name)
-      ? [commandCwdObject, processObject]
-      : [commandCwdObject]
+    const objects = [commandCwdObject].concat(
+      processComparedFixtures.has(name) ? [processObject] : [],
+      socketComparedFixtures.has(name) ? [socketsObject] : [],
+    )
     await run(
       [
         join(sdk, "bin/clang"),

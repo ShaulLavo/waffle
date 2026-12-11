@@ -1,10 +1,12 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-command.ts"
 import { installStorageBudget } from "./browser-matrix-fixture.ts"
+import { sourceClosure } from "./helpers/source-graph.ts"
 import { testCap } from "./subprocess-caps.ts"
+import { scratchTemplate, SUPERVISED_TMPDIR_LAYOUT } from "../testing/browser-tmpdir.ts"
 
 /**
  * Every test runs the matrix command (`scripts/matrix-entry.ts`), alone or several at once, under
@@ -33,6 +35,7 @@ const runners = [
   "attachment-delivery",
   "vfs-silent-exit",
   "interrupt-symbols",
+  "interrupt-admitted",
   "process-groups",
   "tty",
   "operation-diagnostics",
@@ -278,29 +281,29 @@ try {
 }
 `
 
+/** The matrix command and the supervisor it launches by path. */
+const supervisorEntries = ["scripts/test-browser.ts", "scripts/browser-supervisor.ts"]
+/** Written by `installStorageBudget`, so the copy leaves it alone. */
+const STORAGE_BUDGET = "testing/storage-run-budget.ts"
+
 async function matrix(failing: readonly string[]): Promise<void> {
   return realMatrixLimit(() => runMatrix(failing))
 }
 
 async function runMatrix(failing: readonly string[]): Promise<void> {
-  const root = await mkdtemp(join(tmpdir(), "waffle-browser-matrix-"))
+  // The matrix runs the real supervisor under this root.
+  const root = await mkdtemp(scratchTemplate("wbm-", { layout: SUPERVISED_TMPDIR_LAYOUT }))
   let cleanupError: CommandCleanupError | undefined
   try {
     await mkdir(join(root, "scripts"))
     await mkdir(join(root, "tests"))
     await mkdir(join(root, "testing"))
     await installStorageBudget(root)
-    await copyFile(
-      join(import.meta.dir, "../scripts/test-browser.ts"),
-      join(root, "scripts/test-browser.ts"),
-    )
-    await copyFile(
-      join(import.meta.dir, "../scripts/owned-command.ts"),
-      join(root, "scripts/owned-command.ts"),
-    )
-    for (const name of ["browser-command.ts", "browser-supervisor.ts"])
-      await copyFile(join(import.meta.dir, "../scripts", name), join(root, "scripts", name))
-    await copyFile(join(import.meta.dir, "../testing/pidfd.ts"), join(root, "testing/pidfd.ts"))
+    // The real command and supervisor, with every module they import; the budget is stubbed.
+    for (const path of sourceClosure(supervisorEntries, [STORAGE_BUDGET])) {
+      await mkdir(dirname(join(root, path)), { recursive: true })
+      await copyFile(join(import.meta.dir, "..", path), join(root, path))
+    }
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry)
     for (const runner of runners
       .concat(isolatedBase, [notification, assetRecovery, notificationFairness])
@@ -647,7 +650,7 @@ test.concurrent("CI shards dispatch each command in the full browser matrix exac
     expect(run.commands.length).toBeGreaterThan(0)
     expect(new Set(run.commands).size).toBe(run.commands.length)
   }
-  expect(full.commands).toHaveLength(66)
+  expect(full.commands).toHaveLength(68)
   const operationRunner = "tests/operation-diagnostics-browser-runner.ts"
   const operationCommands = (commands: readonly string[]) =>
     commands.filter((command) => command.includes(operationRunner)).toSorted()

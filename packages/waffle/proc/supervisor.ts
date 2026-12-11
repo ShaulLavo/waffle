@@ -1,5 +1,6 @@
-import { admitProcessObservation, captureNativeReturn } from "./observation.js"
-import { directoryState, wakeDirectory, type DirectoryHandle } from "./directory.js"
+import { omittedOr } from "../core/control/omitted.js"
+import { admitProcessObservation } from "./observation.js"
+import { wakeDirectory, type DirectoryHandle } from "./directory.js"
 import {
   canProbeJobTarget,
   canProbeTarget,
@@ -10,14 +11,9 @@ import {
   isLiveDirectoryJob,
   isLiveDirectoryRecord,
 } from "./supervisor/authorization.js"
-import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js"
+import type { SpawnFinalization } from "./supervisor/spawn-finalizer.js"
 import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js"
-import {
-  ExecutableFormatError,
-  spawnError,
-  startFailure,
-  startFailureErrno,
-} from "./start-failure.js"
+import { ExecutableFormatError, startFailure, startFailureErrno } from "./start-failure.js"
 import { ProcessRetirement } from "./supervisor/retirement.js"
 import { controlLoad } from "./control.js"
 import {
@@ -47,21 +43,17 @@ import {
   claimSupervisorDefaultSignal,
   commitStandaloneExecSignals,
   disposeSupervisorTable,
-  inheritSpawnDescriptors,
   isMissingRecordError,
   prepareReservedControls,
   recordSupervisorSignal,
   resolveJobOf,
   resolveSpawnCommandPrograms,
   snapshot,
-  spawnIdentity,
-  validateSpawnFdBindings,
   type RootProcessOptions,
   type SupervisorOptions,
 } from "./supervisor/helpers.js"
 import {
   ImagePhase,
-  JobLifetimeState,
   ProcessTable,
   type ProcessJob,
   type ProcessRecord,
@@ -94,11 +86,11 @@ import {
   checkedCgroup,
   ownCgroup,
   checkedProcessCwd,
+  ROOT_PROCESS_CWD,
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type AdmittedSpawnReservation,
   JobLifetime,
-  type ProcessKind,
   type ChildExitEvent,
   type ProcessLifecycle,
   type ProcessExit,
@@ -106,7 +98,6 @@ import {
   type ProcessHandle,
   type SpawnRequest,
   type ExecRequest,
-  type SpawnReservation,
   type SharedJobIdentity,
   type WaitIdResult,
   ObservationSourceKind,
@@ -341,8 +332,7 @@ export class ProcessSupervisor {
       this.table.job(options.job)?.jobLifetime === JobLifetime.CALLER_FATAL
     )
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs")
-    const initialCwd = options.cwd
-    const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd)
+    const cwd = checkedProcessCwd(omittedOr(options.cwd, ROOT_PROCESS_CWD))
     const pid = options.pid ?? this.table.identities.pid()
     this.table.checkPid(pid, options.outcome)
     const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(options),
@@ -384,46 +374,25 @@ export class ProcessSupervisor {
     this.retirement.clearLogicalFatal(pid)
     return pid
   }
-  reserveSpawn(parentPid: number, spec: SpawnRequest, reservation: SpawnReservation = {}): number {
-    this.options.assertProgramsCoherent?.()
-    try {
-      return this.reserveProcess(parentPid, spec, reservation, false)
-    } catch (error) {
-      throw spawnError(error)
-    }
-  }
-  /** Controller-only adoption of a spawn accepted before lazy supervisor activation.
-   * Admission and descriptor retention must already have happened while the parent was live.
-   * Shared state is adopted unchanged; a preclaimed child outcome still prevents launch.
+  /** Controller-only adoption of a spawn its owner admitted and published as a directory row.
+   * The owner already checked the parent, staged the child's descriptors, resolved its job and
+   * initialized its signal cells, which may already hold a delivery: adoption takes them
+   * unchanged. A preclaimed child outcome still prevents launch, and `start` re-checks the
+   * program latch before it launches.
    */
   reserveAdmittedSpawn(
     parentPid: number,
     spec: SpawnRequest,
     reservation: AdmittedSpawnReservation,
-    retainedDescriptors?: DescriptorTable,
-    jobIdentity?: SharedJobIdentity,
-    finalization?: {
-      readonly finalizer: SpawnFinalizer
-      readonly confirmDirect: () => void | Promise<void>
-      readonly forkExec?: true
-      readonly preparedExecutable?: ResolvedExecutable
-    },
+    jobIdentity: SharedJobIdentity,
+    finalization: SpawnFinalization,
   ): number {
+    const preparedLease = new ExecutableLeaseHolder(finalization.preparedExecutable?.lease)
     try {
-      this.options.assertProgramsCoherent?.()
-    } catch (error) {
-      finalization?.preparedExecutable?.lease?.release()
-      throw error
+      return this.adoptSpawn(parentPid, spec, reservation, jobIdentity, finalization, preparedLease)
+    } finally {
+      preparedLease.release()
     }
-    return this.reserveProcess(
-      parentPid,
-      spec,
-      reservation,
-      true,
-      retainedDescriptors,
-      jobIdentity,
-      finalization,
-    )
   }
   /** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
   admitPresetRecord(handle: DirectoryHandle) {
@@ -436,51 +405,12 @@ export class ProcessSupervisor {
   completeDisposedNoWorkerRetirement(pid: number): void {
     this.retirement.completeDisposedNoWorkerRetirement(pid)
   }
-  private reserveProcess(
+  private adoptSpawn(
     parentPid: number,
     spec: SpawnRequest,
-    reservation: SpawnReservation,
-    admitted: boolean,
-    retainedDescriptors?: DescriptorTable,
-    jobIdentity?: SharedJobIdentity,
-    finalization?: {
-      readonly finalizer: SpawnFinalizer
-      readonly confirmDirect: () => void | Promise<void>
-      readonly forkExec?: true
-      readonly preparedExecutable?: ResolvedExecutable
-    },
-  ): number {
-    const preparedLease = new ExecutableLeaseHolder(finalization?.preparedExecutable?.lease)
-    try {
-      return this.reserveProcessOwned(
-        parentPid,
-        spec,
-        reservation,
-        admitted,
-        retainedDescriptors,
-        jobIdentity,
-        finalization,
-        preparedLease,
-      )
-    } finally {
-      preparedLease.release()
-    }
-  }
-  private reserveProcessOwned(
-    parentPid: number,
-    spec: SpawnRequest,
-    reservation: SpawnReservation,
-    admitted: boolean,
-    retainedDescriptors: DescriptorTable | undefined,
-    jobIdentity: SharedJobIdentity | undefined,
-    finalization:
-      | {
-          readonly finalizer: SpawnFinalizer
-          readonly confirmDirect: () => void | Promise<void>
-          readonly forkExec?: true
-          readonly preparedExecutable?: ResolvedExecutable
-        }
-      | undefined,
+    reservation: AdmittedSpawnReservation,
+    jobIdentity: SharedJobIdentity,
+    finalization: SpawnFinalization,
     preparedLease: ExecutableLeaseHolder,
   ): number {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed")
@@ -488,57 +418,43 @@ export class ProcessSupervisor {
     const requestedLifetime = spec.jobLifetime
     const jobLifetime = checkedJobLifetime(selector, requestedLifetime)
     const processKind = checkedProcessKind(spec.processKind)
-    if (!admitted && reservation.processIdentity !== undefined)
-      throw new ProcessError(ProcessErrno.INVAL, "ordinary spawn cannot override process identity")
-    if (!admitted && (spec.exactDescriptors || spec.fileActions?.length))
-      throw new ProcessError(ProcessErrno.NOTSUP, "exact-descriptor spawn requires owner staging")
-    const capturedIdentity = admitted
-      ? checkAdmittedIdentity(parentPid, spec, reservation)
-      : undefined
+    const processIdentity = checkAdmittedIdentity(parentPid, spec, reservation)
+    // Accepted transfers keep their captured ancestry after their creator is collected.
     const parent = this.table.get(parentPid)
-    const parentImage = parent?.image
-    this.checkSpawnParent(parentPid, parent, processKind, admitted, retainedDescriptors)
-    const parentDescriptors = retainedDescriptors ?? parent!.image.descriptors
     if (!Number.isInteger(selector) || selector < -1)
       throw new ProcessError(ProcessErrno.INVAL, "invalid job selection")
-    validateSpawnFdBindings(spec.fds, parentDescriptors)
     const request = snapshot(
       { ...spec, processKind },
       { job: selector, jobLifetime: requestedLifetime },
     )
     const { interrupt, requestedSignal, jobStop, jobStopAck, outcome, signalState } =
-      prepareReservedControls(reservation, spec, admitted, parent)
+      prepareReservedControls(reservation)
     // Accepted transfers whose parent was collected keep the cgroup their sender resolved.
     const cgroup = parent
       ? inheritedCgroup(parent.cgroup, spec, processKind)
       : checkedCgroup(ownCgroup(spec))
-    const pid = reservation.pid ?? this.table.identities.pid()
-    const processIdentity = spawnIdentity(pid, processKind, parent, capturedIdentity)
-    this.table.checkPid(pid, admitted ? reservation.outcome : undefined)
+    const pid = reservation.pid
+    this.table.checkPid(pid, reservation.outcome)
     const observation = admitProcessObservation(pid, outcome, reservation.observation)
-    const { job, createdJob } = this.resolveSpawnJob(
+    const { job, createdJob } = adoptSharedJob(
+      this.table,
       parentPid,
-      parent,
-      selector,
+      reservation.job,
+      reservation.rootPid,
+      reservation.controlParent,
+      selector === 0,
       jobLifetime,
-      reservation,
       jobIdentity,
     )
-    this.checkJobAdmission(job, admitted)
-    const descriptors = new DescriptorTable()
-    const revocations = new Set<() => void>()
     try {
-      inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations)
-      this.checkThreadPublication(parent, parentImage, processKind, admitted)
       const image = createProcessImage(
         FIRST_IMAGE_GENERATION,
         request.cwd,
-        descriptors,
+        new DescriptorTable(),
         request,
-        revocations,
       )
-      if (finalization?.forkExec) image.forkExec = true
-      if (finalization?.preparedExecutable)
+      if (finalization.forkExec) image.forkExec = true
+      if (finalization.preparedExecutable)
         image.preparedExecutable = finalization.preparedExecutable
       const commandPrograms = resolveSpawnCommandPrograms(
         parent,
@@ -570,15 +486,14 @@ export class ProcessSupervisor {
           jobSafe: false,
           signal: 0,
           observation,
-          nativeReturn: reservation.nativeReturn ?? captureNativeReturn(observation),
-          ...(finalization
-            ? { finalizer: finalization.finalizer, confirmDirect: finalization.confirmDirect }
-            : {}),
+          nativeReturn: reservation.nativeReturn,
+          finalizer: finalization.finalizer,
+          confirmDirect: finalization.confirmDirect,
           revoked: false,
           revocations: new Set(),
           waiters: new Set(),
         },
-        admitted,
+        true,
       )
       // Table now owns `image.preparedExecutable` (and its lease) through launch or revokeImage.
       preparedLease.take()
@@ -590,100 +505,10 @@ export class ProcessSupervisor {
         if (fatal !== undefined) terminateSignal(inserted, fatal)
       }
     } catch (error) {
-      this.disposeDescriptors(descriptors)
       if (createdJob) this.table.removeEmptyJob(job)
       throw error
     }
     return pid
-  }
-  private resolveSpawnJob(
-    parentPid: number,
-    parent: ProcessRecord | undefined,
-    selector: number,
-    jobLifetime: JobLifetime,
-    reservation: SpawnReservation,
-    jobIdentity?: SharedJobIdentity,
-  ): { job: number; createdJob: boolean } {
-    const rootPid = reservation.rootPid ?? parent?.rootPid
-    const job = reservation.job ?? (selector > 0 ? selector : undefined)
-    if (job === undefined) {
-      const group = this.table.createJob(
-        parentPid,
-        selector === 0,
-        undefined,
-        undefined,
-        jobLifetime,
-        rootPid,
-      )
-      group.controlParent = reservation.controlParent ?? parentPid
-      return { job: group.id, createdJob: true }
-    }
-    if (jobIdentity) {
-      return adoptSharedJob(
-        this.table,
-        parentPid,
-        job,
-        rootPid,
-        reservation.controlParent,
-        selector === 0,
-        jobLifetime,
-        jobIdentity,
-      )
-    }
-    if (this.table.job(job)) return { job, createdJob: false }
-    if (reservation.job === undefined)
-      throw new ProcessError(ProcessErrno.SRCH, `unknown job ${job}`)
-    this.table.createJob(parentPid, selector === 0, job, undefined, jobLifetime, rootPid)
-    return { job, createdJob: true }
-  }
-  private checkSpawnParent(
-    parentPid: number,
-    parent: ProcessRecord | undefined,
-    kind: ProcessKind,
-    admitted: boolean,
-    retained: DescriptorTable | undefined,
-  ): void {
-    // Accepted transfers keep their captured ancestry after their creator is collected.
-    if (!parent && (!admitted || !retained))
-      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${parentPid}`)
-    if (admitted) return
-    if (
-      parent!.result ||
-      parent!.revoked ||
-      parent!.signal === Signal.SIGKILL ||
-      readOutcome(parent!.outcome)
-    )
-      throw new ProcessError(ProcessErrno.SRCH, "parent process has exited or is being killed")
-    if (kind === "thread") this.checkThreadImage(parent!, parent!.image)
-  }
-  private checkThreadPublication(
-    parent: ProcessRecord | undefined,
-    image: ProcessImage | undefined,
-    kind: ProcessKind,
-    admitted: boolean,
-  ): void {
-    if (admitted || kind !== "thread") return
-    if (
-      this.table.get(parent!.pid) !== parent ||
-      parent!.image !== image ||
-      image!.phase !== ImagePhase.CURRENT ||
-      parent!.revoked ||
-      readOutcome(parent!.outcome)
-    )
-      throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current")
-    this.checkThreadImage(parent!, image!)
-  }
-  private checkThreadImage(parent: ProcessRecord, image: ProcessImage): void {
-    if (image.phase !== ImagePhase.CURRENT)
-      throw new ProcessError(ProcessErrno.SRCH, "spawning image is retiring")
-    if (parent.observation.kind !== NodeKinds.DIRECTORY) return
-    if (controlLoad(directoryState(parent.observation).imageAdmission) !== image.generation)
-      throw new ProcessError(ProcessErrno.SRCH, "spawning image admission is closed")
-  }
-  private checkJobAdmission(job: number, admitted: boolean): void {
-    if (admitted) return
-    if (this.table.job(job)?.lifetimeState === JobLifetimeState.CLOSING)
-      throw new ProcessError(ProcessErrno.CHILD, "owned job is closing")
   }
   /** Idempotent: a reservation's starter and the asynchronous activation stub may both request start. */
   start(pid: number): Promise<void> {
@@ -776,6 +601,12 @@ export class ProcessSupervisor {
   ): Promise<void> {
     try {
       const context = this.imageLifecycle(record, image, executable)
+      this.options.imageResolved?.(
+        record.pid,
+        image.generation,
+        context.request.argv,
+        executable.lease?.path,
+      )
       let acquired!: () => void
       image.acquiring = new Promise<void>((resolve) => {
         acquired = resolve

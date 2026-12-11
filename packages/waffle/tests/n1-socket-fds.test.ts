@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { SOCKET_DROP_SEQUENCE_BYTES } from "../browser/net/socket-drop-fence.js"
 import { ExecStaging } from "../browser/process-broker/exec-staging.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import {
@@ -30,28 +31,21 @@ import {
 } from "../proc/owner/attachment.js"
 import { exportExactExecBindings, prepareExactExec } from "../proc/owner/exact-bindings.js"
 import { LaneKernel } from "../proc/owner/kernel-lane.js"
-import {
-  OWNER_DOORBELL_BYTES,
-  OwnerRequestLane,
-  allocateOwnerRequestArea,
-} from "../proc/owner/lane.js"
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js"
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js"
-import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js"
-import { PipePublicationRegistry } from "../proc/pipe/registry.js"
-import { checkInheritedDescriptor } from "../proc/supervisor/helpers.js"
+import type { OwnerSpawnRequest } from "../proc/owner/spawn.js"
+import { resolveSpawnSources } from "../proc/client-fork.js"
 import { ProcessErrno, ProcessError } from "../proc/types.js"
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
   installWorkerBindings,
-  workerProcessState,
 } from "../proc/worker-client.js"
 import { WorkerPipeBroker } from "../proc/worker-pipes.js"
+import { createTestOwnerHarness } from "./fixtures/owner-spawn-harness.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js"
+import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import {
   CanonicalOfd,
-  FD_FLAG_CLOEXEC,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SET_FLAGS,
@@ -76,7 +70,7 @@ import {
   type LastRefDrop,
 } from "../vfs/kernel/index.js"
 import { wasiBaseWithin } from "../vfs/kernel/grant.js"
-import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js"
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js"
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js"
 
@@ -280,20 +274,28 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
   await withSharedFs(async (sharedFs) => {
     const closedEvents: LastRefDrop[] = []
     const dropEvents: LastRefDrop[] = []
-    const unsubClosed = sharedFs.host.onLastFdClosed((drop) => closedEvents.push(drop))
-    const unsubDrop = sharedFs.host.onLastRefDrop((drop) => dropEvents.push(drop))
+    const sequences: number[] = []
+    const unsubClosed = sharedFs.host.onLastFdClosed((drop, sequence) => {
+      closedEvents.push(drop)
+      sequences.push(sequence)
+    })
+    const unsubDrop = sharedFs.host.onLastRefDrop((drop, sequence) => {
+      dropEvents.push(drop)
+      sequences.push(sequence)
+    })
 
     const identity = sharedFs.createIdentity()
     const conn = sharedFs.connect(identity)
     const client = new VfsRuntimeClient(conn)
     const pinTableSab = new SharedArrayBuffer(4096)
     const pinWords = new Int32Array(pinTableSab)
+    const dropSab = new SharedArrayBuffer(SOCKET_DROP_SEQUENCE_BYTES)
     const tableId = 1
 
     try {
       // Ensure the kernel process exists and register the Page-private 4 KiB pin table.
       client.getcwd()
-      await sharedFs.host.registerPinTable(tableId, pinTableSab)
+      await sharedFs.host.registerPinTable(tableId, pinTableSab, dropSab)
       const ctx = await sharedFs.host.getProcessContext(identity.contextKey)
 
       const installed = await sharedFs.host.installSocketFds({
@@ -344,6 +346,9 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
       await closePromise
       const dropped = await waitFor(() => findDrop(dropEvents, 501))
       expect(dropped.endpointId).toBe(501)
+      // Each socket drop is numbered and published to the router's word before its event posts.
+      expect(sequences).toEqual([1, 2])
+      expect(Atomics.load(new Int32Array(dropSab), 0)).toBe(2)
 
       // Second socket: verify unregisterPinTable clears residual words and wakes waiters (I13 witness).
       const [sock2] = await sharedFs.host.installSocketFds({
@@ -759,15 +764,22 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       { kind: "socket", kernelFd: 7 },
     ])
 
-    // 2. Spawn admission: kernel-backed socket allowed; legacy non-kernel socket still ENOTSUP.
+    // 2. The client's spawn admission: kernel-backed socket allowed; legacy non-kernel socket
+    // still ENOTSUP.
+    const inherit = (descriptors: DescriptorTable, fd: number) =>
+      resolveSpawnSources(descriptors, {
+        executable: "/bin/child",
+        argv: ["/bin/child"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [{ child: 3, parent: fd }],
+      })
     const legacyTable = new DescriptorTable()
     const legacyFd = legacyTable.open(makeLegacySocketStream(), RIGHT_FD_READ, 0n)
-    expect(() => checkInheritedDescriptor(legacyTable, legacyFd)).toThrow(ProcessError)
-    try {
-      checkInheritedDescriptor(legacyTable, legacyFd)
-    } catch (err) {
-      expect((err as ProcessError).errno).toBe(ProcessErrno.NOTSUP)
-    }
+    expect(() => inherit(legacyTable, legacyFd)).toThrow(
+      expect.objectContaining({ errno: ProcessErrno.NOTSUP }),
+    )
 
     // 3. Full live kernel: spawnFds, STAGE_CONTEXT (posix_spawn with socket dup2 + CLOEXEC), ExecStaging, and Phase 1 fork!
     const parentIdentity = sharedFs.createIdentity()
@@ -811,7 +823,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         0n,
         () => parentFs.release(keepHandle),
       )
-      expect(() => checkInheritedDescriptor(parentWasi.descriptors, keepFd)).not.toThrow()
+      expect(inherit(parentWasi.descriptors, keepFd)).toHaveLength(1)
 
       // WorkerProcessClient.ownerRequest exports kernel-backed socket cleanly.
       const rootTransport = createWorkerProcessTransport({
@@ -1101,9 +1113,8 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
       const forkKey = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid, childPid)
       parentWasi.descriptors.enterForkChild()
       // No stale binding survives: each replaced number holds the child's own adoption.
-      ;[fdA, fdBRo, fdC, fdD].forEach((fd, index) =>
-        expectRebound(parentWasi.descriptors, fd, staleIncs[index]),
-      )
+      for (const [index, fd] of [fdA, fdBRo, fdC, fdD].entries())
+        expectRebound(parentWasi.descriptors, fd, staleIncs[index])
       expect(parentWasi.descriptors.get(fdKeep)).toBeDefined()
 
       // Inside fork child mode, a dup2 on fdKeep allocates a brand-new slotIncarnation.
@@ -1119,9 +1130,8 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
 
       // Restored parent table still has fdKeep intact, and stale replaced slots are re-adopted.
       expect(parentWasi.descriptors.get(fdKeep)).toBeDefined()
-      ;[fdA, fdBRo, fdC, fdD].forEach((fd, index) =>
-        expectRebound(parentWasi.descriptors, fd, staleIncs[index]),
-      )
+      for (const [index, fd] of [fdA, fdBRo, fdC, fdD].entries())
+        expectRebound(parentWasi.descriptors, fd, staleIncs[index])
 
       parentFs.client.closeFdSync(peerC)
       parentFs.client.closeFdSync(sA!.fd)
@@ -1327,73 +1337,6 @@ function expectRebound(
   expect(descriptorSlotIncarnation(entry!)).not.toBe(staleIncarnation)
 }
 
-function createTestOwnerHarness(
-  sharedFs: SharedFilesystem,
-  parentIdentity: VfsIdentity,
-  descriptors: DescriptorTable,
-  codec: ReturnType<typeof createFilesystemDescriptorCodec>,
-  contextKeyStart: number,
-) {
-  const launches: OwnerSpawnLaunchPayload[] = []
-  const owner = new ProcessOwnerService({
-    postMessage(msg: OwnerPageMessage) {
-      if (msg.type === "launch" && msg.payload.kind === "spawn") launches.push(msg.payload)
-    },
-  })
-  const ownerLane = sharedFs.openSpawnLane(() => {})
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const ownerIds = new ProcessIdentityAllocator()
-  const ownerRoot = createWorkerProcessTransport({ identity: ownerIds.buffer, capacity: 8 })
-  const pipeRegistry = new PipePublicationRegistry({ processCapacity: 8 })
-  pipeRegistry.registerProcess(ownerRoot.pid)
-  const vfsAllocator = new SharedArrayBuffer(8)
-  Atomics.store(new Int32Array(vfsAllocator), 1, contextKeyStart)
-  const area = allocateOwnerRequestArea()
-  const imageLane = new OwnerRequestLane(area, doorbell)
-  const ownerClient = new WorkerProcessClient({
-    transport: ownerRoot,
-    descriptors,
-    codec,
-    postMessage() {},
-  })
-  owner.handle({ type: "doorbell", doorbell })
-  owner.handle({ type: "kernel", lane: ownerLane.sab, epoch: ownerLane.ownerEpoch })
-  owner.handle({
-    type: "root",
-    key: 1,
-    directory: ownerRoot.directory,
-    identity: ownerIds.buffer,
-    pipeRegistry: pipeRegistry.handle(),
-    vfsAllocator,
-  })
-  owner.handle({
-    type: "image",
-    key: 10,
-    root: 1,
-    directory: ownerRoot.directory,
-    slot: workerProcessState(ownerRoot).slot,
-    pid: ownerRoot.pid,
-    generation: ownerRoot.generation,
-    contextKey: parentIdentity.contextKey,
-    caller: parentIdentity.caller,
-    lane: area.lane,
-    body: area.body,
-  })
-  return {
-    launches,
-    ownerRoot,
-    ownerClient,
-    publishAndAwait: (req: OwnerSpawnRequest) => awaitOwnerReply(imageLane, req),
-    async close(): Promise<void> {
-      owner.handle({ type: "retire-image", key: 10 })
-      owner.handle({ type: "release-root", key: 1 })
-      owner.handle({ type: "kernel-stopped" })
-      await sharedFs.fenceSpawnLane(ownerLane.laneId)
-      sharedFs.releaseSpawnLane(ownerLane.laneId)
-    },
-  }
-}
-
 test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted after descriptor capture", async () => {
   await withSharedFs(async (sharedFs) => {
     const parentIdentity = sharedFs.createIdentity()
@@ -1465,7 +1408,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         parentIdentity.contextKey,
         okChildPid,
         [s1!.fd],
-        { taskPid: okChildPid, parentTaskPid: 0 },
+        { taskPid: okChildPid },
         [s1!.slotIncarnation],
       )
       expect(clonedOk).toEqual([0])
@@ -1565,17 +1508,6 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
     }
   })
 })
-
-async function awaitOwnerReply(lane: OwnerRequestLane, req: OwnerSpawnRequest): Promise<number> {
-  const id = lane.publish(encodeOwnerRequest(req), () => {})
-  const deadline = Date.now() + 5_000
-  let reply: number | undefined
-  while ((reply = lane.result(id)) === undefined) {
-    if (Date.now() > deadline) throw new Error("owner spawn reply timed out")
-    await new Promise((resolve) => setTimeout(resolve, 1))
-  }
-  return reply
-}
 
 test("exact posix_spawn and exact exec preserve canonical socket inheritance, dup2, cloexec, and atomic slotIncarnation verification", async () => {
   await withSharedFs(async (sharedFs) => {

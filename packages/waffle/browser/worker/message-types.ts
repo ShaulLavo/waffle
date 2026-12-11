@@ -11,4 +11,6 @@ export const WorkerMessageType = objectFreeze({
   CLEANUP_ERROR: "cleanup-error",
   OBSERVATION_ERROR: "observation-error",
   DEFAULT_SIGNAL: "default-signal",
+  THREAD_STARTED: "thread-started",
+  THREAD_RETURNED: "thread-returned",
 })

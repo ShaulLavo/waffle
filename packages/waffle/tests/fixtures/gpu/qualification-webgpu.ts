@@ -1,4 +1,5 @@
 import { canvasSize } from "./qualification-contract.js"
+import { describeValue } from "../../support/describe-value.js"
 
 // TypeScript's DOM declarations include WebGPU interfaces but omit these native constants.
 declare const GPUBufferUsage: { COPY_SRC: number; COPY_DST: number; MAP_READ: number }
@@ -46,7 +47,7 @@ async function sharedUpload(device: GPUDevice): Promise<{ kind: string; detail?:
   }
   const validation = await device.popErrorScope()
   if (failure || validation)
-    return { kind: "unsupported", detail: String(failure ?? validation?.message) }
+    return { kind: "unsupported", detail: describeValue(failure ?? validation?.message) }
   return { kind: "supported" }
 }
 

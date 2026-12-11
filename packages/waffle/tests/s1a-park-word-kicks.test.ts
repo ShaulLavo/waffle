@@ -17,7 +17,7 @@ import {
   subscribeVfsRuntimeHooks,
   ThreadParkHold,
   ThreadParkManager,
-} from "../browser/process-broker/thread-park.js"
+} from "../browser/process-broker/threads/park.js"
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js"
 import {
   KernelSocketEndpoint,
@@ -96,14 +96,14 @@ import { SharedFilesystem } from "../browser/shared-fs.js"
 import { NetConnectError, type NetOutboundStream } from "../browser/net/outbound.js"
 import { groupLinkProgram } from "./fixtures/group-link-program.js"
 import { createNetHarness } from "./fixtures/n1-socket-harness.js"
-import { compileWat } from "./fixtures/stop-runtime.js"
+import { compileWat } from "./fixtures/preview1-runtime.js"
 import { guestModule } from "./fixtures/publication-wasm.js"
 
 const cleanups: (() => void | Promise<void>)[] = []
 const ignoreError = () => {}
 
 afterEach(async () => {
-  for (const step of cleanups.splice(0).reverse()) await step()
+  for (const step of cleanups.splice(0).toReversed()) await step()
 })
 
 async function waitUntil(check: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
@@ -325,6 +325,9 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
       type: "root",
       key: 1,
       directory: transport.directory,
+      slot: transport.slot,
+      pid: transport.pid,
+      contextKey: 0,
       identity: transport.identity,
       pipeRegistry: registry.handle(),
       vfsAllocator: new SharedArrayBuffer(4),
@@ -541,7 +544,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     const worker = Reflect.get(fs, "kernelWorker") as Worker
     worker.terminate()
     const pendingGuest = guest.stat(encodeBytePath("/after-crash"))
-    const pendingAuth = auth.spawnFds(1, 2, [0], { taskPid: 2, parentTaskPid: 0 })
+    const pendingAuth = auth.spawnFds(1, 2, [0], { taskPid: 2 })
     await waitUntil(
       () =>
         Atomics.load(ctrlGuest, WORD_REPLY_KICK_ARMED) === 1 &&
@@ -1435,7 +1438,8 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
       },
     )
     expect(hold.isReleased).toBe(false)
-    host.retireImage(key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(key)
     expect(hold.isReleased).toBe(true)
   })
 
@@ -1510,7 +1514,8 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const origStop = host.stopOwnedWorker.bind(host)
     host.stopOwnedWorker = () => {
       try {
-        origStop()
+        // The replacement's own rejection is the outcome under test, not the real stop's.
+        void Promise.resolve(origStop()).catch(() => {})
       } catch {
         /* ignore */
       }

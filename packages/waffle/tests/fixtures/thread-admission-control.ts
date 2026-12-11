@@ -27,6 +27,7 @@ import { testReservations } from "./shared-memory-platform.js"
 import type { StagedSuccessor } from "../../browser/process-broker/contracts.js"
 import { attachOwner, guestChannel, inProcessOwner } from "../owner-page-helpers.js"
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js"
+import { noRootRecord } from "./unused-process-filesystem.js"
 import { mainImageOwner } from "./image-owner.js"
 import { publishHostSpawn } from "../../proc/owner/host-spawn.js"
 
@@ -72,12 +73,12 @@ async function acceptHandle(entry: AdmissionActor, handle: ProcessHandle, events
     },
   }
 }
-function observeStop(
+function observeStop<T extends void | Promise<void>>(
   entry: AdmissionActor,
-  stopping: void | Promise<void>,
+  stopping: T,
   events: Event[],
   prefix: string,
-) {
+): T {
   const event = (phase: string) => events.push({ phase, pid: entry.pid, serial: entry.serial })
   if (stopping)
     void stopping.then(
@@ -135,8 +136,7 @@ export async function admissionControl(capacity = 16) {
     override terminate(): Promise<void> {
       if (this.stopping) return this.stopping
       const stopping = (this.stopping = this.stopNow())
-      observeStop(this.entry, stopping, events, "native-stop")
-      return stopping
+      return observeStop(this.entry, stopping, events, "native-stop")
     }
     private async stopNow() {
       const entry = this.entry
@@ -155,6 +155,7 @@ export async function admissionControl(capacity = 16) {
     processOwnerWorker: owner.source,
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       // Page receipt mints each spawned child's identity; its sections name the child's actor.
       async attachSpawned(): Promise<StagedSuccessor> {
         const entry = actor(0, supplied)

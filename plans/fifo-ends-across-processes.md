@@ -1,0 +1,57 @@
+# FIFO ends across processes
+
+Status: Approved. Section 1 is on `main`; sections 2 to 4 remain.
+
+FIFO open serves every FIFO end through the fs kernel. Exec, spawn and fork carry a FIFO end by its
+kernel slot, as they carry a relayed plain-pipe end, so the end works in a child, an exec successor
+and a fork child as in the process that opened it.
+
+## 1. A FIFO end crosses on the adopted slot path (done)
+
+A relayed FIFO end is marked `markSlotRelayedEndpoint` (`core/relay/pipe.ts`), the marker the
+relayed plain-pipe end uses, so the descriptor codec exports it as a `ResourceKind.ENDPOINT` token
+by its `(fd, incarnation)`. The kernel clones a slot it relays by slot
+(`ProcessFdTable.relaysBySlot`): a pipe end whose ring the parent's table holds, or a FIFO end. A
+staged table reports either as an endpoint entry. The child adopts the end through the relay
+(`DescriptorTable.adoptEndpoint`) and never maps it as a ring binding. A FIFO end's ring
+reservation belongs to its open file description, so `inheritHolds` takes none for it: every copy
+is a reference to the same description, the FIFO node's reader and writer counts do not change when
+an end crosses, and end of file and `EPIPE` follow the description's last close in any process.
+
+`tests/fifo-ends-across-processes.test.ts` covers a FIFO writer and a FIFO reader crossing into a
+spawned child by both clone paths, into an exec successor, into a fork child, and from a fork child
+into its exec successor; in each the other side sees end of file or `EPIPE` only once the last copy
+closes. `tests/fifo-open.test.ts` checks that exact and legacy spawn and exec export the end as an
+endpoint token.
+
+## 2. `addopen` closes first
+
+`applyExactOpen` (`proc/owner/exact-stage.ts`) emits the release of the target's old binding before
+its `OPEN` action: a `CLOSE` of the old kernel fd through `releaseKernelFdRef`, a `GUEST_CLOSE` for a
+page-pipe or deferred-pipe binding, and, when a single-reference VFS slot is reused in place, a
+`CLOSE` of that fd before the `OPEN` at the same number. The kernel's `installAt` then never replaces
+a live slot on an open, which a FIFO open that parks would otherwise need.
+
+Test: `addopen` close-first through `planExactStage`, with a pipe-bound target and a dup-shared
+target, against the native oracle.
+
+## 3. Tests through real programs
+
+- On the default launcher, a guest spawns a child with a FIFO reader as its stdin, and the child
+  reads the writer's bytes and then end of file. The page's descriptor codec, which registers a
+  guest's spawn, refuses an endpoint token today ("endpoint import requires a relaying lane"), so
+  this lands once that codec records the token for the child's lane to adopt.
+- `cat < fifo` in bash reads a writer's bytes, and `exec 3<fifo; child` reads through fd 3.
+- A spawn file action that opens a FIFO (`posix_spawn_file_actions_addopen`) parks until a writer
+  arrives, as Linux's does in the child.
+
+## 4. Tests deferred from FIFO open
+
+The paths, rendezvous, abandoned `CREATE`, holder pid, cross-root and owner-fault tests landed in
+`tests/fifo-open-paths.test.ts`, `tests/fifo-cross-root.test.ts`, `tests/fifo-owner-fault.test.ts`
+and the process-groups libc guest. One remains:
+
+- A `mkfifo` utility row. No program package ships a `mkfifo` utility yet, and the `posix-modes`
+  `fifo` case covers `mkfifo(3)`. The row lands with the package that adds the utility.
+
+Done when every test above passes on Bun and in Chromium, Firefox and WebKit Workers.

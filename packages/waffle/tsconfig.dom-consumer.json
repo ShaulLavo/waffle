@@ -14,7 +14,6 @@
     "browser/fs-worker.ts",
     "vfs/index.ts",
     "tests/fixtures/interrupt-dom-consumer.ts",
-    "thread/guest-imports.ts",
     "support.ts"
   ]
 }

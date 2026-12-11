@@ -58,7 +58,7 @@ import {
 } from "./spawn.js"
 import { ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js"
 import { IdentityCounter } from "../../vfs/transport/lane-layout.js"
-import { OwnerControlType, OwnerPageType } from "./message-types.js"
+import { type OwnerControlType, OwnerPageType } from "./message-types.js"
 import { requestNeedsAttachment } from "./attachment.js"
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js"
 import { ResourceKind } from "./resource-kind.js"
@@ -227,6 +227,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
   }
   if (
     parent.processKind === "thread" ||
+    image.root.threads?.hasSiblings(image.key) ||
     directoryHasProcessSibling(image.handle, parent.processIdentity.pid)
   ) {
     return -ENOSYS
@@ -384,8 +385,9 @@ function checkedForkExitOutcome(
 
 /**
  * Option A `FORK_EXIT`: atomically retires the child VFS context BEFORE turn C commits, then
- * activates the reserved terminal credit, publishes the preset outcome in place (`STARTED = 4n`),
- * skips `commandTransferFailed`, and posts `OwnerPresetOutcomePayload`.
+ * activates the reserved terminal credit, publishes the preset outcome in place (`STARTED = 4n`)
+ * on a row that names the forking image's context, skips `commandTransferFailed`, and posts
+ * `OwnerPresetOutcomePayload`.
  */
 export async function serveForkExit(
   image: OwnerImage,
@@ -415,6 +417,10 @@ export async function serveForkExit(
       reservation.pid,
       { kind: RowPublishKind.PRESET_OUTCOME, outcome },
       {
+        // The child ran in a copy of this image, so its zombie names the image's context. The
+        // key is fixed for the image's life, so it is the one the fork copied; `/proc` keeps the
+        // context's name and ids for the row after a later exec retires it.
+        contextKey: image.contextKey,
         armWitness: false,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, false, false),
       },
@@ -637,6 +643,7 @@ function commitForkExec(
       initializeSignals: (signalCells) => initializeForkExecSignals(signalCells, signals),
     },
     {
+      contextKey: prepared.contextKey,
       armWitness: false,
       checkParent: (liveParent) => checkLiveParent(image, liveParent, false, true),
     },

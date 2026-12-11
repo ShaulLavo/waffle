@@ -15,7 +15,8 @@ import { NodeKinds } from "../../core/node-kinds.js"
 import { SLOT_CLOSED } from "../../core/slot-closed.js"
 import { SlotKind } from "../../core/slot-kind.js"
 import { Errno, VfsErrnoError } from "../errno.js"
-import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js"
+import { FD_FLAG_CLOEXEC } from "../fcntl-fd-flags.js"
+import type { GenerationStep, SlotDescription } from "../kernel/ofd.js"
 import type { SharedSlotSnapshot, SlotKindValue } from "../kernel/slot-table.js"
 import type { GrantRequirement } from "../transport/grant-requirements.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
@@ -238,6 +239,7 @@ export function createVfsDescriptorControl(
       }
       return requirements.length === 0 ? run() : client.withGrantRights(requirements, run)
     },
+    rerunReplaced: (call, args) => client.rerunReplaced(call, args),
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
     releaseHandles: (handles) => host.releaseOpenHandles(handles),
@@ -260,13 +262,12 @@ export function createVfsDescriptorControl(
       return slotCall(() => {
         const replacedHold =
           options.replaced === undefined ? undefined : host.endpointHold(options.replaced)
-        const { description, releaseReplaced } = dup2Slot(client, src.fd, target, {
+        const description = dup2Slot(client, src.fd, target, {
           cloexec: options.cloexec,
           move: options.move,
           expectedSrcIncarnation: src.slotIncarnation,
-          replacedHeld: replacedHold !== undefined,
+          replacedHold,
         })
-        if (releaseReplaced) replacedHold?.()
         // The replaced slot is gone: forget its record before a record names the new one.
         if (options.replaced !== undefined) host.discardOpenHandle(options.replaced)
         if (!options.move)
@@ -305,21 +306,21 @@ export function createVfsDescriptorControl(
           holdInstalledEndpoint(host, ends?.[1], slots[1], described(slots[1], ENDPOINT_NODE_KIND)),
         ] as const
       }),
-    slotOccupied: (fd) => {
+    slotOccupied: (fd, wait) => {
       let status = client.readSlotStatus(fd)
       // Before the owner acknowledges the lane's attach its slot table reads nothing: wait for the
       // acknowledgement, as any request would, and read again. The acknowledgement can land between
       // the read and the wait, so an empty read always settles rather than first asking whether
       // the attach is still pending.
-      if (status === undefined && client.settleAttachSync()) {
+      if (status === undefined && client.settleAttachSync(wait)) {
         status = client.readSlotStatus(fd)
       }
       return status !== undefined && status !== SLOT_CLOSED
     },
-    listSlots: () => {
+    listSlots: (wait) => {
       // As in `slotOccupied`: the slot table reads nothing until the attach is acknowledged, and
       // settling returns at once when it already is.
-      client.settleAttachSync()
+      client.settleAttachSync(wait)
       return client.listSlots()
     },
     adoptSlot: (fd) =>
@@ -334,6 +335,7 @@ export function createVfsDescriptorControl(
           relay: description.relay,
           directoryWake: description.directoryWake,
           viaCtty: description.viaCtty,
+          kernelStatus: description.kernelStatus,
         }
       }),
     closeSlot: (fd) => {

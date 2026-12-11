@@ -37,6 +37,7 @@ import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.j
 import {
   StatFlagBit,
   VfsOpcode,
+  WATCH_CELL_SEQ,
   WORD_WATCH_CELLS_BASE,
   WORD_WATCH_KICK_ARMED,
 } from "../../vfs/transport/lane-layout.js"
@@ -382,7 +383,49 @@ function initWorker(msg: SocketWorkerInit): void {
 const SCRATCH_OUT = 64
 const SCRATCH_LEN = 80
 const SCRATCH_BUF = 4096
-const NOT_HANDLED = Symbol("not-handled")
+/** Socket syscalls, served by `runNetCommand`. */
+const NET_OPS = [
+  "socket",
+  "socketpair",
+  "bind",
+  "listen",
+  "connect",
+  "accept4",
+  "getsockname",
+  "getpeername",
+  "getsockopt",
+  "setsockopt",
+  "send",
+  "recv",
+  "sendto",
+  "recvfrom",
+  "shutdown",
+] as const
+type NetCommand = Extract<SocketWorkerCommand, { readonly op: (typeof NET_OPS)[number] }>
+const netOps: ReadonlySet<string> = new Set(NET_OPS)
+function isNetCommand(cmd: SocketWorkerCommand): cmd is NetCommand {
+  return netOps.has(cmd.op)
+}
+
+/** Kernel descriptor and filesystem fixture operations, served by `runFsFixtureCommand`. */
+const FS_FIXTURE_OPS = [
+  "kernelFdOf",
+  "adoptSocket",
+  "rawSend",
+  "rawRecv",
+  "fsClose",
+  "fsCycle",
+  "fillFds",
+  "closeFds",
+] as const
+type FsFixtureCommand = Extract<
+  SocketWorkerCommand,
+  { readonly op: (typeof FS_FIXTURE_OPS)[number] }
+>
+const fsFixtureOps: ReadonlySet<string> = new Set(FS_FIXTURE_OPS)
+function isFsFixtureCommand(cmd: SocketWorkerCommand): cmd is FsFixtureCommand {
+  return fsFixtureOps.has(cmd.op)
+}
 
 const SCRATCH_ADDR = 2048
 const SCRATCH_FLAGS = 72
@@ -429,12 +472,7 @@ function runRecvFrom(
   }
 }
 
-function runNetCommand(
-  e: WorkerEnv,
-  view: DataView,
-  bytes: Uint8Array,
-  cmd: SocketWorkerCommand,
-): unknown {
+function runNetCommand(e: WorkerEnv, view: DataView, bytes: Uint8Array, cmd: NetCommand): unknown {
   switch (cmd.op) {
     case "socket": {
       const errno = e.net.socket!(cmd.domain, cmd.type, cmd.protocol, SCRATCH_OUT)
@@ -546,8 +584,6 @@ function runNetCommand(
       return runRecvFrom(e, view, bytes, cmd)
     case "shutdown":
       return { errno: e.net.shutdown!(cmd.fd, cmd.how) }
-    default:
-      return NOT_HANDLED
   }
 }
 
@@ -597,7 +633,7 @@ function fillProcessFds(e: WorkerEnv, seedPath: string): { readonly fds: number[
   }
 }
 
-function runFsFixtureCommand(e: WorkerEnv, cmd: SocketWorkerCommand): unknown {
+function runFsFixtureCommand(e: WorkerEnv, cmd: FsFixtureCommand): unknown {
   switch (cmd.op) {
     case "kernelFdOf": {
       const entry = e.wasi.descriptors.get(cmd.fd)
@@ -641,8 +677,6 @@ function runFsFixtureCommand(e: WorkerEnv, cmd: SocketWorkerCommand): unknown {
     case "closeFds":
       for (const fd of cmd.fds) e.fs.client.closeFdSync(fd)
       return { closed: cmd.fds.length }
-    default:
-      return NOT_HANDLED
   }
 }
 
@@ -650,10 +684,8 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
   const e = requireEnv()
   const view = new DataView(e.memory.buffer)
   const bytes = new Uint8Array(e.memory.buffer)
-  const netResult = runNetCommand(e, view, bytes, cmd)
-  if (netResult !== NOT_HANDLED) return netResult
-  const fsResult = runFsFixtureCommand(e, cmd)
-  if (fsResult !== NOT_HANDLED) return fsResult
+  if (isNetCommand(cmd)) return runNetCommand(e, view, bytes, cmd)
+  if (isFsFixtureCommand(cmd)) return runFsFixtureCommand(e, cmd)
 
   switch (cmd.op) {
     case "close":
@@ -784,7 +816,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       const dirHandle = e.fs.preopen(cmd.dirPath)
       const watchId = e.fs.watches!.open(dirHandle, false, 0)
       const ctrl = new Int32Array(cmd.laneSab, 0, 64)
-      const watchSeqIndex = WORD_WATCH_CELLS_BASE + 3
+      const watchSeqIndex = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
       const watchBefore = Atomics.load(ctrl, watchSeqIndex)
       const dirWake = new Int32Array(cmd.directoryWake, cmd.directoryWakeByteOffset, 1)
       const readyCell = new Int32Array(cmd.readySab, 0, 1)

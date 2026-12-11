@@ -10,16 +10,28 @@ import {
   Int32ArrayConstructor,
   objectFreeze,
   sharedArrayBufferByteLength,
+  Uint32ArrayConstructor,
 } from "../intrinsics.ts"
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts"
 import { ProcessErrno, ProcessError } from "../types.ts"
 
+/* The directory is a header, then one row per process slot, then one row per job slot. */
 export const HEADER_BYTES = 32
+/** Bytes of one BigInt64 word, in the header and in every row. */
+const WORD_BYTES = 8
+/** BigInt64 words before the first row. */
+export const HEADER_WORDS = HEADER_BYTES / WORD_BYTES
 /** Header Int32 word at byte 0: seqlock bumped before (even -> odd) and after (odd -> even)
  * every process-owner membership write so lock-free readers always see a coherent snapshot. */
 export const MEMBERSHIP_SEQ_OFFSET = 0
-/** Header word whose low and high halves are one past the highest process and job slot ever
- * claimed. Both halves only grow. */
+/** Header Int32 word bumped and notified on every change that a waiter may care about. */
+const WAKE_OFFSET = 4
+/** Header BigInt64 word holding the directory's random identity, written once at creation. */
+const DOMAIN_OFFSET = 8
+/** Header BigInt64 word packing the active, reserved and intent admission counts. */
+const ADMISSION_OFFSET = 16
+/** Header BigInt64 word whose low and high halves are one past the highest process and job slot
+ * ever claimed. Both halves only grow. */
 export const SLOTS_USED = 3
 /** Int32 cells of one process's signal state, stored in `ProcessRow.SIGNAL_STATE`. */
 export const SIGNAL_STATE_WORDS = 65
@@ -42,6 +54,8 @@ export const ProcessRow = objectFreeze({
   NATIVE_RETURN: 78,
   DIAGNOSTIC: 79,
 } as const)
+/** Low bits of an outcome word: 0 while the process runs, its exit kind once it has exited. */
+export const OUTCOME_TAG_MASK = 3n
 /** Word indexes of a job row. Word 0 is the row token. */
 export const JobRow = objectFreeze({
   OWNER: 1,
@@ -80,6 +94,8 @@ export const ObservationState = objectFreeze({ ACTIVE: 1, TERMINATED: 2 } as con
 export const PROCESS_ID = ProcessRow.DIAGNOSTIC + START_DIAGNOSTIC_WORDS
 export const PROCESS_PARENT = PROCESS_ID + 1
 export const PROCESS_KIND = PROCESS_ID + 2
+/** Values of the `PROCESS_KIND` word. */
+export const ProcessKindWord = objectFreeze({ LEADER: 0, THREAD: 1 } as const)
 export const IMAGE_ADMISSION = PROCESS_ID + 3
 // POSIX membership: logical pids of the process group and session leaders.
 // Only proc/owner/ writes them; guests only read them for getpgid and getsid.
@@ -101,8 +117,35 @@ export const PROCESS_SIGCHLD_INFO = PROCESS_ID + 11
 export const NO_SIGCHLD_INFO = 0n
 /** The process arbiter (`proc/directory/arbiter.ts`): `RUNNING`, `EXECING(tid)` or `EXITING`. Zeroed on row reuse. */
 export const PROCESS_ARBITER = PROCESS_ID + 12
-export const PROCESS_WORDS = PROCESS_ID + 13
+/**
+ * The logical process's run state, a `RunState` value. Only `publishRunState` in
+ * `proc/owner/stop.ts` writes it, on the anchor row. Zeroed (`RUNNING`) on row reuse.
+ */
+export const PROCESS_RUN_STATE = PROCESS_ID + 13
+/**
+ * The filesystem context key the image on this row runs in, written by the owner turn that binds
+ * it: spawn and fork commit, exec commit, root registration, and a fork child that exits without
+ * exec, which names the context of the image it forked from. Every publication writes it, as
+ * `NO_CONTEXT` for a row that names none. A change of this word marks a new image for `/proc`
+ * readers.
+ */
+export const PROCESS_CONTEXT = PROCESS_ID + 14
+/** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
+export const NO_CONTEXT = 0
+export const PROCESS_WORDS = PROCESS_ID + 15
+
+/** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
+export const RunState = objectFreeze({
+  RUNNING: 0,
+  /** A job-control stop that not every image has acknowledged yet. */
+  SLEEPING: 1,
+  /** A completed job stop. */
+  STOPPED: 2,
+} as const)
+export type RunState = (typeof RunState)[keyof typeof RunState]
 export const JOB_WORDS = 10
+/** Each unit of capacity is one process row and one job row. */
+const SLOT_BYTES = (PROCESS_WORDS + JOB_WORDS) * WORD_BYTES
 
 export const SigchldFlags = objectFreeze({
   NONE: 0,
@@ -142,7 +185,6 @@ export function unpackSigchldInfo(word: bigint): SigchldInfo {
   }
 }
 
-const ADMISSION_BYTE_OFFSET = 16
 const ACTIVE_MASK = 0xffffn
 const RESERVED_SHIFT = 16n
 const RESERVED_MASK = 0xffffn
@@ -154,9 +196,12 @@ export const DIRECTORY_MAX_ACTIVE = 0xffffn
 export const DIRECTORY_MAX_RESERVED = 0xffffn
 export const DIRECTORY_MAX_INTENT = 0x7fffffffn
 
+export function directoryBytes(capacity: number): number {
+  return HEADER_BYTES + capacity * SLOT_BYTES
+}
+
 export function directoryCapacity(directory: SharedArrayBuffer): number {
-  const capacity =
-    (sharedArrayBufferByteLength(directory) - HEADER_BYTES) / ((PROCESS_WORDS + JOB_WORDS) * 8)
+  const capacity = (sharedArrayBufferByteLength(directory) - HEADER_BYTES) / SLOT_BYTES
   if (!Number.isInteger(capacity) || capacity < 1) throw new TypeError("invalid process directory")
   return capacity
 }
@@ -171,19 +216,39 @@ export function directoryRow(
     throw new TypeError("invalid process directory slot")
   return new BigInt64ArrayConstructor(
     directory,
-    HEADER_BYTES + (job ? capacity * PROCESS_WORDS + slot * JOB_WORDS : slot * PROCESS_WORDS) * 8,
+    HEADER_BYTES +
+      (job ? capacity * PROCESS_WORDS + slot * JOB_WORDS : slot * PROCESS_WORDS) * WORD_BYTES,
     job ? JOB_WORDS : PROCESS_WORDS,
   )
 }
 
+export function directoryWake(directory: SharedArrayBuffer): Int32Array {
+  return new Int32ArrayConstructor(directory, WAKE_OFFSET, 1)
+}
+
+export function directoryDomain(directory: SharedArrayBuffer): bigint {
+  return atomicsLoad(new BigInt64ArrayConstructor(directory, DOMAIN_OFFSET, 1), 0)
+}
+
+/** The domain word as its two Uint32 halves. */
+export function directoryDomainWords(directory: SharedArrayBuffer): Uint32Array {
+  return new Uint32ArrayConstructor(directory, DOMAIN_OFFSET, 2)
+}
+
+/** The domain as the string that keys a directory in host maps. */
+export function directoryDomainId(directory: SharedArrayBuffer): string {
+  const words = directoryDomainWords(directory)
+  return `${words[0]}:${words[1]}`
+}
+
 export function wakeDirectory(directory: SharedArrayBuffer): void {
-  const wake = new Int32ArrayConstructor(directory, 4, 1)
+  const wake = directoryWake(directory)
   atomicsAdd(wake, 0, 1)
   atomicsNotify(wake, 0)
 }
 
 function admissionWord(directory: SharedArrayBuffer): BigInt64Array {
-  return new BigInt64ArrayConstructor(directory, ADMISSION_BYTE_OFFSET, 1)
+  return new BigInt64ArrayConstructor(directory, ADMISSION_OFFSET, 1)
 }
 
 function admissionActive(word: bigint): bigint {

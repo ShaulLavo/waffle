@@ -24,12 +24,12 @@ import { createWorkerProcessTransport, workerProcessState } from "../proc/worker
 import type { WorkerPipeDescriptorToken } from "../proc/worker-pipes.js"
 import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts"
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js"
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 import { TestVfs } from "./vfs-test-fs.js"
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 function makeControlCell(): ControlCells {
@@ -566,7 +566,7 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
     const mem = new Int32Array(run.launched.request.memory.buffer)
     let woken = 0
     await waitUntil(() => {
-      woken = waker.imports.futex_wake!(64, 1)
+      woken = waker.imports.futex_wake(64, 1)
       return woken > 0
     })
     expect(woken).toBe(1)
@@ -860,7 +860,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       compileWat("pure-shared-cpu-loop.wat", loopWat),
       compileWat("pure-shared-cpu-parent.wat", parentWat),
     ])
-    const runtime = createStopRuntime()
+    const runtime = createPreview1Runtime()
     cleanup.push(() => runtime.dispose())
 
     runtime.registerAdapter("shared-cpu", (context, service) =>
@@ -1160,7 +1160,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       compileWat("wait-job-waiter.wat", waiterWat),
       compileWat("wait-job-gp.wat", gpWat),
     ])
-    const runtime = createStopRuntime()
+    const runtime = createPreview1Runtime()
     cleanup.push(() => runtime.dispose())
     await runtime.filesystem.writeFile("/bin/gc", gcBytes, { mode: 0o755 })
     await runtime.filesystem.writeFile("/bin/waiter", waiterBytes, { mode: 0o755 })

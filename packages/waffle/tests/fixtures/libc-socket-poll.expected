@@ -1,0 +1,71 @@
+connected OUT
+peer-fin IN|OUT
+peer-fin-shut-wr IN|OUT|HUP
+shut-wr OUT
+full 0
+full-shut-wr OUT
+shut-rd IN|OUT
+shut-rd-shut-wr IN|OUT|HUP
+fresh OUT|HUP
+connect ECONNREFUSED
+refused IN|OUT|HUP
+reset-unread IN|OUT|ERR|HUP
+reset-read -1 ECONNRESET
+reset-read-again 0
+reset-after-read IN|OUT|HUP
+reset-send -1 EPIPE
+reset-queued-read 3
+reset-queued-read-again -1 ECONNRESET
+reset-after-fin IN|OUT|ERR|HUP
+reset-after-fin-read 0
+reset-after-fin-so-error EPIPE
+reset-linger IN|OUT|ERR|HUP
+reset-linger-send -1 ECONNRESET
+reset-linger-read 0
+reset-after-shut-wr IN|OUT|ERR|HUP
+reset-after-shut-wr-read -1 ECONNRESET
+closed-both-ways IN|OUT|HUP
+closed-both-ways-so-error 0
+closed-both-ways-read 0
+closed-peer IN|OUT
+closed-peer-send 1
+closed-peer-reset IN|OUT|ERR|HUP
+closed-peer-read 0
+closed-peer-so-error EPIPE
+closed-peer-send-again -1 EPIPE
+half-closed-send 1
+half-closed IN|OUT
+unix-fresh OUT|HUP
+unix-connected OUT
+unix-shut-wr OUT
+unix-peer-shut-wr IN|OUT
+unix-full 0
+unix-full-shut-wr 0
+unix-peer-closed IN|OUT|HUP
+unix-peer-closed-unread IN|OUT|ERR|HUP
+unix-reset-send -1 EPIPE
+unix-reset-read -1 ECONNRESET
+unix-after-reset IN|OUT|HUP
+unix-after-reset-read 0
+udp-connected OUT
+udp-refused OUT|ERR
+udp-so-error ECONNREFUSED
+udp-after-error OUT
+listener-closed IN|OUT|ERR|HUP
+listener-closed-read -1 ECONNRESET
+listener-closed-read-again 0
+unix-listener-closed IN|OUT|ERR|HUP
+unix-listener-closed-read -1 ECONNRESET
+unix-listener-closed-read-again 0
+empty-connected 0 sigpipe=0
+empty-shut-wr -1 EPIPE sigpipe=1
+empty-shut-wr-write -1 EPIPE sigpipe=1
+empty-closed-peer 0 sigpipe=0
+empty-reset -1 ECONNRESET sigpipe=0
+empty-reset-again -1 EPIPE sigpipe=1
+empty-reset-nosignal -1 EPIPE sigpipe=0
+empty-reset-write -1 EPIPE sigpipe=1
+unix-empty-closed-peer -1 EPIPE sigpipe=1
+unix-empty-shut-wr -1 EPIPE sigpipe=1
+unix-empty-reset -1 EPIPE sigpipe=1
+unix-empty-reset-read -1 ECONNRESET

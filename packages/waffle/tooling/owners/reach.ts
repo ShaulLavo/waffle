@@ -837,7 +837,8 @@ function findUnreachableFiles(
     }
     unreachable.push(relPath)
   }
-  return unreachable.sort()
+  unreachable.sort()
+  return unreachable
 }
 
 function compareFindings(left: DeclarationFinding, right: DeclarationFinding): number {
@@ -864,7 +865,7 @@ function partitionFindings(
     if (!matchesFilters(decl.file, filters)) continue
     checked += 1
     if (live.has(decl.id)) continue
-    const directTests = Array.from(testRefs.get(decl.id) ?? []).sort()
+    const directTests = Array.from(testRefs.get(decl.id) ?? []).toSorted()
     if (testReached.has(decl.id)) {
       testOnly.push({
         file: decl.file,
@@ -896,13 +897,13 @@ export function analyzeReachability(options: ReachOptions = {}): ReachReport {
   const root = dirname(manifestPath)
   const filters = (options.filters ?? []).map(normalizeFilter).filter((value) => value.length > 0)
 
-  const exportRoots = packageRoots(manifestPath).filter(isProduction).sort()
+  const exportRoots = packageRoots(manifestPath).filter(isProduction).toSorted()
   const graph = reachableGraph(exportRoots, root)
   const entryRoots = new Set(exportRoots.concat(graph.workers))
 
   const files = packageFiles(root)
-  const allProd = files.filter(isProduction).sort()
-  const allTests = files.filter(isTestFile).sort()
+  const allProd = files.filter(isProduction).toSorted()
+  const allTests = files.filter(isTestFile).toSorted()
   const programFiles = allProd.concat(allTests).map((path) => resolve(root, path))
   const program = ts.createProgram(programFiles, compilerOptions)
 

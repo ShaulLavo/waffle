@@ -7,7 +7,7 @@ Rust client, the [wgpu backend](wgpu-backend.md), lives outside this repository
 ([where the code lives](guest-graphics.md#where-the-code-lives)).
 
 Prepared: 2026-10-31. Inspected Waffle baseline
-[`9b66e3aa2462771f65ca263745a23c80e2c8fea3`](https://github.com/ShaulLavo/waffle/commit/9b66e3aa2462771f65ca263745a23c80e2c8fea3),
+[`9b66e3aa2462771f65ca263745a23c80e2c8fea3`](https://github.com/waffle-computer/kernel/commit/9b66e3aa2462771f65ca263745a23c80e2c8fea3),
 wgpu `30.0.1` from crates.io, and Horizon
 [`4e833c2fe6cfec9698cff687ded95208e8871061`](https://github.com/horizon-rust/horizon/commit/4e833c2fe6cfec9698cff687ded95208e8871061)
 as the first consumer. Estimates are engineering judgments; no browser numbers are measured yet.
@@ -130,7 +130,7 @@ close(conn) -> 0
     Releases every id and device of the connection. Drop of the last client object calls it.
 ```
 
-If [#286](https://github.com/ShaulLavo/waffle/issues/286) adopts WIT for
+If [#286](https://github.com/waffle-computer/kernel/issues/286) adopts WIT for
 [`runtime_window`](guest-windows.md#guest-abi-runtime_window), these five functions become methods
 of a WIT `connection` resource with the same semantics: `append` takes `list<u8>`, `completions`
 returns a list of typed completion variants, and `payload` returns `list<u8>`. The command records
@@ -228,7 +228,7 @@ than an uncounted growable arena or an unbounded pending queue.
 
 A later, measured optimization lets the service read upload bytes straight from the guest's shared
 memory for `wasm32-wasip1-threads` guests, whose memory is already a `SharedArrayBuffer` owned by
-the process controller in [guest threads](wasi-threads.md). The WebGPU spec allows it
+the process in [guest threads](../docs/host-abi.md#threaded-program-imports). The WebGPU spec allows it
 (`writeBuffer` and `writeTexture` take `AllowSharedBufferSource`). It still needs: each target
 engine accepting such views in practice (G0 measures it),
 the guest keeping the source range alive until the write's sequence number is reached, and the

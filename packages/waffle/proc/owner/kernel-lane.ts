@@ -7,8 +7,11 @@ import type {
 } from "../../vfs/kernel/process-table.js"
 import {
   decodeStageContextReply,
+  encodeSpawnFdsFrame,
   encodeStageContextPayload,
 } from "../../vfs/transport/authority-lane.js"
+import type { ImageRecord } from "../../vfs/kernel/image-record.js"
+import { isVfsErrnoError } from "../../vfs/errno.js"
 import {
   AUTHORITY_INCARNATION_MAX,
   AUX_LEN_NONE,
@@ -17,6 +20,7 @@ import {
   ERRNO_OWNER_LOST,
   GUEST_FRAME_SEQ_START,
   LANE_CONTROL_BYTES,
+  LANE_CONTROL_WORDS,
   LANE_PAYLOAD_BYTES,
   LaneCancel,
   LaneState,
@@ -69,8 +73,6 @@ import { SequenceWait, WakeTick } from "./wake.js"
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250
-/** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
-const PAYLOAD_WORD = LANE_CONTROL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** The fds of every reply other than a successful clone, which no caller reads. */
 const NO_FDS: number[] = []
 const NO_BYTES = new Uint8Array(0)
@@ -110,10 +112,14 @@ export interface LaneStageContextOptions {
   readonly sourceFds?: readonly number[]
   /** Clone only these parent fds, each one the parent holds (`StageContextFlagBit.HELD_FDS`). */
   readonly heldFds?: readonly number[]
+  /** The parent fds whose held pipe ends the child keeps by slot (`StageContextRequest`). */
+  readonly endpointFds?: readonly number[]
   readonly guestFds?: readonly StageGuestFdSpec[]
   readonly hasMachineId?: boolean
   readonly includeCwd?: boolean
   readonly expectedGrants?: readonly StageExpectedGrant[]
+  /** The program the child runs; absent, it keeps its parent's. */
+  readonly image?: ImageRecord
 }
 
 /** How a lane call reads its reply: not at all, as integers, or as a byte frame. */
@@ -154,6 +160,12 @@ export class LaneKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
   private ctrl: Int32Array | undefined
   private payloadBytes: Uint8Array | undefined
+  /**
+   * Where a call encodes its payload before `writeFrame` copies it into the lane, made on the
+   * first call that sends one. Calls run one at a time and nothing keeps a view of it past its
+   * call, so one buffer serves every call.
+   */
+  private scratch: Uint8Array | undefined
   private tail: Promise<void> = PromiseConstructor.resolve()
   private incarnation = 0
   private lost = false
@@ -183,7 +195,10 @@ export class LaneKernel {
     }
   }
 
-  /** Clone `fds` of `sourceContext` into new context `childContext`, which runs for `task`. */
+  /**
+   * Clone `fds` of `sourceContext` into new context `childContext`, which runs for `task` and, when
+   * `image` is given, that program; without it the child keeps the source's.
+   */
   spawnFds(
     sourceContext: number,
     childContext: number,
@@ -191,15 +206,18 @@ export class LaneKernel {
     task: TaskBinding,
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
+    image?: ImageRecord,
   ): Promise<number[]> {
     return this.turn(async () => {
       const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets)
+      const framed =
+        image === undefined ? undefined : spawnFdsPayload(image, wireWords, this.payloadScratch())
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
-        flags,
+        flags: framed === undefined ? flags : flags | SpawnFdsFlagBit.WITH_IMAGE,
         arg0: BigInt(sourceContext),
         arg1: BigInt(childContext),
         arg2: packTaskBinding(task),
-        fds: wireWords,
+        ...(framed === undefined ? { fds: wireWords } : { payload: framed }),
         readReply: ReplyRead.INTS,
       })
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published)
@@ -211,40 +229,9 @@ export class LaneKernel {
   /** Stage a full successor context with ordered `posix_spawn` file actions and implicit preopens (I6). */
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
-      const byContextKey = options.parentContextKey !== undefined
-      const selectedFds = options.sourceFds ?? options.heldFds
-      const hasSelectedFds = selectedFds !== undefined
-      const hasGuestFds = options.guestFds !== undefined
-      let flags = 0
-      if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK
-      if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC
-      if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY
-      if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS
-      if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS
-      if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID
-      if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS
-      if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD
-      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentContext ?? 0)
-      const actions = options.actions ?? []
-      const preopens = options.preopens ?? []
-      const expectedGrants = options.expectedGrants ?? []
-      if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS
-      let payload: Uint8Array | undefined
-      if (
-        actions.length > 0 ||
-        preopens.length > 0 ||
-        hasSelectedFds ||
-        hasGuestFds ||
-        expectedGrants.length > 0
-      ) {
-        const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES)
-        const written = encodeStageContextPayload(actions, preopens, scratch, {
-          ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
-          ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
-          ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
-        })
-        payload = scratch.subarray(0, written)
-      }
+      const arg0 = options.parentContextKey ?? BigInt(options.parentContext ?? 0)
+      const flags = stageContextFlags(options)
+      const payload = stageContextFrame(() => this.payloadScratch(), options)
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
         flags,
         arg0,
@@ -367,6 +354,7 @@ export class LaneKernel {
     }
     this.ctrl = undefined
     this.payloadBytes = undefined
+    this.scratch = undefined
     this.sequence = undefined
     this.resolveStop()
     return this.tail
@@ -380,6 +368,10 @@ export class LaneKernel {
       () => {},
     )
     return run
+  }
+
+  private payloadScratch(): Uint8Array {
+    return (this.scratch ??= new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES))
   }
 
   private isLost(): boolean {
@@ -462,7 +454,10 @@ export class LaneKernel {
           kind: ReplyKind.done,
           errno,
           res,
-          fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
+          fds:
+            count > 0
+              ? Array.from(ctrl.subarray(LANE_CONTROL_WORDS, LANE_CONTROL_WORDS + count))
+              : NO_FDS,
           bytes: NO_BYTES,
         }
       }
@@ -525,7 +520,7 @@ function writeFrame(
 ): void {
   let frameLen = 0
   if (request.fds !== undefined && request.fds.length > 0) {
-    ctrl.set(request.fds, PAYLOAD_WORD)
+    ctrl.set(request.fds, LANE_CONTROL_WORDS)
     frameLen = request.fds.length * Int32ArrayConstructor.BYTES_PER_ELEMENT
   } else if (request.payload !== undefined && request.payload.byteLength > 0) {
     payloadBytes.set(request.payload, 0)
@@ -546,6 +541,85 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message)
+}
+
+/** The `STAGE_CONTEXT` flags a request sets. */
+function stageContextFlags(options: LaneStageContextOptions): number {
+  let flags = 0
+  if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK
+  if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC
+  if (options.parentContextKey !== undefined) flags |= StageContextFlagBit.BY_CONTEXT_KEY
+  if ((options.sourceFds ?? options.heldFds) !== undefined) {
+    flags |= StageContextFlagBit.SELECTED_FDS
+  }
+  if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS
+  if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID
+  if (options.guestFds !== undefined) flags |= StageContextFlagBit.HAS_GUEST_FDS
+  if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD
+  if ((options.expectedGrants?.length ?? 0) > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS
+  if (options.image !== undefined) flags |= StageContextFlagBit.WITH_IMAGE
+  if (options.endpointFds !== undefined) flags |= StageContextFlagBit.WITH_ENDPOINT_FDS
+  return flags
+}
+
+/**
+ * A request's `STAGE_CONTEXT` payload in the lane's scratch, in the sections its flags announce
+ * (`stageContextFlags`); none when it carries no action, preopen or section.
+ */
+function stageContextFrame(
+  scratch: () => Uint8Array,
+  options: LaneStageContextOptions,
+): Uint8Array | undefined {
+  const actions = options.actions ?? []
+  const preopens = options.preopens ?? []
+  const selectedFds = options.sourceFds ?? options.heldFds
+  const expectedGrants = options.expectedGrants ?? []
+  if (
+    actions.length === 0 &&
+    preopens.length === 0 &&
+    selectedFds === undefined &&
+    options.guestFds === undefined &&
+    expectedGrants.length === 0 &&
+    options.endpointFds === undefined &&
+    options.image === undefined
+  ) {
+    return undefined
+  }
+  return stageContextPayload(scratch(), actions, preopens, {
+    ...(selectedFds !== undefined ? { sourceFds: selectedFds } : {}),
+    ...(options.guestFds !== undefined ? { guestFds: options.guestFds } : {}),
+    ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
+    ...(options.endpointFds === undefined ? {} : { endpointFds: options.endpointFds }),
+    ...(options.image === undefined ? {} : { image: options.image }),
+  })
+}
+
+/**
+ * A `STAGE_CONTEXT` payload in `scratch`, sized to what it holds. A request too large for the lane
+ * fails as the kernel's own replies do, so `posix_spawn` reports `E2BIG` as on Linux rather than an
+ * I/O error.
+ */
+function stageContextPayload(
+  scratch: Uint8Array,
+  actions: readonly StageFileAction[],
+  preopens: readonly StagePreopenSpec[],
+  extra: Parameters<typeof encodeStageContextPayload>[3],
+): Uint8Array {
+  try {
+    return scratch.subarray(0, encodeStageContextPayload(actions, preopens, scratch, extra))
+  } catch (error) {
+    if (!isVfsErrnoError(error)) throw error
+    throw kernelError(error.errno, error.message)
+  }
+}
+
+/** A `SPAWN_FDS` payload in `scratch` that opens with `image`, sized to what it holds. */
+function spawnFdsPayload(
+  image: ImageRecord,
+  wireWords: readonly number[],
+  scratch: Uint8Array,
+): Uint8Array {
+  return scratch.subarray(0, encodeSpawnFdsFrame(image, wireWords, scratch))
 }
 
 /** `SPAWN_FDS` words: each fd, then its expected incarnation and child target when carried. */

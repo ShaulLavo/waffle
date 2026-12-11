@@ -5,6 +5,7 @@ import {
   CONTROL_GRANT_STATE_BYTES,
 } from "../memory/control.js"
 import { afterEach, expect, test } from "bun:test"
+import { AliasAdmission } from "../memory/shared-guest-phases.js"
 import { collectGarbage } from "./collect-garbage.ts"
 import {
   realGlobalWorker,
@@ -105,6 +106,21 @@ test("guest declaration charge creates no page Memory and credits only successfu
   expect(runtime.snapshot().debtBytes).toBe(3 * PAGE_BYTES)
 })
 
+test("a ticket reports how far its admission got: admitted, launched or settled", () => {
+  const runtime = new SharedMemoryLedger(bounded(), allocations).openRuntime(bounded())
+  const aborted = runtime.admit(plan())
+  expect(aborted.admission).toBe(AliasAdmission.Admitted)
+  aborted.abort()
+  expect(aborted.admission).toBe(AliasAdmission.Settled)
+  const started = runtime.admit(plan())
+  const launched = started.launched()
+  expect(started.admission).toBe(AliasAdmission.Launched)
+  started.abort()
+  expect(started.admission).toBe(AliasAdmission.Launched)
+  launched.stopped()
+  expect(started.admission).toBe(AliasAdmission.Settled)
+})
+
 test("a connected admission reserves only its guest, with no request-arena headroom", () => {
   let calls = 0
   const platform = bounded(PAGE_BYTES)
@@ -155,7 +171,7 @@ test("bounded real groups grant logical pages without growing and clear stray wr
   expect(groups.owner(first.group)?.request(first, GroupOp.GROW, 3)).toEqual([1])
   expect(new Uint8Array(buffer)[3 * PAGE_BYTES]).toBe(0)
   expect(buffer.byteLength).toBe(8 * PAGE_BYTES)
-  launched.transfer.forEach((port) => (port as MessagePort).close())
+  for (const port of launched.transfer) (port as MessagePort).close()
   first.stopped()
   expect(() => first.group.buffer()).toThrow(ProcessError)
 })
@@ -513,7 +529,7 @@ test("a simulated 6 GiB pool admits concurrent guests and active fixed groups", 
   expect(root.byteLength).toBe(64 * 1024 ** 2)
   first.stopped()
   second.stopped()
-  running.forEach((ticket) => ticket.stopped())
+  for (const ticket of running) ticket.stopped()
 })
 
 test("the filesystem's extra capacity is one promise with the charge the segment maxima had", () => {

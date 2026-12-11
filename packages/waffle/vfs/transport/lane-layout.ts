@@ -22,6 +22,8 @@ import {
  */
 
 export const LANE_CONTROL_BYTES = 4096
+/** The control header in int32 words; the payload starts at this word. */
+export const LANE_CONTROL_WORDS = LANE_CONTROL_BYTES / Int32Array.BYTES_PER_ELEMENT
 export const LANE_PAYLOAD_BYTES = 65_536
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30 // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
@@ -72,6 +74,7 @@ export const WORD_ATTACH_GENERATION = 26
 export const WORD_TARGET_GENERATION = 27
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
 export const WORD_WATCH_CELLS_BASE = 28
+const WATCH_CELL_WORDS = 4
 /** Offset of the committed-watch-record counter inside the watch-cell slice. */
 export const WATCH_CELL_SEQ = 3
 const WORD_WATCH_SEQ = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
@@ -311,8 +314,53 @@ export const VfsOpcode = {
    */
   MKFIFO_AT: 80,
 } as const
+
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode)
+
+/**
+ * Whether a request with `opcode` and `flags` changes nothing another request can observe: it reads
+ * a slot, a file's bytes at an offset, a directory page by cookie or the namespace. Every other
+ * request is a side effect. A switch rather than a module-level set, so bundles that never classify
+ * requests, such as the kernel Worker, drop it.
+ */
+function readOnlyRequest(opcode: number, flags: number): boolean {
+  switch (opcode) {
+    case VfsOpcode.FSTAT:
+    case VfsOpcode.PREAD:
+    case VfsOpcode.GETCWD:
+    case VfsOpcode.POLL:
+    case VfsOpcode.READDIR_FD:
+    case VfsOpcode.PROBE:
+    case VfsOpcode.REALPATH:
+    case VfsOpcode.STAT_AT:
+    case VfsOpcode.READLINK_AT:
+    case VfsOpcode.ACCESS_AT:
+    case VfsOpcode.DESCRIBE_SLOT:
+      return true
+    case VfsOpcode.FCNTL_FD:
+      return flags === FcntlFdCmd.F_GETFD || flags === FcntlFdCmd.F_GETFL
+    case VfsOpcode.ENDPOINT_IO:
+      return flags === EndpointIoOp.POLL || flags === EndpointIoOp.TELL
+    default:
+      return false
+  }
+}
+
+/**
+ * Whether a completed request with `opcode` and `flags` that answered `errno` may have changed
+ * state another request can observe (a file's bytes or offset, the namespace, a slot, a lock). A
+ * request that failed acted on nothing, except `CLOSE_MANY`, which closes every slot it can before
+ * it answers the first failure. A call whose requests changed nothing can run again from the
+ * start and answer as if it began later.
+ */
+export function requestChangedState(opcode: number, flags: number, errno: number): boolean {
+  if (errno !== ERRNO_NONE && opcode !== VfsOpcode.CLOSE_MANY) return false
+  return !readOnlyRequest(opcode, flags)
+}
+
+/** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
+export const READDIR_HAS_MORE_BIT = 1n << 32n
 
 /**
  * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
@@ -321,9 +369,8 @@ objectFreeze(VfsOpcode)
 export const AuthorityOpcode = {
   /**
    * Authority lanes only. Clone the fds of live context `arg0` that the payload lists as int32
-   * values into new context `arg1`, staged under the lane's id. `arg2` packs the child's task
-   * binding `taskPid | (parentTaskPid << 32)`; 0 keeps the source's task and lock owner (an exec
-   * successor). The reply payload holds the child's fds in the same order.
+   * values into new context `arg1`, staged under the lane's id. `arg2` is the child's task pid;
+   * 0 keeps the source's task and lock owner (an exec successor). The reply payload holds the child's fds in the same order.
    */
   SPAWN_FDS: 0x100,
   /** Authority lanes only: exit context `arg0` and release its descriptions. */
@@ -373,12 +420,18 @@ export const StageContextFlagBit = objectFreeze({
    * kind, and one the parent does not hold is skipped (a spawn's file actions may name any fd).
    */
   HELD_FDS: 1 << 8,
+  /** The payload ends with the child's image frame (`vfs/kernel/image-record.ts`). */
+  WITH_IMAGE: 1 << 9,
+  /** The payload lists the fds whose held pipe ends the child keeps by slot (`endpointFds`). */
+  WITH_ENDPOINT_FDS: 1 << 10,
 } as const)
 
 export const SpawnFdsFlagBit = objectFreeze({
   WITH_INCARNATIONS: 1 << 0,
   /** Each entry also names the child fd the clone lands at (`(fd, incarnation, target)` words). */
   WITH_TARGETS: 1 << 1,
+  /** The frame opens with the child's image frame, padded to a word, before the fd words. */
+  WITH_IMAGE: 1 << 2,
 } as const)
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
@@ -630,9 +683,15 @@ export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView
   return {
     laneId,
     sab,
-    ctrl: new Int32Array(sab, 0, LANE_CONTROL_BYTES / 4),
+    ctrl: new Int32Array(sab, 0, LANE_CONTROL_WORDS),
     payload: new Uint8Array(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES),
   }
+}
+
+/** A lane's watch-cell slice as its own view. */
+export function laneWatchCells(sab: SharedArrayBuffer): Int32Array {
+  const offset = WORD_WATCH_CELLS_BASE * Int32Array.BYTES_PER_ELEMENT
+  return new Int32Array(sab, offset, WATCH_CELL_WORDS)
 }
 
 export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {

@@ -81,7 +81,7 @@ export const symbolIterator: typeof Symbol.iterator = Symbol.iterator
 const functionHasInstance = Function.prototype[Symbol.hasInstance]
 export function isInstance<T>(
   value: unknown,
-  constructor: abstract new (...args: any[]) => T,
+  constructor: abstract new (...args: never[]) => T,
 ): value is T {
   return reflectApply(functionHasInstance, constructor, [value])
 }

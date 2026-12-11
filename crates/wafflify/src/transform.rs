@@ -21,11 +21,13 @@ use crate::closure::{Closure, Refinement};
 use crate::emit::{self, Copies, Remap, Rewind};
 use crate::functions::FunctionMap;
 use crate::hints::{self, BRANCH_HINT_SECTION, FunctionHints};
+use crate::interrupt::{Growth, InterruptOptions};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
 use crate::runtime::{self, Levers, PassFunctions, PassGlobals, RuntimeError, Shared, TypeTable};
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -58,17 +60,31 @@ pub const SPLIT_COPIES_ABOVE: u32 = 96_000;
 /// [`OPTIMIZING_TIER_MAX_BODY_BYTES`] with the same margin as [`SPLIT_COPIES_ABOVE`].
 pub const OUTLINE_ABOVE: u32 = 96_000;
 
+/// The largest function body, in encoded bytes, that V8 inlines into an optimized caller
+/// (`--wasm-inlining-max-size`, checked against the callee's wire byte size by
+/// `InliningTree::SmallEnoughToInline`, `src/wasm/inlining-tree.h:633-637`). That size is the
+/// code section entry's length, as `DecodeFunctionBody` in `src/wasm/module-decoder-impl.h`
+/// records it: the local declarations and the instructions, without the size prefix, which is
+/// how the pass measures a body. The default limit for the compact capture form
+/// ([`TransformOptions::compact_captures_up_to`]).
+pub const INLINING_MAX_BODY_BYTES: u32 = 500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransformOptions {
     pub levers: Levers,
     /// Split every rewind copy whose emitted body is over this many bytes into a restore
     /// prologue, in the copy's slot, and a resume body that takes the frame's locals as
-    /// parameters. Zero splits every copy.
+    /// parameters. Zero splits every copy. Under [`crate::process`], every limit here holds for
+    /// the body once instrumented.
     pub split_copies_above: u32,
     /// Outline runs of a normal body or a split copy's resume body into functions of their own
     /// while it is over this many bytes, and split a restore prologue over it into restore
     /// functions. Zero outlines every run it can.
     pub outline_above: u32,
+    /// Give a closure function's normal body the compact capture form (one save epilogue for
+    /// every site, and a branch to it after each) when that body is strictly smaller than the
+    /// per-site form's and at most this many bytes. Zero keeps the per-site form everywhere.
+    pub compact_captures_up_to: u32,
 }
 
 impl Default for TransformOptions {
@@ -77,6 +93,7 @@ impl Default for TransformOptions {
             levers: Levers::default(),
             split_copies_above: SPLIT_COPIES_ABOVE,
             outline_above: OUTLINE_ABOVE,
+            compact_captures_up_to: INLINING_MAX_BODY_BYTES,
         }
     }
 }
@@ -168,6 +185,8 @@ pub struct TransformStats {
     pub closure_functions: u32,
     /// Closure functions with a live site, which the pass rewrote.
     pub transformed_functions: u32,
+    /// Transformed functions whose normal body has the compact capture form.
+    pub compact_functions: u32,
     pub sites: u32,
     pub indirect_sites: u32,
     pub checks: u32,
@@ -237,6 +256,52 @@ pub struct Transformed {
     /// Where each defined function and rewind copy came from.
     pub functions: FunctionMap,
     pub stats: TransformStats,
+    /// Every body the pass sized against a limit, with its size once instrumented.
+    pub targets: Vec<Target>,
+}
+
+/// A body the pass sized, and the limit it meets once instrumented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The body's position among the output's defined functions, in code section order.
+    pub body: u32,
+    /// The input's defined function it was emitted for, by position.
+    pub position: u32,
+    /// Its limit: [`TransformOptions::compact_captures_up_to`] for a compact normal body,
+    /// [`TransformOptions::split_copies_above`] for a whole rewind copy, and
+    /// [`TransformOptions::outline_above`] for any other normal or rewind-path body.
+    pub bytes: u32,
+    /// The size the pass gave the body once instrumented, with its index operands that wait for
+    /// their final indices at their widest. Over the limit only when the pass could not cut the
+    /// body under it.
+    pub sized: u32,
+    /// Those index operands: instrumentation writes each in 1 to 5 bytes, so the instrumented
+    /// body is at most `4 * widest` bytes under `sized`.
+    pub widest: u32,
+}
+
+/// How the pass sized one input function's bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sizing {
+    /// It was not rewritten: no live site, or not in the closure.
+    Untouched,
+    /// It has too many values to outline, so none of its bodies is held to a limit.
+    Wide,
+    /// Its bodies were held to the limits.
+    Held { compact: bool, split: bool },
+}
+
+impl Sizing {
+    /// How the limits held the bodies emitted for one function.
+    fn of(emitted: &emit::Emitted) -> Sizing {
+        if emitted.wide {
+            return Sizing::Wide;
+        }
+        Sizing::Held {
+            compact: emitted.compact,
+            split: matches!(emitted.rewind, Rewind::Split(_)),
+        }
+    }
 }
 
 /// What the pass reads from the input besides [`Module`].
@@ -371,12 +436,19 @@ fn root_of(module: &Module<'_>, facts: &Facts<'_>) -> Option<u32> {
 /// The transformed code of every defined function.
 struct Code {
     section: CodeSection,
+    /// Per input defined function, by position.
+    sizing: Vec<Sizing>,
+    sized: Sizes,
     /// Rewind copies, encoded, with their type indices, by ordinal.
     copies: Vec<Typed<Vec<u8>>>,
     placed: Placed,
     hints: Vec<FunctionHints>,
     stats: TransformStats,
 }
+
+/// Each emitted body's size once instrumented and its index operands sized at their widest
+/// ([`emit::Patched::sized`]), by output function index.
+type Sizes = BTreeMap<u32, (usize, u32)>;
 
 /// A generated function's type index and body.
 type Typed<B> = (u32, B);
@@ -476,13 +548,15 @@ fn emit_code(
     remap: &mut Remap,
     copies: &Copies,
     admission: &mut Admission,
-    thresholds: emit::Thresholds,
+    limits: Limits,
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
     let mut hints = Vec::new();
     let mut copy_bodies: Vec<Typed<Vec<u8>>> = Vec::new();
     let mut copy_hints: Vec<(u32, Vec<BranchHint>)> = Vec::new();
     let mut pending = Pending::default();
+    let mut sizing = Vec::new();
+    let mut sized = BTreeMap::new();
     let mut stats = TransformStats {
         closure_functions: closure.len(),
         ..TransformStats::default()
@@ -508,6 +582,7 @@ fn emit_code(
             pending
                 .normal
                 .push((reencoded(remap, &body)?, None, allowance));
+            sizing.push(Sizing::Untouched);
             continue;
         }
         let (ir, returned) = ir::build(
@@ -522,6 +597,7 @@ fn emit_code(
         allocations = returned;
         let emitted = if admission.is_admitted() {
             let ordinal = copies.ordinal[&function];
+            let thresholds = limits.of(input_bytes);
             emit::function(&ir, shared, remap, copies, ordinal, thresholds)
                 .map_err(|error| emit_error(module, function, error))?
         } else {
@@ -536,8 +612,10 @@ fn emit_code(
             let copy = unreachable_body();
             measure_rewind_body(&mut stats, copy.len(), Allowance::None);
             copy_bodies.push((ty, copy));
+            sizing.push(Sizing::Untouched);
             continue;
         };
+        sizing.push(Sizing::of(&emitted));
         let mut outlined = Vec::new();
         for function in core::mem::take(&mut emitted.outlined) {
             let ty = shared.types.index(&function.params, &function.results)?;
@@ -547,16 +625,23 @@ fn emit_code(
         let rewind_group = pending.group(REWIND, (function, 0), outlined);
         let normal_group =
             pending.group(NORMAL, (function, emitted.rewind_outlined), normal_outlined);
+        let copy_index = copies.base + copies.ordinal[&function];
         match emitted.rewind {
-            Rewind::Whole(copy, hints) => {
-                stats.copy_body_bytes += copy.byte_len();
-                stats.branch_hints += hints.len() as u32;
-                copy_hints.push((copies.base + copies.ordinal[&function], hints));
+            Rewind::Whole(copy) => {
+                sized.insert(copy_index, (copy.sized(), copy.widest));
+                let copy_bytes = copy.body.byte_len();
+                stats.copy_body_bytes += copy_bytes;
+                stats.branch_hints += copy.hints.len() as u32;
+                copy_hints.push((copy_index, copy.hints));
                 let allowance = Allowance::rewind(emitted.wide);
-                measure_rewind_body(&mut stats, copy.byte_len(), allowance);
-                copy_bodies.push((ty, copy.into_raw_body()));
+                measure_rewind_body(&mut stats, copy_bytes, allowance);
+                copy_bodies.push((ty, copy.body.into_raw_body()));
             }
             Rewind::Split(split) => {
+                sized.insert(
+                    copy_index,
+                    (split.prologue.sized(), split.prologue.widest()),
+                );
                 let resume_type = shared.types.index(&split.params, &ir.results)?;
                 pending
                     .prologues
@@ -573,6 +658,7 @@ fn emit_code(
             admission.reject(Rule::RecordTooLarge, detail, Some(function), 0);
         }
         stats.transformed_functions += 1;
+        stats.compact_functions += u32::from(emitted.compact);
         stats.all_live_functions += u32::from(ir.all_live);
         stats.sites += emitted.sites;
         stats.indirect_sites += ir
@@ -583,6 +669,8 @@ fn emit_code(
         stats.checks += emitted.checks;
         stats.max_record_bytes = stats.max_record_bytes.max(record);
         stats.original_body_bytes += input_bytes;
+        let normal = &emitted.function;
+        sized.insert(remap.function(function), (normal.sized(), normal.widest));
         let normal_hints = core::mem::take(&mut emitted.function.hints);
         stats.branch_hints += normal_hints.len() as u32;
         push_hints(&mut hints, remap.function(function), normal_hints);
@@ -598,7 +686,7 @@ fn emit_code(
         pending,
         resume_base,
         (&mut section, &mut copy_bodies),
-        &mut copy_hints,
+        (&mut copy_hints, &mut sized),
         &mut stats,
     );
     copy_hints.sort_by_key(|(index, _)| *index);
@@ -607,6 +695,8 @@ fn emit_code(
     }
     Ok(Code {
         section,
+        sizing,
+        sized,
         copies: copy_bodies,
         placed,
         hints,
@@ -646,11 +736,7 @@ fn reencoded(
     while !reader.eof() {
         function.instruction(&remap.parse_instruction(&mut reader)?);
     }
-    Ok(emit::Patched {
-        body: function,
-        hints: Vec::new(),
-        calls: Vec::new(),
-    })
+    Ok(emit::Patched::plain(function))
 }
 
 /// Places the resume bodies from `resume_base`, after every other function, then each
@@ -660,7 +746,7 @@ fn place(
     pending: Pending,
     resume_base: u32,
     (section, copy_bodies): (&mut CodeSection, &mut [Typed<Vec<u8>>]),
-    copy_hints: &mut Vec<(u32, Vec<BranchHint>)>,
+    (copy_hints, sized): (&mut Vec<(u32, Vec<BranchHint>)>, &mut Sizes),
     stats: &mut TransformStats,
 ) -> Placed {
     // Per path and group: what a call of number `n` adds `n` to.
@@ -692,6 +778,7 @@ fn place(
     };
     for (index, (function, (ty, body), group)) in (resume_base..).zip(pending.resumes) {
         stats.resume_bytes += body.body.byte_len();
+        sized.insert(index, (body.sized(), body.widest));
         let bytes = finish(body, (index, first_of(REWIND, group)), copy_hints, stats);
         measure_rewind_body(stats, bytes.len(), Allowance::None);
         placed.bodies.push((ty, bytes));
@@ -701,6 +788,7 @@ fn place(
         for ((function, number, outlined), first) in groups.into_iter().zip(&first[path]) {
             for (number, (ty, body)) in (number..).zip(outlined) {
                 let index = first + number;
+                sized.insert(index, (body.sized(), body.widest));
                 let bytes = finish(body, (index, *first), copy_hints, stats);
                 place_outlined(stats, path, bytes.len());
                 placed.bodies.push((ty, bytes));
@@ -900,8 +988,47 @@ fn generate(
     Ok(generated)
 }
 
+/// Imports the output drops: the suspend import, whose calls go to the leaf.
+const DROPPED_IMPORTS: u32 = 1;
+
+/// The size limits every function is emitted under.
+#[derive(Clone, Copy)]
+struct Limits {
+    split_copies_above: u32,
+    outline_above: u32,
+    compact_captures_up_to: u32,
+    /// What instrumentation adds to each body.
+    growth: Growth,
+}
+
+impl Limits {
+    /// The thresholds of a defined function whose input body is `input_bytes` long. Its compact
+    /// limit is `None` when the input body is already over it, since a normal body is never
+    /// smaller than its input body.
+    fn of(&self, input_bytes: usize) -> emit::Thresholds {
+        let compact = self.compact_captures_up_to;
+        emit::Thresholds {
+            split_above: self.split_copies_above,
+            outline_above: self.outline_above,
+            compact_up_to: (input_bytes <= compact as usize).then_some(compact),
+            growth: self.growth,
+        }
+    }
+}
+
 /// Transforms one module.
 pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed, TransformError> {
+    transform_before(bytes, options, None)
+}
+
+/// Transforms one module that `instrumentation` will instrument, when given, so the split,
+/// outline and compact limits hold for the bodies the engine finally sees: every candidate is
+/// sized with what instrumentation adds to it ([`Growth`]).
+pub(crate) fn transform_before(
+    bytes: &[u8],
+    options: &TransformOptions,
+    instrumentation: Option<&InterruptOptions>,
+) -> Result<Transformed, TransformError> {
     let mut module = module::scan(bytes, Side::Input)?;
     let suspend = module
         .imports
@@ -919,6 +1046,11 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let copies = copies_of(&module, &closure, originals, facts.tables);
     let functions = PassFunctions::after(originals + copies.ordinal.len() as u32, &levers);
     let globals = PassGlobals::after(module.globals);
+    // The output's last global is the pass's ABI revision.
+    let growth = instrumentation.map_or(Growth::default(), |options| {
+        let imported = module.imported_functions() - DROPPED_IMPORTS;
+        Growth::of(options, globals.abi + 1, imported)
+    });
     let types = TypeTable::new(module.type_count, facts.plain_types.iter().cloned())?;
     let mut shared = Shared::new(levers, globals, functions, types);
     let mut remap = Remap {
@@ -932,9 +1064,11 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         &mut remap,
         &copies,
         &mut admission,
-        emit::Thresholds {
-            split_above: options.split_copies_above,
+        Limits {
+            split_copies_above: options.split_copies_above,
             outline_above: options.outline_above,
+            compact_captures_up_to: options.compact_captures_up_to,
+            growth,
         },
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
@@ -996,12 +1130,69 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     stats.output_bytes = output.len();
     stats.input_code_bytes = module.code_section.end as usize - module.code_section.start as usize;
     stats.output_code_bytes = code_section_bytes(&output);
+    let targets = targets(
+        &sources,
+        (&code.sizing, &code.sized),
+        module.imported_functions(),
+        &stats,
+        options,
+    );
     Ok(Transformed {
         bytes: output,
         hints: code.hints,
         functions: sources,
         stats,
+        targets,
     })
+}
+
+/// The bodies emitted for functions the pass [held](Sizing::Held) to its limits, found through
+/// the index map, with their sizes once instrumented. `imported` counts the input's imported
+/// functions; the output drops [`DROPPED_IMPORTS`].
+fn targets(
+    sources: &FunctionMap,
+    (sizing, sized): (&[Sizing], &Sizes),
+    imported: u32,
+    stats: &TransformStats,
+    options: &TransformOptions,
+) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for run in sources.runs() {
+        for offset in 0..run.count {
+            let (output, position) = (run.output + offset, run.source + offset - imported);
+            let Sizing::Held { compact, split } = sizing[position as usize] else {
+                continue;
+            };
+            let (bytes, widest) = sized[&output];
+            targets.push(Target {
+                body: output - (imported - DROPPED_IMPORTS),
+                position,
+                bytes: target_bytes(output, (compact, split), stats, options),
+                sized: bytes as u32,
+                widest,
+            });
+        }
+    }
+    targets
+}
+
+/// The limit of output function `output`: a normal body keeps its slot before the copies, a
+/// rewind copy (or a split copy's restore prologue) is in the copies' slots, and resume bodies
+/// and outlined functions follow them.
+fn target_bytes(
+    output: u32,
+    (compact, split): (bool, bool),
+    stats: &TransformStats,
+    options: &TransformOptions,
+) -> u32 {
+    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
+    if output < copies.start && compact {
+        return options.compact_captures_up_to;
+    }
+    if copies.contains(&output) && !split {
+        return options.split_copies_above;
+    }
+    options.outline_above
 }
 
 /// Each defined function at its new index, then each rewind copy, each resume body and each

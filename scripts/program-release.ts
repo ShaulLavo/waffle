@@ -29,6 +29,7 @@ import {
 } from "../tools/program-package.ts"
 import { functionNames, separateWasmNames } from "../tools/program-build-tools.ts"
 import { programBytesIdentity } from "../tools/program-derivation.ts"
+import { assertPreparedRevisions } from "../tools/program-wafflify.ts"
 import { releaseDownload } from "../tools/ci-release-download.ts"
 import {
   assertExactHostInterface,
@@ -54,7 +55,7 @@ const strippedFields = ["devDependencies", "scripts", "workspaces"] as const
 const skippedCopies = new Set(["node_modules", ".build", "target", ".sources"])
 const sourceExtensions = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts"])
 const unreachableRegistry = "http://127.0.0.1:9/"
-const defaultRepository = "ShaulLavo/waffle"
+const defaultRepository = "waffle-computer/kernel"
 const defaultCommandTimeoutMs = 600_000
 const localCommandTimeoutMs = 60_000
 
@@ -513,7 +514,7 @@ function resolveRelative(from: string, specifier: string): string | undefined {
   return candidates.find((path) => existsSync(path) && statSync(path).isFile())
 }
 
-const typeImportPattern = /\bfrom\s+["']([^"'./][^"']*)["']/g
+const typeImportPattern = /\bfrom\s+["']([^"'./#][^"']*)["']/g
 const staticUrlPattern = /new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)/g
 
 interface ImportAudit {
@@ -526,9 +527,42 @@ interface ImportAudit {
 interface ModuleScope {
   readonly name: string
   readonly packageRoot: string
+  /** The package's own `imports` map, such as `#prepared/*` for its generated receipts. */
+  readonly imports: Readonly<Record<string, string>>
   readonly declared: Set<string>
   readonly typeOnly: Set<string>
   readonly staticAssets: Set<string>
+}
+
+/** The package-relative target of a `#` specifier through the package's `imports` map, with at most
+ * one `*` substitution, as Node and bundlers resolve it. */
+function packageImportTarget(specifier: string, imports: Readonly<Record<string, string>>) {
+  for (const [key, target] of Object.entries(imports)) {
+    const star = key.indexOf("*")
+    if (star < 0) {
+      if (key === specifier) return target
+      continue
+    }
+    const prefix = key.slice(0, star)
+    const suffix = key.slice(star + 1)
+    const fits = specifier.length >= prefix.length + suffix.length
+    if (fits && specifier.startsWith(prefix) && specifier.endsWith(suffix))
+      return target.replace("*", specifier.slice(prefix.length, specifier.length - suffix.length))
+  }
+  return undefined
+}
+
+function resolvePackageImport(file: string, specifier: string, scope: ModuleScope): string {
+  const label = `${scope.name} ${relative(scope.packageRoot, file)}`
+  const target = packageImportTarget(specifier, scope.imports)
+  assert.ok(target, `${label} imports ${specifier}, which the package's imports map does not name`)
+  const path = resolve(scope.packageRoot, target)
+  assert.ok(
+    path.startsWith(scope.packageRoot + sep),
+    `${label} import escapes the package: ${target}`,
+  )
+  assert.ok(existsSync(path), `${label} imports an unpacked module: ${specifier} (${target})`)
+  return path
 }
 
 /** Check one packed module and return the packed relative modules it loads. */
@@ -542,7 +576,11 @@ function auditModule(file: string, scope: ModuleScope): string[] {
   }
   const loader = extname(file).startsWith(".t") ? "ts" : "js"
   const runtime = new Bun.Transpiler({ loader }).scanImports(code).map((item) => item.path)
-  const bare = runtime.filter((specifier) => !specifier.startsWith(".") && !isBuiltin(specifier))
+  const internal = runtime.filter((specifier) => specifier.startsWith("#"))
+  const bare = runtime.filter(
+    (specifier) =>
+      !specifier.startsWith(".") && !specifier.startsWith("#") && !isBuiltin(specifier),
+  )
   for (const specifier of bare) {
     assert.ok(scope.declared.has(bareName(specifier)), `${label} imports undeclared ${specifier}`)
   }
@@ -558,6 +596,7 @@ function auditModule(file: string, scope: ModuleScope): string[] {
       assert.ok(target, `${label} imports an unpacked module: ${specifier}`)
       return target
     })
+    .concat(internal.map((specifier) => resolvePackageImport(file, specifier, scope)))
 }
 
 /** Walk every exported module graph inside the extracted package. */
@@ -577,6 +616,7 @@ export function auditPackedImports(packageRoot: string, manifest: Json): ImportA
   const scope = {
     name,
     packageRoot,
+    imports: stringRecord(manifest.imports, `${name} imports`),
     declared,
     typeOnly: new Set<string>(),
     staticAssets: new Set<string>(),
@@ -639,13 +679,22 @@ function verifyNamedPackage(directory: string, item: StagedPackage, remaining: S
     )
     const namedIdentity = programBytesIdentity(named)
     assert.deepEqual(namedIdentity, receipt.operations[0].output, `${name}: named identity`)
+    // The named program strips to the derivation's strip output; the staged guest is the
+    // derivation's final bytes, which a preparing step may have transformed further.
     const { stripped, nameOffset } = separateWasmNames(named)
-    assert.ok(
-      readFileSync(resolve(item.staged, file)).equals(stripped),
-      `${name}: name stripping differs from the staged guest`,
+    assert.deepEqual(
+      programBytesIdentity(stripped),
+      receipt.operations[1]?.output,
+      `${name}: name stripping differs from the staged guest's derivation`,
+    )
+    const guest = readFileSync(resolve(item.staged, file))
+    assert.deepEqual(
+      programBytesIdentity(guest),
+      receipt.output,
+      `${file}: final derivation identity`,
     )
     proofs[file] = {
-      sha256: sha256(stripped),
+      sha256: sha256(guest),
       namedSha256: namedIdentity.sha256,
       nameOffset: nameOffset ?? null,
       symbols: Object.fromEntries(functionNames(new WebAssembly.Module(named))),
@@ -908,6 +957,7 @@ export function assertInstalledHostInterfaces(
     assert.deepEqual(installed, twin.manifest, `${twin.name} installed manifest differs`)
     const required = assertWaffleFamilyManifest(installed, `installed ${twin.name}`)
     assertExactHostInterface(required, runtimeHostInterface, `installed ${twin.name}`)
+    assertPreparedRevisions(packageRoot, `installed ${twin.name}`)
     const imported = realpathSync(Bun.resolveSync(runtimePackageName, packageRoot))
     const root = realpathSync(resolve(consumer, "node_modules", runtimePackageName))
     assert.ok(imported.startsWith(root + sep), `${twin.name} resolves a different Waffle runtime`)

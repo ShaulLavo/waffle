@@ -314,6 +314,7 @@ function toExecutableProbe(pinned: PinnedExecutableTarget, prefix: Uint8Array): 
     ...(pinned.rev.verifiedDigest !== undefined
       ? { verifiedDigest: pinned.rev.verifiedDigest }
       : {}),
+    ...(pinned.rev.reusable === false ? { reusable: false } : {}),
     prefix,
   }
 }

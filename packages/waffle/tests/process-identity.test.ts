@@ -41,7 +41,7 @@ import {
 } from "../proc/worker-client.js"
 import { createOwnerHarness } from "./owner-harness.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { settledOwner } from "./support/spawn.ts"
+import { adoptDirectoryChild, threadedOwnedSupervisor } from "./support/owned-supervisor.js"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const cleanups: (() => void)[] = []
@@ -191,56 +191,6 @@ test("automatic shared roots reserve fresh IDs and explicit reservations are pre
   expect(f.identities.pid()).toBe(reserved + 1)
 })
 
-test("actual host reservations keep execution ancestry separate from logical processes", async () => {
-  const f = fixture()
-  const s = f.supervisor,
-    root = f.root.pid
-  const first = s.reserveSpawn(root, request({ cgroup: "tree" }))
-  const second = s.reserveSpawn(root, request({ worker: { opaque: true } }))
-  const thread = s.reserveSpawn(first, request({ processKind: "thread" }))
-  const nested = s.reserveSpawn(thread, request({ processKind: "thread", worker: {} }))
-  const child = s.reserveSpawn(thread, request())
-  code(
-    () => s.reserveSpawn(root, request({ processKind: "thread", cgroup: "tree" })),
-    ProcessErrno.PERM,
-  )
-  code(
-    () => s.reserveSpawn(first, request({ processKind: "thread", cgroup: "x" })),
-    ProcessErrno.PERM,
-  )
-  expect([first, second, thread, nested, child]).toEqual([2, 3, 4, 5, 6])
-  expect(s.get(first)!.processIdentity).toEqual({
-    pid: first,
-    parentPid: root,
-  })
-  expect(s.get(second)!.processIdentity).toEqual({
-    pid: second,
-    parentPid: root,
-  })
-  expect(s.get(thread)!.processIdentity).toEqual(s.get(first)!.processIdentity)
-  expect(s.get(nested)!.processIdentity).toEqual(s.get(first)!.processIdentity)
-  expect(s.get(child)!.processIdentity).toEqual({
-    pid: child,
-    parentPid: first,
-  })
-  expect(s.get(child)!.parentPid).toBe(thread)
-  code(() => s.wait(first, child), ProcessErrno.CHILD)
-  expect([first, second, thread, nested, child].map((pid) => s.get(pid)!.cgroup)).toEqual([
-    "tree",
-    undefined,
-    "tree",
-    "tree",
-    "tree",
-  ])
-  await s.start(thread)
-  expect(f.contexts[0]!.processIdentity).toEqual({
-    pid: first,
-    parentPid: root,
-  })
-  expect(f.contexts[0]!.cgroup).toBe("tree")
-  expect(Object.isFrozen(f.contexts[0]!.processIdentity)).toBe(true)
-})
-
 test("worker and nested-worker admission copies the caller pair before delivery", async () => {
   const f = fixture()
   const child = await f.spawn(f.parent, request({ cgroup: "tree" }))
@@ -305,7 +255,6 @@ for (const kind of [null, 0, "unknown", {}, []]) {
       processKind: kind,
     } as unknown as SpawnRequest
     await refused(publishHostSpawn(f.parent, f.root.pid, malformed), ProcessErrno.INVAL)
-    code(() => f.supervisor.reserveSpawn(f.root.pid, malformed), ProcessErrno.INVAL)
     expect(f.owner.payloads.size).toBe(0)
     expect(f.identities.pid()).toBe(2)
   })
@@ -340,56 +289,27 @@ for (const collectParent of [false, true]) {
     const transport = withLifetime(notice.transport)
     const state = workerProcessState(transport)
     const mutablePair = { ...state.processIdentity }
-    const retained = new DescriptorTable()
-    const reservation = {
-      pid,
-      observation: transport,
-      ...state.signals,
-      job: state.job,
-      processIdentity: mutablePair,
-    }
     if (collectParent) {
       f.supervisor.exit(creator.pid, 0)
       f.supervisor.wait(f.root.pid, creator.pid)
       expect(f.supervisor.get(creator.pid)).toBeUndefined()
     }
-    const missing = {
-      ...reservation,
-      processIdentity: undefined,
-    } as unknown as AdmittedSpawnReservation
+    const adopt = (spec: SpawnRequest, reservation: Partial<AdmittedSpawnReservation>) =>
+      adoptDirectoryChild(f.supervisor, creator.pid, spec, transport, reservation)
+    const missing = { processIdentity: undefined } as unknown as AdmittedSpawnReservation
+    code(() => adopt(notice.request, missing), ProcessErrno.INVAL)
     code(
-      () => f.supervisor.reserveAdmittedSpawn(creator.pid, notice.request, missing, retained),
+      () => adopt(notice.request, { processIdentity: { pid, parentPid: creator.pid } }),
       ProcessErrno.INVAL,
     )
-    code(
-      () =>
-        f.supervisor.reserveAdmittedSpawn(
-          creator.pid,
-          notice.request,
-          { ...reservation, processIdentity: { pid, parentPid: creator.pid } },
-          retained,
-        ),
-      ProcessErrno.INVAL,
-    )
-    code(
-      () => f.supervisor.reserveAdmittedSpawn(creator.pid, request(), reservation, retained),
-      ProcessErrno.INVAL,
-    )
-    code(
-      () =>
-        f.supervisor.reserveSpawn(creator.pid, request(), {
-          processIdentity: state.processIdentity,
-        }),
-      ProcessErrno.INVAL,
-    )
-    f.supervisor.reserveAdmittedSpawn(creator.pid, notice.request, reservation, retained)
+    code(() => adopt(request(), { processIdentity: mutablePair }), ProcessErrno.INVAL)
+    adopt(notice.request, { processIdentity: mutablePair })
     mutablePair.pid = 700
     expect(f.supervisor.get(pid)!.processIdentity).toEqual(state.processIdentity)
     expect(f.supervisor.get(pid)!.cgroup).toBe("tree")
     await f.supervisor.start(pid)
     expect(f.contexts.at(-1)!.pid).toBe(pid)
     expect(f.contexts.at(-1)!.cgroup).toBe("tree")
-    retained.dispose()
   })
 }
 
@@ -399,7 +319,7 @@ for (const collectParent of [false, true]) {
     const creator = await f.spawn(f.parent)
     const creatorCells = workerProcessState(creator.transport).signals.signalState
     changeSignalMask(creatorCells, SignalMaskHow.BLOCK, 2n)
-    const { pid, payload: notice } = await f.commit(creator.client)
+    const { payload: notice } = await f.commit(creator.client)
     const transport = withLifetime(notice.transport)
     const state = workerProcessState(transport)
     // Publication gave the child the creator's mask: SIGINT is blocked.
@@ -411,23 +331,10 @@ for (const collectParent of [false, true]) {
       f.supervisor.exit(creator.pid, 0)
       f.supervisor.wait(f.root.pid, creator.pid)
     }
-    const retained = new DescriptorTable()
-    f.supervisor.reserveAdmittedSpawn(
-      creator.pid,
-      notice.request,
-      {
-        pid,
-        observation: transport,
-        ...state.signals,
-        job: state.job,
-        processIdentity: state.processIdentity,
-      },
-      retained,
-    )
+    adoptDirectoryChild(f.supervisor, creator.pid, notice.request, transport)
     expect(signalMask(state.signals.signalState)).toBe(2n)
     expect(blockedPendingSignals(state.signals.signalState)).toBe(2n)
     expect(readOutcome(state.signals.outcome)).toBeNull()
-    retained.dispose()
   })
 }
 
@@ -520,19 +427,11 @@ test("thread publication rejects retiring and stale image generations", async ()
   const f = fixture()
   const state = workerProcessState(f.root)
   controlStore(state.imageAdmission, 0, -1)
-  code(
-    () => f.supervisor.reserveSpawn(f.root.pid, request({ processKind: "thread" })),
-    ProcessErrno.SRCH,
-  )
   await refused(
     publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
   )
   controlStore(state.imageAdmission, 0, 2)
-  code(
-    () => f.supervisor.reserveSpawn(f.root.pid, request({ processKind: "thread" })),
-    ProcessErrno.SRCH,
-  )
   await refused(
     publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
@@ -543,9 +442,9 @@ test("thread publication rejects retiring and stale image generations", async ()
 
 test("identity exhaustion burns execution gaps and never wraps", async () => {
   const f = fixture(2)
-  f.identities.observePid(0x7ffffffe)
+  f.identities.observePid(0x7ffffffd)
   const { pid, payload } = await f.commit(f.parent, request({ processKind: "thread" }))
-  expect(pid).toBe(0x7fffffff)
+  expect(pid).toBe(0x7ffffffe)
   expect(workerProcessState(payload.transport).processIdentity.pid).toBe(f.root.pid)
   await refused(publishHostSpawn(f.parent, f.root.pid, request()), ProcessErrno.AGAIN)
 })
@@ -618,68 +517,42 @@ test("the owner's commit turn rechecks image retirement after its prepare turn",
   ).toBeGreaterThan(2)
 })
 
-test("host thread publication rechecks its captured image after descriptor reentry", () => {
-  const f = fixture()
-  const parent = f.supervisor.get(f.root.pid)!
-  const descriptor = parent.image.descriptors.open(
-    {
-      kind: "terminal",
-      read: () => 0,
-      write: () => 0,
-      readiness: () => ({ readable: true, writable: true, hangup: false }),
-      forProcess() {
-        parent.image.phase = "retiring"
-        return this
-      },
-    },
-    0n,
-    0n,
-  )
-  code(
-    () =>
-      f.supervisor.reserveSpawn(
-        f.root.pid,
-        request({
-          processKind: "thread",
-          fds: [{ parent: descriptor, child: 0 }],
-        }),
-      ),
-    ProcessErrno.SRCH,
-  )
-  expect(Array.from(f.supervisor.table.values())).toHaveLength(1)
-})
-
-test("the actual ABI validates JSON kinds and exec rejects an identity selection", () => {
-  const f = fixture()
-  const memory = new WebAssembly.Memory({ initial: 1 })
-  const abi = new ProcessABI({
-    memory,
-    processIdentity: f.parent.processIdentity,
-    pid: f.root.pid,
-    fs: new MemFS(),
-    descriptors: f.supervisor.get(f.root.pid)!.image.descriptors,
-    service: f.supervisor,
-    requestSpawn: settledOwner(f.supervisor).requestSpawn,
-    wake: new Int32Array(new SharedArrayBuffer(4)),
-    signals: workerProcessState(f.root).signals,
-  })
-  const invoke = (operation: "spawn" | "exec", value: unknown) => {
-    const bytes = new TextEncoder().encode(JSON.stringify(value))
-    new Uint8Array(memory.buffer).set(bytes)
-    return abi.imports[operation]!(0, bytes.length)
+test("the actual ABI validates JSON kinds and exec rejects an identity selection", async () => {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module, adapter: "fixture" })
+  // The guest's spawn blocks on a process owner on its own thread, as a Worker guest's does.
+  const f = await threadedOwnedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  try {
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const abi = new ProcessABI({
+      memory,
+      processIdentity: f.client.processIdentity,
+      pid: f.root,
+      fs: new MemFS(),
+      descriptors: f.descriptors,
+      service: f.client,
+      wake: f.client.wake,
+      signals: f.client.signals,
+    })
+    const invoke = (operation: "spawn" | "exec", value: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value))
+      new Uint8Array(memory.buffer).set(bytes)
+      return abi.imports[operation]!(0, bytes.length)
+    }
+    const admitted = async (pid: number) => {
+      expect(pid).toBeGreaterThan(0)
+      await f.owner.admitted(pid)
+      return f.supervisor.get(pid)!
+    }
+    for (const processKind of [null, 1, "other", {}, []])
+      expect(invoke("spawn", { ...request(), processKind })).toBe(-ProcessErrno.INVAL)
+    const thread = await admitted(invoke("spawn", request({ processKind: "thread" })))
+    expect(thread.processIdentity).toEqual({ pid: f.root, parentPid: 0 })
+    const ordinary = await admitted(invoke("spawn", request({ worker: {} })))
+    expect(ordinary.processIdentity).toEqual({ pid: ordinary.pid, parentPid: f.root })
+    const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] }
+    expect(invoke("exec", { ...exec, processKind: "process" })).toBe(-ProcessErrno.INVAL)
+  } finally {
+    f.dispose()
   }
-  for (const processKind of [null, 1, "other", {}, []])
-    expect(invoke("spawn", { ...request(), processKind })).toBe(-ProcessErrno.INVAL)
-  const thread = invoke("spawn", request({ processKind: "thread" }))
-  expect(f.supervisor.get(thread)!.processIdentity).toEqual({
-    pid: f.root.pid,
-    parentPid: 0,
-  })
-  const ordinary = invoke("spawn", request({ worker: {} }))
-  expect(f.supervisor.get(ordinary)!.processIdentity).toEqual({
-    pid: ordinary,
-    parentPid: f.root.pid,
-  })
-  const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] }
-  expect(invoke("exec", { ...exec, processKind: "process" })).toBe(-ProcessErrno.INVAL)
 })

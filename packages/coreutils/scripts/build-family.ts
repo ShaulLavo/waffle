@@ -22,6 +22,7 @@ import {
 } from "../../../tools/program-locales/prepare.ts"
 import { usesProgramCatalogs } from "../../../tools/program-locales/selection.ts"
 import { symbolPrograms, verificationOptions } from "./programs.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 type Execute = typeof execFileSync
 type Environment = typeof wasiBuildEnvironment
@@ -113,6 +114,7 @@ export function stageFamilyPrograms(
     const raw = resolve(programReleaseDirectory(name), `${name}.wasm`)
     stageProgram(raw, destinations, verification, undefined, {
       emitSymbols: symbolPrograms.has(name),
+      prepare: wafflifyPreparation,
     })
   }
 }

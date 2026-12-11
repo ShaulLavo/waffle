@@ -801,7 +801,7 @@ describe("generic preview1 Worker terminal output", () => {
         const output = () => broker.images.children.get(child)?.output
         // The first writer fills the budget; every later one waits for credit before storing.
         await until(
-          () => (index ? !!output()?.wants() : output()?.pending() === 65536),
+          () => (index ? Boolean(output()?.wants()) : output()?.pending() === 65536),
           "a blocked writer",
         )
         await shell.service.kill(child, 9)

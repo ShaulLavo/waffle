@@ -17,7 +17,7 @@ Reproduce with `bun test packages/waffle/tests/terminal-control.test.ts --test-n
 Inspect the observation wake and cross-session lock release ordering. No cause is confirmed.
 
 The terminal pass on 2026-11-13 confirmed a test ordering error, fixed in
-[PR 504](https://github.com/ShaulLavo/waffle/pull/504). `InputBuffer.unlock()` stores the
+[PR 504](https://github.com/waffle-computer/kernel/pull/504). `InputBuffer.unlock()` stores the
 unlocked token and notifies lock waiters before clearing contention and incrementing the
 notification sequence. `InputObservation` waits on both words and joins the losing native
 registration. Its successful lock wake can therefore return while the sequence is still 0.
@@ -67,7 +67,7 @@ retaining the original 80 ms case budget and 35 ms cleanup timeout. Assertions r
 case body, teardown, ledger, run completion and cleanup. The full suite result accompanies
 any exit mismatch. Runtime code is unchanged.
 
-Fix: [PR 505](https://github.com/ShaulLavo/waffle/pull/505). Both boundary cases passed
+Fix: [PR 505](https://github.com/waffle-computer/kernel/pull/505). Both boundary cases passed
 25 repetitions each, and all 159 host-drive tests passed. Package preparation, quality and
 size checks passed. The full package-suite result is recorded in the PR.
 Probe patch and exact logs are retained outside the repository at
@@ -82,7 +82,7 @@ one grant selected revoked reason 4 instead of the required service reason 5.
 
 A deterministic GPU-only regression reproduced the cause without a filesystem.
 The display owner published revocation before settling exposed opens, allowing the guest
-to select reason 4 first. [PR 498](https://github.com/ShaulLavo/waffle/pull/498) moves settlement
+to select reason 4 first. [PR 498](https://github.com/waffle-computer/kernel/pull/498) moves settlement
 before revocation publication. Its regression and both hosted browser groups passed.
 Keep the exact browser assertions. Check for recurrence after this fix, rather than classifying
 the historical race as an unresolved timing failure.
@@ -129,8 +129,8 @@ control each time, all different:
   navigated away while the registration settlement was held. Both then reported an
   unconfirmed registration and hit `script probe timed out` during independent cleanup
   verification. The deliberate navigation is part of the control. The logs do not
-  establish a browser page closure. [November 13 job](https://github.com/ShaulLavo/waffle/actions/runs/43479634957/job/132073113045) ·
-  [November 12 job](https://github.com/ShaulLavo/waffle/actions/runs/43231333992/job/131228509004)
+  establish a browser page closure. [November 13 job](https://github.com/waffle-computer/kernel/actions/runs/43479634957/job/132073113045) ·
+  [November 12 job](https://github.com/waffle-computer/kernel/actions/runs/43231333992/job/131228509004)
 
   Linux WebKit 2370 reproduced the failure in the worker-capability control family on
   one CPU core. The verification document had already read the root worker identity.
@@ -161,9 +161,9 @@ run 44729859695, attempt 1. Navigation returned before evaluation began. The run
 no listeners for Playwright's `close` or `crash` events, so the error does not identify the
 lost target. Run 44132865705 failed the `group cleanup` assertion on a branch that checked
 the group without waiting for its exit-lock proof. Linux WebKit 2370 passed 24 ordinary
-link runs and another 24 on one CPU core. [Link failure](https://github.com/ShaulLavo/waffle/actions/runs/44729859695/attempts/1) ·
-[Group cleanup failure](https://github.com/ShaulLavo/waffle/actions/runs/44132865705/attempts/1) ·
-[PR 548](https://github.com/ShaulLavo/waffle/pull/548)
+link runs and another 24 on one CPU core. [Link failure](https://github.com/waffle-computer/kernel/actions/runs/44729859695/attempts/1) ·
+[Group cleanup failure](https://github.com/waffle-computer/kernel/actions/runs/44132865705/attempts/1) ·
+[PR 548](https://github.com/waffle-computer/kernel/pull/548)
 
 Others were branch-specific or appeared only once: process-recycling
 `stale checks leave the entire directory untouched` (two runs on one branch,
@@ -190,8 +190,9 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   one-byte write on the reused descriptor did not complete in 15 s: a hang, not a slow run.
   Not reproduced on the PC (2026-11-23) with a local threads fixture and
   `--case fd-read --case fd-write`: 100 runs, 4 at once, then 60 runs, 4 at once on one CPU
-  core (slowest 9.1 s), all passed. If it recurs, capture the runtime's completion and pin
-  state for the held original operation when the cap fires.
+  core (slowest 9.1 s), all passed. The case ran on the deleted thread service; the
+  `fd-read` and `fd-write` cases now run on the default launcher, and their runner has no
+  sibling descriptor reuse step.
 - `tests/page-runner/gpu-async-controls-runner.ts --ci chromium webkit` failed with
   `host-body-failure` on main ecf82eee, run 45003278103 attempt 1, with `Wrong negative C
   assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the
@@ -601,7 +602,7 @@ needs longer.
 stalled 2 of 500: one connection to registry.npmjs.org got no reply to its TLS handshake (done
 after 64 s), another stopped after 19 KB of the 23 MB tarball (done after 421 s). Both processes
 were idle in the kernel. Bun retries a failed download but waits out a 300 s idle timeout first.
-Fixed in [PR 821](https://github.com/ShaulLavo/waffle/pull/821): the pinned install uses a 10 s
+Fixed in [PR 821](https://github.com/waffle-computer/kernel/pull/821): the pinned install uses a 10 s
 idle timeout unless `BUN_CONFIG_HTTP_IDLE_TIMEOUT` is set, and a test with a loopback registry
 that stops sending covers the retry.
 
@@ -977,7 +978,7 @@ pinned to two cores): `Command.runInRoot` remained stuck in `join` with `startSt
 `workerMemory: []`, `retired: true`, and `group 2` stuck at `pending: 1` after every child row had
 been collected.
 
-Root cause (fixed in [PR 1119](https://github.com/ShaulLavo/waffle/pull/1119)):
+Root cause (fixed in [PR 1119](https://github.com/waffle-computer/kernel/pull/1119)):
 
 - `confirmDirectoryProcess` (`packages/waffle/proc/directory.ts`) stored `state.confirmed = 1`
   (`cells[71]`) before calling `controlCas(state.jobConfirmed, 0, 0, 1)` (`cells[72]`). Because
@@ -995,7 +996,7 @@ Root cause (fixed in [PR 1119](https://github.com/ShaulLavo/waffle/pull/1119)):
   `packages/waffle/tests/directory-job-join.test.ts` cover concurrent process collection, concurrent
   job collection, and idempotent repeat confirmation.
 
-Related pre-existing bugs fixed during the same audit in [PR 1118](https://github.com/ShaulLavo/waffle/pull/1118):
+Related pre-existing bugs fixed during the same audit in [PR 1118](https://github.com/waffle-computer/kernel/pull/1118):
 
 - `Command.spawn()` (`browser/run-command.ts` + `proc/worker-client.ts`) now propagates
   `this.stopped` into `spawnAsync()`, cancelling unclaimed or queued spawns on `deadlineMs`/`kill()`

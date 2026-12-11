@@ -1,9 +1,9 @@
 # Group futex retirement: release a stopped group's parked members
 
 Status: Done. Sealed whole-group futex teardown merged on November 16, 2026 in
-[PR #532](https://github.com/ShaulLavo/waffle/pull/532) and shipped in `waffle-v0.0.138`.
-[PR #544](https://github.com/ShaulLavo/waffle/pull/544) closed wait records at release.
-[PR #548](https://github.com/ShaulLavo/waffle/pull/548) gated busy-member page reuse on
+[PR #532](https://github.com/waffle-computer/kernel/pull/532) and shipped in `waffle-v0.0.138`.
+[PR #544](https://github.com/waffle-computer/kernel/pull/544) closed wait records at release.
+[PR #548](https://github.com/waffle-computer/kernel/pull/548) gated busy-member page reuse on
 per-incarnation exit locks. Managing accepted Gap 2, an absorbed counted wake on individual
 stops with live siblings, without extra wakes.
 
@@ -403,9 +403,9 @@ Chromium and WebKit and all 60 on Firefox in the stop-order runner, with and wit
 physical stop reports 9 on all three engines (`a physical stop selects SIGKILL before its
 quiesce fence revokes the process`, `tests/process-replacement.test.ts`; the stop-order runner
 now requires 9 for physical stops too). A throw while publishing that SIGKILL is reported and
-the stop goes on to `terminate()` (`signalStop`). Not covered (open): threaded (wasi-threads)
-processes take `stopPhysical`'s `child.threads` branch, and `RuntimeThreadOwner.stopAll()`
-(`thread/runtime-owner.ts`) neither selects SIGKILL first nor waits for an exit report.
+the stop goes on to `terminate()` (`signalStop`). Threaded (wasi-threads) processes stop each
+thread image's Worker through the same `terminate()` and report 9 too (`kill-start`, `cpu`,
+`wait32` and `wait64` in `tests/threads-runtime.test.ts`).
 
 Kernel analogue: init systems stop a service the same way, SIGTERM, a grace period, then
 SIGKILL (systemd's `TimeoutStopSec`, then `SIGKILL`); here the grace period ends early once the

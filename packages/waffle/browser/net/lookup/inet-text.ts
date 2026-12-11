@@ -165,10 +165,11 @@ export function inetPton6(text: string): Uint8Array | undefined {
     for (let i = 0; i < moved.length; i++) words[gap + LAST_WORD - last + i] = moved[i]!
   }
   const out = new Uint8Array(IPV6_BYTES)
-  words.forEach((word, i) => {
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!
     out[i * 2] = word >> 8
     out[i * 2 + 1] = word & BYTE_MAX
-  })
+  }
   if (read.ipv4At === undefined) return out
   const ipv4 = inetPton4(text.slice(read.ipv4At))
   if (!ipv4) return undefined

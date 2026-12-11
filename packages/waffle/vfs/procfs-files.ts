@@ -1,0 +1,158 @@
+import { concatBytes } from "./bytes.js"
+import type { ProcState } from "../proc/directory/procfs-rows.js"
+
+/**
+ * What a `/proc/<pid>` file renders from: one consistent snapshot of the process. The byte
+ * layouts below follow Linux's `fs/proc/array.c` and `fs/proc/base.c`.
+ */
+export interface ProcfsProcessSnapshot {
+  readonly pid: number
+  readonly ppid: number
+  readonly pgid: number
+  readonly sid: number
+  readonly state: ProcState
+  /** Exited and not yet reaped: only `status` remains. */
+  readonly zombie: boolean
+  readonly uid: number
+  readonly gid: number
+  /** Changes when the process runs a new image; versions its files' contents. */
+  readonly image: bigint
+  /** The name's bytes as the process set them; `status` escapes them as it prints. */
+  readonly comm: Uint8Array
+  readonly cmdline: Uint8Array
+  /** When the process started, in kernel-clock milliseconds since boot. */
+  readonly started: number
+  /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
+  readonly exePath?: Uint8Array
+  readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
+}
+
+const utf8Encoder = new TextEncoder()
+const STATUS_NAME_FIELD = utf8Encoder.encode("Name:\t")
+const BYTE_NEWLINE = 0x0a
+const BYTE_BACKSLASH = 0x5c
+const BYTE_LETTER_N = 0x6e
+const NEWLINE = Uint8Array.of(BYTE_NEWLINE)
+
+/** Linux's `USER_HZ`: `stat` counts times in hundredths of a second. */
+const CLOCK_TICKS_PER_SECOND = 100
+export const MS_PER_SECOND = 1000
+/** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
+const NORMAL_PRIORITY = 20
+const NORMAL_NICE = 0
+/** Until threads reach the filesystem kernel, `stat` counts each process as one thread. */
+const ONE_THREAD = 1
+/** `RLIM_INFINITY` as `stat` prints an unlimited resident-set limit. */
+const RLIM_INFINITY = 18446744073709551615n
+/** No controlling terminal: `stat` prints `tty_nr` 0 and `tpgid` -1. */
+const NO_TTY = 0
+const NO_TTY_PROCESS_GROUP = -1
+/**
+ * Linux's `SIGCHLD`, the signal a process's exit sends its parent: `stat`'s `exit_signal`. The
+ * process layer names it too, but `/proc` sits below that layer.
+ */
+const EXIT_SIGNAL_SIGCHLD = 17
+/** Without CPU accounting, a task runs on the first CPU. */
+const FIRST_CPU = 0
+/**
+ * `stat` fields a Waffle process has no source for: page faults, CPU times, code and stack
+ * addresses, signal masks, swap and scheduling counters. Linux prints 0 for those it hides.
+ */
+const UNKNOWN = 0
+
+/**
+ * `ProcState.RUNNING`. The value is restated, typed against it, because importing it would load
+ * the process rows module with the kernel instead of when `/proc` first reads a row.
+ */
+const RUNNING: ProcState = "R"
+/** Linux's words for each state letter in `status`. */
+const STATE_NAMES: Readonly<Record<ProcState, string>> = {
+  R: "running",
+  S: "sleeping",
+  T: "stopped",
+  Z: "zombie",
+}
+
+/** `status`, as Linux's `proc_pid_status` prints the fields Waffle has. */
+export function renderStatus(proc: ProcfsProcessSnapshot): Uint8Array {
+  const rest =
+    `\nState:\t${proc.state} (${STATE_NAMES[proc.state]})\n` +
+    `Tgid:\t${proc.pid}\n` +
+    `Pid:\t${proc.pid}\n` +
+    `PPid:\t${proc.ppid}\n` +
+    `Uid:\t${proc.uid}\t${proc.uid}\t${proc.uid}\t${proc.uid}\n` +
+    `Gid:\t${proc.gid}\t${proc.gid}\t${proc.gid}\t${proc.gid}\n` +
+    `NSpgid:\t${proc.pgid}\n` +
+    `NSsid:\t${proc.sid}\n`
+  return concatBytes([STATUS_NAME_FIELD, escapeComm(proc.comm), utf8Encoder.encode(rest)])
+}
+
+/**
+ * `stat`: Linux's `do_task_stat` line of 52 fields. The name goes between parentheses unescaped,
+ * so a reader splits the line after the last `)`. Fields Waffle has no source for print 0.
+ */
+export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
+  // `wchan` is 1 for a task that is not running, as Linux reports it to the task's owner.
+  const waiting = isRunning(proc) ? 0 : 1
+  const fields: readonly (number | bigint)[] = [
+    proc.ppid,
+    proc.pgid,
+    proc.sid,
+    NO_TTY,
+    NO_TTY_PROCESS_GROUP,
+  ].concat(
+    // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
+    Array<number>(9).fill(UNKNOWN),
+    [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, clockTicks(proc.started)],
+    // vsize and rss: no memory source yet.
+    [UNKNOWN, UNKNOWN],
+  )
+  const tail: readonly (number | bigint)[] = [RLIM_INFINITY].concat(
+    // startcode, endcode, startstack, kstkesp, kstkeip, signal, blocked, sigignore, sigcatch
+    Array<bigint>(9).fill(0n),
+    [BigInt(waiting), 0n, 0n, BigInt(EXIT_SIGNAL_SIGCHLD), BigInt(FIRST_CPU)],
+    // rt_priority, policy, delayacct_blkio_ticks, guest_time, cguest_time, seven mm addresses,
+    // exit_code.
+    Array<bigint>(13).fill(0n),
+  )
+  const numbers = fields.concat(tail).join(" ")
+  return concatBytes([
+    utf8Encoder.encode(`${proc.pid} (`),
+    proc.comm,
+    utf8Encoder.encode(`) ${proc.state} ${numbers}\n`),
+  ])
+}
+
+/** `statm`: seven page counts, all 0 until Waffle has a source for a process's memory. */
+export function renderStatm(): Uint8Array {
+  return utf8Encoder.encode(Array<number>(7).fill(UNKNOWN).join(" ") + "\n")
+}
+
+/** `comm`: the name unescaped and a newline, as Linux's `comm_show` prints it. */
+export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
+  return concatBytes([proc.comm, NEWLINE])
+}
+
+/** Whether `proc` is runnable: Linux's `R`, which `loadavg` and `stat` count as running. */
+export function isRunning(proc: ProcfsProcessSnapshot): boolean {
+  return proc.state === RUNNING
+}
+
+/** Kernel-clock milliseconds in the clock ticks (`USER_HZ`) `/proc` counts times in. */
+export function clockTicks(ms: number): number {
+  return Math.floor((ms * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
+}
+
+/**
+ * `comm` as Linux's `proc_task_name` prints it: a newline as `\n` and a backslash as `\\`, so
+ * a name can never start a line of its own, and every other byte raw.
+ */
+function escapeComm(comm: Uint8Array): Uint8Array {
+  const out: number[] = []
+  for (const byte of comm) {
+    if (byte === BYTE_NEWLINE) out.push(BYTE_BACKSLASH, BYTE_LETTER_N)
+    else if (byte === BYTE_BACKSLASH) out.push(BYTE_BACKSLASH, BYTE_BACKSLASH)
+    else out.push(byte)
+  }
+  return Uint8Array.from(out)
+}

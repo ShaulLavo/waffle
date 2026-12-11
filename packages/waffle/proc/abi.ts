@@ -98,7 +98,12 @@ import {
   runInterruptibleImport,
   SignalDispatchKind,
 } from "../core/control/signal-restart.js"
-import { signalPending, type SignalTransport, type SignalView } from "./signals.js"
+import {
+  claimedSignalPending,
+  SignalClaim,
+  type SignalTransport,
+  type SignalView,
+} from "./signals.js"
 import {
   ProcessExitKind,
   ProcessWaitStateKind,
@@ -280,6 +285,8 @@ export interface ProcessABIOptions {
    * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
    * of its own. */
   threadMember?: boolean
+  /** Which pending signals this image takes; its process's main image by default. */
+  signalClaim?: SignalClaim
   /** Per-image signal dispatcher for interruptible blocking imports and synchronous dispatch. */
   signalDispatcher?: SignalDispatcher
   /** Canonical `SIGPIPE` publisher invoked on broken pipe/socket writes returning `-EPIPE`. */
@@ -318,11 +325,26 @@ const clock = performance.now.bind(performance)
  * bounded regular-file RPCs on direct-disabled backends wait. FileSystem supplies immediate
  * nonblocking I/O whenever direct shared-memory access is enabled; streams with potentially
  * blocking read/write must expose tryRead/tryWrite. */
+/** Writes ready poll events as 16-byte WASI `event` records. */
+function writePollEvents(
+  output: DataView,
+  ready: readonly { readonly sub: Subscription; readonly flags: number }[],
+): void {
+  for (let index = 0; index < ready.length; index++) {
+    const { sub, flags } = ready[index]!
+    const at = index * 16
+    dataViewSetBigUint64(output, at, sub.userdata, true)
+    dataViewSetUint32(output, at + 8, sub.kind, true)
+    dataViewSetUint32(output, at + 12, flags, true)
+  }
+}
+
 export class ProcessABI {
   readonly imports: Readonly<Record<string, (...args: number[]) => number>>
   readonly signalView: SignalView
   readonly signalBackend: SignalHandlerBackend
   private readonly now: () => number
+  private readonly signalClaim: SignalClaim
   /** Lazy because the service must not be touched until the first spawn; null means no owner. */
   private spawnOwner: OwnerSpawnRequester | null | undefined
   private readonly processIdentity: LogicalProcessIdentity
@@ -343,6 +365,7 @@ export class ProcessABI {
       throw new TypeError("thread park must be one shared int32")
     }
     this.now = options.now ?? clock
+    this.signalClaim = options.signalClaim ?? SignalClaim.MAIN
     this.signalView = options.signalView ?? {
       get physicalOutcome() {
         return options.signals.outcome
@@ -365,6 +388,7 @@ export class ProcessABI {
       wake: options.wake,
       wait: options.wait,
       threadMember: options.threadMember,
+      signalClaim: options.signalClaim,
       inChildMode: () => this.childMode !== undefined,
       hasPendingLanding: () => this.landingPending,
       assertNotLanding: () => this.assertNotLanding(),
@@ -1302,7 +1326,7 @@ export class ProcessABI {
     if (outcome?.kind === ProcessExitKind.SIGNALED) throw new ProcessSignalExit(outcome.code)
   }
   private pending(): boolean {
-    return signalPending(this.signalView.signals)
+    return claimedSignalPending(this.signalClaim, this.signalView.signals)
   }
   private pollCapabilities(): PollCapabilities {
     return {
@@ -1363,7 +1387,7 @@ export class ProcessABI {
     subscriptions: readonly PollSubscription[],
   ): PollWakeRegistration {
     const wake = this.options.wake
-    let covered = !!wake && sameWord(this.options.service.wake, wake)
+    let covered = wake !== undefined && sameWord(this.options.service.wake, wake)
     for (let index = 0; index < subscriptions.length; index++) {
       if (!sharedPollSource(ctx, subscriptions[index]!, wake)) covered = false
     }
@@ -1506,13 +1530,7 @@ export class ProcessABI {
         if (ready.length) {
           this.checkFatal()
           // Waiting/host services can grow memory; never retain a DataView across them.
-          const output = this.view(out, ready.length * 16)
-          ready.forEach(({ sub, flags }, index) => {
-            const at = index * 16
-            dataViewSetBigUint64(output, at, sub.userdata, true)
-            dataViewSetUint32(output, at + 8, sub.kind, true)
-            dataViewSetUint32(output, at + 12, flags, true)
-          })
+          writePollEvents(this.view(out, ready.length * 16), ready)
           return ready.length
         }
         this.checkFatal()

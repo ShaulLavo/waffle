@@ -55,6 +55,20 @@ The archive tests verify the cached files against the package pins and rebuild
 from the extracted archives offline. Set `WAFFLE_UPSTREAM_CACHE` to reuse an
 existing SHA-256-addressed source cache.
 
+A program family's index needs its built programs. Each `src/index.ts` imports the receipt its
+build writes beside every program through the package-private specifier `#prepared/<name>`.
+The family's `package.json` `imports` field resolves it to `dist/<name>-prepared.ts`
+(`assets/python-prepared.ts` for Python), so until the family is built the index fails to load.
+Build the family with `bun run --cwd packages/<family> prepare:package`. The build prepares each
+program with the `wafflify` CLI, built with Cargo from `crates/`, or the binary
+`WAFFLIFY_EXECUTABLE` names.
+
+`bun run programs:check` typechecks the family sources before any family is built: there,
+`tools/tsconfig.programs.json` maps `#prepared/*` to the type stub `tools/prepared-module.d.ts`,
+which declares the runtime's `PreparedReceipt`. That stub exists only for the typecheck. After a
+family is built, `bun run programs:check-prepared` checks the generated modules themselves against
+`PreparedReceipt`, without the stub.
+
 ## Run the browser suites
 
 Serve Safari and iOS performance runs over HTTPS or a loopback HTTP origin. Plaintext HTTP
@@ -73,7 +87,7 @@ bun packages/waffle/testing/storage-browser-runner.ts chromium
 bun run test:browser
 ```
 
-Set `STORAGE_SCRATCH_ROOT` to a scratch directory before you run a storage suite. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
+Browser runners keep their profiles under `STORAGE_SCRATCH_ROOT`. Each runner makes its browser temporary directory, `<root>/w-XXXXXX`, under that root, and the browser needs that path within 48 bytes, so a runner started on its own allows a root of at most 39 bytes. The reporter controls make `<root>/wt-XXXXXX`, which leaves 38 bytes. Isolated-page runners make the same `<root>/w-XXXXXX` and check its length before any browser starts. On Linux, `bun run test:browser` runs every suite under a supervisor that adds its own `<root>/wb-XXXXXX` and leaves room for a control's one-letter directory below it, so there the root's real path may have at most 27 bytes, and the supervisor rejects a longer one before any suite starts. Tests that give a runner a directory of their own make it with `scratchTemplate(prefix, { layout })`, which budgets the parent for the whole path down to the browser temporary directory, so a test suite needs a shorter `STORAGE_SCRATCH_ROOT` than a single runner. When `STORAGE_SCRATCH_ROOT` is unset, runners use the system temporary directory if it fits, else `/tmp`, as on macOS, whose per-user temporary directory is too long. A `STORAGE_SCRATCH_ROOT` that is too long fails with its budget. Where `/tmp` lives in RAM, set the scratch variables (`STORAGE_SCRATCH_ROOT`, `PROGRAM_CONSUMER_SCRATCH`, `WASI_LIBC_SCRATCH_ROOT` and the like) to a disk directory before large builds and packed runs. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
 
 [Run storage tests on iOS Safari](storage-browser-runner.md) covers the native command and local reporter failure controls. [Run process recycling tests on iOS Safari](process-recycling-browser-runner.md) covers the complete process command and its failure controls.
 
@@ -109,7 +123,7 @@ It verifies receipt freshness and artifact bytes against this checkout before co
 It never builds or repairs a fixture. Desktop Chromium retains the designated SwiftShader flags.
 
 ```sh
-GPU_FIXTURE_DIR=/absolute/path/to/fixture GPU_SCRATCH_ROOT=/work/tmp \
+GPU_FIXTURE_DIR=/absolute/path/to/fixture GPU_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/gpu-async-browser-runner.ts chromium
 GPU_FIXTURE_DIR=/absolute/path/to/fixture STORAGE_SCRATCH_ROOT=/absolute/scratch/root \
   IOS_UDID=<exact-simulator-uuid> \
@@ -122,46 +136,10 @@ actual qualification Worker first. An observed unsupported adapter remains
 `status: "unsupported", compiledGuest: false`, not compiled acceptance.
 Playwright WebKit is not actual Safari qualification.
 
-### Run the low-level Rust threads proof
+### Run the threads fixture
 
-For the production Runtime's browser corpus and native Safari adapters, see
-[Run the Runtime thread fixture](threads-runtime-runner.md).
-
-The optional threads runner consumes an existing producer receipt and artifact. It verifies both
-against the current source before opening a browser and never invokes a compiler. Run it with
-Playwright's Chromium and Firefox. Its page server takes a free loopback port; set
-`THREAD_BROWSER_PORT` to pin one:
-
-```sh
-THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/work/tmp \
-  bun packages/waffle/tests/threads-browser-runner.ts chromium firefox
-```
-
-Add `--case pair`, `--case repeat`, or `--case nested` to run one stock Rust mode.
-Every invocation first proves start-section wait32 and wait64 registration, delayed entry,
-canonical pipe output, real filesystem reads, and bounded child-exit controls in that engine. A child grows the shared memory while main is
-parked in wait32 or wait64. The private control route retains the captured wait buffer until its
-matching clear or real host-idle event, and terminal teardown wakes the parked address.
-The Rust modes check exact stdout and all child returns with native shared memory starting at
-17 pages and capped at 512 pages. No growable-buffer conversion or allocator patch is used.
-
-Prepare the same proof for actual desktop Safari without copying a checkout or installing a compiler:
-
-```sh
-THREAD_FIXTURE_DIR=/absolute/path/to/fixture \
-  bun packages/waffle/tests/threads-browser-runner.ts --prepare /work/tmp/threads-safari
-# Transfer that directory to a reserved Mac and start a task-owned safaridriver on port 19438.
-bun /path/to/threads-safari/runner.mjs /path/to/threads-safari http://127.0.0.1:19438 0
-```
-
-The Safari runner checks packet hashes, requires desktop Safari capabilities, and deletes only
-its own WebDriver session. Both runners own their loopback server and browser resources. Remove
-the transferred and prepared packets after saving the small reports. Native stop requests and
-host-idle receipts do not measure OS memory reclamation.
-
-This is an internal service and guest-bridge embedding, not a production threaded Runtime launcher.
-It does not qualify reservation accounting, aggregate backing lifetime, Runtime two-step kill,
-all growth-time cancellation races, or iOS. Playwright WebKit is not actual Safari evidence.
+Threaded programs run on the default launcher. For the browser corpus of the Rust and C thread
+fixtures and the native Safari adapters, see [Run the Runtime thread fixture](threads-runtime-runner.md).
 
 ### Run the local TCP relay matrix
 
@@ -171,13 +149,13 @@ It checks a worker's Bun-shaped `NetHost` calls and the shipped Preview 1 worker
 `createPreview1Network` bindings. The SSLRequest exchange is transport coverage, not a Postgres query.
 
 ```sh
-NETWORK_SCRATCH_ROOT=/work/tmp bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
+NETWORK_SCRATCH_ROOT=/absolute/scratch/root bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
 ```
 
 [Run the complete network command](network-browser-runner.md) describes owned phase evidence, interruption, the native entry, and its explicit per-target carrier policy.
 
 For just the relay cases, run `packages/waffle/tests/network-relay-browser-runner.ts` with the same engines.
-Use a physically short scratch root, at most 36 bytes, so browser profile socket paths fit.
+Use a scratch root of at most 39 bytes, so each runner's browser TMPDIR fits.
 The fixture uses the same native release binary on all engines. Set `WAFFLE_RELAY_SERVER_BIN` to a
 prepared binary, or let the test runner build one with the relay package's `server:build` producer.
 Chromium and Firefox enable WebTransport. WebKit and iOS Safari use the WebSocket listener.
@@ -205,7 +183,7 @@ Reporter controls prepare their shared framework bootstrap once, then run Chromi
 ### Qualify notification fairness under load
 
 ```sh
-STORAGE_SCRATCH_ROOT=/work/tmp bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium firefox webkit
+STORAGE_SCRATCH_ROOT=/absolute/scratch/root bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium firefox webkit
 ```
 
 This bounded command runs the shipped relay with real filesystem writes, process-pipe
@@ -217,7 +195,7 @@ the original monotonic deadline. Handshakes have ten-second hang caps; the whole
 has a two-minute supervisor. It runs once in the serial portion of the CI runtime job. Playwright WebKit is
 engine coverage, not native Safari qualification.
 
-The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json [--leaf <module.name>]` prints a module's fork admission and closure; with the default `wafflify.suspend` leaf it also runs the transform and prints its stats. `cargo run -p wafflify-cli -- transform <in.wasm> -o <out.wasm> --json` applies the fork transform and prints what it did; `--no-record-helpers` writes the record push and pop checks into each layout's save and restore helper instead of sharing them. `--split-copies-above <bytes>` sets the size, in emitted bytes, above which a rewind copy is split into a restore prologue and a resume body that takes the frame's locals as parameters; the default, 96,000, keeps the body a resumed frame runs in under JavaScriptCore's 100,000-byte optimizing-tier cutoff when the copy's excess is its entry restore. `--outline-above <bytes>`, default 96,000, sets the size above which a normal body or a resume body is cut into functions of its own: runs of items with nothing on the operand stack at either end, chosen inside nested constructs where needed, that take and return the frame's values and return a code for any branch out of the run. No run is cut from inside a `try_table` body, because an exception thrown out of an outlined function would reach the handler without the locals the run wrote. A restore prologue over it moves its restores into restore functions. The JSON reports `outlinedFunctions` and `normalOutlinedFunctions`, and per path `largestRewindBodyBytes`, `rewindBodiesOverCutoff`, `largestNormalBodyBytes` and `normalBodiesOverCutoff`, beside `inputBodiesOverCutoff`. `cutoffBreaches` counts the bodies over the 100,000-byte cutoff that should not be: any body on the rewind path, any outlined function, and any normal body whose input body was under the cutoff. A function with more than 1,000 values is exempt, since that is too many parameters for a function the pass outlines; its bodies over the cutoff are counted in `wideBodiesOverCutoff`. `transform` fails and writes nothing when `cutoffBreaches` is not zero; `--allow-over-cutoff` writes the module anyway, for measuring thresholds. The library reports the same stats without failing, so a program prepared at load time still loads and forks when a body stays over the cutoff, at the cost of that body running unoptimized in Safari. `cargo run -p wafflify-cli -- process <in.wasm> -o <out.wasm> --json` runs the fork transform when the module imports `wafflify.suspend`, then interrupt instrumentation; it takes the transform's flags and `--profile`, `--interval` and `--policy`. It measures the instrumented module: it fails and writes nothing when the transform breaks the cutoff rules or when instrumentation's checkpoints push a body that was under the cutoff over it, and `--allow-over-cutoff` writes the module anyway. Its JSON reports `largestBodyBytes` and `cutoffBreaches` for the output. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants. The round-trip tests drive the generated runtime through hand-instrumented programs, capturing and rewinding on the same Wasmtime instance and on a fresh one. `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` size and seed the fuzz sweep of generated programs, which compares each transformed module with its input under Wasmtime.
+The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json [--leaf <module.name>]` prints a module's fork admission and closure; with the default `wafflify.suspend` leaf it also runs the transform and prints its stats. `cargo run -p wafflify-cli -- transform <in.wasm> -o <out.wasm> --json` applies the fork transform and prints what it did; `--no-record-helpers` writes the record push and pop checks into each layout's save and restore helper instead of sharing them. `--split-copies-above <bytes>` sets the size, in emitted bytes, above which a rewind copy is split into a restore prologue and a resume body that takes the frame's locals as parameters; the default, 96,000, keeps the body a resumed frame runs in under JavaScriptCore's 100,000-byte optimizing-tier cutoff when the copy's excess is its entry restore. `--outline-above <bytes>`, default 96,000, sets the size above which a normal body or a resume body is cut into functions of its own: runs of items with nothing on the operand stack at either end, chosen inside nested constructs where needed, that take and return the frame's values and return a code for any branch out of the run. Each run's call passes and takes back every frame value, so when a frame has hundreds of values and those calls alone are over the limit, consecutive runs are grouped into one that holds their calls, as many times as needed. No run is cut from inside a `try_table` body, because an exception thrown out of an outlined function would reach the handler without the locals the run wrote. A restore prologue over it moves its restores into restore functions. `--compact-captures-up-to <bytes>`, default 500 (V8's `--wasm-inlining-max-size`, the largest callee it inlines), gives a normal body the compact capture form when that body is at most that size and strictly smaller than the per-site form: every site saves the union of the sites' live sets by branching to one save epilogue at the end of the body, instead of carrying its own save call. The per-site captures push many small functions over V8's limit. `0` keeps the per-site form everywhere, and the JSON reports `compactFunctions`. The JSON reports `outlinedFunctions` and `normalOutlinedFunctions`, and per path `largestRewindBodyBytes`, `rewindBodiesOverCutoff`, `largestNormalBodyBytes` and `normalBodiesOverCutoff`, beside `inputBodiesOverCutoff`. `cutoffBreaches` counts the bodies over the 100,000-byte cutoff that should not be: any body on the rewind path, any outlined function, and any normal body whose input body was under the cutoff. A function with more than 1,000 values is exempt, since that is too many parameters for a function the pass outlines; its bodies over the cutoff are counted in `wideBodiesOverCutoff`. `transform` fails and writes nothing when `cutoffBreaches` is not zero; `--allow-over-cutoff` writes the module anyway, for measuring thresholds. The library reports the same stats without failing, so a program prepared at load time still loads and forks when a body stays over the cutoff, at the cost of that body running unoptimized in Safari. `cargo run -p wafflify-cli -- process <in.wasm> -o <out.wasm> --json` runs the fork transform when the module imports `wafflify.suspend`, then interrupt instrumentation; it takes the transform's flags and `--profile`, `--interval` and `--policy`. The transform's split, outline and compact limits hold for the bodies once instrumented: instrumentation's growth is local and fixed, a checkpoint after each `loop` header and at each body's entry, and function indices widened where the added imports carry them across a LEB128 width, so the transform sizes every candidate body as its bytes plus exactly what instrumentation adds to it. Calls of a function's outlined pieces, whose indices are written last, are sized at their widest, five bytes, which can only make a piece smaller. Compact bodies always meet their limit. Split and outlined bodies meet theirs unless the outliner can't cut the body, such as one whose code sits inside a `try_table`; the JSON's `functionsOverTarget` counts the functions with such a body, and the cutoff gate below still applies to every body. It measures the instrumented module: it fails and writes nothing when the transform breaks the cutoff rules or when instrumentation's checkpoints push a body that was under the cutoff over it, and `--allow-over-cutoff` writes the module anyway. Its JSON reports `largestBodyBytes` and `cutoffBreaches` for the output. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants. The round-trip tests drive the generated runtime through hand-instrumented programs, capturing and rewinding on the same Wasmtime instance and on a fresh one. `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` size and seed the fuzz sweep of generated programs, which compares each transformed module with its input under Wasmtime.
 
 The libc suite builds guest binaries with a pinned wasi-sdk and runs them under Wasmtime. See [Guest libc](wasi-libc.md) for its requirements. `bun run test:libc` runs it.
 

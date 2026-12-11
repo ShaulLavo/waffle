@@ -4,16 +4,11 @@ import { EINTR, EIO } from "../core/control/errno.ts"
 import { PARK_LANE_BYTES } from "../core/control/park-lane.ts"
 import { controlStore } from "../proc/control.ts"
 import { directoryState } from "../proc/directory.ts"
-import {
-  allocateOwnerRequestArea,
-  OWNER_DOORBELL_BYTES,
-  OwnerRequestLane,
-} from "../proc/owner/lane.ts"
-import { OwnerControlType } from "../proc/owner/message-types.ts"
+import { allocateOwnerRequestArea, OwnerRequestLane } from "../proc/owner/lane.ts"
+import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import { encodeOwnerSetpgid } from "../proc/owner/request-codec.ts"
-import { ProcessOwnerService } from "../proc/owner/service.ts"
+import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { OwnerRoot } from "../proc/owner/spawn.ts"
-import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
 import { SignalDisposition, takeSignal } from "../proc/signals.ts"
 import {
   decodeTtyEndpointReply,
@@ -33,8 +28,8 @@ import {
   TtyOpenFlag,
 } from "../proc/tty/table.ts"
 import { Signal } from "../proc/types.ts"
-import { createWorkerProcessTransport } from "../proc/worker-client.ts"
 import { reserveOwnerChild } from "./owner-harness.ts"
+import { mountOwnerRoot } from "./fixtures/owner-root.ts"
 
 // A session leader whose terminal is its controlling terminal, with its own group in the
 // foreground, and a child in a process group of its own: a background job that is not orphaned,
@@ -74,23 +69,15 @@ async function send(lane: OwnerRequestLane, frame: Uint8Array) {
   return { res: lane.result(id)!, payload: lane.reply(id) }
 }
 
-/** The owner, the session leader's image, and the child's main and thread images. */
-function mountOwner() {
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const leader = createWorkerProcessTransport({ capacity: 8 })
-  const pipes = new PipePublicationRegistry()
-  pipes.registerProcess(leader.pid)
-  const service = new ProcessOwnerService({ postMessage() {} })
-  cleanup.push(() => service.stop())
-  service.handle({ type: OwnerControlType.DOORBELL, doorbell })
-  service.handle({
-    type: OwnerControlType.ROOT,
-    key: ROOT_KEY,
-    directory: leader.directory,
-    identity: leader.identity,
-    pipeRegistry: pipes.handle(),
-    vfsAllocator: new SharedArrayBuffer(8),
-  })
+/**
+ * The owner, the session leader's image, and the child's main and thread images. The thread binds
+ * the reservation main's `thread-spawn` holds and reports its start, as a launched thread does.
+ */
+async function mountOwner() {
+  const { doorbell, leader, pages, service } = mountOwnerRoot(
+    { key: ROOT_KEY, contextKey: 0 },
+    cleanup,
+  )
   const register = (key: number, process: typeof leader, parkLane?: SharedArrayBuffer) => {
     const area = allocateOwnerRequestArea()
     service.handle({
@@ -112,15 +99,25 @@ function mountOwner() {
   const child = reserveOwnerChild(leader)
   const leaderLane = register(LEADER_IMAGE, leader)
   const main = register(MAIN_IMAGE, child, new SharedArrayBuffer(PARK_LANE_BYTES))
+  const launch = () => pages.find((message) => message.type === OwnerPageType.THREAD_LAUNCH)
+  const spawn = main.publish(encodeOwnerThreadSpawn(0))
+  await waitUntil(() => launch() !== undefined)
+  const launched = launch()
+  if (launched?.type !== OwnerPageType.THREAD_LAUNCH)
+    throw new Error("the owner launched no thread")
   const threadArea = allocateOwnerRequestArea()
   service.handle({
     type: OwnerControlType.ADMIT_THREAD,
     key: THREAD_IMAGE,
     mainImage: MAIN_IMAGE,
+    ticket: launched.payload.ticket,
     lane: threadArea.lane,
     body: threadArea.body,
     parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
   })
+  service.handle({ type: OwnerControlType.THREAD_READY, key: THREAD_IMAGE })
+  await waitUntil(() => main.result(spawn) !== undefined)
+  expect(main.result(spawn)).toBeGreaterThan(0)
   const thread = new OwnerRequestLane(threadArea, doorbell)
   const root = (service as unknown as { roots: Map<number, OwnerRoot> }).roots.get(ROOT_KEY)!
   return { leader, leaderLane, child, main, thread, root }
@@ -131,7 +128,7 @@ function mountOwner() {
  * the child inherits it, as a spawn in the session does, and moves to a group of its own. Returns
  * the child's `/dev/tty` endpoint.
  */
-async function backgroundChildCtty(owner: ReturnType<typeof mountOwner>): Promise<number> {
+async function backgroundChildCtty(owner: Awaited<ReturnType<typeof mountOwner>>): Promise<number> {
   const { leader, leaderLane, child, main, root } = owner
   const master = decodeTtyEndpointReply((await send(leaderLane, encodeOwnerTtyOpenpt(0))).payload)
   const unlock = encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, EMPTY)
@@ -154,7 +151,7 @@ async function backgroundChildCtty(owner: ReturnType<typeof mountOwner>): Promis
 }
 
 test("a background thread's terminal read fails with EIO while its process handles SIGTTIN", async () => {
-  const owner = mountOwner()
+  const owner = await mountOwner()
   const tty = await backgroundChildCtty(owner)
   const signals = directoryState(owner.child).signals
   controlStore(signals.signalState, Signal.SIGTTIN, SignalDisposition.HANDLE)
@@ -170,7 +167,7 @@ test("a background thread's terminal read fails with EIO while its process handl
 })
 
 test("a background thread's terminal write goes through under TOSTOP while its process handles SIGTTOU", async () => {
-  const owner = mountOwner()
+  const owner = await mountOwner()
   const tty = await backgroundChildCtty(owner)
   const signals = directoryState(owner.child).signals
   controlStore(signals.signalState, Signal.SIGTTOU, SignalDisposition.HANDLE)

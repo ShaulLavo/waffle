@@ -21,14 +21,15 @@ import { ProcessIdentityAllocator } from "../proc/identity.js"
 import { readOutcome } from "../proc/outcome.js"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js"
-import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js"
-import type { OwnerSpawnStep } from "../proc/owner/spawn.js"
 import {
-  PipeController,
-  PipePublicationRegistry,
-  pipeSharedHandle,
-  type PipeSharedHandle,
-} from "../proc/pipes.js"
+  ProcessOwnerService,
+  type OwnerControlMessage,
+  type OwnerPageMessage,
+} from "../proc/owner/service.js"
+import { WorkerLifetimeType } from "../core/worker-exit-lock.js"
+import type { OwnerSpawnStep } from "../proc/owner/spawn.js"
+import { PipeController, PipePublicationRegistry, type PipeSharedHandle } from "../proc/pipes.js"
+import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessTable } from "../proc/table.js"
 import type { ChildExitEvent, ProcessContext } from "../proc/types.js"
@@ -66,6 +67,7 @@ import {
 import { createTestVfsIdentity } from "./vfs-test-fs.js"
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js"
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js"
+import { PROCESS_WORDS } from "../proc/directory/admission.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 /** A command image's host spawn: the page publishes on the image's own lane. */
@@ -477,7 +479,6 @@ test("a launch payload that races the fault notice never launches its child", as
   }
 })
 
-const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS
 
 function processRow(directory: SharedArrayBuffer, slot: number): BigInt64Array {
@@ -765,7 +766,8 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
       if (owner === "unstarted") {
         // An owner that never ran never saw the root, and a later start must not hand it over.
         const image = host.registerImage(key, root, filesystem, "command")
-        host.retireImage(image.key)
+        // The owner's retirement acknowledgement only fulfills.
+        void host.retireImage(image.key)
         expect(await settles(host.releaseRoot(key), "the root release")).toBe(true)
         const queued = Reflect.get(host, "queued") as { message: { type: string } }[]
         expect(
@@ -776,7 +778,8 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
       }
       if (owner === "started") {
         const image = host.registerImage(key, root, filesystem)
-        host.retireImage(image.key)
+        // The owner's retirement acknowledgement only fulfills.
+        void host.retireImage(image.key)
         expect(await settles(host.releaseRoot(key), "the root release")).toBe(true)
         continue
       }
@@ -791,7 +794,8 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
       })
       void host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel)).catch(() => {})
       await until(() => park.reached.includes("prepared"), "the prepare turn")
-      host.retireImage(image.key)
+      // The owner's retirement acknowledgement only fulfills.
+      void host.retireImage(image.key)
       const released = host.releaseRoot(key)
       const stop = worker.terminate.bind(worker)
       worker.terminate = () => {
@@ -834,7 +838,8 @@ test("a root image's page-held attachment port closes when the image retires or 
       fault: () => worker.fail(),
     }
     try {
-      stops[stop]()
+      // Retirement's acknowledgement only fulfills, and disposal and failure return nothing.
+      void stops[stop]()
       // Checked before disposal, which closes every port itself and would hide a missing close.
       await until(() => closed.mock.calls.length > 0, `the port close on ${stop}`)
     } finally {
@@ -1180,8 +1185,9 @@ test("an image keeps its root backing until an accepted host spawn settles", asy
   void pending.catch(() => {})
   try {
     await settles(prepared.promise, "owner accepted the host spawn")
-    host.retireImage(image.key)
-    host.retireImage(image.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(image.key)
+    void host.retireImage(image.key)
     const dropped = host.releaseRoot(key)
     // Retirement rejects the accepted spawn's waiter at once, and refuses a later one.
     await expect(settles(pending, "retired image spawn")).rejects.toThrow(
@@ -1323,8 +1329,9 @@ test("a group member's owner lane stays charged after both sides retire the imag
     host.imageStopped(member.key, false)
     expect(lanes.has(member.key)).toBe(true)
     host.imageStopped(single.key, true)
-    host.retireImage(member.key)
-    host.retireImage(single.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(member.key)
+    void host.retireImage(single.key)
     // The owner answers in order, so the member's drop was handled before this one's.
     await until(() => released.includes(single.channel.lane), "the single image's lane")
     expect(released).toEqual([single.channel.lane, single.channel.body])
@@ -1600,7 +1607,8 @@ test("retiring an unstarted command image drops its join, lane, and queue before
     expect(reservations.snapshot().reservedBytes).toBe(
       baseline + OWNER_LANE_BYTES + OWNER_BODY_MAX_BYTES,
     )
-    host.retireImage(image.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(image.key)
     expect(await settles(host.releaseRoot(rootKey), "unstarted root release")).toBe(true)
     const queued = Reflect.get(host, "queued") as unknown[]
     const backings = Reflect.get(host, "ownerBackings") as Map<unknown, unknown>
@@ -1632,7 +1640,8 @@ test("a retired unstarted command keeps its request area charged until counted p
     expect(reservations.snapshot().reservedBytes).toBe(withArea)
     // Count and post a pipe notice before retiring; delivery happens on a later message turn.
     ownerAttachmentPort(image.channel).postPipe(end.handle())
-    host.retireImage(image.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(image.key)
     expect(await settles(host.releaseRoot(key), "unstarted root release")).toBe(true)
     expect(started).toBe(false)
     expect(Reflect.get(host, "queued") as unknown[]).toEqual([])
@@ -1671,7 +1680,8 @@ test("a retired started command keeps its request area charged until its join dr
       { lane: command.channel.lane, body: command.channel.body },
       command.channel.doorbell,
     ).announce()
-    host.retireImage(command.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(command.key)
     // Wait for the owner Worker to drop its view and send `image-settled`.
     await until(() => !backings.has(command.key), "owner image-settled")
     // The join still awaits the counted pipe notice, so the page lane and area charge remain.
@@ -1761,5 +1771,38 @@ test("a refused post drops only that message when the Worker's own post sends or
     if (sendsOrThrows)
       expect((Reflect.get(host, "ownerBackings") as Map<number, unknown>).size).toBe(backings)
     host.dispose()
+  }
+})
+
+test("a lifetime reply the page fails to receive faults the owner instead of rejecting unobserved", async () => {
+  const refused = new Error("lifetime reply refused")
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    const posted: OwnerPageMessage[] = []
+    const service = new ProcessOwnerService(
+      {
+        postMessage(message) {
+          if ((message as { type: string }).type === WorkerLifetimeType.REPORT) throw refused
+          posted.push(message)
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      null,
+    )
+    // Without Web Locks the arm is never held, and the owner still answers without a client.
+    service.handle({ type: WorkerLifetimeType.HOLD, arm: { exit: "exit", anchors: [] } })
+    const cap = performance.now() + 5_000
+    while (posted.length === 0 && performance.now() < cap)
+      await new Promise<void>((resolve) => setTimeout(resolve, 1))
+    expect(posted).toEqual([{ type: OwnerPageType.FAULT, message: String(refused) }])
+    // Unhandled rejections are reported after the microtask queue drains.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(unhandled).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
   }
 })

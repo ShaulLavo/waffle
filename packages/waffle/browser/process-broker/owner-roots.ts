@@ -1,5 +1,6 @@
 import { bytes } from "../../memory/reservations.js"
 import { controlLoad } from "../../proc/control.js"
+import { KERNEL_FIFO_HOLDER_PID } from "../../proc/identity.ts"
 import {
   armedDirectoryStampUnits,
   findDirectoryProcess,
@@ -35,16 +36,18 @@ import {
 import type { OwnerRequestArea } from "../../proc/owner/lane.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js"
-import type { ThreadParkHold } from "./thread-park.js"
+import type { ThreadParkHold } from "./threads/park.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
 import {
   ImageHolder,
   ProcessOwnerHost,
+  type OwnerImageRegistration,
   type OwnerSignalNotice,
   type OwnerSignalResult,
   type ProcessOwnerChannel,
 } from "./process-owner.js"
 import { SpawnReceipts } from "./spawn-receipts.js"
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts"
 import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js"
 import type { SpawnAttachment } from "../../proc/owner/attachment.js"
 
@@ -83,6 +86,8 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void
+  /** Build the image of a reserved thread; see `ProcessOwnerHostOptions.launchThread`. */
+  launchThread(payload: ThreadLaunchPayload): void
   /** Precommit `FORK_EXEC` target cache owned by the broker. */
   readonly forkPrecommit?: ForkPrecommitCache
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
@@ -122,6 +127,13 @@ export interface OwnerRootsHost {
   ): void
   /** Transport for `pid`, if admitted. */
   transportFor(pid: number): WorkerProcessTransport | undefined
+  /**
+   * The fs kernel maps root `transport`'s process directory for `/proc` from now on: one more
+   * mapper of it, until the drop the returned function is given settles.
+   */
+  kernelMapsDirectory(transport: WorkerProcessTransport): (dropped: Promise<void>) => void
+  /** The transport `pid`'s pending exec staged its successor into. */
+  execSuccessorFor(pid: number): WorkerProcessTransport | undefined
   /** Revoke host resources and wake waiters for a fatally signaled process. */
   revokeFatal(pid: number, directoryId: string): void
   /** Broker socket-lane manager for Phase 1 fork fence/resume synchronization (I7). */
@@ -145,6 +157,8 @@ export class OwnerRoots {
       readonly key: number
       readonly template: FilesystemIdentity
       readonly transport: WorkerProcessTransport
+      /** Settles the kernel's `/proc` mapping of the root's directory with its drop. */
+      readonly procfsDropped: (dropped: Promise<void>) => void
     }
   >()
   private readonly rootKeyToPid = new Map<number, number>()
@@ -262,6 +276,7 @@ export class OwnerRoots {
         broker.retryGroupSeals()
       },
       launch: (payload) => this.receipts.receive(payload),
+      launchThread: (payload) => broker.launchThread(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
       fenceForkContext: (imageKey) =>
         broker.socketLanes
@@ -359,7 +374,12 @@ export class OwnerRoots {
     if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone")
     const root = this.roots.get(workerProcessState(transport).rootPid)
     if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired")
-    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation)
+    // The bound transport is still the source's until the successor installs after this commit;
+    // the exec staged the successor's identity into its own transport.
+    const staged = this.broker.execSuccessorFor(pid)
+    if (!staged) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone")
+    const successor = filesystemIdentity(staged).contextKey
+    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation, successor)
     if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport))
     return fatal
   }
@@ -530,6 +550,19 @@ export class OwnerRoots {
     return area
   }
 
+  /** Post root `key`'s directory to the fs kernel's `/proc`, counted as one more mapper of it. */
+  private mapProcfsDirectory(
+    key: number,
+    transport: WorkerProcessTransport,
+  ): (dropped: Promise<void>) => void {
+    const filesystem = this.broker.options.filesystem
+    if (!filesystem.setProcessDirectory) return () => {}
+    const procfsDropped = this.broker.kernelMapsDirectory(transport)
+    // Only the drop's settlement matters: a failed map is a kernel failure the drop waits out.
+    void filesystem.setProcessDirectory(key, transport.directory).catch(() => {})
+    return procfsDropped
+  }
+
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport)
     const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } }
@@ -537,7 +570,8 @@ export class OwnerRoots {
       this.broker.options.filesystem.setTtyTable?.(template.contextKey, data.ttyTable.buffer)
     }
     const key = this.host.registerRoot(transport, template)
-    this.roots.set(transport.pid, { key, template, transport })
+    const procfsDropped = this.mapProcfsDirectory(key, transport)
+    this.roots.set(transport.pid, { key, template, transport, procfsDropped })
     this.rootKeyToPid.set(key, transport.pid)
     this.templates.set(key, template)
   }
@@ -663,11 +697,7 @@ export class OwnerRoots {
   image(
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    extra?: {
-      readonly parkLane?: SharedArrayBuffer
-      readonly onAccepted?: () => void
-      readonly onSettled?: (proven: boolean) => void
-    },
+    extra?: OwnerImageRegistration,
   ) {
     const root = this.roots.get(workerProcessState(transport).rootPid)
     if (!root || this.failure !== undefined) return undefined
@@ -693,6 +723,16 @@ export class OwnerRoots {
     return registered
   }
 
+  /** Thread image `key` ran its start section: the owner answers its spawn and lets it enter. */
+  threadReady(key: number): void {
+    this.host.threadReady(key)
+  }
+
+  /** The image for `thread-spawn` ticket `ticket` was never bound: the owner drops the reservation. */
+  threadFailed(ticket: number): void {
+    this.host.threadFailed(ticket)
+  }
+
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
   release(pid: number): Promise<boolean> {
     this.dropArea(pid)
@@ -707,9 +747,12 @@ export class OwnerRoots {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId)
     }
     this.broker.options.filesystem.setTtyTable?.(root.template.contextKey, null)
+    const drop = this.broker.options.filesystem.setProcessDirectory?.(root.key, null)
+    if (drop) root.procfsDropped(drop)
     this.receipts.forgetRoot(root.key)
     try {
-      if (image) this.host.retireImage(image.key)
+      // The owner's acknowledgement only fulfills; releasing the root does not wait for it.
+      if (image) void this.host.retireImage(image.key)
       return this.host.releaseRoot(root.key)
     } catch (error) {
       // Suspension closes registration traffic. The host retains the Worker's backing.
@@ -819,8 +862,10 @@ export class OwnerRoots {
     pid: number,
     unreceivedPids: ReadonlySet<number>,
   ): boolean {
+    // The kernel FIFO holder row outlives the root for foreign openers; its ledger collects it.
     if (
       pid === rootPid ||
+      pid === KERNEL_FIFO_HOLDER_PID ||
       this.receipts.knows(pid) ||
       (!unreceivedPids.has(pid) && findDirectoryProcess(transport, pid) !== undefined)
     )
