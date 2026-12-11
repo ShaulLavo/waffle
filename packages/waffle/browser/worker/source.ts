@@ -5,3 +5,60 @@ export function createModuleWorker(source: WorkerSource): Worker {
   if (typeof source === "function") return source();
   return new Worker(source, { type: "module" });
 }
+
+/** The runtime's service Workers, by their `workers` option key. */
+export const ServiceWorker = {
+  Filesystem: "fs",
+  ProcessOwner: "processOwner",
+  Preview1: "preview1",
+  Notification: "notification",
+  Gpu: "gpu",
+} as const;
+export type ServiceWorker = (typeof ServiceWorker)[keyof typeof ServiceWorker];
+
+/**
+ * Each service's browser default: its own entry, written as `new Worker(new URL(...))` so a
+ * bundler emits it as JavaScript. One function per service, so every default use shares it.
+ */
+const browserDefaults: Readonly<Record<ServiceWorker, () => Worker>> = {
+  fs: () =>
+    new Worker(new URL("../fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" }),
+  processOwner: () =>
+    new Worker(new URL("../process-owner-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-process-owner",
+    }),
+  preview1: () =>
+    new Worker(new URL("../preview1-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-preview1",
+    }),
+  notification: () =>
+    new Worker(new URL("../notification-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-notify",
+    }),
+  gpu: () =>
+    new Worker(new URL("../gpu/service-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-gpu",
+    }),
+};
+
+/**
+ * The source a page starts `service` from: the embedder's, else the browser default. A host with
+ * no DOM `Worker`, such as Node, has no default and passes each source it starts; `nodeWorkers()`
+ * from `@waffle-os/runtime/adapter/node` supplies every service but the browser-only GPU.
+ */
+export function serviceWorkerSource(
+  service: ServiceWorker,
+  source: WorkerSource | undefined,
+): WorkerSource {
+  if (source !== undefined) return source;
+  if (typeof globalThis.Worker !== "function")
+    throw new TypeError(
+      `This host has no DOM Worker to start the ${service} service: pass workers.${service} ` +
+        "(on Node, workers: nodeWorkers() from @waffle-os/runtime/adapter/node)",
+    );
+  return browserDefaults[service];
+}

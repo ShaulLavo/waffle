@@ -13,8 +13,10 @@ import { runTtyScenarios, ttyFailures } from "../fixtures/tty-e2e.js";
 import {
   NODE_HOST_CASES,
   NODE_HOST_GUESTS,
+  NODE_HOST_LIBC_RELEASE,
   NODE_HOST_RESULT_PREFIX,
   type NodeHostCase,
+  type NodeHostLibcFixture,
   type NodeHostResult,
   LOADED_MODULES,
 } from "./cases.js";
@@ -23,6 +25,8 @@ type Guests = Record<string, Uint8Array<ArrayBuffer>>;
 
 /** Generous cap on a wait that should settle at once; outcomes, not durations, are checked. */
 const SETTLE_CAP_MS = 30_000;
+/** A hang cap only, as in the browser runner; each libc fixture finishes in well under a second. */
+const LIBC_DEADLINE_MS = 60_000;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const hosts: NodeWorkers[] = [];
@@ -333,6 +337,29 @@ async function independentRuntimes(directory: string, guests: Guests): Promise<s
   }
 }
 
+/**
+ * Node has no DOM Worker, so no browser default applies: a runtime that names no filesystem
+ * source fails at once with an error that names the option, and leaves the page to the next one.
+ */
+async function missingWorkerSource(guests: Guests): Promise<string[]> {
+  const failures: string[] = [];
+  try {
+    const runtime = createRuntime({ filesystem: { storage: "memory" } });
+    failures.push("a runtime without Worker sources started");
+    await runtime.dispose();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!(error instanceof TypeError) || !/fs service.*nodeWorkers\(\)/.test(message))
+      failures.push(`missing filesystem source: ${String(error)}`);
+  }
+  const runtime = await guestRuntime(workers(), { "/bin/exit130": guests.exit130! });
+  try {
+    return failures.concat(await exits130(runtime, "after the refused runtime"));
+  } finally {
+    await runtime.dispose();
+  }
+}
+
 /** Every thread any case started has exited once its runtime was disposed. */
 async function workerRelease(): Promise<string[]> {
   const failures: string[] = [];
@@ -360,26 +387,62 @@ async function runCase(id: NodeHostCase, directory: string): Promise<string[]> {
       return tty(await loadGuests(directory, NODE_HOST_GUESTS.tty));
     case "independent-runtimes":
       return independentRuntimes(directory, await command());
+    case "missing-worker-source":
+      return missingWorkerSource(await command());
     case "worker-release":
       return workerRelease();
   }
 }
 
-async function main(directory: string): Promise<void> {
-  for (const id of NODE_HOST_CASES) {
-    const failures = await runCase(id, directory).catch((error: unknown) => [
-      error instanceof Error ? (error.stack ?? error.message) : String(error),
-    ]);
-    const result: NodeHostResult = { id, failures };
-    console.log(NODE_HOST_RESULT_PREFIX + JSON.stringify(result));
-    if (failures.length > 0) process.exitCode = 1;
+/**
+ * A libc oracle fixture run as an installed command on the production services, as the browser
+ * runner runs it: it prints its native Linux output, nothing on stderr, and exits 0.
+ */
+async function libcFixture(fixture: NodeHostLibcFixture): Promise<string[]> {
+  const path = `/${fixture.name}`;
+  const source = Uint8Array.from(Buffer.from(fixture.wasm, "base64"));
+  const runtime = await guestRuntime(workers(), { [path]: source });
+  try {
+    const result = await runtime.run(path, [], { deadlineMs: LIBC_DEADLINE_MS });
+    const stdout = decoder.decode(result.stdout.bytes);
+    const stderr = decoder.decode(result.stderr.bytes);
+    const failures: string[] = [];
+    if (result.exit?.kind !== "exited" || result.exit.code !== 0)
+      failures.push(`exit ${JSON.stringify(result.exit)}`);
+    if (stdout !== fixture.expected) failures.push(`stdout differs from native:\n${stdout}`);
+    if (stderr !== "") failures.push(`stderr ${JSON.stringify(stderr)}`);
+    return failures;
+  } finally {
+    await runtime.dispose();
   }
 }
 
+/** Runs one case and prints its outcome; a thrown error is the case's failure. */
+async function report(id: string, run: () => Promise<string[]>): Promise<void> {
+  const failures = await run().catch((error: unknown) => [
+    error instanceof Error ? (error.stack ?? error.message) : String(error),
+  ]);
+  const result: NodeHostResult = { id, failures };
+  console.log(NODE_HOST_RESULT_PREFIX + JSON.stringify(result));
+  if (failures.length > 0) process.exitCode = 1;
+}
+
+async function main(directory: string): Promise<void> {
+  for (const id of NODE_HOST_CASES) await report(id, () => runCase(id, directory));
+}
+
+async function libcMain(directory: string): Promise<void> {
+  const encoded = await readFile(join(directory, NODE_HOST_GUESTS.libc), "utf8");
+  const fixtures = JSON.parse(encoded) as readonly NodeHostLibcFixture[];
+  for (const fixture of fixtures) await report(fixture.name, () => libcFixture(fixture));
+  await report(NODE_HOST_LIBC_RELEASE, workerRelease);
+}
+
 if (isMainThread) {
-  const directory = process.argv[2];
-  if (!directory) throw new Error("usage: node runner.js <guest-directory>");
-  await main(directory);
+  const libc = process.argv[2] === "--libc";
+  const directory = process.argv[libc ? 3 : 2];
+  if (!directory) throw new Error("usage: node runner.js [--libc] <guest-directory>");
+  await (libc ? libcMain(directory) : main(directory));
 } else {
   const { guests } = workerData as PageData;
   const failures = await secondPage(await loadGuests(guests, NODE_HOST_GUESTS.command)).catch(
