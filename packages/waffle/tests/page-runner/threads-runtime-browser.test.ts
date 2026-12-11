@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
 import { runPageSuite } from "@waffle-os/runtime/testing/page-runner"
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright"
 import { runtimeThreadCases, THREADS_FIXTURE_ROUTE } from "../threads-runtime-cases.js"
 import { threadsRuntimeAdapter, threadRuntimeId } from "./threads-runtime-suite.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const browserTest = process.env.THREAD_RUNTIME_BROWSER_CONTROLS === "1" ? test : test.skip
 for (const tamper of [false, true]) {
@@ -13,10 +13,10 @@ for (const tamper of [false, true]) {
     `typed thread page executes actual Runtime, fixture tamper ${tamper}`,
     async () => {
       const root = await mkdtemp(
-        join(
-          process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-          "wtb-",
-        ),
+        scratchTemplate("wtb-", {
+          layout: RUNNER_TMPDIR_LAYOUT,
+          root: process.env.PROCESS_SCRATCH_ROOT,
+        }),
       )
       let driver: PlaywrightDriver | undefined
       try {

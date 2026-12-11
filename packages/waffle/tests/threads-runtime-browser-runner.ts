@@ -1,4 +1,3 @@
-import { tmpdir } from "node:os"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { runIsolatedPages } from "./isolated-page-runner.js"
 import { runnerPort } from "./runner-port.js"
@@ -83,8 +82,7 @@ async function main(): Promise<void> {
   const fixture = await runtimeFixture(directory)
   await runIsolatedPages({
     label: "threads-runtime",
-    scratchRoot: process.env.PROCESS_SCRATCH_ROOT ?? tmpdir(),
-    scratchPrefix: "run-",
+    scratchRoot: process.env.PROCESS_SCRATCH_ROOT,
     port: runnerPort("THREAD_RUNTIME_PORT"),
     names: command.engines,
     sources: runtimeSafariSources,

@@ -1,7 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
-import { tmpdir } from "node:os"
 import { runPageSuite } from "@waffle-os/runtime/testing/page-runner"
 import { parseRuntimeThreadCommand } from "../threads-runtime-browser-runner.js"
 import {
@@ -21,6 +20,7 @@ import {
 import { FakeDriver } from "./fake-driver.js"
 import { record } from "../../testing/page-runner/protocol.js"
 import { SUBPROCESS_TEST_MS, testCap } from "../subprocess-caps.ts"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 
@@ -167,10 +167,10 @@ class ThreadFakeDriver extends FakeDriver {
 for (const mode of ["pass", "assertion", "driver-lost", "cleanup-fails"] as const) {
   test(`native host runs complete inventory and propagates ${mode} with owned cleanup`, async () => {
     const root = await mkdtemp(
-      join(
-        process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-        "wth-",
-      ),
+      scratchTemplate("wth-", {
+        layout: RUNNER_TMPDIR_LAYOUT,
+        root: process.env.PROCESS_SCRATCH_ROOT,
+      }),
     )
     const driver = new ThreadFakeDriver(mode, { list: { ids } })
     try {
@@ -203,10 +203,10 @@ test(
   "native CLI parses before Playwright or producer and records exact platform precondition",
   async () => {
     const root = await mkdtemp(
-      join(
-        process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-        "wtc-",
-      ),
+      scratchTemplate("wtc-", {
+        layout: RUNNER_TMPDIR_LAYOUT,
+        root: process.env.PROCESS_SCRATCH_ROOT,
+      }),
     )
     async function invoke(args: string[]) {
       const child = Bun.spawn(

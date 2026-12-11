@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { FakeDriver } from "./fake-driver.js"
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js"
@@ -12,6 +11,7 @@ import {
   type RunOptions,
   type SuiteAdapter,
 } from "../../testing/page-runner/suite-host.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const adapter: SuiteAdapter<object> = {
   suite: "startup-control",
@@ -23,7 +23,7 @@ const adapter: SuiteAdapter<object> = {
 
 for (const safari of [true, false]) {
   test(`${safari ? "Safari" : "ordinary driver"} setup uses its own allowance before case dispatch`, async () => {
-    const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "startup-"))
+    const root = await mkdtemp(scratchTemplate("startup-", { layout: RUNNER_TMPDIR_LAYOUT }))
     const fake = new FakeDriver("pass", { list: ["control"], result: true })
     const driver: Driver = fake
     if (safari)
@@ -72,7 +72,7 @@ for (const safari of [true, false]) {
 }
 
 test("cleanup verification failure survives an unconfirmed driver stop", async () => {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "startup-"))
+  const root = await mkdtemp(scratchTemplate("startup-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const driver = new FakeDriver("pass", { list: ["control"], result: true })
   const release = Promise.withResolvers<void>()
   const stopping = release.promise.then(driver.stop.bind(driver))

@@ -15,6 +15,9 @@ export async function buildGit() {
     bundle: true,
     minify: true,
     platform: "browser",
+    // Dependencies such as safe-buffer require the Node built-in; resolve it from this package's
+    // own `buffer` dependency, not from wherever the installer happened to place theirs.
+    alias: { buffer: "buffer" },
     format: "esm",
     target: "es2024",
     metafile: true,

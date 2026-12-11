@@ -1,9 +1,9 @@
 # Group futex retirement: release a stopped group's parked members
 
 Status: Done. Sealed whole-group futex teardown merged on November 16, 2026 in
-[PR #532](https://github.com/ShaulLavo/waffle/pull/532) and shipped in `waffle-v0.0.138`.
-[PR #544](https://github.com/ShaulLavo/waffle/pull/544) closed wait records at release.
-[PR #548](https://github.com/ShaulLavo/waffle/pull/548) gated busy-member page reuse on
+[PR #532](https://github.com/waffle-computer/kernel/pull/532) and shipped in `waffle-v0.0.138`.
+[PR #544](https://github.com/waffle-computer/kernel/pull/544) closed wait records at release.
+[PR #548](https://github.com/waffle-computer/kernel/pull/548) gated busy-member page reuse on
 per-incarnation exit locks. Managing accepted Gap 2, an absorbed counted wake on individual
 stops with live siblings, without extra wakes.
 

@@ -15,12 +15,7 @@ import type { KernelEndpointServer } from "../../vfs/worker/host-client.js"
 import type { ProcessTable } from "../../proc/table.js"
 import type { ImageRecord } from "../../vfs/kernel/image-record.js"
 import type { TaskBinding } from "../../vfs/kernel/task-binding.js"
-import type {
-  ChildExitEvent,
-  CommandProcessContext,
-  ProcessContext,
-  ProcessHandle,
-} from "../../proc/types.js"
+import type { CommandProcessContext, ProcessContext, ProcessHandle } from "../../proc/types.js"
 import type { preview1Launch } from "../../programs/preview1.js"
 import type { WorkerSource } from "../worker/source.js"
 import type { SignalDelegation } from "../../programs/index.js"
@@ -195,7 +190,6 @@ export interface ProcessController {
   startFailed?(error: unknown, active: () => boolean): void | Promise<void>
   canConfirmExit?(): boolean
   quiesce?(): void | Promise<void>
-  exited?(event: ChildExitEvent): void
   revoke?(): void
   /** Physical consumer cleanup, after its filesystem admission fence. */
   stop?(): void | Promise<void>
