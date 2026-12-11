@@ -4,8 +4,14 @@ import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./p
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export enum Filestat {
+  Dev = 0,
+  Ino = 8,
   Filetype = 16,
   Nlink = 24,
+  Size = 32,
+  Atim = 40,
+  Mtim = 48,
+  Ctim = 56,
   Bytes = 64,
 }
 /**
@@ -81,16 +87,16 @@ export function writeFilestat(
   node: FilestatFields | null,
   type: number,
 ): void {
-  write.u64(ptr, 0n) // dev
-  if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64)
-  else write.u64Number(ptr + 8, node?.ino ?? 0)
+  write.u64(ptr + Filestat.Dev, 0n)
+  if (node?.ino64 !== undefined) write.u64(ptr + Filestat.Ino, node.ino64)
+  else write.u64Number(ptr + Filestat.Ino, node?.ino ?? 0)
   // filetype is one byte, followed by seven padding bytes.
   write.u64Number(ptr + Filestat.Filetype, type)
   write.u64Number(ptr + Filestat.Nlink, node?.nlink ?? 1)
-  write.u64Number(ptr + 32, node?.size ?? 0)
-  write.u64(ptr + 40, node?.atime ?? 0n)
-  write.u64(ptr + 48, node?.mtime ?? 0n)
-  write.u64(ptr + 56, node?.ctime ?? 0n)
+  write.u64Number(ptr + Filestat.Size, node?.size ?? 0)
+  write.u64(ptr + Filestat.Atim, node?.atime ?? 0n)
+  write.u64(ptr + Filestat.Mtim, node?.mtime ?? 0n)
+  write.u64(ptr + Filestat.Ctim, node?.ctime ?? 0n)
 }
 
 /**
