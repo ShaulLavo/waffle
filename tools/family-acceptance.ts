@@ -532,12 +532,40 @@ async function runCases(session: FamilyAcceptanceSession, cases: readonly Family
     if (error) errors.push(error)
     else completed.push(acceptanceCase.name)
   }
-  if (errors.length)
-    throw new AggregateError(
-      errors,
-      `Family acceptance failures; completed ${completed.length}/${cases.length}`,
-    )
-  return completed
+  if (!errors.length) return completed
+  throw failureReport(
+    `Family acceptance failures; completed ${completed.length}/${cases.length}`,
+    errors,
+  )
+}
+
+/**
+ * An `AggregateError` whose message lists each failure and its causes, so a reporter that prints
+ * only the message or stack, such as the browser page's JSON, still shows why each one failed.
+ */
+function failureReport(header: string, errors: readonly unknown[]): AggregateError {
+  const lines = [header].concat(errors.map((error) => describeFailure(error, "  ")))
+  return new AggregateError(errors, lines.join("\n"))
+}
+
+/** One failure with its causes. An `AggregateError` contributes its first line and its members. */
+function describeFailure(error: unknown, indent: string): string {
+  if (error instanceof AggregateError) {
+    const members = error.errors.map((member) => describeFailure(member, indent + "  "))
+    return [indent + error.message.split("\n", 1)[0]].concat(members).join("\n")
+  }
+  if (!(error instanceof Error)) return indent + describeValue(error)
+  if (error.cause === undefined) return indent + (error.stack ?? `${error.name}: ${error.message}`)
+  return `${indent}${error.message}:\n${describeFailure(error.cause, indent + "  ")}`
+}
+
+function describeValue(value: unknown): string {
+  if (typeof value === "string") return value
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
 }
 
 export async function runFamilyAcceptance(options: FamilyAcceptanceOptions): Promise<string[]> {
@@ -552,19 +580,35 @@ export async function withProgramAcceptance<Result>(
   options: ProgramAcceptanceOptions,
   run: (session: FamilyAcceptanceSession) => Promise<Result>,
 ): Promise<Result> {
-  const { session, installation } = await createInstalledSession(options)
+  const installed = await createInstalledSession(options)
+  const outcome = await run(installed.session).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
+  const cleanup = await disposeAcceptance(installed).then(
+    () => undefined,
+    (error: unknown) => ({ error }),
+  )
+  // A cleanup failure never hides the run's own report: both reach the caller.
+  if (!outcome.ok && cleanup)
+    throw failureReport("Family acceptance failed, and so did its cleanup", [
+      outcome.error,
+      cleanup.error,
+    ])
+  if (!outcome.ok) throw outcome.error
+  if (cleanup) throw cleanup.error
+  return outcome.value
+}
+
+async function disposeAcceptance({ session, installation }: InstalledSession) {
   try {
-    return await run(session)
+    await session.dispose()
+    assert(
+      session.descriptors.inheritable().length === 0,
+      "Acceptance descriptors survived disposal",
+    )
   } finally {
-    try {
-      await session.dispose()
-      assert(
-        session.descriptors.inheritable().length === 0,
-        "Acceptance descriptors survived disposal",
-      )
-    } finally {
-      await installation.dispose()
-    }
+    await installation.dispose()
   }
 }
 
@@ -736,21 +780,13 @@ async function which(session: FamilyAcceptanceSession) {
   await whichThroughSymlink(session)
 }
 
+// The page's main thread cannot block, so the links go through the asynchronous rooted API.
 async function seedSymlinks(runtime: Runtime, links: readonly (readonly [string, string])[]) {
-  const files = new FilesystemClient(
-    runtime.filesystem.connect(runtime.filesystem.createIdentity()),
-  )
+  const root = await runtime.filesystem.root("/")
   try {
-    const root = files.preopen("/")
-    files.retain(root)
-    for (const [path, target] of links) {
-      const destination = files.resolve(root, path.slice(1))
-      assert(typeof destination === "object", `Cannot resolve symlink path: ${path}`)
-      const status = files.symlink(destination, target)
-      assert(status === 0, `Cannot create symlink: ${path}`)
-    }
+    for (const [path, target] of links) await root.symlink(target, path.slice(1))
   } finally {
-    files.dispose()
+    await root.close()
   }
 }
 
