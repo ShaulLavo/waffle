@@ -15,24 +15,40 @@ export const KeyTag = {
   RESERVED_INTERVAL: 11,
 } as const
 
+// Every key starts with its tag byte. The offsets below are from the start of the key.
+const TAG_BYTES = 1
+const ID_BYTES = BigUint64Array.BYTES_PER_ELEMENT
+const LENGTH_BYTES = Uint32Array.BYTES_PER_ELEMENT
+const ID_OFFSET = TAG_BYTES
+const U64_KEY_BYTES = ID_OFFSET + ID_BYTES
+const DIR_NAME_LENGTH_OFFSET = U64_KEY_BYTES
+const DIR_NAME_OFFSET = DIR_NAME_LENGTH_OFFSET + LENGTH_BYTES
+const BLOCK_PAGE_OFFSET = U64_KEY_BYTES
+const BLOCK_KEY_BYTES = BLOCK_PAGE_OFFSET + ID_BYTES
+const LINK_PARENT_OFFSET = U64_KEY_BYTES
+const LINK_NAME_LENGTH_OFFSET = LINK_PARENT_OFFSET + ID_BYTES
+const LINK_NAME_OFFSET = LINK_NAME_LENGTH_OFFSET + LENGTH_BYTES
+const BYTES_LENGTH_OFFSET = TAG_BYTES
+const BYTES_PAYLOAD_OFFSET = BYTES_LENGTH_OFFSET + LENGTH_BYTES
+
 export function encodeU64Key(tag: number, id: bigint): Uint8Array {
-  const out = new Uint8Array(9)
+  const out = new Uint8Array(U64_KEY_BYTES)
   out[0] = tag
-  new DataView(out.buffer).setBigUint64(1, id, false)
+  new DataView(out.buffer).setBigUint64(ID_OFFSET, id, false)
   return out
 }
 
 export function decodeU64Key(key: Uint8Array): bigint {
-  return new DataView(key.buffer, key.byteOffset, key.byteLength).getBigUint64(1, false)
+  return new DataView(key.buffer, key.byteOffset, key.byteLength).getBigUint64(ID_OFFSET, false)
 }
 
 export function encodeDirEntryKey(dirIno: bigint, name: Uint8Array): Uint8Array {
-  const out = new Uint8Array(1 + 8 + 4 + name.byteLength)
+  const out = new Uint8Array(DIR_NAME_OFFSET + name.byteLength)
   const view = new DataView(out.buffer)
   out[0] = KeyTag.DIR_ENTRY
-  view.setBigUint64(1, dirIno, false)
-  view.setUint32(9, name.byteLength, false)
-  out.set(name, 13)
+  view.setBigUint64(ID_OFFSET, dirIno, false)
+  view.setUint32(DIR_NAME_LENGTH_OFFSET, name.byteLength, false)
+  out.set(name, DIR_NAME_OFFSET)
   return out
 }
 
@@ -42,16 +58,16 @@ export function encodeDirEntryPrefix(dirIno: bigint): Uint8Array {
 
 export function decodeDirEntryName(key: Uint8Array): Uint8Array {
   const view = new DataView(key.buffer, key.byteOffset, key.byteLength)
-  const len = view.getUint32(9, false)
-  return key.slice(13, 13 + len)
+  const len = view.getUint32(DIR_NAME_LENGTH_OFFSET, false)
+  return key.slice(DIR_NAME_OFFSET, DIR_NAME_OFFSET + len)
 }
 
 export function encodeFileBlockKey(ino: bigint, logicalPage: bigint): Uint8Array {
-  const out = new Uint8Array(17)
+  const out = new Uint8Array(BLOCK_KEY_BYTES)
   const view = new DataView(out.buffer)
   out[0] = KeyTag.FILE_BLOCK
-  view.setBigUint64(1, ino, false)
-  view.setBigUint64(9, logicalPage, false)
+  view.setBigUint64(ID_OFFSET, ino, false)
+  view.setBigUint64(BLOCK_PAGE_OFFSET, logicalPage, false)
   return out
 }
 
@@ -60,7 +76,10 @@ export function encodeFileBlockPrefix(ino: bigint): Uint8Array {
 }
 
 export function decodeFileBlockPage(key: Uint8Array): bigint {
-  return new DataView(key.buffer, key.byteOffset, key.byteLength).getBigUint64(9, false)
+  return new DataView(key.buffer, key.byteOffset, key.byteLength).getBigUint64(
+    BLOCK_PAGE_OFFSET,
+    false,
+  )
 }
 
 export function encodeReverseLinkKey(
@@ -68,13 +87,13 @@ export function encodeReverseLinkKey(
   parentIno: bigint,
   name: Uint8Array,
 ): Uint8Array {
-  const out = new Uint8Array(1 + 8 + 8 + 4 + name.byteLength)
+  const out = new Uint8Array(LINK_NAME_OFFSET + name.byteLength)
   const view = new DataView(out.buffer)
   out[0] = KeyTag.REVERSE_LINK
-  view.setBigUint64(1, childIno, false)
-  view.setBigUint64(9, parentIno, false)
-  view.setUint32(17, name.byteLength, false)
-  out.set(name, 21)
+  view.setBigUint64(ID_OFFSET, childIno, false)
+  view.setBigUint64(LINK_PARENT_OFFSET, parentIno, false)
+  view.setUint32(LINK_NAME_LENGTH_OFFSET, name.byteLength, false)
+  out.set(name, LINK_NAME_OFFSET)
   return out
 }
 
@@ -87,16 +106,16 @@ export function decodeReverseLinkKey(key: Uint8Array): {
   readonly name: Uint8Array
 } {
   const view = new DataView(key.buffer, key.byteOffset, key.byteLength)
-  const parentIno = view.getBigUint64(9, false)
-  const len = view.getUint32(17, false)
-  return { parentIno, name: key.slice(21, 21 + len) }
+  const parentIno = view.getBigUint64(LINK_PARENT_OFFSET, false)
+  const len = view.getUint32(LINK_NAME_LENGTH_OFFSET, false)
+  return { parentIno, name: key.slice(LINK_NAME_OFFSET, LINK_NAME_OFFSET + len) }
 }
 
 export function encodeBytesKey(tag: number, payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(1 + 4 + payload.byteLength)
+  const out = new Uint8Array(BYTES_PAYLOAD_OFFSET + payload.byteLength)
   out[0] = tag
-  new DataView(out.buffer).setUint32(1, payload.byteLength, false)
-  out.set(payload, 5)
+  new DataView(out.buffer).setUint32(BYTES_LENGTH_OFFSET, payload.byteLength, false)
+  out.set(payload, BYTES_PAYLOAD_OFFSET)
   return out
 }
 

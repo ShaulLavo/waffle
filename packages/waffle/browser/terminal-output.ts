@@ -40,7 +40,7 @@ const BADF = 8
 const INTR = 27
 const NOSYS = 52
 const HEADER_WORDS = 8
-const HEADER_BYTES = HEADER_WORDS * 4
+const HEADER_BYTES = HEADER_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** A record's header: its length and target word, then its sequence word. */
 const RECORD_BYTES = 8
 const SEQUENCE_OFFSET = 4
@@ -514,7 +514,11 @@ export function attachTerminalOutput(
   const state = words(buffer),
     ring = ringOf(buffer),
     capacity = typedArrayLength(ring),
-    notification = new Int32ArrayConstructor(buffer, H.wake * 4, 1),
+    notification = new Int32ArrayConstructor(
+      buffer,
+      H.wake * Int32ArrayConstructor.BYTES_PER_ELEMENT,
+      1,
+    ),
     order = new Int32ArrayConstructor(connection.order, 0, 1)
   const free = () => capacity - ((atomicsLoad(state, H.write) - atomicsLoad(state, H.read)) >>> 0)
   const closed = () => atomicsLoad(state, H.closed) !== Flag.Clear

@@ -25,6 +25,12 @@ export type SerializedGuestWatchEntry = { readonly id: number } & (
   | { readonly kind: typeof WatchDrainKind.READ; readonly events: readonly [] }
 )
 
+/** Length prefix of the first path in a two-path payload. */
+const PATH_LENGTH_BYTES = Uint32Array.BYTES_PER_ELEMENT
+/** One POLL record: an i32 fd, then i32 events in a request or revents in a reply. */
+export const POLL_RECORD_BYTES = 2 * Int32Array.BYTES_PER_ELEMENT
+export const POLL_EVENTS_OFFSET = Int32Array.BYTES_PER_ELEMENT
+
 const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder()
 
@@ -302,39 +308,48 @@ export function scatterIntoIovecs(
 
 /** Encode two length-prefixed paths into a single self-describing payload buffer. */
 export function encodeTwoPaths(first: Uint8Array, second: Uint8Array): Uint8Array {
-  const out = new Uint8Array(4 + first.byteLength + second.byteLength)
+  const out = new Uint8Array(PATH_LENGTH_BYTES + first.byteLength + second.byteLength)
   new DataView(out.buffer).setUint32(0, first.byteLength, true)
-  out.set(first, 4)
-  out.set(second, 4 + first.byteLength)
+  out.set(first, PATH_LENGTH_BYTES)
+  out.set(second, PATH_LENGTH_BYTES + first.byteLength)
   return out
 }
 
 /** Decode two length-prefixed paths encoded with `encodeTwoPaths`. */
 export function decodeTwoPaths(payload: Uint8Array): readonly [Uint8Array, Uint8Array] {
-  if (payload.byteLength < 4) throw new VfsErrnoError(Errno.EINVAL, "Truncated path pair")
-  const firstLen = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true)
-  if (4 + firstLen > payload.byteLength) {
+  if (payload.byteLength < PATH_LENGTH_BYTES)
+    throw new VfsErrnoError(Errno.EINVAL, "Truncated path pair")
+  const firstLen = new DataView(payload.buffer, payload.byteOffset, PATH_LENGTH_BYTES).getUint32(
+    0,
+    true,
+  )
+  const secondStart = PATH_LENGTH_BYTES + firstLen
+  if (secondStart > payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid path pair length")
   }
-  return [payload.subarray(4, 4 + firstLen), payload.subarray(4 + firstLen)]
+  return [payload.subarray(PATH_LENGTH_BYTES, secondStart), payload.subarray(secondStart)]
 }
 
 export function decodeAppendReply(reply: { readonly res: bigint; readonly payload: Uint8Array }): {
   readonly written: number
   readonly offset: number
 } {
-  const end = new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true)
+  const end = new DataView(
+    reply.payload.buffer,
+    reply.payload.byteOffset,
+    BigUint64Array.BYTES_PER_ELEMENT,
+  ).getBigUint64(0, true)
   return { written: Number(reply.res), offset: Number(end) }
 }
 
 export function encodePollFds(
   fds: readonly { readonly fd: number; readonly events: number }[],
 ): Uint8Array {
-  const payload = new Uint8Array(fds.length * 8)
+  const payload = new Uint8Array(fds.length * POLL_RECORD_BYTES)
   const v = new DataView(payload.buffer)
   for (let i = 0; i < fds.length; i++) {
-    v.setInt32(i * 8, fds[i]!.fd, true)
-    v.setInt32(i * 8 + 4, fds[i]!.events, true)
+    v.setInt32(i * POLL_RECORD_BYTES, fds[i]!.fd, true)
+    v.setInt32(i * POLL_RECORD_BYTES + POLL_EVENTS_OFFSET, fds[i]!.events, true)
   }
   return payload
 }
@@ -345,9 +360,13 @@ export function decodePollResults(res: {
 }): readonly { readonly fd: number; readonly revents: number }[] {
   const count = Number(res.res)
   const out: { readonly fd: number; readonly revents: number }[] = []
-  const rv = new DataView(res.payload.buffer, res.payload.byteOffset, count * 8)
+  const rv = new DataView(res.payload.buffer, res.payload.byteOffset, count * POLL_RECORD_BYTES)
   for (let i = 0; i < count; i++) {
-    out.push({ fd: rv.getInt32(i * 8, true), revents: rv.getInt32(i * 8 + 4, true) })
+    const record = i * POLL_RECORD_BYTES
+    out.push({
+      fd: rv.getInt32(record, true),
+      revents: rv.getInt32(record + POLL_EVENTS_OFFSET, true),
+    })
   }
   return out
 }
