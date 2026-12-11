@@ -657,6 +657,25 @@ test("a default process Worker installs the pipe relay and never loads the synth
   ).toMatchObject([{ type: "exit", code: 0 }])
 })
 
+test("a synthetic-file relay that fails to load reports the endpoint relay load error", async () => {
+  const connection = createFilesystemConnection()
+  const fs = new FilesystemClient(connection.client, undefined, {
+    loadSyntheticRelay: () => Promise.reject(new Error("chunk load failed")),
+  })
+  try {
+    const failure = fs.relayedSyntheticFiles()
+    await expect(failure).rejects.toThrow("The endpoint relay failed to load")
+    await expect(failure).rejects.toMatchObject({
+      name: "EndpointRelayLoadError",
+      cause: { message: "chunk load failed" },
+    })
+  } finally {
+    fs.dispose()
+    connection.client.port.close()
+    connection.server.port.close()
+  }
+})
+
 test("revoked filesystem before original bootstrap preopen aborts instantiation and acknowledges cleanup once", async () => {
   const connection = createFilesystemConnection()
   const transport = standaloneRuntimeProcess(createWorkerProcessTransport())

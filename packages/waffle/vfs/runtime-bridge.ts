@@ -614,7 +614,13 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
    * that serves those files asks for it.
    */
   async relayedSyntheticFiles(): Promise<(...install: RelayedSyntheticInstall) => void> {
-    const { installRelayedSyntheticEndpoints } = await this.loadSyntheticRelay()
+    let loaded: typeof import("./wasi/relayed-synthetic-files.js")
+    try {
+      loaded = await this.loadSyntheticRelay()
+    } catch (cause) {
+      throw new EndpointRelayLoadError(cause)
+    }
+    const { installRelayedSyntheticEndpoints } = loaded
     return (...install) =>
       installRelayedSyntheticEndpoints(
         this.client,
