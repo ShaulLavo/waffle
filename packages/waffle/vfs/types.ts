@@ -561,7 +561,8 @@ export interface FilesystemDriver {
   /**
    * Whether `inode` is a sequence the driver renders with no end to seek from, like a Linux
    * `seq_file`: `lseek` with `SEEK_END` fails `EINVAL`, as `seq_lseek` refuses it. Every other
-   * file seeks from its reported size.
+   * file seeks from its reported size. Only a driver that also has `renderFile` has it, and it
+   * answers from the inode alone, with no I/O.
    */
   isSequenceFile?(inode: InodeId): boolean
 
