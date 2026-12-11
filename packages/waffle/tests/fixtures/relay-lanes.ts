@@ -16,6 +16,7 @@ import { describeResource, type Stream } from "../../core/descriptors.js"
 import { PipeController, PipePublicationRegistry } from "../../proc/pipes.js"
 import { WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js"
+import { createLaneView, wakeLaneWaiters } from "../../vfs/transport/lane-layout.js"
 import { createKernelLane, type KernelLane } from "./kernel-lane.js"
 import type { TtyLaneArea } from "./tty-lane-transport.js"
 import {
@@ -28,6 +29,7 @@ import {
   RelayLaneOp,
   RELAY_CONTROL_BYTES,
   relayLanePreview1,
+  type OpenResult,
   type RelayLaneOpName,
   type RelayLaneRequest,
 } from "./relay-lane-ops.js"
@@ -186,6 +188,19 @@ export interface RelayLanes {
   readonly registries: ReadonlyMap<number, PipePublicationRegistry>
   /** Lane B's root retires, as its last process exited (`foreignRoot`). */
   retireB(): void
+  /**
+   * A signal is pending for lane B: its relayed transfers and a FIFO open it has parked in the
+   * kernel end EINTR. The control cell is shared with lane A, so A's relayed transfers also end
+   * EINTR while it is set. Clear `RelayControl.INTERRUPT` to end it.
+   */
+  signalB(): void
+  /**
+   * Run `step` on the page the next time the kernel asks it for a FIFO pipe, before the page
+   * answers, so the kernel's `CREATE` is held until `step` returns.
+   */
+  beforeNextCreate(step: () => void): void
+  /** Another lane of lane A's process in a Worker of its own, with its own control cells. */
+  laneOfA(): Promise<{ readonly lane: RemoteLane; readonly control: Int32Array }>
 }
 
 /** Where `truncate` stages its path in lane A's memory. */
@@ -220,13 +235,13 @@ export interface RelayLaneOptions {
   readonly foreignRoot?: boolean
 }
 
-/** What lane B's start carries besides its connection and wait cells. */
+/** What a Worker lane's start carries besides its connection and wait cells. */
 type RemoteLaneStart = Pick<RelayLaneOptions, "tty" | "bootstrapClaim" | "releaseGate"> & {
   /** Lane B is a process of its own, not a sibling of lane A (`foreignRoot`). */
   readonly own?: boolean
 }
 
-/** Start lane B in `worker` on `connection`, and run each operation in order. */
+/** Start a lane, B or another, in `worker` on `connection`, and run each operation in order. */
 async function startRemoteLane(
   worker: Worker,
   connection: VfsConnection,
@@ -238,7 +253,7 @@ async function startRemoteLane(
   let queue: Promise<unknown> = Promise.resolve()
   const answer = () =>
     new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("lane B did not answer")), HANG_CAP_MS)
+      const timer = setTimeout(() => reject(new Error("a Worker lane did not answer")), HANG_CAP_MS)
       worker.onmessage = ({ data }) => {
         clearTimeout(timer)
         if (data.error) reject(new Error(data.error))
@@ -302,7 +317,8 @@ export async function withRelayLanes(
   const releasedCursors: string[] = []
   const releasedTerminals: [number, number][] = []
   let a: KernelLane | undefined
-  let worker: Worker | undefined
+  const workers: Worker[] = []
+  let beforeCreate: (() => void) | undefined
   const createdFifos: number[] = []
   // The page's pipe broker and the root's registry, which make the kernel's FIFO pipes.
   const fifoBroker = new WorkerPipeBroker()
@@ -348,6 +364,9 @@ export async function withRelayLanes(
         return server.map(id, installer)
       },
       create: (opener) => {
+        const step = beforeCreate
+        beforeCreate = undefined
+        step?.()
         createdFifos.push(opener)
         return server.create(opener)
       },
@@ -409,12 +428,21 @@ export async function withRelayLanes(
       }
       return { deliver: () => end(true), lose: () => end(false) }
     }
-    worker = new Worker(new URL("./relay-lane-worker.ts", import.meta.url).href, {
-      type: "module",
-    })
+    const laneWorker = () => {
+      const worker = new Worker(new URL("./relay-lane-worker.ts", import.meta.url).href, {
+        type: "module",
+      })
+      workers.push(worker)
+      return worker
+    }
+    const bConnection = options.foreignRoot
+      ? sharedFs.connect(bIdentity)
+      : sharedFs.connectSibling(identity)
+    const bLane = createLaneView(bConnection.laneId, bConnection.sab)
+    const bWorker = laneWorker()
     const b = await startRemoteLane(
-      worker,
-      options.foreignRoot ? sharedFs.connect(bIdentity) : sharedFs.connectSibling(identity),
+      bWorker,
+      bConnection,
       wake,
       control,
       terminal.open().connection,
@@ -473,7 +501,7 @@ export async function withRelayLanes(
       terminal,
       pipe,
       servedPipe: () => servedPipe(),
-      bWorker: worker,
+      bWorker,
       createdFifos,
       mkfifo: (name) => mkfifoLane(first, name),
       truncate: (name, size) => {
@@ -487,9 +515,29 @@ export async function withRelayLanes(
         retired.add(B_ROOT)
         ledger.rootRetired(B_ROOT)
       },
+      signalB: () => {
+        Atomics.store(control, RelayControl.INTERRUPT, 1)
+        // The lane rechecks its wait as it does after any wake, and sees the signal.
+        wakeLaneWaiters(bLane.ctrl)
+      },
+      beforeNextCreate: (step) => {
+        beforeCreate = step
+      },
+      laneOfA: async () => {
+        const own = new Int32Array(new SharedArrayBuffer(RELAY_CONTROL_BYTES))
+        const lane = await startRemoteLane(
+          laneWorker(),
+          sharedFs.connectSibling(identity),
+          wake,
+          own,
+          terminal.open().connection,
+          { own: false },
+        )
+        return { lane, control: own }
+      },
     })
   } finally {
-    worker?.terminate()
+    for (const worker of workers) worker.terminate()
     a?.dispose()
     fifoBroker.dispose()
     await sharedFs.dispose()
@@ -565,6 +613,30 @@ export async function eventually<T>(probe: () => T, expected: T): Promise<void> 
 /** Let a blocked lane show it stays blocked. */
 export function blockedWindow(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, BLOCKED_WINDOW_MS))
+}
+
+/**
+ * Lane B opens FIFO `name` for reading, alone, so the kernel asks the page for a pipe. The page holds
+ * that `CREATE` while it signals lane B and waits for B's open to return, then answers. The open's
+ * result, and whether it returned while the `CREATE` was held; the signal is cleared after.
+ */
+export async function abandonFifoCreate(
+  lanes: RelayLanes,
+  name: string,
+): Promise<{ readonly opened: OpenResult; readonly returnedWhileHeld: boolean }> {
+  let returnedWhileHeld = false
+  lanes.beforeNextCreate(() => {
+    const answered = Atomics.load(lanes.control, RelayControl.ANSWERED)
+    lanes.signalB()
+    const waited = Atomics.wait(lanes.control, RelayControl.ANSWERED, answered, HANG_CAP_MS)
+    returnedWhileHeld = waited !== "timed-out"
+  })
+  const opened = await lanes.b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+    text: name,
+    rights: PIPE_READ_RIGHTS,
+  })
+  Atomics.store(lanes.control, RelayControl.INTERRUPT, 0)
+  return { opened, returnedWhileHeld }
 }
 
 /** Open `path` on lane A through `path_open` from `/`, with `rights` for the new descriptor. */
