@@ -635,7 +635,7 @@
   "external": [
     {
       "group": "guest",
-      "owner": "ShaulLavo/bun-wasm",
+      "owner": "waffle-computer/bun-wasm",
       "rows": [
         "g5.guest.pg-tls-websocket",
         "g5.guest.pg-tls-webtransport",
@@ -657,7 +657,7 @@
         "S3",
         "S7"
       ],
-      "source": "ShaulLavo/bun-wasm#1121"
+      "source": "waffle-computer/bun-wasm#1121"
     }
   ]
 }
