@@ -46,9 +46,10 @@ export interface SocketSink {
   reset?(): void
   /**
    * The peer closed its socket, after the bytes it sent and `end()` were delivered. Unlike the
-   * `end()` a write half-close also gives, nothing written back can be read any more.
+   * `end()` a write half-close also gives, nothing written back can be read any more. `unread`
+   * says the peer closed with received bytes it never read.
    */
-  peerClosed?(): void
+  peerClosed?(unread: boolean): void
 }
 /** Runs a module operation; a terminal failure retires the namespace and yields `failed`. */
 type Guard = <T>(operation: () => T, failed: T) => T
@@ -271,7 +272,7 @@ export class LoopbackSocket {
   /** A failed socket reports writable so its next write returns the sticky TCP_RESET. */
   writableNow(): boolean {
     if (this.closed) return false
-    return this.failed || !!this.guard(() => this.module.call("net_writable", this.id), 1)
+    return this.failed || Boolean(this.guard(() => this.module.call("net_writable", this.id), 1))
   }
   writable(): Promise<void> {
     if (this.closed || this.writableNow()) return Promise.resolve()
@@ -286,7 +287,8 @@ export class LoopbackSocket {
     this.guard(() => this.module.call("net_shutdown", this.id), 0)
     this.peer?.drain()
   }
-  close(): void {
+  /** Closes this end; `unread` says its owner holds received bytes it never read. */
+  close(unread = false): void {
     if (this.closed) return
     this.closed = true
     this.release()
@@ -298,11 +300,11 @@ export class LoopbackSocket {
       this.wakeWriters()
       this.peer?.wakeWriters()
     }
-    this.peer?.closedByPeer()
+    this.peer?.closedByPeer(unread)
   }
-  private closedByPeer(): void {
+  private closedByPeer(unread: boolean): void {
     if (this.closed || this.failed) return
-    this.sink?.peerClosed?.()
+    this.sink?.peerClosed?.(unread)
   }
 }
 export interface NetNamespaceOptions {

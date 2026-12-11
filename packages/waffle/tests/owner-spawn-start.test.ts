@@ -24,7 +24,7 @@ const guestWorker = new URL("./fixtures/owner-spawn-start-worker.ts", import.met
 const TIMEOUT = 30_000
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => {
-  for (const step of cleanups.splice(0).reverse()) await step()
+  for (const step of cleanups.splice(0).toReversed()) await step()
 })
 
 async function until(condition: () => boolean, what: string): Promise<void> {

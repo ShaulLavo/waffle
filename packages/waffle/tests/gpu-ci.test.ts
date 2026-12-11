@@ -104,7 +104,7 @@ test("GPU cache inputs match the fixture receipt and all generator freshness inp
     ),
   )
   expect(expected.length).toBeGreaterThan(0)
-  expect(inputs.sort()).toEqual(expected.sort())
+  expect(inputs.toSorted()).toEqual(expected.toSorted())
 })
 
 test("the producer runs only the compiled fixture suites with its verified artifact", () => {

@@ -28,7 +28,7 @@ import {
 import { bounded } from "../../testing/page-runner/driver.js"
 import { storageWorker } from "../../testing/page-runner/storage-worker.js"
 import { withStorageCleanup } from "../../testing/storage-allocation.js"
-import { browserBundle, engines } from "../../testing/browser-runner-lifecycle.js"
+import { type engines, browserBundle } from "../../testing/browser-runner-lifecycle.js"
 import {
   BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,
@@ -321,7 +321,7 @@ function scheduleControls(tasks: readonly ControlTask[]): ControlTask[] {
       index,
       priority: slowControlPriority.get(task.control) ?? slowControlPriority.size,
     }))
-    .sort((left, right) => left.priority - right.priority || left.index - right.index)
+    .toSorted((left, right) => left.priority - right.priority || left.index - right.index)
     .map((entry) => entry.task)
 }
 

@@ -59,7 +59,8 @@ async function names(root: VfsRootedFilesystem, path: string): Promise<string[]>
   for await (const page of root.readdir(path)) {
     for (const entry of page) out.push(dec.decode(entry.name))
   }
-  return out.sort()
+  out.sort()
+  return out
 }
 
 /** `/outside` holds files the rooted `/proj` must never reach; `/proj/tree` is full of links. */

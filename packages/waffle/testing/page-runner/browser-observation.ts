@@ -5,7 +5,7 @@ import {
   type WorkerConsoleOrder,
 } from "./console-observation.js"
 import type { DocumentRetirement, DocumentRetirementSource, DriverObservation } from "./driver.js"
-import { HostConsumers } from "./owned-consumers.js"
+import type { HostConsumers } from "./owned-consumers.js"
 import {
   record,
   type HostRequestCallback,

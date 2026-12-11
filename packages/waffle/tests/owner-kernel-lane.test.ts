@@ -31,7 +31,7 @@ const LANE = 7
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 /** A deferred reply the test releases. */

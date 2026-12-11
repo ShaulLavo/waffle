@@ -9,7 +9,7 @@ import {
   type GuestLauncher,
   type ProgramPackage,
 } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { readOutcome, waitStatus } from "../proc/outcome.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"

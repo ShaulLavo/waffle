@@ -50,7 +50,7 @@ function relayResult(value: unknown): RelayModeResult {
   const result = object(value),
     probe = object(result.probe),
     preview1 = object(result.preview1)
-  assert.deepEqual(Object.keys(result).sort(), [
+  assert.deepEqual(Object.keys(result).toSorted(), [
     "carrier",
     "fallbackMs",
     "helperBytes",
@@ -58,7 +58,7 @@ function relayResult(value: unknown): RelayModeResult {
     "preview1",
     "probe",
   ])
-  assert.deepEqual(Object.keys(probe).sort(), [
+  assert.deepEqual(Object.keys(probe).toSorted(), [
     "closed",
     "constructed",
     "failures",
@@ -66,7 +66,7 @@ function relayResult(value: unknown): RelayModeResult {
     "ready",
     "streams",
   ])
-  assert.deepEqual(Object.keys(preview1).sort(), ["denied", "echo", "reset"])
+  assert.deepEqual(Object.keys(preview1).toSorted(), ["denied", "echo", "reset"])
   const { mode, carrier } = result
   assert.ok(mode === "selected" || mode === "websocket" || mode === "bad-certificate")
   assert.ok(carrier === "webtransport" || carrier === "websocket")
@@ -161,7 +161,7 @@ export function relayAdapter(inputs: NetworkInputs, target: NetworkTarget): Suit
           results.map((result) => result.mode),
           webtransport ? ["selected", "websocket", "bad-certificate"] : ["websocket"],
         )
-        results.forEach(verifyRelayMode)
+        for (const result of results) verifyRelayMode(result)
         fixture.verify(results.map((result) => result.carrier))
         console.log(
           JSON.stringify({

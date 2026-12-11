@@ -85,7 +85,7 @@ async function bundle(root: string, audit = false) {
     splitting: true,
     naming: { entry: "[name].js", chunk: "[name]-[hash].js" },
   })
-  assert.equal(result.success, true, String(result.logs))
+  assert.equal(result.success, true, result.logs.map((log) => log.message).join("\n"))
   return new Map(result.outputs.map((output) => [basename(output.path), output]))
 }
 
@@ -195,7 +195,7 @@ async function run(
     await workersRetired(closes)
     assert.equal(workers.closed, workers.created, "native Worker close events")
     await page.close()
-    return { result, ...workers, requested: Array.from(requested).sort() }
+    return { result, ...workers, requested: Array.from(requested).toSorted() }
   } finally {
     try {
       await context?.close()

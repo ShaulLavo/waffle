@@ -18,7 +18,7 @@ import {
   type FileIdentity,
   type InodeId,
 } from "../types.js"
-import { KernelRequestType, type KernelWorkerRequest } from "./protocol.js"
+import { type KernelRequestType, type KernelWorkerRequest } from "./protocol.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 
 /** Rights are judged in `replacesExisting` or `matchReplaceCandidate`, against the entry found. */

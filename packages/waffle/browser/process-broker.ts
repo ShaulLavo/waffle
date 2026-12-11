@@ -54,7 +54,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js"
 import {
-  CommandPrograms,
+  type CommandPrograms,
   ProcessExitKind,
   type ProcessContext,
   type ProcessHandle,
@@ -72,7 +72,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js"
-import { WorkerPipeBroker, WorkerPipeHost } from "../proc/worker-pipes.js"
+import { type WorkerPipeHost, WorkerPipeBroker } from "../proc/worker-pipes.js"
 import type { RuntimeWorkerRequest } from "./worker.js"
 import type { RuntimeNetworkPathScope } from "./net/runtime.js"
 import type { FileHandle } from "../core/filesystem.js"
@@ -1093,7 +1093,15 @@ export class BrowserProcessBroker {
       this.fences.set(pid, pending)
       return pending
     }
-    complete()
+    // Completion can throw (a pipe cell at its hold limit); that is this process's fence failing,
+    // so quiescing never throws and a caller's loop reaches every process.
+    try {
+      complete()
+    } catch (error) {
+      const failed = Promise.reject(error)
+      this.fences.set(pid, failed)
+      return failed
+    }
   }
   private processFence(pid: number): void | Promise<void> {
     const controller = this.controllers.get(pid)
@@ -1244,7 +1252,8 @@ export class BrowserProcessBroker {
       this.controllers.pids(),
       this.images.pids(),
     )
-    for (const pid of pids) this.quiesceProcess(pid)
+    // Each fence is kept in `fences` or its image's, and both are awaited next.
+    for (const pid of pids) void this.quiesceProcess(pid)
     await Promise.all(Array.from(this.fences.values()).concat(this.images.fences()))
   }
   /** Number of memory groups that have not yet ended (excludes already-ended draining groups). */

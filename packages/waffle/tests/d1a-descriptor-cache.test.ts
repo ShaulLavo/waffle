@@ -148,7 +148,9 @@ function createWasiHarness(existing?: {
     const root = fs.preopen("/")
     const resolved = fs.resolve(root, path.slice(1), true)
     if (typeof resolved === "number" || resolved.node === undefined) {
-      throw new Error(`resolve failed for ${path}: ${String(resolved)}`)
+      throw new Error(
+        `resolve failed for ${path}: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+      )
     }
     const handle = resolved.node
     fs.retain(handle, { access: "readwrite" })
@@ -194,7 +196,7 @@ function createWasiHarness(existing?: {
     }
   }
   const dispose = () => {
-    for (const close of extraClosers.splice(0).reverse()) close()
+    for (const close of extraClosers.splice(0).toReversed()) close()
     try {
       wasi.descriptors.dispose()
     } finally {

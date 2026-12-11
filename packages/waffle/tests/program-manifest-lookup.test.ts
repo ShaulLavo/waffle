@@ -4,7 +4,7 @@ import { createPythonPackage } from "../../python/src/index.js"
 import { createGitPackage } from "../../git/src/program.js"
 import { createRuntime, type Runtime } from "../index.js"
 import type { ProgramPackage } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import {

@@ -27,7 +27,7 @@ type Step = Record<string, unknown>
 type Source = { path: string; document: unknown }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value)
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 
 function stepsOf(value: unknown): Step[] {

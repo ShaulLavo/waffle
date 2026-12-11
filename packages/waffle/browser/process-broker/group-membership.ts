@@ -246,7 +246,8 @@ export class GroupMembership {
     // A selected outcome prevents the not-yet-invoked adapter from ever acquiring a member.
     return (
       record.image.execution?.kind === ExecutionKind.HOST ||
-      (record.image.nativeAcquisition.kind === "not-invoked" && !!readOutcome(record.outcome))
+      (record.image.nativeAcquisition.kind === "not-invoked" &&
+        Boolean(readOutcome(record.outcome)))
     )
   }
 

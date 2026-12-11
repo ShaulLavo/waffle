@@ -74,7 +74,7 @@ const spawnBody = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
 
 const cleanup: (() => void)[] = []
 afterEach(() => {
-  for (const step of cleanup.splice(0).reverse()) step()
+  for (const step of cleanup.splice(0).toReversed()) step()
 })
 
 function errnoSync(operation: () => unknown): number | undefined {

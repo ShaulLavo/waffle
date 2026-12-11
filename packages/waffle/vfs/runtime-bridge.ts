@@ -291,7 +291,8 @@ function allocateIdentityBuffers(
     sized(slotTable, VFS_SLOT_TABLE_BYTES, "VFS slot table")
     return { sections, ownRevocation, sab, slotTable }
   } catch (error) {
-    for (const { sab, kind } of allocated.reverse()) backings.rollback(sab, kind)
+    allocated.reverse()
+    for (const { sab, kind } of allocated) backings.rollback(sab, kind)
     throw error
   }
 }

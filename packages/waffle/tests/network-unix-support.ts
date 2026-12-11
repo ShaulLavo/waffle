@@ -5,7 +5,7 @@ import type { GuestCall, GuestMessage } from "./network-unix-guest.js"
 /** Workers and helpers the current test created; afterEach disposes them. */
 export const live: { dispose(): void }[] = []
 export function disposeLive(): void {
-  for (const item of live.splice(0).reverse()) item.dispose()
+  for (const item of live.splice(0).toReversed()) item.dispose()
 }
 
 /** Drives a Worker-hosted guest NetHost by RPC; its NetRequests go to `helper`. */

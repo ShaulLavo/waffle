@@ -7,7 +7,8 @@ const FLOW_FIXTURE = resolve(import.meta.dir, "fixtures/size-flows")
 /** Each chunk as its sorted source modules, chunks sorted, so assertions name exact unions. */
 function describeChunks(graph: SplitGraph, chunks: ReadonlySet<string>): string[][] {
   const described = Array.from(chunks, (chunk) => graph.inputs(chunk).toSorted())
-  return described.sort((a, b) => a.join().localeCompare(b.join()))
+  described.sort((a, b) => a.join().localeCompare(b.join()))
+  return described
 }
 
 test("flow rows seed dynamic entries and count each shared chunk once", async () => {

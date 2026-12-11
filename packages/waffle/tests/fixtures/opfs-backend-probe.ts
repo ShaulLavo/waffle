@@ -279,7 +279,8 @@ async function probePageClose(withholdReply: boolean) {
   const post = MessagePort.prototype.postMessage
   try {
     await fs.ready()
-    for (const support of fs.mounts.list().slice(1).reverse()) await fs.mounts.unmount(support.id)
+    for (const support of fs.mounts.list().slice(1).toReversed())
+      await fs.mounts.unmount(support.id)
     if (withholdReply) {
       MessagePort.prototype.postMessage = new Proxy(post, {
         apply(send, target, args) {
@@ -399,7 +400,7 @@ async function probeUnansweredClose(operation: "unmount" | "dispose" | "takeover
   const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" })
   await fs.ready()
   const [root, ...support] = fs.mounts.list()
-  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id)
+  for (const mount of support.toReversed()) await fs.mounts.unmount(mount.id)
   const heldBefore = locks.held(lock)
   const lost = Promise.withResolvers<void>()
   fs.onOwnershipLost = () => lost.resolve()
@@ -545,7 +546,7 @@ async function probeLockHandoff() {
   await fs.ready()
   await fs.writeFile("/handoff.txt", "kept")
   const [root, ...support] = fs.mounts.list()
-  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id)
+  for (const mount of support.toReversed()) await fs.mounts.unmount(mount.id)
   const events: string[] = []
   const io = PageWorker.io[0]!
   const received = Promise.withResolvers<void>()
@@ -615,7 +616,7 @@ async function probeLossWhileRetiring(mode: "after-deadline" | "mid-close" | "la
   const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" })
   await fs.ready()
   const [root, ...support] = fs.mounts.list()
-  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id)
+  for (const mount of support.toReversed()) await fs.mounts.unmount(mount.id)
   const io = PageWorker.io.at(-1)!
   const received = Promise.withResolvers<void>()
   io.onUnansweredClose = () => received.resolve()
@@ -690,7 +691,7 @@ async function probeCloseHandleBudget(mode: "timeout" | "lost") {
       ]),
     )
   const [root, ...support] = fs.mounts.list()
-  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id)
+  for (const mount of support.toReversed()) await fs.mounts.unmount(mount.id)
   const beforeClose = await mountSecond("/second")
   const io = PageWorker.io[0]!
   const received = Promise.withResolvers<void>()
@@ -750,6 +751,10 @@ switch (process.argv[2]) {
   case "detached":
     console.log(JSON.stringify(await probeDetachedClose()))
     process.exit(0)
+  case undefined:
+  default:
+    // The remaining probes are selected below.
+    break
 }
 
 if (process.argv[2] === "kernel-close-loss") {

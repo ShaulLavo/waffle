@@ -59,13 +59,13 @@ async function rescueOriginal(module: WebAssembly.Module, shape: InterruptShape)
       outcome: serializeOutcome(outcomeWord()),
     } satisfies InterruptWorkerRequest)
     await until(
-      () => !!error || Atomics.load(words, InterruptWord.heartbeat) !== 0,
+      () => Boolean(error) || Atomics.load(words, InterruptWord.heartbeat) !== 0,
       "original guest heartbeat",
     )
     check(!error, error)
     check(Atomics.load(words, InterruptWord.rescue) === 0, "original rescue fired before teardown")
     Atomics.store(words, InterruptWord.rescue, 1)
-    await until(() => !!error || returned, "original rescue return acknowledgement")
+    await until(() => Boolean(error) || returned, "original rescue return acknowledgement")
     check(!error, error)
     check(
       Atomics.load(words, InterruptWord.returned) === 1 &&
@@ -147,7 +147,7 @@ export async function cancellation(
     })
     await supervisor.start(pid)
     await until(
-      () => !!workerError || (running && Atomics.load(words, InterruptWord.heartbeat) !== 0),
+      () => Boolean(workerError) || (running && Atomics.load(words, InterruptWord.heartbeat) !== 0),
       "guest heartbeat",
     )
     check(!workerError, workerError)
@@ -163,7 +163,7 @@ export async function cancellation(
       `wrong supervisor outcome ${JSON.stringify(result)}`,
     )
     await until(
-      () => !!workerError || (trapped && Atomics.load(words, InterruptWord.trapped) === 1),
+      () => Boolean(workerError) || (trapped && Atomics.load(words, InterruptWord.trapped) === 1),
       "shared trap AND message acknowledgement",
     )
     check(!workerError, workerError)
@@ -254,7 +254,6 @@ async function runInterruptBrowserTests(
     await cleanInterruptWorkers()
   }
 }
-;(globalThis as any).interruptHarness = {
-  run: runInterruptBrowserTests,
-  clean: cleanInterruptWorkers,
-}
+Object.assign(globalThis, {
+  interruptHarness: { run: runInterruptBrowserTests, clean: cleanInterruptWorkers },
+})

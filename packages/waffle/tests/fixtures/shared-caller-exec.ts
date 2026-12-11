@@ -410,7 +410,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       // Retention follows the failed cleanup; the source's outcome follows the successor's
       // rollback. Neither orders the other, so wait for both.
       const outcome = source.outcome
-      await settled(() => service.memoryGroups()[0]?.retained === 1 && !!readOutcome(outcome))
+      await settled(
+        () => service.memoryGroups()[0]?.retained === 1 && Boolean(readOutcome(outcome)),
+      )
       const exit = readOutcome(outcome)
       assert(exit)
       assert.equal(exit.kind, "exited")

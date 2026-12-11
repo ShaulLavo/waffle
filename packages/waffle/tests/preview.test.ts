@@ -180,7 +180,7 @@ test("generic worker exposes response policy injection without Bun socket script
   expect(await missing?.text()).toBe("missing 8124")
 })
 
-function nextMessage(port: MessagePort): Promise<any> {
+function nextMessage(port: MessagePort): Promise<unknown> {
   return new Promise((resolve) => {
     port.onmessage = (event) => resolve(event.data)
   })
@@ -284,7 +284,7 @@ test("silent request owners time out and cannot answer after the next owner won"
   }
 })
 
-function scriptedWorker(send: (ask: any, port: MessagePort) => void) {
+function scriptedWorker(send: (ask: unknown, port: MessagePort) => void) {
   return createPreviewServiceWorker({
     scope,
     clients: {

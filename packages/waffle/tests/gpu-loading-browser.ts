@@ -11,7 +11,8 @@ export async function gpuLazyRoutes() {
     metafile: true,
     naming: { entry: "[name].js", chunk: "[name]-[hash].js" },
   })
-  if (!build.success || !build.metafile) throw new Error(build.logs.join("\n"))
+  if (!build.success || !build.metafile)
+    throw new Error(build.logs.map((log) => log.message).join("\n"))
   const routes: Record<string, Blob> = {}
   for (const output of build.outputs) routes[`/${basename(output.path)}`] = output
   const outputInputs = Object.fromEntries(

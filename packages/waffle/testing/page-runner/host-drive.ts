@@ -2,7 +2,7 @@ import { workspaceDatabaseName } from "../../vfs/diskfs/workspace-database.js"
 import { bindDiagnostics, type Facts, type Purpose } from "./stall-diagnostics.js"
 import type { AssetOwner } from "./asset-owner.js"
 import { bounded, type Driver, type DriverPressControl, type DriverObservation } from "./driver.js"
-import { HostConsumers } from "./owned-consumers.js"
+import type { HostConsumers } from "./owned-consumers.js"
 import {
   record,
   formatHostError,
@@ -1408,7 +1408,9 @@ return t && t.id === ${JSON.stringify(transition.id)} && t.acknowledgedThrough =
         this.teardownDeadline(),
       )
       if (record(observed) && observed.phase === "terminal" && observed.failure)
-        throw new ObservationFailure(`Teardown reporting failed: ${String(observed.failure)}`)
+        throw new ObservationFailure(
+          `Teardown reporting failed: ${typeof observed.failure === "string" ? observed.failure : JSON.stringify(observed.failure)}`,
+        )
       await abortable(Bun.sleep(10), signal)
     }
   }

@@ -4,6 +4,7 @@
 // result into the worker's ring.
 
 import {
+  type ParsedResponseSink,
   type ResponseHead,
   type ResponseSink,
   ResponseParser,
@@ -56,10 +57,10 @@ import {
   type RuntimeNetworkLookupResult,
 } from "./address.js"
 import {
+  type NetNamespace,
+  type LoopbackSocket,
   BACKLOG_FULL,
   BacklogWaitQueue,
-  NetNamespace,
-  LoopbackSocket,
   tcpReply,
 } from "./namespace.js"
 export { NetNamespace } from "./namespace.js"
@@ -324,7 +325,7 @@ export class NetHelper {
       const local = expected
         ? this.namespace.activeListener(port)?.local
         : this.namespace.address(port)
-      return !!local && (!expected || local === expected) && this.live()
+      return Boolean(local) && (!expected || local === expected) && this.live()
     }
     let connection: CancellableConnection | null = null
     let abandoned = false
@@ -381,7 +382,7 @@ export class NetHelper {
     let delivered: Promise<void> | undefined
     let connection: CancellableConnection | null = null
     let finished = false
-    const finish: PreviewSink = {
+    const finish: ParsedResponseSink = {
       head: (head: ResponseHead) => sinkHead(head),
       data: (chunk) => {
         const receipt = data(chunk)

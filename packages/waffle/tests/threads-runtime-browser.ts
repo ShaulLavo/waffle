@@ -34,6 +34,7 @@ import { RuntimeDescriptorCase } from "./threads-runtime-fd-browser.js"
 import { poisonMessageChannel } from "./fixtures/poison-message-channel.js"
 import { announcePipe } from "./owner-page-helpers.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { describeValue } from "./support/describe-value.js"
 export type { RuntimeThreadCase } from "./threads-runtime-cases.js"
 
 /** A pipe read returns at most one writer's record, so read until the pipe has nothing queued. */
@@ -120,7 +121,13 @@ function expectedOutput(selected: BrowserRuntimeThreadCase): string {
       return "AB"
     case "overlapping-waits":
       return "W"
-    default:
+    case "child-exit":
+    case "cpu":
+    case "fatal-exit":
+    case "kill-start":
+    case "tid-boundaries":
+    case "wait32":
+    case "wait64":
       return ""
   }
 }
@@ -311,7 +318,7 @@ export async function runThreadsRuntime(
   let failure: unknown
 
   async function exerciseFence(pid: number, exited: () => boolean, terminate: () => Promise<void>) {
-    await until(() => !!heldSections, "real filesystem section was entered")
+    await until(() => Boolean(heldSections), "real filesystem section was entered")
     const before = runtime.sharedMemory.snapshot().sharedGuests
     check(
       before.length === 1 && before[0]?.chargedBytes === 33554432,
@@ -344,7 +351,7 @@ export async function runThreadsRuntime(
     inputWriter: PipeEndpoint,
   ) {
     if (descriptor) {
-      await until(() => !!backingMemory, "descriptor process backing")
+      await until(() => Boolean(backingMemory), "descriptor process backing")
       check(backingMemory, "descriptor process backing")
       return descriptor.run({
         runtime,
@@ -588,7 +595,7 @@ export async function runThreadsRuntime(
       "cleanup retained debt outside consumed controls",
     )
     if (descriptor) {
-      const sizes = controlDebts.map((holder) => holder.declaredBytes).sort((a, b) => a - b)
+      const sizes = controlDebts.map((holder) => holder.declaredBytes).toSorted((a, b) => a - b)
       const debtSizes = sizes.join(",")
       check(
         debtSizes === "88,88" || debtSizes === "4,88,88",
@@ -649,7 +656,10 @@ export async function runThreadsRuntime(
       },
     }).catch((cleanup: unknown) => {
       if (!failure) throw cleanup
-      throw new AggregateError([failure, cleanup], `${String(failure)}\n${String(cleanup)}`)
+      throw new AggregateError(
+        [failure, cleanup],
+        `${describeValue(failure)}\n${describeValue(cleanup)}`,
+      )
     })
   }
 }

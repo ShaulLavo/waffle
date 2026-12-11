@@ -400,7 +400,16 @@ function serveOnChannel(
       return receipt
     },
   })
-  return { ...session, close: () => closeSession().finally(retireChannel) }
+  return {
+    ...session,
+    close: async () => {
+      try {
+        await closeSession()
+      } finally {
+        await retireChannel()
+      }
+    },
+  }
 }
 
 /**

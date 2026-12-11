@@ -114,7 +114,7 @@ function stream(packets: readonly Packet[]): { bytes: Buffer; start: number } {
   const start = (syns[0]!.sequence + 1) >>> 0
   const bytes = new Map<number, number>()
   for (const packet of packets) insertSegment(bytes, packet, start)
-  const offsets = Array.from(bytes.keys()).sort((a, b) => a - b)
+  const offsets = Array.from(bytes.keys()).toSorted((a, b) => a - b)
   if (offsets.some((offset, index) => offset !== index)) throw new Error("TCP payload hole")
   return { bytes: Buffer.from(offsets.map((offset) => bytes.get(offset)!)), start }
 }
@@ -1099,8 +1099,8 @@ async function rootChild(root: string, expected: unknown, port: number): Promise
       emergencyReceipt("root-child", state.failures, {
         pid: process.pid,
         root,
-        contextOwned: !!state.context,
-        browserOwned: !!state.browser,
+        contextOwned: Boolean(state.context),
+        browserOwned: Boolean(state.browser),
         serverPort: state.server?.port,
         captureRecovery: state.capture,
       })
@@ -1147,8 +1147,8 @@ async function rootChild(root: string, expected: unknown, port: number): Promise
     emergencyReceipt("root-child", state.failures, {
       pid: process.pid,
       root,
-      contextOwned: !!state.context,
-      browserOwned: !!state.browser,
+      contextOwned: Boolean(state.context),
+      browserOwned: Boolean(state.browser),
       serverPort: state.server?.port,
       captureRecovery: state.capture,
     })
