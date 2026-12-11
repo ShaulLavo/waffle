@@ -124,12 +124,37 @@ export interface MountDriverOptions {
   readonly createMountPoint?: boolean
 }
 
+// Allow the same time for a final storage sync as the default filesystem shutdown wait.
+const UNMOUNT_COMMIT_TIMEOUT_MS = 10_000
+
 /** Options for {@link VfsEngine.unmount}. */
 interface UnmountOptions {
   /** Detach a referenced mount instead of failing with EBUSY. */
   readonly detach?: boolean
   /** Runs inside the mutation, after new references are fenced, when nothing references the mount. */
   readonly beforeDriverRelease?: () => Promise<void>
+  /** Limit the time the final commit can hold the mutation queue. */
+  readonly commitTimeoutMs?: number
+}
+
+/**
+ * Diskfs keeps any outstanding I/O. A late completion cannot detach the mount, and
+ * the next unmount syncs again to cover writes admitted since the timeout.
+ */
+async function commitBeforeDetach(
+  commit: Promise<void>,
+  timeoutMs = UNMOUNT_COMMIT_TIMEOUT_MS,
+): Promise<void> {
+  const expired = Promise.withResolvers<never>()
+  const timer = setTimeout(
+    () => expired.reject(new VfsErrnoError(Errno.EIO, "Unmount commit timed out. Mount retained")),
+    timeoutMs,
+  )
+  try {
+    await Promise.race([commit, expired.promise])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export interface VfsEngineOptions {
@@ -370,12 +395,11 @@ export class VfsEngine {
       if (node.refCount > 0 && !options?.detach) {
         throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)")
       }
-      // Fence new references BEFORE awaiting flush so ordinary opens cannot pin the mount mid-flush;
-      // if flush fails, reopen admission leaving the mount intact for retries!
+      // Fence new references until the store commits or we reopen the mount for retry.
       node.unmounting = true
       if (node.refCount === 0 && options?.beforeDriverRelease) {
         try {
-          await options.beforeDriverRelease()
+          await commitBeforeDetach(options.beforeDriverRelease(), options.commitTimeoutMs)
         } catch (err) {
           node.unmounting = false
           throw err
