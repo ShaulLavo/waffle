@@ -225,34 +225,53 @@ test("a kill throws every image of a stopped process out of its stop park", asyn
   }
 })
 
-test("a thread whose Worker cannot be constructed answers EAGAIN and drops its reservation", async () => {
-  const workers = new ThreadImageWorkers()
-  workers.refusedConstructions = MAX_PROCESS_THREADS
-  const restore = workers.install()
-  const errors = spyOn(console, "error").mockImplementation(() => {})
-  try {
-    // As many spawns as the process may hold reservations for, each failed by the page, then one
-    // more: a reservation kept by any failed spawn would refuse it.
-    const failed = Array.from({ length: MAX_PROCESS_THREADS }, () =>
-      i32(START_ARG).concat(call(THREAD_SPAWN), [I32_ADD]),
-    ).flat()
-    const { exit } = await spawn({
-      initial: store(SPAWN_ANSWERS, i32(0).concat(failed)).concat(
-        spawnThread,
-        wait32(FLAG),
-        i32(FLAG),
-        I32_LOAD,
-        call(PROC_EXIT),
-      ),
-      secondary: store(FLAG, [LOCAL_GET, START_ARG_LOCAL]).concat(notify(FLAG)),
-    })
-    expect(workers.word(SPAWN_ANSWERS)).toBe(-EAGAIN * MAX_PROCESS_THREADS)
-    expect(exit).toMatchObject({ kind: "exited", code: START_ARG })
-  } finally {
-    errors.mockRestore()
-    restore()
-  }
-})
+/** Page faults before a thread image runs: each fails its spawn with EAGAIN. */
+const LAUNCH_FAULTS = [
+  [
+    "cannot be constructed",
+    (workers: ThreadImageWorkers) => (workers.refusedConstructions = MAX_PROCESS_THREADS),
+  ],
+  [
+    "cannot be posted its start",
+    (workers: ThreadImageWorkers) => (workers.refusedThreadPosts = MAX_PROCESS_THREADS),
+  ],
+] as const
+
+test.each(LAUNCH_FAULTS)(
+  "a thread whose Worker %s answers EAGAIN and drops its reservation",
+  async (_fault, inject) => {
+    const workers = new ThreadImageWorkers()
+    inject(workers)
+    const restore = workers.install()
+    const errors = spyOn(console, "error").mockImplementation(() => {})
+    try {
+      // As many spawns as the process may hold reservations for, each failed by the page, then
+      // one more: a reservation kept by any failed spawn would refuse it.
+      const failed = Array.from({ length: MAX_PROCESS_THREADS }, () =>
+        i32(START_ARG).concat(call(THREAD_SPAWN), [I32_ADD]),
+      ).flat()
+      const { exit } = await spawn({
+        initial: store(SPAWN_ANSWERS, i32(0).concat(failed)).concat(
+          spawnThread,
+          wait32(FLAG),
+          i32(FLAG),
+          I32_LOAD,
+          call(PROC_EXIT),
+        ),
+        secondary: store(FLAG, [LOCAL_GET, START_ARG_LOCAL]).concat(notify(FLAG)),
+      })
+      expect(workers.word(SPAWN_ANSWERS)).toBe(-EAGAIN * MAX_PROCESS_THREADS)
+      expect(exit).toMatchObject({ kind: "exited", code: START_ARG })
+      // The page reported each injected fault and nothing else: no step of a failed launch ran twice.
+      const reports = errors.mock.calls.map((call) => call.map(String).join(" "))
+      expect(reports).toHaveLength(MAX_PROCESS_THREADS)
+      for (const report of reports) expect(report).toContain("refused")
+    } finally {
+      errors.mockRestore()
+      restore()
+    }
+  },
+)
 
 test("a thread blocked in a memory wait ends with its process", async () => {
   const exit = await run({ initial: exitAfterArrival, secondary: arrived.concat(wait32(NEVER)) })

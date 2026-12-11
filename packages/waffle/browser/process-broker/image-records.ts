@@ -144,6 +144,8 @@ export interface ThreadImageRecord {
   ownerImage?: number
   output?: TerminalOutputReader
   posted: boolean
+  /** The alias was transferred into the start request; only its stop settles it from then. */
+  transferred?: boolean
   /** The image's operation diagnostics row, while it has one. */
   operationCapture?: number
   revocation?: Promise<void>

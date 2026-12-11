@@ -40,6 +40,8 @@ export class ThreadImageWorkers {
   readonly claims = new Map<number, SharedArrayBuffer>()
   /** Worker constructions to refuse once a process image's bootstrap was posted (a fault seam). */
   refusedConstructions = 0
+  /** Thread image bootstrap posts to refuse (a fault seam). */
+  refusedThreadPosts = 0
   /** Called when the page posts a thread image's bootstrap, before its guest runs. */
   onThreadBootstrap: ((tid: number) => void) | undefined
 
@@ -53,6 +55,12 @@ export class ThreadImageWorkers {
       throw new Error("Worker construction refused")
     }
     const received = (worker: Worker, data: unknown) => this.#received(worker, data)
+    const refusePost = (message: unknown) => {
+      if (bootstrapRequest(message)?.threadEntry === undefined || this.refusedThreadPosts === 0)
+        return
+      this.refusedThreadPosts--
+      throw new Error("Worker post refused")
+    }
     const posted = (worker: Worker, message: unknown) => this.#posted(worker, message)
     const stopped = (worker: Worker) => this.stopped.add(worker)
     return swapGlobalWorker(
@@ -67,6 +75,7 @@ export class ThreadImageWorkers {
           message: unknown,
           transfer?: Transferable[] | StructuredSerializeOptions,
         ): void {
+          refusePost(message)
           posted(this, message)
           if (transfer === undefined) return super.postMessage(message)
           if (Array.isArray(transfer)) return super.postMessage(message, transfer)
