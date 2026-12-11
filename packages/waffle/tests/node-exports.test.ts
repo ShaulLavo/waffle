@@ -164,7 +164,8 @@ test("Node hosts normalize startup failures through the public process entry", (
 test("Node process hosts expose fd_kind against their current descriptor bindings", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { DescriptorTable, ProcessABI } from "@waffle-os/runtime/adapter/worker";
+    import { DescriptorTable } from "@waffle-os/runtime/adapter/node";
+    import { ProcessABI } from "@waffle-os/runtime/adapter/node";
     const descriptors = new DescriptorTable();
     const unused = () => { throw new Error("fd_kind must only consult the descriptor table"); };
     const inaccessible = new Proxy({}, { get: unused });
