@@ -7,7 +7,7 @@ import {
 } from "./notification-layout.js";
 import {
   createModuleWorker,
-  ServiceWorker,
+  RuntimeService,
   serviceWorkerSource,
   type WorkerSource,
 } from "./worker/source.js";
@@ -141,7 +141,7 @@ function relayFor(source: WorkerSource): SharedRelay {
 
 /** Page-owned. No guest closure is needed to fence or stop forwarding to the guest. */
 export function createNotificationBridge(source?: WorkerSource): NotificationBridge {
-  const worker = serviceWorkerSource(ServiceWorker.Notification, source);
+  const worker = serviceWorkerSource(RuntimeService.Notification, source);
   const channel = new MessageChannelConstructor();
   let state: Int32Array;
   let relay: SharedRelay;

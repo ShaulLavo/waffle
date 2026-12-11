@@ -5,19 +5,22 @@ import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { createRuntime, type Runtime } from "@waffle-os/runtime";
+import { createRuntime, type Runtime, type RuntimeOptions } from "@waffle-os/runtime";
 import { NodeWorker, nodeWorkers, type NodeWorkers } from "@waffle-os/runtime/adapter/node";
 import { processGroupFailures, runProcessGroupScenarios } from "../fixtures/process-groups-e2e.js";
 import { runTtyScenarios, ttyFailures } from "../fixtures/tty-e2e.js";
 import {
   NODE_HOST_CASES,
   NODE_HOST_GUESTS,
+  NODE_HOST_LIBC_OPTION,
   NODE_HOST_LIBC_RELEASE,
   NODE_HOST_RESULT_PREFIX,
   type NodeHostCase,
   type NodeHostLibcFixture,
   type NodeHostResult,
+  type NodeHostResultId,
   LOADED_MODULES,
 } from "./cases.js";
 
@@ -338,23 +341,52 @@ async function independentRuntimes(directory: string, guests: Guests): Promise<s
 }
 
 /**
- * Node has no DOM Worker, so no browser default applies: a runtime that names no filesystem
- * source fails at once with an error that names the option, and leaves the page to the next one.
+ * Expects `options` to be refused with a TypeError that names the remedy. A runtime that starts
+ * is the failure; it is still disposed, and a dispose error is reported beside it.
  */
-async function missingWorkerSource(guests: Guests): Promise<string[]> {
-  const failures: string[] = [];
+async function refusedRuntime(
+  label: string,
+  options: RuntimeOptions,
+  remedy: RegExp,
+): Promise<string[]> {
+  let runtime: Runtime;
   try {
-    const runtime = createRuntime({ filesystem: { storage: "memory" } });
-    failures.push("a runtime without Worker sources started");
-    await runtime.dispose();
+    runtime = createRuntime(options);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!(error instanceof TypeError) || !/fs service.*nodeWorkers\(\)/.test(message))
-      failures.push(`missing filesystem source: ${String(error)}`);
+    if (error instanceof TypeError && remedy.test(message)) return [];
+    return [`${label}: ${String(error)}`];
   }
+  const failures = [`${label}: the runtime started`];
+  await runtime
+    .dispose()
+    .catch((error: unknown) => failures.push(`${label}: dispose failed: ${String(error)}`));
+  return failures;
+}
+
+/**
+ * Node has no DOM Worker, so no browser default applies: a runtime that names no filesystem
+ * source, or names one by URL, fails at once with an error that names the option, and leaves
+ * the page to the next one.
+ */
+async function missingWorkerSource(guests: Guests): Promise<string[]> {
+  const memory = { storage: "memory" } as const;
+  const failures = (
+    await refusedRuntime(
+      "missing filesystem source",
+      { filesystem: memory },
+      /fs service.*nodeWorkers\(\)/,
+    )
+  ).concat(
+    await refusedRuntime(
+      "URL filesystem source",
+      { filesystem: memory, workers: { fs: "/fs-worker.js" } },
+      /start \/fs-worker\.js.*nodeWorkers\(\)/,
+    ),
+  );
   const runtime = await guestRuntime(workers(), { "/bin/exit130": guests.exit130! });
   try {
-    return failures.concat(await exits130(runtime, "after the refused runtime"));
+    return failures.concat(await exits130(runtime, "after the refused runtimes"));
   } finally {
     await runtime.dispose();
   }
@@ -418,7 +450,7 @@ async function libcFixture(fixture: NodeHostLibcFixture): Promise<string[]> {
 }
 
 /** Runs one case and prints its outcome; a thrown error is the case's failure. */
-async function report(id: string, run: () => Promise<string[]>): Promise<void> {
+async function report(id: NodeHostResultId, run: () => Promise<string[]>): Promise<void> {
   const failures = await run().catch((error: unknown) => [
     error instanceof Error ? (error.stack ?? error.message) : String(error),
   ]);
@@ -439,10 +471,14 @@ async function libcMain(directory: string): Promise<void> {
 }
 
 if (isMainThread) {
-  const libc = process.argv[2] === "--libc";
-  const directory = process.argv[libc ? 3 : 2];
-  if (!directory) throw new Error("usage: node runner.js [--libc] <guest-directory>");
-  await (libc ? libcMain(directory) : main(directory));
+  const { values, positionals } = parseArgs({
+    options: { [NODE_HOST_LIBC_OPTION]: { type: "boolean", default: false } },
+    allowPositionals: true,
+  });
+  const [directory] = positionals;
+  if (positionals.length !== 1 || directory === undefined)
+    throw new Error(`usage: node runner.js [--${NODE_HOST_LIBC_OPTION}] <guest-directory>`);
+  await (values[NODE_HOST_LIBC_OPTION] ? libcMain(directory) : main(directory));
 } else {
   const { guests } = workerData as PageData;
   const failures = await secondPage(await loadGuests(guests, NODE_HOST_GUESTS.command)).catch(

@@ -14,11 +14,13 @@ import { compileTtyGuests } from "../fixtures/tty-guests.ts";
 import {
   NODE_HOST_CASES,
   NODE_HOST_GUESTS,
+  NODE_HOST_LIBC_CASES,
   NODE_HOST_LIBC_FIXTURES,
-  NODE_HOST_LIBC_RELEASE,
+  NODE_HOST_LIBC_OPTION,
   NODE_HOST_RESULT_PREFIX,
   type NodeHostLibcFixture,
   type NodeHostResult,
+  type NodeHostResultId,
 } from "./cases.ts";
 
 const packageRoot = resolve(import.meta.dir, "../..");
@@ -97,14 +99,10 @@ async function writeGuests(directory: string): Promise<void> {
 }
 
 /** The built libc fixtures and the native output each must print, for the libc leg. */
-async function writeLibcGuests(
-  directory: string,
-  built: string,
-  names: readonly string[],
-): Promise<void> {
+async function writeLibcGuests(directory: string, built: string): Promise<void> {
   await mkdir(directory);
   const fixtures: NodeHostLibcFixture[] = [];
-  for (const name of names)
+  for (const name of NODE_HOST_LIBC_FIXTURES)
     fixtures.push({
       name,
       wasm: (await readFile(join(built, `${name}.wasm`))).toString("base64"),
@@ -171,7 +169,10 @@ async function checkNode(consumer: string): Promise<void> {
 }
 
 /** Every case ran, in order, and none failed. */
-export function checkResults(stdout: string, cases: readonly string[] = NODE_HOST_CASES): string[] {
+export function checkResults(
+  stdout: string,
+  cases: readonly NodeHostResultId[] = NODE_HOST_CASES,
+): string[] {
   const results = stdout
     .split("\n")
     .filter((line) => line.startsWith(NODE_HOST_RESULT_PREFIX))
@@ -188,7 +189,6 @@ export function checkResults(stdout: string, cases: readonly string[] = NODE_HOS
 /** The libc leg: the oracle fixtures built in `directory`. Without it the host cases run. */
 interface LibcLeg {
   readonly directory: string;
-  readonly fixtures: readonly string[];
 }
 
 async function conform(
@@ -201,7 +201,7 @@ async function conform(
   const guests = join(consumer, "guests");
   await installConsumer(consumer, archive);
   await checkNode(consumer);
-  if (libc) await writeLibcGuests(guests, libc.directory, libc.fixtures);
+  if (libc) await writeLibcGuests(guests, libc.directory);
   else await writeGuests(guests);
   await bundle(join(consumer, "conformance"));
   // A V8 flag on the page process: service threads inherit it, as they inherit `--import`.
@@ -211,7 +211,7 @@ async function conform(
     "--import",
     "./conformance/load-hooks.js",
     "./conformance/runner.js",
-  ].concat(libc ? ["--libc", guests] : [guests]);
+  ].concat(libc ? [`--${NODE_HOST_LIBC_OPTION}`, guests] : [guests]);
   const result = await startOwned(command, {
     cwd: consumer,
     output: "pipe",
@@ -219,9 +219,7 @@ async function conform(
   }).result;
   process.stdout.write(result.stdout);
   process.stderr.write(result.stderr);
-  const cases: readonly string[] = libc
-    ? libc.fixtures.concat(NODE_HOST_LIBC_RELEASE)
-    : NODE_HOST_CASES;
+  const cases = libc ? NODE_HOST_LIBC_CASES : NODE_HOST_CASES;
   const problems = checkResults(result.stdout, cases);
   if (result.stopped) problems.push("the Node run did not exit: a Worker thread or handle leaked");
   else if (result.exitCode !== 0) problems.push(`the Node run exited with ${result.exitCode}`);
@@ -235,22 +233,23 @@ function parseLibcLeg(
   fixtures: readonly string[],
 ): LibcLeg | undefined {
   if (directory === undefined) {
-    if (fixtures.length > 0) throw new Error("--fixture needs --libc <built fixture directory>");
+    if (fixtures.length > 0)
+      throw new Error(`--fixture needs --${NODE_HOST_LIBC_OPTION} <built fixture directory>`);
     return undefined;
   }
   checkLibcFixtures(fixtures);
-  return { directory: resolve(directory), fixtures };
+  return { directory: resolve(directory) };
 }
 
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       archive: { type: "string" },
-      libc: { type: "string" },
+      [NODE_HOST_LIBC_OPTION]: { type: "string" },
       fixture: { type: "string", multiple: true, default: [] },
     },
   });
-  const libc = parseLibcLeg(values.libc, values.fixture);
+  const libc = parseLibcLeg(values[NODE_HOST_LIBC_OPTION], values.fixture);
   const scratch = await mkdtemp(join(tmpdir(), "waffle-node-host-"));
   try {
     await conform(scratch, values.archive, libc);

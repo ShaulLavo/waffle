@@ -32,7 +32,7 @@ import {
 } from "./protocol.js";
 import {
   createModuleWorker,
-  ServiceWorker,
+  RuntimeService,
   serviceWorkerSource,
   type WorkerSource,
 } from "../worker/source.js";
@@ -603,5 +603,5 @@ function serviceIncarnation(value: number): ServiceIncarnation {
 }
 
 function createGpuWorker(options: DisplayOwnerOptions): Worker {
-  return createModuleWorker(serviceWorkerSource(ServiceWorker.Gpu, options.worker));
+  return createModuleWorker(serviceWorkerSource(RuntimeService.Gpu, options.worker));
 }

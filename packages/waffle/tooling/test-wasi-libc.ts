@@ -15,6 +15,7 @@ import {
   wasiSysrootCommand,
 } from "../../../tools/program-build-tools.ts";
 import { optimizeProgram } from "../../../tools/program-optimize.ts";
+import { NODE_HOST_LIBC_OPTION } from "../tests/node-host/cases.ts";
 import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
@@ -1081,7 +1082,7 @@ async function runNativeComparedOracles(): Promise<void> {
 }
 
 /** The fixtures every Waffle host runs against their native output: three engines and Node. */
-function workerOracleFixtureArgs(): string[] {
+export function workerOracleFixtureArgs(): string[] {
   return ["libc-process", "libc-posix-spawn-exec"]
     .concat(nativeComparedFixtures, [
       sjljFixture,
@@ -1110,9 +1111,12 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
  */
 async function runLibcFixtureNodeHost(): Promise<void> {
   await run(
-    ["bun", join(repo, "tests/node-host/conformance.ts"), "--libc", fixtures].concat(
-      workerOracleFixtureArgs(),
-    ),
+    [
+      "bun",
+      join(repo, "tests/node-host/conformance.ts"),
+      `--${NODE_HOST_LIBC_OPTION}`,
+      fixtures,
+    ].concat(workerOracleFixtureArgs()),
   );
 }
 
