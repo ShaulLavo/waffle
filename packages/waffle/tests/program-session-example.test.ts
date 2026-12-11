@@ -3,7 +3,7 @@ import type { RuntimeOptions } from "../index.js"
 import * as sdk from "../index.js"
 import { defineProgramPackage } from "../programs/catalog.js"
 import { ProgramSession } from "../examples/program-session.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 

@@ -30,7 +30,7 @@ import {
   typedArraySubarray,
   Uint8ArrayConstructor,
 } from "../intrinsics.ts"
-import { TtyIoctl, TtyOpenFlag, TtyRole, TtyTableView } from "./table.js"
+import { type TtyTableView, TtyIoctl, TtyOpenFlag, TtyRole } from "./table.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 
 const TTY_FRAME_VERSION = 1

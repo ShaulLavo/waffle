@@ -27,13 +27,17 @@ import {
   ThreadParkManager,
 } from "./thread-park.js"
 import { threadModuleDeclaration, moduleMemoryDeclarations } from "../../memory/declarations.js"
-import { SenderAdmission, senderRevoked, type ChildExecAccessState } from "./sender-admission.js"
-import { TerminalOutputs } from "./terminal-outputs.js"
-import { CommandScopes } from "./command-scopes.js"
-import { RootDirectories } from "./root-directories.js"
+import {
+  type SenderAdmission,
+  senderRevoked,
+  type ChildExecAccessState,
+} from "./sender-admission.js"
+import type { TerminalOutputs } from "./terminal-outputs.js"
+import type { CommandScopes } from "./command-scopes.js"
+import type { RootDirectories } from "./root-directories.js"
 import { WorkerImage, type StopDrain } from "./worker-image.js"
 import { claimBootstrapCapabilities } from "./bootstrap-claims.js"
-import { ReadyWorkerPool } from "./worker-pool.js"
+import type { ReadyWorkerPool } from "./worker-pool.js"
 import {
   observeStart,
   processStartRecord,
@@ -83,14 +87,14 @@ import {
 } from "../../proc/types.js"
 import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js"
 import { ProcOperation } from "../../proc/owner/proc-operation.js"
-import { WorkerProcessBroker } from "../../proc/worker-broker.js"
+import type { WorkerProcessBroker } from "../../proc/worker-broker.js"
 import {
   workerProcessDirectoryId,
   workerProcessState,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js"
-import { WorkerPipeBroker } from "../../proc/worker-pipes.js"
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import { type TerminalOutputReader } from "../terminal-output.js"
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../worker.js"
 import { preview1Launch } from "../../programs/preview1.js"
@@ -99,7 +103,7 @@ import type { OperationDiagnostics } from "../operations/types.js"
 import type { GuestOperationBinding } from "../operations/protocol.js"
 
 import {
-  NativeReturnFollowers,
+  type NativeReturnFollowers,
   observationKey,
   ownedAdapterHandle,
   settleStop,
