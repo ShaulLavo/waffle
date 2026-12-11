@@ -37,6 +37,7 @@ import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.j
 import {
   StatFlagBit,
   VfsOpcode,
+  WATCH_CELL_SEQ,
   WORD_WATCH_CELLS_BASE,
   WORD_WATCH_KICK_ARMED,
 } from "../../vfs/transport/lane-layout.js"
@@ -784,7 +785,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       const dirHandle = e.fs.preopen(cmd.dirPath)
       const watchId = e.fs.watches!.open(dirHandle, false, 0)
       const ctrl = new Int32Array(cmd.laneSab, 0, 64)
-      const watchSeqIndex = WORD_WATCH_CELLS_BASE + 3
+      const watchSeqIndex = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
       const watchBefore = Atomics.load(ctrl, watchSeqIndex)
       const dirWake = new Int32Array(cmd.directoryWake, cmd.directoryWakeByteOffset, 1)
       const readyCell = new Int32Array(cmd.readySab, 0, 1)

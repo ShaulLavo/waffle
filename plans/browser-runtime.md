@@ -182,6 +182,67 @@ Owner: process-lifecycle track.
   neither waits for nor terminates siblings. Keep this unless a consumer needs POSIX
   semantics; changing it needs a design for sibling termination and cleanup ordering.
 
+### Lane charges of a stopped threaded child
+
+Status: Settled, recorded so later work does not add a test for a path no threaded child takes.
+Owner: process-lifecycle track. Line numbers are as of `a74d5d963`, under `packages/waffle/`.
+
+`SharedFilesystem.releaseChargeOnKernel` (`browser/shared-fs.ts:758`) keeps a stopped child's
+lanes charged until the kernel answers its `exitProcess`. For an unthreaded child that was never
+handed out, it is a real guard: the lagging exit-reply test in
+`tests/runtime-budget-ownership.test.ts` fails when both it and the reap wait in
+`ProcessImages.stop` are removed. No threaded child, in Node or in the browser, relies on it.
+Each of the three facts below is enough on its own.
+
+1. Every route that can start a threaded image hands the lanes out first.
+   - `launchThreadWorker` throws unless the launch carries `threaded` URLs
+     (`browser/process-broker/process-images.ts:755-763`). Only an embedder's launcher supplies
+     them.
+   - Waffle's own launchers refuse threaded images. `installPrograms` marks its Preview 1
+     launcher trusted (`programs/index.ts:486`), and `launcherThreads` returns `"refuse"` for a
+     trusted launcher (`runtime.ts:293-300`). The raw Wasm execution refuses too
+     (`runtime.ts:410`).
+   - Every other route latches the hand-out: `registerAdapter` with an untrusted launcher
+     (`runtime.ts:790-794`), `registerHostAdapter` (`runtime.ts:796-798`), `processes()`, and an
+     injected process host, Preview 1 Worker or process-owner Worker at construction
+     (`runtime.ts:462-466`).
+   - `handOutLanes` marks every current and later context exposed (`browser/shared-fs.ts:702`),
+     so `ContextLaneCharges.take` returns `leftRuntime: true`
+     (`browser/shared-fs-lanes.ts:276`). `releaseLanes` then takes the undefer branch
+     (`browser/shared-fs.ts:785`) and never reaches line 796.
+2. If it were reached, it would refund nothing. The lanes' charges are exposed, and
+   `releaseHolder` returns early for an exposed holder (`memory/reservations.ts:966-967`). An
+   exposed lane returns only through its page wrapper's finalization receipt
+   (`memory/reservations.ts:330`, `950`).
+3. The threaded stop waits for the kernel before it releases the lanes.
+   - The threaded branch of `stopPhysical` calls `lanesStopped` only after `owner.stop()`
+     resolves (`browser/process-broker/process-images.ts:1490-1493`).
+   - `RuntimeThreadOwner.stopAll` awaits `fence()` (`thread/runtime-owner.ts:640-646`). If the
+     fence fails, it throws (`thread/runtime-owner.ts:671`), so `lanesStopped` never runs and
+     the lanes stay charged.
+   - The fence runs the service backing's filesystem step
+     (`memory/shared-guest-backings.ts:502`, `thread/runtime-owner.ts:582`). That step is
+     `SharedFilesystem.quiesce` (`browser/process-broker/process-images.ts:822`), which awaits
+     the lane detach and the kernel's `exitProcess` reply (`browser/shared-fs.ts:1291`).
+   - `kernelReleasing` (`browser/shared-fs.ts:742`) keeps the lane wrapper pinned until that
+     reply (`browser/shared-fs-lanes.ts:233`), so the receipt in fact 2 cannot arrive first.
+   - An image that never started stops through `quiesceChild`
+     (`browser/process-broker/process-images.ts:1350`). It waits on `quiesce`, or on
+     `reapProcess` (`runtime.ts:606`, `browser/shared-fs.ts:1266`), which also waits for the
+     kernel's reply.
+
+`releaseChargeOnKernel` is not dead code. It still guards unthreaded children that were never
+handed out, such as `runtime.run` commands under `installPrograms`, and spare lanes
+(`browser/shared-fs.ts:1144`).
+
+Follow-up:
+
+- No browser test for `releaseChargeOnKernel` on a threaded child: no threaded path reaches it.
+- The guard a threaded child does depend on is fact 3's ordering. A ledger assertion cannot
+  catch a break in it, because exposure (fact 2) keeps the charge until collection either way.
+  Only collection timing would change. Keep the ordering in mind when changing
+  `RuntimeThreadOwner.stopAll` or the threaded branch of `stopPhysical`.
+
 ## Storage and networking
 
 The shared filesystem supports memory, IndexedDB and OPFS backends behind the same capability

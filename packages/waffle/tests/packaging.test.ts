@@ -13,12 +13,7 @@ import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts"
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("Node emission rewrites import syntax, never matching strings, comments or regexes", async () => {
-  const root = await mkdtemp(
-    join(
-      process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
-      "bun-wasm-emission-",
-    ),
-  )
+  const root = await mkdtemp(join(tmpdir(), "bun-wasm-emission-"))
   try {
     await mkdir(join(root, "nested"))
     await writeFile(join(root, "nested", "thing.with.dots.ts"), "export const value = 1;")
@@ -58,7 +53,7 @@ const pattern = /import('keep')/;`
 })
 
 test("framework browser controls prepare only their bootstrap in a clean output", async () => {
-  const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "framework-bootstrap-"))
+  const root = await mkdtemp(join(tmpdir(), "framework-bootstrap-"))
   try {
     const source = fileURLToPath(new URL("../", import.meta.url))
     await buildFrameworkBootstrap(source, root)
@@ -74,12 +69,7 @@ test("framework browser controls prepare only their bootstrap in a clean output"
 })
 
 test("WASI libc package-input check rejects a missing or invalid pin", async () => {
-  const root = await mkdtemp(
-    join(
-      process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
-      "waffle-package-inputs-",
-    ),
-  )
+  const root = await mkdtemp(join(tmpdir(), "waffle-package-inputs-"))
   const packageRoot = fileURLToPath(new URL("../", import.meta.url))
   const builder = join(root, "scripts/build-wasi-libc.sh")
   const pinPath = join(root, "scripts/wasi-libc.json")
@@ -109,12 +99,7 @@ test("prepare emits the same network asset beside source and Node loaders", asyn
 })
 
 async function networkFixture(): Promise<string> {
-  const root = await mkdtemp(
-    join(
-      process.env.TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
-      "waffle-network-package-",
-    ),
-  )
+  const root = await mkdtemp(join(tmpdir(), "waffle-network-package-"))
   const source = fileURLToPath(new URL("../", import.meta.url))
   try {
     await mkdir(join(root, "tooling"))

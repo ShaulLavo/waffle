@@ -1,4 +1,10 @@
-import { clampDirPageLimit, encodeBytePath, parseBytePath, validateSymlinkTarget } from "./bytes.js"
+import {
+  clampDirPageLimit,
+  copyBytesFrom,
+  encodeBytePath,
+  parseBytePath,
+  validateSymlinkTarget,
+} from "./bytes.js"
 import { Sha256Hasher } from "./diskfs/crc32.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
 import { isDirectoryAncestor } from "./parent-chain.js"
@@ -664,8 +670,14 @@ async function createVersionedFallbackSnapshot(
   caller: CallerContext,
   releaseMountOnce: () => Promise<void>,
 ): Promise<FusedReadStream> {
-  // Non-revision virtual fallback is capped to <= 64 KiB and verified against before/after metadata!
+  // Non-revision virtual fallback is capped to <= 64 KiB. A generated file's render is one atomic
+  // copy; any other file is verified against its before and after metadata.
   const cap = Math.min(maxBytes, 65_536)
+  const rendered = await renderedFile(mount, caller, target.inode.ino, cap)
+  if (rendered) {
+    await releaseMountOnce()
+    return snapshotStream(rendered, toPathStat(target.inode, target.entryVersion).version)
+  }
   const before = await mount.driver.getattr(caller, target.inode.ino)
   if (before.size > BigInt(cap)) {
     throw new VfsErrnoError(Errno.ERANGE, `Fallback snapshot exceeds ceiling (${cap})`)
@@ -681,18 +693,36 @@ async function createVersionedFallbackSnapshot(
   }
   const snapshot = snapLen === snapBuf.byteLength ? snapBuf : snapBuf.subarray(0, snapLen)
   await releaseMountOnce()
+  return snapshotStream(snapshot, toPathStat(after, target.entryVersion).version)
+}
+
+/** A read stream over bytes already captured whole. */
+function snapshotStream(snapshot: Uint8Array, version: EntryVersion): FusedReadStream {
   return {
     size: BigInt(snapshot.byteLength),
-    version: toPathStat(after, target.entryVersion).version,
-    readChunk: async (into, offset) => {
-      const start = Number(offset)
-      if (start >= snapshot.byteLength) return 0
-      const n = Math.min(into.byteLength, snapshot.byteLength - start)
-      into.set(snapshot.subarray(start, start + n), 0)
-      return n
-    },
+    version,
+    readChunk: async (into, offset) => copyBytesFrom(snapshot, offset, into),
     close: async () => {},
   }
+}
+
+/**
+ * The whole content of a file its driver generates as it is read, or undefined for a stored
+ * file. A generated file reports size 0, so the render, not the size, bounds the read.
+ */
+async function renderedFile(
+  mount: RootedMountView,
+  caller: CallerContext,
+  ino: InodeId,
+  maxBytes: number,
+): Promise<Uint8Array | undefined> {
+  const driver = mount.driver
+  const renderFile = driver.renderFile
+  if (!renderFile) return undefined
+  const bytes = await useWalkedInode(renderFile.call(driver, caller, ino))
+  if (bytes.byteLength > maxBytes)
+    throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
+  return bytes
 }
 
 /**
@@ -773,13 +803,13 @@ async function readFileAtomically(
   } catch (err) {
     if (!isVfsErrnoError(err) || err.errno !== Errno.ENOTSUP) throw err
   }
+  const version = toPathStat(target.inode, target.entryVersion).version
+  const rendered = await renderedFile(mount, caller, target.inode.ino, maxBytes)
+  if (rendered) return { bytes: rendered, version }
   const bytes = await readBoundedBytes(target.inode.size, maxBytes, (buf) =>
     useWalkedInode(mount.driver.readRange(caller, target.inode.ino, 0n, buf)),
   )
-  return {
-    bytes,
-    version: toPathStat(target.inode, target.entryVersion).version,
-  }
+  return { bytes, version }
 }
 
 async function applyMkdir(

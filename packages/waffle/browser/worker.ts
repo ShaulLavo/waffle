@@ -247,7 +247,7 @@ const defaultRemoveEventListener = globalThis.removeEventListener
 
 function createSleepCell(host: RuntimeWorkerHost): Int32Array | null {
   if (!host.crossOriginIsolated || typeof SharedArrayBufferConstructor !== "function") return null
-  return new Int32ArrayConstructor(allocateSharedControl(4))
+  return new Int32ArrayConstructor(allocateSharedControl(Int32ArrayConstructor.BYTES_PER_ELEMENT))
 }
 
 function captureWorkerHost(host: RuntimeWorkerHost) {

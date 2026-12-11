@@ -16,6 +16,7 @@
  *
  *   bun scripts/bench-git-index.ts main=/path/to/main/git-cli.js head=dist/git-cli.js
  */
+import { tmpdir } from "node:os"
 import { execFileSync, spawnSync } from "node:child_process"
 import {
   cpSync,
@@ -92,7 +93,7 @@ function deleteAll(copy: string) {
   rmSync(join(copy, "t"), { recursive: true })
 }
 
-const scratch = mkdtempSync(join(process.env.GIT_BENCH_SCRATCH ?? "/work/tmp", "git-bench-index-"))
+const scratch = mkdtempSync(join(process.env.GIT_BENCH_SCRATCH ?? tmpdir(), "git-bench-index-"))
 
 try {
   const fixture = join(scratch, "fixture")

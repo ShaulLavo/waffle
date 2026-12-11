@@ -842,50 +842,59 @@ test("runtime.run returns its child's filesystem lane after the lagging kernel e
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
-    const {SharedFilesystem}=await import(${url("../browser/shared-fs.ts")});
-    const {ProcessImages}=await import(${url("../browser/process-broker/process-images.ts")});
-    const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
+    const {runtimeKernelWorker}=await import(${url("../browser/shared-fs.ts")});
+    const {kernelWorkerClass}=await import(${url("./fixtures/runtime-kernel-worker.ts")});
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
-    const attachSpawnedLane=VfsWorkerHostClient.prototype.attachSpawnedLane;
-    const exitProcess=VfsWorkerHostClient.prototype.exitProcess;
-    const releaseLanes=SharedFilesystem.prototype.releaseLanes;
-    const stopNativeResources=ProcessImages.prototype.stopNativeResources;
-    const gate=Promise.withResolvers();
-    let childPid;
-    let gated=0;
-    let ackDelivered=false;
-    let childReleased=0;
-    let releasedBeforeAck=false;
-    VfsWorkerHostClient.prototype.attachSpawnedLane=function(laneId,pid,...rest){
-      childPid=pid;
-      return attachSpawnedLane.call(this,laneId,pid,...rest);
-    };
-    VfsWorkerHostClient.prototype.exitProcess=function(pid){
-      const pending=exitProcess.call(this,pid);
-      if (childPid!==undefined&&pid===childPid) {
-        gated++;
-        return pending.then(()=>gate.promise).then(()=>{ ackDelivered=true; });
-      }
-      return pending;
-    };
-    SharedFilesystem.prototype.releaseLanes=function(identity,unmapped){
-      if (childPid!==undefined&&identity.contextKey===childPid) {
-        childReleased++;
-        if (!ackDelivered) releasedBeforeAck=true;
-      }
-      return releaseLanes.call(this,identity,unmapped);
-    };
-    ProcessImages.prototype.stopNativeResources=function(child){
-      const pending=stopNativeResources.call(this,child);
-      if (childPid!==undefined&&child.filesystem?.contextKey===childPid) {
-        void pending.finally(()=>setImmediate(()=>gate.resolve()));
-      }
-      return pending;
-    };
     const {createRuntime}=await import(${url("../runtime.ts")});
     const {commandOwners}=await import(${url("../browser/command-owner.ts")});
-    const runtime=createRuntime({sharedMemory:platform});
+    const {KernelRequestType}=await import(${url("../vfs/worker/protocol.ts")});
+    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+    const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
+    let runtime;
+    /** The child image whose filesystem context is \`context\`, read from the page's broker. */
+    const imageOf=async(context)=>{
+      const images=Reflect.get((await commandOwners.get(runtime)()).broker,"images");
+      return Array.from(Reflect.get(images,"children").values()).find((child)=>child.filesystem.contextKey===context);
+    };
+    /** Resolves once the child image's Worker and native resources have stopped. */
+    const nativelyStopped=async(context)=>{
+      const child=await imageOf(context);
+      assert.ok(child,"the child image is live when its exit reaches the kernel");
+      while (!child.nativeStopping) await new Promise((resolve)=>setTimeout(resolve,5));
+      await child.nativeStopping;
+    };
+    let childContext;
+    let childLane;
+    let heldExit;
+    let gated=0;
+    let chargedAtAck;
+    // The runtime's own kernel, run in this realm, holds its reply to the child's exit until the
+    // child's Worker has stopped. The page posts that exit when the guest reports it, before the
+    // Worker stops. The physical stop waits for this reply before the child's lanes stop, and the
+    // lane's charge waits for it again in \`releaseChargeOnKernel\`.
+    class LaggingExitAck extends kernelWorkerClass() {
+      postMessage(message){
+        if (message.type===KernelRequestType.ATTACH_SPAWNED_LANE) {
+          childContext=message.context;
+          childLane=message.sab;
+        }
+        if (message.type===KernelRequestType.EXIT_PROCESS&&message.context===childContext) {
+          gated++;
+          heldExit=message.id;
+        }
+        super.postMessage(message);
+      }
+      deliver(data){
+        if (heldExit===undefined||data?.id!==heldExit) return super.deliver(data);
+        heldExit=undefined;
+        void nativelyStopped(childContext).then(()=>setImmediate(()=>{
+          chargedAtAck=charged(childLane);
+          super.deliver(data);
+        }));
+      }
+    }
+    runtime=createRuntime({sharedMemory:platform,workers:{fs:runtimeKernelWorker(()=>new LaggingExitAck())}});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
     await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
@@ -893,11 +902,11 @@ test("runtime.run returns its child's filesystem lane after the lagging kernel e
     const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
     const before=lanes();
     assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
-    assert.equal(gated,1);
-    assert.equal(ackDelivered,true);
     ${settled}
-    assert.equal(childReleased,1);
-    assert.equal(releasedBeforeAck,false);
+    assert.equal(gated,1);
+    // The child's lane was still charged when its exit was acknowledged, and returned after.
+    assert.equal(chargedAtAck,true);
+    assert.equal(charged(childLane),false);
     assert.equal(lanes(),before);
     await runtime.dispose();
   `)
@@ -908,24 +917,29 @@ test("a filesystem lane collected before its kernel exit resolves still returns 
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
-    const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
     const {collectGarbage}=await import(${url("./collect-garbage.ts")});
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
-    const exitProcess=VfsWorkerHostClient.prototype.exitProcess;
+    const {SharedFilesystem,runtimeKernelWorker}=await import(${url("../browser/shared-fs.ts")});
+    const {kernelWorkerClass}=await import(${url("./fixtures/runtime-kernel-worker.ts")});
+    const {KernelRequestType}=await import(${url("../vfs/worker/protocol.ts")});
     const gate=Promise.withResolvers();
-    let heldPid;
-    VfsWorkerHostClient.prototype.exitProcess=function(pid){
-      const pending=exitProcess.call(this,pid);
-      if (heldPid===undefined&&pid>=2) {
-        heldPid=pid;
-        return gate.promise.then(()=>pending);
+    let heldExit;
+    let held=false;
+    // The runtime's own kernel, run in this realm, holds its first process exit's reply.
+    class HeldExit extends kernelWorkerClass() {
+      postMessage(message){
+        if (heldExit===undefined&&message.type===KernelRequestType.EXIT_PROCESS&&message.context>=2) heldExit=message.id;
+        super.postMessage(message);
       }
-      return pending;
-    };
-    const {SharedFilesystem}=await import(${url("../browser/shared-fs.ts")});
+      deliver(data){
+        if (held||heldExit===undefined||data?.id!==heldExit) return super.deliver(data);
+        held=true;
+        void gate.promise.then(()=>super.deliver(data));
+      }
+    }
     const reservations=globalThis[Symbol.for("waffle.shared-memory.ledger")].openRuntime(platform);
-    const fs=new SharedFilesystem({storage:"memory"},undefined,reservations);
+    const fs=new SharedFilesystem({storage:"memory",worker:runtimeKernelWorker(()=>new HeldExit())},undefined,reservations);
     await fs.ready();
     const lanes=()=>reservations.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
     const before=lanes();
@@ -938,6 +952,7 @@ test("a filesystem lane collected before its kernel exit resolves still returns 
     }
     assert.equal(lanes(),before+1);
     assert.ok(await collectGarbage(()=>ref.deref()===undefined),"unreferenced lane was collected before kernel exit");
+    assert.equal(held,true);
     gate.resolve();
     await fs.drain();
     assert.equal(lanes(),before);
