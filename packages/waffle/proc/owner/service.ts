@@ -5,6 +5,7 @@ import {
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js"
 import type { CallerContext } from "../../vfs/types.js"
+import { imageUsage } from "./cpu.js"
 import { controlLoad, controlStore } from "../control.js"
 import {
   directoryState,
@@ -760,6 +761,10 @@ export class ProcessOwnerService {
         }
         // The page's request is unchecked: only the literal `true` asks to retire the row.
         const retire: unknown = message.retire
+        // A final report can outrun the doorbell. Read it before making the row collectible.
+        for (const image of this.images.values()) {
+          if (image.root === root && image.handle.pid === message.pid) image.lane.sampleUsage?.()
+        }
         const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true)
         this.postPageMessage({
           type: OwnerPageType.PROCESS_CONFIRMED,
@@ -837,6 +842,7 @@ export class ProcessOwnerService {
     }
     // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
     // has its permit decided in this turn, after the member joined any job stop in progress.
+    if (row && message.parkLane) lane.sampleUsage = imageUsage(image.handle, message.parkLane)
     if (message.parkLane)
       root.threads?.registerMain({
         key: message.key,
@@ -884,6 +890,7 @@ export class ProcessOwnerService {
       park,
       retired: false,
     }
+    lane.sampleUsage = imageUsage(main.handle, message.parkLane)
     addImagePark(main.root, main.handle.pid, park)
     this.images.set(message.key, image)
     this.received.set(message.key, 0)
@@ -1170,6 +1177,8 @@ export class ProcessOwnerService {
     const image = this.images.get(key)
     if (image?.retired) return
     if (image) {
+      image.lane.sampleUsage?.()
+      image.lane.sampleUsage = undefined
       image.retired = true
       image.root.threads?.retire(key)
       clearImagePark(image, true)

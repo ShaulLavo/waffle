@@ -5,11 +5,14 @@
  */
 import {
   OUTCOME_TAG_MASK,
+  SLOT_USER_TICKS,
   ProcessKindWord,
   ProcessRow,
   PROCESS_CONTEXT,
   PROCESS_MEMORY_PAGES,
   PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
   PROCESS_ID,
   PROCESS_KIND,
   PROCESS_PARENT,
@@ -42,6 +45,8 @@ export interface ProcRow {
   readonly state: ProcState
   /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
+  readonly userTicks: number
+  readonly childTicks: number
   readonly memoryPages: number
   readonly ttySlot: number | undefined
   /** Every word the capture read, compared whole by `procRowCurrent`. */
@@ -58,6 +63,8 @@ const CAPTURED_WORDS = [
   PROCESS_CONTEXT,
   PROCESS_MEMORY_PAGES,
   PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
 ] as const
 
 function rowWords(table: SlotTable, slot: number): bigint[] {
@@ -95,7 +102,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     if (value === undefined) return undefined
     fields.push(value)
   }
-  const [ppid, group, session, run, key, pages, terminal] = fields
+  const [ppid, group, session, run, key, pages, terminal, user, children] = fields
   return {
     slot,
     pid,
@@ -104,6 +111,8 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     sid: session!,
     state: stateOf(outcome, run!),
     context: key!,
+    userTicks: user! >>> 0,
+    childTicks: children! >>> 0,
     memoryPages: pages!,
     ttySlot: terminal ? terminal - 1 : undefined,
     words,
@@ -139,4 +148,14 @@ export function captureProcRow(directory: SharedArrayBuffer, pid: number): ProcR
 export function procRowCurrent(directory: SharedArrayBuffer, row: ProcRow): boolean {
   const now = rowWords(slotTable(directory, false), row.slot)
   return now.every((word, index) => word === row.words[index])
+}
+
+/** Include every slot ever used. Reaping a process leaves its contribution on the machine. */
+export function addSlotTicks(directory: SharedArrayBuffer, totals: number[], cpus?: number): void {
+  const table = slotTable(directory, false)
+  for (let slot = 0; slot < table.used; slot++) {
+    const ticks = atomicsLoad(table.words, table.base + slot * table.stride + SLOT_USER_TICKS)
+    const cpu = cpus === undefined ? slot : slot % cpus
+    totals[cpu] = (totals[cpu] ?? 0) + Number(ticks)
+  }
 }

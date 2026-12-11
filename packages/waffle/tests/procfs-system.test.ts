@@ -55,6 +55,8 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
     cmdline: new Uint8Array(0),
     started: 0,
     memoryPages: 0,
+    userTicks: 0,
+    childTicks: 0,
     terminal: undefined,
     fds: [],
   }
@@ -64,7 +66,7 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
  * `/proc` over three processes, one running, one sleeping and one a zombie, on `SYSTEM`. The
  * kernel's last pid is 0: it has staged no context, so the listed pids alone name the last one.
  */
-async function machine() {
+async function machine(ticks = Array<number>(CPUS).fill(0)) {
   const engine = new VfsEngine()
   await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
   const processes = [process(1, "R"), process(5, "S"), process(9, "Z")]
@@ -74,6 +76,8 @@ async function machine() {
       selfPid: () => 1,
       getProcess: (pid) => processes.find((proc) => proc.pid === pid),
       lastPid: () => 0,
+      cpuTicks: () => ticks,
+      loadAverages: () => "0.00 0.00 0.00",
     },
     { system: SYSTEM },
   )
@@ -153,6 +157,20 @@ test("uptime, loadavg, stat and cpuinfo have Linux's layouts, from the kernel cl
   const cpuinfo = await m.text("/proc/cpuinfo")
   expect(cpuinfo.startsWith(linux.cpuinfo)).toBe(true)
   expect(cpuinfo).toBe("processor\t: 0\n\nprocessor\t: 1\n\n")
+})
+
+test("uptime and stat subtract active ticks without retracting idle on a delayed report", async () => {
+  const ticks = [37, 18]
+  const m = await machine(ticks)
+  expect(await m.text("/proc/uptime")).toBe("12.34 24.14\n")
+  expect((await m.text("/proc/stat")).split("\n").slice(0, 3)).toEqual([
+    "cpu  55 0 0 2413 0 0 0 0 0 0",
+    "cpu0 37 0 0 1197 0 0 0 0 0 0",
+    "cpu1 18 0 0 1216 0 0 0 0 0 0",
+  ])
+  ticks[0] = 4000
+  expect(await m.text("/proc/stat")).toStartWith("cpu  4018 0 0 2413 ")
+  expect(await m.text("/proc/uptime")).toBe("12.34 24.14\n")
 })
 
 test("a listed pid stays the last pid after its row is reaped, before the kernel stages its context", async () => {

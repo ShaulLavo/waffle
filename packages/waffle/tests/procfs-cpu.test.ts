@@ -1,0 +1,160 @@
+import { afterEach, expect, test } from "bun:test"
+import { startWorkerClock } from "../browser/worker/job-stop.js"
+import { controlStore, OWNER_DOORBELL_BYTES } from "../core/control/cells.js"
+import { PARK_LANE_BYTES, parkLaneUserTicks } from "../core/control/park-lane.js"
+import { waitIdDirectory } from "../proc/abi/waitid.js"
+import { confirmDirectoryProcess, confirmDirectoryProcessWithPolicy, directoryState, reserveDirectoryProcess, returnDirectoryProcess } from "../proc/directory.js"
+import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
+import { atomicsWait } from "../proc/intrinsics/core.js"
+import { imageUsage } from "../proc/owner/cpu.js"
+import { serveExecCommit } from "../proc/owner/signals.js"
+import { WaitIdOptions, WaitIdType } from "../proc/types.js"
+import { ProcLoad } from "../vfs/kernel/proc-load.js"
+import { ProcfsSource } from "../vfs/kernel/procfs-source.js"
+import { procRows } from "./fixtures/proc-rows.js"
+import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.js"
+import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
+
+const cleanup: (() => unknown)[] = []
+afterEach(async () => {
+  for (const step of cleanup.splice(0).toReversed()) await step()
+})
+
+function image(handle: Parameters<typeof imageUsage>[0]) {
+  const lane = new SharedArrayBuffer(PARK_LANE_BYTES)
+  const read = imageUsage(handle, lane)
+  return (ticks: number) => {
+    Atomics.store(parkLaneUserTicks(lane), 0, ticks)
+    read()
+  }
+}
+
+test("a worker carries fractions across waits and excludes parked wall time", () => {
+  const lane = new SharedArrayBuffer(PARK_LANE_BYTES)
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
+  const times = [0, 17, 5017, 5024]
+  const finish = startWorkerClock(lane, doorbell, undefined, () => times.shift()!)
+  try {
+    const wait = new Int32Array(new SharedArrayBuffer(4))
+    expect(atomicsWait(wait, 0, 0, 0)).toBe("timed-out")
+    expect(Atomics.load(parkLaneUserTicks(lane), 0)).toBe(1)
+  } finally {
+    finish()
+  }
+  expect(Atomics.load(parkLaneUserTicks(lane), 0)).toBe(2)
+})
+
+test("one process retains each thread's final sample through exec without double counting", () => {
+  const env = makeS2a2OwnerEnv()
+  const { root } = env
+  const capture = () => captureProcRow(root.directory, root.pid)!
+  const main = image(root)
+  const thread = image(root)
+  const before = capture()
+  main(5)
+  thread(7)
+  thread(7)
+  expect(procRowCurrent(root.directory, before)).toBe(false)
+  expect(capture().userTicks).toBe(12)
+  controlStore(directoryState(root).imageAdmission, 0, -1)
+  expect(serveExecCommit(env.image.root, root.slot, root.pid, 1, 2).ok).toBe(true)
+  expect(capture().userTicks).toBe(12)
+  const next = image(root)
+  next(3)
+  expect(capture().userTicks).toBe(15)
+})
+
+test("only the winning consuming wait joins a zombie and its reaped descendants", () => {
+  const rows = procRows(1, 1)
+  const child = rows.add(2, 2)
+  const join = (flags: number) =>
+    waitIdDirectory(rows.directory, 1, WaitIdType.P_PID, 2, flags, () => 1, () => {})
+  const parent = () => captureProcRow(rows.directory, 1)!
+  image(child)(31)
+  controlStore(directoryState(child).childTicks, 0, 17)
+  rows.exit(child)
+  confirmDirectoryProcess(child)
+  const before = parent()
+  expect(join(WaitIdOptions.WEXITED | WaitIdOptions.WNOWAIT)?.pid).toBe(2)
+  expect(parent().childTicks).toBe(0)
+  expect(join(WaitIdOptions.WEXITED)?.pid).toBe(2)
+  expect(procRowCurrent(rows.directory, before)).toBe(false)
+  expect(parent().childTicks).toBe(48)
+  expect(() => join(WaitIdOptions.WEXITED)).toThrow()
+  expect(parent().childTicks).toBe(48)
+})
+
+test("automatic reaping and orphan cleanup do not credit another process", () => {
+  const rows = procRows(1, 1)
+  const ignored = rows.add(2, 2)
+  image(ignored)(13)
+  rows.exit(ignored)
+  expect(confirmDirectoryProcessWithPolicy(ignored, { autoReap: true }).autoReaped).toBe(true)
+  const parent = rows.add(3, 3)
+  const state = directoryState(parent)
+  const orphan = reserveDirectoryProcess(parent, 4, 3, state.job, 1, state.jobSlot)
+  image(orphan)(19)
+  rows.exit(parent)
+  rows.reap(parent)
+  rows.exit(orphan)
+  confirmDirectoryProcess(orphan)
+  expect(captureProcRow(rows.directory, 1)?.childTicks).toBe(0)
+})
+
+test("machine ticks survive reap, slot reuse and root removal while late samples are ignored", async () => {
+  const { table } = await procfsKernelHost(cleanup)
+  const source = new ProcfsSource(table)
+  cleanup.push(() => source.clear())
+  const rows = procRows(1, 1, 2)
+  await source.setDirectory(1, rows.directory)
+  const child = rows.add(2, 2)
+  const report = image(child)
+  image(rows.root)(7)
+  report(11)
+  expect(source.cpuTicks(2)).toEqual([7, 11])
+  rows.exit(child)
+  rows.reap(child)
+  returnDirectoryProcess(child)
+  expect(source.cpuTicks(2)).toEqual([7, 11])
+  const next = rows.add(3, 3)
+  expect(next.slot).toBe(child.slot)
+  report(60)
+  image(next)(3)
+  expect(captureProcRow(rows.directory, 3)?.userTicks).toBe(3)
+  expect(source.cpuTicks(2)).toEqual([7, 14])
+  await source.setDirectory(1, null)
+  expect(source.cpuTicks(1)).toEqual([21])
+})
+
+test("stat uses the same 100 Hz ticks for a task and its machine", async () => {
+  const { call, table } = await procfsKernelHost(cleanup)
+  table.createProcess({ context: 1, task: { taskPid: 1 } })
+  const rows = await mapProcRows(call, 1)
+  const text = kernelText(call)
+  image(rows.root)(37)
+  controlStore(directoryState(rows.root).childTicks, 0, 18)
+  const line = await text("/proc/1/stat")
+  const rest = line.slice(line.lastIndexOf(")") + 2).split(" ")
+  expect(rest.slice(11, 15)).toEqual(["37", "0", "18", "0"])
+  const machine = (await text("/proc/stat")).split("\n")
+  expect(machine[0]).toStartWith("cpu  37 0 0 ")
+  expect(machine[1]).toStartWith("cpu0 37 0 0 ")
+})
+
+test("load samples runnable rows once per kernel period and decays while idle", () => {
+  let now = 0
+  let running = 4
+  const load = new ProcLoad({ bootEpochMs: 0, sinceBoot: () => now }, () => running)
+  load.start()
+  cleanup.push(() => load.stop())
+  now = 4999
+  expect(load.read()).toBe("0.00 0.00 0.00")
+  now = 5000
+  expect(load.read()).toBe("0.32 0.07 0.02")
+  running = 0
+  expect(load.read()).toBe("0.32 0.07 0.02")
+  now = 10000
+  expect(load.read()).toBe("0.29 0.06 0.02")
+  now = 3600_000
+  expect(load.read()).toBe("0.00 0.00 0.00")
+})

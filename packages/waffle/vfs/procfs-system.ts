@@ -1,5 +1,5 @@
 import { bytesEqual } from "./bytes.js"
-import { clockTicks, MS_PER_SECOND } from "./procfs-files.js"
+import { clockTicks, MS_PER_SECOND, CLOCK_TICKS_PER_SECOND } from "../core/clock-ticks.js"
 import type { KernelClock } from "./kernel/kernel-clock.js"
 import type { InodeId } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
@@ -35,7 +35,7 @@ export interface ProcfsTally {
 }
 
 const BYTES_PER_KB = 1024
-const MS_PER_CENTISECOND = 10
+const MS_PER_CENTISECOND = MS_PER_SECOND / CLOCK_TICKS_PER_SECOND
 const CENTISECONDS_PER_SECOND = 100
 /** Linux's `NR_SOFTIRQS`: `/proc/stat`'s `softirq` line counts each kind after the total. */
 const SOFTIRQ_KINDS = 10
@@ -44,8 +44,6 @@ const CPU_COLUMNS_AFTER_IDLE = 6
 /** `meminfo`'s label column, colon included, as Linux's `show_val_kb` pads it. */
 const MEMINFO_LABEL_WIDTH = 16
 const MEMINFO_VALUE_WIDTH = 8
-/** Load averages without a scheduler to sample: an idle machine's. */
-const NO_LOAD = "0.00 0.00 0.00"
 
 /** `/proc` itself: its own inode and `/proc/self`'s. Inodes that name no process have pid 0. */
 export const INO_ROOT = 1n
@@ -60,7 +58,15 @@ const INO_UPTIME = 9n
 const INO_OSRELEASE = 10n
 const INO_PID_MAX = 11n
 
-type SystemRender = (system: ProcfsSystem, tally: () => ProcfsTally) => string
+/** Each system file reads only the counters it needs. */
+export interface ProcfsCounters {
+  tasks(): ProcfsTally
+  loadAverages(): string
+  cpuTicks(): readonly number[]
+  readonly idleMs: number[]
+}
+
+type SystemRender = (system: ProcfsSystem, counters: ProcfsCounters) => string
 
 /** One machine-wide entry, by its inode. */
 export interface SystemEntry {
@@ -134,40 +140,50 @@ function centiseconds(ms: number): string {
   return `${Math.floor(total / CENTISECONDS_PER_SECOND)}.${fraction}`
 }
 
-/**
- * `uptime`: seconds since boot, then the idle time summed over every CPU. With no CPU accounting,
- * every CPU has been idle since boot.
- */
-function renderUptime(system: ProcfsSystem): string {
+/** Delayed activity reports consume future idle capacity. Never retract reported idle time. */
+function cpuUsage(counters: ProcfsCounters, up: number): readonly number[] {
+  const ticks = counters.cpuTicks()
+  for (let cpu = 0; cpu < ticks.length; cpu++) {
+    const remaining = up - ticks[cpu]! * MS_PER_CENTISECOND
+    counters.idleMs[cpu] = Math.max(counters.idleMs[cpu] ?? 0, remaining)
+  }
+  return ticks
+}
+
+function renderUptime(system: ProcfsSystem, counters: ProcfsCounters): string {
   const up = system.clock.sinceBoot()
-  return `${centiseconds(up)} ${centiseconds(up * system.cpus)}\n`
+  cpuUsage(counters, up)
+  const idle = counters.idleMs.reduce((sum, ms) => sum + ms, 0)
+  return `${centiseconds(up)} ${centiseconds(idle)}\n`
 }
 
-/** `loadavg`: the three averages, running over listed tasks, and the last pid. */
-function renderLoadavg(_system: ProcfsSystem, tally: () => ProcfsTally): string {
-  const { running, processes, lastPid } = tally()
-  return `${NO_LOAD} ${running}/${processes} ${lastPid}\n`
+function renderLoadavg(_system: ProcfsSystem, counters: ProcfsCounters): string {
+  const { running, processes, lastPid } = counters.tasks()
+  return `${counters.loadAverages()} ${running}/${processes} ${lastPid}\n`
 }
 
-/** One `cpu` line: only idle ticks have a source. */
-function cpuLine(label: string, idleTicks: number): string {
+function cpuLine(label: string, user: number, idle: number): string {
   const after = Array<number>(CPU_COLUMNS_AFTER_IDLE).fill(0).join(" ")
-  return `${label} 0 0 0 ${idleTicks} ${after}\n`
+  return `${label} ${user} 0 0 ${idle} ${after}\n`
 }
 
-/**
- * `stat`: the CPU lines, then the counters. Interrupts, context switches and blocked tasks
- * have no source and print 0.
- */
-function renderSystemStat(system: ProcfsSystem, tally: () => ProcfsTally): string {
-  const idle = clockTicks(system.clock.sinceBoot())
-  const { running, lastPid } = tally()
-  const perCpu = Array.from({ length: system.cpus }, (_, cpu) => cpuLine(`cpu${cpu}`, idle))
+/** Machine CPU totals sum the same tick counts that each virtual CPU prints. */
+function renderSystemStat(system: ProcfsSystem, counters: ProcfsCounters): string {
+  const up = system.clock.sinceBoot()
+  const { running, lastPid } = counters.tasks()
+  let user = 0
+  let idle = 0
+  const perCpu = cpuUsage(counters, up).map((ticks, cpu) => {
+    const available = clockTicks(counters.idleMs[cpu]!)
+    user += ticks
+    idle += available
+    return cpuLine(`cpu${cpu}`, ticks, available)
+  })
   const softirq = Array<number>(SOFTIRQ_KINDS + 1)
     .fill(0)
     .join(" ")
   return (
-    cpuLine("cpu ", idle * system.cpus) +
+    cpuLine("cpu ", user, idle) +
     perCpu.join("") +
     "intr 0\n" +
     "ctxt 0\n" +

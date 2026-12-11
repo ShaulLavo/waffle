@@ -1,3 +1,5 @@
+import { ProcLoad } from "./proc-load.js"
+import { workerClock, type KernelClock } from "./kernel-clock.js"
 import type { TtyTableView } from "../../proc/tty/table.js"
 import type { ProcfsHooks } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
@@ -37,6 +39,9 @@ interface RowView {
  * Each root's process directory is mapped here read-only while the root lives.
  */
 export class ProcfsSource implements ProcfsHooks {
+  /** Final CPU counts by slot. Each retired root folds into the same bounded array. */
+  private readonly retiredTicks: number[] = []
+  private readonly load: ProcLoad
   private readonly directories = new Map<number, SharedArrayBuffer>()
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined
@@ -50,25 +55,58 @@ export class ProcfsSource implements ProcfsHooks {
     private readonly contexts: FsContextTable,
     private readonly left = new Map<number, ProcIdentity>(),
     private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
+    clock: KernelClock = workerClock,
   ) {
+    this.load = new ProcLoad(clock, () => this.countRunning())
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
 
   /** Map `root`'s process directory, or drop it with `null`. */
   async setDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    const previous = this.directories.get(root)
+    if (previous && previous !== directory) this.rows?.addSlotTicks(previous, this.retiredTicks)
     if (!directory) {
       this.directories.delete(root)
+      if (!this.directories.size) this.load.stop()
       return
     }
     // Mapped before the first load yields, so a drop that arrives meanwhile is never undone.
     this.directories.set(root, directory)
     this.rows ??= await import("../../proc/directory/procfs-rows.js")
+    if (this.directories.size) this.load.start()
   }
 
   /** Drop every mapping, as the kernel Worker stops. */
   clear(): void {
+    this.load.stop()
+    this.retiredTicks.length = 0
     this.directories.clear()
     this.left.clear()
+  }
+
+  cpuTicks(cpus: number): number[] {
+    const ticks = Array<number>(cpus).fill(0)
+    for (const [slot, count] of this.retiredTicks.entries()) {
+      const cpu = slot % cpus
+      ticks[cpu] = ticks[cpu]! + count
+    }
+    for (const directory of this.directories.values()) this.rows?.addSlotTicks(directory, ticks, cpus)
+    return ticks
+  }
+
+  loadAverages(): string {
+    return this.load.read()
+  }
+
+  private countRunning(): number {
+    if (!this.rows) return 0
+    let running = 0
+    for (const directory of this.directories.values()) {
+      for (const row of this.rows.captureProcRows(directory)) {
+        if (row.state === this.rows.ProcState.RUNNING) running++
+      }
+    }
+    return running
   }
 
   listPids(): readonly number[] {
@@ -129,6 +167,8 @@ export class ProcfsSource implements ProcfsHooks {
       pgid: row.pgid,
       sid: row.sid,
       state: row.state,
+      userTicks: row.userTicks,
+      childTicks: row.childTicks,
       memoryPages: zombie ? 0 : row.memoryPages,
       terminal: zombie ? undefined : this.terminal(row, view),
       zombie,

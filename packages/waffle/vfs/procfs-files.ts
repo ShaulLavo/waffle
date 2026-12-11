@@ -1,3 +1,4 @@
+import { clockTicks } from "../core/clock-ticks.js"
 import { ptsDeviceNumber } from "../core/filesystem.js"
 import { PAGE_BYTES } from "../memory/wasm-pages.js"
 import { concatBytes } from "./bytes.js"
@@ -26,6 +27,8 @@ export interface ProcfsProcessSnapshot {
   readonly started: number
   /** Linear memory in Wasm pages. Zero for a zombie or an image with no sample. */
   readonly memoryPages: number
+  readonly userTicks: number
+  readonly childTicks: number
   readonly terminal: { readonly slot: number; readonly foreground: number } | undefined
   /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
   readonly exePath?: Uint8Array
@@ -39,9 +42,6 @@ const BYTE_BACKSLASH = 0x5c
 const BYTE_LETTER_N = 0x6e
 const NEWLINE = Uint8Array.of(BYTE_NEWLINE)
 
-/** Linux's `USER_HZ`: `stat` counts times in hundredths of a second. */
-const CLOCK_TICKS_PER_SECOND = 100
-export const MS_PER_SECOND = 1000
 /** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
 const NORMAL_PRIORITY = 20
 const NORMAL_NICE = 0
@@ -60,7 +60,7 @@ const EXIT_SIGNAL_SIGCHLD = 17
 /** Without CPU accounting, a task runs on the first CPU. */
 const FIRST_CPU = 0
 /**
- * `stat` fields a Waffle process has no source for: page faults, CPU times, code and stack
+ * `stat` fields a Waffle process has no source for: page faults, system CPU times, code and stack
  * addresses, signal masks, swap and scheduling counters. Linux prints 0 for those it hides.
  */
 const UNKNOWN = 0
@@ -106,8 +106,10 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
     proc.terminal ? Number(ptsDeviceNumber(proc.terminal.slot)) : NO_TTY,
     proc.terminal?.foreground ?? NO_TTY_PROCESS_GROUP,
   ].concat(
-    // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
-    Array<number>(9).fill(UNKNOWN),
+    // flags, minflt, cminflt, majflt, cmajflt
+    Array<number>(5).fill(UNKNOWN),
+    // utime, stime, cutime, cstime. Active wall time has no user/kernel split.
+    [proc.userTicks, UNKNOWN, proc.childTicks, UNKNOWN],
     [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, clockTicks(proc.started)],
     // vsize in bytes, rss in the pages sysconf(_SC_PAGESIZE) reports.
     [proc.memoryPages * PAGE_BYTES, proc.memoryPages],
@@ -142,11 +144,6 @@ export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
 /** Whether `proc` is runnable: Linux's `R`, which `loadavg` and `stat` count as running. */
 export function isRunning(proc: ProcfsProcessSnapshot): boolean {
   return proc.state === RUNNING
-}
-
-/** Kernel-clock milliseconds in the clock ticks (`USER_HZ`) `/proc` counts times in. */
-export function clockTicks(ms: number): number {
-  return Math.floor((ms * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
 }
 
 /**

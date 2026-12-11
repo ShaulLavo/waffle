@@ -251,6 +251,7 @@ export class OwnerDoorbell {
   }
 
   private scanOne(key: number, lane: OwnerLaneView): boolean {
+    lane.sampleUsage?.()
     const request = lane.claim()
     if (!request) return false
     this.serve(key, request)

@@ -42,6 +42,7 @@ import {
   systemEntry,
   type ProcfsSystem,
   type ProcfsTally,
+  type ProcfsCounters,
   type SystemEntry,
 } from "./procfs-system.js"
 
@@ -57,6 +58,8 @@ const NAME_STATM = utf8Encoder.encode("statm")
 const NAME_STATUS = utf8Encoder.encode("status")
 
 export interface ProcfsHooks {
+  cpuTicks(cpus: number): number[]
+  loadAverages(): string
   listPids(): readonly number[]
   /** The pid `/proc/self` names for `caller`'s context, or none when it runs for no process. */
   selfPid(caller: CallerContext): number | undefined
@@ -451,7 +454,14 @@ export class ProcfsDriver implements FilesystemDriver {
 
   private renderSystemFile(entry: SystemEntry): Uint8Array {
     if (!entry.render) throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
-    return utf8Encoder.encode(entry.render(this.system, () => this.tally()))
+    return utf8Encoder.encode(entry.render(this.system, this.counters))
+  }
+
+  private readonly counters: ProcfsCounters = {
+    tasks: () => this.tally(),
+    cpuTicks: () => this.hooks.cpuTicks(this.system.cpus),
+    loadAverages: () => this.hooks.loadAverages(),
+    idleMs: [],
   }
 
   /** The listed processes as the machine-wide files count them; read only by those that need it. */

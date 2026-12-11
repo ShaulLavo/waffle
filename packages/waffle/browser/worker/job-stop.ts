@@ -1,3 +1,6 @@
+import { parkLaneUserTicks } from "../../core/control/park-lane.js"
+import { clockTicks, MAX_USER_TICKS } from "../../core/clock-ticks.js"
+import { observeWorkerParks } from "../../proc/intrinsics/core.js"
 import { WASM_MEMORY_NAME, WasmJsKind } from "../../memory/wasm-format.js"
 import type { GroupMember, GroupMemberHooks } from "../../group/member.js"
 import {
@@ -10,6 +13,7 @@ import {
 } from "../../proc/control.js"
 import {
   atomicsAdd,
+  atomicsStore,
   atomicsLoad,
   atomicsNotify,
   atomicsWait,
@@ -48,6 +52,35 @@ function ringDoorbell(doorbell: Int32Array | undefined, kickPort: MessagePort | 
   atomicsAdd(doorbell, OWNER_DOORBELL_SEQ, 1)
   atomicsNotify(doorbell, OWNER_DOORBELL_SEQ)
   postCoalescedPortKick(doorbell, OWNER_DOORBELL_KICK_ARMED, kickPort)
+}
+
+const min = Math.min
+
+/** Charge only time between resume and the next park. Keep fractions across short runs. */
+export function startWorkerClock(
+  lane: SharedArrayBuffer,
+  doorbellBuffer: SharedArrayBuffer,
+  kickPort: MessagePort | undefined,
+  now: () => number,
+): () => void {
+  const ticks = parkLaneUserTicks(lane)
+  const doorbell = new Int32ArrayConstructor(doorbellBuffer)
+  let entered = now()
+  let elapsed = 0
+  let published = 0
+  const park = () => {
+    elapsed += now() - entered
+    const next = min(MAX_USER_TICKS, clockTicks(elapsed))
+    if (next <= published) return
+    published = next
+    atomicsStore(ticks, 0, next)
+    ringDoorbell(doorbell, kickPort)
+  }
+  observeWorkerParks({ park, resume: () => { entered = now() } })
+  return () => {
+    observeWorkerParks(undefined)
+    park()
+  }
 }
 
 function ackStopToken(
