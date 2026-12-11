@@ -34,6 +34,11 @@ interface OwnedRoot {
   readonly owner: OwnerHarness
   /** Spawn through the owner as `parentPid` and wait until the page admitted the child. */
   spawn(spec: SpawnRequest, parentPid?: number): Promise<number>
+  /**
+   * Spawn through the owner as `parentPid` and return once the owner committed the child. With
+   * `owner.hold()` the page admits it only at `owner.deliver()`.
+   */
+  publish(spec: SpawnRequest, parentPid?: number): Promise<number>
   transport(pid: number): WorkerProcessTransport
 }
 
@@ -41,6 +46,7 @@ export interface OwnedSupervisor extends OwnedRoot {
   readonly supervisor: ProcessSupervisor
   /** Another directory root in the same table, with its own process owner. */
   addRoot(): OwnedRoot
+  /** Idempotent, so a test's cleanup list can hold it beside an explicit call. */
   dispose(): void
 }
 
@@ -53,6 +59,7 @@ export function ownedSupervisor(
   const supervisor = new ProcessSupervisor({ ...options, table: new ProcessTable(identities) })
   const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec: unusedCodec })
   const disposers: (() => void)[] = []
+  let disposed = false
   function addRoot(): OwnedRoot {
     const rootTransport = createWorkerProcessTransport({ identity: identities.buffer, capacity })
     const rootState = workerProcessState(rootTransport)
@@ -92,6 +99,8 @@ export function ownedSupervisor(
       root: rootTransport.pid,
       owner,
       transport,
+      publish: (spec, parentPid = rootTransport.pid) =>
+        publishHostSpawn(client(parentPid), parentPid, spec),
       async spawn(spec, parentPid = rootTransport.pid) {
         const pid = await publishHostSpawn(client(parentPid), parentPid, spec)
         await owner.admitted(pid)
@@ -104,6 +113,8 @@ export function ownedSupervisor(
     supervisor,
     addRoot,
     dispose() {
+      if (disposed) return
+      disposed = true
       for (const dispose of disposers.splice(0)) dispose()
       broker.dispose()
       supervisor.dispose()
