@@ -617,10 +617,13 @@ fn dense_work(statements: u32) -> Vec<u8> {
 /// A body of plain statements with one cluster of loops in the middle: every piece that holds
 /// the cluster carries all of its checkpoints, however small the piece. Sizing converges, with
 /// nothing over its limit and no breach, for clusters that grow by a third of the limit, about
-/// two thirds of it, and one mixed with statements.
+/// two thirds of it, one mixed with statements, and one whose growth alone is over the limit.
+/// A miss caps the function's pieces at the limit less the growth; a piece that then misses with
+/// more growth than the limit gets the cap of the densest code, which every piece meets, so a
+/// third pass is the most these need.
 #[test]
 fn clustered_checkpoints_converge() {
-    for (loops, percent) in [(1_500, 100), (2_700, 100), (3_500, 60)] {
+    for (loops, percent) in [(1_500, 100), (2_700, 100), (3_500, 60), (6_000, 100)] {
         let input = clustered_work(loops, percent);
         let processed = process(&input, &ProcessOptions::default()).unwrap();
         let passes = processed.sizing_passes;
@@ -629,7 +632,7 @@ fn clustered_checkpoints_converge() {
             "{loops} at {percent}%, {passes} passes"
         );
         assert_eq!(processed.cutoff_breaches, 0, "{loops} at {percent}%");
-        assert!(passes <= 2, "{loops} at {percent}%: {passes} passes");
+        assert!(passes <= 3, "{loops} at {percent}%: {passes} passes");
         assert!(
             processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
             "{loops} at {percent}%: largest body {} bytes",

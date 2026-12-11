@@ -173,6 +173,8 @@ pub struct InterruptStats {
     pub functions: u32,
     /// Loop headers, each with a countdown checkpoint.
     pub loops: u32,
+    /// Bytes of one checkpoint.
+    pub checkpoint_bytes: u32,
     /// `memory.atomic.wait` instructions routed to the supervised wrappers.
     pub waits: u32,
     /// Branch hints carried to the output.

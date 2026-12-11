@@ -281,9 +281,9 @@ pub enum Fit {
     /// The limit drops by the whole room: a compact normal body carries all of its function's
     /// checkpoints.
     Whole,
-    /// The limit scales by the input body's share of the grown body and drops by growth one
-    /// place holds: a split copy, an outlined run or any other piece carries about its share of
-    /// the function's checkpoints, and all of any cluster of them it holds.
+    /// The limit scales by the input body's share of the grown body, and is capped once a piece
+    /// holding a cluster of checkpoints misses: a split copy, an outlined run or any other piece
+    /// carries about its share of the function's checkpoints, and all of any cluster it holds.
     Share,
 }
 
@@ -997,8 +997,8 @@ struct Limits<'g> {
 pub(crate) struct Growth {
     /// Growth spread over the input body like its code.
     pub spread: u32,
-    /// Growth one place in the input body holds.
-    pub fixed: u32,
+    /// The most bytes that grow a split or outline piece may hold.
+    pub cap: Option<u32>,
 }
 
 impl Limits<'_> {
@@ -1006,7 +1006,7 @@ impl Limits<'_> {
     /// checkpoint of its function, so the compact limit drops by the whole spread growth
     /// ([`Fit::Whole`]); it is `None` when the input body is already over it, since a normal
     /// body is never smaller than its input body. A split copy or an outlined run carries about
-    /// its share of the spread growth and any fixed growth whole ([`Fit::Share`],
+    /// its share of the spread growth, and no more than the cap ([`Fit::Share`],
     /// [`emit::Room::fit`]).
     fn of(&self, position: usize, input_bytes: usize) -> emit::Thresholds {
         let growth = self.growth.get(position).copied().unwrap_or_default();
@@ -1020,7 +1020,7 @@ impl Limits<'_> {
             room: emit::Room {
                 input: input_bytes,
                 spread: growth.spread,
-                fixed: growth.fixed,
+                cap: growth.cap,
             },
             compact_up_to,
         }

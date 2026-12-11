@@ -172,7 +172,8 @@ fn sized(bytes: &[u8], options: &ProcessOptions) -> Result<Sized, ProcessError> 
         let instrumented =
             interrupt::instrument(&transformed.bytes, &options.interrupt, &transformed.hints)
                 .map_err(ProcessError::Interrupt)?;
-        let misses = Misses::of(&transformed, &instrumented.bytes, &inputs);
+        let checkpoint = instrumented.stats.checkpoint_bytes;
+        let misses = Misses::of(&transformed, (&instrumented.bytes, checkpoint), &inputs);
         if passes == MAX_SIZING_PASSES || !misses.widen(&mut room) {
             return Ok(Sized {
                 transformed,
@@ -195,8 +196,13 @@ struct Misses {
 }
 
 impl Misses {
-    /// `inputs` holds the input's body sizes in code section order.
-    fn of(transformed: &Transformed, instrumented: &[u8], inputs: &[usize]) -> Misses {
+    /// `inputs` holds the input's body sizes in code section order, and `checkpoint` the bytes
+    /// of each checkpoint in the instrumented module.
+    fn of(
+        transformed: &Transformed,
+        (instrumented, checkpoint): (&[u8], u32),
+        inputs: &[usize],
+    ) -> Misses {
         let before = body_sizes(&transformed.bytes);
         let after = body_sizes(instrumented);
         let mut functions = BTreeSet::new();
@@ -211,10 +217,10 @@ impl Misses {
                 continue;
             }
             let input = inputs[target.position as usize];
-            let needed = room_for(target.fit, (before[body], after[body]), input);
+            let sizes = (before[body], after[body], limit);
+            let needed = room_for(target.fit, sizes, input, checkpoint);
             let most = room.entry(target.position).or_default();
-            most.spread = most.spread.max(needed.spread);
-            most.fixed = most.fixed.max(needed.fixed);
+            *most = tighter(*most, needed);
         }
         Misses {
             functions: functions.len() as u32,
@@ -228,10 +234,7 @@ impl Misses {
         let mut rose = false;
         for (&position, needed) in &self.room {
             let current = &mut room[position as usize];
-            let raised = Growth {
-                spread: current.spread.max(needed.spread),
-                fixed: current.fixed.max(needed.fixed),
-            };
+            let raised = tighter(*current, *needed);
             rose |= raised != *current;
             *current = raised;
         }
@@ -239,29 +242,56 @@ impl Misses {
     }
 }
 
+/// The room that covers both `a` and `b`: the larger spread and the smaller cap.
+fn tighter(a: Growth, b: Growth) -> Growth {
+    let cap = match (a.cap, b.cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Growth {
+        spread: a.spread.max(b.spread),
+        cap,
+    }
+}
+
+/// Bytes of the smallest loop: `loop`, an empty block type and `end`. A run of them is the
+/// densest code instrumentation grows: one checkpoint for each.
+const SMALLEST_LOOP_BYTES: u64 = 3;
+
 /// The room that lowers a function's limit below one of its bodies that instrumentation grew from
-/// `before` to `after` bytes, past the limit.
+/// `before` to `after` bytes, past `limit`.
 ///
 /// For [`Fit::Whole`] that is the growth, spread. For [`Fit::Share`] the growth may be spread
-/// like the code or held in one place, and the body alone can't tell which, so the room covers
-/// both: as spread, the growth the function's `input`-byte body would see at that body's
-/// density, which scales the limit to at most `limit * before / after`; as fixed, the body's
-/// growth itself, which caps the limit at `limit - (after - before)`. Both are under `before`.
-/// On a body whose growth is spread, the cap is within `growth * (after - limit) / after`
-/// bytes of the scaled limit; on one whose growth is a cluster of loops, every smaller piece
-/// still holds the cluster, so only the cap fits it in the next pass.
-fn room_for(fit: Fit, (before, after): (usize, usize), input: usize) -> Growth {
+/// like the code or held in one cluster of loops, and the body alone can't tell which, so the
+/// room covers both. As spread, it is the growth the function's `input`-byte body would see at
+/// that body's density, which scales the limit to at most `limit * before / after`. As a
+/// cluster, it caps the bytes a piece may hold: at `limit - growth`, so a piece holding the
+/// cluster fits with all of it; or, when the cluster's growth alone is over the limit and it
+/// must be cut, at the most bytes of the densest code, loops of `checkpoint` bytes each, that
+/// fit once grown. Every cap is under `before`, and a cap only falls, so each pass that misses
+/// cuts smaller.
+fn room_for(
+    fit: Fit,
+    (before, after, limit): (usize, usize, usize),
+    input: usize,
+    checkpoint: u32,
+) -> Growth {
     let growth = (after - before) as u64;
     let clamp = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
-    match fit {
-        Fit::Whole => Growth {
+    if fit == Fit::Whole {
+        return Growth {
             spread: clamp(growth),
-            fixed: 0,
-        },
-        Fit::Share => Growth {
-            spread: clamp((input as u64 * growth).div_ceil(before as u64)),
-            fixed: clamp(growth),
-        },
+            cap: None,
+        };
+    }
+    let limit = limit as u64;
+    let cap = match limit.checked_sub(growth) {
+        Some(left) if left > 0 => left,
+        _ => limit * SMALLEST_LOOP_BYTES / (SMALLEST_LOOP_BYTES + u64::from(checkpoint)),
+    };
+    Growth {
+        spread: clamp((input as u64 * growth).div_ceil(before as u64)),
+        cap: Some(clamp(cap)),
     }
 }
 
@@ -281,7 +311,7 @@ fn growth(
         .zip(&after)
         .map(|(before, after)| Growth {
             spread: after.saturating_sub(*before) as u32,
-            fixed: 0,
+            cap: None,
         })
         .collect())
 }
@@ -320,7 +350,7 @@ pub fn imports_suspend(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fit, Growth, room_for};
+    use super::{Fit, Growth, room_for, tighter};
 
     /// The room is computed in 64 bits and clamped: a 1 MB function whose 50 KB piece grew by
     /// 5 KB multiplies past 2^32, which a 32-bit `usize` would overflow.
@@ -328,23 +358,37 @@ mod tests {
     fn room_for_a_large_function_does_not_overflow() {
         let (before, after, input) = (50_000, 55_000, 1 << 20);
         assert!((input as u64) * 5_000 > u64::from(u32::MAX));
-        let room = room_for(Fit::Share, (before, after), input);
-        assert_eq!(
-            room,
-            Growth {
-                spread: 104_858,
-                fixed: 5_000
-            }
-        );
-        let huge = room_for(Fit::Share, (1, 1 << 20), 1 << 20);
+        let room = room_for(Fit::Share, (before, after, 54_000), input, 20);
+        let expected = Growth {
+            spread: 104_858,
+            cap: Some(49_000),
+        };
+        assert_eq!(room, expected);
+        let huge = room_for(Fit::Share, (1, 1 << 20, 1 << 19), 1 << 20, 20);
         assert_eq!(huge.spread, u32::MAX);
-        let whole = room_for(Fit::Whole, (before, after), input);
-        assert_eq!(
-            whole,
-            Growth {
-                spread: 5_000,
-                fixed: 0
-            }
+        let whole = room_for(Fit::Whole, (before, after, 54_000), input, 20);
+        let spread = Growth {
+            spread: 5_000,
+            cap: None,
+        };
+        assert_eq!(whole, spread);
+    }
+
+    /// A cluster whose growth is over the limit by itself is cut into pieces of the densest
+    /// code that fit: with 20-byte checkpoints, loops of 3 bytes grow 23 / 3 times over.
+    #[test]
+    fn a_cluster_over_the_limit_is_cut_to_the_densest_code_that_fits() {
+        let room = room_for(Fit::Share, (40_000, 160_000, 96_000), 1 << 20, 20);
+        assert_eq!(room.cap, Some(96_000 * 3 / 23));
+        assert!(
+            tighter(
+                room,
+                Growth {
+                    spread: 0,
+                    cap: Some(10_000)
+                }
+            )
+            .cap == Some(10_000)
         );
     }
 }

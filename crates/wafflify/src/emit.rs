@@ -722,24 +722,22 @@ pub struct Room {
     /// Growth spread over the input body like its code: a piece of the body grows by about its
     /// share of it.
     pub spread: u32,
-    /// Growth one place in the body holds: a piece that holds that place grows by all of it.
-    pub fixed: u32,
+    /// The most bytes that grow a piece may hold, once a piece holding growth in one place
+    /// missed its limit.
+    pub cap: Option<u32>,
 }
 
 impl Room {
     /// The largest body that meets `limit` once grown, of which `overhead` bytes don't grow:
     /// the overhead, plus the rest of the limit scaled by the input body's share of the grown
-    /// body, `rest * input / (input + spread)`, and at most the rest less the fixed growth when
-    /// that leaves any. The scaled part only nears zero as the growth per input byte grows
-    /// without bound, so a body dense with growth is cut into more pieces, never left whole.
+    /// body, `rest * input / (input + spread)`, and at most the cap. The scaled part only nears
+    /// zero as the growth per input byte grows without bound, so a body dense with growth is cut
+    /// into more pieces, never left whole.
     pub fn fit(&self, limit: usize, overhead: usize) -> usize {
         let rest = limit.saturating_sub(overhead);
-        let mut grows = scaled(rest, self.input, self.spread);
-        let fixed = self.fixed as usize;
-        if fixed < rest {
-            grows = grows.min(rest - fixed);
-        }
-        overhead + grows
+        let grows = scaled(rest, self.input, self.spread);
+        let capped = self.cap.map_or(grows, |cap| grows.min(cap as usize));
+        overhead + capped
     }
 }
 
@@ -1896,32 +1894,24 @@ impl Emitter<'_, '_> {
 mod tests {
     use super::{Room, compact_wins};
 
-    /// Only the part of a body that grows is scaled: overhead that holds no loop keeps its
-    /// bytes, and fixed growth caps the rest when it leaves any.
+    /// Only the part of a body that grows is scaled and capped: overhead that holds no loop
+    /// keeps its bytes.
     #[test]
     fn room_scales_only_what_grows() {
         let spread = Room {
             input: 100,
             spread: 100,
-            fixed: 0,
+            cap: None,
         };
         assert_eq!(spread.fit(1_000, 0), 500);
         assert_eq!(spread.fit(1_000, 400), 400 + 300);
         assert_eq!(spread.fit(1_000, 1_200), 1_200);
-        let clustered = Room {
-            fixed: 600,
+        let capped = Room {
+            cap: Some(200),
             ..spread
         };
-        assert_eq!(clustered.fit(1_000, 0), 400);
-        let too_much = Room {
-            fixed: 1_000,
-            ..spread
-        };
-        assert_eq!(
-            too_much.fit(1_000, 0),
-            500,
-            "fixed growth that leaves nothing is ignored"
-        );
+        assert_eq!(capped.fit(1_000, 0), 200);
+        assert_eq!(capped.fit(1_000, 400), 400 + 200);
         assert_eq!(Room::default().fit(1_000, 0), 1_000);
     }
 
