@@ -421,11 +421,12 @@ function providerSignatures(
   )
   void viewport
   void screenshot
+  // These calls only check type errors; their settlements are not part of the test.
   // @ts-expect-error viewport is callback-free
-  host.provider({ kind: "viewport", width: 800, height: 600 }, async () => {})
+  void host.provider({ kind: "viewport", width: 800, height: 600 }, async () => {})
   // @ts-expect-error screenshot requires the original callback
-  host.provider({ kind: "screenshot", file: "original.ts" })
+  void host.provider({ kind: "screenshot", file: "original.ts" })
   // @ts-expect-error lifecycle strings still require their callbacks
-  host.provider("test-frame")
+  void host.provider("test-frame")
 }
 void providerSignatures

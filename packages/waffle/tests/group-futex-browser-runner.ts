@@ -66,7 +66,7 @@ let server: ReturnType<typeof Bun.serve> | undefined
 let browser: Awaited<ReturnType<typeof webkit.launch>> | undefined
 async function cleanup() {
   await browser?.close()
-  server?.stop(true)
+  await server?.stop(true)
 }
 async function runArm(browser: Browser, url: string, width: 4 | 8, arm: string): Promise<void> {
   const page = await browser.newPage()

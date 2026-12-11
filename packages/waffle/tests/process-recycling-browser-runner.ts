@@ -139,7 +139,7 @@ function cleanup(): Promise<void> {
     } finally {
       await stopCapture()
       try {
-        server?.stop(true)
+        await server?.stop(true)
       } catch (error) {
         errors.push(error)
       }

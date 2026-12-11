@@ -448,8 +448,9 @@ for (const activated of [false, true]) {
       group.stopped()
       group.stopped()
       expect(f.observer.read().kind).toBe("selected")
-      helper()
+      const helperStopped = helper()
       expect(f.observer.read()).toEqual({ kind: "terminated" })
+      await helperStopped
       await f.broker.dispose()
       expect(calls).toBe(0)
     } finally {

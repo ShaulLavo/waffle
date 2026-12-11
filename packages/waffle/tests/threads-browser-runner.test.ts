@@ -71,7 +71,7 @@ test("a non-Safari session is rejected and its owned session is deleted", async 
     )
     expect(deleted).toBe(1)
   } finally {
-    driver.stop(true)
+    await driver.stop(true)
     await rm(scratch, { recursive: true, force: true })
   }
 })

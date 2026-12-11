@@ -17,12 +17,32 @@ import { posixToWasiErrno } from "../wasi/errno-map.js"
 import type { HandledRequest } from "./page-replies.js"
 import {
   KernelRequestType,
-  type KernelWorkerRequest,
+  kernelRequestGuard,
+  type KernelRequestOf,
   type PosixBoundSocketPath,
   type PosixSocketKey,
 } from "./protocol.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { OfdResourceKind } from "../kernel/ofd.js"
+
+const SOCKET_SCOPE_REQUESTS = [
+  KernelRequestType.OPEN_DIR_HANDLE,
+  KernelRequestType.CLOSE_DIR_HANDLE,
+  KernelRequestType.OPEN_SOCKET_SCOPE,
+  KernelRequestType.SCOPE_BIND_SOCKET,
+  KernelRequestType.SCOPE_CONNECT_SOCKET,
+  KernelRequestType.SCOPE_UNBIND_SOCKET,
+  KernelRequestType.CLOSE_SOCKET_SCOPE,
+  KernelRequestType.BIND_PROCESS_SOCKET_PATH,
+  KernelRequestType.COMMIT_SOCKET_PATH,
+  KernelRequestType.ROLLBACK_SOCKET_PATH,
+  KernelRequestType.CONNECT_PROCESS_SOCKET_PATH,
+] as const
+
+export type SocketScopeRequest = KernelRequestOf<(typeof SOCKET_SCOPE_REQUESTS)[number]>
+
+/** The directory-handle, socket-scope and POSIX socket-path requests `SocketScopes` answers. */
+export const isSocketScopeRequest = kernelRequestGuard(SOCKET_SCOPE_REQUESTS)
 
 interface RetainedDirEntry {
   /** Bound to the directory inode, so renames never redirect it. */
@@ -457,7 +477,7 @@ export class SocketScopeRegistry {
   }
 
   /** Dispatch socket-scope and POSIX socket-path control RPCs owned by this registry. */
-  async dispatch(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
+  async dispatch(req: SocketScopeRequest): Promise<HandledRequest> {
     switch (req.type) {
       case KernelRequestType.OPEN_DIR_HANDLE: {
         const result = await this.openDirHandle(req.path)
@@ -536,8 +556,6 @@ export class SocketScopeRegistry {
             ),
           },
         }
-      default:
-        return undefined
     }
   }
 }
