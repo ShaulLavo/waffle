@@ -3,6 +3,7 @@ import {
   KernelSocketEndpoint,
   KernelSocketTable,
   NetDomain,
+  type NetDomainValue,
   NetShutdownHow,
   NetType,
 } from "../browser/net/endpoints.js"
@@ -22,7 +23,10 @@ const LOOPBACK = "127.0.0.1"
 const RESET = POLLIN | POLLOUT | POLLERR | POLLHUP
 const enc = new TextEncoder()
 
-function stream(table: KernelSocketTable, domain = NetDomain.INET4): KernelSocketEndpoint {
+function stream(
+  table: KernelSocketTable,
+  domain: NetDomainValue = NetDomain.INET4,
+): KernelSocketEndpoint {
   const endpoint = table.createSocket(domain, NetType.STREAM, 0)
   if (!(endpoint instanceof KernelSocketEndpoint)) throw new Error(`socket: ${endpoint.error}`)
   return endpoint
