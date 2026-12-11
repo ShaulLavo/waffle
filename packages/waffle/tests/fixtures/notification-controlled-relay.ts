@@ -46,8 +46,8 @@ export async function controlledNotificationRelay() {
   const binding = "createNotificationWaiters(import.meta.url)"
   if (source.split(binding).length !== 2) throw new Error("expected one relay wait binding")
   const script = source
-    .replace(/import \{[^}]+\} from "\.\/notification-blocking-wait\.js";\n/, "")
-    .replace(/import \{[^}]+\} from "\.\/notification-layout\.js";\n/, "")
+    .replace(/import \{[^}]+\} from "\.\/notification-blocking-wait\.js"\n/, "")
+    .replace(/import \{[^}]+\} from "\.\/notification-layout\.js"\n/, "")
     .replace(binding, "globalThis.controlledWaiters()")
   runInContext(new Bun.Transpiler({ loader: "ts" }).transformSync(script), context)
   runInContext(

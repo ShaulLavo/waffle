@@ -47,7 +47,7 @@ test("the service uses one checkpoint capture for both original ring views", () 
     new URL("./fixtures/gpu/ownership-service-worker.ts", import.meta.url),
     "utf8",
   )
-  expect(source).toContain("const capture = captureRingSnapshots();")
+  expect(source).toContain("const capture = captureRingSnapshots()")
   expect(source).toContain("owners.map((owner) => ownerSnapshot(owner, capture))")
   expect(source).toContain("attempts.map((attempt) => attemptSnapshot(attempt, capture))")
 })

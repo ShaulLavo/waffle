@@ -613,19 +613,17 @@ test("original GPU imports expose protocol closure to append or to the draining 
     source.indexOf("  const invoke ="),
   )
   expect(source).toContain(
-    "  const errno = (reason: number | undefined) =>\n    reason === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal;",
+    "  const errno = (reason: number | undefined) =>\n    reason === GPU_TERMINAL.resource ? GPU_ERRNO.resource : GPU_ERRNO.terminal",
   )
-  expect(append).toContain(
-    "    if (entry.closed || terminal(entry)) return errno(terminal(entry));",
-  )
-  expect(append).toContain('      if (result === "done") return 0;')
-  expect(append).toContain('      if (result === "terminal") return errno(terminal(entry));')
-  expect(completions).toContain("      const result = drainReplies(entry, destination);")
-  expect(completions).toContain("        return result > 0 ? 0 : result;")
+  expect(append).toContain("    if (entry.closed || terminal(entry)) return errno(terminal(entry))")
+  expect(append).toContain('      if (result === "done") return 0')
+  expect(append).toContain('      if (result === "terminal") return errno(terminal(entry))')
+  expect(completions).toContain("      const result = drainReplies(entry, destination)")
+  expect(completions).toContain("        return result > 0 ? 0 : result")
   // The command ring turns terminal before the closed reply exists; only the reply ring decides.
   expect(completions).not.toContain("terminal(entry)")
   expect(source).toContain(
-    "  return result.kind === RingResultKind.terminal ? terminalErrno(result.reason) : 0;",
+    "  return result.kind === RingResultKind.terminal ? terminalErrno(result.reason) : 0",
   )
 })
 
