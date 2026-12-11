@@ -1,13 +1,10 @@
-import {
-  observationModule,
-  awaitObservationBarrier,
-} from "./fixtures/process-observation-controls.ts"
+import { awaitObservationBarrier } from "./fixtures/process-observation-controls.ts"
 import { expect, test } from "bun:test"
 import { ExecutableRegistry } from "../proc/registry.ts"
 import { ProcessIdentityAllocator } from "../proc/identity.ts"
 import { ProcessTable } from "../proc/table.ts"
 import { BrowserProcessBroker } from "../browser/process-broker.ts"
-import { outcomeWord, readOutcome, serializeOutcome } from "../proc/outcome.ts"
+import { outcomeWord, readOutcome } from "../proc/outcome.ts"
 import { captureProcessObserver } from "../proc/observation.ts"
 import { testReservations } from "./fixtures/shared-memory-platform.ts"
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
