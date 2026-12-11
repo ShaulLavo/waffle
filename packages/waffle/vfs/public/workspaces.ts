@@ -1,3 +1,4 @@
+import { omittedOr } from "../../core/control/omitted.js"
 import type { ArchiveMetadata } from "../archive/format.js"
 import { WorkspaceBusy } from "../diskfs/workspace-lock.js"
 import { Errno, VfsErrnoError } from "../errno.js"
@@ -386,7 +387,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       const info = await deps.catalog.createRecord(
         options.name,
         // Only an omitted bag defaults; `null` is not a JSON object and fails EINVAL.
-        checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
+        checkedWorkspaceMetadata(omittedOr(options.metadata, {})),
       )
       // After the record lands: the sweep's catalog scan would make the draft write wait.
       if (deps.removalBackend) void sweepAfterCreate().catch(() => undefined)

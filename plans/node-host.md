@@ -59,3 +59,18 @@ tree.
     namespace mutation, so the driver's host I/O there holds the mutation chain; the benchmark
     includes `O_CREAT` opens. A refused admission after the open created the entry leaves the
     entry in place, and tests cover what the driver does with it.
+
+## Unmount teardown
+
+`VfsEngine.unmount` takes a mount out of the namespace inside the engine's mutation queue and
+releases its driver after the queue moves on. Two gaps remain:
+
+- **The final commit still runs inside the queue.** `beforeDriverRelease`, which the kernel Worker
+  passes as the IndexedDB or OPFS store's last commit, runs inside the serialized mutation before
+  the mount leaves the namespace. A commit that stalls in the browser's storage stalls every
+  mutation on every filesystem in the engine. Move the commit after the namespace detach, with
+  the mount fenced, or bound it and fail the unmount with the mount left in place.
+- **Remounting a released driver.** The engine accepts a mount of a driver object whose release
+  is pending or finished, and the new mount then serves calls on a driver that is tearing down or
+  gone. No production path does this today. Refuse such a mount, and add a conformance test for
+  a release that is pending and one that has finished.

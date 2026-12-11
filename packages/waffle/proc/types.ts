@@ -158,6 +158,8 @@ export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
   if (value === JobLifetime.INDEPENDENT || value === JobLifetime.CALLER_FATAL) return value
   throw new ProcessError(ProcessErrno.INVAL, "invalid job lifetime")
 }
+/** The cwd a root process starts in when its host omits one. */
+export const ROOT_PROCESS_CWD = "/"
 /** Request metadata is UTF-8, absolute, NUL-free and preserved without normalization. */
 export function checkedProcessCwd(value: unknown): string {
   if (

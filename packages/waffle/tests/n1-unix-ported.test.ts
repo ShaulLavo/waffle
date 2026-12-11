@@ -18,6 +18,7 @@ import {
   EADDRINUSE,
   EAGAIN,
   EBADF,
+  ECONNRESET,
   EINVAL,
   EMFILE,
   ENOENT,
@@ -924,6 +925,125 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       await peerClient.call({ op: "close", fd: cFull.fd })
       await p1.call({ op: "close", fd: srv.fd })
       await p1.call({ op: "closeFds", fds: fillerFds })
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+  test("a send after the peer's reset fails EPIPE through the router and leaves ECONNRESET for the read", async () => {
+    const h = await createNetHarness()
+    try {
+      const worker = await h.spawnWorker()
+      const pair = await worker.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      })
+      expect(pair.errno).toBe(SUCCESS)
+      const [survivor, closing] = pair.fds as [number, number]
+      const sent = await worker.call<{ errno: number }>({
+        op: "send",
+        fd: survivor,
+        data: enc.encode("x"),
+        flags: 0,
+      })
+      expect(sent.errno).toBe(SUCCESS)
+      // Closing with that byte unread resets the survivor, as unix_release_sock does.
+      expect((await worker.call<{ errno: number }>({ op: "close", fd: closing })).errno).toBe(
+        SUCCESS,
+      )
+      // unix_stream_sendmsg never takes the pending error: the send fails EPIPE.
+      const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
+        op: "send",
+        fd: survivor,
+        data: enc.encode("y"),
+        flags: NET_MSG_NOSIGNAL,
+      })
+      expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: 0 })
+      const reset = await worker.call<{ errno: number }>({
+        op: "recv",
+        fd: survivor,
+        len: 8,
+        flags: 0,
+      })
+      expect(reset.errno).toBe(ECONNRESET)
+      const end = await worker.call<{ errno: number; read: number }>({
+        op: "recv",
+        fd: survivor,
+        len: 8,
+        flags: 0,
+      })
+      expect(end).toMatchObject({ errno: SUCCESS, read: 0 })
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+  test("an empty send fails EPIPE and raises SIGPIPE once the peer closed", async () => {
+    const h = await createNetHarness()
+    try {
+      const worker = await h.spawnWorker()
+      const pair = await worker.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      })
+      expect(pair.errno).toBe(SUCCESS)
+      const [survivor, closing] = pair.fds as [number, number]
+      const live = await worker.call<{ errno: number; written: number; sigpipeCount: number }>({
+        op: "send",
+        fd: survivor,
+        data: new Uint8Array(0),
+        flags: 0,
+      })
+      expect(live).toMatchObject({ errno: SUCCESS, written: 0 })
+      expect((await worker.call<{ errno: number }>({ op: "close", fd: closing })).errno).toBe(
+        SUCCESS,
+      )
+      // unix_stream_sendmsg checks SEND_SHUTDOWN before it looks at the size.
+      const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
+        op: "send",
+        fd: survivor,
+        data: new Uint8Array(0),
+        flags: 0,
+      })
+      expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: live.sigpipeCount + 1 })
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
+  test("an empty fd_write on a socket whose sends are shut fails EPIPE and raises SIGPIPE", async () => {
+    const h = await createNetHarness()
+    try {
+      const worker = await h.spawnWorker()
+      const pair = await worker.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      })
+      expect(pair.errno).toBe(SUCCESS)
+      const [writer] = pair.fds as [number, number]
+      const live = await worker.call<{ errno: number; written: number; sigpipeCount: number }>({
+        op: "wasiWrite",
+        fd: writer,
+        data: new Uint8Array(0),
+      })
+      expect(live).toMatchObject({ errno: SUCCESS, written: 0 })
+      const shut = await worker.call<{ errno: number }>({
+        op: "shutdown",
+        fd: writer,
+        how: NET_SHUT_WR,
+      })
+      expect(shut.errno).toBe(SUCCESS)
+      // A socket's write reaches sendmsg, which fails a shut socket before it looks at the size.
+      const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
+        op: "wasiWrite",
+        fd: writer,
+        data: new Uint8Array(0),
+      })
+      expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: live.sigpipeCount + 1 })
     } finally {
       await h.dispose()
     }
