@@ -17,7 +17,7 @@ const network = await runtime.network();
 const helper = network.createHelper({ ring, fetch: appFetch, connect: relay.connect });
 ```
 
-Install the server from the [GitHub releases](https://github.com/ShaulLavo/waffle/releases) or use the published OCI image. The server carries TCP over WebSocket and optionally WebTransport, and UDP over WebSocket.
+Install the server from the [GitHub releases](https://github.com/waffle-computer/kernel/releases) or use the published OCI image. The server carries TCP over WebSocket and optionally WebTransport, and UDP over WebSocket.
 
 - [Client and server reference](docs/reference.md)
 - [Install and host the server](docs/hosting.md)

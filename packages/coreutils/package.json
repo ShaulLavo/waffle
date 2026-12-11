@@ -6,7 +6,7 @@
   "license": "MIT AND X11-distribute-modifications-variant",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/coreutils"
   },
   "files": [
@@ -41,7 +41,6 @@
     "test:cwd:wasi": "bun test tests/coreutils-cwd-wasi.test.ts",
     "test:utilities:source": "node --test scripts/utilities-source.test.ts",
     "test:utilities:native": "node scripts/prepare-utilities-source.ts && cargo test --offline --locked --manifest-path crates/utilities/Cargo.toml",
-    "verify:transfer": "node scripts/verify-transfer.ts",
     "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check",
     "notices": "node scripts/notices.ts",

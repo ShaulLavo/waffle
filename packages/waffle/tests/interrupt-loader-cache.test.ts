@@ -3,9 +3,8 @@ import { InterruptModuleCache } from "../interrupt/loader.js"
 import { emptyWasm, tickWasm } from "./interrupt-admitted-fixture.js"
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js"
 import { ExecutableRegistry } from "../proc/registry.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 import { Signal, type SpawnRequest } from "../proc/types.js"
-import { startChild } from "./support/spawn.js"
+import { ownedSupervisor } from "./support/owned-supervisor.js"
 
 // A test abandoned at its timeout never reaches its `finally`; restore every spy here so a
 // held `WebAssembly.compile` stub cannot leak into the next test.
@@ -160,7 +159,7 @@ test("cancellation and cache eviction preserve peers and preloaded registration 
   const entry = { module: () => cache.compile(source(0)), adapter: "fixture" }
   registry.register("fixture", entry)
   registry.register("alias", entry)
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch(context) {
       context.started()
@@ -168,7 +167,7 @@ test("cancellation and cache eviction preserve peers and preloaded registration 
       return { terminate() {} }
     },
   })
-  const root = supervisor.createRoot()
+  const { supervisor, root } = owned
   const request: SpawnRequest = {
     executable: "fixture",
     argv: [],
@@ -189,16 +188,21 @@ test("cancellation and cache eviction preserve peers and preloaded registration 
   const loads: Promise<unknown>[] = [preload]
   try {
     await entered.promise
-    const cancelled = startChild(supervisor, root, request)
-    const peer = startChild(supervisor, root, { ...request, executable: "alias" })
+    // Both children are admitted and waiting on the preload's compilation.
+    const cancelled = await owned.spawn(request)
+    const peer = await owned.spawn({ ...request, executable: "alias" })
     loads.push(supervisor.start(cancelled), supervisor.start(peer))
     supervisor.kill(cancelled, Signal.SIGKILL)
     await cache.compile(source(1))
     await cache.compile(source(2))
     release.resolve()
     await Promise.all(loads)
-    expect(supervisor.wait(root, cancelled)).toEqual({ kind: "signaled", code: 9, status: 137 })
-    expect(supervisor.wait(root, peer)).toEqual({ kind: "exited", code: 0, status: 0 })
+    expect(await supervisor.waitForExit(root, cancelled)).toEqual({
+      kind: "signaled",
+      code: 9,
+      status: 137,
+    })
+    expect(await supervisor.waitForExit(root, peer)).toEqual({ kind: "exited", code: 0, status: 0 })
     const module = (await preload).module
     expect(module).toBeInstanceOf(WebAssembly.Module)
     await cache.compile(source(3))
@@ -209,7 +213,7 @@ test("cancellation and cache eviction preserve peers and preloaded registration 
   } finally {
     release.resolve()
     await Promise.allSettled(loads)
-    supervisor.dispose()
+    owned.dispose()
     spy.mockRestore()
   }
 })

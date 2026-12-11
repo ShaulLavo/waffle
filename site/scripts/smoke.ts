@@ -17,7 +17,7 @@ import { chromium, firefox, webkit, type Browser, type BrowserType, type Page } 
 import { SITE_HOME } from "../src/home.ts"
 
 const repoRoot = resolve(import.meta.dir, "../..")
-const blobPrefix = "https://github.com/ShaulLavo/waffle/blob/main/"
+const blobPrefix = "https://github.com/waffle-computer/kernel/blob/main/"
 
 const url = process.env.SITE_URL ?? "http://127.0.0.1:4323/"
 const origin = new URL(url).origin

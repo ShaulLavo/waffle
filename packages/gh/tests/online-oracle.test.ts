@@ -117,16 +117,16 @@ function highLevelResponse(id: string, observation: Observation, path: string): 
     id === "run-view-plain-failed-exit-status" ? {} : (JSON.parse(source.stdout) as JsonValue)
   if (id === "repo-view-json") {
     const value = expected as JsonObject
-    assert.equal(path, "/repos/ShaulLavo/waffle")
+    assert.equal(path, "/repos/waffle-computer/kernel")
     return jsonResponse({ full_name: value.nameWithOwner, html_url: value.url })
   }
   if (id === "pr-view-json" || id === "pr-view-jq") {
     const value = expected as JsonObject
-    assert.equal(path, "/repos/ShaulLavo/waffle/pulls/231")
+    assert.equal(path, "/repos/waffle-computer/kernel/pulls/231")
     return jsonResponse({ number: value.number, title: value.title, state: "open" })
   }
   if (id === "pr-list-filter") {
-    assert.equal(path, "/repos/ShaulLavo/waffle/pulls")
+    assert.equal(path, "/repos/waffle-computer/kernel/pulls")
     const values = expected as JsonObject[]
     return jsonResponse(
       values.map((value) => ({ number: value.number, title: value.title, state: "open" })),
@@ -156,7 +156,7 @@ function issueViewResponse(path: string, expected: JsonObject): HttpResponse {
 }
 
 function runResponse(id: string, path: string, expected: JsonValue): HttpResponse {
-  if (id === "run-list-filter" && path === "/repos/ShaulLavo/waffle/actions/runs") {
+  if (id === "run-list-filter" && path === "/repos/waffle-computer/kernel/actions/runs") {
     const values = expected as JsonObject[]
     return jsonResponse({
       workflow_runs: values.map((value) => ({
@@ -167,8 +167,8 @@ function runResponse(id: string, path: string, expected: JsonValue): HttpRespons
       })),
     })
   }
-  if (path === "/repos/ShaulLavo/waffle/actions/workflows") return jsonResponse({ workflows: [] })
-  if (path === "/repos/ShaulLavo/waffle/actions/workflows/301")
+  if (path === "/repos/waffle-computer/kernel/actions/workflows") return jsonResponse({ workflows: [] })
+  if (path === "/repos/waffle-computer/kernel/actions/workflows/301")
     return jsonResponse({ id: 301, name: "CI" })
   if (path.endsWith("/jobs")) return jsonResponse({ jobs: [] })
   assert.match(path, /\/actions\/runs\/41036415169$/, id)

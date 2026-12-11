@@ -5,7 +5,6 @@ import {
   confirmDirectoryProcess,
   directoryState,
   findDirectoryProcess,
-  reserveDirectoryProcess,
 } from "../proc/directory.js"
 import {
   claimOutcome,
@@ -59,13 +58,14 @@ import {
 import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js"
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js"
 import { ExecutableRegistry } from "../proc/registry.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 import {
   checkedWaitFlags,
   ProcessErrno,
   ProcessError,
   Signal,
   WaitFlag,
+  ProcessExitKind,
+  type ProcessExit,
   type SpawnRequest,
 } from "../proc/types.js"
 import {
@@ -79,6 +79,7 @@ import type { OwnerRoot } from "../proc/owner/spawn.js"
 import { RunState } from "../proc/directory/admission.js"
 import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { ownedSupervisor } from "./support/owned-supervisor.js"
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -958,63 +959,43 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
     expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 })
   }, 30_000)
 
+  const childModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
   const createDirectorySupervisorFixture = () => {
-    const rootTransport = createWorkerProcessTransport({ capacity: 8, pid: 1, job: 1 })
-    const rootState = directoryState(rootTransport)
     const errors: unknown[] = []
-    const supervisor = new ProcessSupervisor({
-      registry: new ExecutableRegistry(),
+    const registry = new ExecutableRegistry()
+    registry.register("/bin/child", { module: childModule, adapter: "preview1" })
+    const owned = ownedSupervisor({
+      registry,
       stopImage: async () => {},
       launch: () => ({ terminate() {} }),
       onError: (error) => errors.push(error),
     })
-    const rootPid = supervisor.createRoot({
-      pid: rootTransport.pid,
-      job: rootState.job,
-      observation: rootTransport,
-      interrupt: rootState.signals.interrupt,
-      requestedSignal: rootState.signals.requestedSignal,
-      signalState: rootState.signals.signalState,
-      jobStop: rootState.signals.jobStop,
-      jobStopAck: rootState.signals.jobStopAck,
-      outcome: rootState.signals.outcome,
-    })
-    const reserveChild = (pid: number) => {
-      const handle = reserveDirectoryProcess(
-        rootTransport,
-        pid,
-        rootPid,
-        rootState.job,
-        rootPid,
-        undefined,
-        false,
-        "independent",
-      )
-      const state = directoryState(handle)
-      const reserved = supervisor.reserveSpawn(
-        rootPid,
-        { executable: "/bin/child", argv: ["/bin/child"], env: {}, cwd: "/", job: -1, fds: [] },
-        {
-          pid,
-          job: state.job,
-          observation: handle,
-          interrupt: state.signals.interrupt,
-          requestedSignal: state.signals.requestedSignal,
-          signalState: state.signals.signalState,
-          jobStop: state.signals.jobStop,
-          jobStopAck: state.signals.jobStopAck,
-          outcome: state.signals.outcome,
-        },
-      )
-      return { pid: reserved, handle, state }
+    cleanup.push(() => owned.dispose())
+    // An independent job, admitted and started the way the page admits an owner spawn.
+    const spawnChild = async () => {
+      const pid = await owned.spawn({
+        executable: "/bin/child",
+        argv: ["/bin/child"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [],
+      })
+      await owned.supervisor.start(pid)
+      const handle = owned.transport(pid)
+      return { pid, handle, state: directoryState(handle) }
     }
-    return { supervisor, rootPid, reserveChild, errors }
+    return { supervisor: owned.supervisor, rootPid: owned.root, spawnChild, errors }
   }
 
   test("late defaultSignal/observeSignal/kill after shared row collection during async quiescent confirmation do not throw", async () => {
-    const { supervisor, rootPid, reserveChild } = createDirectorySupervisorFixture()
-    const collectedChild = reserveChild(2)
-    const uncollectedChild = reserveChild(3)
+    const { supervisor, rootPid, spawnChild, errors } = createDirectorySupervisorFixture()
+    const collectedChild = await spawnChild()
+    const uncollectedChild = await spawnChild()
+    const collectedExit = Promise.withResolvers<unknown>()
+    supervisor.onChildExit((event) => {
+      if (event.pid === collectedChild.pid) collectedExit.resolve(event.result)
+    })
     const releaseCollected = Promise.withResolvers<void>()
     const releaseUncollected = Promise.withResolvers<void>()
     const collectedReady = Promise.withResolvers<void>()
@@ -1060,22 +1041,30 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
 
     releaseCollected.resolve()
     releaseUncollected.resolve()
-    expect(await supervisor.waitForExit(rootPid, collectedChild.pid)).toEqual({
-      kind: "signaled",
+    // Another observer collected the shared row, so the page's wait reports ECHILD for it.
+    let collectedWait: unknown
+    try {
+      void supervisor.waitForExit(rootPid, collectedChild.pid)
+    } catch (error) {
+      collectedWait = error
+    }
+    expect(collectedWait).toBeInstanceOf(ProcessError)
+    expect((collectedWait as ProcessError).errno).toBe(ProcessErrno.CHILD)
+    // The released confirmation still finishes the collected child's retirement and publishes its exit.
+    const killed: ProcessExit = {
+      kind: ProcessExitKind.SIGNALED,
       code: Signal.SIGKILL,
       status: 137,
-    })
-    expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual({
-      kind: "signaled",
-      code: Signal.SIGKILL,
-      status: 137,
-    })
+    }
+    expect(await collectedExit.promise).toEqual(killed)
+    expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual(killed)
+    expect(errors).toEqual([])
   })
 
   test("dispose while a collected child is held open in async quiescent confirmation completes teardown for remaining records", async () => {
-    const { supervisor, rootPid, reserveChild, errors } = createDirectorySupervisorFixture()
-    const collectedChild = reserveChild(2)
-    const liveSibling = reserveChild(3)
+    const { supervisor, rootPid, spawnChild, errors } = createDirectorySupervisorFixture()
+    const collectedChild = await spawnChild()
+    const liveSibling = await spawnChild()
     const releaseCollected = Promise.withResolvers<void>()
     const collectedReady = Promise.withResolvers<void>()
 
@@ -1087,6 +1076,8 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
       return releaseCollected.promise
     })
 
+    const exits = new Map<number, unknown>()
+    supervisor.onChildExit((event) => exits.set(event.pid, event.result))
     supervisor.kill(collectedChild.pid, Signal.SIGKILL)
     await collectedReady.promise
     expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true)
@@ -1097,11 +1088,13 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
     expect(supervisor.get(collectedChild.pid)).toBeUndefined()
     expect(supervisor.get(liveSibling.pid)).toBeUndefined()
     expect(supervisor.get(rootPid)).toBeUndefined()
-    expect(readOutcome(liveSibling.state.signals.outcome)).toEqual({
+    // Teardown kills the live sibling and retires its row; its exit publishes before the row goes.
+    expect(exits.get(liveSibling.pid)).toEqual({
       kind: "signaled",
       code: Signal.SIGKILL,
       status: 137,
     })
+    expect(findDirectoryProcess(liveSibling.handle, liveSibling.pid)).toBeUndefined()
 
     releaseCollected.resolve()
     await Promise.resolve()

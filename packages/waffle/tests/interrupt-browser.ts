@@ -1,7 +1,7 @@
 import { controlLoad } from "../proc/control.js"
 import { rewriteInterrupts } from "../interrupt/rewriter"
 import { ExecutableRegistry } from "../proc/registry"
-import { outcomeWord, readOutcome } from "../proc/outcome"
+import { outcomeWord, readOutcome, serializeOutcome } from "../proc/outcome"
 import {
   interruptFixtureMemory,
   interruptLoopFixture,
@@ -56,8 +56,7 @@ async function rescueOriginal(module: WebAssembly.Module, shape: InterruptShape)
       module,
       memory,
       shape,
-      interrupt: new Int32Array(new SharedArrayBuffer(4)),
-      outcome: outcomeWord(),
+      outcome: serializeOutcome(outcomeWord()),
     } satisfies InterruptWorkerRequest)
     await until(
       () => !!error || Atomics.load(words, InterruptWord.heartbeat) !== 0,
@@ -125,8 +124,7 @@ export async function cancellation(
         module: context.module,
         memory,
         shape,
-        interrupt: context.interrupt,
-        outcome: context.outcome,
+        outcome: serializeOutcome(context.outcome),
       } satisfies InterruptWorkerRequest)
       // Deliberately do NOT physically terminate on the supervisor's request. A passing test
       // must prove injected shared-flag cancellation, not depend on browser terminate().

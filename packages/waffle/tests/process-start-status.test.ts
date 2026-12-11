@@ -1,5 +1,5 @@
 import { captureNativeReturn } from "../proc/observation.ts"
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { Wasi } from "../core/wasi.js"
 import { TestVfs as MemFS } from "./vfs-test-fs.js"
@@ -7,6 +7,7 @@ import type { ProcessService } from "../proc/abi.js"
 
 import type { ProcessContext } from "../proc/types.js"
 import { createOwnerCommits } from "./owner-harness.js"
+import { ownedSupervisor, type ProcessRealm } from "./support/owned-supervisor.js"
 import { isolatedProcess } from "./fixtures/isolated-process.js"
 import { SignalClaim } from "../proc/signals.js"
 
@@ -28,10 +29,41 @@ const {
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client")
 const { publishHostSpawn } =
   isolated.load<typeof import("../proc/owner/host-spawn.js")>("owner/host-spawn")
+const { WorkerProcessBroker } =
+  isolated.load<typeof import("../proc/worker-broker.js")>("worker-broker")
+const { ProcessIdentityAllocator } = isolated.load<typeof import("../proc/identity.js")>("identity")
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] }
-function fixture(
+const codec = {
+  export(): never {
+    throw new Error("unused")
+  },
+  import(): never {
+    throw new Error("unused")
+  },
+  discard() {},
+}
+const realm: ProcessRealm = {
+  ProcessSupervisor,
+  ProcessTable,
+  ProcessIdentityAllocator,
+  WorkerProcessBroker,
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  workerProcessState,
+  publishHostSpawn,
+}
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup()
+})
+
+/**
+ * A child spawned through the process owner and admitted by the page broker, all in the isolated
+ * graph so the tests' `Atomics` seam sees every outcome operation. The broker starts it.
+ */
+async function fixture(
   options: {
     quiesce?(): Promise<void>
     launch?(context: ProcessContext): void
@@ -41,18 +73,23 @@ function fixture(
 ) {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "preview1" })
-  const supervisor = new ProcessSupervisor({
-    registry,
-    quiesce: options.quiesce,
-    canConfirmExit: options.canConfirmExit,
-    startFailed: options.startFailed,
-    launch(context) {
-      options.launch?.(context)
-      return { terminate() {} }
+  const owned = ownedSupervisor(
+    {
+      registry,
+      quiesce: options.quiesce,
+      canConfirmExit: options.canConfirmExit,
+      startFailed: options.startFailed,
+      launch(context) {
+        options.launch?.(context)
+        return { terminate() {} }
+      },
     },
-  })
-  const root = supervisor.createRoot(),
-    pid = supervisor.reserveSpawn(root, request)
+    64,
+    realm,
+  )
+  cleanups.push(() => owned.dispose())
+  const { supervisor, root } = owned
+  const pid = await owned.spawn(request)
   const memory = new WebAssembly.Memory({ initial: 1 }),
     wake = new Int32Array(new SharedArrayBuffer(4))
   function abi(
@@ -75,7 +112,7 @@ function fixture(
       wait,
     })
   }
-  return { supervisor, root, pid, memory, wake, abi, dispose: () => supervisor.dispose() }
+  return { supervisor, root, pid, memory, wake, abi, dispose: () => owned.dispose() }
 }
 
 for (const [error, errno] of [
@@ -92,7 +129,7 @@ for (const [error, errno] of [
     const fence = new Promise<void>((resolve) => {
       release = resolve
     })
-    const f = fixture({ quiesce: () => fence }),
+    const f = await fixture({ quiesce: () => fence }),
       abi = f.abi()
     try {
       expect(abi.imports.start_status!(f.pid)).toBe(-6)
@@ -121,7 +158,7 @@ for (const [error, errno] of [
 
 for (const status of [0, 126, 127])
   test(`entry remains successful after immediate exit ${status}`, async () => {
-    const f = fixture({
+    const f = await fixture({
         launch(context) {
           expect(context.started()).toBe(true)
           context.exit(status)
@@ -141,7 +178,7 @@ for (const status of [0, 126, 127])
   })
 
 test("launch handle acquisition is not successful entry, and non-child authority matches wait", async () => {
-  const f = fixture(),
+  const f = await fixture(),
     abi = f.abi()
   try {
     await f.supervisor.start(f.pid)
@@ -157,9 +194,9 @@ test("launch handle acquisition is not successful entry, and non-child authority
   }
 })
 
-test("a host failure racing entry is an ordinary execution failure, not a late spawn error", () => {
+test("a host failure racing entry is an ordinary execution failure, not a late spawn error", async () => {
   const diagnostics: unknown[] = []
-  const f = fixture({
+  const f = await fixture({
       startFailed(_pid, error) {
         diagnostics.push(error)
       },
@@ -195,8 +232,8 @@ test("a host failure racing entry is an ordinary execution failure, not a late s
 })
 
 for (const at of ["scan", "wait"] as const)
-  test(`CHILD_START is level-triggered and cannot lose a publication during ${at}`, () => {
-    const f = fixture()
+  test(`CHILD_START is level-triggered and cannot lose a publication during ${at}`, async () => {
+    const f = await fixture()
     let raced = false,
       waits = 0
     const service = Object.create(f.supervisor) as ProcessService
@@ -244,15 +281,6 @@ test("a reused process slot rejects stale startup read, mark and claim without a
   const root = createWorkerProcessTransport({ capacity: 2 }),
     descriptors = new DescriptorTable(),
     owner = createOwnerCommits(root)
-  const codec = {
-    export() {
-      throw new Error("unused")
-    },
-    import() {
-      throw new Error("unused")
-    },
-    discard() {},
-  }
   const parent = new WorkerProcessClient({
     signalClaim: SignalClaim.MAIN,
     transport: root,
@@ -373,36 +401,39 @@ for (const winner of ["failed-executor", "guest-exit"] as const)
     let fenced = 0,
       acknowledge = false,
       raced = false
-    const f = fixture({
-      canConfirmExit: () => acknowledge,
-      quiesce: async () => {
-        fenced++
-      },
-      launch(context) {
-        context.started()
-        throw new Error("launcher rejected after entry")
-      },
-    })
     const original = Atomics.compareExchange
-    Atomics.compareExchange = ((
-      array: BigInt64Array,
-      index: number,
-      expected: bigint,
-      replacement: bigint,
-    ) => {
-      const outcome = f.supervisor.get(f.pid)!.outcome
-      if (
-        winner === "guest-exit" &&
-        !raced &&
-        array.buffer === outcome.buffer &&
-        (replacement & 3n) === 1n
-      ) {
-        raced = true
-        claimOutcome(outcome, { kind: "exited", code: 42 })
-      }
-      return original(array, index, expected, replacement)
-    }) as typeof Atomics.compareExchange
+    let f: Awaited<ReturnType<typeof fixture>>
     try {
+      f = await fixture({
+        canConfirmExit: () => acknowledge,
+        quiesce: async () => {
+          fenced++
+        },
+        // The broker starts the child during admission, so entry arms the race, and it stays armed
+        // until start settles the launcher's rejection.
+        launch(context) {
+          Atomics.compareExchange = ((
+            array: BigInt64Array,
+            index: number,
+            expected: bigint,
+            replacement: bigint,
+          ) => {
+            const outcome = context.outcome
+            if (
+              winner === "guest-exit" &&
+              !raced &&
+              array.buffer === outcome.buffer &&
+              (replacement & 3n) === 1n
+            ) {
+              raced = true
+              claimOutcome(outcome, { kind: "exited", code: 42 })
+            }
+            return original(array, index, expected, replacement)
+          }) as typeof Atomics.compareExchange
+          context.started()
+          throw new Error("launcher rejected after entry")
+        },
+      })
       await f.supervisor.start(f.pid)
     } finally {
       Atomics.compareExchange = original
@@ -435,15 +466,6 @@ for (const adapter of ["worker", "supervisor"] as const)
       const transport = createWorkerProcessTransport(),
         descriptors = new DescriptorTable(),
         owner = createOwnerCommits(transport)
-      const codec = {
-        export() {
-          throw new Error("unused")
-        },
-        import() {
-          throw new Error("unused")
-        },
-        discard() {},
-      }
       const parent = new WorkerProcessClient({
         signalClaim: SignalClaim.MAIN,
         transport,

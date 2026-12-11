@@ -108,6 +108,8 @@ test("an exited parent hands its running child's control ancestry to its own con
   supervisor.exit(parent, 0)
   expect(await supervisor.waitForExit(root, parent)).toMatchObject({ kind: "exited", code: 0 })
   expect(supervisor.get(child)?.result).toBeNull()
+  // The parent is still an unreaped zombie, so the exit itself, not its collection, moved the child.
+  expect(supervisor.get(parent)?.result).toMatchObject({ kind: "exited", code: 0 })
   expect(supervisor.table.parentOf(child)).toBe(root)
   expect(supervisor.table.job(job)?.controlParent).toBe(root)
 })

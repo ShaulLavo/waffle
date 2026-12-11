@@ -10,8 +10,8 @@ export type InterruptWorkerRequest =
       module: WebAssembly.Module
       memory: WebAssembly.Memory
       shape: InterruptShape
-      interrupt: import("../../proc/control.js").ControlCells
-      outcome: import("../../proc/outcome.js").OutcomeWord
+      /** Serialized with `serializeOutcome`: a process's `OutcomeCell` does not survive cloning. */
+      outcome: import("../../proc/outcome.js").OutcomeTransfer
     }
   | {
       kind: "wasi"
