@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
 import type { Resource, Stream } from "../core/descriptors.ts"
+import { createSyntheticFile } from "../core/devices.ts"
 import { RIGHTS_ALL } from "../core/rights.ts"
+import { SyntheticFile } from "../core/synthetic-files.ts"
 import { compileThreadGuest } from "../thread/guest-module.ts"
 import { markStarted, readOutcome, claimOutcome, processOutcome } from "../proc/outcome.ts"
 import { guestFixture } from "./threads-guest-fixture.ts"
@@ -89,6 +91,27 @@ for (const kind of ["file", "directory", "pipe", "terminal", "device", "socket"]
     }
   })
 }
+
+test("a synthetic /etc file's fdstat reports a regular file, as the main thread does", async () => {
+  const fixture = await guestFixture()
+  try {
+    const fd = fixture.descriptors.open(
+      createSyntheticFile(SyntheticFile.HOSTS, "127.0.0.1 localhost\n", 4),
+      0n,
+      0n,
+    )
+    await run(fixture, store(32, query(fd, 256)))
+    expect(Array.from(new Int32Array(fixture.memory.buffer, 32, 1))).toEqual([0])
+    expect(record(fixture.memory, 256)).toEqual({
+      filetype: 4,
+      flags: 4,
+      rightsBase: 0n,
+      rightsInheriting: 0n,
+    })
+  } finally {
+    await fixture.dispose()
+  }
+})
 
 test("real guest/lane/service fdstat reports the kernel-held rights and current APPEND flags", async () => {
   const fixture = await guestFixture()
