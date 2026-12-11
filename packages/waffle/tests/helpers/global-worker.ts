@@ -11,34 +11,34 @@
  */
 
 interface SwapEntry {
-  readonly descriptor: PropertyDescriptor;
+  readonly descriptor: PropertyDescriptor
 }
 
 interface SwapWorkerOptions {
   /** Install via `Object.defineProperty` with `{ configurable: true }` instead of assignment. */
-  readonly defineProperty?: boolean;
+  readonly defineProperty?: boolean
 }
 
-const CLEANUP_STEP_MS = 1_500;
-const DRAIN_TOTAL_MS = 3_000;
+const CLEANUP_STEP_MS = 1_500
+const DRAIN_TOTAL_MS = 3_000
 
-const realDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Worker");
-const nativeSetTimeout = globalThis.setTimeout;
-const nativeClearTimeout = globalThis.clearTimeout;
-const nativeDateNow = Date.now;
+const realDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Worker")
+const nativeSetTimeout = globalThis.setTimeout
+const nativeClearTimeout = globalThis.clearTimeout
+const nativeDateNow = Date.now
 
 /** The native `globalThis.Worker` constructor captured once before any test swaps it. */
-export const realGlobalWorker: typeof Worker = globalThis.Worker;
+export const realGlobalWorker: typeof Worker = globalThis.Worker
 
-const activeSwaps: SwapEntry[] = [];
-const abandonedCleanups = new Set<() => unknown>();
+const activeSwaps: SwapEntry[] = []
+const abandonedCleanups = new Set<() => unknown>()
 
 function restoreRealWorker(): void {
   if (realDescriptor) {
-    Object.defineProperty(globalThis, "Worker", realDescriptor);
-    return;
+    Object.defineProperty(globalThis, "Worker", realDescriptor)
+    return
   }
-  Reflect.deleteProperty(globalThis, "Worker");
+  Reflect.deleteProperty(globalThis, "Worker")
 }
 
 function installReplacement(
@@ -49,28 +49,28 @@ function installReplacement(
     Object.defineProperty(globalThis, "Worker", {
       value: replacement,
       configurable: true,
-    });
-    return Object.getOwnPropertyDescriptor(globalThis, "Worker")!;
+    })
+    return Object.getOwnPropertyDescriptor(globalThis, "Worker")!
   }
-  const current = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+  const current = Object.getOwnPropertyDescriptor(globalThis, "Worker")
   if (current && current.writable === false) {
     Object.defineProperty(globalThis, "Worker", {
       ...(realDescriptor ?? { enumerable: false, configurable: true }),
       writable: true,
       value: replacement,
-    });
-    return Object.getOwnPropertyDescriptor(globalThis, "Worker")!;
+    })
+    return Object.getOwnPropertyDescriptor(globalThis, "Worker")!
   }
-  globalThis.Worker = replacement;
-  return Object.getOwnPropertyDescriptor(globalThis, "Worker")!;
+  globalThis.Worker = replacement
+  return Object.getOwnPropertyDescriptor(globalThis, "Worker")!
 }
 
 function applyEntry(entry: SwapEntry | undefined): void {
   if (!entry) {
-    restoreRealWorker();
-    return;
+    restoreRealWorker()
+    return
   }
-  Object.defineProperty(globalThis, "Worker", entry.descriptor);
+  Object.defineProperty(globalThis, "Worker", entry.descriptor)
 }
 
 /**
@@ -87,18 +87,18 @@ export function swapGlobalWorker(
   const descriptor = installReplacement(
     replacement as typeof Worker,
     options.defineProperty ?? false,
-  );
-  const entry: SwapEntry = { descriptor };
-  activeSwaps.push(entry);
-  let restored = false;
+  )
+  const entry: SwapEntry = { descriptor }
+  activeSwaps.push(entry)
+  let restored = false
   return () => {
-    if (restored) return;
-    restored = true;
-    const index = activeSwaps.lastIndexOf(entry);
-    if (index === -1) return;
-    activeSwaps.splice(index, 1);
-    applyEntry(activeSwaps.at(-1));
-  };
+    if (restored) return
+    restored = true
+    const index = activeSwaps.lastIndexOf(entry)
+    if (index === -1) return
+    activeSwaps.splice(index, 1)
+    applyEntry(activeSwaps.at(-1))
+  }
 }
 
 /**
@@ -106,21 +106,21 @@ export function swapGlobalWorker(
  * teardown. Use for real Workers, ports or global spies that a timed-out test would otherwise leak.
  */
 export function onAbandonedTest(cleanup: () => unknown): () => void {
-  abandonedCleanups.add(cleanup);
+  abandonedCleanups.add(cleanup)
   return () => {
-    abandonedCleanups.delete(cleanup);
-  };
+    abandonedCleanups.delete(cleanup)
+  }
 }
 
 async function runBoundedCleanup(
   cleanup: () => unknown,
   timeoutMs: number,
 ): Promise<Error | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = Symbol("cleanup-timeout");
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = Symbol("cleanup-timeout")
   const cap = new Promise<typeof timedOut>((resolve) => {
-    timer = nativeSetTimeout(() => resolve(timedOut), timeoutMs);
-  });
+    timer = nativeSetTimeout(() => resolve(timedOut), timeoutMs)
+  })
   try {
     const settled = await Promise.race([
       Promise.resolve()
@@ -130,20 +130,20 @@ async function runBoundedCleanup(
           () => undefined,
         ),
       cap,
-    ]);
+    ])
     if (settled === timedOut) {
-      return new Error(`abandoned test cleanup timed out after ${timeoutMs}ms`);
+      return new Error(`abandoned test cleanup timed out after ${timeoutMs}ms`)
     }
-    return undefined;
+    return undefined
   } finally {
-    if (timer !== undefined) nativeClearTimeout(timer);
+    if (timer !== undefined) nativeClearTimeout(timer)
   }
 }
 
 function resetGlobalWorker(): void {
   if (activeSwaps.length > 0 || globalThis.Worker !== realGlobalWorker) {
-    activeSwaps.length = 0;
-    restoreRealWorker();
+    activeSwaps.length = 0
+    restoreRealWorker()
   }
 }
 
@@ -158,26 +158,26 @@ export async function drainGlobalWorkerRestores(
   stepTimeoutMs = CLEANUP_STEP_MS,
   totalTimeoutMs = DRAIN_TOTAL_MS,
 ): Promise<void> {
-  const timeouts: Error[] = [];
+  const timeouts: Error[] = []
   try {
-    resetGlobalWorker();
-    if (abandonedCleanups.size === 0) return;
-    const pending = Array.from(abandonedCleanups).reverse();
-    abandonedCleanups.clear();
-    const deadline = nativeDateNow() + totalTimeoutMs;
+    resetGlobalWorker()
+    if (abandonedCleanups.size === 0) return
+    const pending = Array.from(abandonedCleanups).reverse()
+    abandonedCleanups.clear()
+    const deadline = nativeDateNow() + totalTimeoutMs
     for (let index = 0; index < pending.length; index++) {
-      const remainingSteps = pending.length - index;
-      const remainingMs = Math.max(0, deadline - nativeDateNow());
+      const remainingSteps = pending.length - index
+      const remainingMs = Math.max(0, deadline - nativeDateNow())
       const budgetMs = Math.min(
         stepTimeoutMs,
         Math.max(1, Math.floor(remainingMs / remainingSteps)),
-      );
-      const timeoutError = await runBoundedCleanup(pending[index]!, budgetMs);
-      if (timeoutError) timeouts.push(timeoutError);
+      )
+      const timeoutError = await runBoundedCleanup(pending[index]!, budgetMs)
+      if (timeoutError) timeouts.push(timeoutError)
     }
   } finally {
-    resetGlobalWorker();
+    resetGlobalWorker()
   }
-  if (timeouts.length === 1) throw timeouts[0];
-  if (timeouts.length > 1) throw new AggregateError(timeouts, "abandoned test cleanups timed out");
+  if (timeouts.length === 1) throw timeouts[0]
+  if (timeouts.length > 1) throw new AggregateError(timeouts, "abandoned test cleanups timed out")
 }

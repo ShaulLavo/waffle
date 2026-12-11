@@ -1,54 +1,54 @@
-import type { Page } from "playwright";
+import type { Page } from "playwright"
 
-const nativeOutput = /^\[pid=\d+\]\[(?:out|err)\] /;
-const nativeOutputLimit = 64 * 1024;
-const nativeOutputTruncated = `pw:browser native stdout/stderr truncated (limit ${nativeOutputLimit} bytes)`;
-const callLogDim = "\x1b[2m";
-const callLogPrefix = /^ *(?:(?:-|\d+ ×) )?/;
+const nativeOutput = /^\[pid=\d+\]\[(?:out|err)\] /
+const nativeOutputLimit = 64 * 1024
+const nativeOutputTruncated = `pw:browser native stdout/stderr truncated (limit ${nativeOutputLimit} bytes)`
+const callLogDim = "\x1b[2m"
+const callLogPrefix = /^ *(?:(?:-|\d+ ×) )?/
 
 function isReplayedNativeOutput(line: string): boolean {
-  const plain = line.startsWith(callLogDim) ? line.slice(callLogDim.length) : line;
-  return nativeOutput.test(plain.replace(callLogPrefix, ""));
+  const plain = line.startsWith(callLogDim) ? line.slice(callLogDim.length) : line
+  return nativeOutput.test(plain.replace(callLogPrefix, ""))
 }
 
 export function boundWebKitLogReplay(message: string): string {
-  if (!message.includes("[pid=")) return message;
-  let bytes = 0;
-  let truncated = false;
-  const lines: string[] = [];
+  if (!message.includes("[pid=")) return message
+  let bytes = 0
+  let truncated = false
+  const lines: string[] = []
   for (const line of message.split("\n")) {
     if (!isReplayedNativeOutput(line)) {
-      lines.push(line);
-      continue;
+      lines.push(line)
+      continue
     }
-    if (truncated) continue;
-    bytes += Buffer.byteLength(line) + 1;
-    truncated = bytes > nativeOutputLimit;
-    lines.push(truncated ? nativeOutputTruncated : line);
+    if (truncated) continue
+    bytes += Buffer.byteLength(line) + 1
+    truncated = bytes > nativeOutputLimit
+    lines.push(truncated ? nativeOutputTruncated : line)
   }
-  return truncated ? lines.join("\n") : message;
+  return truncated ? lines.join("\n") : message
 }
 
 export function boundWebKitError(error: unknown): void {
-  if (!(error instanceof Error) || !error.message.includes("[pid=")) return;
-  const original = error.message;
-  const message = boundWebKitLogReplay(original);
+  if (!(error instanceof Error) || !error.message.includes("[pid=")) return
+  const original = error.message
+  const message = boundWebKitLogReplay(original)
   if (message !== original) {
-    const stack = error.stack;
-    error.message = message;
-    if (stack) error.stack = boundWebKitLogReplay(stack);
+    const stack = error.stack
+    error.message = message
+    if (stack) error.stack = boundWebKitLogReplay(stack)
   }
   if (original.includes("\nCall log:\n") && "log" in error && Array.isArray(error.log)) {
     // Playwright puts the call log in the message and on the Error object.
     error.log = error.log.filter(
       (line: unknown) => typeof line !== "string" || !isReplayedNativeOutput(line),
-    );
+    )
   }
 }
 
 export function observeWebKitPage(page: Page, control: string) {
-  let phase = "opened";
-  let shutdown: string | undefined;
+  let phase = "opened"
+  let shutdown: string | undefined
   const report = (event: "close" | "crash" | "failure") => {
     console.error(
       JSON.stringify({
@@ -60,20 +60,20 @@ export function observeWebKitPage(page: Page, control: string) {
         closed: page.isClosed(),
         browserConnected: page.context().browser()?.isConnected() ?? null,
       }),
-    );
-  };
-  page.once("close", () => report("close"));
-  page.once("crash", () => report("crash"));
+    )
+  }
+  page.once("close", () => report("close"))
+  page.once("crash", () => report("crash"))
   return {
     enter(next: string) {
-      if (shutdown === undefined) phase = next;
+      if (shutdown === undefined) phase = next
     },
     /** Keeps the phase the page was in, so a failure the shutdown causes still names it. */
     shutdown(reason: string) {
-      shutdown = reason;
+      shutdown = reason
     },
     fail() {
-      report("failure");
+      report("failure")
     },
-  };
+  }
 }

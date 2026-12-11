@@ -1,25 +1,25 @@
-import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
-type Program = "head" | "cut" | "wc";
+type Program = "head" | "cut" | "wc"
 type Case = {
-  name: string;
-  program: Program;
-  args: string[];
-  input: Buffer;
-  mode: "stdin" | "file";
-};
+  name: string
+  program: Program
+  args: string[]
+  input: Buffer
+  mode: "stdin" | "file"
+}
 
-const environment = { LC_ALL: "C", TZ: "UTC" };
-const corpus = new URL("../fixtures/gnu-usage-contracts/corpus.tsv", import.meta.url);
-const lines = Buffer.from("one\ntwo\nthree");
-const crlf = Buffer.from("a\r\nbb\r\nlast\r");
-const binary = Buffer.from([0xff, 0, 0x61, 0x62, 0x0a, 0x80, 0x0a]);
-const fields = Buffer.from(":a::b:\nplain\nx:y:z\n::\nlast:tail");
+const environment = { LC_ALL: "C", TZ: "UTC" }
+const corpus = new URL("../fixtures/gnu-usage-contracts/corpus.tsv", import.meta.url)
+const lines = Buffer.from("one\ntwo\nthree")
+const crlf = Buffer.from("a\r\nbb\r\nlast\r")
+const binary = Buffer.from([0xff, 0, 0x61, 0x62, 0x0a, 0x80, 0x0a])
+const fields = Buffer.from(":a::b:\nplain\nx:y:z\n::\nlast:tail")
 
 function usage(
   program: Program,
@@ -28,7 +28,7 @@ function usage(
   input: Buffer,
   mode: Case["mode"] = "stdin",
 ): Case {
-  return { name: `${program}-${name}`, program, args, input, mode };
+  return { name: `${program}-${name}`, program, args, input, mode }
 }
 
 const cases: Case[] = [
@@ -65,11 +65,11 @@ const cases: Case[] = [
   usage("wc", "word-boundaries", ["-w"], Buffer.from(" a\tb\vc\fd\re\nf\0g ")),
   usage("wc", "byte-count", ["-c"], binary),
   usage("wc", "combined-order", ["-cwl"], lines, "file"),
-];
+]
 
 function hex(bytes: Uint8Array): string {
-  if (bytes.length === 0) return "-";
-  return Buffer.from(bytes).toString("hex");
+  if (bytes.length === 0) return "-"
+  return Buffer.from(bytes).toString("hex")
 }
 
 async function oracle(program: Program, args: string[], cwd: string, input: Buffer) {
@@ -78,30 +78,35 @@ async function oracle(program: Program, args: string[], cwd: string, input: Buff
     env: environment,
     stdio: "pipe",
     timeout: 3000,
-  });
-  const stdout: Buffer[] = [];
-  const stderr: Buffer[] = [];
-  child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-  child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-  const closed = Promise.withResolvers<{ status: number | null; signal: string | null }>();
-  child.once("error", closed.reject);
-  child.once("close", (status, signal) => closed.resolve({ status, signal }));
+  })
+  const stdout: Buffer[] = []
+  const stderr: Buffer[] = []
+  child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk))
+  child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk))
+  const closed = Promise.withResolvers<{ status: number | null; signal: string | null }>()
+  child.once("error", closed.reject)
+  child.once("close", (status, signal) => closed.resolve({ status, signal }))
   child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EPIPE") closed.reject(error);
-  });
-  child.stdin.end(input);
-  const { status, signal } = await closed.promise;
-  assert.equal(signal, null);
-  assert.notEqual(status, null);
-  return { status, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+    if (error.code !== "EPIPE") closed.reject(error)
+  })
+  child.stdin.end(input)
+  const { status, signal } = await closed.promise
+  assert.equal(signal, null)
+  assert.notEqual(status, null)
+  return { status, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }
 }
 
 async function record(test: Case, cwd: string): Promise<string> {
-  writeFileSync(join(cwd, "input"), test.input);
-  const args = test.mode === "file" ? test.args.concat(["input"]) : test.args;
-  const result = await oracle(test.program, args, cwd, test.mode === "stdin" ? test.input : Buffer.alloc(0));
-  assert.equal(result.status, 0, test.name);
-  assert.equal(result.stderr.length, 0, test.name);
+  writeFileSync(join(cwd, "input"), test.input)
+  const args = test.mode === "file" ? test.args.concat(["input"]) : test.args
+  const result = await oracle(
+    test.program,
+    args,
+    cwd,
+    test.mode === "stdin" ? test.input : Buffer.alloc(0),
+  )
+  assert.equal(result.status, 0, test.name)
+  assert.equal(result.stderr.length, 0, test.name)
   return [
     test.name,
     test.program,
@@ -112,33 +117,38 @@ async function record(test: Case, cwd: string): Promise<string> {
     result.status,
     hex(result.stdout),
     hex(result.stderr),
-  ].join("\t");
+  ].join("\t")
 }
 
 async function recording(cwd: string): Promise<string> {
-  const headers = ["# GNU usage contracts v1", `# environment ${JSON.stringify(environment)}`];
+  const headers = ["# GNU usage contracts v1", `# environment ${JSON.stringify(environment)}`]
   for (const program of ["head", "cut", "wc"] satisfies Program[]) {
-    const result = await oracle(program, ["--version"], cwd, Buffer.alloc(0));
-    assert.equal(result.status, 0);
-    const version = result.stdout.toString().split("\n")[0];
-    assert.ok(version);
-    assert.match(version, new RegExp(`^${program} \\(GNU coreutils\\) 9\\.`));
-    headers.push(`# oracle ${version}`);
+    const result = await oracle(program, ["--version"], cwd, Buffer.alloc(0))
+    assert.equal(result.status, 0)
+    const version = result.stdout.toString().split("\n")[0]
+    assert.ok(version)
+    assert.match(version, new RegExp(`^${program} \\(GNU coreutils\\) 9\\.`))
+    headers.push(`# oracle ${version}`)
   }
-  headers.push("# name\tprogram\targv-hex-colon-separated\tmode\tinput-hex\tinput-sha256\tstatus\tstdout-hex\tstderr-hex");
-  const rows: string[] = [];
-  for (const test of cases) rows.push(await record(test, cwd));
-  return headers.concat(rows).join("\n") + "\n";
+  headers.push(
+    "# name\tprogram\targv-hex-colon-separated\tmode\tinput-hex\tinput-sha256\tstatus\tstdout-hex\tstderr-hex",
+  )
+  const rows: string[] = []
+  for (const test of cases) rows.push(await record(test, cwd))
+  return headers.concat(rows).join("\n") + "\n"
 }
 
-const mode = process.argv[2];
-assert.ok(mode === "--record" || mode === "--check", "use --record for a new corpus or --check to compare GNU");
-const cwd = mkdtempSync(join(tmpdir(), "waffle-gnu-usage-"));
+const mode = process.argv[2]
+assert.ok(
+  mode === "--record" || mode === "--check",
+  "use --record for a new corpus or --check to compare GNU",
+)
+const cwd = mkdtempSync(join(tmpdir(), "waffle-gnu-usage-"))
 try {
-  const result = await recording(cwd);
-  if (mode === "--check") assert.equal(result, readFileSync(corpus, "utf8"));
-  if (mode === "--record") writeFileSync(corpus, result, { flag: "wx" });
-  process.stdout.write(`${cases.length} GNU usage contracts ${mode.slice(2)} passed\n`);
+  const result = await recording(cwd)
+  if (mode === "--check") assert.equal(result, readFileSync(corpus, "utf8"))
+  if (mode === "--record") writeFileSync(corpus, result, { flag: "wx" })
+  process.stdout.write(`${cases.length} GNU usage contracts ${mode.slice(2)} passed\n`)
 } finally {
-  rmSync(cwd, { recursive: true, force: true });
+  rmSync(cwd, { recursive: true, force: true })
 }

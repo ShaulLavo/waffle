@@ -1,66 +1,66 @@
-import { lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
-import { resolve } from "node:path";
-import { homedir } from "node:os";
-import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright";
-import { SerializableAggregateError } from "./error-serialization.js";
-import { boundWebKitError } from "./webkit-diagnostics.js";
-import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js";
-import { browserLaunchTimeoutMs } from "./browser-timeouts.js";
-import { launchTracked } from "./browser-processes.js";
+import { lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
+import { resolve } from "node:path"
+import { homedir } from "node:os"
+import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright"
+import { SerializableAggregateError } from "./error-serialization.js"
+import { boundWebKitError } from "./webkit-diagnostics.js"
+import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js"
+import { browserLaunchTimeoutMs } from "./browser-timeouts.js"
+import { launchTracked } from "./browser-processes.js"
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
   type OrphanWait,
   type ResourceCloseObserver,
-} from "./process-recycling-browser-runner-control.js";
+} from "./process-recycling-browser-runner-control.js"
 import {
   navigationServerError,
   storageNavigationResponse,
   type NavigationServerEvent,
-} from "./storage-navigation-diagnostics.js";
+} from "./storage-navigation-diagnostics.js"
 
-export const engines = { chromium, firefox, webkit };
-const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+export const engines = { chromium, firefox, webkit }
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
 /** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
-const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false };
-const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000;
+const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }
+const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
-  if (engine === "webkit") boundWebKitError(error);
-  throw error;
+  if (engine === "webkit") boundWebKitError(error)
+  throw error
 }
 type Owner<T extends Browser | BrowserContext> = BrowserResourceOwner & {
-  creation: Promise<T>;
-  parent?: Owner<Browser>;
-};
-type NavigationServerObserver = (event: NavigationServerEvent) => void;
+  creation: Promise<T>
+  parent?: Owner<Browser>
+}
+type NavigationServerObserver = (event: NavigationServerEvent) => void
 function acquireNavigationObserver(
   getObserver: () => NavigationServerObserver,
 ): NavigationServerObserver {
   try {
-    return getObserver();
+    return getObserver()
   } catch {
-    return () => {};
+    return () => {}
   }
 }
 async function bounded<T>(operation: Promise<T>, phase: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Browser runner ${phase} timed out`)), 10000);
-  });
+    timer = setTimeout(() => reject(new Error(`Browser runner ${phase} timed out`)), 10000)
+  })
   try {
-    return await Promise.race([operation, timeout]);
+    return await Promise.race([operation, timeout])
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }
 async function present(path: string): Promise<boolean> {
   try {
-    await lstat(path);
-    return true;
+    await lstat(path)
+    return true
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw error
   }
 }
 /** Bun's recursive `rm` can resolve with the tree still present when another
@@ -68,11 +68,11 @@ async function present(path: string): Promise<boolean> {
  * are serialized by the lifecycle; this also confirms the path is gone. */
 async function removeTree(path: string, attempts = 40): Promise<void> {
   for (let attempt = 0; attempt < attempts; attempt++) {
-    await rm(path, { recursive: true, force: true });
-    if (!(await present(path))) return;
-    await Bun.sleep(100);
+    await rm(path, { recursive: true, force: true })
+    if (!(await present(path))) return
+    await Bun.sleep(100)
   }
-  throw new Error(`${path} still exists after ${attempts} removal attempts`);
+  throw new Error(`${path} still exists after ${attempts} removal attempts`)
 }
 async function closeMatchingResource<T extends Browser | BrowserContext>(
   owners: Set<Owner<T>>,
@@ -84,53 +84,53 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
     const allocated = await bounded(
       owner.creation.catch(() => undefined),
       phase,
-    );
-    if (allocated === resource) await stopBrowserResource(owners, owner, undefined, orphans);
+    )
+    if (allocated === resource) await stopBrowserResource(owners, owner, undefined, orphans)
   }
 }
 /** Register ownership before allocation. Unconfirmed shutdown stops admission;
  * bounded cleanup attempts every resource, retaining profiles for outer teardown. */
 export class BrowserRunnerLifecycle {
-  private directories = new Set<Promise<string>>();
-  private removals: Promise<void> = Promise.resolve();
-  private browsers = new Set<Owner<Browser>>();
-  private contexts = new Set<Owner<BrowserContext>>();
-  private readonly resolvedBrowsers = new WeakMap<Browser, Owner<Browser>>();
-  private readonly resolvedContexts = new WeakMap<BrowserContext, Owner<BrowserContext>>();
-  private cleaning?: Promise<void>;
-  private admissionStopped = false;
-  private controllerInterruption = false;
-  private server?: ReturnType<typeof Bun.serve>;
-  private previousTmp = process.env.TMPDIR;
-  private ownedTmp = false;
+  private directories = new Set<Promise<string>>()
+  private removals: Promise<void> = Promise.resolve()
+  private browsers = new Set<Owner<Browser>>()
+  private contexts = new Set<Owner<BrowserContext>>()
+  private readonly resolvedBrowsers = new WeakMap<Browser, Owner<Browser>>()
+  private readonly resolvedContexts = new WeakMap<BrowserContext, Owner<BrowserContext>>()
+  private cleaning?: Promise<void>
+  private admissionStopped = false
+  private controllerInterruption = false
+  private server?: ReturnType<typeof Bun.serve>
+  private previousTmp = process.env.TMPDIR
+  private ownedTmp = false
   /** The only process signal owner: Playwright's handlers are disabled at launch so
    * they cannot kill browsers or exit mid-cleanup. A repeated signal joins the
    * running teardown; the process exits only after cleanup settles or the hard fence. */
   /** Ends teardown's wait for a browser's orphaned processes: aborted by an interruption or by
    * the signal `close()` was given. */
-  private readonly teardown = new AbortController();
+  private readonly teardown = new AbortController()
   private interrupted = () => {
-    if (this.controllerInterruption) return;
-    this.controllerInterruption = true;
-    this.teardown.abort("interrupted");
+    if (this.controllerInterruption) return
+    this.controllerInterruption = true
+    this.teardown.abort("interrupted")
     void this.close()
       .catch(console.error)
-      .finally(() => process.exit(1));
-  };
-  private deadline: ReturnType<typeof setTimeout> | undefined;
-  scratch = "";
+      .finally(() => process.exit(1))
+  }
+  private deadline: ReturnType<typeof setTimeout> | undefined
+  scratch = ""
   get controllerInterrupted(): boolean {
-    return this.controllerInterruption;
+    return this.controllerInterruption
   }
   get remaining(): { browsers: number; contexts: number; directories: number } {
     return {
       browsers: this.browsers.size,
       contexts: this.contexts.size,
       directories: this.directories.size,
-    };
+    }
   }
   stopAdmission(): void {
-    this.admissionStopped = true;
+    this.admissionStopped = true
   }
   constructor(
     timeoutMs = 600_000,
@@ -138,68 +138,68 @@ export class BrowserRunnerLifecycle {
     private observeBrowserClose?: ResourceCloseObserver,
     private readonly interruption: "standalone" | "caller" = "standalone",
   ) {
-    if (interruption === "caller") return;
-    for (const signal of SIGNALS) process.on(signal, this.interrupted);
+    if (interruption === "caller") return
+    for (const signal of SIGNALS) process.on(signal, this.interrupted)
     this.deadline = setTimeout(() => {
-      console.error("Browser runner timed out");
-      this.interrupted();
-    }, timeoutMs);
+      console.error("Browser runner timed out")
+      this.interrupted()
+    }, timeoutMs)
   }
   private assertLive(): void {
     if (this.cleaning || this.admissionStopped)
-      throw new Error("Browser runner is shutting down; no further admission");
+      throw new Error("Browser runner is shutting down; no further admission")
   }
   async directory(root: string, prefix: string): Promise<string> {
-    this.assertLive();
-    await mkdir(root, { recursive: true });
-    this.assertLive();
-    const creation = mkdtemp(resolve(root, prefix));
-    this.directories.add(creation);
-    const path = await creation;
-    this.assertLive();
-    return path;
+    this.assertLive()
+    await mkdir(root, { recursive: true })
+    this.assertLive()
+    const creation = mkdtemp(resolve(root, prefix))
+    this.directories.add(creation)
+    const path = await creation
+    this.assertLive()
+    return path
   }
   private async hasShortTmpDir(): Promise<boolean> {
-    if (!process.env.TMPDIR) return false;
+    if (!process.env.TMPDIR) return false
     try {
-      const resolved = await realpath(process.env.TMPDIR);
-      return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory();
+      const resolved = await realpath(process.env.TMPDIR)
+      return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory()
     } catch {
-      return false;
+      return false
     }
   }
   private restoreTmp(): void {
-    if (!this.ownedTmp) return;
-    if (this.previousTmp === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = this.previousTmp;
-    this.ownedTmp = false;
+    if (!this.ownedTmp) return
+    if (this.previousTmp === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = this.previousTmp
+    this.ownedTmp = false
   }
   async init(
     root = process.env.STORAGE_SCRATCH_ROOT ??
       process.env.TMPDIR ??
       (process.platform === "darwin" ? resolve(homedir(), "tmp") : "/work/tmp"),
   ): Promise<void> {
-    this.scratch = await this.directory(root, "w-");
+    this.scratch = await this.directory(root, "w-")
     // The remote dispatcher or an embedding caller already owns a physically short
     // TMPDIR. Do not add another profile component or mutate process-global TMPDIR.
     const keepExistingTmp =
       this.interruption === "caller" ||
-      (Boolean(process.env.TMPDIR) && process.env.TMPDIR === process.env.SCRATCH);
-    if (keepExistingTmp && (await this.hasShortTmpDir())) return;
+      (Boolean(process.env.TMPDIR) && process.env.TMPDIR === process.env.SCRATCH)
+    if (keepExistingTmp && (await this.hasShortTmpDir())) return
     if (Buffer.byteLength(await realpath(this.scratch), "utf8") > 48)
-      throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR");
-    this.assertLive();
-    this.previousTmp = process.env.TMPDIR;
-    this.ownedTmp = true;
-    process.env.TMPDIR = this.scratch;
+      throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR")
+    this.assertLive()
+    this.previousTmp = process.env.TMPDIR
+    this.ownedTmp = true
+    process.env.TMPDIR = this.scratch
   }
   async removeDirectory(path: string): Promise<void> {
     // One removal at a time: a profile and its enclosing scratch directory can be
     // removed concurrently by the caller's teardown and an interrupted cleanup. The
     // queue follows the real deletion; the bound applies only to this caller's wait.
-    const deletion = this.removals.then(() => removeTree(path));
-    this.removals = deletion.catch(() => {});
-    await bounded(deletion, `remove ${path}`);
+    const deletion = this.removals.then(() => removeTree(path))
+    this.removals = deletion.catch(() => {})
+    await bounded(deletion, `remove ${path}`)
     for (const pending of this.directories)
       if (
         (await bounded(
@@ -207,29 +207,29 @@ export class BrowserRunnerLifecycle {
           "directory allocation",
         )) === path
       )
-        this.directories.delete(pending);
+        this.directories.delete(pending)
   }
   serve(
     routes: Record<string, Blob | string>,
     port = 0,
     getObserver: () => NavigationServerObserver = () => () => {},
   ): string {
-    this.assertLive();
-    if (this.server) throw new Error("Runner already owns a server");
+    this.assertLive()
+    if (this.server) throw new Error("Runner already owns a server")
     this.server = Bun.serve({
       hostname: "127.0.0.1",
       port,
       fetch(request) {
         // Bind the case at request arrival so a later abort cannot enter another case.
-        return storageNavigationResponse(request, routes, acquireNavigationObserver(getObserver));
+        return storageNavigationResponse(request, routes, acquireNavigationObserver(getObserver))
       },
       error(error) {
         try {
-          acquireNavigationObserver(getObserver)(navigationServerError(error));
+          acquireNavigationObserver(getObserver)(navigationServerError(error))
         } catch {}
       },
-    });
-    return `http://127.0.0.1:${this.server.port}`;
+    })
+    return `http://127.0.0.1:${this.server.port}`
   }
   private launchOptions(env?: Readonly<Record<string, string>>) {
     return {
@@ -241,7 +241,7 @@ export class BrowserRunnerLifecycle {
       downloadsPath: this.scratch,
       tracesDir: this.scratch,
       ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
-    };
+    }
   }
   private failedLaunchConfirmation(name: keyof typeof engines) {
     return (error: unknown, deadline: number) =>
@@ -251,50 +251,50 @@ export class BrowserRunnerLifecycle {
         deadline,
         // The embedded host reports the original launch failure through start().
         this.interruption === "standalone" ? { cause: error } : undefined,
-      );
+      )
   }
   async launch(
     name: keyof typeof engines,
     env?: Readonly<Record<string, string>>,
   ): Promise<Browser> {
-    this.assertLive();
+    this.assertLive()
     if (name === "firefox") {
       // Playwright allocates the temporary profile before checking its bundled executable.
-      const executable = engines.firefox.executablePath();
+      const executable = engines.firefox.executablePath()
       if (!(await Bun.file(executable).exists()))
         throw new Error(
           `Firefox executable doesn't exist at ${executable}. Run bunx playwright install firefox.`,
-        );
-      this.assertLive();
+        )
+      this.assertLive()
     }
     const { creation, processes } = launchTracked(name, this.launchOptions(env), (options) =>
       engines[name].launch(options),
-    );
+    )
     const owner: Owner<Browser> = {
       confirmFailedLaunch: this.failedLaunchConfirmation(name),
       observeClose: this.observeBrowserClose,
       creation: creation.catch((error: unknown) => launchFailure(name, error)),
       processes,
       stopped: false,
-    };
-    this.browsers.add(owner);
-    const browser = await owner.creation;
-    this.resolvedBrowsers.set(browser, owner);
-    this.assertLive();
-    return browser;
+    }
+    this.browsers.add(owner)
+    const browser = await owner.creation
+    this.resolvedBrowsers.set(browser, owner)
+    this.assertLive()
+    return browser
   }
   async newContext(browser: Browser): Promise<BrowserContext> {
-    this.assertLive();
+    this.assertLive()
     const owner: Owner<BrowserContext> = {
       creation: browser.newContext(),
       parent: this.resolvedBrowsers.get(browser),
       stopped: false,
-    };
-    this.contexts.add(owner);
-    const context = await owner.creation;
-    this.resolvedContexts.set(context, owner);
-    this.assertLive();
-    return context;
+    }
+    this.contexts.add(owner)
+    const context = await owner.creation
+    this.resolvedContexts.set(context, owner)
+    this.assertLive()
+    return context
   }
   /** `env` adds to this process's environment for the browser, never replaces it. */
   async persistent(
@@ -303,70 +303,70 @@ export class BrowserRunnerLifecycle {
     args?: readonly string[],
     env?: Readonly<Record<string, string>>,
   ): Promise<BrowserContext> {
-    this.assertLive();
+    this.assertLive()
     const options = {
       ...this.launchOptions(env),
       ...(args === undefined ? {} : { args: Array.from(args) }),
-    };
+    }
     const { creation, processes } = launchTracked(name, options, (tagged) =>
       engines[name].launchPersistentContext(profile, tagged),
-    );
+    )
     const owner: Owner<BrowserContext> = {
       confirmFailedLaunch: this.failedLaunchConfirmation(name),
       creation: creation.catch((error: unknown) => launchFailure(name, error)),
       processes,
       stopped: false,
-    };
-    this.contexts.add(owner);
-    const context = await owner.creation;
-    this.resolvedContexts.set(context, owner);
-    const browser = context.browser();
-    if (browser) {
-      owner.parent = { creation: Promise.resolve(browser), processes, stopped: false };
-      this.browsers.add(owner.parent);
-      this.resolvedBrowsers.set(browser, owner.parent);
     }
-    this.assertLive();
-    return context;
+    this.contexts.add(owner)
+    const context = await owner.creation
+    this.resolvedContexts.set(context, owner)
+    const browser = context.browser()
+    if (browser) {
+      owner.parent = { creation: Promise.resolve(browser), processes, stopped: false }
+      this.browsers.add(owner.parent)
+      this.resolvedBrowsers.set(browser, owner.parent)
+    }
+    this.assertLive()
+    return context
   }
   async closeContext(context: BrowserContext): Promise<void> {
     try {
-      const direct = this.resolvedContexts.get(context);
+      const direct = this.resolvedContexts.get(context)
       if (direct)
-        await stopBrowserResource(this.contexts, direct, this.cleanupTimeoutMs, this.orphans);
-      else await closeMatchingResource(this.contexts, context, "context allocation", this.orphans);
-      const browser = context.browser();
-      if (browser) await this.closeBrowser(browser);
+        await stopBrowserResource(this.contexts, direct, this.cleanupTimeoutMs, this.orphans)
+      else await closeMatchingResource(this.contexts, context, "context allocation", this.orphans)
+      const browser = context.browser()
+      if (browser) await this.closeBrowser(browser)
     } catch (error) {
-      this.admissionStopped = true;
-      throw error;
+      this.admissionStopped = true
+      throw error
     }
   }
   async closeBrowser(browser: Browser): Promise<void> {
     try {
-      const direct = this.resolvedBrowsers.get(browser);
+      const direct = this.resolvedBrowsers.get(browser)
       if (direct) {
-        await stopBrowserResource(this.browsers, direct, this.cleanupTimeoutMs, this.orphans);
-        this.releaseClosedContexts(direct);
-        return;
+        await stopBrowserResource(this.browsers, direct, this.cleanupTimeoutMs, this.orphans)
+        this.releaseClosedContexts(direct)
+        return
       }
-      await closeMatchingResource(this.browsers, browser, "browser allocation", this.orphans);
+      await closeMatchingResource(this.browsers, browser, "browser allocation", this.orphans)
     } catch (error) {
-      this.admissionStopped = true;
-      throw error;
+      this.admissionStopped = true
+      throw error
     }
   }
   private reportDirectories(): Promise<string[]> {
     return Promise.all(
       Array.from(this.directories, (pending) => bounded(pending, "directory report").catch(String)),
-    );
+    )
   }
   private async stopContexts(failures: unknown[]): Promise<void> {
     for (const owner of this.contexts) {
       try {
-        await stopBrowserResource(this.contexts, owner, this.cleanupTimeoutMs, this.orphans);
+        await stopBrowserResource(this.contexts, owner, this.cleanupTimeoutMs, this.orphans)
       } catch (error) {
-        failures.push(error);
+        failures.push(error)
       }
     }
   }
@@ -374,36 +374,36 @@ export class BrowserRunnerLifecycle {
     // A known enclosing browser's confirmed closure proves only its own
     // contexts dead. An empty browser set proves nothing about an unresolved
     // independent persistent launch or a context with browser() === null.
-    if (!owner.stopped) return;
+    if (!owner.stopped) return
     for (const context of this.contexts) {
-      if (context.parent !== owner) continue;
-      context.stopped = true;
-      this.contexts.delete(context);
+      if (context.parent !== owner) continue
+      context.stopped = true
+      this.contexts.delete(context)
     }
   }
   private async stopBrowsers(failures: unknown[]): Promise<void> {
     for (const owner of this.browsers) {
       try {
-        await stopBrowserResource(this.browsers, owner, this.cleanupTimeoutMs, this.orphans);
+        await stopBrowserResource(this.browsers, owner, this.cleanupTimeoutMs, this.orphans)
       } catch (error) {
-        failures.push(error);
+        failures.push(error)
       }
-      this.releaseClosedContexts(owner);
+      this.releaseClosedContexts(owner)
     }
   }
   private async removePendingDirectory(pending: Promise<string>): Promise<void> {
     const path = await bounded(
       pending.catch(() => undefined),
       "directory allocation",
-    );
-    if (path) await this.removeDirectory(path);
+    )
+    if (path) await this.removeDirectory(path)
   }
   private async removeDirectories(failures: unknown[]): Promise<void> {
     for (const pending of Array.from(this.directories)) {
       try {
-        await this.removePendingDirectory(pending);
+        await this.removePendingDirectory(pending)
       } catch (error) {
-        failures.push(error);
+        failures.push(error)
       }
     }
   }
@@ -413,48 +413,47 @@ export class BrowserRunnerLifecycle {
     const hardStop =
       this.interruption === "standalone"
         ? setTimeout(() => {
-            console.error("Browser cleanup exceeded its 60-second fence");
-            process.exit(1);
+            console.error("Browser cleanup exceeded its 60-second fence")
+            process.exit(1)
           }, 60000)
-        : undefined;
-    const failures: unknown[] = [];
+        : undefined
+    const failures: unknown[] = []
     try {
-      await this.stopContexts(failures);
-      await this.stopBrowsers(failures);
+      await this.stopContexts(failures)
+      await this.stopBrowsers(failures)
       try {
-        this.server?.stop(true);
+        this.server?.stop(true)
       } catch (error) {
-        failures.push(error);
+        failures.push(error)
       }
-      if (!this.contexts.size && !this.browsers.size) await this.removeDirectories(failures);
+      if (!this.contexts.size && !this.browsers.size) await this.removeDirectories(failures)
       if (this.directories.size)
         console.error(
           "Retained owned directories for outer teardown",
           await this.reportDirectories(),
-        );
+        )
       if (failures.length)
-        throw new SerializableAggregateError(failures, "Browser runner cleanup failed");
+        throw new SerializableAggregateError(failures, "Browser runner cleanup failed")
     } finally {
-      this.restoreTmp();
-      clearTimeout(hardStop);
-      clearTimeout(this.deadline);
+      this.restoreTmp()
+      clearTimeout(hardStop)
+      clearTimeout(this.deadline)
       if (this.interruption === "standalone")
-        for (const signal of SIGNALS) process.removeListener(signal, this.interrupted);
+        for (const signal of SIGNALS) process.removeListener(signal, this.interrupted)
     }
   }
   private get orphans(): OrphanWait {
-    return { signal: this.teardown.signal };
+    return { signal: this.teardown.signal }
   }
   /** Stops every owned resource. `signal` ends the wait for a browser's orphaned processes. */
   close(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) this.teardown.abort(signal.reason);
-    else
-      signal?.addEventListener("abort", () => this.teardown.abort(signal.reason), { once: true });
-    return (this.cleaning ??= this.cleanup());
+    if (signal?.aborted) this.teardown.abort(signal.reason)
+    else signal?.addEventListener("abort", () => this.teardown.abort(signal.reason), { once: true })
+    return (this.cleaning ??= this.cleanup())
   }
 }
 export async function browserBundle(path: string): Promise<Blob> {
-  const build = await Bun.build({ entrypoints: [path], target: "browser" });
-  if (!build.success) throw new AggregateError(build.logs, `Browser bundle failed: ${path}`);
-  return build.outputs[0]!;
+  const build = await Bun.build({ entrypoints: [path], target: "browser" })
+  if (!build.success) throw new AggregateError(build.logs, `Browser bundle failed: ${path}`)
+  return build.outputs[0]!
 }

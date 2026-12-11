@@ -1,6 +1,6 @@
-import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-guest-module.ts";
+import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-guest-module.ts"
 
-export type DescriptorCase = "read" | "write";
+export type DescriptorCase = "read" | "write"
 export const fdLayout = {
   childReady: 0,
   cursorReady: 4,
@@ -14,10 +14,10 @@ export const fdLayout = {
   replacement: 512,
   after: 576,
   status: [1024, 1056, 1088, 1120, 1152],
-} as const;
+} as const
 
 function checked(instructions: number[]): number[] {
-  return instructions.concat([0x04, 0x40, 0x00, 0x0b]);
+  return instructions.concat([0x04, 0x40, 0x00, 0x0b])
 }
 function io(kind: DescriptorCase, fd: number, address: number, length: number): number[] {
   return store(address, i32(address + 32)).concat(
@@ -27,27 +27,27 @@ function io(kind: DescriptorCase, fd: number, address: number, length: number): 
     i32(1),
     i32(address + 8),
     call(kind === "read" ? 1 : 2),
-  );
+  )
 }
 function tell(address: number): number[] {
-  return checked(i32(4).concat(i32(address), call(4)));
+  return checked(i32(4).concat(i32(address), call(4)))
 }
 function seek(offset: bigint, address: number): number[] {
-  return checked(i32(4).concat(i64(offset), i32(1), i32(address), call(3)));
+  return checked(i32(4).concat(i64(offset), i32(1), i32(address), call(3)))
 }
 function signal(address: number): number[] {
-  return store(address, i32(1)).concat(notify(address));
+  return store(address, i32(1)).concat(notify(address))
 }
 function pipe(byte: number, address: number): number[] {
-  return store(address + 32, i32(byte)).concat(checked(io("write", 1, address, 1)));
+  return store(address + 32, i32(byte)).concat(checked(io("write", 1, address, 1)))
 }
 
 function stat(address: number): number[] {
-  return checked(i32(4).concat(i32(address), call(6)));
+  return checked(i32(4).concat(i32(address), call(6)))
 }
 
 export function descriptorModule(selected: DescriptorCase): Uint8Array<ArrayBuffer> {
-  const p = fdLayout;
+  const p = fdLayout
   return guestModule({
     imports: [
       { module: "wasi", name: "thread-spawn", params: [0x7f] },
@@ -98,5 +98,5 @@ export function descriptorModule(selected: DescriptorCase): Uint8Array<ArrayBuff
       pipe(82, 960),
       wait32(p.childRelease),
     ),
-  });
+  })
 }

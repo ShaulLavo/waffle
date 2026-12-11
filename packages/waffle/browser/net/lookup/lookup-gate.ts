@@ -13,13 +13,13 @@ export function settleGate<T>(
   closing: AbortSignal,
   work: (stop: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  const stop = AbortSignal.any([closing, signal]);
-  if (stop.aborted) return Promise.reject(stop.reason);
-  const gate = Promise.withResolvers<T>();
-  const stopped = () => gate.reject(stop.reason);
-  stop.addEventListener("abort", stopped, { once: true });
+  const stop = AbortSignal.any([closing, signal])
+  if (stop.aborted) return Promise.reject(stop.reason)
+  const gate = Promise.withResolvers<T>()
+  const stopped = () => gate.reject(stop.reason)
+  stop.addEventListener("abort", stopped, { once: true })
   new Promise<T>((resolve) => resolve(work(stop)))
     .then(gate.resolve, gate.reject)
-    .finally(() => stop.removeEventListener("abort", stopped));
-  return gate.promise;
+    .finally(() => stop.removeEventListener("abort", stopped))
+  return gate.promise
 }

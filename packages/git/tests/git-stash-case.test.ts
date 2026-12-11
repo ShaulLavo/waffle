@@ -1,5 +1,5 @@
-import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
 import {
   cpSync,
   existsSync,
@@ -13,14 +13,14 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { test } from "node:test";
-import { runGit } from "../src/git-command.ts";
-import type { GitFilesystem } from "../src/git-types.ts";
-import { nodeGitFilesystem } from "../src/node-filesystem.ts";
-import { captureGit } from "./helpers/git-output.ts";
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { test } from "node:test"
+import { runGit } from "../src/git-command.ts"
+import type { GitFilesystem } from "../src/git-types.ts"
+import { nodeGitFilesystem } from "../src/node-filesystem.ts"
+import { captureGit } from "./helpers/git-output.ts"
 
 const environment = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -36,13 +36,13 @@ const environment = {
   GIT_COMMITTER_EMAIL: "casing@example.invalid",
   GIT_AUTHOR_DATE: "1700000000 +0000",
   GIT_COMMITTER_DATE: "1700000000 +0000",
-};
+}
 
-type Git = (...args: string[]) => string;
+type Git = (...args: string[]) => string
 
 function nativeIn(dir: string): Git {
   return (...args) =>
-    execFileSync("git", args, { cwd: dir, env: environment, encoding: "utf8", stdio: "pipe" });
+    execFileSync("git", args, { cwd: dir, env: environment, encoding: "utf8", stdio: "pipe" })
 }
 
 /**
@@ -52,7 +52,7 @@ function nativeIn(dir: string): Git {
  * other names, such as a dotless `ı` or one holding a zero-width joiner, which no test uses.
  */
 function folded(name: string) {
-  return name.toUpperCase().toLowerCase().normalize("NFD");
+  return name.toUpperCase().toLowerCase().normalize("NFD")
 }
 
 /**
@@ -65,19 +65,19 @@ function folded(name: string) {
  */
 function caseFolding(root: string, folds: (dir: string) => boolean): GitFilesystem {
   const stored = (path: string) => {
-    if (!path.startsWith(`${root}/`)) return path;
-    let found = "";
+    if (!path.startsWith(`${root}/`)) return path
+    let found = ""
     for (const name of path.slice(root.length + 1).split("/")) {
-      const parent = join(root, found);
-      const exact = existsSync(join(parent, name)) || !folds(found);
+      const parent = join(root, found)
+      const exact = existsSync(join(parent, name)) || !folds(found)
       const match = exact
         ? name
-        : (readdirOrNone(parent).find((entry) => folded(entry) === folded(name)) ?? name);
-      found = found ? `${found}/${match}` : match;
+        : (readdirOrNone(parent).find((entry) => folded(entry) === folded(name)) ?? name)
+      found = found ? `${found}/${match}` : match
     }
-    return join(root, found);
-  };
-  const node = nodeGitFilesystem.promises;
+    return join(root, found)
+  }
+  const node = nodeGitFilesystem.promises
   // Every method returns a promise, as upstream's probe of a promise filesystem expects.
   return {
     caller: nodeGitFilesystem.caller,
@@ -95,134 +95,134 @@ function caseFolding(root: string, folds: (dir: string) => boolean): GitFilesyst
       symlink: async (target, path) => node.symlink(target, stored(path)),
       realpath: async (path) => node.realpath(stored(path)),
     },
-  };
+  }
 }
 
 function readdirOrNone(path: string) {
   try {
-    return readdirSync(path);
+    return readdirSync(path)
   } catch {
-    return [];
+    return []
   }
 }
 
 /** Whether `dir` keeps names apart that differ only in case, as most Linux filesystems do. */
 function keepsCase(dir: string) {
-  writeFileSync(join(dir, "case-probe"), "");
-  const apart = !existsSync(join(dir, "CASE-PROBE"));
-  rmSync(join(dir, "case-probe"));
-  return apart;
+  writeFileSync(join(dir, "case-probe"), "")
+  const apart = !existsSync(join(dir, "CASE-PROBE"))
+  rmSync(join(dir, "case-probe"))
+  return apart
 }
 
-const hostKeepsCase = keepsCase(tmpdir());
+const hostKeepsCase = keepsCase(tmpdir())
 
 const write = (dir: string, files: Record<string, string>) => {
   for (const [path, bytes] of Object.entries(files)) {
-    mkdirSync(dirname(join(dir, path)), { recursive: true });
-    writeFileSync(join(dir, path), bytes);
+    mkdirSync(dirname(join(dir, path)), { recursive: true })
+    writeFileSync(join(dir, path), bytes)
   }
-};
+}
 
 /** Rename through another name, as a case-only rename needs on a filesystem that folds names. */
 const renameCase = (dir: string, from: string, to: string) => {
-  renameSync(join(dir, from), join(dir, `${to}.renaming`));
-  renameSync(join(dir, `${to}.renaming`), join(dir, to));
-};
+  renameSync(join(dir, from), join(dir, `${to}.renaming`))
+  renameSync(join(dir, `${to}.renaming`), join(dir, to))
+}
 
 const overwritten = (path: string) =>
-  `error: The following untracked working tree files would be overwritten by merge:\n\t${path}\nPlease move or remove them before you merge.\nAborting\n`;
+  `error: The following untracked working tree files would be overwritten by merge:\n\t${path}\nPlease move or remove them before you merge.\nAborting\n`
 
 const lost = (path: string) =>
-  `error: Updating the following directories would lose untracked files in them:\n\t${path}\n\nAborting\n`;
+  `error: Updating the following directories would lose untracked files in them:\n\t${path}\n\nAborting\n`
 
 const localChanges = (path: string) =>
-  `error: Your local changes to the following files would be overwritten by merge:\n\t${path}\nPlease commit your changes or stash them before you merge.\nAborting\n`;
+  `error: Your local changes to the following files would be overwritten by merge:\n\t${path}\nPlease commit your changes or stash them before you merge.\nAborting\n`
 
-const everywhere = () => true;
+const everywhere = () => true
 
 interface Case {
-  readonly name: string;
+  readonly name: string
   /** Which directories fold names, by stored name; the work tree is `""`. */
-  readonly folds?: (dir: string) => boolean;
-  readonly ignoreCase?: boolean;
+  readonly folds?: (dir: string) => boolean
+  readonly ignoreCase?: boolean
   /** Run in a repository whose `main` holds `f`; it ends with a stash. */
-  readonly setup: (dir: string, git: Git) => void;
-  readonly argv?: string[];
-  readonly status: number;
-  readonly stderr: string;
+  readonly setup: (dir: string, git: Git) => void
+  readonly argv?: string[]
+  readonly status: number
+  readonly stderr: string
   /** The work tree's files afterwards, by stored name, a link as `-> <target>`. */
-  readonly files: Record<string, string>;
+  readonly files: Record<string, string>
   /** The index's paths afterwards. */
-  readonly index: string[];
-  readonly kept: boolean;
+  readonly index: string[]
+  readonly kept: boolean
   /** Whether `AUTO_MERGE` is left, when the case checks it. */
-  readonly autoMerge?: boolean;
+  readonly autoMerge?: boolean
   /** Where the command runs, by stored name; the work tree is `""`. */
-  readonly at?: string;
+  readonly at?: string
 }
 
 const addN = (dir: string, git: Git) => {
-  write(dir, { n: "n stashed\n" });
-  git("add", "n");
-  git("stash", "-q");
-};
+  write(dir, { n: "n stashed\n" })
+  git("add", "n")
+  git("stash", "-q")
+}
 
 /** Commit `d/keep`, stash a new `d/n`, and rename `d` to `D`. */
 const addDn = (dir: string, git: Git) => {
-  write(dir, { "d/keep": "keep\n" });
-  git("add", "d");
-  git("commit", "-q", "-m", "d");
-  write(dir, { "d/n": "n stashed\n" });
-  git("add", "d/n");
-  git("stash", "-q");
-  renameCase(dir, "d", "D");
-};
+  write(dir, { "d/keep": "keep\n" })
+  git("add", "d")
+  git("commit", "-q", "-m", "d")
+  write(dir, { "d/n": "n stashed\n" })
+  git("add", "d/n")
+  git("stash", "-q")
+  renameCase(dir, "d", "D")
+}
 
 /** Commit `n`, stash a change to it, and rename it to `N`. */
 const changeN = (dir: string, git: Git) => {
-  write(dir, { n: "n\n" });
-  git("add", "n");
-  git("commit", "-q", "-m", "n");
-  write(dir, { n: "n\nstashed\n" });
-  git("stash", "-q");
-  renameCase(dir, "n", "N");
-};
+  write(dir, { n: "n\n" })
+  git("add", "n")
+  git("commit", "-q", "-m", "n")
+  write(dir, { n: "n\nstashed\n" })
+  git("stash", "-q")
+  renameCase(dir, "n", "N")
+}
 
 /** Stash a new `nn`, then stage `NN`. */
 const stageNN = (dir: string, git: Git) => {
-  write(dir, { nn: "nn stashed\n" });
-  git("add", "nn");
-  git("stash", "-q");
-  write(dir, { NN: "NN staged\n" });
-  git("add", "NN");
-};
+  write(dir, { nn: "nn stashed\n" })
+  git("add", "nn")
+  git("stash", "-q")
+  write(dir, { NN: "NN staged\n" })
+  git("add", "NN")
+}
 
 /**
  * Commit `n`, stash a change to it and a new `m`, then replace `n` with a directory `dir` holding
  * `x` and leave an ignored `m` where the stash adds one.
  */
 const directoryForN = (dir: string, git: Git, name: string) => {
-  write(dir, { n: "n\n" });
-  git("add", "n");
-  git("commit", "-q", "-m", "n");
-  write(dir, { n: "n stashed\n", m: "m stashed\n" });
-  git("add", "m");
-  git("stash", "-q");
-  rmSync(join(dir, "n"));
-  write(dir, { [`${name}/x`]: "x\n", ".git/info/exclude": "m\n", m: "ignored m\n" });
-};
+  write(dir, { n: "n\n" })
+  git("add", "n")
+  git("commit", "-q", "-m", "n")
+  write(dir, { n: "n stashed\n", m: "m stashed\n" })
+  git("add", "m")
+  git("stash", "-q")
+  rmSync(join(dir, "n"))
+  write(dir, { [`${name}/x`]: "x\n", ".git/info/exclude": "m\n", m: "ignored m\n" })
+}
 
 const cases: Case[] = [
   {
     name: "a directory N where a tracked n was, which the stash deletes, run from N",
     setup: (dir, git) => {
-      write(dir, { n: "n\n" });
-      git("add", "n");
-      git("commit", "-q", "-m", "n");
-      git("rm", "-q", "n");
-      git("stash", "-q");
-      rmSync(join(dir, "n"));
-      mkdirSync(join(dir, "N"));
+      write(dir, { n: "n\n" })
+      git("add", "n")
+      git("commit", "-q", "-m", "n")
+      git("rm", "-q", "n")
+      git("stash", "-q")
+      rmSync(join(dir, "n"))
+      mkdirSync(join(dir, "N"))
     },
     at: "N",
     status: 128,
@@ -236,13 +236,13 @@ const cases: Case[] = [
   {
     name: "a directory N/x where a tracked n was, which the stash deletes",
     setup: (dir, git) => {
-      write(dir, { n: "n\n" });
-      git("add", "n");
-      git("commit", "-q", "-m", "n");
-      git("rm", "-q", "n");
-      git("stash", "-q");
-      rmSync(join(dir, "n"));
-      write(dir, { "N/x": "x\n" });
+      write(dir, { n: "n\n" })
+      git("add", "n")
+      git("commit", "-q", "-m", "n")
+      git("rm", "-q", "n")
+      git("stash", "-q")
+      rmSync(join(dir, "n"))
+      write(dir, { "N/x": "x\n" })
     },
     status: 128,
     stderr: lost("n"),
@@ -264,8 +264,8 @@ const cases: Case[] = [
   {
     name: "a directory N/x where a tracked n was, without core.fileMode",
     setup: (dir, git) => {
-      git("config", "core.filemode", "false");
-      directoryForN(dir, git, "N");
+      git("config", "core.filemode", "false")
+      directoryForN(dir, git, "N")
     },
     argv: ["stash", "apply", "--index"],
     status: 128,
@@ -278,8 +278,8 @@ const cases: Case[] = [
   {
     name: "an untracked N where the stash adds n",
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { N: "unique\n" });
+      addN(dir, git)
+      write(dir, { N: "unique\n" })
     },
     status: 128,
     stderr: overwritten("n"),
@@ -290,8 +290,8 @@ const cases: Case[] = [
   {
     name: "an untracked N where the stash adds n and its index",
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { N: "unique\n" });
+      addN(dir, git)
+      write(dir, { N: "unique\n" })
     },
     argv: ["stash", "pop", "--index"],
     status: 128,
@@ -304,8 +304,8 @@ const cases: Case[] = [
     name: "an untracked N where the stash adds n, without core.ignoreCase",
     ignoreCase: false,
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { N: "unique\n" });
+      addN(dir, git)
+      write(dir, { N: "unique\n" })
     },
     status: 128,
     stderr: overwritten("n"),
@@ -317,8 +317,8 @@ const cases: Case[] = [
     name: "an N excluded without core.ignoreCase, where the stash adds n",
     ignoreCase: false,
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { ".git/info/exclude": "N\n", N: "unique\n" });
+      addN(dir, git)
+      write(dir, { ".git/info/exclude": "N\n", N: "unique\n" })
     },
     status: 128,
     stderr: overwritten("n"),
@@ -329,10 +329,10 @@ const cases: Case[] = [
   {
     name: "an untracked N where the stash adds n/x",
     setup: (dir, git) => {
-      write(dir, { "n/x": "x stashed\n" });
-      git("add", "n");
-      git("stash", "-q");
-      write(dir, { N: "unique\n" });
+      write(dir, { "n/x": "x stashed\n" })
+      git("add", "n")
+      git("stash", "-q")
+      write(dir, { N: "unique\n" })
     },
     status: 128,
     stderr: overwritten("n"),
@@ -343,8 +343,8 @@ const cases: Case[] = [
   {
     name: "an untracked directory N where the stash adds n",
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { "N/inside": "unique\n" });
+      addN(dir, git)
+      write(dir, { "N/inside": "unique\n" })
     },
     status: 128,
     stderr: lost("n"),
@@ -355,10 +355,10 @@ const cases: Case[] = [
   {
     name: "an untracked Ä where the stash adds ä",
     setup: (dir, git) => {
-      write(dir, { ä: "ä stashed\n" });
-      git("add", "ä");
-      git("stash", "-q");
-      write(dir, { Ä: "unique\n" });
+      write(dir, { ä: "ä stashed\n" })
+      git("add", "ä")
+      git("stash", "-q")
+      write(dir, { Ä: "unique\n" })
     },
     status: 128,
     stderr: overwritten("ä"),
@@ -369,8 +369,8 @@ const cases: Case[] = [
   {
     name: "an untracked D/n where the stash adds d/n",
     setup: (dir, git) => {
-      addDn(dir, git);
-      write(dir, { "D/n": "unique\n" });
+      addDn(dir, git)
+      write(dir, { "D/n": "unique\n" })
     },
     status: 128,
     stderr: overwritten("d/n"),
@@ -381,8 +381,8 @@ const cases: Case[] = [
   {
     name: "a link D/n where the stash adds d/n",
     setup: (dir, git) => {
-      addDn(dir, git);
-      symlinkSync("target", join(dir, "D/n"));
+      addDn(dir, git)
+      symlinkSync("target", join(dir, "D/n"))
     },
     status: 128,
     stderr: overwritten("d/n"),
@@ -393,14 +393,14 @@ const cases: Case[] = [
   {
     name: "a tracked, edited D/n where the stash adds d/n",
     setup: (dir, git) => {
-      write(dir, { "D/keep": "keep\n", "D/n": "D/n\n" });
-      git("add", "D");
-      git("commit", "-q", "-m", "D");
+      write(dir, { "D/keep": "keep\n", "D/n": "D/n\n" })
+      git("add", "D")
+      git("commit", "-q", "-m", "D")
       // With core.ignoreCase, native's add would stage d/n under the indexed D.
-      write(dir, { "d/n": "n stashed\n" });
-      git("-c", "core.ignorecase=false", "add", "d/n");
-      git("-c", "core.ignorecase=false", "stash", "-q");
-      write(dir, { "D/n": "unique\n" });
+      write(dir, { "d/n": "n stashed\n" })
+      git("-c", "core.ignorecase=false", "add", "d/n")
+      git("-c", "core.ignorecase=false", "stash", "-q")
+      write(dir, { "D/n": "unique\n" })
     },
     status: 128,
     stderr: overwritten("d/n"),
@@ -412,13 +412,13 @@ const cases: Case[] = [
     name: "an untracked d/N where the stash adds d/n, in a folding d",
     folds: (dir) => dir === "d",
     setup: (dir, git) => {
-      write(dir, { "d/keep": "keep\n" });
-      git("add", "d");
-      git("commit", "-q", "-m", "d");
-      write(dir, { "d/n": "n stashed\n" });
-      git("add", "d/n");
-      git("stash", "-q");
-      write(dir, { "d/N": "unique\n" });
+      write(dir, { "d/keep": "keep\n" })
+      git("add", "d")
+      git("commit", "-q", "-m", "d")
+      write(dir, { "d/n": "n stashed\n" })
+      git("add", "d/n")
+      git("stash", "-q")
+      write(dir, { "d/N": "unique\n" })
     },
     status: 128,
     stderr: overwritten("d/n"),
@@ -430,13 +430,13 @@ const cases: Case[] = [
     name: "an untracked d/N where the stash adds d/n, in a d that keeps names apart",
     folds: (dir) => dir !== "d",
     setup: (dir, git) => {
-      write(dir, { "d/keep": "keep\n" });
-      git("add", "d");
-      git("commit", "-q", "-m", "d");
-      write(dir, { "d/n": "n stashed\n" });
-      git("add", "d/n");
-      git("stash", "-q");
-      write(dir, { "d/N": "unique\n" });
+      write(dir, { "d/keep": "keep\n" })
+      git("add", "d")
+      git("commit", "-q", "-m", "d")
+      write(dir, { "d/n": "n stashed\n" })
+      git("add", "d/n")
+      git("stash", "-q")
+      write(dir, { "d/N": "unique\n" })
     },
     status: 0,
     stderr: "",
@@ -447,8 +447,8 @@ const cases: Case[] = [
   {
     name: "an ignored N where the stash adds n",
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { ".git/info/exclude": "N\n", N: "unique\n" });
+      addN(dir, git)
+      write(dir, { ".git/info/exclude": "N\n", N: "unique\n" })
     },
     status: 0,
     stderr: "",
@@ -459,9 +459,9 @@ const cases: Case[] = [
   {
     name: "a staged, unchanged N where the stash adds n",
     setup: (dir, git) => {
-      addN(dir, git);
-      write(dir, { N: "N staged\n" });
-      git("add", "N");
+      addN(dir, git)
+      write(dir, { N: "N staged\n" })
+      git("add", "N")
     },
     status: 0,
     stderr: "",
@@ -472,8 +472,8 @@ const cases: Case[] = [
   {
     name: "a staged NN renamed to Nn, where the stash adds nn",
     setup: (dir, git) => {
-      stageNN(dir, git);
-      renameCase(dir, "NN", "Nn");
+      stageNN(dir, git)
+      renameCase(dir, "NN", "Nn")
     },
     status: 0,
     stderr: "",
@@ -484,14 +484,14 @@ const cases: Case[] = [
   {
     name: "a staged NN that a staged Nn differs from, where the stash adds nn",
     setup: (dir, git) => {
-      stageNN(dir, git);
+      stageNN(dir, git)
       const other = execFileSync("git", ["hash-object", "-w", "--stdin"], {
         cwd: dir,
         env: environment,
         input: "other\n",
         encoding: "utf8",
-      }).trim();
-      git("update-index", "--add", "--cacheinfo", `100644,${other},Nn`);
+      }).trim()
+      git("update-index", "--add", "--cacheinfo", `100644,${other},Nn`)
     },
     status: 128,
     stderr: overwritten("nn"),
@@ -502,8 +502,8 @@ const cases: Case[] = [
   {
     name: "a tracked n renamed to N and edited, where the stash changes n",
     setup: (dir, git) => {
-      changeN(dir, git);
-      write(dir, { N: "n\nedited\n" });
+      changeN(dir, git)
+      write(dir, { N: "n\nedited\n" })
     },
     status: 128,
     stderr: localChanges("n"),
@@ -514,9 +514,9 @@ const cases: Case[] = [
   {
     name: "a tracked n renamed to N and written with CRLF, where the stash changes n",
     setup: (dir, git) => {
-      git("config", "core.autocrlf", "input");
-      changeN(dir, git);
-      write(dir, { N: "n\r\n" });
+      git("config", "core.autocrlf", "input")
+      changeN(dir, git)
+      write(dir, { N: "n\r\n" })
     },
     status: 128,
     stderr: localChanges("n"),
@@ -536,9 +536,9 @@ const cases: Case[] = [
   {
     name: "an untracked N where the stash restores an untracked n",
     setup: (dir, git) => {
-      write(dir, { f: "f stashed\n", n: "n stashed\n" });
-      git("stash", "-q", "-u");
-      write(dir, { N: "unique\n" });
+      write(dir, { f: "f stashed\n", n: "n stashed\n" })
+      git("stash", "-q", "-u")
+      write(dir, { N: "unique\n" })
     },
     status: 128,
     stderr: "n already exists, no checkout\nerror: could not restore untracked files from stash\n",
@@ -546,20 +546,20 @@ const cases: Case[] = [
     index: ["f"],
     kept: true,
   },
-];
+]
 
 /** Every file below `dir`, by the name it is stored under, a link as `-> <target>`, `.git` left out. */
 function filesIn(dir: string, prefix = ""): Record<string, string> {
-  const found: Record<string, string> = {};
+  const found: Record<string, string> = {}
   for (const name of readdirSync(join(dir, prefix)).toSorted()) {
-    const path = prefix ? `${prefix}/${name}` : name;
-    if (path === ".git") continue;
-    const stats = lstatSync(join(dir, path));
-    if (stats.isDirectory()) Object.assign(found, filesIn(dir, path));
-    else if (stats.isSymbolicLink()) found[path] = `-> ${readlinkSync(join(dir, path))}`;
-    else found[path] = readFileSync(join(dir, path), "utf8");
+    const path = prefix ? `${prefix}/${name}` : name
+    if (path === ".git") continue
+    const stats = lstatSync(join(dir, path))
+    if (stats.isDirectory()) Object.assign(found, filesIn(dir, path))
+    else if (stats.isSymbolicLink()) found[path] = `-> ${readlinkSync(join(dir, path))}`
+    else found[path] = readFileSync(join(dir, path), "utf8")
   }
-  return found;
+  return found
 }
 
 /**
@@ -581,73 +581,73 @@ for (const {
 } of cases)
   test(`git ${argv.join(" ")} over ${name} matches native on a folding filesystem`, async (t) => {
     if (!hostKeepsCase)
-      return t.skip("the temporary directory folds names, which the wrapper models");
-    const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+      return t.skip("the temporary directory folds names, which the wrapper models")
+    const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"))
     try {
-      const git = nativeIn(dir);
-      git("init", "-q", "-b", "main");
-      git("config", "core.ignorecase", String(ignoreCase));
-      write(dir, { f: "f\n" });
-      git("add", "f");
-      git("commit", "-q", "-m", "base");
-      setup(dir, git);
-      const stashes = git("stash", "list");
+      const git = nativeIn(dir)
+      git("init", "-q", "-b", "main")
+      git("config", "core.ignorecase", String(ignoreCase))
+      write(dir, { f: "f\n" })
+      git("add", "f")
+      git("commit", "-q", "-m", "base")
+      setup(dir, git)
+      const stashes = git("stash", "list")
       const actual = await captureGit((invocation) => runGit(caseFolding(dir, folds), invocation), {
         argv,
         cwd: join(dir, at),
         env: environment,
-      });
-      assert.deepEqual([actual.status, actual.stderr], [expected.status, expected.stderr]);
-      assert.deepEqual(filesIn(dir), expected.files);
-      assert.deepEqual(git("ls-files", "-z").split("\0").filter(Boolean), expected.index);
-      assert.equal(git("stash", "list"), expected.kept ? stashes : "");
+      })
+      assert.deepEqual([actual.status, actual.stderr], [expected.status, expected.stderr])
+      assert.deepEqual(filesIn(dir), expected.files)
+      assert.deepEqual(git("ls-files", "-z").split("\0").filter(Boolean), expected.index)
+      assert.equal(git("stash", "list"), expected.kept ? stashes : "")
       if (expected.autoMerge !== undefined)
-        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), expected.autoMerge);
+        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), expected.autoMerge)
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true })
     }
-  });
+  })
 
 /**
  * `core.ignoreCase` does not fold names a filesystem keeps apart: native's `lstat` finds nothing
  * at the stash's `n`, so it writes `n` beside the untracked `N` and drops the stash.
  */
 test("git stash pop with core.ignoreCase on a case-sensitive filesystem writes n beside N", async (t) => {
-  if (!hostKeepsCase) return t.skip("the temporary directory folds names");
-  const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+  if (!hostKeepsCase) return t.skip("the temporary directory folds names")
+  const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"))
   try {
-    const [waffle, native] = [join(root, "waffle"), join(root, "native")];
-    mkdirSync(waffle);
-    const git = nativeIn(waffle);
-    git("init", "-q", "-b", "main");
-    git("config", "core.ignorecase", "true");
-    write(waffle, { f: "f\n" });
-    git("add", "f");
-    git("commit", "-q", "-m", "base");
-    addN(waffle, git);
-    write(waffle, { N: "unique\n" });
-    cpSync(waffle, native, { recursive: true });
+    const [waffle, native] = [join(root, "waffle"), join(root, "native")]
+    mkdirSync(waffle)
+    const git = nativeIn(waffle)
+    git("init", "-q", "-b", "main")
+    git("config", "core.ignorecase", "true")
+    write(waffle, { f: "f\n" })
+    git("add", "f")
+    git("commit", "-q", "-m", "base")
+    addN(waffle, git)
+    write(waffle, { N: "unique\n" })
+    cpSync(waffle, native, { recursive: true })
     const expected = spawnSync("git", ["stash", "pop"], {
       cwd: native,
       env: environment,
       encoding: "utf8",
-    });
+    })
     const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
       argv: ["stash", "pop"],
       cwd: waffle,
       env: environment,
-    });
-    assert.deepEqual([actual.status, actual.stderr], [0, ""]);
-    assert.deepEqual([expected.status, expected.stderr], [0, ""]);
+    })
+    assert.deepEqual([actual.status, actual.stderr], [0, ""])
+    assert.deepEqual([expected.status, expected.stderr], [0, ""])
     for (const dir of [waffle, native]) {
-      assert.deepEqual(filesIn(dir), { N: "unique\n", f: "f\n", n: "n stashed\n" });
-      assert.equal(nativeIn(dir)("stash", "list"), "");
-      assert.equal(nativeIn(dir)("status", "--porcelain"), "A  n\n");
+      assert.deepEqual(filesIn(dir), { N: "unique\n", f: "f\n", n: "n stashed\n" })
+      assert.equal(nativeIn(dir)("stash", "list"), "")
+      assert.equal(nativeIn(dir)("status", "--porcelain"), "A  n\n")
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true })
   }
-});
+})
 
 /**
  * Native's `verify_uptodate` finds a directory where a tracked file was changed, whatever it
@@ -671,43 +671,43 @@ const directoryVariants = [
     inside: { "n/x": "x\n" },
     fileMode: false,
   },
-];
+]
 
 for (const { name, argv, inside, exclude = "", fileMode = true } of directoryVariants)
   test(`git ${argv.join(" ")} over a directory ${name} where a tracked n was matches native`, async () => {
-    const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+    const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"))
     try {
-      const [waffle, native] = [join(root, "waffle"), join(root, "native")];
-      mkdirSync(waffle);
-      const git = nativeIn(waffle);
-      git("init", "-q", "-b", "main");
-      git("config", "core.filemode", String(fileMode));
-      write(waffle, { f: "f\n" });
-      git("add", "f");
-      git("commit", "-q", "-m", "base");
-      directoryForN(waffle, git, "n");
-      rmSync(join(waffle, "n/x"));
-      write(waffle, { ...inside, ".git/info/exclude": `m\n${exclude}` });
-      cpSync(waffle, native, { recursive: true });
-      const expected = spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" });
+      const [waffle, native] = [join(root, "waffle"), join(root, "native")]
+      mkdirSync(waffle)
+      const git = nativeIn(waffle)
+      git("init", "-q", "-b", "main")
+      git("config", "core.filemode", String(fileMode))
+      write(waffle, { f: "f\n" })
+      git("add", "f")
+      git("commit", "-q", "-m", "base")
+      directoryForN(waffle, git, "n")
+      rmSync(join(waffle, "n/x"))
+      write(waffle, { ...inside, ".git/info/exclude": `m\n${exclude}` })
+      cpSync(waffle, native, { recursive: true })
+      const expected = spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" })
       const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
         argv,
         cwd: waffle,
         env: environment,
-      });
-      const index = argv.includes("--index") ? "Index was not unstashed.\n" : "";
+      })
+      const index = argv.includes("--index") ? "Index was not unstashed.\n" : ""
       for (const { status, stderr } of [expected, actual])
-        assert.deepEqual([status, stderr], [128, `${localChanges("n")}${index}`]);
+        assert.deepEqual([status, stderr], [128, `${localChanges("n")}${index}`])
       for (const dir of [waffle, native]) {
-        assert.deepEqual(filesIn(dir), { ...inside, f: "f\n", m: "ignored m\n" });
-        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), false);
-        assert.equal(nativeIn(dir)("stash", "list").split("\n").filter(Boolean).length, 1);
-        assert.equal(nativeIn(dir)("ls-files"), "f\nn\n");
+        assert.deepEqual(filesIn(dir), { ...inside, f: "f\n", m: "ignored m\n" })
+        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), false)
+        assert.equal(nativeIn(dir)("stash", "list").split("\n").filter(Boolean).length, 1)
+        assert.equal(nativeIn(dir)("ls-files"), "f\nn\n")
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true })
     }
-  });
+  })
 
 /**
  * A directory where a tracked file was, which the stash deletes: native's `deleted_entry` runs
@@ -736,8 +736,8 @@ const deletedVariants = [
   {
     name: "holding a Git repository, excluded by n/",
     make: (dir: string) => {
-      nativeIn(dir)("init", "-q", "n/r");
-      write(dir, { ".git/info/exclude": "n/\n" });
+      nativeIn(dir)("init", "-q", "n/r")
+      write(dir, { ".git/info/exclude": "n/\n" })
     },
     at: "",
     stderr: localChanges("n"),
@@ -745,57 +745,57 @@ const deletedVariants = [
   {
     name: "that the command runs in, excluded by n/",
     make: (dir: string) => {
-      mkdirSync(join(dir, "n"));
-      write(dir, { ".git/info/exclude": "n/\n" });
+      mkdirSync(join(dir, "n"))
+      write(dir, { ".git/info/exclude": "n/\n" })
     },
     at: "n",
     stderr: localChanges("n"),
   },
-];
+]
 
 for (const { name, make, at, stderr } of deletedVariants)
   test(`git stash apply that deletes a tracked n over a directory ${name} matches native`, async () => {
-    const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+    const root = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"))
     try {
-      const [waffle, native] = [join(root, "waffle"), join(root, "native")];
-      mkdirSync(waffle);
-      const git = nativeIn(waffle);
-      git("init", "-q", "-b", "main");
-      write(waffle, { f: "f\n", n: "n\n" });
-      git("add", "f", "n");
-      git("commit", "-q", "-m", "base");
-      git("rm", "-q", "n");
-      git("stash", "-q");
-      rmSync(join(waffle, "n"));
-      make(waffle);
-      cpSync(waffle, native, { recursive: true });
-      const argv = ["stash", "apply"];
+      const [waffle, native] = [join(root, "waffle"), join(root, "native")]
+      mkdirSync(waffle)
+      const git = nativeIn(waffle)
+      git("init", "-q", "-b", "main")
+      write(waffle, { f: "f\n", n: "n\n" })
+      git("add", "f", "n")
+      git("commit", "-q", "-m", "base")
+      git("rm", "-q", "n")
+      git("stash", "-q")
+      rmSync(join(waffle, "n"))
+      make(waffle)
+      cpSync(waffle, native, { recursive: true })
+      const argv = ["stash", "apply"]
       const expected = spawnSync("git", argv, {
         cwd: join(native, at),
         env: environment,
         encoding: "utf8",
-      });
+      })
       const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
         argv,
         cwd: join(waffle, at),
         env: environment,
-      });
+      })
       for (const result of [expected, actual])
-        assert.deepEqual([result.status, result.stderr], [128, stderr]);
+        assert.deepEqual([result.status, result.stderr], [128, stderr])
       for (const dir of [waffle, native]) {
-        assert.equal(lstatSync(join(dir, "n")).isDirectory(), true);
-        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), false);
-        assert.equal(nativeIn(dir)("stash", "list").split("\n").filter(Boolean).length, 1);
-        assert.equal(nativeIn(dir)("ls-files"), "f\nn\n");
+        assert.equal(lstatSync(join(dir, "n")).isDirectory(), true)
+        assert.equal(existsSync(join(dir, ".git/AUTO_MERGE")), false)
+        assert.equal(nativeIn(dir)("stash", "list").split("\n").filter(Boolean).length, 1)
+        assert.equal(nativeIn(dir)("ls-files"), "f\nn\n")
       }
       assert.deepEqual(
         readdirSync(join(waffle, "n")).toSorted(),
         readdirSync(join(native, "n")).toSorted(),
-      );
+      )
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true })
     }
-  });
+  })
 
 /**
  * Native matches exclude patterns without case only with `core.ignoreCase` (`WM_CASEFOLD`).
@@ -803,21 +803,21 @@ for (const { name, make, at, stderr } of deletedVariants)
  */
 for (const ignoreCase of [false, true])
   test(`git status matches an exclude N against n as native does with core.ignoreCase=${ignoreCase}`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+    const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"))
     try {
-      const git = nativeIn(dir);
-      git("init", "-q", "-b", "main");
-      git("config", "core.ignorecase", String(ignoreCase));
-      write(dir, { ".git/info/exclude": "N\n", n: "n\n" });
+      const git = nativeIn(dir)
+      git("init", "-q", "-b", "main")
+      git("config", "core.ignorecase", String(ignoreCase))
+      write(dir, { ".git/info/exclude": "N\n", n: "n\n" })
       const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
         argv: ["status", "--porcelain"],
         cwd: dir,
         env: environment,
-      });
-      assert.deepEqual([actual.status, actual.stderr], [0, ""]);
-      assert.equal(actual.stdout, git("status", "--porcelain"));
-      assert.equal(actual.stdout, ignoreCase ? "" : "?? n\n");
+      })
+      assert.deepEqual([actual.status, actual.stderr], [0, ""])
+      assert.equal(actual.stdout, git("status", "--porcelain"))
+      assert.equal(actual.stdout, ignoreCase ? "" : "?? n\n")
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true })
     }
-  });
+  })

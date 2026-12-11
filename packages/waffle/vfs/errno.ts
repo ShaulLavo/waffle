@@ -1,4 +1,4 @@
-import { objectFreeze } from "../proc/intrinsics/core.js";
+import { objectFreeze } from "../proc/intrinsics/core.js"
 /** POSIX errno values used across Waffle's VFS and WASI boundaries. */
 export const Errno = objectFreeze({
   EPERM: 1,
@@ -51,20 +51,20 @@ export const Errno = objectFreeze({
   /** A descriptor's WASI grant lacks a right the operation needs (WASI `ENOTCAPABLE`). Linux has
    * no such errno, so the value sits above its errno range. */
   ENOTCAPABLE: 134,
-} as const);
+} as const)
 
-export type ErrnoCode = (typeof Errno)[keyof typeof Errno];
+export type ErrnoCode = (typeof Errno)[keyof typeof Errno]
 
 export class VfsErrnoError extends Error {
-  override readonly name = "VfsErrnoError";
-  readonly errno: ErrnoCode;
+  override readonly name = "VfsErrnoError"
+  readonly errno: ErrnoCode
 
   constructor(errno: ErrnoCode, message?: string) {
-    super(message ?? `VFS error (${errno})`);
-    this.errno = errno;
+    super(message ?? `VFS error (${errno})`)
+    this.errno = errno
   }
 }
 
 export function isVfsErrnoError(error: unknown): error is VfsErrnoError {
-  return error instanceof VfsErrnoError;
+  return error instanceof VfsErrnoError
 }

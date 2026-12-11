@@ -1,7 +1,7 @@
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
-import type { GitFilesystem } from "../../src/git-types.ts";
-import { nodeGitFilesystem } from "../../src/node-filesystem.ts";
+import { existsSync, readdirSync } from "node:fs"
+import { join } from "node:path"
+import type { GitFilesystem } from "../../src/git-types.ts"
+import { nodeGitFilesystem } from "../../src/node-filesystem.ts"
 
 /**
  * `nodeGitFilesystem` below `root` as a case-insensitive filesystem shows it, such as macOS's
@@ -11,18 +11,18 @@ import { nodeGitFilesystem } from "../../src/node-filesystem.ts";
  */
 export function caseInsensitive(root: string): GitFilesystem {
   const stored = (path: string) => {
-    if (!path.startsWith(`${root}/`)) return path;
-    let found = root;
+    if (!path.startsWith(`${root}/`)) return path
+    let found = root
     for (const name of path.slice(root.length + 1).split("/")) {
-      const folded = name.toLowerCase();
+      const folded = name.toLowerCase()
       const match = existsSync(join(found, name))
         ? name
-        : (listing(found).find((entry) => entry.toLowerCase() === folded) ?? name);
-      found = join(found, match);
+        : (listing(found).find((entry) => entry.toLowerCase() === folded) ?? name)
+      found = join(found, match)
     }
-    return found;
-  };
-  const node = nodeGitFilesystem.promises;
+    return found
+  }
+  const node = nodeGitFilesystem.promises
   return {
     caller: nodeGitFilesystem.caller,
     promises: {
@@ -39,13 +39,13 @@ export function caseInsensitive(root: string): GitFilesystem {
       symlink: async (target, path) => node.symlink(target, stored(path)),
       realpath: async (path) => node.realpath(stored(path)),
     },
-  };
+  }
 }
 
 function listing(path: string) {
   try {
-    return readdirSync(path);
+    return readdirSync(path)
   } catch {
-    return [];
+    return []
   }
 }

@@ -1,38 +1,38 @@
-import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { wasiLibcNotices } from "../../../tools/program-notices.ts";
-import lock from "../sources.lock.json" with { type: "json" };
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import { wasiLibcNotices } from "../../../tools/program-notices.ts"
+import lock from "../sources.lock.json" with { type: "json" }
 
-const packageRoot = resolve(import.meta.dirname, "..");
+const packageRoot = resolve(import.meta.dirname, "..")
 
-const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 function readVerifiedLicense(relativePath: string, expectedSha256: string): string {
-  const bytes = readFileSync(resolve(packageRoot, relativePath));
-  assert.equal(sha256(bytes), expectedSha256, `License checksum mismatch: ${relativePath}`);
-  return bytes.toString("utf8");
+  const bytes = readFileSync(resolve(packageRoot, relativePath))
+  assert.equal(sha256(bytes), expectedSha256, `License checksum mismatch: ${relativePath}`)
+  return bytes.toString("utf8")
 }
 
 export function generateNotices(): string {
   const libarchiveLicense = readVerifiedLicense(
     lock.upstream.libarchive.licensePath,
     lock.upstream.libarchive.licenseSha256,
-  );
+  )
   const zlibLicense = readVerifiedLicense(
     lock.upstream.zlib.licensePath,
     lock.upstream.zlib.licenseSha256,
-  );
+  )
   const libarchiveSections = lock.upstream.libarchive.sourceNotices.map((notice) => {
-    const text = readVerifiedLicense(notice.licensePath, notice.sha256);
-    return `## libarchive / ${notice.sourcePath}\n\n${text}\n`;
-  });
+    const text = readVerifiedLicense(notice.licensePath, notice.sha256)
+    return `## libarchive / ${notice.sourcePath}\n\n${text}\n`
+  })
 
   const branches = Object.entries(lock.upstream.libarchive.selectedLicenseBranches)
     .map(([file, choice]) => `- ${file}: ${choice}`)
-    .join("\n");
+    .join("\n")
 
   const sections = [
     `# Third-party notices\n\nSPDX closure: ${lock.spdxClosure}\n`,
@@ -47,20 +47,23 @@ export function generateNotices(): string {
       `Archive SHA-256: ${lock.upstream.zlib.archiveSha256}\n` +
       `SPDX: ${lock.upstream.zlib.spdx}\n\n` +
       `${zlibLicense}\n`,
-  ].concat(libarchiveSections, [wasiLibcNotices()]);
+  ].concat(libarchiveSections, [wasiLibcNotices()])
 
-  const notices = sections.join("\n");
-  mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
-  writeFileSync(resolve(packageRoot, "dist/THIRD_PARTY_NOTICES.txt"), notices);
-  return notices;
+  const notices = sections.join("\n")
+  mkdirSync(resolve(packageRoot, "dist"), { recursive: true })
+  writeFileSync(resolve(packageRoot, "dist/THIRD_PARTY_NOTICES.txt"), notices)
+  return notices
 }
 
 export function writeSourceMarker(): void {
-  mkdirSync(resolve(packageRoot, "dist"), { recursive: true });
-  copyFileSync(resolve(packageRoot, "sources.lock.json"), resolve(packageRoot, "dist/tar.source.json"));
+  mkdirSync(resolve(packageRoot, "dist"), { recursive: true })
+  copyFileSync(
+    resolve(packageRoot, "sources.lock.json"),
+    resolve(packageRoot, "dist/tar.source.json"),
+  )
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  generateNotices();
-  writeSourceMarker();
+  generateNotices()
+  writeSourceMarker()
 }

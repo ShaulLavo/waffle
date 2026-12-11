@@ -1,11 +1,11 @@
-import { atomicsLoad, atomicsWait } from "../../proc/intrinsics/core.js";
-import { EAGAIN, EBADF, EINTR } from "../control/errno.js";
-import { FDFLAG_NONBLOCK } from "../fd-flags.js";
-import { markUnmappableEndpoint } from "../descriptor-adopt.js";
-import type { DescriptorTable, Readiness, Stream } from "../descriptors.js";
-import type { AdoptedSlot, FileHandle } from "../filesystem.js";
-import type { EndpointRelay, RelaySlot } from "./endpoint.js";
-import { SlotKind } from "../slot-kind.js";
+import { atomicsLoad, atomicsWait } from "../../proc/intrinsics/core.js"
+import { EAGAIN, EBADF, EINTR } from "../control/errno.js"
+import { FDFLAG_NONBLOCK } from "../fd-flags.js"
+import { markUnmappableEndpoint } from "../descriptor-adopt.js"
+import type { DescriptorTable, Readiness, Stream } from "../descriptors.js"
+import type { AdoptedSlot, FileHandle } from "../filesystem.js"
+import type { EndpointRelay, RelaySlot } from "./endpoint.js"
+import { SlotKind } from "../slot-kind.js"
 
 /** How a relayed transfer blocks: on the same word, and under the same checks, as a local one. */
 export interface RelayedPipeWait {
@@ -13,18 +13,18 @@ export interface RelayedPipeWait {
    * The lane's process directory wake: a job stop notifies it, and so does every ring change of a
    * pipe created under the process's root. A pipe from elsewhere notifies its own word instead.
    */
-  readonly wake: Int32Array;
+  readonly wake: Int32Array
   /** The guest's stop and fatal check, run before each attempt: a job stop parks here. */
-  checkActive(): void;
+  checkActive(): void
   /** Whether a signal is pending: a blocked transfer then returns `-EINTR`. */
-  interrupted(): boolean;
+  interrupted(): boolean
 }
 
 /**
  * How long a blocked transfer on a pipe whose ring notifies another word sleeps between attempts,
  * as a local pipe end whose wake word is not its directory's does.
  */
-const FOREIGN_WAKE_RECHECK_MS = 10;
+const FOREIGN_WAKE_RECHECK_MS = 10
 
 /**
  * Install the pipe-end materializer of a lane that cannot map the pipe rings its process holds
@@ -36,7 +36,7 @@ export function installRelayedPipes(
   relay: EndpointRelay,
   wait: RelayedPipeWait,
 ): void {
-  table.setSlotMaterializer(SlotKind.PIPE, (slot) => relayedPipe(slot, relay, wait));
+  table.setSlotMaterializer(SlotKind.PIPE, (slot) => relayedPipe(slot, relay, wait))
 }
 
 function relayedPipe(
@@ -44,15 +44,15 @@ function relayedPipe(
   relay: EndpointRelay,
   wait: RelayedPipeWait,
 ): Stream | undefined {
-  if (!slot.relay) return undefined;
-  const handle = slot.binding.handle;
-  if (slot.kernelStatus) return endpoint(new RelayedFifo(handle, relay, wait, slot.directoryWake));
-  return endpoint(new RelayedPipe(handle, relay, wait, slot.directoryWake));
+  if (!slot.relay) return undefined
+  const handle = slot.binding.handle
+  if (slot.kernelStatus) return endpoint(new RelayedFifo(handle, relay, wait, slot.directoryWake))
+  return endpoint(new RelayedPipe(handle, relay, wait, slot.directoryWake))
 }
 
 /** Only the kernel reaches the ring, so exec and spawn cannot carry the end yet. */
 function endpoint(pipe: RelayedPipe): RelayedPipe {
-  return markUnmappableEndpoint(pipe);
+  return markUnmappableEndpoint(pipe)
 }
 
 /**
@@ -64,7 +64,7 @@ function endpoint(pipe: RelayedPipe): RelayedPipe {
  * whatever the holder sets. A FIFO end's are the kernel's (`RelayedFifo`).
  */
 class RelayedPipe implements Stream {
-  readonly kind = "pipe" as const;
+  readonly kind = "pipe" as const
   constructor(
     readonly kernelHandle: FileHandle,
     protected readonly relay: EndpointRelay,
@@ -78,42 +78,42 @@ class RelayedPipe implements Stream {
    * stream without one.
    */
   get notification(): Int32Array | undefined {
-    return this.directoryWake ? this.wait.wake : undefined;
+    return this.directoryWake ? this.wait.wake : undefined
   }
   withHandle(handle: FileHandle): Stream {
-    return endpoint(new RelayedPipe(handle, this.relay, this.wait, this.directoryWake));
+    return endpoint(new RelayedPipe(handle, this.relay, this.wait, this.directoryWake))
   }
   protected slot(): RelaySlot | undefined {
-    return this.relay.slotOf(this.kernelHandle);
+    return this.relay.slotOf(this.kernelHandle)
   }
   tryRead(chunks: readonly Uint8Array[]): number {
-    const slot = this.slot();
-    return slot ? this.relay.tryRead(slot, chunks) : -EBADF;
+    const slot = this.slot()
+    return slot ? this.relay.tryRead(slot, chunks) : -EBADF
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
-    const slot = this.slot();
-    return slot ? this.relay.tryWrite(slot, chunks) : -EBADF;
+    const slot = this.slot()
+    return slot ? this.relay.tryWrite(slot, chunks) : -EBADF
   }
   read(chunks: readonly Uint8Array[]): number {
-    return this.block(() => this.tryRead(chunks));
+    return this.block(() => this.tryRead(chunks))
   }
   write(chunks: readonly Uint8Array[]): number {
-    return this.block(() => this.tryWrite(chunks));
+    return this.block(() => this.tryWrite(chunks))
   }
   readiness(): Readiness {
-    const slot = this.slot();
-    if (slot) return this.relay.readiness(slot);
-    return { readable: false, writable: false, hangup: false, error: EBADF };
+    const slot = this.slot()
+    if (slot) return this.relay.readiness(slot)
+    return { readable: false, writable: false, hangup: false, error: EBADF }
   }
   private block(transfer: () => number): number {
     for (;;) {
-      const observed = atomicsLoad(this.wait.wake, 0);
-      this.wait.checkActive();
-      const result = transfer();
-      if (result !== -EAGAIN) return result;
-      if (this.wait.interrupted()) return -EINTR;
-      if (this.directoryWake) atomicsWait(this.wait.wake, 0, observed);
-      else atomicsWait(this.wait.wake, 0, observed, FOREIGN_WAKE_RECHECK_MS);
+      const observed = atomicsLoad(this.wait.wake, 0)
+      this.wait.checkActive()
+      const result = transfer()
+      if (result !== -EAGAIN) return result
+      if (this.wait.interrupted()) return -EINTR
+      if (this.directoryWake) atomicsWait(this.wait.wake, 0, observed)
+      else atomicsWait(this.wait.wake, 0, observed, FOREIGN_WAKE_RECHECK_MS)
     }
   }
 }
@@ -125,15 +125,15 @@ class RelayedPipe implements Stream {
  * reports the FIFO's inode, as the kernel's.
  */
 class RelayedFifo extends RelayedPipe {
-  readonly fifo = true;
+  readonly fifo = true
   /** The shared slot table answers this; only the rare lane without one asks with `F_GETFL`. */
   get fdflags(): number {
-    const slot = this.slot();
-    return slot && this.relay.nonBlocking(slot) ? FDFLAG_NONBLOCK : 0;
+    const slot = this.slot()
+    return slot && this.relay.nonBlocking(slot) ? FDFLAG_NONBLOCK : 0
   }
   /** The kernel description holds the flags: `fd_fdstat_set_flags` set them there. */
   set fdflags(_flags: number) {}
   override withHandle(handle: FileHandle): Stream {
-    return endpoint(new RelayedFifo(handle, this.relay, this.wait, this.directoryWake));
+    return endpoint(new RelayedFifo(handle, this.relay, this.wait, this.directoryWake))
   }
 }

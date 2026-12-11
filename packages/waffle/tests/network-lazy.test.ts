@@ -1,15 +1,15 @@
-import { fileURLToPath } from "node:url";
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { fileURLToPath } from "node:url"
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("no module compilation before network(), and exactly one instance belongs to each runtime", () => {
-  const root = new URL("../index.ts", import.meta.url).href;
-  const ring = new URL("../browser/net/ring.ts", import.meta.url).href;
-  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href;
-  const worker = new URL("../browser/fs-worker.ts", import.meta.url).href;
+  const root = new URL("../index.ts", import.meta.url).href
+  const ring = new URL("../browser/net/ring.ts", import.meta.url).href
+  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href
+  const worker = new URL("../browser/fs-worker.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";
     import { mock } from "bun:test";
@@ -61,13 +61,13 @@ test("no module compilation before network(), and exactly one instance belongs t
     assert.equal(compiled, 0);
     assert.equal(wasmInstances, 0);
     console.log("lazy network compile=0, instances=2, helpers=4, loads=1, disposals=2");
-  `;
+  `
   const output = execFileSync(process.execPath, ["--eval", script], {
     encoding: "utf8",
     timeout: CHILD_LIMIT_MS,
-  });
-  expect(output).toContain("compile=0, instances=2, helpers=4");
-});
+  })
+  expect(output).toContain("compile=0, instances=2, helpers=4")
+})
 
 for (const entry of [
   "../browser/net/host.ts",
@@ -79,24 +79,24 @@ for (const entry of [
       entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
       target: "browser",
       metafile: true,
-    });
-    expect(result.success).toBe(true);
-    if (!result.metafile) throw new Error("missing guest graph");
+    })
+    expect(result.success).toBe(true)
+    if (!result.metafile) throw new Error("missing guest graph")
     expect(
       Object.keys(result.metafile.inputs).filter((path) =>
         /browser\/net\/(?:module|owner|buffer-module|network\.buffer|namespace|runtime|helper|outbound-socket)\.(?:ts|js)$|(?:^|\/)(?:network|native)\/|\.wasm$/.test(
           path,
         ),
       ),
-    ).toEqual([]);
-    expect(result.outputs.some((output) => output.path.endsWith(".wasm"))).toBe(false);
-  });
+    ).toEqual([])
+    expect(result.outputs.some((output) => output.path.endsWith(".wasm"))).toBe(false)
+  })
 }
 
 test("disposal during a held module load creates no orphan instance", () => {
-  const root = new URL("../index.ts", import.meta.url).href;
-  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href;
-  const worker = new URL("../browser/fs-worker.ts", import.meta.url).href;
+  const root = new URL("../index.ts", import.meta.url).href
+  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href
+  const worker = new URL("../browser/fs-worker.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";
     import { mock } from "bun:test";
@@ -128,19 +128,19 @@ test("disposal during a held module load creates no orphan instance", () => {
     await next.dispose(); await next.dispose();
     assert.equal(disposals, 1);
     console.log("pending activation instances=0; subsequent instances=1 disposals=1");
-  `;
+  `
   expect(
     execFileSync(process.execPath, ["--eval", script], {
       encoding: "utf8",
       timeout: CHILD_LIMIT_MS,
     }),
-  ).toContain("subsequent instances=1 disposals=1");
-});
+  ).toContain("subsequent instances=1 disposals=1")
+})
 
 test("concurrent network imports finish before the explicit shared compilation starts", () => {
-  const helperURL = new URL("../browser/net/helper.ts", import.meta.url).href;
-  const runtimeURL = new URL("../browser/net/runtime.ts", import.meta.url).href;
-  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href;
+  const helperURL = new URL("../browser/net/helper.ts", import.meta.url).href
+  const runtimeURL = new URL("../browser/net/runtime.ts", import.meta.url).href
+  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";
     import { mock } from "bun:test";
@@ -171,19 +171,19 @@ test("concurrent network imports finish before the explicit shared compilation s
       assert.equal(instances, 2);
     } finally { await owner.dispose(); namespace.dispose(); }
     console.log("imports ready before compilation; shared loads=1, owned instances=2");
-  `;
+  `
   expect(
     execFileSync(process.execPath, ["--eval", script], {
       encoding: "utf8",
       timeout: CHILD_LIMIT_MS,
     }),
-  ).toContain("imports ready before compilation; shared loads=1, owned instances=2");
-});
+  ).toContain("imports ready before compilation; shared loads=1, owned instances=2")
+})
 
 test("explicit namespace initialization preserves a shared loader failure without retrying", () => {
-  const namespaceURL = new URL("../browser/net/namespace.ts", import.meta.url).href;
-  const runtimeURL = new URL("../browser/net/runtime.ts", import.meta.url).href;
-  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href;
+  const namespaceURL = new URL("../browser/net/namespace.ts", import.meta.url).href
+  const runtimeURL = new URL("../browser/net/runtime.ts", import.meta.url).href
+  const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href
   const script = `
     import assert from "node:assert/strict";
     import { mock } from "bun:test";
@@ -202,20 +202,20 @@ test("explicit namespace initialization preserves a shared loader failure withou
     await assert.rejects(NetNamespace.create(), error => error === failure);
     assert.equal(loads, 1);
     console.log("original loader failure preserved; shared loads=1, no retry");
-  `;
+  `
   expect(
     execFileSync(process.execPath, ["--eval", script], {
       encoding: "utf8",
       timeout: CHILD_LIMIT_MS,
     }),
-  ).toContain("original loader failure preserved; shared loads=1, no retry");
-});
+  ).toContain("original loader failure preserved; shared loads=1, no retry")
+})
 
 for (const failure of ["undefined", "null", "false", "0", '""', "accessorError"]) {
   test(`genuine network loader rejection survives disposal by identity (${failure})`, () => {
-    const root = new URL("../index.ts", import.meta.url).href;
-    const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href;
-    const worker = new URL("../browser/fs-worker.ts", import.meta.url).href;
+    const root = new URL("../index.ts", import.meta.url).href
+    const moduleURL = new URL("../browser/net/buffer-module.ts", import.meta.url).href
+    const worker = new URL("../browser/fs-worker.ts", import.meta.url).href
     const script = `
       import assert from "node:assert/strict";
       import { mock } from "bun:test";
@@ -248,14 +248,14 @@ for (const failure of ["undefined", "null", "false", "0", '""', "accessorError"]
       assert.equal(loads, 1);
       assert.equal(reads, 0);
       console.log("loader rejection preserved by identity during disposal; accessor reads=0");
-    `;
+    `
     expect(
       execFileSync(process.execPath, ["--eval", script], {
         encoding: "utf8",
         timeout: CHILD_LIMIT_MS,
       }),
-    ).toContain("loader rejection preserved by identity during disposal; accessor reads=0");
-  });
+    ).toContain("loader rejection preserved by identity during disposal; accessor reads=0")
+  })
 }
 
 for (const entry of ["../index.ts", "../browser/net/helper.ts"]) {
@@ -264,13 +264,13 @@ for (const entry of ["../index.ts", "../browser/net/helper.ts"]) {
       entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
       target: "browser",
       metafile: true,
-    });
-    expect(result.success).toBe(true);
-    if (!result.metafile) throw Error("missing no-relay import graph");
+    })
+    expect(result.success).toBe(true)
+    if (!result.metafile) throw Error("missing no-relay import graph")
     expect(
       Object.keys(result.metafile.inputs).filter((path) =>
         /waffle-relay|(?:^|\/)carriers?\//.test(path),
       ),
-    ).toEqual([]);
-  });
+    ).toEqual([])
+  })
 }

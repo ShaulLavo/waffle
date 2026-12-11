@@ -303,7 +303,7 @@ export const portablePosixModeCases = {
     "dev-tty 5:0",
     "dev-ptmx 5:2",
   ],
-} as const;
+} as const
 
 const waffleOnlyPosixModeCases = {
   "stat-blocks": [
@@ -333,7 +333,7 @@ const waffleOnlyPosixModeCases = {
     "failed-exec 1",
     "after-failed-exec umask=0037 created=0640",
   ],
-} as const;
+} as const
 
 /** The `plain` case of the program built without Waffle's libc profile, on a stock host. */
 export const plainPosixModeLines = [
@@ -347,17 +347,17 @@ export const plainPosixModeLines = [
   "plain-mkdtemp 1",
   "plain-uid 1000",
   "plain-mkfifo -1 ENOSYS",
-] as const;
+] as const
 
 export type PosixModeCase =
   | keyof typeof portablePosixModeCases
-  | keyof typeof waffleOnlyPosixModeCases;
+  | keyof typeof waffleOnlyPosixModeCases
 
 export const posixModeCases: Readonly<Record<PosixModeCase, readonly string[]>> = {
   ...portablePosixModeCases,
   ...waffleOnlyPosixModeCases,
-};
+}
 
 /** The program's path in the guest filesystem, and the `HOME` its runs see. */
-export const posixModesProgram = "/bin/posix-modes";
-export const posixModesHome = "/home/user";
+export const posixModesProgram = "/bin/posix-modes"
+export const posixModesHome = "/home/user"

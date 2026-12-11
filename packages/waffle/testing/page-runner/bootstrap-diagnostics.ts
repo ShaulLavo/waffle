@@ -1,33 +1,33 @@
-import type { DriverObservationBinding } from "./driver.js";
-import { record } from "./protocol.js";
+import type { DriverObservationBinding } from "./driver.js"
+import { record } from "./protocol.js"
 
 /** Classes only: observation URLs and markers contain private document tokens. */
 export function bootstrapURLClass(value: unknown, binding: DriverObservationBinding): string {
-  if (typeof value !== "string") return "unavailable";
-  if (!value) return "empty";
-  if (value === binding.bootstrapURL) return "bootstrap";
-  if (value === binding.expectedURL) return "expected-page";
-  if (value === "about:blank") return "about:blank";
+  if (typeof value !== "string") return "unavailable"
+  if (!value) return "empty"
+  if (value === binding.bootstrapURL) return "bootstrap"
+  if (value === binding.expectedURL) return "expected-page"
+  if (value === "about:blank") return "about:blank"
   try {
-    if (new URL(value).origin === new URL(binding.bootstrapURL).origin) return "same-origin-other";
+    if (new URL(value).origin === new URL(binding.bootstrapURL).origin) return "same-origin-other"
   } catch {}
-  return "other";
+  return "other"
 }
 
 export function bootstrapIdentityClasses(
   value: unknown,
   binding: DriverObservationBinding,
 ): string {
-  let identity: unknown;
+  let identity: unknown
   try {
-    identity = typeof value === "string" ? JSON.parse(value) : undefined;
+    identity = typeof value === "string" ? JSON.parse(value) : undefined
   } catch {}
-  const url = record(identity) ? identity.url : undefined;
-  const marker = record(identity) ? identity.marker : undefined;
-  const expected = new URL(binding.bootstrapURL).searchParams.get("token");
-  let markerClass = "absent";
+  const url = record(identity) ? identity.url : undefined
+  const marker = record(identity) ? identity.marker : undefined
+  const expected = new URL(binding.bootstrapURL).searchParams.get("token")
+  let markerClass = "absent"
   if (marker !== null && marker !== undefined) {
-    markerClass = marker === expected ? "present" : "different";
+    markerClass = marker === expected ? "present" : "different"
   }
-  return `url=${bootstrapURLClass(url, binding)} marker=${markerClass}`;
+  return `url=${bootstrapURLClass(url, binding)} marker=${markerClass}`
 }

@@ -1,4 +1,4 @@
-import type { FileHandle } from "../../core/filesystem.js";
+import type { FileHandle } from "../../core/filesystem.js"
 
 /**
  * What a Phase 1 fork child sets aside of its parent's adapter state. The child runs in its
@@ -8,30 +8,30 @@ import type { FileHandle } from "../../core/filesystem.js";
  */
 export interface ForkFrame {
   /** The first handle the child made: every record below it is the parent's. */
-  readonly mark: FileHandle;
+  readonly mark: FileHandle
   /**
    * How many transient handles the parent had queued. Handles join the queue as they are made, so
    * the parent's are its first `queued` entries, and the child evicts only the ones after them.
    */
-  readonly queued: number;
+  readonly queued: number
   /** The first incarnation scope the child made. */
-  readonly firstScope: number;
-  readonly preopens: ReadonlyMap<string, FileHandle>;
-  readonly incarnations: ReadonlyMap<number, number>;
+  readonly firstScope: number
+  readonly preopens: ReadonlyMap<string, FileHandle>
+  readonly incarnations: ReadonlyMap<number, number>
 }
 
 /** Outside a fork child every queued handle is the realm's own. */
-const NO_PARENT_QUEUED = 0;
+const NO_PARENT_QUEUED = 0
 
 /** Replace every entry of `target` with the entries of `source`. */
 export function restoreMap<K, V>(target: Map<K, V>, source: ReadonlyMap<K, V>): void {
-  target.clear();
-  for (const [key, value] of source) target.set(key, value);
+  target.clear()
+  for (const [key, value] of source) target.set(key, value)
 }
 
 /** How many of the transient queue's first handles belong to the innermost fork child's parent. */
 export function parentQueued(frames: readonly ForkFrame[]): number {
-  return frames[frames.length - 1]?.queued ?? NO_PARENT_QUEUED;
+  return frames[frames.length - 1]?.queued ?? NO_PARENT_QUEUED
 }
 
 /**
@@ -45,8 +45,8 @@ export function evictQueued(
   evict: (handle: FileHandle) => void,
 ): void {
   if (kept === NO_PARENT_QUEUED) {
-    while (queue.length > limit) evict(queue.shift()!);
-    return;
+    while (queue.length > limit) evict(queue.shift()!)
+    return
   }
-  while (queue.length - kept > limit) evict(queue.splice(kept, 1)[0]!);
+  while (queue.length - kept > limit) evict(queue.splice(kept, 1)[0]!)
 }

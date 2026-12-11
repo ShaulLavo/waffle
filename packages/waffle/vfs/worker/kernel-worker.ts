@@ -1,36 +1,36 @@
-import { decodePathBytes } from "../../core/path-bytes.js";
-import { encodeBytePath, type ParsedBytePath } from "../bytes.js";
-import { admitAfterExitLock } from "./exit-lock.js";
-import { ensureTtyTableBootTime, type TtyTableView } from "../../proc/tty/table.js";
-import { DevfsDriver } from "../devfs.js";
-import { DiskfsDriver } from "../diskfs/engine.js";
-import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
-import { VfsEngine } from "../engine.js";
-import { refuseSlashedNewName, validateRenameTrailingSlash } from "../engine-helpers.js";
-import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
-import type { LastRefDrop } from "../kernel/ofd.js";
-import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
-import { FsContextTable } from "../kernel/process-table.js";
-import { PinWordRegistry } from "../kernel/slot-table.js";
-import { RuntimeViewHost } from "../ownership/runtime-view.js";
-import { ProcfsDriver } from "../procfs.js";
+import { decodePathBytes } from "../../core/path-bytes.js"
+import { encodeBytePath, type ParsedBytePath } from "../bytes.js"
+import { admitAfterExitLock } from "./exit-lock.js"
+import { ensureTtyTableBootTime, type TtyTableView } from "../../proc/tty/table.js"
+import { DevfsDriver } from "../devfs.js"
+import { DiskfsDriver } from "../diskfs/engine.js"
+import { workspaceDatabaseName } from "../diskfs/workspace-database.js"
+import { VfsEngine } from "../engine.js"
+import { refuseSlashedNewName, validateRenameTrailingSlash } from "../engine-helpers.js"
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
+import type { LastRefDrop } from "../kernel/ofd.js"
+import { OfdResourceKind } from "../kernel/ofd-resource-kind.js"
+import { FsContextTable } from "../kernel/process-table.js"
+import { PinWordRegistry } from "../kernel/slot-table.js"
+import { RuntimeViewHost } from "../ownership/runtime-view.js"
+import { ProcfsDriver } from "../procfs.js"
 import {
   PublicRootedHandle,
   getOwnedRootedInternals,
   reconcileOperationOnDriver,
-} from "../public/handles.js";
+} from "../public/handles.js"
 import type {
   MountSpec,
   OperationId,
   OperationReceipt,
   ReconcileResult,
   RootedFilesystem,
-} from "../public/types.js";
-import type { VfsRootedFilesystem } from "../rooted.js";
-import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
-import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
-import { RelayTargetKind, type EndpointRelayServer } from "../transport/kernel-ops-relay.js";
-import { LaneSupervisor } from "../transport/supervisor.js";
+} from "../public/types.js"
+import type { VfsRootedFilesystem } from "../rooted.js"
+import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js"
+import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js"
+import { RelayTargetKind, type EndpointRelayServer } from "../transport/kernel-ops-relay.js"
+import { LaneSupervisor } from "../transport/supervisor.js"
 import {
   DEFAULT_GUEST_GID,
   DEFAULT_GUEST_UID,
@@ -45,30 +45,30 @@ import {
   type WatchBatch,
   DriverKind,
   StorageBackend,
-} from "../types.js";
-import { ExecutableLeaseTable } from "./executable-leases.js";
-import { KernelCursors } from "./kernel-cursors.js";
-import { KernelEndpointHolds } from "./kernel-endpoint-holds.js";
-import { PageRequests } from "./page-request.js";
-import type { ExtentDisk } from "../diskfs/disk.js";
-import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
-import { SpawnHost } from "./spawn-host.js";
+} from "../types.js"
+import { ExecutableLeaseTable } from "./executable-leases.js"
+import { KernelCursors } from "./kernel-cursors.js"
+import { KernelEndpointHolds } from "./kernel-endpoint-holds.js"
+import { PageRequests } from "./page-request.js"
+import type { ExtentDisk } from "../diskfs/disk.js"
+import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js"
+import { SpawnHost } from "./spawn-host.js"
 import {
   removeWholeFileIfContentMatches,
   replaceWholeFileIfMatches,
   validateMatchFileRequest,
   validateWriteFileRequest,
-} from "./conditional-write.js";
+} from "./conditional-write.js"
 import {
   abortError,
   raceAbort,
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
-} from "./legacy-format.js";
-import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
-import { HOST_CREATE_CALLER, readWholeFile, writeWholeFile } from "./host-file-io.js";
-import { lookupPath, readlinkPath, resolvePath } from "./path-metadata.js";
-import { mainThreadGrace } from "./main-thread-grace.js";
+} from "./legacy-format.js"
+import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js"
+import { HOST_CREATE_CALLER, readWholeFile, writeWholeFile } from "./host-file-io.js"
+import { lookupPath, readlinkPath, resolvePath } from "./path-metadata.js"
+import { mainThreadGrace } from "./main-thread-grace.js"
 import {
   deliverHandledRequest,
   formatErrorResponse,
@@ -78,7 +78,7 @@ import {
   closedHostWatchNotification,
   toHostWatchNotification,
   type HandledRequest,
-} from "./page-replies.js";
+} from "./page-replies.js"
 import {
   KernelRequestType,
   type KernelWorkerInitConfig,
@@ -88,31 +88,31 @@ import {
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type RemoteValue,
-} from "./protocol.js";
-import { RemoteObjectTable } from "./remote-objects.js";
-import { SocketReservationTracker } from "./socket-reservations.js";
-import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
+} from "./protocol.js"
+import { RemoteObjectTable } from "./remote-objects.js"
+import { SocketReservationTracker } from "./socket-reservations.js"
+import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js"
 import {
   WorkspaceTakeover,
   askPageRelease,
   closeDisks,
   settleBefore,
   type MountedDiskHandle,
-} from "./workspace-takeover.js";
-import { NodeKinds } from "../../core/node-kinds.js";
+} from "./workspace-takeover.js"
+import { NodeKinds } from "../../core/node-kinds.js"
 
-const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
+const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024
 interface WorkerMessageScope {
-  onmessage: ((event: MessageEvent) => void) | null;
-  postMessage(message: unknown, transfer?: Transferable[]): void;
+  onmessage: ((event: MessageEvent) => void) | null
+  postMessage(message: unknown, transfer?: Transferable[]): void
 }
 
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
 export interface OpenedDisk {
-  readonly disk: ExtentDisk;
-  readonly close: () => Promise<void>;
+  readonly disk: ExtentDisk
+  readonly close: () => Promise<void>
   /** Fault a stalled I/O transport so `close()` does not queue behind a hung bootstrap read. */
-  readonly abort?: (error: Error) => void;
+  readonly abort?: (error: Error) => void
 }
 
 /** Requests a drain never joins: the barriers themselves and the end of parked waits. */
@@ -120,10 +120,10 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   KernelRequestType.DRAIN,
   KernelRequestType.DISPOSE,
   KernelRequestType.END_PARKED_WAITS,
-]);
+])
 
 function bytePathText(path: BytePath): string {
-  return typeof path === "string" ? path : decodePathBytes(path);
+  return typeof path === "string" ? path : decodePathBytes(path)
 }
 
 /** Strategies a kernel host resolves once, at construction. */
@@ -133,7 +133,7 @@ export interface KernelWorkerHostOptions {
    * commits or disposal closes the disks. It receives the host's own join and settles with it;
    * the default runs that join directly.
    */
-  readonly joinAdmitted?: (join: () => Promise<void>) => Promise<void>;
+  readonly joinAdmitted?: (join: () => Promise<void>) => Promise<void>
 }
 
 /**
@@ -142,100 +142,100 @@ export interface KernelWorkerHostOptions {
  * (isolating OPFS sync access handles inside sibling `opfs-io-worker.ts`).
  */
 export class VfsKernelWorkerHost {
-  private readonly engine: VfsEngine;
-  private readonly supervisor: LaneSupervisor;
-  private readonly pinRegistry: PinWordRegistry;
-  private readonly processTable: FsContextTable;
-  private readonly dispatcher: VfsKernelDispatcher;
-  private readonly socketScopes: SocketScopeRegistry;
-  private readonly ttyTables = new Map<number, TtyTableView>();
-  private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
-  private readonly socketReservations: SocketReservationTracker;
-  private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES);
-  private readonly mountedDisks: MountedDiskHandle[] = [];
+  private readonly engine: VfsEngine
+  private readonly supervisor: LaneSupervisor
+  private readonly pinRegistry: PinWordRegistry
+  private readonly processTable: FsContextTable
+  private readonly dispatcher: VfsKernelDispatcher
+  private readonly socketScopes: SocketScopeRegistry
+  private readonly ttyTables = new Map<number, TtyTableView>()
+  private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n
+  private readonly socketReservations: SocketReservationTracker
+  private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES)
+  private readonly mountedDisks: MountedDiskHandle[] = []
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
-  private readonly retiringDisks = new Map<MountedDiskHandle, Promise<void>>();
-  private readonly ioWorkers: Worker[] = [];
+  private readonly retiringDisks = new Map<MountedDiskHandle, Promise<void>>()
+  private readonly ioWorkers: Worker[] = []
   /**
    * Aborted when the page starts disposing, before it drains: cancels every waiting workspace
    * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
    */
-  private readonly lifetime = new AbortController();
+  private readonly lifetime = new AbortController()
   /** Disposal ended every parked wait: a later watch ends at once. */
-  private parkedWaitsEnded = false;
+  private parkedWaitsEnded = false
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
-  private takeoverLockWaits = new AbortController();
-  private takeover: WorkspaceTakeover | undefined;
+  private takeoverLockWaits = new AbortController()
+  private takeover: WorkspaceTakeover | undefined
   private readonly hostWatches = new Map<
     number,
     { readonly controller: AbortController; readonly done: Promise<void> }
-  >();
-  private nextHostWatchId = 1;
-  private readonly executableLeases: ExecutableLeaseTable;
-  private readonly emitEvent: KernelEventSink | undefined;
-  private readonly unsubAutoSync: () => void;
-  private readonly ownerId = Symbol("waffle-kernel-worker");
-  private readonly remote = new RemoteObjectTable();
-  private readonly receipts = new Map<VolumeId, Map<OperationId, OperationReceipt>>();
-  private readonly viewHost: RuntimeViewHost;
+  >()
+  private nextHostWatchId = 1
+  private readonly executableLeases: ExecutableLeaseTable
+  private readonly emitEvent: KernelEventSink | undefined
+  private readonly unsubAutoSync: () => void
+  private readonly ownerId = Symbol("waffle-kernel-worker")
+  private readonly remote = new RemoteObjectTable()
+  private readonly receipts = new Map<VolumeId, Map<OperationId, OperationReceipt>>()
+  private readonly viewHost: RuntimeViewHost
   /** Admitted host requests; `drain` and `dispose` join them before they answer. */
-  private readonly hostOps = new Set<Promise<void>>();
-  private readonly spawns: SpawnHost;
-  private config: KernelWorkerInitConfig = { mounts: [] };
-  private nextViewId = 1;
-  private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
-  private initialized = false;
-  private initPromise: Promise<void> | undefined;
+  private readonly hostOps = new Set<Promise<void>>()
+  private readonly spawns: SpawnHost
+  private config: KernelWorkerInitConfig = { mounts: [] }
+  private nextViewId = 1
+  private bgSyncTimer: ReturnType<typeof setTimeout> | undefined
+  private initialized = false
+  private initPromise: Promise<void> | undefined
   /** Where the diskfs root at `/` is stored, once it mounted. */
-  private rootBackend: "opfs" | "indexeddb" | undefined;
+  private rootBackend: "opfs" | "indexeddb" | undefined
   /** An OPFS I/O Worker lost before startup finished; `init` fails with it. */
-  private startupLoss: VfsErrnoError | undefined;
+  private startupLoss: VfsErrnoError | undefined
   /** A takeover is settling which disks it closes: no further diskfs mount attaches. */
-  private mountsHeld = false;
-  private readonly attachingMounts = new Set<Promise<MountInfo>>();
+  private mountsHeld = false
+  private readonly attachingMounts = new Set<Promise<MountInfo>>()
   /** Join every admitted host request and every admitted guest lane request. */
-  private readonly joinAdmitted: () => Promise<void>;
-  private disposed = false;
+  private readonly joinAdmitted: () => Promise<void>
+  private disposed = false
   /** The kernel's requests the page answers (`ANSWER_PAGE_REQUEST`). */
-  private readonly page = new PageRequests(() => this.emitEvent);
+  private readonly page = new PageRequests(() => this.emitEvent)
   /** The pipe-end rings lanes hand over once the page serves its pipes. */
   private readonly endpointHolds = new KernelEndpointHolds(
     () => this.emitEvent,
     () => !this.disposed,
     this.page,
-  );
+  )
   /** `ENDPOINT_IO`'s server: each part loads on the first operation that reaches it. */
   private readonly endpointRelay: EndpointRelayServer = {
     serve: async (target, op, request, arg, reply) => {
       if (target.kind === RelayTargetKind.CURSOR) {
-        return (await this.cursors.server()).serve(target, op, request, arg);
+        return (await this.cursors.server()).serve(target, op, request, arg)
       }
-      return (await this.endpointHolds.server()).serve(target, op, request, Number(arg), reply);
+      return (await this.endpointHolds.server()).serve(target, op, request, Number(arg), reply)
     },
-  };
+  }
   /** The synthetic-file cursors lanes post to the page, which the kernel relays on request. */
-  private readonly cursors = new KernelCursors(() => this.emitEvent, this.page);
+  private readonly cursors = new KernelCursors(() => this.emitEvent, this.page)
 
   constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
-    this.emitEvent = emitEvent;
-    const join = () => this.joinAdmittedWork();
-    const joinAdmitted = options.joinAdmitted;
-    this.joinAdmitted = joinAdmitted ? () => joinAdmitted(join) : join;
-    this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
-    this.supervisor = new LaneSupervisor();
-    this.pinRegistry = new PinWordRegistry();
+    this.emitEvent = emitEvent
+    const join = () => this.joinAdmittedWork()
+    const joinAdmitted = options.joinAdmitted
+    this.joinAdmitted = joinAdmitted ? () => joinAdmitted(join) : join
+    this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget })
+    this.supervisor = new LaneSupervisor()
+    this.pinRegistry = new PinWordRegistry()
     // Only the network layer reads drop events, and only for sockets: posting pipe, terminal and
     // device drops would cost every close a message nobody reads.
     const onLastFdClosed = (drop: LastRefDrop) => {
-      if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return;
-      this.emitEvent?.({ type: "last-fd-closed", drop });
-    };
+      if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return
+      this.emitEvent?.({ type: "last-fd-closed", drop })
+    }
     const onLastRef = (drop: LastRefDrop) => {
-      if (this.disposed) return;
-      if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor);
-      if (drop.kind !== OfdResourceKind.SOCKET_END) return;
-      this.emitEvent?.({ type: "last-ref-drop", drop });
-    };
+      if (this.disposed) return
+      if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor)
+      if (drop.kind !== OfdResourceKind.SOCKET_END) return
+      this.emitEvent?.({ type: "last-ref-drop", drop })
+    }
     this.processTable = new FsContextTable(this.engine, {
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
@@ -245,53 +245,53 @@ export class VfsKernelWorkerHost {
       // A terminal table belongs to a context, so an exec predecessor's late retirement drops
       // only its own entry, never its successor's.
       onContextInherited: (sourceContext, childContext) => {
-        const parentTable = this.ttyTables.get(sourceContext);
-        if (parentTable) this.ttyTables.set(childContext, parentTable);
+        const parentTable = this.ttyTables.get(sourceContext)
+        if (parentTable) this.ttyTables.set(childContext, parentTable)
       },
       onContextRetired: (context) => {
-        this.ttyTables.delete(context);
+        this.ttyTables.delete(context)
       },
-    });
+    })
     this.executableLeases = new ExecutableLeaseTable(
       this.engine,
       (ctx, fn) => this.processTable.withCwdRefForContext(ctx, fn),
       HOST_CREATE_CALLER,
-    );
+    )
     this.socketReservations = new SocketReservationTracker({
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
-    });
+    })
     this.dispatcher = new VfsKernelDispatcher(this.engine, this.supervisor, {
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
       useWaitAsyncDoorbell: true,
       onWatchWake: (laneId) => {
-        if (!this.disposed) this.emitEvent?.({ type: "watch-wake", laneId });
+        if (!this.disposed) this.emitEvent?.({ type: "watch-wake", laneId })
       },
       relayEndpoints: () => Promise.resolve(this.endpointRelay),
-    });
+    })
     this.spawns = new SpawnHost({
       supervisor: this.supervisor,
       dispatcher: this.dispatcher,
       processTable: this.processTable,
-    });
-    this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
-    this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
+    })
+    this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable)
+    this.viewHost = new RuntimeViewHost(this.engine, this.supervisor)
     this.unsubAutoSync = this.engine.onNamespaceChange(() => {
-      this.scheduleBackgroundSync();
-    });
+      this.scheduleBackgroundSync()
+    })
   }
 
   private scheduleBackgroundSync(): void {
-    if (this.disposed || !this.initialized || this.mountedDisks.length === 0) return;
-    if (this.bgSyncTimer !== undefined) clearTimeout(this.bgSyncTimer);
+    if (this.disposed || !this.initialized || this.mountedDisks.length === 0) return
+    if (this.bgSyncTimer !== undefined) clearTimeout(this.bgSyncTimer)
     this.bgSyncTimer = setTimeout(() => {
-      this.bgSyncTimer = undefined;
-      if (this.disposed || this.mountedDisks.length === 0) return;
-      void this.engine.syncAll().catch(() => {});
-    }, 40);
+      this.bgSyncTimer = undefined
+      if (this.disposed || this.mountedDisks.length === 0) return
+      void this.engine.syncAll().catch(() => {})
+    }, 40)
   }
 
   async handleRequest(
@@ -300,29 +300,29 @@ export class VfsKernelWorkerHost {
   ): Promise<HandledRequest> {
     const response = this.dispatchRequest(req).catch((err: unknown): HandledRequest => ({
       response: formatErrorResponse(req.id, err),
-    }));
+    }))
     const task = response.then(async (handled) => {
       // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
       // closes and replies first.
-      const failedInit = req.type === KernelRequestType.INIT && !handled.response.ok;
-      if (failedInit) await this.takeover?.settled();
+      const failedInit = req.type === KernelRequestType.INIT && !handled.response.ok
+      if (failedInit) await this.takeover?.settled()
       // This reply lets the owner stop this Worker: let the main thread finish delivering every
       // storage reply already observed first.
-      if (failedInit || req.type === KernelRequestType.DISPOSE) await mainThreadGrace();
-      await deliverHandledRequest(handled, deliver);
-      return handled;
-    });
+      if (failedInit || req.type === KernelRequestType.DISPOSE) await mainThreadGrace()
+      await deliverHandledRequest(handled, deliver)
+      return handled
+    })
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       // A takeover's quiesce joins init's dispatch. Its reply stays unjoined: a failed init's reply
       // waits for that takeover.
       const settled = (req.type === KernelRequestType.INIT ? response : task).then(
         () => {},
         () => {},
-      );
-      this.hostOps.add(settled);
-      void settled.finally(() => this.hostOps.delete(settled));
+      )
+      this.hostOps.add(settled)
+      void settled.finally(() => this.hostOps.delete(settled))
     }
-    return task;
+    return task
   }
 
   /**
@@ -336,59 +336,59 @@ export class VfsKernelWorkerHost {
    * steps may still need, are interrupted at shutdown (`dispose`).
    */
   private async endParkedWaits(): Promise<void> {
-    this.parkedWaitsEnded = true;
-    this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
-    this.engine.locks.interruptWaits();
-    this.takeover?.endConsent();
-    for (const { controller } of this.hostWatches.values()) controller.abort();
-    this.hostWatches.clear();
-    await this.remote.endWatches();
+    this.parkedWaitsEnded = true
+    this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"))
+    this.engine.locks.interruptWaits()
+    this.takeover?.endConsent()
+    for (const { controller } of this.hostWatches.values()) controller.abort()
+    this.hostWatches.clear()
+    await this.remote.endWatches()
   }
 
   private async joinAdmittedWork(): Promise<void> {
-    while (this.hostOps.size > 0) await Promise.allSettled(Array.from(this.hostOps));
-    await this.dispatcher.drain();
+    while (this.hostOps.size > 0) await Promise.allSettled(Array.from(this.hostOps))
+    await this.dispatcher.drain()
   }
 
   private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     if (req.type === KernelRequestType.INIT) {
-      this.initPromise = this.init(req.config);
-      await this.initPromise;
+      this.initPromise = this.init(req.config)
+      await this.initPromise
       const result: KernelWorkerInitResult = {
         value: this.rootBackend ? { rootBackend: this.rootBackend } : {},
         mounts: this.engine.listMounts(),
-      };
-      return { response: { id: req.id, ok: true, result } };
+      }
+      return { response: { id: req.id, ok: true, result } }
     }
     if (req.type === KernelRequestType.DISPOSE) {
-      await this.dispose();
-      return { response: { id: req.id, ok: true } };
+      await this.dispose()
+      return { response: { id: req.id, ok: true } }
     }
     if (req.type === KernelRequestType.END_PARKED_WAITS) {
-      await this.endParkedWaits();
-      return ok(req.id);
+      await this.endParkedWaits()
+      return ok(req.id)
     }
     // An answer settles a request the kernel already made, whatever state it is in now.
     if (req.type === KernelRequestType.ANSWER_PAGE_REQUEST) {
-      this.page.answered(req.request, req.value);
-      return ok(req.id);
+      this.page.answered(req.request, req.value)
+      return ok(req.id)
     }
     if (!this.initialized && this.initPromise) {
-      await this.initPromise;
+      await this.initPromise
     }
     if (!this.initialized || this.disposed) {
-      throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
+      throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active")
     }
     // A failed, already-committed unmount can reconcile while takeover drains.
-    if (req.type === KernelRequestType.MOUNT_LIST) return ok(req.id, this.engine.listMounts());
-    if (this.takeover?.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
+    if (req.type === KernelRequestType.MOUNT_LIST) return ok(req.id, this.engine.listMounts())
+    if (this.takeover?.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over")
     if (req.type === KernelRequestType.DRAIN) {
-      await this.joinAdmitted();
-      return { response: { id: req.id, ok: true } };
+      await this.joinAdmitted()
+      return { response: { id: req.id, ok: true } }
     }
-    const result = (await this.dispatchSpecRequest(req)) ?? this.socketReservations.dispatch(req);
-    if (result) return result;
-    return this.dispatchHostRequest(req);
+    const result = (await this.dispatchSpecRequest(req)) ?? this.socketReservations.dispatch(req)
+    if (result) return result
+    return this.dispatchHostRequest(req)
   }
 
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
@@ -398,134 +398,134 @@ export class VfsKernelWorkerHost {
         return this.remoteReply(
           req.id,
           this.remote.encode(await this.openPublicRoot(req.path, req.options)),
-        );
+        )
       case KernelRequestType.OBJECT_CALL:
-        return this.remoteReply(req.id, await this.remote.call(req.handle, req.method, req.args));
+        return this.remoteReply(req.id, await this.remote.call(req.handle, req.method, req.args))
       case KernelRequestType.OBJECT_RELEASE:
-        this.remote.release(req.handle);
-        return ok(req.id);
+        this.remote.release(req.handle)
+        return ok(req.id)
       case KernelRequestType.RECONCILE:
-        return ok(req.id, await this.reconcile(req.volume, req.operation));
+        return ok(req.id, await this.reconcile(req.volume, req.operation))
       case KernelRequestType.MOUNT_ADD:
-        return ok(req.id, this.withMounts(await this.mountSpec(req.spec)));
+        return ok(req.id, this.withMounts(await this.mountSpec(req.spec)))
       case KernelRequestType.MOUNT_BIND:
-        return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)));
+        return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)))
       case KernelRequestType.MOUNT_REMOVE:
-        return this.unmountReply(req);
+        return this.unmountReply(req)
       case KernelRequestType.VIEW_PORT:
-        await this.openViewPort(req);
-        return ok(req.id);
+        await this.openViewPort(req)
+        return ok(req.id)
       default:
-        return undefined;
+        return undefined
     }
   }
 
   private remoteReply(id: number, value: RemoteValue): HandledRequest {
-    if (value.kind !== "remote") return ok(id, value);
-    return ok(id, value, () => this.remote.discardUndelivered(value));
+    if (value.kind !== "remote") return ok(id, value)
+    return ok(id, value, () => this.remote.discardUndelivered(value))
   }
 
   private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     switch (req.type) {
       case KernelRequestType.ADMIT_LANE:
-        return this.admitLane(req.id, req.context, req.caller);
+        return this.admitLane(req.id, req.context, req.caller)
       case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
-        this.endpointHolds.serve();
-        return ok(req.id);
+        this.endpointHolds.serve()
+        return ok(req.id)
       case KernelRequestType.ANSWER_PAGE_REQUEST:
-        this.page.answered(req.request, req.value);
-        return ok(req.id);
+        this.page.answered(req.request, req.value)
+        return ok(req.id)
       case KernelRequestType.ATTACH_LANE: {
-        let registered = false;
+        let registered = false
         try {
-          const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab);
-          registered = true;
+          const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab)
+          registered = true
           const caller: CallerContext = {
             ...(req.caller ?? HOST_CREATE_CALLER),
             contextKey: req.context,
-          };
+          }
           const opts = {
             caller,
             generation: req.generation,
             ...(req.slotTable ? { slotTable: req.slotTable } : {}),
             ...(req.park ? { park: req.park } : {}),
-          };
-          const attached = await this.dispatcher.attachLaneSettled(view, req.doorbellPort, opts);
-          const undo = attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined;
-          return ok(req.id, undefined, undo);
+          }
+          const attached = await this.dispatcher.attachLaneSettled(view, req.doorbellPort, opts)
+          const undo = attached ? () => this.dispatcher.detachLaneSettled(req.laneId) : undefined
+          return ok(req.id, undefined, undo)
         } catch (err) {
-          req.doorbellPort.close();
-          if (registered) await this.dispatcher.detachLaneSettled(req.laneId);
-          throw err;
+          req.doorbellPort.close()
+          if (registered) await this.dispatcher.detachLaneSettled(req.laneId)
+          throw err
         }
       }
       case KernelRequestType.DETACH_LANE:
-        await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin });
-        return { response: { id: req.id, ok: true } };
+        await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin })
+        return { response: { id: req.id, ok: true } }
       case KernelRequestType.INIT_PROCESS_CWD: {
         const caller: CallerContext = {
           ...(req.caller ?? HOST_CREATE_CALLER),
           contextKey: req.context,
-        };
-        return ok(req.id, await this.spawns.handle({ ...req, caller }, 0));
+        }
+        return ok(req.id, await this.spawns.handle({ ...req, caller }, 0))
       }
       case KernelRequestType.COMMIT_PROCESS_CWD:
       case KernelRequestType.ROLLBACK_PROCESS_CWD:
-        return ok(req.id, await this.spawns.handle(req, 0));
+        return ok(req.id, await this.spawns.handle(req, 0))
       case KernelRequestType.SPAWN_FDS: {
-        const result = await this.spawns.handle(req, 0);
-        return ok(req.id, result, () => this.processTable.exitProcess(req.childContext));
+        const result = await this.spawns.handle(req, 0)
+        return ok(req.id, result, () => this.processTable.exitProcess(req.childContext))
       }
       case KernelRequestType.ATTACH_SPAWNED_LANE:
       case KernelRequestType.PUBLISH_PROCESS:
       case KernelRequestType.FENCE_SPAWN_LANE:
-        return ok(req.id, await this.spawns.handle(req, 0));
+        return ok(req.id, await this.spawns.handle(req, 0))
       case KernelRequestType.SET_TTY_TABLE:
         if (req.buffer && !this.processTable.isRetired(req.context)) {
-          this.ttyTables.set(req.context, ensureTtyTableBootTime(req.buffer, this.devfsBootTimeNs));
+          this.ttyTables.set(req.context, ensureTtyTableBootTime(req.buffer, this.devfsBootTimeNs))
         } else {
-          this.ttyTables.delete(req.context);
+          this.ttyTables.delete(req.context)
         }
-        return { response: { id: req.id, ok: true } };
+        return { response: { id: req.id, ok: true } }
       case KernelRequestType.EXIT_PROCESS:
-        await this.spawns.handle(req, 0);
+        await this.spawns.handle(req, 0)
         // The acknowledgement proves no request of the process can still write its lanes.
-        await this.dispatcher.processExitSettled(req.context);
-        return { response: { id: req.id, ok: true } };
+        await this.dispatcher.processExitSettled(req.context)
+        return { response: { id: req.id, ok: true } }
       case KernelRequestType.ATTACH_AUTHORITY_LANE:
-        await this.spawns.handle(req, 0);
+        await this.spawns.handle(req, 0)
         return ok(req.id, undefined, async () => {
           await this.spawns.handle(
             { type: KernelRequestType.FENCE_SPAWN_LANE, id: req.id, laneId: req.laneId },
             0,
-          );
-        });
+          )
+        })
       case KernelRequestType.STAT: {
         const st = await this.engine.statPath(encodeBytePath(req.path), {
           follow: req.follow ?? true,
-        });
-        return { response: { id: req.id, ok: true, result: st } };
+        })
+        return { response: { id: req.id, ok: true, result: st } }
       }
       case KernelRequestType.READ_FILE: {
-        const bytes = await readWholeFile(this.engine, req.path, req.maxBytes);
-        return { response: { id: req.id, ok: true, result: bytes } };
+        const bytes = await readWholeFile(this.engine, req.path, req.maxBytes)
+        return { response: { id: req.id, ok: true, result: bytes } }
       }
       case KernelRequestType.WRITE_FILE:
-        return ok(req.id, await this.handleWriteFileRequest(req));
+        return ok(req.id, await this.handleWriteFileRequest(req))
       case KernelRequestType.CHMOD:
-        await this.engine.chmodPath(req.path, req.mode, ROOT_CALLER);
-        return ok(req.id);
+        await this.engine.chmodPath(req.path, req.mode, ROOT_CALLER)
+        return ok(req.id)
       case KernelRequestType.MKDIR: {
-        await this.mkdirPath(req.path, req.recursive ?? false, req.mode ?? 0o755);
-        return { response: { id: req.id, ok: true } };
+        await this.mkdirPath(req.path, req.recursive ?? false, req.mode ?? 0o755)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.UNLINK: {
-        await this.unlinkPath(req.path);
-        return { response: { id: req.id, ok: true } };
+        await this.unlinkPath(req.path)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.RMDIR: {
-        await this.rmdirPath(req.path);
-        return { response: { id: req.id, ok: true } };
+        await this.rmdirPath(req.path)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.REMOVE: {
         await this.removePath(
@@ -534,113 +534,113 @@ export class VfsKernelWorkerHost {
           req.ifContent,
           req.ifIdentity,
           req.ifContentVersion,
-        );
-        return { response: { id: req.id, ok: true } };
+        )
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.RENAME: {
-        await this.renamePath(req.from, req.to);
-        return { response: { id: req.id, ok: true } };
+        await this.renamePath(req.from, req.to)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.LOOKUP:
-        return ok(req.id, await lookupPath(this.engine, req.path));
+        return ok(req.id, await lookupPath(this.engine, req.path))
       case KernelRequestType.LIST_FILES: {
-        const files = await this.listFilesRecursive(req.path);
-        return { response: { id: req.id, ok: true, result: files } };
+        const files = await this.listFilesRecursive(req.path)
+        return { response: { id: req.id, ok: true, result: files } }
       }
       case KernelRequestType.READLINK: {
-        const target = await readlinkPath(this.engine, req.path);
-        return { response: { id: req.id, ok: true, result: target } };
+        const target = await readlinkPath(this.engine, req.path)
+        return { response: { id: req.id, ok: true, result: target } }
       }
       case KernelRequestType.RESOLVE_PATH: {
-        const resolved = await resolvePath(this.engine, req.path);
-        return { response: { id: req.id, ok: true, result: resolved } };
+        const resolved = await resolvePath(this.engine, req.path)
+        return { response: { id: req.id, ok: true, result: resolved } }
       }
       case KernelRequestType.ACQUIRE_EXECUTABLE_LEASE:
-        return this.executableLeases.acquire(req.id, req.path, req.cwd);
+        return this.executableLeases.acquire(req.id, req.path, req.cwd)
       case KernelRequestType.READ_EXECUTABLE_LEASE:
-        return this.executableLeases.read(req.id, req.leaseId, req.maxBytes);
+        return this.executableLeases.read(req.id, req.leaseId, req.maxBytes)
       case KernelRequestType.RELEASE_EXECUTABLE_LEASE:
-        await this.executableLeases.release(req.leaseId);
-        return ok(req.id);
+        await this.executableLeases.release(req.leaseId)
+        return ok(req.id)
       case KernelRequestType.PROBE_EXECUTABLE:
-        return ok(req.id, await this.executableLeases.probe(req.path, req.cwd));
+        return ok(req.id, await this.executableLeases.probe(req.path, req.cwd))
       case KernelRequestType.STAT_FILE_IDENTITY:
-        return ok(req.id, await this.engine.statFileIdentity(req.path));
+        return ok(req.id, await this.engine.statFileIdentity(req.path))
       case KernelRequestType.MATCH_FILE_CONTENT:
-        validateMatchFileRequest(req);
+        validateMatchFileRequest(req)
         return ok(
           req.id,
           await this.engine.matchFileContent(req.path, req.expected, req.ifRevisions),
-        );
+        )
       case KernelRequestType.SYMLINK: {
-        await this.symlinkPath(req.target, req.path);
-        return { response: { id: req.id, ok: true } };
+        await this.symlinkPath(req.target, req.path)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.WATCH_OPEN: {
-        const watchId = await this.openHostWatch(req.path, req.recursive ?? true);
-        return ok(req.id, watchId, () => this.closeHostWatch(watchId));
+        const watchId = await this.openHostWatch(req.path, req.recursive ?? true)
+        return ok(req.id, watchId, () => this.closeHostWatch(watchId))
       }
       case KernelRequestType.WATCH_CLOSE: {
-        await this.closeHostWatch(req.watchId);
-        return { response: { id: req.id, ok: true } };
+        await this.closeHostWatch(req.watchId)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.BIND_SOCKET_PATH:
-        return this.bindSocketPath(req.id, req.path);
+        return this.bindSocketPath(req.id, req.path)
       case KernelRequestType.CONNECT_SOCKET_PATH: {
-        const resolved = await this.engine.resolveSocketNode(encodeBytePath(req.path), ROOT_CALLER);
-        return { response: { id: req.id, ok: true, result: Number(resolved.ino) } };
+        const resolved = await this.engine.resolveSocketNode(encodeBytePath(req.path), ROOT_CALLER)
+        return { response: { id: req.id, ok: true, result: Number(resolved.ino) } }
       }
       case KernelRequestType.UNBIND_SOCKET_PATH: {
-        await this.unbindSocketPath(req.path, req.expectedIno);
-        return { response: { id: req.id, ok: true } };
+        await this.unbindSocketPath(req.path, req.expectedIno)
+        return { response: { id: req.id, ok: true } }
       }
       case KernelRequestType.SYNC:
-        return ok(req.id, await this.engine.syncAll());
+        return ok(req.id, await this.engine.syncAll())
     }
-    const scopeHandled = await this.socketScopes.dispatch(req);
-    if (scopeHandled) return scopeHandled;
-    throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${req.type}`);
+    const scopeHandled = await this.socketScopes.dispatch(req)
+    if (scopeHandled) return scopeHandled
+    throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${req.type}`)
   }
 
   private async openPublicRoot(path: BytePath, options?: RootOptions): Promise<RootedFilesystem> {
-    const inner = await this.engine.openRoot(path, options ?? {});
-    return this.wrapRoot(inner);
+    const inner = await this.engine.openRoot(path, options ?? {})
+    return this.wrapRoot(inner)
   }
 
   private async wrapRoot(inner: VfsRootedFilesystem): Promise<PublicRootedHandle> {
-    const driver = this.engine.getDriverForMount(inner.mountId);
+    const driver = this.engine.getDriverForMount(inner.mountId)
     if (!driver) {
-      await inner.close();
-      throw new VfsErrnoError(Errno.ENOENT, `Mount driver unavailable for ${inner.mountId}`);
+      await inner.close()
+      throw new VfsErrnoError(Errno.ENOENT, `Mount driver unavailable for ${inner.mountId}`)
     }
-    let receipts = this.receipts.get(inner.volume);
+    let receipts = this.receipts.get(inner.volume)
     if (!receipts) {
-      receipts = new Map();
-      this.receipts.set(inner.volume, receipts);
+      receipts = new Map()
+      this.receipts.set(inner.volume, receipts)
     }
-    return new PublicRootedHandle(this.ownerId, this.engine, inner, driver, receipts);
+    return new PublicRootedHandle(this.ownerId, this.engine, inner, driver, receipts)
   }
 
   private async reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult> {
-    const stored = this.receipts.get(volume)?.get(operation);
-    if (stored) return { status: "committed", receipt: stored };
-    const mount = this.engine.listMounts().find((info) => info.volume === volume);
-    const driver = mount ? this.engine.getDriverForMount(mount.id) : undefined;
-    if (!driver) return { status: "unknown", reason: "unavailable" };
-    return reconcileOperationOnDriver(volume, driver, operation);
+    const stored = this.receipts.get(volume)?.get(operation)
+    if (stored) return { status: "committed", receipt: stored }
+    const mount = this.engine.listMounts().find((info) => info.volume === volume)
+    const driver = mount ? this.engine.getDriverForMount(mount.id) : undefined
+    if (!driver) return { status: "unknown", reason: "unavailable" }
+    return reconcileOperationOnDriver(volume, driver, operation)
   }
 
   private withMounts(value: MountInfo): readonly MountInfo[] {
     // The first row is the mutation's result, followed by the current table.
-    return [value].concat(this.engine.listMounts());
+    return [value].concat(this.engine.listMounts())
   }
 
   private mountSpec(spec: MountSpec): Promise<MountInfo> {
     const base = {
       at: bytePathText(spec.at),
       ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
-    };
-    if (spec.type !== DriverKind.DISKFS) return this.mountOne({ ...spec, ...base }, this.config);
+    }
+    if (spec.type !== DriverKind.DISKFS) return this.mountOne({ ...spec, ...base }, this.config)
     return this.mountDiskfs(
       {
         ...base,
@@ -652,35 +652,35 @@ export class VfsKernelWorkerHost {
         ...(spec.nodev !== undefined ? { nodev: spec.nodev } : {}),
       },
       this.config,
-    );
+    )
   }
 
   private ownedRoot(handle: number): ReturnType<typeof getOwnedRootedInternals> {
     const internals = getOwnedRootedInternals(
       this.remote.get(handle) as RootedFilesystem,
       this.ownerId,
-    );
-    if (internals.isClosed()) throw new VfsErrnoError(Errno.EBADF, "Root is closed");
-    return internals;
+    )
+    if (internals.isClosed()) throw new VfsErrnoError(Errno.EBADF, "Root is closed")
+    return internals
   }
 
   private bindRoot(source: number, at: BytePath, readOnly: boolean): Promise<MountInfo> {
-    return this.engine.bindMount(this.ownedRoot(source).inner, at, { readOnly });
+    return this.engine.bindMount(this.ownedRoot(source).inner, at, { readOnly })
   }
 
   private async unmountReply(
     req: Extract<KernelWorkerRequest, { type: typeof KernelRequestType.MOUNT_REMOVE }>,
   ): Promise<HandledRequest> {
-    const existed = this.engine.getDriverForMount(req.mountId) !== undefined;
+    const existed = this.engine.getDriverForMount(req.mountId) !== undefined
     try {
-      await this.unmountById(req.mountId, req.detach ?? false);
+      await this.unmountById(req.mountId, req.detach ?? false)
     } catch (error) {
       if (existed && !this.engine.getDriverForMount(req.mountId)) {
-        return { response: { ...formatErrorResponse(req.id, error), mountTableChanged: true } };
+        return { response: { ...formatErrorResponse(req.id, error), mountTableChanged: true } }
       }
-      throw error;
+      throw error
     }
-    return ok(req.id, this.engine.listMounts());
+    return ok(req.id, this.engine.listMounts())
   }
 
   /**
@@ -691,128 +691,128 @@ export class VfsKernelWorkerHost {
    * that left it to a detached reference returns at once, and `dispose` closes what remains.
    */
   private async unmountById(mountId: string, detach: boolean): Promise<void> {
-    const driver = this.engine.getDriverForMount(mountId);
-    const mounted = this.mountedDisks.find((disk) => disk.driver === driver);
-    const commit = mounted ? () => mounted.driver.sync(0n).then(() => {}) : undefined;
+    const driver = this.engine.getDriverForMount(mountId)
+    const mounted = this.mountedDisks.find((disk) => disk.driver === driver)
+    const commit = mounted ? () => mounted.driver.sync(0n).then(() => {}) : undefined
     const unmounting = this.engine.unmount(mountId, {
       detach,
       ...(commit ? { beforeDriverRelease: commit } : {}),
-    });
-    if (!mounted) return unmounting;
+    })
+    if (!mounted) return unmounting
     return unmounting.then(
       () => this.retireUnmountedDisk(mounted, !detach),
       async (error: unknown) => {
         // The mount can disappear before the driver's close reports its error.
-        await this.retireUnmountedDisk(mounted, true).catch(() => {});
-        throw error;
+        await this.retireUnmountedDisk(mounted, true).catch(() => {})
+        throw error
       },
-    );
+    )
   }
 
   private async retireUnmountedDisk(
     mounted: MountedDiskHandle,
     waitForClose: boolean,
   ): Promise<void> {
-    let retired = this.retiringDisks.get(mounted);
+    let retired = this.retiringDisks.get(mounted)
     if (!retired) {
-      const index = this.mountedDisks.indexOf(mounted);
-      if (index === -1 || this.isMounted(mounted.driver)) return;
-      this.mountedDisks.splice(index, 1);
+      const index = this.mountedDisks.indexOf(mounted)
+      if (index === -1 || this.isMounted(mounted.driver)) return
+      this.mountedDisks.splice(index, 1)
       retired = mounted.driver
         .whenReleased()
         .then(() => mounted.closeDisk())
-        .finally(() => this.retiringDisks.delete(mounted));
-      this.retiringDisks.set(mounted, retired);
+        .finally(() => this.retiringDisks.delete(mounted))
+      this.retiringDisks.set(mounted, retired)
     }
-    if (waitForClose && mounted.driver.isReleased) return retired;
-    void retired.catch(() => {});
+    if (waitForClose && mounted.driver.isReleased) return retired
+    void retired.catch(() => {})
   }
 
   private isMounted(driver: DiskfsDriver): boolean {
     return this.engine
       .listMounts()
-      .some((info) => this.engine.getDriverForMount(info.id) === driver);
+      .some((info) => this.engine.getDriverForMount(info.id) === driver)
   }
 
   /** Answer on `req.port`: a view bound directly to the granted root, or the refusal. */
   private async openViewPort(
     req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.VIEW_PORT }>,
   ): Promise<void> {
-    const init = { kind: "view-init", terminals: req.terminals, surfaces: req.surfaces };
+    const init = { kind: "view-init", terminals: req.terminals, surfaces: req.surfaces }
     if (req.root === undefined) {
-      req.port.postMessage({ ...init, hasFs: false });
-      return;
+      req.port.postMessage({ ...init, hasFs: false })
+      return
     }
-    let discard: (() => Promise<void>) | undefined;
-    let unsentPort: MessagePort | undefined;
+    let discard: (() => Promise<void>) | undefined
+    let unsentPort: MessagePort | undefined
     try {
-      const internals = this.ownedRoot(req.root);
+      const internals = this.ownedRoot(req.root)
       // A tree stage keeps its own engine and resolves its external links itself, so a view
       // bound to its inner root would bypass both.
       if (internals.engine !== this.engine) {
         throw new VfsErrnoError(
           Errno.EBADF,
           "Cannot grant a RuntimeView from a staging or foreign RootedFilesystem",
-        );
+        )
       }
-      const viewId = `view-${this.nextViewId++}`;
+      const viewId = `view-${this.nextViewId++}`
       const { clientPort } = this.viewHost.openScopedViewFromRoot(viewId, internals.inner, {
         readOnly: !req.writable,
         caller: ROOT_CALLER,
-      });
-      unsentPort = clientPort;
+      })
+      unsentPort = clientPort
       const unsubscribe = internals.onClose(() => {
-        void this.viewHost.revokeView(viewId);
-      });
+        void this.viewHost.revokeView(viewId)
+      })
       discard = async () => {
-        unsubscribe();
-        await this.viewHost.revokeView(viewId);
-      };
-      req.port.postMessage({ ...init, hasFs: true, fsPort: clientPort }, [clientPort]);
+        unsubscribe()
+        await this.viewHost.revokeView(viewId)
+      }
+      req.port.postMessage({ ...init, hasFs: true, fsPort: clientPort }, [clientPort])
     } catch (err) {
-      unsentPort?.close();
-      await discard?.();
+      unsentPort?.close()
+      await discard?.()
       req.port.postMessage({
         kind: "view-error",
         message: err instanceof Error ? err.message : String(err),
-      });
-      req.port.close();
+      })
+      req.port.close()
     }
   }
 
   private async init(config: KernelWorkerInitConfig): Promise<void> {
     if (this.initialized)
-      throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker already initialized");
+      throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker already initialized")
     if (config.mounts.length === 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount");
+      throw new VfsErrnoError(Errno.EINVAL, "VFS Kernel Worker init requires at least a '/' mount")
     }
-    this.config = config;
+    this.config = config
     if (config.devfsBootTimeNs !== undefined) {
       if (config.devfsBootTimeNs <= 0n) {
-        throw new VfsErrnoError(Errno.EINVAL, "devfs boot timestamp must be positive");
+        throw new VfsErrnoError(Errno.EINVAL, "devfs boot timestamp must be positive")
       }
-      this.devfsBootTimeNs = config.devfsBootTimeNs;
+      this.devfsBootTimeNs = config.devfsBootTimeNs
     }
-    if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
-    const mounts = config.mounts;
+    if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes)
+    const mounts = config.mounts
     for (const spec of mounts) {
-      if (spec.type === DriverKind.DISKFS) diskWorkspaceId(spec);
+      if (spec.type === DriverKind.DISKFS) diskWorkspaceId(spec)
     }
     try {
       for (const spec of mounts) {
-        await this.mountOne(spec, config);
+        await this.mountOne(spec, config)
       }
       if (!mounts.some((m) => m.at === "/tmp")) {
-        await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
+        await this.mkdirPath("/tmp", true, 0o1777).catch(() => {})
       }
-      if (this.startupLoss) throw this.startupLoss;
+      if (this.startupLoss) throw this.startupLoss
     } catch (error) {
-      if (!this.startupLoss) throw error;
+      if (!this.startupLoss) throw error
       // A lost OPFS I/O Worker ends startup: every workspace it mounted lets go now.
-      await closeDisks(this.mountedDisks, this.retiringDisks);
-      throw this.startupLoss;
+      await closeDisks(this.mountedDisks, this.retiringDisks)
+      throw this.startupLoss
     }
-    this.initialized = true;
+    this.initialized = true
   }
 
   private async mountOne(
@@ -827,14 +827,14 @@ export class VfsKernelWorkerHost {
         gid: DEFAULT_GUEST_GID,
         ...(spec.maxBytes !== undefined ? { maxBytes: spec.maxBytes } : {}),
         ...(spec.rootMode !== undefined ? { rootMode: spec.rootMode } : {}),
-      });
+      })
       return this.engine.mount({
         at: spec.at,
         driver,
         type: DriverKind.TMPFS,
         noexec: spec.noexec ?? false,
         createMountPoint: spec.createMountPoint ?? spec.at !== "/",
-      });
+      })
     }
     if (spec.type === DriverKind.PROCFS || spec.type === DriverKind.DEVFS) {
       const driver =
@@ -843,93 +843,93 @@ export class VfsKernelWorkerHost {
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
               ttyTable: (caller) => this.ttyTables.get(caller.contextKey),
-            });
+            })
       return this.engine.mount({
         at: spec.at,
         driver,
         type: spec.type,
         createMountPoint: spec.createMountPoint ?? true,
-      });
+      })
     }
-    return this.mountDiskfs(spec, config);
+    return this.mountDiskfs(spec, config)
   }
 
   private async mountDiskfs(
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
-    const workspace = diskWorkspaceId(spec);
+    const workspace = diskWorkspaceId(spec)
     // A takeover holding mounts refuses a new one before it waits on any workspace lock.
-    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
-    const createMountPoint = spec.createMountPoint ?? spec.at !== "/";
-    const parsed = await this.engine.prepareMount(spec.at, createMountPoint);
-    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
-    const openSignal = this.openCancelSignal();
-    const { target, releaseLock } = await lockEligibleDisk(workspace, spec, config, openSignal);
-    let opened: OpenedDisk | undefined;
-    let driver: DiskfsDriver | undefined;
-    let openingDriver: Promise<DiskfsDriver> | undefined;
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over")
+    const createMountPoint = spec.createMountPoint ?? spec.at !== "/"
+    const parsed = await this.engine.prepareMount(spec.at, createMountPoint)
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over")
+    const openSignal = this.openCancelSignal()
+    const { target, releaseLock } = await lockEligibleDisk(workspace, spec, config, openSignal)
+    let opened: OpenedDisk | undefined
+    let driver: DiskfsDriver | undefined
+    let openingDriver: Promise<DiskfsDriver> | undefined
     const onBootstrapAbort = () => {
-      opened?.abort?.(abortError(openSignal, "Diskfs bootstrap cancelled"));
-    };
+      opened?.abort?.(abortError(openSignal, "Diskfs bootstrap cancelled"))
+    }
     try {
-      if (createMountPoint) await this.engine.createMountPoint(spec.at, parsed);
+      if (createMountPoint) await this.engine.createMountPoint(spec.at, parsed)
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== StorageBackend.OPFS) {
-        spec.opfsPort?.close();
-        spec.opfsControl?.close();
+        spec.opfsPort?.close()
+        spec.opfsControl?.close()
       }
       opened =
         target.backend === StorageBackend.INDEXEDDB
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
-          : await this.openOpfsDisk(workspace, target.create, spec, openSignal, releaseLock);
-      const disk = opened.disk;
-      openSignal.addEventListener("abort", onBootstrapAbort, { once: true });
+          : await this.openOpfsDisk(workspace, target.create, spec, openSignal, releaseLock)
+      const disk = opened.disk
+      openSignal.addEventListener("abort", onBootstrapAbort, { once: true })
       try {
-        if (openSignal.aborted) onBootstrapAbort();
+        if (openSignal.aborted) onBootstrapAbort()
         openingDriver = DiskfsDriver.open(disk, {
           volumeId: `diskfs:${workspace}`,
           formatIfEmpty: target.create,
           uid: DEFAULT_GUEST_UID,
           gid: DEFAULT_GUEST_GID,
-        });
-        driver = await raceAbort(openingDriver, openSignal, "Diskfs bootstrap cancelled");
+        })
+        driver = await raceAbort(openingDriver, openSignal, "Diskfs bootstrap cancelled")
       } finally {
-        openSignal.removeEventListener("abort", onBootstrapAbort);
+        openSignal.removeEventListener("abort", onBootstrapAbort)
       }
       if (this.disposed || openSignal.aborted) {
-        throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
+        throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed")
       }
       // A takeover holding mounts refuses one not attached yet, and waits for one attaching now.
       // An open that started before the hold stops short of attaching.
-      if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
-      const mounted = { workspace, driver, closeDisk: opened.close };
+      if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over")
+      const mounted = { workspace, driver, closeDisk: opened.close }
       const attaching = this.attachDiskfs(spec, driver, parsed).then((info) => {
-        this.mountedDisks.push(mounted);
-        return info;
-      });
-      this.attachingMounts.add(attaching);
-      const info = await attaching.finally(() => this.attachingMounts.delete(attaching));
+        this.mountedDisks.push(mounted)
+        return info
+      })
+      this.attachingMounts.add(attaching)
+      const info = await attaching.finally(() => this.attachingMounts.delete(attaching))
       // The canonical mount point: `//` is the root too.
-      if (info.at.length === 1 && info.at[0] === 0x2f) this.rootBackend = target.backend;
-      this.serveTakeover();
-      return info;
+      if (info.at.length === 1 && info.at[0] === 0x2f) this.rootBackend = target.backend
+      this.serveTakeover()
+      return info
     } catch (error) {
-      if (!driver && openSignal.aborted) onBootstrapAbort();
-      if (driver) await driver.release().catch(() => {});
+      if (!driver && openSignal.aborted) onBootstrapAbort()
+      if (driver) await driver.release().catch(() => {})
       else
         void openingDriver?.then(
           (late) => late.release().catch(() => {}),
           () => {},
-        );
-      await opened?.close().catch(() => {});
-      releaseLock?.();
-      throw error;
+        )
+      await opened?.close().catch(() => {})
+      releaseLock?.()
+      throw error
     }
   }
 
   private openCancelSignal(): AbortSignal {
-    return AbortSignal.any([this.lifetime.signal, this.takeoverLockWaits.signal]);
+    return AbortSignal.any([this.lifetime.signal, this.takeoverLockWaits.signal])
   }
 
   /**
@@ -943,10 +943,10 @@ export class VfsKernelWorkerHost {
     openSignal: AbortSignal,
     heldLockRelease: (() => void) | undefined,
   ): Promise<OpenedDisk> {
-    const dbName = workspaceDatabaseName(workspace);
-    await rejectLegacyIndexedDbWorkspace(workspace, dbName, globalThis.indexedDB, openSignal);
-    const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-    if (openSignal.aborted) throw abortError(openSignal, "IndexedDB open cancelled");
+    const dbName = workspaceDatabaseName(workspace)
+    await rejectLegacyIndexedDbWorkspace(workspace, dbName, globalThis.indexedDB, openSignal)
+    const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js")
+    if (openSignal.aborted) throw abortError(openSignal, "IndexedDB open cancelled")
     const disk = await IndexedDbExtentDisk.open({
       workspaceId: workspace,
       dbName,
@@ -954,8 +954,8 @@ export class VfsKernelWorkerHost {
       ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
       signal: openSignal,
       ...(heldLockRelease ? { heldLockRelease } : {}),
-    });
-    return { disk, close: () => disk.close() };
+    })
+    return { disk, close: () => disk.close() }
   }
 
   /**
@@ -971,49 +971,49 @@ export class VfsKernelWorkerHost {
     openSignal: AbortSignal,
     releaseLock: (() => void) | undefined,
   ): Promise<OpenedDisk> {
-    if (openSignal.aborted) throw abortError(openSignal, "OPFS open cancelled");
+    if (openSignal.aborted) throw abortError(openSignal, "OPFS open cancelled")
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
-      : this.spawnOpfsWorker();
-    const lost = new AbortController();
-    const signal = AbortSignal.any([openSignal, lost.signal]);
-    let disk: OpfsDisk | undefined;
-    let retiring = false;
+      : this.spawnOpfsWorker()
+    const lost = new AbortController()
+    const signal = AbortSignal.any([openSignal, lost.signal])
+    let disk: OpfsDisk | undefined
+    let retiring = false
     // A lost I/O Worker fails the disk terminally. A running filesystem is fenced, unless the
     // volume had begun closing; during startup the mount, or else `init`, fails with `EIO`.
     const onLost = () => {
-      const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
-      lost.abort(error);
-      disk?.fail(error);
-      this.retireIoWorker(io.worker);
-      if (retiring || disk?.closing) return;
+      const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed")
+      lost.abort(error)
+      disk?.fail(error)
+      this.retireIoWorker(io.worker)
+      if (retiring || disk?.closing) return
       if (this.initialized) {
-        this.reportOwnerLost(error.message);
-        return;
+        this.reportOwnerLost(error.message)
+        return
       }
       // A startup mount still waiting on a workspace lock fails with the same EIO.
-      this.startupLoss ??= error;
-      this.lifetime.abort(error);
-    };
-    io.worker?.addEventListener("error", onLost);
-    io.worker?.addEventListener("messageerror", onLost);
-    const control = spec.opfsControl && pageOpfsControl(spec.opfsControl, onLost);
+      this.startupLoss ??= error
+      this.lifetime.abort(error)
+    }
+    io.worker?.addEventListener("error", onLost)
+    io.worker?.addEventListener("messageerror", onLost)
+    const control = spec.opfsControl && pageOpfsControl(spec.opfsControl, onLost)
     const close = async () => {
-      retiring = true;
+      retiring = true
       try {
-        await disk?.close();
+        await disk?.close()
       } finally {
-        io.port.close();
+        io.port.close()
         // The next opener acquires the physical metadata lease before it can use the volume.
-        this.retireIoWorker(io.worker);
-        await control?.retire(disk?.handlesClosed === true);
-        disk?.releaseHandles();
+        this.retireIoWorker(io.worker)
+        await control?.retire(disk?.handlesClosed === true)
+        disk?.releaseHandles()
       }
-    };
+    }
     try {
-      await rejectLegacyOpfsWorkspace(workspace, undefined, signal);
-      const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
-      if (signal.aborted) throw abortError(signal, "OPFS open cancelled");
+      await rejectLegacyOpfsWorkspace(workspace, undefined, signal)
+      const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js")
+      if (signal.aborted) throw abortError(signal, "OPFS open cancelled")
       disk = await OpfsExtentDisk.open({
         port: io.port,
         dirName: workspace,
@@ -1021,45 +1021,45 @@ export class VfsKernelWorkerHost {
         create,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
         signal,
-      });
+      })
     } catch (error) {
-      await close().catch(() => {});
-      throw error;
+      await close().catch(() => {})
+      throw error
     }
     return {
       disk,
       close: () => close().finally(releaseLock),
       abort: (error) => disk?.fail(error),
-    };
+    }
   }
 
   private spawnOpfsWorker(): {
-    readonly port: MessagePort;
-    readonly worker: Worker;
+    readonly port: MessagePort
+    readonly worker: Worker
   } {
     // The kernel's own script starts the OPFS I/O engine instead when its URL ends in `#opfs-io`.
     const worker = new Worker(new URL("#opfs-io", globalThis.location.href), {
       type: "module",
       name: "waffle-opfs-io",
-    });
-    this.ioWorkers.push(worker);
-    const channel = new MessageChannel();
-    worker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2]);
-    return { port: channel.port1, worker };
+    })
+    this.ioWorkers.push(worker)
+    const channel = new MessageChannel()
+    worker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2])
+    return { port: channel.port1, worker }
   }
 
   private retireIoWorker(worker: Worker | undefined): void {
-    if (!worker) return;
-    const index = this.ioWorkers.indexOf(worker);
-    if (index === -1) return;
-    this.ioWorkers.splice(index, 1);
-    worker.terminate();
+    if (!worker) return
+    const index = this.ioWorkers.indexOf(worker)
+    if (index === -1) return
+    this.ioWorkers.splice(index, 1)
+    worker.terminate()
   }
 
   /** Tell the page its runtime lost authority; it fences calls, lanes and watches. */
   private reportOwnerLost(message: string): void {
-    if (this.disposed) return;
-    this.emitEvent?.({ type: "owner-lost", message });
+    if (this.disposed) return
+    this.emitEvent?.({ type: "owner-lost", message })
   }
 
   /**
@@ -1067,47 +1067,47 @@ export class VfsKernelWorkerHost {
    * kernel answers none: a mount finishing during disposal starts no responder.
    */
   private serveTakeover(): void {
-    if (this.disposed || this.parkedWaitsEnded) return;
+    if (this.disposed || this.parkedWaitsEnded) return
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
       // A runtime still starting cannot checkpoint through its filesystem: it is not asked.
       releaseDeadline: () => {
-        const timeoutMs = this.config?.releaseTimeoutMs;
-        return this.initialized && timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+        const timeoutMs = this.config?.releaseTimeoutMs
+        return this.initialized && timeoutMs !== undefined ? Date.now() + timeoutMs : undefined
       },
       holdMounts: (expiresAt) => {
-        this.mountsHeld = true;
-        return settleBefore(Promise.allSettled(this.attachingMounts), expiresAt);
+        this.mountsHeld = true
+        return settleBefore(Promise.allSettled(this.attachingMounts), expiresAt)
       },
       askRelease: (workspaces, expiresAt, ended) =>
         askPageRelease(this.emitEvent, workspaces, expiresAt, ended),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
-        this.mountsHeld = false;
+        this.mountsHeld = false
         // Only a quiesce aborts the lock waits; a declined consent leaves waiting mounts on theirs.
-        if (this.takeoverLockWaits.signal.aborted) this.takeoverLockWaits = new AbortController();
-        this.dispatcher.sealAdmission(false);
+        if (this.takeoverLockWaits.signal.aborted) this.takeoverLockWaits = new AbortController()
+        this.dispatcher.sealAdmission(false)
       },
       closeDisks: () => closeDisks(this.mountedDisks, this.retiringDisks),
       // The page stops this Worker on hearing of the loss: the main thread first finishes
       // delivering every storage reply the closing disks observed.
       reportLost: async (message) => {
-        await mainThreadGrace();
-        this.reportOwnerLost(message);
+        await mainThreadGrace()
+        this.reportOwnerLost(message)
       },
-    });
+    })
   }
 
   /** Revoked views stay revoked even when the takeover's commit then fails. */
   private async quiesceForTakeover(): Promise<void> {
-    this.dispatcher.sealAdmission(true);
-    await this.viewHost.revokeAll();
-    await this.remote.closeWatches();
-    this.takeoverLockWaits.abort(new VfsErrnoError(Errno.ECANCELED, "Workspace taken over"));
-    this.dispatcher.interruptActiveRequests();
+    this.dispatcher.sealAdmission(true)
+    await this.viewHost.revokeAll()
+    await this.remote.closeWatches()
+    this.takeoverLockWaits.abort(new VfsErrnoError(Errno.ECANCELED, "Workspace taken over"))
+    this.dispatcher.interruptActiveRequests()
     // A startup the takeover cancelled settles before anything commits.
-    if (!this.initialized) await this.initPromise?.catch(() => {});
-    await this.joinAdmitted();
+    if (!this.initialized) await this.initPromise?.catch(() => {})
+    await this.joinAdmitted()
   }
 
   private attachDiskfs(
@@ -1127,7 +1127,7 @@ export class VfsKernelWorkerHost {
       },
       ROOT_CALLER,
       parsed,
-    );
+    )
   }
 
   private admitLane(
@@ -1135,10 +1135,10 @@ export class VfsKernelWorkerHost {
     context: number,
     caller: CallerContext = { ...HOST_CREATE_CALLER, contextKey: context },
   ): HandledRequest {
-    const laneCaller: CallerContext = { ...caller, contextKey: context };
-    const admitted = this.supervisor.admitLane();
-    const channel = new MessageChannel();
-    this.dispatcher.attachLane(admitted.view, channel.port1, { caller: laneCaller });
+    const laneCaller: CallerContext = { ...caller, contextKey: context }
+    const admitted = this.supervisor.admitLane()
+    const channel = new MessageChannel()
+    this.dispatcher.attachLane(admitted.view, channel.port1, { caller: laneCaller })
     return {
       response: {
         id: reqId,
@@ -1154,25 +1154,25 @@ export class VfsKernelWorkerHost {
       },
       transfer: [channel.port2],
       settle: async (delivered) => {
-        if (delivered) return;
-        channel.port2.close();
-        await this.dispatcher.detachLaneSettled(admitted.view.laneId);
+        if (delivered) return
+        channel.port2.close()
+        await this.dispatcher.detachLaneSettled(admitted.view.laneId)
       },
-    };
+    }
   }
 
   get activeExecutableLeaseCount(): number {
-    return this.executableLeases.size;
+    return this.executableLeases.size
   }
 
   private async handleWriteFileRequest(
     req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.WRITE_FILE }>,
   ): Promise<{
-    readonly durable: boolean;
-    readonly file?: FileIdentity;
-    readonly contentVersion?: ContentVersion;
+    readonly durable: boolean
+    readonly file?: FileIdentity
+    readonly contentVersion?: ContentVersion
   }> {
-    validateWriteFileRequest(req);
+    validateWriteFileRequest(req)
     if (req.ifContent !== undefined) {
       return replaceWholeFileIfMatches(
         this.engine,
@@ -1182,7 +1182,7 @@ export class VfsKernelWorkerHost {
         req.ifContent,
         req.ifIdentity,
         req.ifContentVersion,
-      );
+      )
     }
     return writeWholeFile(
       this.engine,
@@ -1191,80 +1191,80 @@ export class VfsKernelWorkerHost {
       req.durable ?? false,
       req.mode ?? 0o644,
       req.exclusive ?? false,
-    );
+    )
   }
 
   private async mkdirPath(path: string, recursive: boolean, mode: number): Promise<void> {
-    const parts = path.split("/").filter(Boolean);
-    if (parts.length === 0) return;
+    const parts = path.split("/").filter(Boolean)
+    if (parts.length === 0) return
     if (!recursive) {
       const parent = await this.engine.openParentRootForPath(
         encodeBytePath(path),
         HOST_CREATE_CALLER,
-      );
+      )
       try {
-        await parent.parentRoot.mkdir(parent.leaf, { mode });
+        await parent.parentRoot.mkdir(parent.leaf, { mode })
       } finally {
-        await parent.parentRoot.close();
+        await parent.parentRoot.close()
       }
-      return;
+      return
     }
-    let current = "";
-    const created: string[] = [];
+    let current = ""
+    const created: string[] = []
     try {
       for (const part of parts) {
-        current += `/${part}`;
-        if (await this.ensureDirStep(current, mode)) created.push(current);
+        current += `/${part}`
+        if (await this.ensureDirStep(current, mode)) created.push(current)
       }
     } catch (err) {
       for (let i = created.length - 1; i >= 0; i--) {
-        await this.rmdirPath(created[i]!).catch(() => {});
+        await this.rmdirPath(created[i]!).catch(() => {})
       }
-      throw err;
+      throw err
     }
   }
 
   private async ensureDirStep(current: string, mode: number): Promise<boolean> {
-    if (await this.dirExistsAt(current)) return false;
+    if (await this.dirExistsAt(current)) return false
     const parent = await this.engine.openParentRootForPath(
       encodeBytePath(current),
       HOST_CREATE_CALLER,
-    );
+    )
     try {
-      await parent.parentRoot.mkdir(parent.leaf, { mode });
-      return true;
+      await parent.parentRoot.mkdir(parent.leaf, { mode })
+      return true
     } catch (err) {
-      if (!isVfsErrnoError(err) || err.errno !== Errno.EEXIST) throw err;
+      if (!isVfsErrnoError(err) || err.errno !== Errno.EEXIST) throw err
       if (!(await this.dirExistsAt(current))) {
-        throw new VfsErrnoError(Errno.ENOENT, `Dangling symlink at ${current}`);
+        throw new VfsErrnoError(Errno.ENOENT, `Dangling symlink at ${current}`)
       }
-      return false;
+      return false
     } finally {
-      await parent.parentRoot.close();
+      await parent.parentRoot.close()
     }
   }
 
   private async dirExistsAt(path: string): Promise<boolean> {
     try {
-      const st = await this.engine.statPath(encodeBytePath(path), { follow: true });
+      const st = await this.engine.statPath(encodeBytePath(path), { follow: true })
       if (st.kind !== NodeKinds.DIRECTORY)
-        throw new VfsErrnoError(Errno.ENOTDIR, `Not a directory: ${path}`);
-      return true;
+        throw new VfsErrnoError(Errno.ENOTDIR, `Not a directory: ${path}`)
+      return true
     } catch (err) {
-      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false;
-      throw err;
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false
+      throw err
     }
   }
 
   private async unlinkPath(path: string): Promise<void> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
+    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER)
     try {
       if (parent.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash");
+        throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash")
       }
-      await parent.parentRoot.unlink(parent.leaf);
+      await parent.parentRoot.unlink(parent.leaf)
     } finally {
-      await parent.parentRoot.close();
+      await parent.parentRoot.close()
     }
   }
 
@@ -1272,100 +1272,100 @@ export class VfsKernelWorkerHost {
     const { parentRoot, leaf, mountId, trailingSlash } = await this.engine.openParentRootForPath(
       path,
       ROOT_CALLER,
-    );
+    )
     try {
-      if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
+      if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind")
       const { ino } = await this.engine.createSocketNode(
         leaf,
         ROOT_CALLER,
         { mountId, dirIno: parentRoot.rootInode },
         true,
-      );
+      )
       return {
         response: { id, ok: true, result: Number(ino) },
         settle: async (delivered) => {
           try {
-            if (!delivered) await unlinkSocketEntry(parentRoot, leaf, ino);
+            if (!delivered) await unlinkSocketEntry(parentRoot, leaf, ino)
           } finally {
-            await parentRoot.close();
+            await parentRoot.close()
           }
         },
-      };
+      }
     } catch (error) {
-      await parentRoot.close();
-      throw error;
+      await parentRoot.close()
+      throw error
     }
   }
 
   private async unbindSocketPath(path: string, expectedIno?: number): Promise<void> {
     if (expectedIno === undefined) {
-      await this.unlinkPath(path);
-      return;
+      await this.unlinkPath(path)
+      return
     }
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
+    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER)
     try {
       if (parent.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash");
+        throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash")
       }
-      const removed = await unlinkSocketEntry(parent.parentRoot, parent.leaf, BigInt(expectedIno));
-      if (!removed) throw new VfsErrnoError(Errno.ENOENT, "Socket binding no longer matches path");
+      const removed = await unlinkSocketEntry(parent.parentRoot, parent.leaf, BigInt(expectedIno))
+      if (!removed) throw new VfsErrnoError(Errno.ENOENT, "Socket binding no longer matches path")
     } finally {
-      await parent.parentRoot.close();
+      await parent.parentRoot.close()
     }
   }
 
   private async rmdirPath(path: string): Promise<void> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
+    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER)
     try {
-      await parent.parentRoot.rmdir(parent.leaf);
+      await parent.parentRoot.rmdir(parent.leaf)
     } finally {
-      await parent.parentRoot.close();
+      await parent.parentRoot.close()
     }
   }
 
   private async renamePath(from: string, to: string): Promise<void> {
-    const src = await this.engine.openParentRootForPath(encodeBytePath(from), ROOT_CALLER);
+    const src = await this.engine.openParentRootForPath(encodeBytePath(from), ROOT_CALLER)
     try {
-      const dst = await this.engine.openParentRootForPath(encodeBytePath(to), ROOT_CALLER);
+      const dst = await this.engine.openParentRootForPath(encodeBytePath(to), ROOT_CALLER)
       try {
-        await validateRenameTrailingSlash(src, dst);
-        await dst.parentRoot.renameFrom(src.parentRoot, src.leaf, dst.leaf);
+        await validateRenameTrailingSlash(src, dst)
+        await dst.parentRoot.renameFrom(src.parentRoot, src.leaf, dst.leaf)
       } finally {
-        await dst.parentRoot.close();
+        await dst.parentRoot.close()
       }
     } finally {
-      await src.parentRoot.close();
+      await src.parentRoot.close()
     }
   }
 
   private async readdirPath(path: string): Promise<readonly { name: string; kind: string }[]> {
-    const root = await this.engine.openRoot(encodeBytePath(path), {}, ROOT_CALLER);
-    const out: { name: string; kind: string }[] = [];
+    const root = await this.engine.openRoot(encodeBytePath(path), {}, ROOT_CALLER)
+    const out: { name: string; kind: string }[] = []
     try {
       for await (const page of root.readdir(".", { pageEntries: 256 })) {
         for (const entry of page) {
-          out.push({ name: decodePathBytes(entry.name), kind: entry.kind });
+          out.push({ name: decodePathBytes(entry.name), kind: entry.kind })
         }
       }
-      return out;
+      return out
     } finally {
-      await root.close();
+      await root.close()
     }
   }
 
   private async listFilesRecursive(basePath: string): Promise<readonly string[]> {
-    const out: string[] = [];
-    const queue = [basePath.replace(/\/+$/, "") || "/"];
+    const out: string[] = []
+    const queue = [basePath.replace(/\/+$/, "") || "/"]
     for (let i = 0; i < queue.length; i++) {
-      const dirPath = queue[i]!;
-      const entries = await this.readdirPath(dirPath);
+      const dirPath = queue[i]!
+      const entries = await this.readdirPath(dirPath)
       for (const entry of entries) {
-        const child = dirPath === "/" ? `/${entry.name}` : `${dirPath}/${entry.name}`;
-        if (entry.kind === NodeKinds.DIRECTORY) queue.push(child);
-        else out.push(child);
+        const child = dirPath === "/" ? `/${entry.name}` : `${dirPath}/${entry.name}`
+        if (entry.kind === NodeKinds.DIRECTORY) queue.push(child)
+        else out.push(child)
       }
     }
-    return out;
+    return out
   }
 
   private async removePath(
@@ -1376,8 +1376,8 @@ export class VfsKernelWorkerHost {
     ifContentVersion?: ContentVersion,
   ): Promise<void> {
     if (ifContent === undefined) {
-      await this.removeEntryRecursive(path, recursive);
-      return;
+      await this.removeEntryRecursive(path, recursive)
+      return
     }
     if (
       !(await removeWholeFileIfContentMatches(
@@ -1388,69 +1388,69 @@ export class VfsKernelWorkerHost {
         ifContentVersion,
       ))
     ) {
-      throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove did not match");
+      throw new VfsErrnoError(Errno.EAGAIN, "Conditional remove did not match")
     }
   }
 
   private async removeEntryRecursive(path: string, recursive: boolean): Promise<void> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
-    let kind: string;
-    let trailingSlash = false;
+    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER)
+    let kind: string
+    let trailingSlash = false
     try {
-      trailingSlash = parent.trailingSlash;
-      kind = (await parent.parentRoot.stat(parent.leaf, { follow: false })).kind;
+      trailingSlash = parent.trailingSlash
+      kind = (await parent.parentRoot.stat(parent.leaf, { follow: false })).kind
     } finally {
-      await parent.parentRoot.close();
+      await parent.parentRoot.close()
     }
     if (kind !== NodeKinds.DIRECTORY) {
       if (trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+        throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory")
       }
-      await this.unlinkPath(path);
-      return;
+      await this.unlinkPath(path)
+      return
     }
     if (recursive) {
-      const entries = await this.readdirPath(path);
-      const base = path.replace(/\/+$/, "") || "";
+      const entries = await this.readdirPath(path)
+      const base = path.replace(/\/+$/, "") || ""
       for (const entry of entries) {
-        await this.removeEntryRecursive(`${base}/${entry.name}`, true);
+        await this.removeEntryRecursive(`${base}/${entry.name}`, true)
       }
     }
-    await this.rmdirPath(path);
+    await this.rmdirPath(path)
   }
 
   private async symlinkPath(target: string, path: string): Promise<void> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
+    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER)
     try {
-      if (parent.trailingSlash) await refuseSlashedNewName(parent);
-      await parent.parentRoot.symlink(encodeBytePath(target), parent.leaf);
+      if (parent.trailingSlash) await refuseSlashedNewName(parent)
+      await parent.parentRoot.symlink(encodeBytePath(target), parent.leaf)
     } finally {
-      await parent.parentRoot.close();
+      await parent.parentRoot.close()
     }
   }
 
   private async openHostWatch(path: string, recursive: boolean): Promise<number> {
-    const raw = encodeBytePath(path);
-    const st = await this.engine.statPath(raw, { follow: true });
-    let root: Awaited<ReturnType<VfsEngine["openRoot"]>>;
-    let watchRecursive = recursive;
-    let filterFile: string | undefined;
+    const raw = encodeBytePath(path)
+    const st = await this.engine.statPath(raw, { follow: true })
+    let root: Awaited<ReturnType<VfsEngine["openRoot"]>>
+    let watchRecursive = recursive
+    let filterFile: string | undefined
     if (st.kind === NodeKinds.DIRECTORY) {
-      root = await this.engine.openRoot(raw, {}, ROOT_CALLER);
+      root = await this.engine.openRoot(raw, {}, ROOT_CALLER)
     } else {
-      const parent = await this.engine.openParentRootForPath(raw, ROOT_CALLER);
-      root = parent.parentRoot;
-      watchRecursive = false;
-      filterFile = st.version.file;
+      const parent = await this.engine.openParentRootForPath(raw, ROOT_CALLER)
+      root = parent.parentRoot
+      watchRecursive = false
+      filterFile = st.version.file
     }
-    const watchId = this.nextHostWatchId++;
-    const ac = new AbortController();
-    if (this.parkedWaitsEnded) ac.abort();
+    const watchId = this.nextHostWatchId++
+    const ac = new AbortController()
+    if (this.parkedWaitsEnded) ac.abort()
     const done = Promise.resolve().then(() =>
       this.pumpHostWatch(watchId, root, watchRecursive, filterFile, ac.signal),
-    );
-    this.hostWatches.set(watchId, { controller: ac, done });
-    return watchId;
+    )
+    this.hostWatches.set(watchId, { controller: ac, done })
+    return watchId
   }
 
   private async pumpHostWatch(
@@ -1462,27 +1462,27 @@ export class VfsKernelWorkerHost {
   ): Promise<void> {
     try {
       for await (const batch of root.watch({ recursive, signal })) {
-        this.emitWatchBatch(watchId, batch, filterFile);
+        this.emitWatchBatch(watchId, batch, filterFile)
       }
     } catch {
       // Aborted or unmounted
     } finally {
-      await root.close().catch(() => {});
-      this.hostWatches.delete(watchId);
-      this.emitEvent?.(closedHostWatchNotification(watchId));
+      await root.close().catch(() => {})
+      this.hostWatches.delete(watchId)
+      this.emitEvent?.(closedHostWatchNotification(watchId))
     }
   }
 
   private emitWatchBatch(watchId: number, batch: WatchBatch, filterFile: string | undefined): void {
-    const notification = toHostWatchNotification(watchId, batch, filterFile);
-    if (notification) this.emitEvent?.(notification);
+    const notification = toHostWatchNotification(watchId, batch, filterFile)
+    if (notification) this.emitEvent?.(notification)
   }
 
   private async closeHostWatch(watchId: number): Promise<void> {
-    const watch = this.hostWatches.get(watchId);
-    if (!watch) return;
-    watch.controller.abort();
-    await watch.done;
+    const watch = this.hostWatches.get(watchId)
+    if (!watch) return
+    watch.controller.abort()
+    await watch.done
   }
 
   /**
@@ -1491,65 +1491,65 @@ export class VfsKernelWorkerHost {
    * Barrier and close failures reject.
    */
   async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this.disposed) return
+    this.disposed = true
     // The page answers until it disposes the kernel; from here on nothing waits for an answer.
-    this.page.stop();
+    this.page.stop()
     // Fence takeover before anything async: a request arriving from here on is never joined.
-    const takeoverClosed = this.takeover?.close();
-    this.unsubAutoSync();
+    const takeoverClosed = this.takeover?.close()
+    this.unsubAutoSync()
     if (this.bgSyncTimer !== undefined) {
-      clearTimeout(this.bgSyncTimer);
-      this.bgSyncTimer = undefined;
+      clearTimeout(this.bgSyncTimer)
+      this.bgSyncTimer = undefined
     }
-    const failures: unknown[] = [];
+    const failures: unknown[] = []
     const attempt = async (step: () => Promise<unknown>) => {
       try {
-        await step();
+        await step()
       } catch (error) {
-        failures.push(error);
+        failures.push(error)
       }
-    };
+    }
     // Settle what never ends by itself first: waiting workspace locks and parked watches.
-    await this.endParkedWaits();
-    await attempt(() => this.spawns.releasePendingCwdTx());
+    await this.endParkedWaits()
+    await attempt(() => this.spawns.releasePendingCwdTx())
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
-    await takeoverClosed;
+    await takeoverClosed
     // The page's own work is done. A guest still waiting on a pipe, terminal or socket waits on
     // another guest that no longer runs: interrupt it, as a runtime's suspension would end it.
-    this.dispatcher.sealAdmission(true);
-    this.dispatcher.interruptActiveRequests();
-    await attempt(() => this.joinAdmitted());
-    await this.executableLeases.releaseAll(attempt);
-    await this.remote.closeAll();
-    await attempt(() => this.viewHost.revokeAll());
-    await attempt(() => this.socketScopes.closeAll());
-    this.socketReservations.dispose();
-    await attempt(() => this.dispatcher.close());
-    this.ttyTables.clear();
+    this.dispatcher.sealAdmission(true)
+    this.dispatcher.interruptActiveRequests()
+    await attempt(() => this.joinAdmitted())
+    await this.executableLeases.releaseAll(attempt)
+    await this.remote.closeAll()
+    await attempt(() => this.viewHost.revokeAll())
+    await attempt(() => this.socketScopes.closeAll())
+    this.socketReservations.dispose()
+    await attempt(() => this.dispatcher.close())
+    this.ttyTables.clear()
     // A runtime taken over already committed and closed every disk.
-    if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
-    failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)));
+    if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll())
+    failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)))
     for (const worker of this.ioWorkers.splice(0)) {
-      worker.terminate();
+      worker.terminate()
     }
-    if (failures.length === 1) throw failures[0];
-    if (failures.length > 1) throw new AggregateError(failures, "VFS kernel disposal failed");
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) throw new AggregateError(failures, "VFS kernel disposal failed")
   }
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
 export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWorkerHost {
   const host = new VfsKernelWorkerHost((event, transfer) => {
-    scope.postMessage(event, transfer ?? []);
-  });
+    scope.postMessage(event, transfer ?? [])
+  })
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
-    scope.postMessage(response, transfer ?? []);
-  };
+    scope.postMessage(response, transfer ?? [])
+  }
   scope.onmessage = admitAfterExitLock(scope, (req) => {
     void host
       .handleRequest(req, (handled) => postPageReply(post, req, handled))
-      .catch(reportPageReplyFailure);
-  });
-  return host;
+      .catch(reportPageReplyFailure)
+  })
+  return host
 }

@@ -1,5 +1,5 @@
-import type { RelayedPipeWait } from "../../core/relay/pipe.js";
-import { Int32ArrayConstructor } from "../../proc/intrinsics.ts";
+import type { RelayedPipeWait } from "../../core/relay/pipe.js"
+import { Int32ArrayConstructor } from "../../proc/intrinsics.ts"
 
 /**
  * How a relayed pipe end waits: on the process directory's wake word, or on a word of its own in a
@@ -12,14 +12,14 @@ export function relayedPipeWait(
   checkActive: () => void,
   interrupted: (() => boolean) | undefined,
 ): RelayedPipeWait {
-  let own: Int32Array | undefined;
+  let own: Int32Array | undefined
   return {
     get wake() {
-      if (runtimeState) return runtimeState.wake;
-      own ??= new Int32ArrayConstructor(allocateShared(4));
-      return own;
+      if (runtimeState) return runtimeState.wake
+      own ??= new Int32ArrayConstructor(allocateShared(4))
+      return own
     },
     checkActive,
     interrupted: interrupted ?? (() => false),
-  };
+  }
 }

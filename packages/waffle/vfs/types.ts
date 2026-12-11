@@ -1,9 +1,9 @@
-import { objectFreeze } from "../proc/intrinsics/core.js";
-export type BytePath = string | Uint8Array;
-export type InodeId = bigint;
-export type MountId = string;
-export type VolumeId = string;
-export type FileIdentity = string;
+import { objectFreeze } from "../proc/intrinsics/core.js"
+export type BytePath = string | Uint8Array
+export type InodeId = bigint
+export type MountId = string
+export type VolumeId = string
+export type FileIdentity = string
 /**
  * Live kernel context, staged context, or the active fork child of a parent context, whose
  * retained cwd resolves relative executable paths. `context` and `forkParentContext` are filesystem
@@ -13,100 +13,100 @@ export type FileIdentity = string;
 export type ExecutableCwdContext =
   | { readonly context: number }
   | { readonly contextKey: bigint }
-  | { readonly forkParentContext: number };
+  | { readonly forkParentContext: number }
 /** @public A package entry exports it because public signatures name it. */
-export type ContentVersion = string;
+export type ContentVersion = string
 /** @public A package entry exports it because public signatures name it. */
-export type MetadataVersion = string;
+export type MetadataVersion = string
 /** @public A package entry exports it because public signatures name it. */
-export type NamespaceVersion = string;
+export type NamespaceVersion = string
 
-export const NAME_MAX = 255;
-export const PATH_MAX = 4096;
-export const SYMLOOP_MAX = 40;
-export const BLOCK_SIZE = 4096;
-export const DEFAULT_READ_FILE_MAX_BYTES = 1024 * 1024;
-export const MAX_READ_FILE_MAX_BYTES = 64 * 1024 * 1024;
-export const DEFAULT_TMPFS_MAX_BYTES = 8 * 1024 * 1024;
-export const MAX_DIR_PAGE_ENTRIES = 256;
+export const NAME_MAX = 255
+export const PATH_MAX = 4096
+export const SYMLOOP_MAX = 40
+export const BLOCK_SIZE = 4096
+export const DEFAULT_READ_FILE_MAX_BYTES = 1024 * 1024
+export const MAX_READ_FILE_MAX_BYTES = 64 * 1024 * 1024
+export const DEFAULT_TMPFS_MAX_BYTES = 8 * 1024 * 1024
+export const MAX_DIR_PAGE_ENTRIES = 256
 /** Maximum supported file size/offset where 4 KiB page index conversion stays exact in JS. */
-export const MAX_FILE_SIZE = 0x1f_ffff_ffff_f000n;
+export const MAX_FILE_SIZE = 0x1f_ffff_ffff_f000n
 
-export type NodeKind = "file" | "directory" | "symlink" | "socket" | "fifo" | "device";
+export type NodeKind = "file" | "directory" | "symlink" | "socket" | "fifo" | "device"
 
 export interface InodeVersion {
-  readonly file: FileIdentity;
-  readonly content: ContentVersion;
-  readonly metadata: MetadataVersion;
+  readonly file: FileIdentity
+  readonly content: ContentVersion
+  readonly metadata: MetadataVersion
 }
 
 export interface EntryVersion extends InodeVersion {
-  readonly entry: NamespaceVersion;
+  readonly entry: NamespaceVersion
 }
 
 export interface InodeStat {
-  readonly kind: NodeKind;
-  readonly dev: bigint;
-  readonly ino: InodeId;
-  readonly nlink: bigint;
-  readonly size: bigint;
-  readonly blocks: bigint;
-  readonly mode: number;
-  readonly uid: number;
-  readonly gid: number;
-  readonly atimeNs: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
+  readonly kind: NodeKind
+  readonly dev: bigint
+  readonly ino: InodeId
+  readonly nlink: bigint
+  readonly size: bigint
+  readonly blocks: bigint
+  readonly mode: number
+  readonly uid: number
+  readonly gid: number
+  readonly atimeNs: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
   /** A character device's number in musl's `dev_t` layout; absent for every other inode. */
-  readonly rdev?: bigint;
-  readonly inodeSealed?: boolean;
-  readonly treeSealed?: boolean;
-  readonly version: InodeVersion;
+  readonly rdev?: bigint
+  readonly inodeSealed?: boolean
+  readonly treeSealed?: boolean
+  readonly version: InodeVersion
 }
 
 export interface PathStat extends InodeStat {
-  readonly version: EntryVersion;
+  readonly version: EntryVersion
 }
 
 export interface DirectoryEntry {
-  readonly name: Uint8Array;
-  readonly ino: InodeId;
-  readonly kind: NodeKind;
+  readonly name: Uint8Array
+  readonly ino: InodeId
+  readonly kind: NodeKind
 }
 
 export interface DirectoryCursor {
-  readonly handleId?: number;
-  readonly afterName?: Uint8Array;
+  readonly handleId?: number
+  readonly afterName?: Uint8Array
 }
 
 export interface DirectoryPage {
-  readonly entries: readonly DirectoryEntry[];
-  readonly nextCursor: DirectoryCursor | undefined;
-  readonly done: boolean;
+  readonly entries: readonly DirectoryEntry[]
+  readonly nextCursor: DirectoryCursor | undefined
+  readonly done: boolean
 }
 
 export interface CommitReceipt {
-  readonly kind: "durable";
-  readonly volume: VolumeId;
-  readonly commit: bigint;
-  readonly throughMutation: bigint;
+  readonly kind: "durable"
+  readonly volume: VolumeId
+  readonly commit: bigint
+  readonly throughMutation: bigint
 }
 
 /** @public A package entry exports it because public signatures name it. */
 export interface VolatileBarrier {
-  readonly kind: "volatile";
-  readonly throughMutation: bigint;
+  readonly kind: "volatile"
+  readonly throughMutation: bigint
 }
 
-export type SyncResult = CommitReceipt | VolatileBarrier;
+export type SyncResult = CommitReceipt | VolatileBarrier
 
 export interface MountFlags {
-  readonly readOnly: boolean;
-  readonly noexec: boolean;
-  readonly nodev: boolean;
+  readonly readOnly: boolean
+  readonly noexec: boolean
+  readonly nodev: boolean
 }
 
-export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind";
+export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind"
 
 /** The filesystem drivers a mount can name and a driver reports as its `kind`. */
 export const DriverKind = objectFreeze({
@@ -114,21 +114,21 @@ export const DriverKind = objectFreeze({
   DISKFS: "diskfs",
   PROCFS: "procfs",
   DEVFS: "devfs",
-} as const);
+} as const)
 
 /** Where the root filesystem keeps its data. */
 export const StorageBackend = objectFreeze({
   OPFS: "opfs",
   INDEXEDDB: "indexeddb",
   MEMORY: "memory",
-} as const);
+} as const)
 
 export interface MountInfo {
-  readonly id: MountId;
-  readonly at: Uint8Array;
-  readonly type: MountType;
-  readonly readOnly: boolean;
-  readonly volume?: VolumeId;
+  readonly id: MountId
+  readonly at: Uint8Array
+  readonly type: MountType
+  readonly readOnly: boolean
+  readonly volume?: VolumeId
 }
 
 export interface CallerContext {
@@ -136,70 +136,70 @@ export interface CallerContext {
    * The caller's filesystem context key, never a process id. The owner task a context runs
    * for lives on its kernel record (`taskPid`), for `/proc` and POSIX lock ownership only.
    */
-  readonly contextKey: number;
-  readonly uid: number;
-  readonly gid: number;
-  readonly umask: number;
-  readonly groups?: readonly number[];
-  readonly signal?: AbortSignal;
+  readonly contextKey: number
+  readonly uid: number
+  readonly gid: number
+  readonly umask: number
+  readonly groups?: readonly number[]
+  readonly signal?: AbortSignal
 }
 
-export const DEFAULT_GUEST_UID = 1000;
-export const DEFAULT_GUEST_GID = 1000;
+export const DEFAULT_GUEST_UID = 1000
+export const DEFAULT_GUEST_GID = 1000
 
 export const ROOT_CALLER: CallerContext = Object.freeze({
   contextKey: 1,
   uid: 0,
   gid: 0,
   umask: 0o022,
-});
+})
 
 export interface OpenOptions {
-  readonly access: "read" | "write" | "readwrite" | "search";
-  readonly create?: boolean;
-  readonly exclusive?: boolean;
-  readonly truncate?: boolean;
-  readonly append?: boolean;
-  readonly sync?: boolean;
-  readonly noFollow?: boolean;
-  readonly directory?: boolean;
-  readonly mode?: number;
+  readonly access: "read" | "write" | "readwrite" | "search"
+  readonly create?: boolean
+  readonly exclusive?: boolean
+  readonly truncate?: boolean
+  readonly append?: boolean
+  readonly sync?: boolean
+  readonly noFollow?: boolean
+  readonly directory?: boolean
+  readonly mode?: number
   /**
    * The caller opens a FIFO end through the kernel's FIFO table: a FIFO target then opens as the
    * node's retained inode, and `VfsOpenFile.fifo` says so. Without it every FIFO target is refused.
    */
-  readonly fifo?: boolean;
+  readonly fifo?: boolean
 }
 
 export interface LockRequest {
-  readonly style: "flock" | "posix" | "ofd";
-  readonly type: "shared" | "exclusive" | "unlock";
-  readonly whence?: "set" | "current" | "end";
-  readonly start?: bigint;
-  readonly length?: bigint;
-  readonly wait?: boolean;
-  readonly signal?: AbortSignal;
+  readonly style: "flock" | "posix" | "ofd"
+  readonly type: "shared" | "exclusive" | "unlock"
+  readonly whence?: "set" | "current" | "end"
+  readonly start?: bigint
+  readonly length?: bigint
+  readonly wait?: boolean
+  readonly signal?: AbortSignal
 }
 
 export interface LockConflict {
-  readonly type: "shared" | "exclusive";
-  readonly pid: number;
-  readonly start: bigint;
-  readonly length: bigint;
+  readonly type: "shared" | "exclusive"
+  readonly pid: number
+  readonly start: bigint
+  readonly length: bigint
 }
 
 /** What a root capability binds to: the directory entry it was named by, or the inode itself. */
-export const RootBinding = objectFreeze({ ENTRY: "entry", INODE: "inode" } as const);
+export const RootBinding = objectFreeze({ ENTRY: "entry", INODE: "inode" } as const)
 
 export interface RootOptions {
-  readonly binding?: "entry" | "inode";
-  readonly absoluteSymlinks?: "in-root" | "reject";
+  readonly binding?: "entry" | "inode"
+  readonly absoluteSymlinks?: "in-root" | "reject"
   /**
    * `"reject"` refuses to traverse any symlink, wherever it sits in a path, with `ELOOP`, like
    * Linux `RESOLVE_NO_SYMLINKS`. Calls that act on a final link itself (`stat` with
    * `follow: false`, `readlink`, `unlink`, `rename`) still work. Overrides `absoluteSymlinks`.
    */
-  readonly symlinks?: "reject";
+  readonly symlinks?: "reject"
 }
 
 /**
@@ -207,7 +207,7 @@ export interface RootOptions {
  * from the root, `"reject"` refuses absolute targets with `EACCES`, and `"reject-all"` refuses every
  * link with `ELOOP` (`RootOptions.symlinks: "reject"`).
  */
-export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all";
+export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all"
 
 /**
  * `recursive: true` removes a file, a symlink or a whole directory tree, like `rm -rf`, without
@@ -217,14 +217,14 @@ export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all";
  */
 export type UnlinkOptions =
   | { readonly ifVersion?: EntryVersion; readonly recursive?: false }
-  | { readonly recursive: true; readonly ifVersion?: never };
+  | { readonly recursive: true; readonly ifVersion?: never }
 
 export interface WatchChange {
-  readonly kind: "create" | "remove" | "modify" | "metadata" | "rename";
-  readonly entryKind: NodeKind;
-  readonly path: Uint8Array;
-  readonly from?: Uint8Array;
-  readonly file: FileIdentity;
+  readonly kind: "create" | "remove" | "modify" | "metadata" | "rename"
+  readonly entryKind: NodeKind
+  readonly path: Uint8Array
+  readonly from?: Uint8Array
+  readonly file: FileIdentity
 }
 
 /** What happened to one watched entry. */
@@ -234,219 +234,219 @@ export const WatchChangeKind = objectFreeze({
   MODIFY: "modify",
   METADATA: "metadata",
   RENAME: "rename",
-} as const satisfies Record<string, WatchChange["kind"]>);
+} as const satisfies Record<string, WatchChange["kind"]>)
 
 export type WatchBatch =
   | {
-      readonly kind: "changes";
-      readonly mutation: bigint;
-      readonly changes: readonly WatchChange[];
+      readonly kind: "changes"
+      readonly mutation: bigint
+      readonly changes: readonly WatchChange[]
     }
   | { readonly kind: "durable"; readonly receipt: CommitReceipt }
-  | { readonly kind: "gap"; readonly reason: "overflow" | "reopened" | "replaced" };
+  | { readonly kind: "gap"; readonly reason: "overflow" | "reopened" | "replaced" }
 
 export interface RootedCommonOperations {
-  readonly volume: VolumeId;
-  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat>;
+  readonly volume: VolumeId
+  stat(path: BytePath, options?: { readonly follow?: boolean }): Promise<PathStat>
   readFile(
     path: BytePath,
     options?: { readonly maxBytes?: number },
-  ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }>;
+  ): Promise<{ readonly bytes: Uint8Array; readonly version: EntryVersion }>
   mkdir(
     path: BytePath,
     options?: { readonly mode?: number; readonly recursive?: boolean },
-  ): Promise<void>;
-  link(existing: BytePath, destination: BytePath): Promise<void>;
-  symlink(target: BytePath, destination: BytePath): Promise<void>;
-  readlink(path: BytePath): Promise<Uint8Array>;
+  ): Promise<void>
+  link(existing: BytePath, destination: BytePath): Promise<void>
+  symlink(target: BytePath, destination: BytePath): Promise<void>
+  readlink(path: BytePath): Promise<Uint8Array>
   chmod(
     path: BytePath,
     mode: number,
     options?: { readonly ifVersion?: EntryVersion },
-  ): Promise<EntryVersion>;
+  ): Promise<EntryVersion>
   setTimes(
     path: BytePath,
     times: { readonly atimeNs?: bigint; readonly mtimeNs?: bigint },
     options?: { readonly follow?: boolean },
-  ): Promise<void>;
+  ): Promise<void>
   rename(
     from: BytePath,
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
-  ): Promise<void>;
-  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean>;
-  rmdir(path: BytePath): Promise<void>;
+  ): Promise<void>
+  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean>
+  rmdir(path: BytePath): Promise<void>
   readdir(
     path: BytePath,
     options?: { readonly pageEntries?: number },
-  ): AsyncIterable<readonly DirectoryEntry[]>;
+  ): AsyncIterable<readonly DirectoryEntry[]>
   watch(options?: {
-    readonly recursive?: boolean;
-    readonly signal?: AbortSignal;
-  }): AsyncIterable<WatchBatch>;
-  sync(): Promise<SyncResult>;
-  close(): Promise<void>;
+    readonly recursive?: boolean
+    readonly signal?: AbortSignal
+  }): AsyncIterable<WatchBatch>
+  sync(): Promise<SyncResult>
+  close(): Promise<void>
 }
 
-export const EXEC_LEASE_PREFIX_BYTES = 260;
+export const EXEC_LEASE_PREFIX_BYTES = 260
 
 export interface ContentRoot {
-  readonly inode: InodeId;
-  readonly fileIdentity: FileIdentity;
-  readonly contentVersion: ContentVersion;
-  readonly metadataVersion: MetadataVersion;
-  readonly size: bigint;
-  readonly revisionToken: bigint;
+  readonly inode: InodeId
+  readonly fileIdentity: FileIdentity
+  readonly contentVersion: ContentVersion
+  readonly metadataVersion: MetadataVersion
+  readonly size: bigint
+  readonly revisionToken: bigint
   /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
-  readonly verifiedDigest?: string;
+  readonly verifiedDigest?: string
 }
 
 export interface VfsExecutableProbe {
-  readonly path: string;
-  readonly fileIdentity: FileIdentity;
-  readonly contentVersion: ContentVersion;
-  readonly metadataVersion: MetadataVersion;
-  readonly entryVersion: NamespaceVersion;
-  readonly size: bigint;
-  readonly verifiedDigest?: string;
-  readonly prefix: Uint8Array;
+  readonly path: string
+  readonly fileIdentity: FileIdentity
+  readonly contentVersion: ContentVersion
+  readonly metadataVersion: MetadataVersion
+  readonly entryVersion: NamespaceVersion
+  readonly size: bigint
+  readonly verifiedDigest?: string
+  readonly prefix: Uint8Array
 }
 
 export interface VfsExecutableLease extends VfsExecutableProbe {
-  readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>;
-  release(): Promise<void>;
+  readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
+  release(): Promise<void>
 }
 
 export interface ParentLink {
-  readonly parent: InodeId;
-  readonly name: Uint8Array;
+  readonly parent: InodeId
+  readonly name: Uint8Array
 }
 
 export interface InodeRecord {
-  readonly ino: InodeId;
-  readonly dev: bigint;
-  readonly kind: NodeKind;
-  readonly mode: number;
-  readonly uid: number;
-  readonly gid: number;
-  readonly nlink: bigint;
-  readonly size: bigint;
-  readonly blocks: bigint;
-  readonly atimeNs: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
-  readonly fileIdentity: FileIdentity;
-  readonly contentVersion: ContentVersion;
-  readonly metadataVersion: MetadataVersion;
-  readonly dirRevision: bigint;
-  readonly inodeSealed: boolean;
-  readonly treeSealed: boolean;
-  readonly magicLink?: boolean;
-  readonly deviceId?: string;
+  readonly ino: InodeId
+  readonly dev: bigint
+  readonly kind: NodeKind
+  readonly mode: number
+  readonly uid: number
+  readonly gid: number
+  readonly nlink: bigint
+  readonly size: bigint
+  readonly blocks: bigint
+  readonly atimeNs: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+  readonly fileIdentity: FileIdentity
+  readonly contentVersion: ContentVersion
+  readonly metadataVersion: MetadataVersion
+  readonly dirRevision: bigint
+  readonly inodeSealed: boolean
+  readonly treeSealed: boolean
+  readonly magicLink?: boolean
+  readonly deviceId?: string
   /** A character device's number in musl's `dev_t` layout; absent for every other inode. */
-  readonly rdev?: bigint;
+  readonly rdev?: bigint
 }
 
 export interface LookupResult {
-  readonly inode: InodeRecord;
-  readonly entryVersion: NamespaceVersion;
+  readonly inode: InodeRecord
+  readonly entryVersion: NamespaceVersion
 }
 
 export interface ReadlinkResult {
-  readonly target: Uint8Array;
-  readonly magicLink: boolean;
+  readonly target: Uint8Array
+  readonly magicLink: boolean
 }
 
 export type PreparedMutation =
   | {
-      readonly kind: "create";
-      readonly parent: InodeId;
-      readonly name: Uint8Array;
-      readonly nodeKind: "file" | "directory" | "fifo" | "socket";
-      readonly mode: number;
-      readonly uid: number;
-      readonly gid: number;
-      readonly exclusive: boolean;
-      readonly expectParentRevision?: bigint;
+      readonly kind: "create"
+      readonly parent: InodeId
+      readonly name: Uint8Array
+      readonly nodeKind: "file" | "directory" | "fifo" | "socket"
+      readonly mode: number
+      readonly uid: number
+      readonly gid: number
+      readonly exclusive: boolean
+      readonly expectParentRevision?: bigint
     }
   | {
-      readonly kind: "symlink";
-      readonly parent: InodeId;
-      readonly name: Uint8Array;
-      readonly target: Uint8Array;
-      readonly uid: number;
-      readonly gid: number;
-      readonly expectParentRevision?: bigint;
+      readonly kind: "symlink"
+      readonly parent: InodeId
+      readonly name: Uint8Array
+      readonly target: Uint8Array
+      readonly uid: number
+      readonly gid: number
+      readonly expectParentRevision?: bigint
     }
   | {
-      readonly kind: "link";
-      readonly parent: InodeId;
-      readonly name: Uint8Array;
-      readonly targetIno: InodeId;
-      readonly expectParentRevision?: bigint;
+      readonly kind: "link"
+      readonly parent: InodeId
+      readonly name: Uint8Array
+      readonly targetIno: InodeId
+      readonly expectParentRevision?: bigint
     }
   | {
-      readonly kind: "unlink";
-      readonly parent: InodeId;
-      readonly name: Uint8Array;
-      readonly expectEntry?: EntryVersion;
-      readonly expectTargetIno?: InodeId;
+      readonly kind: "unlink"
+      readonly parent: InodeId
+      readonly name: Uint8Array
+      readonly expectEntry?: EntryVersion
+      readonly expectTargetIno?: InodeId
     }
   | {
-      readonly kind: "rmdir";
-      readonly parent: InodeId;
-      readonly name: Uint8Array;
-      readonly expectTargetIno?: InodeId;
+      readonly kind: "rmdir"
+      readonly parent: InodeId
+      readonly name: Uint8Array
+      readonly expectTargetIno?: InodeId
     }
   | {
-      readonly kind: "rename";
-      readonly fromParent: InodeId;
-      readonly fromName: Uint8Array;
-      readonly toParent: InodeId;
-      readonly toName: Uint8Array;
-      readonly noReplace: boolean;
-      readonly exchange: boolean;
-      readonly expectSrcIno?: InodeId;
-      readonly expectDstIno?: InodeId | null;
+      readonly kind: "rename"
+      readonly fromParent: InodeId
+      readonly fromName: Uint8Array
+      readonly toParent: InodeId
+      readonly toName: Uint8Array
+      readonly noReplace: boolean
+      readonly exchange: boolean
+      readonly expectSrcIno?: InodeId
+      readonly expectDstIno?: InodeId | null
     }
   | {
-      readonly kind: "write";
-      readonly inode: InodeId;
-      readonly offset: bigint;
-      readonly bytes: Uint8Array;
-      readonly append: boolean;
+      readonly kind: "write"
+      readonly inode: InodeId
+      readonly offset: bigint
+      readonly bytes: Uint8Array
+      readonly append: boolean
       /** A streamed synchronous write may only continue if this prefix survives. */
-      readonly afterWrite?: Promise<CommitReceipt>;
+      readonly afterWrite?: Promise<CommitReceipt>
     }
   | {
-      readonly kind: "truncate";
-      readonly inode: InodeId;
-      readonly size: bigint;
+      readonly kind: "truncate"
+      readonly inode: InodeId
+      readonly size: bigint
     }
   | {
-      readonly kind: "chmod";
-      readonly inode: InodeId;
-      readonly mode: number;
-      readonly expectMetadata?: MetadataVersion;
-      readonly expectContent?: ContentVersion;
+      readonly kind: "chmod"
+      readonly inode: InodeId
+      readonly mode: number
+      readonly expectMetadata?: MetadataVersion
+      readonly expectContent?: ContentVersion
     }
   | {
-      readonly kind: "setTimes";
-      readonly inode: InodeId;
-      readonly atimeNs?: bigint;
-      readonly mtimeNs?: bigint;
+      readonly kind: "setTimes"
+      readonly inode: InodeId
+      readonly atimeNs?: bigint
+      readonly mtimeNs?: bigint
     }
   | {
-      readonly kind: "replaceSymlink";
-      readonly parent: InodeId;
-      readonly name: Uint8Array;
-      readonly target: Uint8Array;
-      readonly uid: number;
-      readonly gid: number;
-      readonly exclusive: boolean;
-      readonly expectEntry?: EntryVersion;
-      readonly expectTargetIno?: InodeId | null;
-    };
+      readonly kind: "replaceSymlink"
+      readonly parent: InodeId
+      readonly name: Uint8Array
+      readonly target: Uint8Array
+      readonly uid: number
+      readonly gid: number
+      readonly exclusive: boolean
+      readonly expectEntry?: EntryVersion
+      readonly expectTargetIno?: InodeId | null
+    }
 
 /** The `kind` of every `PreparedMutation` a filesystem driver applies. */
 export const MutationKind = objectFreeze({
@@ -461,20 +461,20 @@ export const MutationKind = objectFreeze({
   CHMOD: "chmod",
   SET_TIMES: "setTimes",
   REPLACE_SYMLINK: "replaceSymlink",
-} as const satisfies Record<string, PreparedMutation["kind"]>);
+} as const satisfies Record<string, PreparedMutation["kind"]>)
 
 export interface AppliedMutation {
-  readonly mutationSeq: bigint;
+  readonly mutationSeq: bigint
   /** In-process outcome of the diskfs epoch that received this write. */
-  readonly writeWatermark?: Promise<CommitReceipt>;
-  readonly inode?: InodeRecord;
-  readonly entryVersion?: NamespaceVersion;
-  readonly bytesWritten?: number;
-  readonly newOffset?: bigint;
-  readonly removed?: boolean;
-  readonly replacedInode?: InodeRecord;
-  readonly exchangedInode?: InodeRecord;
-  readonly noMutation?: boolean;
+  readonly writeWatermark?: Promise<CommitReceipt>
+  readonly inode?: InodeRecord
+  readonly entryVersion?: NamespaceVersion
+  readonly bytesWritten?: number
+  readonly newOffset?: bigint
+  readonly removed?: boolean
+  readonly replacedInode?: InodeRecord
+  readonly exchangedInode?: InodeRecord
+  readonly noMutation?: boolean
 }
 
 /**
@@ -483,76 +483,76 @@ export interface AppliedMutation {
  * drivers own inode/directory storage and backing I/O.
  */
 export interface FilesystemDriver {
-  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs";
-  readonly volumeId: VolumeId;
-  readonly devId: bigint;
-  readonly rootInode: InodeId;
-  readonly readOnlyDriver: boolean;
+  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs"
+  readonly volumeId: VolumeId
+  readonly devId: bigint
+  readonly rootInode: InodeId
+  readonly readOnlyDriver: boolean
 
   lookup(
     context: CallerContext,
     directory: InodeId,
     name: Uint8Array,
-  ): Promise<LookupResult | undefined>;
-  getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord>;
-  readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult>;
+  ): Promise<LookupResult | undefined>
+  getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord>
+  readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult>
   readPages(
     revision: ContentRoot,
     startPage: bigint,
     pageCount: number,
-  ): Promise<readonly Uint8Array[]>;
+  ): Promise<readonly Uint8Array[]>
   readRange(
     context: CallerContext,
     inode: InodeId,
     offset: bigint,
     into: Uint8Array,
-  ): Promise<number>;
+  ): Promise<number>
   readDirectory(
     context: CallerContext,
     inode: InodeId,
     cursor: DirectoryCursor,
     limit: number,
-  ): Promise<DirectoryPage>;
-  closeDirectoryCursor?(cursor: DirectoryCursor): void;
+  ): Promise<DirectoryPage>
+  closeDirectoryCursor?(cursor: DirectoryCursor): void
   /**
    * Up to `limit` entries of a directory, in no set order, read live: no cursor, no snapshot and no
    * budget charge. Only for a caller that holds the namespace mutation lock and removes what it
    * reads (recursive unlink), so a full volume can still free space.
    */
-  peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
-  apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
-  sync(throughMutation: bigint, writeWatermark?: Promise<CommitReceipt>): Promise<SyncResult>;
+  peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[]
+  apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>
+  sync(throughMutation: bigint, writeWatermark?: Promise<CommitReceipt>): Promise<SyncResult>
 
   /** Pin an immutable content snapshot for openRevision / executable leases. */
-  captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>;
-  releaseRevision(revision: ContentRoot): void;
+  captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>
+  releaseRevision(revision: ContentRoot): void
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */
-  retainOpen(inode: InodeId): void;
+  retainOpen(inode: InodeId): void
   /** Atomically retain an open reference unless the inode is actively being reclaimed. */
-  tryRetainOpen?(inode: InodeId): boolean;
-  releaseOpen(inode: InodeId): void;
+  tryRetainOpen?(inode: InodeId): boolean
+  releaseOpen(inode: InodeId): void
 
   /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */
-  getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>;
+  getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>
   /** The parent a removed directory had, while it is still open, so `..` climbs there as on
    * Linux. `getDirectoryParent` stays undefined for it: the directory is detached. */
-  getRemovedDirectoryParent?(inode: InodeId): InodeId | undefined;
+  getRemovedDirectoryParent?(inode: InodeId): InodeId | undefined
   getParentLinks(
     inode: InodeId,
     limit?: number,
   ): Promise<{
-    readonly links: readonly ParentLink[];
-    readonly truncated: boolean;
-  }>;
+    readonly links: readonly ParentLink[]
+    readonly truncated: boolean
+  }>
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
-  writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>;
+  writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>
 
   /** Optional rollback notification hook for namespace-wide linearized walks. */
-  onRollback?(listener: () => void): () => void;
+  onRollback?(listener: () => void): () => void
 
-  release(): Promise<void>;
+  release(): Promise<void>
 }
 
 /**
@@ -561,16 +561,16 @@ export interface FilesystemDriver {
  * without erasing a terminal directory requirement (`/` or `/.`).
  */
 export function normalizeHostPathKey(path: string): string {
-  const raw = path.startsWith("/") ? path : `/${path}`;
-  const rawParts = raw.split("/");
-  const lastRaw = rawParts[rawParts.length - 1] ?? "";
-  const trailingDir = lastRaw === "" || lastRaw === ".";
-  const segments: string[] = [];
+  const raw = path.startsWith("/") ? path : `/${path}`
+  const rawParts = raw.split("/")
+  const lastRaw = rawParts[rawParts.length - 1] ?? ""
+  const trailingDir = lastRaw === "" || lastRaw === "."
+  const segments: string[] = []
   for (const segment of rawParts) {
-    if (segment === "" || segment === ".") continue;
-    segments.push(segment);
+    if (segment === "" || segment === ".") continue
+    segments.push(segment)
   }
-  if (segments.length === 0) return "/";
-  const normalized = `/${segments.join("/")}`;
-  return trailingDir ? `${normalized}/` : normalized;
+  if (segments.length === 0) return "/"
+  const normalized = `/${segments.join("/")}`
+  return trailingDir ? `${normalized}/` : normalized
 }

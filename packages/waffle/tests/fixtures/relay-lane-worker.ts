@@ -1,28 +1,28 @@
-import { ProcessError } from "../../core/control/errors.js";
+import { ProcessError } from "../../core/control/errors.js"
 import {
   descriptorKernelFd,
   descriptorSlotIncarnation,
   type Stream,
-} from "../../core/descriptors.js";
-import type { EndpointRelay } from "../../core/relay/endpoint.js";
+} from "../../core/descriptors.js"
+import type { EndpointRelay } from "../../core/relay/endpoint.js"
 import {
   installRuntimeTerminals,
   type TerminalOutputConnection,
-} from "../../browser/terminal-output.js";
-import { hostOutputWriter } from "../../browser/worker/stdio.js";
-import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
-import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js";
-import { installRelayedTerminals } from "../../proc/tty/relayed.js";
-import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
+} from "../../browser/terminal-output.js"
+import { hostOutputWriter } from "../../browser/worker/stdio.js"
+import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js"
+import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js"
+import { installRelayedTerminals } from "../../proc/tty/relayed.js"
+import { createWorkerPipeCodec } from "../../proc/worker-pipes.js"
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
   type WorkerProcessMessage,
-} from "../../proc/worker-client.js";
-import type { VfsConnection } from "../../vfs/runtime-bridge.js";
-import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js";
-import { createKernelLane, type KernelLane } from "./kernel-lane.js";
-import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js";
+} from "../../proc/worker-client.js"
+import type { VfsConnection } from "../../vfs/runtime-bridge.js"
+import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js"
+import { createKernelLane, type KernelLane } from "./kernel-lane.js"
+import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js"
 import {
   fdstatLane,
   fifoProfile,
@@ -40,24 +40,24 @@ import {
   type ProcessAttempt,
   type RelayIoResult,
   type RelayLaneRequest,
-} from "./relay-lane-ops.js";
+} from "./relay-lane-ops.js"
 
 interface Start {
-  readonly type: "start";
-  readonly connection: VfsConnection;
-  readonly wake: SharedArrayBuffer;
-  readonly control: SharedArrayBuffer;
+  readonly type: "start"
+  readonly connection: VfsConnection
+  readonly wake: SharedArrayBuffer
+  readonly control: SharedArrayBuffer
   /** Lane B's own terminal output buffer, which the page delivers to the root's destination. */
-  readonly terminal: TerminalOutputConnection;
+  readonly terminal: TerminalOutputConnection
   /**
    * Lane B's image's owner request area, when the process holds terminals: B reaches each one
    * through it, by the process's hold.
    */
-  readonly tty?: TtyLaneArea;
+  readonly tty?: TtyLaneArea
   /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
-  readonly own?: boolean;
+  readonly own?: boolean
   /** The lane makes FIFOs: it links the libc profile with `path_mkfifo`. */
-  readonly fifos?: boolean;
+  readonly fifos?: boolean
 }
 
 /**
@@ -65,105 +65,105 @@ interface Start {
  * as `{ cursor, cell }`, as its image's attachment port does, before the slot is installed.
  */
 interface StartOpener {
-  readonly type: "start-opener";
-  readonly connection: VfsConnection;
+  readonly type: "start-opener"
+  readonly connection: VfsConnection
 }
 
 /** The process the spawn and exec attempts run as. */
-const PID = 1;
-const IOVEC = 64;
-const NBYTES = 96;
-const DATA = 512;
-const RELAY_BYTES = 64;
-const SUBSCRIPTION = 1024;
-const EVENTS = 1152;
-const NEVENTS = 1280;
-const SUBSCRIPTION_BYTES = 48;
-const EVENT_BYTES = 32;
-const SUBSCRIPTION_TAG = 8;
-const SUBSCRIPTION_FD = 16;
-const EVENT_TYPE = 10;
-const EVENTTYPE_FD_READ = 1;
-const utf8 = new TextEncoder();
-const text = new TextDecoder();
+const PID = 1
+const IOVEC = 64
+const NBYTES = 96
+const DATA = 512
+const RELAY_BYTES = 64
+const SUBSCRIPTION = 1024
+const EVENTS = 1152
+const NEVENTS = 1280
+const SUBSCRIPTION_BYTES = 48
+const EVENT_BYTES = 32
+const SUBSCRIPTION_TAG = 8
+const SUBSCRIPTION_FD = 16
+const EVENT_TYPE = 10
+const EVENTTYPE_FD_READ = 1
+const utf8 = new TextEncoder()
+const text = new TextDecoder()
 
-let lane: KernelLane | undefined;
-let relay: EndpointRelay | undefined;
+let lane: KernelLane | undefined
+let relay: EndpointRelay | undefined
 /** Lane B's owner terminal transport, when the process holds terminals. */
-let tty: OwnerTtyTransport | undefined;
+let tty: OwnerTtyTransport | undefined
 
 function setIovec(target: KernelLane, length: number): DataView {
-  const view = new DataView(target.memory.buffer);
-  view.setUint32(IOVEC, DATA, true);
-  view.setUint32(IOVEC + 4, length, true);
-  return view;
+  const view = new DataView(target.memory.buffer)
+  view.setUint32(IOVEC, DATA, true)
+  view.setUint32(IOVEC + 4, length, true)
+  return view
 }
 
 function read(target: KernelLane, fd: number, count: number) {
-  const view = setIovec(target, count);
-  const errno = target.call("fd_read", fd, IOVEC, 1, NBYTES);
-  const length = errno === 0 ? view.getUint32(NBYTES, true) : 0;
+  const view = setIovec(target, count)
+  const errno = target.call("fd_read", fd, IOVEC, 1, NBYTES)
+  const length = errno === 0 ? view.getUint32(NBYTES, true) : 0
   return {
     errno,
     // A copy: WebKit's decoder refuses a view of Wasm memory, which WebKit backs with a resizable
     // buffer.
     text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
-  };
+  }
 }
 
 function write(target: KernelLane, fd: number, value: string) {
-  const bytes = utf8.encode(value);
-  new Uint8Array(target.memory.buffer, DATA, bytes.byteLength).set(bytes);
-  const view = setIovec(target, bytes.byteLength);
-  const errno = target.call("fd_write", fd, IOVEC, 1, NBYTES);
-  return { errno, written: errno === 0 ? view.getUint32(NBYTES, true) : 0 };
+  const bytes = utf8.encode(value)
+  new Uint8Array(target.memory.buffer, DATA, bytes.byteLength).set(bytes)
+  const view = setIovec(target, bytes.byteLength)
+  const errno = target.call("fd_write", fd, IOVEC, 1, NBYTES)
+  return { errno, written: errno === 0 ? view.getUint32(NBYTES, true) : 0 }
 }
 
 function slotOf(target: KernelLane, fd: number) {
-  const entry = target.wasi.descriptors.get(fd)!;
-  return { fd: descriptorKernelFd(entry)!, incarnation: descriptorSlotIncarnation(entry) ?? 0 };
+  const entry = target.wasi.descriptors.get(fd)!
+  return { fd: descriptorKernelFd(entry)!, incarnation: descriptorSlotIncarnation(entry) ?? 0 }
 }
 
 function relayIo(request: RelayLaneRequest): RelayIoResult {
-  const slot = request.slot!;
-  if (request.io === RelayIo.POLL) return { error: relay!.readiness(slot).error ?? 0 };
+  const slot = request.slot!
+  if (request.io === RelayIo.POLL) return { error: relay!.readiness(slot).error ?? 0 }
   if (request.io === RelayIo.SEEK)
-    return offsetIo(relay!.seek(slot, request.offset ?? 0n, request.whence ?? 0));
-  if (request.io === RelayIo.TELL) return offsetIo(relay!.tell(slot));
+    return offsetIo(relay!.seek(slot, request.offset ?? 0n, request.whence ?? 0))
+  if (request.io === RelayIo.TELL) return offsetIo(relay!.tell(slot))
   if (request.io === RelayIo.WRITE)
-    return { result: relay!.tryWrite(slot, [utf8.encode(request.text ?? "")]) };
-  const buffer = new Uint8Array(RELAY_BYTES);
-  const result = relay!.tryRead(slot, [buffer]);
-  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+    return { result: relay!.tryWrite(slot, [utf8.encode(request.text ?? "")]) }
+  const buffer = new Uint8Array(RELAY_BYTES)
+  const result = relay!.tryRead(slot, [buffer])
+  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) }
 }
 
 /** A relayed offset, or the negative errno in its place. */
 function offsetIo(offset: bigint | number): RelayIoResult {
-  return typeof offset === "number" ? { result: offset } : { result: 0, offset };
+  return typeof offset === "number" ? { result: offset } : { result: 0, offset }
 }
 
 /** A nonblocking read straight from `fd`'s stream, after the table refreshed its binding. */
 function streamRead(target: KernelLane, fd: number): RelayIoResult {
-  const stream = target.wasi.descriptors.get(fd)!.resource as Stream;
-  const buffer = new Uint8Array(RELAY_BYTES);
-  const result = stream.tryRead!([buffer]);
-  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+  const stream = target.wasi.descriptors.get(fd)!.resource as Stream
+  const buffer = new Uint8Array(RELAY_BYTES)
+  const result = stream.tryRead!([buffer])
+  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) }
 }
 
 /** `poll_oneoff` for `fd` readable, with no clock: it returns only once the end is readable. */
 function poll(target: KernelLane, fd: number): PollResult {
-  const view = new DataView(target.memory.buffer);
-  new Uint8Array(target.memory.buffer, SUBSCRIPTION, SUBSCRIPTION_BYTES).fill(0);
-  view.setUint8(SUBSCRIPTION + SUBSCRIPTION_TAG, EVENTTYPE_FD_READ);
-  view.setUint32(SUBSCRIPTION + SUBSCRIPTION_FD, fd, true);
-  const errno = target.call("poll_oneoff", SUBSCRIPTION, EVENTS, 1, NEVENTS);
-  const count = errno === 0 ? view.getUint32(NEVENTS, true) : 0;
+  const view = new DataView(target.memory.buffer)
+  new Uint8Array(target.memory.buffer, SUBSCRIPTION, SUBSCRIPTION_BYTES).fill(0)
+  view.setUint8(SUBSCRIPTION + SUBSCRIPTION_TAG, EVENTTYPE_FD_READ)
+  view.setUint32(SUBSCRIPTION + SUBSCRIPTION_FD, fd, true)
+  const errno = target.call("poll_oneoff", SUBSCRIPTION, EVENTS, 1, NEVENTS)
+  const count = errno === 0 ? view.getUint32(NEVENTS, true) : 0
   return {
     errno,
     events: Array.from({ length: count }, (_, index) =>
       view.getUint8(EVENTS + index * EVENT_BYTES + EVENT_TYPE),
     ),
-  };
+  }
 }
 
 function processClient(target: KernelLane, posted: WorkerProcessMessage[]): WorkerProcessClient {
@@ -178,12 +178,12 @@ function processClient(target: KernelLane, posted: WorkerProcessMessage[]): Work
     postMessage: (message) => posted.push(message),
     registerRevocation: () => () => {},
     prepareExec: () => ({ data: {} }),
-  });
+  })
 }
 
 /** An exact spawn or exec of the process's descriptors: refused, or planned and posted. */
 function attempt(target: KernelLane, exec: boolean): ProcessAttempt {
-  const posted: WorkerProcessMessage[] = [];
+  const posted: WorkerProcessMessage[] = []
   const request = {
     executable: "/bin/next",
     argv: ["next"],
@@ -191,55 +191,55 @@ function attempt(target: KernelLane, exec: boolean): ProcessAttempt {
     cwd: "/",
     fds: [],
     exactDescriptors: true,
-  };
-  try {
-    const client = processClient(target, posted);
-    if (exec) client.exec(PID, request);
-    else client.ownerRequest(PID, { ...request, job: -1 });
-  } catch (error) {
-    if (!(error instanceof ProcessError)) throw error;
-    return { errno: error.errno, posted: posted.length };
   }
-  return { errno: 0, posted: posted.length };
+  try {
+    const client = processClient(target, posted)
+    if (exec) client.exec(PID, request)
+    else client.ownerRequest(PID, { ...request, job: -1 })
+  } catch (error) {
+    if (!(error instanceof ProcessError)) throw error
+    return { errno: error.errno, posted: posted.length }
+  }
+  return { errno: 0, posted: posted.length }
 }
 
 function run(target: KernelLane, request: RelayLaneRequest): unknown {
   switch (request.op) {
     case RelayLaneOp.READ:
-      return read(target, request.fd, request.count ?? 0);
+      return read(target, request.fd, request.count ?? 0)
     case RelayLaneOp.WRITE:
-      return write(target, request.fd, request.text ?? "");
+      return write(target, request.fd, request.text ?? "")
     case RelayLaneOp.CLOSE:
-      return { errno: target.call("fd_close", request.fd) };
+      return { errno: target.call("fd_close", request.fd) }
     case RelayLaneOp.DUP: {
-      const fd = target.wasi.descriptors.dup(request.fd);
+      const fd = target.wasi.descriptors.dup(request.fd)
       return {
         fd,
         kernelFd: descriptorKernelFd(target.wasi.descriptors.peek(fd)!),
-      };
+      }
     }
     case RelayLaneOp.READINESS:
-      return (target.wasi.descriptors.get(request.fd)!.resource as Stream).readiness();
+      return (target.wasi.descriptors.get(request.fd)!.resource as Stream).readiness()
     case RelayLaneOp.SLOT:
-      return slotOf(target, request.fd);
+      return slotOf(target, request.fd)
     case RelayLaneOp.RELAY:
-      return relayIo(request);
+      return relayIo(request)
     case RelayLaneOp.STREAM_READ:
-      return streamRead(target, request.fd);
+      return streamRead(target, request.fd)
     case RelayLaneOp.POLL:
-      return poll(target, request.fd);
+      return poll(target, request.fd)
     case RelayLaneOp.SPAWN:
-      return attempt(target, false);
+      return attempt(target, false)
     case RelayLaneOp.EXEC:
-      return attempt(target, true);
+      return attempt(target, true)
     case RelayLaneOp.SEEK:
-      return seekLane(target, request.fd, request.offset ?? 0n, request.whence ?? 0);
+      return seekLane(target, request.fd, request.offset ?? 0n, request.whence ?? 0)
     case RelayLaneOp.TELL:
-      return tellLane(target, request.fd);
+      return tellLane(target, request.fd)
     case RelayLaneOp.FILESTAT:
-      return filestatLane(target, request.fd);
+      return filestatLane(target, request.fd)
     case RelayLaneOp.FDSTAT:
-      return fdstatLane(target, request.fd);
+      return fdstatLane(target, request.fd)
     case RelayLaneOp.IOCTL:
       return ioctlLane(
         target,
@@ -247,11 +247,11 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
         request.fd,
         request.request ?? 0,
         request.payload,
-      );
+      )
     case RelayLaneOp.OPEN:
-      return openLane(target, request.text ?? "", request);
+      return openLane(target, request.text ?? "", request)
     case RelayLaneOp.MKFIFO:
-      return { errno: mkfifoLane(target, request.text ?? "") };
+      return { errno: mkfifoLane(target, request.text ?? "") }
   }
 }
 
@@ -259,45 +259,45 @@ async function start(data: Start): Promise<void> {
   lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
     sibling: data.own !== true,
     ...(data.fifos ? { profile: fifoProfile() } : {}),
-  });
+  })
   // The raw relay requests some tests make go straight through a client of their own.
-  relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl);
-  const control = new Int32Array(data.control);
-  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0;
+  relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl)
+  const control = new Int32Array(data.control)
+  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0
   const output = hostOutputWriter(data.terminal, {
     checkActive() {},
     interrupted,
     // The page services the buffer when the test asks, so a write waits on credit alone.
     doorbell() {},
-  });
-  installRuntimeTerminals(lane.wasi.descriptors, output);
+  })
+  installRuntimeTerminals(lane.wasi.descriptors, output)
   if (data.tty) {
-    tty = ownerTtyTransport(data.tty, { parkOnStop: true });
-    installRelayedTerminals(lane.wasi.descriptors, tty);
+    tty = ownerTtyTransport(data.tty, { parkOnStop: true })
+    installRelayedTerminals(lane.wasi.descriptors, tty)
   }
-  (await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors);
-  (await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
+  ;(await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors)
+  ;(await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {
       while (Atomics.load(control, RelayControl.STOP) !== 0) {
-        Atomics.wait(control, RelayControl.STOP, 1);
+        Atomics.wait(control, RelayControl.STOP, 1)
       }
     },
     interrupted,
-  });
+  })
 }
 
 function startOpener(data: StartOpener): void {
-  lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1());
+  lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1())
   lane.fs.publishCursors({
     post: (cell) => {
-      const cursor = crypto.randomUUID();
-      postMessage({ cursor, cell });
-      return cursor;
+      const cursor = crypto.randomUUID()
+      postMessage({ cursor, cell })
+      return cursor
     },
     withdraw() {},
-  });
+  })
 }
 
 // Lane B of a process on its own thread: a sibling lane that adopts the descriptors lane A, on
@@ -306,18 +306,18 @@ function startOpener(data: StartOpener): void {
 self.onmessage = async ({ data }: MessageEvent<Start | StartOpener | RelayLaneRequest>) => {
   try {
     if (data.type === "start-opener") {
-      startOpener(data);
-      postMessage({ result: true });
-      return;
+      startOpener(data)
+      postMessage({ result: true })
+      return
     }
     if (data.type === "start") {
-      await start(data);
-      postMessage({ result: true });
-      return;
+      await start(data)
+      postMessage({ result: true })
+      return
     }
-    if (!lane) throw new Error("relay lane is not started");
-    postMessage({ result: run(lane, data) });
+    if (!lane) throw new Error("relay lane is not started")
+    postMessage({ result: run(lane, data) })
   } catch (error) {
-    postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) });
+    postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) })
   }
-};
+}

@@ -1,31 +1,31 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { Wasi, WasiExit, type Stream } from "../core/index.js";
-import { EPIPE } from "../core/control/errno.js";
-import { DispatchFlags, RuntimeSignalMode } from "../core/control/signal-restart.js";
-import { RIGHT_FD_WRITE } from "../core/rights.js";
-import { NET_MSG_DONTWAIT, NET_MSG_NOSIGNAL } from "../browser/net/socket-lane-layout.js";
-import { createRaiseSigpipe } from "../browser/worker/process-bindings.js";
+import { afterEach, describe, expect, test } from "bun:test"
+import { Wasi, WasiExit, type Stream } from "../core/index.js"
+import { EPIPE } from "../core/control/errno.js"
+import { DispatchFlags, RuntimeSignalMode } from "../core/control/signal-restart.js"
+import { RIGHT_FD_WRITE } from "../core/rights.js"
+import { NET_MSG_DONTWAIT, NET_MSG_NOSIGNAL } from "../browser/net/socket-lane-layout.js"
+import { createRaiseSigpipe } from "../browser/worker/process-bindings.js"
 import {
   KernelSocketStream,
   type KernelSocketClient,
   type KernelSocketStreamHost,
-} from "../browser/worker/socket-client.js";
-import { createWorkerSignalView, WorkerForkController } from "../browser/worker/fork-controller.js";
-import { createStandaloneProcImports } from "../browser/worker/standalone-proc-imports.js";
-import { rewriteInterrupts } from "../interrupt/rewriter.js";
-import { ProcessABI } from "../proc/abi.js";
-import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
-import { readOutcome } from "../proc/outcome.js";
-import { PipeController } from "../proc/pipes.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+} from "../browser/worker/socket-client.js"
+import { createWorkerSignalView, WorkerForkController } from "../browser/worker/fork-controller.js"
+import { createStandaloneProcImports } from "../browser/worker/standalone-proc-imports.js"
+import { rewriteInterrupts } from "../interrupt/rewriter.js"
+import { ProcessABI } from "../proc/abi.js"
+import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js"
+import { readOutcome } from "../proc/outcome.js"
+import { PipeController } from "../proc/pipes.js"
+import { WorkerPipeHost } from "../proc/worker-pipes.js"
 import {
   createWorkerProcessTransport,
   ownerAttachmentPort,
   WorkerProcessClient,
   workerProcessPipeRegistry,
-} from "../proc/worker-client.js";
-import { createSharedControlAllocator } from "../memory/control.js";
-import { DescriptorTable } from "../core/descriptors.js";
+} from "../proc/worker-client.js"
+import { createSharedControlAllocator } from "../memory/control.js"
+import { DescriptorTable } from "../core/descriptors.js"
 import {
   blockedPendingSignals,
   changeSignalMask,
@@ -34,21 +34,21 @@ import {
   SignalDisposition,
   SignalMaskHow,
   SignalClaim,
-} from "../proc/signals.js";
-import { Signal } from "../proc/types.js";
-import { createRuntime } from "../runtime.ts";
-import { TestVfs } from "./vfs-test-fs.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+} from "../proc/signals.js"
+import { Signal } from "../proc/types.js"
+import { createRuntime } from "../runtime.ts"
+import { TestVfs } from "./vfs-test-fs.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
-const SIGPIPE_BIT = 1n << BigInt(Signal.SIGPIPE - 1);
-const encoder = new TextEncoder();
-const cleanups: Array<() => void | Promise<void>> = [];
+const SIGPIPE_BIT = 1n << BigInt(Signal.SIGPIPE - 1)
+const encoder = new TextEncoder()
+const cleanups: Array<() => void | Promise<void>> = []
 
 afterEach(async () => {
   while (cleanups.length > 0) {
-    await cleanups.pop()!();
+    await cleanups.pop()!()
   }
-});
+})
 
 function createBrokenStream(kind: "pipe" | "socket", writeResult = -EPIPE): Stream {
   return {
@@ -59,17 +59,17 @@ function createBrokenStream(kind: "pipe" | "socket", writeResult = -EPIPE): Stre
     tryWrite: () => writeResult,
     readiness: () => ({ readable: false, writable: false, hangup: true }),
     close: () => {},
-  };
+  }
 }
 
 function createWasiHarness(options: {
-  readonly raiseSigpipe?: () => void;
-  readonly signalDispatcher?: SignalDispatcher;
-  readonly guardImport?: () => void;
-  readonly namespaces?: WebAssembly.Imports;
+  readonly raiseSigpipe?: () => void
+  readonly signalDispatcher?: SignalDispatcher
+  readonly guardImport?: () => void
+  readonly namespaces?: WebAssembly.Imports
 }) {
-  const fs = new TestVfs();
-  const memory = new WebAssembly.Memory({ initial: 1 });
+  const fs = new TestVfs()
+  const memory = new WebAssembly.Memory({ initial: 1 })
   const wasi = new Wasi({
     args: ["test"],
     env: {},
@@ -82,62 +82,62 @@ function createWasiHarness(options: {
     ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
     ...(options.guardImport ? { guardImport: options.guardImport } : {}),
     ...(options.namespaces ? { namespaces: options.namespaces } : {}),
-  });
-  wasi.bindMemory(memory);
-  cleanups.push(() => wasi.descriptors.dispose());
-  return { fs, memory, wasi };
+  })
+  wasi.bindMemory(memory)
+  cleanups.push(() => wasi.descriptors.dispose())
+  return { fs, memory, wasi }
 }
 
 function writeIov(memory: WebAssembly.Memory, payload: Uint8Array, iovPtr = 64, bufPtr = 128) {
-  const bytes = new Uint8Array(memory.buffer);
-  bytes.set(payload, bufPtr);
-  const view = new DataView(memory.buffer);
-  view.setUint32(iovPtr, bufPtr, true);
-  view.setUint32(iovPtr + 4, payload.length, true);
-  return { iovPtr, outPtr: 96 };
+  const bytes = new Uint8Array(memory.buffer)
+  bytes.set(payload, bufPtr)
+  const view = new DataView(memory.buffer)
+  view.setUint32(iovPtr, bufPtr, true)
+  view.setUint32(iovPtr + 4, payload.length, true)
+  return { iovPtr, outPtr: 96 }
 }
 
 // Tiny LEB128 + Wasm section encoder for raw fd_write + fork_begin/restore tests.
 function uleb(value: number): number[] {
-  const out: number[] = [];
-  let v = value >>> 0;
+  const out: number[] = []
+  let v = value >>> 0
   do {
-    let byte = v & 0x7f;
-    v >>>= 7;
-    if (v !== 0) byte |= 0x80;
-    out.push(byte);
-  } while (v !== 0);
-  return out;
+    let byte = v & 0x7f
+    v >>>= 7
+    if (v !== 0) byte |= 0x80
+    out.push(byte)
+  } while (v !== 0)
+  return out
 }
 
 function sleb(value: number): number[] {
-  const out: number[] = [];
-  let v = value | 0;
-  let more = true;
+  const out: number[] = []
+  let v = value | 0
+  let more = true
   while (more) {
-    let byte = v & 0x7f;
-    v >>= 7;
-    const signBit = (byte & 0x40) !== 0;
-    if ((v === 0 && !signBit) || (v === -1 && signBit)) more = false;
-    else byte |= 0x80;
-    out.push(byte);
+    let byte = v & 0x7f
+    v >>= 7
+    const signBit = (byte & 0x40) !== 0
+    if ((v === 0 && !signBit) || (v === -1 && signBit)) more = false
+    else byte |= 0x80
+    out.push(byte)
   }
-  return out;
+  return out
 }
 
 function str(text: string): number[] {
-  const encoded = Array.from(encoder.encode(text));
-  return uleb(encoded.length).concat(encoded);
+  const encoded = Array.from(encoder.encode(text))
+  return uleb(encoded.length).concat(encoded)
 }
 
 function sec(id: number, body: number[]): number[] {
-  return [id].concat(uleb(body.length), body);
+  return [id].concat(uleb(body.length), body)
 }
 
 function vec(items: readonly (readonly number[])[]): number[] {
-  const out: number[] = uleb(items.length);
-  for (let i = 0; i < items.length; i++) out.push(...items[i]!);
-  return out;
+  const out: number[] = uleb(items.length)
+  for (let i = 0; i < items.length; i++) out.push(...items[i]!)
+  return out
 }
 
 /**
@@ -154,14 +154,11 @@ function buildStandaloneStdoutWriterWasm(payloadLen: number): Uint8Array {
       [0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
       [0x60, 0, 0],
     ]),
-  );
-  const imports = sec(2, vec([str("wasi_snapshot_preview1").concat(str("fd_write"), [0x00, 0])]));
-  const funcs = sec(3, vec([[1]]));
-  const memory = sec(5, vec([[0x00, 1]]));
-  const exportsSec = sec(
-    7,
-    vec([str("memory").concat([0x02, 0]), str("_start").concat([0x00, 1])]),
-  );
+  )
+  const imports = sec(2, vec([str("wasi_snapshot_preview1").concat(str("fd_write"), [0x00, 0])]))
+  const funcs = sec(3, vec([[1]]))
+  const memory = sec(5, vec([[0x00, 1]]))
+  const exportsSec = sec(7, vec([str("memory").concat([0x02, 0]), str("_start").concat([0x00, 1])]))
   // iov at 0 = { ptr: 16, len: payloadLen }, nwritten at 8
   const body = [
     0x00, // 0 locals
@@ -191,11 +188,11 @@ function buildStandaloneStdoutWriterWasm(payloadLen: number): Uint8Array {
     0x00, // call fd_write
     0x1a, // drop
     0x0b, // end
-  ];
-  const code = sec(10, vec([uleb(body.length).concat(body)]));
+  ]
+  const code = sec(10, vec([uleb(body.length).concat(body)]))
   return new Uint8Array(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(types, imports, funcs, memory, exportsSec, code),
-  );
+  )
 }
 
 /**
@@ -222,7 +219,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
       [0x60, 2, 0x7f, 0x7f, 1, 0x7f],
       [0x60, 1, 0x7f, 1, 0x7f],
     ]),
-  );
+  )
   // Imports:
   // 0: wasi_snapshot_preview1.fd_write (type 0)
   // 1: runtime_proc.fork_begin         (type 1)
@@ -236,14 +233,14 @@ function buildRawForkSigpipeWasm(): Uint8Array {
       str("runtime_proc").concat(str("fork_restore"), [0x00, 1]),
       str("runtime_proc").concat(str("signal"), [0x00, 2]),
     ]),
-  );
+  )
   // Defined functions:
   // 4: __waffle_signal_dispatch (type 1)
   // 5: raw_land                 (type 3)
   // 6: raw_import_after         (type 3)
   // 7: raw_loop_after           (type 3)
-  const funcs = sec(3, vec([[1], [3], [3], [3]]));
-  const memory = sec(5, vec([[0x00, 1]]));
+  const funcs = sec(3, vec([[1], [3], [3], [3]]))
+  const memory = sec(5, vec([[0x00, 1]]))
   const exportsSec = sec(
     7,
     vec([
@@ -253,7 +250,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
       str("raw_import_after").concat([0x00, 6]),
       str("raw_loop_after").concat([0x00, 7]),
     ]),
-  );
+  )
   // fn 4: __waffle_signal_dispatch -> mem[256] += 1; return 1
   const dispatchBody = [
     0x00,
@@ -273,7 +270,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
     0x41,
     ...sleb(DispatchFlags.RAN),
     0x0b,
-  ];
+  ]
   const setupIovAndFork = [
     // iov at 0 = { ptr: 16, len: 1 }
     0x41,
@@ -304,7 +301,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
     0x08,
     0x10,
     0x00,
-  ];
+  ]
   // fn 5: raw_land(fd) -> store errno in local 1, call signal(0, CHECK_FATAL) in local 2,
   // if errno == 64 && check > 0 call fork_restore() else return -1
   const rawLandBody = [
@@ -342,7 +339,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
     ...sleb(-1),
     0x0b, // end if
     0x0b, // end fn
-  ];
+  ]
   // fn 6: raw_import_after(fd) -> fork, raw fd_write, ignore EPIPE, raw fd_write again
   const rawImportAfterBody = [
     0x00,
@@ -359,7 +356,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
     0x10,
     0x00, // second raw fd_write -> must trap
     0x0b,
-  ];
+  ]
   // fn 7: raw_loop_after(fd) -> fork, raw fd_write, ignore EPIPE, spin in loop (hits interval-1 fatal cap)
   const rawLoopAfterBody = [
     0x00,
@@ -373,7 +370,7 @@ function buildRawForkSigpipeWasm(): Uint8Array {
     0x41,
     0x00,
     0x0b,
-  ];
+  ]
   const code = sec(
     10,
     vec([
@@ -382,165 +379,165 @@ function buildRawForkSigpipeWasm(): Uint8Array {
       uleb(rawImportAfterBody.length).concat(rawImportAfterBody),
       uleb(rawLoopAfterBody.length).concat(rawLoopAfterBody),
     ]),
-  );
+  )
   return new Uint8Array(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(types, imports, funcs, memory, exportsSec, code),
-  );
+  )
 }
 
 describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write, and KernelSocketStream", () => {
   test("createRaiseSigpipe enforces thread-member discard, diagnostic suppression, standalone default, fatal, fork child, ignored, blocked, and handled semantics", () => {
-    const transport = createLocalSignalTransport();
-    const signalView = createWorkerSignalView(transport)!;
-    let defaultCalls = 0;
-    let fatalCalls = 0;
-    let dispatched = 0;
-    let diagnostic = false;
+    const transport = createLocalSignalTransport()
+    const signalView = createWorkerSignalView(transport)!
+    let defaultCalls = 0
+    let fatalCalls = 0
+    let dispatched = 0
+    let diagnostic = false
 
     const dispatcher = new SignalDispatcher({
       signalView: () => signalView,
       checkFatal: () => {
-        if (readOutcome(signalView.physicalOutcome)?.kind === "signaled") fatalCalls++;
+        if (readOutcome(signalView.physicalOutcome)?.kind === "signaled") fatalCalls++
       },
-    });
+    })
     dispatcher.bind(() => {
-      dispatched++;
+      dispatched++
       // Clear SIGPIPE pending bit as libc's claim_signal would.
-      setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.IGNORE);
-      setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.HANDLE);
-      return DispatchFlags.RAN;
-    });
+      setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.IGNORE)
+      setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.HANDLE)
+      return DispatchFlags.RAN
+    })
 
     // 1. Non-main thread member discards SIGPIPE completely.
     const threadRaise = createRaiseSigpipe({
       isThreadMember: true,
       signalView,
       defaultSignal: () => {
-        defaultCalls++;
+        defaultCalls++
       },
       checkFatal: () => {
-        fatalCalls++;
+        fatalCalls++
       },
       signalDispatcher: dispatcher,
-    });
-    threadRaise();
-    expect(readOutcome(transport.outcome)).toBeNull();
-    expect(blockedPendingSignals(transport.signalState)).toBe(0n);
-    expect(defaultCalls).toBe(0);
-    expect(fatalCalls).toBe(0);
+    })
+    threadRaise()
+    expect(readOutcome(transport.outcome)).toBeNull()
+    expect(blockedPendingSignals(transport.signalState)).toBe(0n)
+    expect(defaultCalls).toBe(0)
+    expect(fatalCalls).toBe(0)
 
     // 2. Host diagnostic write suppresses SIGPIPE completely.
-    diagnostic = true;
+    diagnostic = true
     const mainRaise = createRaiseSigpipe({
       isThreadMember: false,
       isDiagnosticWrite: () => diagnostic,
       signalView,
       defaultSignal: () => {
-        defaultCalls++;
+        defaultCalls++
       },
       checkFatal: () => {
-        fatalCalls++;
+        fatalCalls++
       },
       signalDispatcher: dispatcher,
-    });
-    mainRaise();
-    expect(readOutcome(transport.outcome)).toBeNull();
-    expect(fatalCalls).toBe(0);
-    diagnostic = false;
+    })
+    mainRaise()
+    expect(readOutcome(transport.outcome)).toBeNull()
+    expect(fatalCalls).toBe(0)
+    diagnostic = false
 
     // 3. Standalone mode (!signalView) invokes defaultSignal(SIGPIPE).
-    const standaloneSignals: number[] = [];
+    const standaloneSignals: number[] = []
     const standaloneRaise = createRaiseSigpipe({
       isThreadMember: false,
       signalView: undefined,
       defaultSignal: (sig) => standaloneSignals.push(sig),
       checkFatal: () => {
-        fatalCalls++;
+        fatalCalls++
       },
-    });
-    standaloneRaise();
-    expect(standaloneSignals).toEqual([Signal.SIGPIPE]);
+    })
+    standaloneRaise()
+    expect(standaloneSignals).toEqual([Signal.SIGPIPE])
 
     // 4. SIG_IGN ignores SIGPIPE without fatal or dispatch.
-    setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.IGNORE);
-    mainRaise();
-    expect(readOutcome(transport.outcome)).toBeNull();
-    expect(blockedPendingSignals(transport.signalState)).toBe(0n);
-    expect(dispatched).toBe(0);
+    setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.IGNORE)
+    mainRaise()
+    expect(readOutcome(transport.outcome)).toBeNull()
+    expect(blockedPendingSignals(transport.signalState)).toBe(0n)
+    expect(dispatched).toBe(0)
 
     // 5. Blocked SIGPIPE stays pending without fatal or dispatch.
-    setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.HANDLE);
-    changeSignalMask(transport.signalState, SignalMaskHow.SETMASK, SIGPIPE_BIT);
-    mainRaise();
-    expect(blockedPendingSignals(transport.signalState) & SIGPIPE_BIT).toBe(SIGPIPE_BIT);
-    expect(dispatched).toBe(0);
+    setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.HANDLE)
+    changeSignalMask(transport.signalState, SignalMaskHow.SETMASK, SIGPIPE_BIT)
+    mainRaise()
+    expect(blockedPendingSignals(transport.signalState) & SIGPIPE_BIT).toBe(SIGPIPE_BIT)
+    expect(dispatched).toBe(0)
 
     // 6. Unblocked handled SIGPIPE dispatches synchronously.
-    changeSignalMask(transport.signalState, SignalMaskHow.SETMASK, 0n);
-    mainRaise();
-    expect(dispatched).toBe(1);
-    expect(readOutcome(transport.outcome)).toBeNull();
+    changeSignalMask(transport.signalState, SignalMaskHow.SETMASK, 0n)
+    mainRaise()
+    expect(dispatched).toBe(1)
+    expect(readOutcome(transport.outcome)).toBeNull()
 
     // 7. Phase 1 fork child default SIGPIPE invokes onTerminalSignal without claiming physical fatal or dispatching.
-    const childTransport = createLocalSignalTransport();
-    const childView = createWorkerSignalView(childTransport)!;
-    const landed: number[] = [];
-    childView.onTerminalSignal = (sig) => landed.push(sig);
+    const childTransport = createLocalSignalTransport()
+    const childView = createWorkerSignalView(childTransport)!
+    const landed: number[] = []
+    childView.onTerminalSignal = (sig) => landed.push(sig)
     const childRaise = createRaiseSigpipe({
       isThreadMember: false,
       signalView: childView,
       defaultSignal: () => {
-        defaultCalls++;
+        defaultCalls++
       },
       checkFatal: () => {
-        fatalCalls++;
+        fatalCalls++
       },
       signalDispatcher: dispatcher,
-    });
-    childRaise();
-    expect(landed).toEqual([Signal.SIGPIPE]);
-    expect(fatalCalls).toBe(0);
-    expect(dispatched).toBe(1);
+    })
+    childRaise()
+    expect(landed).toEqual([Signal.SIGPIPE])
+    expect(fatalCalls).toBe(0)
+    expect(dispatched).toBe(1)
 
     // 8. Normal default SIGPIPE claims fatal SIGPIPE (13 / status 141) and invokes checkFatal().
-    setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.DEFAULT);
-    mainRaise();
+    setSignalDisposition(transport.signalState, Signal.SIGPIPE, SignalDisposition.DEFAULT)
+    mainRaise()
     expect(readOutcome(transport.outcome)).toEqual({
       kind: "signaled",
       code: Signal.SIGPIPE,
       status: 141,
-    });
-    expect(fatalCalls).toBe(1);
-  });
+    })
+    expect(fatalCalls).toBe(1)
+  })
 
   test("Wasi.fd_write, Wasi.sock_send, ProcessABI.write, and KernelSocketStream enforce exact single-raise boundaries", () => {
-    let raises = 0;
+    let raises = 0
     const { fs, memory, wasi } = createWasiHarness({
       raiseSigpipe: () => {
-        raises++;
+        raises++
       },
-    });
-    const brokenPipeFd = wasi.descriptors.open(createBrokenStream("pipe"), RIGHT_FD_WRITE, 0n);
-    const partialPipeFd = wasi.descriptors.open(createBrokenStream("pipe", 3), RIGHT_FD_WRITE, 0n);
-    const brokenSockFd = wasi.descriptors.open(createBrokenStream("socket"), RIGHT_FD_WRITE, 0n);
+    })
+    const brokenPipeFd = wasi.descriptors.open(createBrokenStream("pipe"), RIGHT_FD_WRITE, 0n)
+    const partialPipeFd = wasi.descriptors.open(createBrokenStream("pipe", 3), RIGHT_FD_WRITE, 0n)
+    const brokenSockFd = wasi.descriptors.open(createBrokenStream("socket"), RIGHT_FD_WRITE, 0n)
 
     // Non-empty pipe EPIPE raises once.
-    const nonEmpty = writeIov(memory, encoder.encode("abc"));
-    expect(wasi.fdWrite(brokenPipeFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(EPIPE);
-    expect(raises).toBe(1);
+    const nonEmpty = writeIov(memory, encoder.encode("abc"))
+    expect(wasi.fdWrite(brokenPipeFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(EPIPE)
+    expect(raises).toBe(1)
 
     // Zero-length pipe write does not raise SIGPIPE.
-    const empty = writeIov(memory, new Uint8Array(0), 80, 160);
-    expect(wasi.fdWrite(brokenPipeFd, empty.iovPtr, 1, empty.outPtr)).toBe(EPIPE);
-    expect(raises).toBe(1);
+    const empty = writeIov(memory, new Uint8Array(0), 80, 160)
+    expect(wasi.fdWrite(brokenPipeFd, empty.iovPtr, 1, empty.outPtr)).toBe(EPIPE)
+    expect(raises).toBe(1)
 
     // Partial pipe write (> 0 bytes) does not raise SIGPIPE.
-    expect(wasi.fdWrite(partialPipeFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(0);
-    expect(raises).toBe(1);
+    expect(wasi.fdWrite(partialPipeFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(0)
+    expect(raises).toBe(1)
 
     // Broken socket via fd_write and sock_send raises once each.
-    expect(wasi.fdWrite(brokenSockFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(EPIPE);
-    expect(raises).toBe(2);
+    expect(wasi.fdWrite(brokenSockFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(EPIPE)
+    expect(raises).toBe(2)
     const sockSendModule = new WebAssembly.Module(
       new Uint8Array(
         [0, 97, 115, 109, 1, 0, 0, 0].concat(
@@ -548,26 +545,26 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
           sec(2, vec([str("wasi_snapshot_preview1").concat(str("sock_send"), [0x00, 0])])),
         ),
       ),
-    );
+    )
     const sockSend = (
       wasi.imports(sockSendModule).wasi_snapshot_preview1 as Record<
         string,
         (fd: number, data: number, len: number, flags: number, out: number) => number
       >
-    ).sock_send!;
-    expect(sockSend(brokenSockFd, nonEmpty.iovPtr, 1, 0, nonEmpty.outPtr)).toBe(EPIPE);
-    expect(raises).toBe(3);
+    ).sock_send!
+    expect(sockSend(brokenSockFd, nonEmpty.iovPtr, 1, 0, nonEmpty.outPtr)).toBe(EPIPE)
+    expect(raises).toBe(3)
 
     // KernelSocketStream.write / tryWrite pass NET_MSG_NOSIGNAL internally so descriptor writes
     // never double-raise SIGPIPE on top of Wasi.fd_write / ProcessABI.write.
-    const sentFlags: number[] = [];
+    const sentFlags: number[] = []
     const fakeClient = {
       pollNotify: new Int32Array(new SharedArrayBuffer(4)),
       send(_grant: unknown, _data: Uint8Array, flags: number) {
-        sentFlags.push(flags);
-        return { errno: EPIPE, count: 0 };
+        sentFlags.push(flags)
+        return { errno: EPIPE, count: 0 }
       },
-    } as unknown as KernelSocketClient;
+    } as unknown as KernelSocketClient
     const fakeHost = {
       getFileFlags: () => 0,
       descriptorControl: {
@@ -577,17 +574,17 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       },
       adoptKernelFd: () => 1 as never,
       release: () => {},
-    } as unknown as KernelSocketStreamHost;
-    const stream = new KernelSocketStream(fakeClient, fakeHost, 1 as never);
-    const kernelSockFd = wasi.descriptors.open(stream, RIGHT_FD_WRITE, 0n);
-    expect(wasi.fdWrite(kernelSockFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(EPIPE);
-    expect(raises).toBe(4);
-    expect(sentFlags).toEqual([NET_MSG_NOSIGNAL]);
-    expect(stream.tryWrite([encoder.encode("z")])).toBe(-EPIPE);
-    expect(sentFlags).toEqual([NET_MSG_NOSIGNAL, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL]);
+    } as unknown as KernelSocketStreamHost
+    const stream = new KernelSocketStream(fakeClient, fakeHost, 1 as never)
+    const kernelSockFd = wasi.descriptors.open(stream, RIGHT_FD_WRITE, 0n)
+    expect(wasi.fdWrite(kernelSockFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(EPIPE)
+    expect(raises).toBe(4)
+    expect(sentFlags).toEqual([NET_MSG_NOSIGNAL])
+    expect(stream.tryWrite([encoder.encode("z")])).toBe(-EPIPE)
+    expect(sentFlags).toEqual([NET_MSG_NOSIGNAL, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL])
 
     // ProcessABI.write raises SIGPIPE once on broken pipe and broken socket, never on zero-length or partial.
-    const signals = createLocalSignalTransport();
+    const signals = createLocalSignalTransport()
     const abi = new ProcessABI({
       memory,
       descriptors: wasi.descriptors,
@@ -597,50 +594,50 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       service: { pid: 10, job: 1, cwd: () => "/", defaultSignal: () => {} } as never,
       signals,
       raiseSigpipe: () => {
-        raises++;
+        raises++
       },
-    });
-    expect(abi.imports.write!(brokenPipeFd, 128, 3)).toBe(-EPIPE);
-    expect(raises).toBe(5);
-    expect(abi.imports.write!(brokenPipeFd, 128, 0)).toBe(0);
-    expect(raises).toBe(5);
-    expect(abi.imports.write!(partialPipeFd, 128, 3)).toBe(3);
-    expect(raises).toBe(5);
-    expect(abi.imports.write!(kernelSockFd, 128, 3)).toBe(-EPIPE);
-    expect(raises).toBe(6);
-    expect(sentFlags[2]).toBe(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL);
+    })
+    expect(abi.imports.write!(brokenPipeFd, 128, 3)).toBe(-EPIPE)
+    expect(raises).toBe(5)
+    expect(abi.imports.write!(brokenPipeFd, 128, 0)).toBe(0)
+    expect(raises).toBe(5)
+    expect(abi.imports.write!(partialPipeFd, 128, 3)).toBe(3)
+    expect(raises).toBe(5)
+    expect(abi.imports.write!(kernelSockFd, 128, 3)).toBe(-EPIPE)
+    expect(raises).toBe(6)
+    expect(sentFlags[2]).toBe(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)
 
     // Regular file write never raises SIGPIPE.
-    fs.writeFile("/out.txt", "");
-    const rootHandle = fs.preopen("/");
-    const resolved = fs.resolve(rootHandle, "out.txt", true);
+    fs.writeFile("/out.txt", "")
+    const rootHandle = fs.preopen("/")
+    const resolved = fs.resolve(rootHandle, "out.txt", true)
     if (typeof resolved === "number" || resolved.node === undefined)
-      throw new Error("missing out.txt");
-    fs.retain(resolved.node);
+      throw new Error("missing out.txt")
+    fs.retain(resolved.node)
     const fileFd = wasi.descriptors.open(
       { kind: "file", handle: resolved.node, append: false },
       RIGHT_FD_WRITE,
       0n,
-    );
-    expect(wasi.fdWrite(fileFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(0);
-    expect(abi.imports.write!(fileFd, 128, 3)).toBe(3);
-    expect(raises).toBe(6);
-  });
+    )
+    expect(wasi.fdWrite(fileFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(0)
+    expect(abi.imports.write!(fileFd, 128, 3)).toBe(3)
+    expect(raises).toBe(6)
+  })
 
   test("Phase 1 fork child direct raw fd_write at rewrite interval 1 with __waffle_signal_dispatch exported", () => {
-    const rewritten = rewriteInterrupts(buildRawForkSigpipeWasm(), { interval: 1 });
-    const module = new WebAssembly.Module(rewritten);
-    const parentSignals = createLocalSignalTransport();
-    const signalView = createWorkerSignalView(parentSignals)!;
-    const memRef: { current?: WebAssembly.Memory } = {};
-    const fs = new TestVfs();
+    const rewritten = rewriteInterrupts(buildRawForkSigpipeWasm(), { interval: 1 })
+    const module = new WebAssembly.Module(rewritten)
+    const parentSignals = createLocalSignalTransport()
+    const signalView = createWorkerSignalView(parentSignals)!
+    const memRef: { current?: WebAssembly.Memory } = {}
+    const fs = new TestVfs()
 
-    let nextPid = 300;
+    let nextPid = 300
     const committedExits: Array<{
-      readonly pid: number;
-      readonly kind: string;
-      readonly code: number;
-    }> = [];
+      readonly pid: number
+      readonly kind: string
+      readonly code: number
+    }> = []
     const mockClient = {
       pid: 10,
       processIdentity: { pid: 10, parentPid: 1 },
@@ -648,13 +645,13 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       forkReserve: () => nextPid++,
       forkCancel: () => {},
       forkExit: (pid: number, kind: string, code: number) => {
-        committedExits.push({ pid, kind, code });
-        return pid;
+        committedExits.push({ pid, kind, code })
+        return pid
       },
       forkExec: (pid: number) => pid,
-    } as unknown as WorkerProcessClient;
+    } as unknown as WorkerProcessClient
 
-    const refs: { wasi?: Wasi; abi?: ProcessABI } = {};
+    const refs: { wasi?: Wasi; abi?: ProcessABI } = {}
     const controller = new WorkerForkController({
       module,
       hasProcessOwner: true,
@@ -674,28 +671,28 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       signalView: () => signalView,
       checkActive: () => {},
       setSnapshotBytes: () => {},
-    });
+    })
 
     const dispatcher = new SignalDispatcher({
       signalView: () => signalView,
       hasPendingLanding: () => controller.hasPendingLanding,
       checkFatal: () => {
-        const winner = readOutcome(signalView.physicalOutcome);
-        if (winner) throw new WasiExit(winner.status ?? 1);
+        const winner = readOutcome(signalView.physicalOutcome)
+        if (winner) throw new WasiExit(winner.status ?? 1)
       },
-    });
+    })
     const raiseSigpipe = createRaiseSigpipe({
       isThreadMember: false,
       signalView,
       defaultSignal: () => {
-        throw new Error("unexpected standalone defaultSignal");
+        throw new Error("unexpected standalone defaultSignal")
       },
       checkFatal: () => {
-        const winner = readOutcome(signalView.physicalOutcome);
-        if (winner) throw new WasiExit(winner.status ?? 1);
+        const winner = readOutcome(signalView.physicalOutcome)
+        if (winner) throw new WasiExit(winner.status ?? 1)
       },
       signalDispatcher: dispatcher,
-    });
+    })
     const standalone = createStandaloneProcImports({
       forkController: controller,
       wasi: () => refs.wasi,
@@ -706,7 +703,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       checkActive: () => {},
       checkFatal: () => {},
       parkIfStopped: () => {},
-    });
+    })
     const wasi = new Wasi({
       fs,
       args: ["raw-fork-sigpipe"],
@@ -719,9 +716,9 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       signalDispatcher: dispatcher,
       raiseSigpipe,
       namespaces: { runtime_proc: standalone.imports },
-    });
-    refs.wasi = wasi;
-    cleanups.push(() => wasi.descriptors.dispose());
+    })
+    refs.wasi = wasi
+    cleanups.push(() => wasi.descriptors.dispose())
     const abi = new ProcessABI({
       memory: () => memRef.current!,
       descriptors: wasi.descriptors,
@@ -733,44 +730,44 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       signalView,
       signalDispatcher: dispatcher,
       raiseSigpipe,
-    });
-    refs.abi = abi;
-    standalone.attachSignalBackend(abi.signalBackend);
+    })
+    refs.abi = abi
+    standalone.attachSignalBackend(abi.signalBackend)
 
-    const instance = new WebAssembly.Instance(module, wasi.imports(module));
-    memRef.current = instance.exports.memory as WebAssembly.Memory;
-    wasi.bindMemory(memRef.current);
-    dispatcher.bind(instance.exports.__waffle_signal_dispatch);
-    expect(dispatcher.hasDispatcher).toBe(true);
+    const instance = new WebAssembly.Instance(module, wasi.imports(module))
+    memRef.current = instance.exports.memory as WebAssembly.Memory
+    wasi.bindMemory(memRef.current)
+    dispatcher.bind(instance.exports.__waffle_signal_dispatch)
+    expect(dispatcher.hasDispatcher).toBe(true)
 
-    const pipe = new PipeController();
-    const reader = pipe.retain(1, "read");
-    const writer = pipe.retain(1, "write");
-    reader.close();
-    const brokenFd = wasi.descriptors.open(writer, RIGHT_FD_WRITE, 0n);
+    const pipe = new PipeController()
+    const reader = pipe.retain(1, "read")
+    const writer = pipe.retain(1, "write")
+    reader.close()
+    const brokenFd = wasi.descriptors.open(writer, RIGHT_FD_WRITE, 0n)
 
     // 1. Direct raw fd_write on broken pipe latches SIGPIPE landing, bypasses __waffle_signal_dispatch,
     // returns EPIPE + CHECK_FATAL > 0, and fork_restore returns the child PID cleanly.
-    const rawLand = instance.exports.raw_land as (fd: number) => number;
-    expect(rawLand(brokenFd)).toBe(300);
-    expect(controller.inChildMode).toBe(false);
-    expect(controller.hasPendingLanding).toBe(false);
-    expect(new DataView(memRef.current.buffer).getInt32(256, true)).toBe(0);
-    expect(committedExits).toEqual([{ pid: 300, kind: "signaled", code: Signal.SIGPIPE }]);
-    expect(readOutcome(parentSignals.outcome)).toBeNull();
+    const rawLand = instance.exports.raw_land as (fd: number) => number
+    expect(rawLand(brokenFd)).toBe(300)
+    expect(controller.inChildMode).toBe(false)
+    expect(controller.hasPendingLanding).toBe(false)
+    expect(new DataView(memRef.current.buffer).getInt32(256, true)).toBe(0)
+    expect(committedExits).toEqual([{ pid: 300, kind: "signaled", code: Signal.SIGPIPE }])
+    expect(readOutcome(parentSignals.outcome)).toBeNull()
 
     // 2. Ignoring EPIPE after raw fd_write and invoking another ordinary import throws pending fork landing.
-    const rawImportAfter = instance.exports.raw_import_after as (fd: number) => number;
-    expect(() => rawImportAfter(brokenFd)).toThrow(/pending fork landing/);
-    expect(controller.hasPendingLanding).toBe(true);
-    expect(controller.forkRestore()).toBe(301);
+    const rawImportAfter = instance.exports.raw_import_after as (fd: number) => number
+    expect(() => rawImportAfter(brokenFd)).toThrow(/pending fork landing/)
+    expect(controller.hasPendingLanding).toBe(true)
+    expect(controller.forkRestore()).toBe(301)
 
     // 3. Ignoring EPIPE after raw fd_write and looping in Wasm under interval 1 hits the bounded fatal cap.
-    const rawLoopAfter = instance.exports.raw_loop_after as (fd: number) => number;
-    expect(() => rawLoopAfter(brokenFd)).toThrow(/pending fork landing/);
-    expect(controller.hasPendingLanding).toBe(true);
-    expect(controller.forkRestore()).toBe(302);
-  });
+    const rawLoopAfter = instance.exports.raw_loop_after as (fd: number) => number
+    expect(() => rawLoopAfter(brokenFd)).toThrow(/pending fork landing/)
+    expect(controller.hasPendingLanding).toBe(true)
+    expect(controller.forkRestore()).toBe(302)
+  })
 
   test("pure WASI command on real runtime Worker exits signaled(13, 141) on broken stdout pipe and 0 on empty write", async () => {
     const runtime = createRuntime({
@@ -781,26 +778,26 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
         preview1: new URL("../browser/preview1-worker.ts", import.meta.url),
         notification: new URL("../browser/notification-worker.ts", import.meta.url),
       },
-    });
-    cleanups.push(() => runtime.dispose());
+    })
+    cleanups.push(() => runtime.dispose())
 
-    const nonEmptyWasm = buildStandaloneStdoutWriterWasm(4);
-    const emptyWasm = buildStandaloneStdoutWriterWasm(0);
-    await runtime.filesystem.writeFile("/bin/write-nonempty", nonEmptyWasm, { mode: 0o755 });
-    await runtime.filesystem.writeFile("/bin/write-empty", emptyWasm, { mode: 0o755 });
+    const nonEmptyWasm = buildStandaloneStdoutWriterWasm(4)
+    const emptyWasm = buildStandaloneStdoutWriterWasm(0)
+    await runtime.filesystem.writeFile("/bin/write-nonempty", nonEmptyWasm, { mode: 0o755 })
+    await runtime.filesystem.writeFile("/bin/write-empty", emptyWasm, { mode: 0o755 })
 
-    const service = await runtime.processes();
-    const supervisor = await service.ready();
+    const service = await runtime.processes()
+    const supervisor = await service.ready()
     const root = createWorkerProcessTransport({
       pid: runtime.identities.pid(),
       job: runtime.identities.job(),
       identity: runtime.identities.buffer,
-    });
-    const rootFs = runtime.filesystem.createIdentity();
-    root.data = { filesystem: rootFs };
-    await service.adoptRuntimeRoot(root, { memory: [], output: () => {} });
-    const descriptors = new DescriptorTable();
-    cleanups.push(() => descriptors.dispose());
+    })
+    const rootFs = runtime.filesystem.createIdentity()
+    root.data = { filesystem: rootFs }
+    await service.adoptRuntimeRoot(root, { memory: [], output: () => {} })
+    const descriptors = new DescriptorTable()
+    cleanups.push(() => descriptors.dispose())
     const pipes = new WorkerPipeHost({
       allocateShared: createSharedControlAllocator(service.rootControlGrant(root.pid), (buffer) =>
         service.rootControlAllocated(root.pid, buffer),
@@ -808,8 +805,8 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       transport: root,
       registry: workerProcessPipeRegistry(root),
       notice: (handle) => ownerAttachmentPort(service.processOwner(root.pid)).postPipe(handle),
-    });
-    const notices: Parameters<typeof service.runtimeMessage>[0][] = [];
+    })
+    const notices: Parameters<typeof service.runtimeMessage>[0][] = []
     const client = new WorkerProcessClient({
       signalClaim: SignalClaim.MAIN,
       transport: root,
@@ -818,15 +815,15 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       postMessage: (message) => notices.push(message),
       createPipe: () => pipes.createPipe(),
       processOwner: service.processOwner(root.pid),
-    });
+    })
     const flush = async () => {
-      while (notices.length > 0) await service.runtimeMessage(notices.shift()!, root.pid);
-    };
+      while (notices.length > 0) await service.runtimeMessage(notices.shift()!, root.pid)
+    }
 
     const runWithBrokenStdout = async (executable: string) => {
-      const [reader, writer] = pipes.createPipe();
-      reader.close();
-      const brokenFd = descriptors.open(writer, RIGHT_FD_WRITE, 0n);
+      const [reader, writer] = pipes.createPipe()
+      reader.close()
+      const brokenFd = descriptors.open(writer, RIGHT_FD_WRITE, 0n)
       try {
         const child = await publishHostSpawn(client, root.pid, {
           executable,
@@ -835,27 +832,27 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
           cwd: "/",
           job: -1,
           fds: [{ child: 1, parent: brokenFd }],
-        });
-        await flush();
-        await service.admitted(child);
-        const exit = await supervisor.waitForExit(root.pid, child);
-        client.wait(root.pid, child);
-        await flush();
-        return exit;
+        })
+        await flush()
+        await service.admitted(child)
+        const exit = await supervisor.waitForExit(root.pid, child)
+        client.wait(root.pid, child)
+        await flush()
+        return exit
       } finally {
-        descriptors.close(brokenFd);
+        descriptors.close(brokenFd)
       }
-    };
+    }
 
     expect(await runWithBrokenStdout("/bin/write-nonempty")).toEqual({
       kind: "signaled",
       code: Signal.SIGPIPE,
       status: 141,
-    });
+    })
     expect(await runWithBrokenStdout("/bin/write-empty")).toEqual({
       kind: "exited",
       code: 0,
       status: 0,
-    });
-  }, 60_000);
-});
+    })
+  }, 60_000)
+})

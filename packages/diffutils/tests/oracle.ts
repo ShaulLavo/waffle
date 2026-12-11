@@ -1,37 +1,37 @@
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import type { DiffutilsCase } from "./cases.ts";
-import { runCommand } from "./command.ts";
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import type { DiffutilsCase } from "./cases.ts"
+import { runCommand } from "./command.ts"
 
 export interface Observation {
-  readonly exit: number;
-  readonly stdout: string;
-  readonly stderr: string;
+  readonly exit: number
+  readonly stdout: string
+  readonly stderr: string
 }
 
 export interface Executables {
-  readonly diff: string;
-  readonly cmp: string;
+  readonly diff: string
+  readonly cmp: string
 }
 
 export interface Oracle {
-  readonly schemaVersion: 1;
-  readonly nativeVersions: Executables;
-  readonly cases: Readonly<Record<string, Observation>>;
+  readonly schemaVersion: 1
+  readonly nativeVersions: Executables
+  readonly cases: Readonly<Record<string, Observation>>
 }
 
 function observation(result: ReturnType<typeof runCommand>, name: string): Observation {
-  assert.equal(result.signal, null, name);
-  assert.ok(typeof result.status === "number", name);
-  return { exit: result.status, stdout: result.stdout, stderr: result.stderr };
+  assert.equal(result.signal, null, name)
+  assert.ok(typeof result.status === "number", name)
+  return { exit: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
-const commandHarness = resolve(import.meta.dirname, "../../../tools/program-wasi-command.ts");
+const commandHarness = resolve(import.meta.dirname, "../../../tools/program-wasi-command.ts")
 
 export interface WasmExecutionOptions {
-  readonly cwd?: string;
-  readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string
+  readonly env?: Readonly<Record<string, string>>
 }
 
 export function executeNative(
@@ -48,8 +48,8 @@ export function executeNative(
     cwd: root,
     input: fixture.stdin ?? "",
     env: { ...process.env, LC_ALL: "C", TZ: "UTC", ...options.env },
-  });
-  return observation(result, fixture.name);
+  })
+  return observation(result, fixture.name)
 }
 
 export function executeWasm(
@@ -57,11 +57,11 @@ export function executeWasm(
   fixture: DiffutilsCase,
   options: WasmExecutionOptions = {},
 ): Observation {
-  const guest = resolve(import.meta.dirname, `../dist/${fixture.program}.wasm`);
-  const cwd = options.cwd ?? "/";
+  const guest = resolve(import.meta.dirname, `../dist/${fixture.program}.wasm`)
+  const cwd = options.cwd ?? "/"
   const envArgs = Object.entries({ LC_ALL: "C", TZ: "UTC", ...options.env }).flatMap(
     ([key, value]) => ["--env", `${key}=${value}`],
-  );
+  )
   const args = [
     "--disable-warning=ExperimentalWarning",
     commandHarness,
@@ -71,14 +71,14 @@ export function executeWasm(
     `/=${root}`,
     "--argv0",
     fixture.program,
-  ].concat(envArgs, ["--", guest], fixture.args);
+  ].concat(envArgs, ["--", guest], fixture.args)
   const result = runCommand({
     name: `Wasm ${fixture.name}`,
     executable: process.execPath,
     args,
     input: fixture.stdin ?? "",
-  });
-  return observation(result, fixture.name);
+  })
+  return observation(result, fixture.name)
 }
 
 export function nativeVersion(executable: string, program: string): string {
@@ -87,13 +87,13 @@ export function nativeVersion(executable: string, program: string): string {
     executable,
     args: ["--version"],
     env: { ...process.env, LC_ALL: "C" },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const version = result.stdout.split("\n")[0];
-  assert.ok(version?.includes("GNU diffutils) 3.12"), version);
-  return version;
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const version = result.stdout.split("\n")[0]
+  assert.ok(version?.includes("GNU diffutils) 3.12"), version)
+  return version
 }
 
 export function readOracle(): Oracle {
-  return JSON.parse(readFileSync(resolve(import.meta.dirname, "diffutils-oracle.json"), "utf8"));
+  return JSON.parse(readFileSync(resolve(import.meta.dirname, "diffutils-oracle.json"), "utf8"))
 }

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs"
 
 /**
  * The process id recorded in `path`, or undefined while the file is missing or still empty.
@@ -8,18 +8,18 @@ import { existsSync, readFileSync } from "node:fs";
  * Only a positive integer above 1 is ever returned.
  */
 export function readPidFile(path: string): number | undefined {
-  if (!existsSync(path)) return undefined;
-  const pid = Number(readFileSync(path, "utf8").trim());
-  return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+  if (!existsSync(path)) return undefined
+  const pid = Number(readFileSync(path, "utf8").trim())
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined
 }
 
 /** Waits until `path` holds a complete process id and returns it. */
 export async function waitForPidFile(path: string, ms: number): Promise<number> {
-  const deadline = Date.now() + ms;
+  const deadline = Date.now() + ms
   for (;;) {
-    const pid = readPidFile(path);
-    if (pid !== undefined) return pid;
-    if (Date.now() >= deadline) throw Error(`no process id in ${path}`);
-    await Bun.sleep(10);
+    const pid = readPidFile(path)
+    if (pid !== undefined) return pid
+    if (Date.now() >= deadline) throw Error(`no process id in ${path}`)
+    await Bun.sleep(10)
   }
 }

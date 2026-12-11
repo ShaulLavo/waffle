@@ -1,5 +1,5 @@
 /** An own field of a native error that error formatting and diagnostics may read. */
-export type HostileErrorField = "name" | "message" | "stack" | "cause" | "errors";
+export type HostileErrorField = "name" | "message" | "stack" | "cause" | "errors"
 
 /**
  * Installs a hostile own `field` on a native error, as foreign code can: a throwing or changing
@@ -11,5 +11,5 @@ export function hostileErrorField(
   field: HostileErrorField,
   descriptor: PropertyDescriptor,
 ): void {
-  Object.defineProperty(error, field, descriptor);
+  Object.defineProperty(error, field, descriptor)
 }

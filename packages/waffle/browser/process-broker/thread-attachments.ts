@@ -4,12 +4,12 @@ import {
   WAIT32_BYTES,
   WAIT64_BYTES,
   type WaitWidth,
-} from "../../core/control/park-lane.js";
-import { ProcessErrno, ProcessError } from "../../proc/types.js";
-import type { VfsConnection as FilesystemConnection } from "../../vfs/runtime-bridge.js";
-import type { ProcessOwnerChannel } from "./process-owner.js";
-import type { SocketLaneHold, SocketLaneManager } from "./socket-lanes.js";
-import type { ThreadParkHold } from "./thread-park.js";
+} from "../../core/control/park-lane.js"
+import { ProcessErrno, ProcessError } from "../../proc/types.js"
+import type { VfsConnection as FilesystemConnection } from "../../vfs/runtime-bridge.js"
+import type { ProcessOwnerChannel } from "./process-owner.js"
+import type { SocketLaneHold, SocketLaneManager } from "./socket-lanes.js"
+import type { ThreadParkHold } from "./thread-park.js"
 
 /**
  * Per-thread attachments of one process epoch: the park word, the supervised-wait registration,
@@ -27,12 +27,12 @@ import type { ThreadParkHold } from "./thread-park.js";
  */
 export interface AttachedThread {
   /** Unique within the epoch; the initial thread is `MAIN_THREAD_ID`. */
-  readonly tid: number;
+  readonly tid: number
 }
 
 /** A provider's own proof that no thread of the epoch can reach its resource any more. */
 export interface ProviderWitness {
-  noMoreAccess(): void;
+  noMoreAccess(): void
 }
 
 /** Why an attachment detaches, which decides how its resource is released. */
@@ -45,19 +45,19 @@ export const DetachWitness = Object.freeze({
   UNPROVEN: "unproven",
   /** The provider's no-more-access witness, with the thread possibly still running. */
   PROVIDER: "provider",
-} as const);
-export type DetachWitness = (typeof DetachWitness)[keyof typeof DetachWitness];
+} as const)
+export type DetachWitness = (typeof DetachWitness)[keyof typeof DetachWitness]
 
 export interface ThreadAttachmentProvider<Posted = unknown> {
-  readonly name: string;
+  readonly name: string
   /** Before Worker construction. May throw to refuse the thread (its start fails `EAGAIN`). */
-  attach(thread: AttachedThread, witness: ProviderWitness): Posted;
+  attach(thread: AttachedThread, witness: ProviderWitness): Posted
   /** Before stop: refuse new work, wake the thread, settle accepted requests at commit. */
-  revoke(thread: AttachedThread): void | Promise<void>;
+  revoke(thread: AttachedThread): void | Promise<void>
   /** After a witness that the thread can no longer reach the resource. */
-  detach(thread: AttachedThread, witness: DetachWitness): void;
+  detach(thread: AttachedThread, witness: DetachWitness): void
   /** Once per epoch, after every detach of the epoch. */
-  close?(epoch: number): void;
+  close?(epoch: number): void
 }
 
 export const AttachmentStep = Object.freeze({
@@ -66,17 +66,17 @@ export const AttachmentStep = Object.freeze({
   DETACHED: "detached",
   /** Detached without proof: kept as debt until the provider's own no-more-access witness. */
   UNPROVEN: "unproven",
-} as const);
-export type AttachmentStep = (typeof AttachmentStep)[keyof typeof AttachmentStep];
+} as const)
+export type AttachmentStep = (typeof AttachmentStep)[keyof typeof AttachmentStep]
 
 interface ProviderState {
-  readonly provider: ThreadAttachmentProvider;
-  readonly threads: Map<number, { readonly thread: AttachedThread; step: AttachmentStep }>;
-  witnessed: boolean;
-  closed: boolean;
+  readonly provider: ThreadAttachmentProvider
+  readonly threads: Map<number, { readonly thread: AttachedThread; step: AttachmentStep }>
+  witnessed: boolean
+  closed: boolean
 }
 
-export type PostedAttachments = Readonly<Record<string, unknown>>;
+export type PostedAttachments = Readonly<Record<string, unknown>>
 
 export const AttachmentName = Object.freeze({
   PARK: "park",
@@ -84,15 +84,15 @@ export const AttachmentName = Object.freeze({
   FS: "fs",
   SOCKET: "socket",
   OWNER: "owner",
-} as const);
+} as const)
 
 /** The attachments of one process epoch and the order of their steps. */
 export class ThreadAttachmentEpoch {
-  readonly #providers: ProviderState[];
-  readonly #settlements = new Map<number, Promise<void>>();
+  readonly #providers: ProviderState[]
+  readonly #settlements = new Map<number, Promise<void>>()
   /** Per thread, each revoked provider's own settlement. */
-  readonly #providerSettlements = new Map<number, Map<string, Promise<void>>>();
-  #retired = false;
+  readonly #providerSettlements = new Map<number, Map<string, Promise<void>>>()
+  #retired = false
 
   constructor(
     readonly epoch: number,
@@ -104,7 +104,7 @@ export class ThreadAttachmentEpoch {
       threads: new Map(),
       witnessed: false,
       closed: false,
-    }));
+    }))
   }
 
   /**
@@ -113,25 +113,25 @@ export class ThreadAttachmentEpoch {
    * `EAGAIN`. A provider that witnessed no more access is withheld (`null`).
    */
   attach(thread: AttachedThread): PostedAttachments {
-    if (this.#retired) throw new ProcessError(ProcessErrno.AGAIN, "process epoch has retired");
-    const posted: Record<string, unknown> = {};
-    const attached: ProviderState[] = [];
+    if (this.#retired) throw new ProcessError(ProcessErrno.AGAIN, "process epoch has retired")
+    const posted: Record<string, unknown> = {}
+    const attached: ProviderState[] = []
     try {
       for (const state of this.#providers) {
         if (state.witnessed) {
-          posted[state.provider.name] = null;
-          continue;
+          posted[state.provider.name] = null
+          continue
         }
-        posted[state.provider.name] = state.provider.attach(thread, this.#witness(state));
-        state.threads.set(thread.tid, { thread, step: AttachmentStep.ATTACHED });
-        attached.push(state);
+        posted[state.provider.name] = state.provider.attach(thread, this.#witness(state))
+        state.threads.set(thread.tid, { thread, step: AttachmentStep.ATTACHED })
+        attached.push(state)
       }
     } catch (error) {
       for (const state of attached.toReversed())
-        this.#detachOne(state, thread.tid, DetachWitness.UNPOSTED);
-      throw error;
+        this.#detachOne(state, thread.tid, DetachWitness.UNPOSTED)
+      throw error
     }
-    return posted;
+    return posted
   }
 
   /**
@@ -143,32 +143,32 @@ export class ThreadAttachmentEpoch {
    * is; a later call returns the same settlement.
    */
   revoke(thread: AttachedThread): Promise<void> {
-    const settled = this.#settlements.get(thread.tid);
-    if (settled) return settled;
-    const byProvider = new Map<string, Promise<void>>();
-    const refusals: unknown[] = [];
+    const settled = this.#settlements.get(thread.tid)
+    if (settled) return settled
+    const byProvider = new Map<string, Promise<void>>()
+    const refusals: unknown[] = []
     for (const state of this.#providers) {
-      const entry = state.threads.get(thread.tid);
-      if (entry?.step !== AttachmentStep.ATTACHED) continue;
-      entry.step = AttachmentStep.REVOKED;
-      let settled: Promise<void>;
+      const entry = state.threads.get(thread.tid)
+      if (entry?.step !== AttachmentStep.ATTACHED) continue
+      entry.step = AttachmentStep.REVOKED
+      let settled: Promise<void>
       try {
-        settled = Promise.resolve(state.provider.revoke(thread));
+        settled = Promise.resolve(state.provider.revoke(thread))
       } catch (error) {
-        refusals.push(error);
-        settled = Promise.reject(error);
+        refusals.push(error)
+        settled = Promise.reject(error)
       }
       // The whole settlement carries the failure; a joined provider settlement rethrows it.
-      settled.catch(() => {});
-      byProvider.set(state.provider.name, settled);
+      settled.catch(() => {})
+      byProvider.set(state.provider.name, settled)
     }
-    const settlement = Promise.allSettled(byProvider.values()).then(rejectRevokeFailures);
-    this.#settlements.set(thread.tid, settlement);
-    this.#providerSettlements.set(thread.tid, byProvider);
-    if (refusals.length) settlement.catch(() => {});
-    if (refusals.length === 1) throw refusals[0];
-    if (refusals.length > 1) throw new AggregateError(refusals, "thread attachment revoke failed");
-    return settlement;
+    const settlement = Promise.allSettled(byProvider.values()).then(rejectRevokeFailures)
+    this.#settlements.set(thread.tid, settlement)
+    this.#providerSettlements.set(thread.tid, byProvider)
+    if (refusals.length) settlement.catch(() => {})
+    if (refusals.length === 1) throw refusals[0]
+    if (refusals.length > 1) throw new AggregateError(refusals, "thread attachment revoke failed")
+    return settlement
   }
 
   /**
@@ -176,67 +176,66 @@ export class ThreadAttachmentEpoch {
    * was attached: a fence that needs one step (the filesystem's quiescence) joins it alone.
    */
   revoked(provider: string, tid: number): Promise<void> | undefined {
-    return this.#providerSettlements.get(tid)?.get(provider);
+    return this.#providerSettlements.get(tid)?.get(provider)
   }
 
   /** The thread can no longer reach its attachments: each detaches; closes run when due. */
   detach(thread: AttachedThread, witness: DetachWitness): void {
-    for (const state of this.#providers) this.#detachOne(state, thread.tid, witness);
-    this.#settlements.delete(thread.tid);
-    this.#providerSettlements.delete(thread.tid);
+    for (const state of this.#providers) this.#detachOne(state, thread.tid, witness)
+    this.#settlements.delete(thread.tid)
+    this.#providerSettlements.delete(thread.tid)
   }
 
   /** No thread attaches after this; each provider closes once its last thread detached with proof. */
   retire(): void {
-    this.#retired = true;
-    for (const state of this.#providers) this.#closeIfDue(state);
+    this.#retired = true
+    for (const state of this.#providers) this.#closeIfDue(state)
   }
 
   step(provider: string, tid: number): AttachmentStep | undefined {
-    return this.#providers.find((state) => state.provider.name === provider)?.threads.get(tid)
-      ?.step;
+    return this.#providers.find((state) => state.provider.name === provider)?.threads.get(tid)?.step
   }
 
   #witness(state: ProviderState): ProviderWitness {
     return {
       noMoreAccess: () => {
-        state.witnessed = true;
+        state.witnessed = true
         for (const tid of Array.from(state.threads.keys()))
-          this.#detachOne(state, tid, DetachWitness.PROVIDER);
-        this.#closeIfDue(state);
+          this.#detachOne(state, tid, DetachWitness.PROVIDER)
+        this.#closeIfDue(state)
       },
-    };
+    }
   }
 
   #detachOne(state: ProviderState, tid: number, witness: DetachWitness): void {
-    const entry = state.threads.get(tid);
-    if (!entry) return;
+    const entry = state.threads.get(tid)
+    if (!entry) return
     if (entry.step === AttachmentStep.UNPROVEN) {
       // The provider already recorded the debt; only its own witness proves no access now.
-      if (witness !== DetachWitness.PROVIDER) return;
-      state.threads.delete(tid);
-      this.#closeIfDue(state);
-      return;
+      if (witness !== DetachWitness.PROVIDER) return
+      state.threads.delete(tid)
+      this.#closeIfDue(state)
+      return
     }
-    const proven = witness !== DetachWitness.UNPROVEN;
-    entry.step = proven ? AttachmentStep.DETACHED : AttachmentStep.UNPROVEN;
-    if (proven) state.threads.delete(tid);
+    const proven = witness !== DetachWitness.UNPROVEN
+    entry.step = proven ? AttachmentStep.DETACHED : AttachmentStep.UNPROVEN
+    if (proven) state.threads.delete(tid)
     try {
-      state.provider.detach(entry.thread, witness);
+      state.provider.detach(entry.thread, witness)
     } catch (error) {
-      this.report(error);
+      this.report(error)
     }
-    this.#closeIfDue(state);
+    this.#closeIfDue(state)
   }
 
   #closeIfDue(state: ProviderState): void {
-    if (state.closed || state.threads.size > 0) return;
-    if (!this.#retired && !state.witnessed) return;
-    state.closed = true;
+    if (state.closed || state.threads.size > 0) return
+    if (!this.#retired && !state.witnessed) return
+    state.closed = true
     try {
-      state.provider.close?.(this.epoch);
+      state.provider.close?.(this.epoch)
     } catch (error) {
-      this.report(error);
+      this.report(error)
     }
   }
 }
@@ -253,43 +252,43 @@ export async function notifySupervisedWait(
   memory: SharedArrayBuffer,
   stopped: () => boolean,
 ): Promise<void> {
-  const first = readWaitRegistration(registration);
-  if (!first) return;
-  const notify = waiterNotifier(memory, first.address, first.width);
+  const first = readWaitRegistration(registration)
+  if (!first) return
+  const notify = waiterNotifier(memory, first.address, first.width)
   for (;;) {
-    const current = readWaitRegistration(registration);
-    if (current?.generation !== first.generation || stopped()) return;
-    notify();
-    await yieldTurn();
+    const current = readWaitRegistration(registration)
+    if (current?.generation !== first.generation || stopped()) return
+    notify()
+    await yieldTurn()
   }
 }
 
 function waiterNotifier(memory: SharedArrayBuffer, address: number, width: WaitWidth): () => void {
   if (width === WAIT64_BYTES) {
-    const view = new BigInt64Array(memory);
-    return () => void Atomics.notify(view, address / WAIT64_BYTES, Number.POSITIVE_INFINITY);
+    const view = new BigInt64Array(memory)
+    return () => void Atomics.notify(view, address / WAIT64_BYTES, Number.POSITIVE_INFINITY)
   }
-  const view = new Int32Array(memory);
-  return () => void Atomics.notify(view, address / WAIT32_BYTES, Number.POSITIVE_INFINITY);
+  const view = new Int32Array(memory)
+  return () => void Atomics.notify(view, address / WAIT32_BYTES, Number.POSITIVE_INFINITY)
 }
 
 function yieldTurn(): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, 0);
-  return promise;
+  const { promise, resolve } = Promise.withResolvers<void>()
+  setTimeout(resolve, 0)
+  return promise
 }
 
 function rejectRevokeFailures(results: readonly PromiseSettledResult<void>[]): void {
   const errors = results.flatMap((result) =>
     result.status === "rejected" ? [result.reason as unknown] : [],
-  );
-  if (errors.length === 1) throw errors[0];
-  if (errors.length > 1) throw new AggregateError(errors, "thread attachment revoke failed");
+  )
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, "thread attachment revoke failed")
 }
 
 /** Whether a detach witness proves the thread's Worker can no longer map the resource. */
 function witnessProven(witness: DetachWitness): boolean {
-  return witness !== DetachWitness.UNPROVEN;
+  return witness !== DetachWitness.UNPROVEN
 }
 
 /** The thread's park lane: its park word, start permit and wait registration. */
@@ -300,16 +299,16 @@ export function parkAttachment(
   return {
     name: AttachmentName.PARK,
     attach: () => {
-      hold.bindSignalWake(bindSignalWake(hold.view));
-      hold.retainGuest();
-      return hold.sab;
+      hold.bindSignalWake(bindSignalWake(hold.view))
+      hold.retainGuest()
+      return hold.sab
     },
     revoke: () => hold.wake(),
     detach: (_thread, witness) => {
-      if (witness === DetachWitness.UNPOSTED) hold.abortUnposted();
-      else hold.settleGuest(witnessProven(witness));
+      if (witness === DetachWitness.UNPOSTED) hold.abortUnposted()
+      else hold.settleGuest(witnessProven(witness))
     },
-  };
+  }
 }
 
 /**
@@ -321,109 +320,109 @@ export function waitAttachment(
   memory: () => SharedArrayBuffer | undefined,
   report: (error: unknown) => void,
 ): ThreadAttachmentProvider<Int32Array> {
-  const cells = parkLaneWaitCells(lane);
-  let stopped = false;
+  const cells = parkLaneWaitCells(lane)
+  let stopped = false
   return {
     name: AttachmentName.WAIT,
     attach: () => cells,
     revoke: () => {
-      const shared = memory();
-      if (shared) void notifySupervisedWait(cells, shared, () => stopped).catch(report);
+      const shared = memory()
+      if (shared) void notifySupervisedWait(cells, shared, () => stopped).catch(report)
     },
     detach: () => {
-      stopped = true;
+      stopped = true
     },
-  };
+  }
 }
 
 export interface FilesystemAttachmentHost {
   /** Connect the lane and record it as held by a Worker. */
-  connect(): FilesystemConnection;
+  connect(): FilesystemConnection
   /** Refuse new requests on the lane; settles once claimed ones reached their commit point. */
-  revoke(): void | Promise<void>;
+  revoke(): void | Promise<void>
   /** Every Worker that held the lane stopped (`proven: false` keeps it as debt). */
-  stopped(proven: boolean): void;
+  stopped(proven: boolean): void
 }
 
 export function filesystemAttachment(
   host: FilesystemAttachmentHost,
   report: (error: unknown) => void,
 ): ThreadAttachmentProvider<FilesystemConnection> {
-  let connection: FilesystemConnection | undefined;
+  let connection: FilesystemConnection | undefined
   return {
     name: AttachmentName.FS,
     attach: () => (connection = host.connect()),
     revoke: () => host.revoke(),
     detach: (_thread, witness) => {
-      host.stopped(witnessProven(witness));
-      if (witness !== DetachWitness.UNPOSTED) return;
+      host.stopped(witnessProven(witness))
+      if (witness !== DetachWitness.UNPOSTED) return
       // No Worker received the lane: close the page's end and let the kernel release it now,
       // since no later revocation reaches a detached attachment.
-      connection?.port.close();
+      connection?.port.close()
       void Promise.resolve()
         .then(() => host.revoke())
-        .catch(report);
+        .catch(report)
     },
-  };
+  }
 }
 
 export function socketAttachment(
   lanes: SocketLaneManager,
   prepare: () => SocketLaneHold | undefined,
 ): ThreadAttachmentProvider<SocketLaneHold | undefined> {
-  let hold: SocketLaneHold | undefined;
+  let hold: SocketLaneHold | undefined
   return {
     name: AttachmentName.SOCKET,
     attach: () => (hold = prepare()),
     revoke: () => lanes.detach(hold),
     detach: (_thread, witness) => {
       if (witness !== DetachWitness.UNPOSTED) {
-        lanes.settleGuest(hold, witnessProven(witness));
-        return;
+        lanes.settleGuest(hold, witnessProven(witness))
+        return
       }
-      lanes.closeGuestPort(hold);
-      void lanes.detach(hold);
+      lanes.closeGuestPort(hold)
+      void lanes.detach(hold)
     },
-  };
+  }
 }
 
 export interface OwnerRegistration {
-  readonly key: number;
-  readonly channel: ProcessOwnerChannel;
+  readonly key: number
+  readonly channel: ProcessOwnerChannel
 }
 
 export interface OwnerAttachmentHost {
   /** Register the image's request area and doorbell key; undefined when the root has no owner. */
-  register(): OwnerRegistration | undefined;
+  register(): OwnerRegistration | undefined
   /**
    * Close the image to new claims. Returns the owner's acknowledgement: it settles once the
    * owner dropped the image's park and permit views and finished its accepted requests, or once
    * the owner can no longer reach the image. Undefined when it already cannot.
    */
-  retire(key: number): Promise<void> | undefined;
-  stopped(key: number, proven: boolean): void;
+  retire(key: number): Promise<void> | undefined
+  stopped(key: number, proven: boolean): void
 }
 
 export function ownerAttachment(
   host: OwnerAttachmentHost,
 ): ThreadAttachmentProvider<OwnerRegistration | undefined> {
-  let owner: OwnerRegistration | undefined;
+  let owner: OwnerRegistration | undefined
   return {
     name: AttachmentName.OWNER,
     attach: () => (owner = host.register()),
     // Settles only after the owner closed the image to new claims and finished accepted ones.
     revoke: () => (owner ? host.retire(owner.key) : undefined),
     detach: (_thread, witness) => {
-      if (!owner) return;
+      if (!owner) return
       if (witness !== DetachWitness.UNPOSTED) {
-        host.stopped(owner.key, witnessProven(witness));
-        return;
+        host.stopped(owner.key, witnessProven(witness))
+        return
       }
-      owner.channel.attachments.close();
-      owner.channel.kick?.close();
-      host.retire(owner.key);
+      owner.channel.attachments.close()
+      owner.channel.kick?.close()
+      host.retire(owner.key)
       // No Worker ever received the request area: its guest side is unmapped.
-      host.stopped(owner.key, true);
+      host.stopped(owner.key, true)
     },
-  };
+  }
 }

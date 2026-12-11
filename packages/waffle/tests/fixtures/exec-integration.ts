@@ -1,43 +1,43 @@
-import { BrowserProcessBroker } from "../../browser/process-broker.js";
-import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
-import { DescriptorTable } from "../../core/descriptors.js";
-import { createNullDevice } from "../../core/devices.js";
-import { encodeBytePath } from "../../vfs/bytes.js";
-import { VfsEngine } from "../../vfs/engine.js";
-import { FsContextTable } from "../../vfs/kernel/process-table.js";
-import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js";
-import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
-import { LaneSupervisor } from "../../vfs/transport/supervisor.js";
-import { ROOT_CALLER } from "../../vfs/types.js";
-import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.js";
-import { attachOwner, inProcessOwner } from "../owner-page-helpers.js";
-import type { SpawnedFilesystem, StagedSuccessor } from "../../browser/process-broker/contracts.js";
-import { SpawnHost } from "../../vfs/worker/spawn-host.js";
-import { localSpawnLanes } from "./authority-lane.js";
+import { BrowserProcessBroker } from "../../browser/process-broker.js"
+import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js"
+import { DescriptorTable } from "../../core/descriptors.js"
+import { createNullDevice } from "../../core/devices.js"
+import { encodeBytePath } from "../../vfs/bytes.js"
+import { VfsEngine } from "../../vfs/engine.js"
+import { FsContextTable } from "../../vfs/kernel/process-table.js"
+import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js"
+import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js"
+import { LaneSupervisor } from "../../vfs/transport/supervisor.js"
+import { ROOT_CALLER } from "../../vfs/types.js"
+import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.js"
+import { attachOwner, inProcessOwner } from "../owner-page-helpers.js"
+import type { SpawnedFilesystem, StagedSuccessor } from "../../browser/process-broker/contracts.js"
+import { SpawnHost } from "../../vfs/worker/spawn-host.js"
+import { localSpawnLanes } from "./authority-lane.js"
 import {
   createSpawnedVfsIdentity,
   revokeVfsIdentity,
   type VfsIdentity,
-} from "../../vfs/runtime-bridge.js";
+} from "../../vfs/runtime-bridge.js"
 import {
   SharedMemoryLedger,
   declareSharedMemoryPlatform,
   bytes,
-} from "../../memory/reservations.js";
-import { ProcessIdentityAllocator } from "../../proc/identity.js";
-import { ExecutableRegistry } from "../../proc/registry.js";
-import { ProcessTable } from "../../proc/table.js";
-import type { ExecRequest, ProcessExit } from "../../proc/types.js";
+} from "../../memory/reservations.js"
+import { ProcessIdentityAllocator } from "../../proc/identity.js"
+import { ExecutableRegistry } from "../../proc/registry.js"
+import { ProcessTable } from "../../proc/table.js"
+import type { ExecRequest, ProcessExit } from "../../proc/types.js"
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
   type WorkerProcessMessage,
-} from "../../proc/worker-client.js";
-import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
-import { groupLinkProgram } from "./group-link-program.js";
-import { execCallerGuest, execTargetGuest, execFailureGuest } from "./exec-guest.js";
-import { onAbandonedTest, swapGlobalWorker } from "../helpers/global-worker.js";
-import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
+} from "../../proc/worker-client.js"
+import { createWorkerPipeCodec } from "../../proc/worker-pipes.js"
+import { groupLinkProgram } from "./group-link-program.js"
+import { execCallerGuest, execTargetGuest, execFailureGuest } from "./exec-guest.js"
+import { onAbandonedTest, swapGlobalWorker } from "../helpers/global-worker.js"
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js"
 
 export type ExecIntegrationMode =
   | "replace"
@@ -48,11 +48,11 @@ export type ExecIntegrationMode =
   | "preopen-remap"
   | "omit-preopen"
   | "capacity-exec"
-  | "capacity-control";
+  | "capacity-control"
 interface LocalKernel {
-  readonly supervisor: LaneSupervisor;
-  readonly dispatcher: VfsKernelDispatcher;
-  readonly processTable: FsContextTable;
+  readonly supervisor: LaneSupervisor
+  readonly dispatcher: VfsKernelDispatcher
+  readonly processTable: FsContextTable
 }
 
 /**
@@ -62,8 +62,8 @@ interface LocalKernel {
  * Teardown closes the dispatcher, as the kernel Worker's exit would.
  */
 function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localProcessFilesystem>) {
-  const table = kernel.processTable;
-  const lanes = localSpawnLanes(new SpawnHost(kernel), kernel.supervisor);
+  const table = kernel.processTable
+  const lanes = localSpawnLanes(new SpawnHost(kernel), kernel.supervisor)
   return {
     openSpawnLane: lanes.openSpawnLane,
     fenceSpawnLane: lanes.fenceSpawnLane,
@@ -73,37 +73,37 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
       child: SpawnedFilesystem,
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): Promise<StagedSuccessor> {
-      const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller);
-      const mode = child.cloned ? "adopt" : "create";
+      const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller)
+      const mode = child.cloned ? "adopt" : "create"
       table.claimSpawned(
         child.contextKey,
         mode,
         child.parentContextKey,
         child.parentCaller,
-      ).pendingPort = undefined;
-      localFs.stagePark(identity.laneId, park);
+      ).pendingPort = undefined
+      localFs.stagePark(identity.laneId, park)
       return {
         identity,
         kernelFds: [],
         publish: () => table.publishProcess(child.contextKey),
         rollback: async () => {
-          revokeVfsIdentity(identity);
-          localFs.releasePark(identity.laneId);
-          await table.exitProcess(child.contextKey);
+          revokeVfsIdentity(identity)
+          localFs.releasePark(identity.laneId)
+          await table.exitProcess(child.contextKey)
         },
-      };
+      }
     },
     exitSpawned: (context: number) => table.exitProcess(context),
-  };
+  }
 }
 
 function assert(value: unknown, message: string): asserts value {
-  if (!value) throw new Error(message);
+  if (!value) throw new Error(message)
 }
-type ChildExit = { pid: number; parentPid: number; result: ProcessExit };
+type ChildExit = { pid: number; parentPid: number; result: ProcessExit }
 
 function refusedWithENOMEM(exit: ChildExit | undefined): boolean {
-  return exit?.result.kind === "start-failed" && exit.result.error === "ENOMEM";
+  return exit?.result.kind === "start-failed" && exit.result.error === "ENOMEM"
 }
 
 /**
@@ -111,42 +111,42 @@ function refusedWithENOMEM(exit: ChildExit | undefined): boolean {
  * its own schedule and can trail its parent's exit, so readers wait for the event they need.
  */
 function childExitLog() {
-  const exits: ChildExit[] = [];
-  let arrived = Promise.withResolvers<void>();
+  const exits: ChildExit[] = []
+  let arrived = Promise.withResolvers<void>()
   return {
     record(event: ChildExit) {
-      exits.push(event);
-      arrived.resolve();
-      arrived = Promise.withResolvers<void>();
+      exits.push(event)
+      arrived.resolve()
+      arrived = Promise.withResolvers<void>()
     },
     async find(match: (event: ChildExit) => boolean): Promise<ChildExit> {
       for (;;) {
-        const found = exits.find(match);
-        if (found) return found;
-        await arrived.promise;
+        const found = exits.find(match)
+        if (found) return found
+        await arrived.promise
       }
     },
-  };
+  }
 }
 
 async function bounded<T>(promise: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("exec integration deadline")), 15000);
+        timer = setTimeout(() => reject(new Error("exec integration deadline")), 15000)
       }),
-    ]);
+    ])
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }
 
 /** What one exec-integration mode exercises, derived once from its name. */
 function execModeShape(mode: ExecIntegrationMode) {
-  const capacity = mode.startsWith("capacity");
-  const preservePreopen = mode !== "omit-preopen";
+  const capacity = mode.startsWith("capacity")
+  const preservePreopen = mode !== "omit-preopen"
   return {
     capacity,
     control: mode === "capacity-control",
@@ -157,16 +157,16 @@ function execModeShape(mode: ExecIntegrationMode) {
     preservePreopen,
     openFile: !capacity && preservePreopen && mode !== "preopen-remap",
     images: mode === "twice" ? 3 : 2,
-  };
+  }
 }
 
 export async function runExecIntegration(options: {
-  workerUrl: string;
-  mode: ExecIntegrationMode;
+  workerUrl: string
+  mode: ExecIntegrationMode
 }) {
   const { capacity, control, expectedFailure, preservePreopen, openFile, images } = execModeShape(
     options.mode,
-  );
+  )
   const platform = declareSharedMemoryPlatform(
     capacity
       ? {
@@ -177,79 +177,79 @@ export async function runExecIntegration(options: {
           counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
         }
       : { kind: "unbounded" },
-  );
-  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
-  const NativeWorker = globalThis.Worker;
-  const workers: Worker[] = [];
-  const stopped = new Set<Worker>();
-  const events: string[] = [];
-  const ports: MessagePort[] = [];
-  const errors: unknown[] = [];
-  const exits = childExitLog();
-  const notices: WorkerProcessMessage[] = [];
-  let launching = "";
-  const labels = new WeakMap<Worker, string>();
+  )
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
+  const NativeWorker = globalThis.Worker
+  const workers: Worker[] = []
+  const stopped = new Set<Worker>()
+  const events: string[] = []
+  const ports: MessagePort[] = []
+  const errors: unknown[] = []
+  const exits = childExitLog()
+  const notices: WorkerProcessMessage[] = []
+  let launching = ""
+  const labels = new WeakMap<Worker, string>()
   const restoreWorker = swapGlobalWorker(
     class extends NativeWorker {
       constructor(url: string | URL, configuration?: WorkerOptions) {
-        super(url, configuration);
-        workers.push(this);
-        labels.set(this, launching);
-        events.push(`worker:${launching}`);
+        super(url, configuration)
+        workers.push(this)
+        labels.set(this, launching)
+        events.push(`worker:${launching}`)
       }
       override terminate() {
         const complete = () => {
-          stopped.add(this);
-          events.push(`stopped:${labels.get(this)}`);
-        };
-        const pending: unknown = Reflect.apply(NativeWorker.prototype.terminate, this, []);
+          stopped.add(this)
+          events.push(`stopped:${labels.get(this)}`)
+        }
+        const pending: unknown = Reflect.apply(NativeWorker.prototype.terminate, this, [])
         if (pending && typeof pending === "object" && "then" in pending)
-          return Promise.resolve(pending).then(complete);
-        complete();
+          return Promise.resolve(pending).then(complete)
+        complete()
       }
     },
-  );
+  )
   const stopLiveWorkers = () =>
     Promise.all(
       workers.filter((worker) => !stopped.has(worker)).map((worker) => worker.terminate()),
-    );
+    )
   const disarm = onAbandonedTest(async () => {
-    restoreWorker();
-    await stopLiveWorkers();
-    for (const port of ports) port.close();
-    reservations.dispose();
-  });
-  const identities = new ProcessIdentityAllocator();
-  const table = new ProcessTable(identities);
-  const registry = new ExecutableRegistry();
-  const budget = new TmpfsBudget(32 * 1024 * 1024);
-  const engine = new VfsEngine({ tmpfsBudget: budget });
+    restoreWorker()
+    await stopLiveWorkers()
+    for (const port of ports) port.close()
+    reservations.dispose()
+  })
+  const identities = new ProcessIdentityAllocator()
+  const table = new ProcessTable(identities)
+  const registry = new ExecutableRegistry()
+  const budget = new TmpfsBudget(32 * 1024 * 1024)
+  const engine = new VfsEngine({ tmpfsBudget: budget })
   await engine.mount({
     at: "/",
     driver: new TmpfsDriver({ volumeId: "exec-integration", budget, rootMode: 0o755 }),
     type: "tmpfs",
-  });
+  })
   const seedFile = await engine.openPath(
     encodeBytePath("/exec-file"),
     { access: "write", create: true, truncate: true, mode: 0o644 },
     ROOT_CALLER,
-  );
+  )
   try {
-    await seedFile.write(new TextEncoder().encode("kept"));
+    await seedFile.write(new TextEncoder().encode("kept"))
   } finally {
-    await seedFile.close();
+    await seedFile.close()
   }
-  const laneSupervisor = new LaneSupervisor();
-  const kernelProcessTable = new FsContextTable(engine);
+  const laneSupervisor = new LaneSupervisor()
+  const kernelProcessTable = new FsContextTable(engine)
   const dispatcher = new VfsKernelDispatcher(engine, laneSupervisor, {
     processTable: kernelProcessTable,
     useWaitAsyncDoorbell: true,
-  });
-  const kernel = { supervisor: laneSupervisor, dispatcher, processTable: kernelProcessTable };
+  })
+  const kernel = { supervisor: laneSupervisor, dispatcher, processTable: kernelProcessTable }
 
-  const group = capacity ? await groupLinkProgram() : undefined;
-  let pid = 0;
-  let targetAdmissionGuestBytes: number | undefined;
+  const group = capacity ? await groupLinkProgram() : undefined
+  let pid = 0
+  let targetAdmissionGuestBytes: number | undefined
   const request: ExecRequest = {
     executable: options.mode === "twice" ? "middle" : "target",
     argv: ["next", "a b"],
@@ -272,11 +272,11 @@ export async function runExecIntegration(options: {
           ]
         : [],
     ),
-  };
+  }
   registry.register("caller", {
     adapter: "fixture",
     module: () => execCallerGuest(request, control, capacity ? 1024 : 64, openFile),
-  });
+  })
   registry.register("middle", {
     adapter: "fixture",
     module: () =>
@@ -285,7 +285,7 @@ export async function runExecIntegration(options: {
         executable: "target",
         fds: request.fds.map((binding) => ({ parent: binding.child, child: binding.child })),
       }),
-  });
+  })
   registry.register("target", {
     adapter: "fixture",
     module: () =>
@@ -293,8 +293,8 @@ export async function runExecIntegration(options: {
       (options.mode === "start-section-failure" || options.mode === "runtime-trap"
         ? execFailureGuest(options.mode === "start-section-failure")
         : execTargetGuest(pid, request, preservePreopen)),
-  });
-  let output = "";
+  })
+  let output = ""
   const broker = new BrowserProcessBroker({
     reservations,
     identities,
@@ -307,18 +307,18 @@ export async function runExecIntegration(options: {
     processOwnerWorker: inProcessOwner().source,
     // Page receipt claims each child's kernel record; its lane adopts it on first connect.
     filesystem: (() => {
-      const localFs = localProcessFilesystem(kernel, ports);
-      return Object.assign(localFs, ownerSpawnKernel(kernel, localFs));
+      const localFs = localProcessFilesystem(kernel, ports)
+      return Object.assign(localFs, ownerSpawnKernel(kernel, localFs))
     })(),
     launch(context) {
-      launching = `${context.pid}:${context.generation}`;
-      events.push(`admitting:${launching}`);
+      launching = `${context.pid}:${context.generation}`
+      events.push(`admitting:${launching}`)
       if (context.request.executable === "target")
         targetAdmissionGuestBytes = reservations
           .snapshot()
           .holders.filter((holder) => holder.label === "guest-memory")
-          .reduce((sum, holder) => sum + holder.declaredBytes, 0);
-      const selectedGroup = context.request.executable === "target" ? group : undefined;
+          .reduce((sum, holder) => sum + holder.declaredBytes, 0)
+      const selectedGroup = context.request.executable === "target" ? group : undefined
       return broker.launchWorker(context, {
         worker: options.workerUrl,
         memoryGroup: selectedGroup ? "new" : undefined,
@@ -328,38 +328,38 @@ export async function runExecIntegration(options: {
           env: context.request.env,
           ...(selectedGroup ? { linkPlan: selectedGroup.linkPlan } : {}),
         },
-      });
+      })
     },
-  });
-  const descriptors = new DescriptorTable();
+  })
+  const descriptors = new DescriptorTable()
   const terminal = {
     kind: "terminal" as const,
     read: () => 0,
     write: () => 0,
     readiness: () => ({ readable: true, writable: true, hangup: false }),
-  };
-  descriptors.openAt(1, terminal, (1n << 29n) - 1n, 0n);
-  descriptors.openAt(2, { ...terminal }, (1n << 29n) - 1n, 0n);
-  descriptors.openAt(9, createNullDevice(), 0n, 0n);
-  const rootFilesystem = createTestIdentity();
-  const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 16 });
-  root.data = { filesystem: rootFilesystem };
+  }
+  descriptors.openAt(1, terminal, (1n << 29n) - 1n, 0n)
+  descriptors.openAt(2, { ...terminal }, (1n << 29n) - 1n, 0n)
+  descriptors.openAt(9, createNullDevice(), 0n, 0n)
+  const rootFilesystem = createTestIdentity()
+  const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 16 })
+  root.data = { filesystem: rootFilesystem }
   const parent = new WorkerProcessClient({
     transport: root,
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
     postMessage: (message) => notices.push(message),
-  });
+  })
   try {
     await broker.adoptRuntimeRoot(root, {
       memory: [],
       output: (_fd, data) => {
-        output += new TextDecoder().decode(data);
+        output += new TextDecoder().decode(data)
       },
-    });
-    const supervisor = await broker.ready();
-    supervisor.onChildExit((event) => exits.record(event));
-    attachOwner(broker, parent);
+    })
+    const supervisor = await broker.ready()
+    supervisor.onChildExit((event) => exits.record(event))
+    attachOwner(broker, parent)
     pid = await publishHostSpawn(parent, root.pid, {
       executable: "caller",
       argv: ["caller"],
@@ -371,47 +371,47 @@ export async function runExecIntegration(options: {
         { parent: 2, child: 2 },
         { parent: 9, child: options.mode === "preopen-remap" ? 3 : 9 },
       ],
-    });
-    for (const message of notices.splice(0)) await broker.runtimeMessage(message, root.pid);
-    await broker.admitted(pid);
-    await supervisor.start(pid);
-    const record = table.require(pid);
-    const result = await bounded(supervisor.waitForExit(root.pid, pid));
-    await bounded(record.stopping!.complete);
+    })
+    for (const message of notices.splice(0)) await broker.runtimeMessage(message, root.pid)
+    await broker.admitted(pid)
+    await supervisor.start(pid)
+    const record = table.require(pid)
+    const result = await bounded(supervisor.waitForExit(root.pid, pid))
+    await bounded(record.stopping!.complete)
     assert(
       result.kind === "exited" && result.code === (expectedFailure ? 126 : 0),
       `caller failed: ${JSON.stringify(result)}; ${errors.map(String).join("; ")}; ${output}`,
-    );
+    )
     const failed = control
       ? await bounded(
           exits.find((event) => event.parentPid === pid && event.result.kind === "start-failed"),
         )
-      : undefined;
+      : undefined
     if (control) {
       assert(
         refusedWithENOMEM(failed),
         `spawn-and-wait control did not receive ENOMEM: ${JSON.stringify(failed)}; caller ${JSON.stringify(result)}; workers ${workers.length}; events ${JSON.stringify(events)}; errors ${errors.map(String).join("; ")}`,
-      );
-      assert(workers.length === 1, "refused spawn constructed a target Worker");
+      )
+      assert(workers.length === 1, "refused spawn constructed a target Worker")
     } else {
       assert(
         record.image.generation === images && workers.length === images,
         "replacement did not keep one PID across images",
-      );
-      assert(targetAdmissionGuestBytes === 0, "old memory remained charged at target admission");
+      )
+      assert(targetAdmissionGuestBytes === 0, "old memory remained charged at target admission")
       for (let generation = 1; generation < images; generation++)
         assert(
           events.indexOf(`stopped:${pid}:${generation}`) <
             events.indexOf(`admitting:${pid}:${generation + 1}`),
           "target admission preceded old physical stop",
-        );
+        )
       if (!capacity && !expectedFailure)
-        assert(output === "exec-ok\n", `successor terminal output missing: ${output}`);
+        assert(output === "exec-ok\n", `successor terminal output missing: ${output}`)
       if (expectedFailure) {
         assert(
           errors.length === 1,
           "post-commit failure did not report exactly one host diagnostic",
-        );
+        )
         assert(
           String(errors[0])
             .toLowerCase()
@@ -419,11 +419,11 @@ export async function runExecIntegration(options: {
               options.mode === "adapter-setup-failure" ? "adapter setup refused" : "unreachable",
             ),
           `lost replacement diagnostic: ${errors.map(String).join("; ")}`,
-        );
-        assert(output === "", "replacement failure wrote to a guest descriptor");
-      } else assert(errors.length === 0, errors.map(String).join("; "));
+        )
+        assert(output === "", "replacement failure wrote to a guest descriptor")
+      } else assert(errors.length === 0, errors.map(String).join("; "))
     }
-    assert(stopped.size === workers.length, "an image Worker remained alive");
+    assert(stopped.size === workers.length, "an image Worker remained alive")
     return {
       mode: options.mode,
       pid,
@@ -435,18 +435,18 @@ export async function runExecIntegration(options: {
       controlFailure: failed?.result,
       events,
       budgetBytes: reservations.snapshot().budgetBytes,
-    };
+    }
   } finally {
     try {
-      await broker.dispose();
+      await broker.dispose()
     } finally {
-      await stopLiveWorkers();
-      descriptors.dispose();
-      await dispatcher.close();
-      for (const port of ports) port.close();
-      reservations.dispose();
-      restoreWorker();
-      disarm();
+      await stopLiveWorkers()
+      descriptors.dispose()
+      await dispatcher.close()
+      for (const port of ports) port.close()
+      reservations.dispose()
+      restoreWorker()
+      disarm()
     }
   }
 }

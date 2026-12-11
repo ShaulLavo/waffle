@@ -1,15 +1,15 @@
 export interface JqCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly stdin?: string;
-  readonly env?: Readonly<Record<string, string>>;
+  readonly name: string
+  readonly args: readonly string[]
+  readonly stdin?: string
+  readonly env?: Readonly<Record<string, string>>
 }
 
 const ghRows = JSON.stringify([
   { number: 3, state: "OPEN", title: "third" },
   { number: 1, state: "OPEN", title: "first" },
   { number: 2, state: "OPEN", title: "second" },
-]);
+])
 
 export const jqCases: readonly JqCase[] = [
   { name: "version flag", args: ["--version"] },
@@ -184,4 +184,4 @@ export const jqCases: readonly JqCase[] = [
     args: ["."],
     stdin: "{",
   },
-];
+]

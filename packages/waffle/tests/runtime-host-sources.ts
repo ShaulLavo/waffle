@@ -1,5 +1,5 @@
-import { fileURLToPath } from "node:url";
-import { runtimeHostEntries } from "./runtime-host-entries.js";
+import { fileURLToPath } from "node:url"
+import { runtimeHostEntries } from "./runtime-host-entries.js"
 
 /** The sources of `runtimeHostEntries`, keyed by served name without the leading slash. */
 export const runtimeHostSources = {
@@ -7,9 +7,9 @@ export const runtimeHostSources = {
   [runtimeHostEntries.processOwner]: fileURLToPath(
     new URL("../browser/process-owner-worker.ts", import.meta.url),
   ),
-} as const;
+} as const
 
 /** The same sources keyed by served path, for runners that route by absolute path. */
 export const runtimeHostRoutes = Object.fromEntries(
   Object.entries(runtimeHostSources).map(([name, source]) => [`/${name}`, source]),
-);
+)

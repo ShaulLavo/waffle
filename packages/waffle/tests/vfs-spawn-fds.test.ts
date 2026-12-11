@@ -1,16 +1,16 @@
-import { afterEach, expect, test } from "bun:test";
-import { encodeBytePath } from "../vfs/bytes.js";
-import type { VfsEngine } from "../vfs/engine.js";
-import { Errno } from "../vfs/errno.js";
-import type { VfsOpenFile } from "../vfs/ofd.js";
+import { afterEach, expect, test } from "bun:test"
+import { encodeBytePath } from "../vfs/bytes.js"
+import type { VfsEngine } from "../vfs/engine.js"
+import { Errno } from "../vfs/errno.js"
+import type { VfsOpenFile } from "../vfs/ofd.js"
 import {
   CanonicalOfd,
   FD_RIGHT_READ,
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
-} from "../vfs/kernel/ofd.js";
-import type { FsContextTable } from "../vfs/kernel/process-table.js";
-import { LaneKernel } from "../proc/owner/kernel-lane.js";
+} from "../vfs/kernel/ofd.js"
+import type { FsContextTable } from "../vfs/kernel/process-table.js"
+import { LaneKernel } from "../proc/owner/kernel-lane.js"
 import {
   AuthorityOpcode,
   LaneState,
@@ -20,37 +20,37 @@ import {
   VfsOpcode,
   WORD_OWNER_EPOCH,
   WORD_STATE,
-} from "../vfs/transport/lane-layout.js";
-import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
-import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
-import type { Entry, KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
+} from "../vfs/transport/lane-layout.js"
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
+import type { Entry, KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js"
 
 type Body = KernelWorkerRequest extends infer R
   ? R extends { readonly id: number }
     ? Omit<R, "id">
     : never
-  : never;
+  : never
 
-const PARENT = 10;
-const CHILD = 11;
+const PARENT = 10
+const CHILD = 11
 const CALLER: CallerContext = {
   uid: 1000,
   gid: 1000,
   groups: [27, 44],
   contextKey: PARENT,
   umask: 0o022,
-};
-const cleanup: (() => unknown)[] = [];
+}
+const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step();
-});
+  for (const step of cleanup.splice(0).reverse()) await step()
+})
 
 async function kernel() {
-  const host = new VfsKernelWorkerHost();
-  let next = 1;
+  const host = new VfsKernelWorkerHost()
+  let next = 1
   const call = async (body: Body): Promise<KernelWorkerResponse> =>
-    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response;
+    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response
   const init = await call({
     type: "init",
     config: {
@@ -59,109 +59,109 @@ async function kernel() {
         { at: "/proc", type: "procfs", createMountPoint: true },
       ],
     },
-  });
-  expect(init.ok).toBe(true);
-  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
-  const table = Reflect.get(host, "processTable") as FsContextTable;
-  const engine = Reflect.get(host, "engine") as VfsEngine;
-  table.createProcess({ context: PARENT, caller: CALLER });
+  })
+  expect(init.ok).toBe(true)
+  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }))
+  const table = Reflect.get(host, "processTable") as FsContextTable
+  const engine = Reflect.get(host, "engine") as VfsEngine
+  table.createProcess({ context: PARENT, caller: CALLER })
   const open = async (path: string, rights?: bigint): Promise<number> => {
     const file = await engine.openPath(
       encodeBytePath(path),
       { access: "readwrite", create: true, mode: 0o644 },
       ROOT_CALLER,
-    );
-    const ofd = new CanonicalOfd({ kind: "vfs", file }, { label: path });
-    return table.requireProcess(PARENT).fds.install(ofd, rights === undefined ? {} : { rights });
-  };
-  return { host, table, engine, call, open };
+    )
+    const ofd = new CanonicalOfd({ kind: "vfs", file }, { label: path })
+    return table.requireProcess(PARENT).fds.install(ofd, rights === undefined ? {} : { rights })
+  }
+  return { host, table, engine, call, open }
 }
 
 function errno(response: KernelWorkerResponse): number | undefined {
-  return response.ok ? undefined : response.errno;
+  return response.ok ? undefined : response.errno
 }
 
 function lane(laneId: number) {
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  const channel = new MessageChannel();
-  cleanup.push(() => channel.port2.close());
-  return { laneId, sab, doorbellPort: channel.port1 };
+  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES)
+  const channel = new MessageChannel()
+  cleanup.push(() => channel.port2.close())
+  return { laneId, sab, doorbellPort: channel.port1 }
 }
 
 function laneReleased(sab: SharedArrayBuffer): boolean {
-  return Atomics.load(new Int32Array(sab, 0, 64), WORD_STATE) === LaneState.OWNER_LOST;
+  return Atomics.load(new Int32Array(sab, 0, 64), WORD_STATE) === LaneState.OWNER_LOST
 }
 
 async function procNames(call: (body: Body) => Promise<KernelWorkerResponse>): Promise<string[]> {
-  const listed = await call({ type: "lookup", path: "/proc" });
-  if (!listed.ok) throw new Error(listed.message);
-  const directory = listed.result as Entry | undefined;
-  if (directory?.kind !== "dir") throw new Error("Expected /proc directory");
-  return Array.from(directory.children.keys());
+  const listed = await call({ type: "lookup", path: "/proc" })
+  if (!listed.ok) throw new Error(listed.message)
+  const directory = listed.result as Entry | undefined
+  if (directory?.kind !== "dir") throw new Error("Expected /proc directory")
+  return Array.from(directory.children.keys())
 }
 
 test("spawnFds clones listed fds in order into a staged record pending under the sender's port", async () => {
-  const k = await kernel();
-  const first = await k.open("/a");
-  const second = await k.open("/b");
+  const k = await kernel()
+  const first = await k.open("/a")
+  const second = await k.open("/b")
   const response = await k.call({
     type: "spawnFds",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [second, first],
-  });
-  expect(response).toMatchObject({ ok: true, result: [0, 1] });
-  const parent = k.table.requireProcess(PARENT);
-  const child = k.table.requireProcess(CHILD);
-  expect(child.fds.require(0).ofd).toBe(parent.fds.require(second).ofd);
-  expect(child.fds.require(1).ofd).toBe(parent.fds.require(first).ofd);
-  expect(parent.fds.require(first).ofd.refCount).toBe(2);
-  expect(child.staged).toBe(true);
-  expect(child.pendingPort).toBe(0);
+  })
+  expect(response).toMatchObject({ ok: true, result: [0, 1] })
+  const parent = k.table.requireProcess(PARENT)
+  const child = k.table.requireProcess(CHILD)
+  expect(child.fds.require(0).ofd).toBe(parent.fds.require(second).ofd)
+  expect(child.fds.require(1).ofd).toBe(parent.fds.require(first).ofd)
+  expect(parent.fds.require(first).ofd.refCount).toBe(2)
+  expect(child.staged).toBe(true)
+  expect(child.pendingPort).toBe(0)
   // A page-port clone is an exec successor: it keeps its source's task, here none.
-  expect(child.taskPid).toBe(parent.taskPid);
-  expect(child.parentTaskPid).toBe(parent.parentTaskPid);
-  expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD });
-  expect(child.caller.groups).not.toBe(parent.caller.groups);
-});
+  expect(child.taskPid).toBe(parent.taskPid)
+  expect(child.parentTaskPid).toBe(parent.parentTaskPid)
+  expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD })
+  expect(child.caller.groups).not.toBe(parent.caller.groups)
+})
 
 test("spawnFds copies the kernel entry's rights and ignores any rights the request names", async () => {
-  const k = await kernel();
-  const fd = await k.open("/narrow", FD_RIGHT_READ | FD_RIGHT_STAT);
+  const k = await kernel()
+  const fd = await k.open("/narrow", FD_RIGHT_READ | FD_RIGHT_STAT)
   const widened = {
     type: "spawnFds",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [fd],
     rights: [-1n],
-  };
-  expect((await k.call(widened as Body)).ok).toBe(true);
-  expect(k.table.requireProcess(CHILD).fds.require(0).rights).toBe(FD_RIGHT_READ | FD_RIGHT_STAT);
-});
+  }
+  expect((await k.call(widened as Body)).ok).toBe(true)
+  expect(k.table.requireProcess(CHILD).fds.require(0).rights).toBe(FD_RIGHT_READ | FD_RIGHT_STAT)
+})
 
 test("a refused spawnFds retains nothing and leaves no record, not even a tombstone", async () => {
-  const k = await kernel();
-  const fd = await k.open("/kept");
-  const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd;
-  const pipeEndOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 1, direction: "write" });
-  const pipeEndFd = k.table.requireProcess(PARENT).fds.install(pipeEndOfd);
-  const tooMany = Array.from({ length: MAX_OPEN_FDS_PER_PROCESS + 1 }, () => fd);
+  const k = await kernel()
+  const fd = await k.open("/kept")
+  const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd
+  const pipeEndOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 1, direction: "write" })
+  const pipeEndFd = k.table.requireProcess(PARENT).fds.install(pipeEndOfd)
+  const tooMany = Array.from({ length: MAX_OPEN_FDS_PER_PROCESS + 1 }, () => fd)
   const refusals: [readonly number[], number][] = [
     [[fd, 99], Errno.EBADF],
     [[fd, pipeEndFd], Errno.EBADF],
     [tooMany, Errno.EMFILE],
-  ];
+  ]
   for (const [fds, expected] of refusals) {
     const response = await k.call({
       type: "spawnFds",
       sourceContext: PARENT,
       childContext: CHILD,
       fds,
-    });
-    expect(errno(response)).toBe(expected);
-    expect(ofd.refCount).toBe(1);
-    expect(pipeEndOfd.refCount).toBe(1);
-    expect(k.table.getProcess(CHILD)).toBeUndefined();
+    })
+    expect(errno(response)).toBe(expected)
+    expect(ofd.refCount).toBe(1)
+    expect(pipeEndOfd.refCount).toBe(1)
+    expect(k.table.getProcess(CHILD)).toBeUndefined()
   }
   // No tombstone: a create-mode attach for the same pid still succeeds.
   const attach = await k.call({
@@ -171,53 +171,53 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
     mode: "create",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(attach.ok).toBe(true);
-});
+  })
+  expect(attach.ok).toBe(true)
+})
 
 test("spawnFds refuses a pid in use and a parent that already exited", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  k.table.createProcess({ context: CHILD });
+  const k = await kernel()
+  const fd = await k.open("/f")
+  k.table.createProcess({ context: CHILD })
   expect(
     errno(
       await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] }),
     ),
-  ).toBe(Errno.EEXIST);
-  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
-  await k.call({ type: "exitProcess", context: PARENT });
+  ).toBe(Errno.EEXIST)
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
+  await k.call({ type: "exitProcess", context: PARENT })
   expect(
     errno(await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] })),
-  ).toBe(Errno.ESRCH);
-  expect(k.table.getProcess(12)).toBeUndefined();
-});
+  ).toBe(Errno.ESRCH)
+  expect(k.table.getProcess(12)).toBeUndefined()
+})
 
 test("a committed clone outlives its source's exit and shares its offset", async () => {
-  const k = await kernel();
-  const fd = await k.open("/kept");
+  const k = await kernel()
+  const fd = await k.open("/kept")
   expect(
     (await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })).ok,
-  ).toBe(true);
-  const source = k.table.requireProcess(PARENT).fds.require(fd).ofd;
-  if (source.resource.kind !== "vfs") throw new Error("expected a file");
-  await source.resource.file.write(new TextEncoder().encode("still here"));
-  const ofd = k.table.requireProcess(CHILD).fds.require(0).ofd;
-  await k.call({ type: "exitProcess", context: PARENT });
-  expect(ofd.isClosed).toBe(false);
-  expect(ofd.refCount).toBe(1);
-  if (ofd.resource.kind !== "vfs") throw new Error("expected a file");
-  expect(await ofd.resource.file.seek(0n, "current")).toBe(10n);
-  const bytes = new Uint8Array(10);
-  await ofd.resource.file.read(bytes, { offset: 0n });
-  expect(new TextDecoder().decode(bytes)).toBe("still here");
-});
+  ).toBe(true)
+  const source = k.table.requireProcess(PARENT).fds.require(fd).ofd
+  if (source.resource.kind !== "vfs") throw new Error("expected a file")
+  await source.resource.file.write(new TextEncoder().encode("still here"))
+  const ofd = k.table.requireProcess(CHILD).fds.require(0).ofd
+  await k.call({ type: "exitProcess", context: PARENT })
+  expect(ofd.isClosed).toBe(false)
+  expect(ofd.refCount).toBe(1)
+  if (ofd.resource.kind !== "vfs") throw new Error("expected a file")
+  expect(await ofd.resource.file.seek(0n, "current")).toBe(10n)
+  const bytes = new Uint8Array(10)
+  await ofd.resource.file.read(bytes, { offset: 0n })
+  expect(new TextDecoder().decode(bytes)).toBe("still here")
+})
 
 test("adopt attaches a lane to a pending record, keeps its caller and exit releases the lane", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
-  const stranger: CallerContext = { uid: 1, gid: 1, groups: [], contextKey: PARENT, umask: 0 };
-  const attached = lane(41);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
+  const stranger: CallerContext = { uid: 1, gid: 1, groups: [], contextKey: PARENT, umask: 0 }
+  const attached = lane(41)
   const attach = await k.call({
     type: "attachSpawnedLane",
     ...attached,
@@ -225,21 +225,21 @@ test("adopt attaches a lane to a pending record, keeps its caller and exit relea
     mode: "adopt",
     sourceContext: PARENT,
     parentCaller: stranger,
-  });
-  expect(attach.ok).toBe(true);
-  const child = k.table.requireProcess(CHILD);
-  expect(child.pendingPort).toBeUndefined();
-  expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD });
-  expect(laneReleased(attached.sab)).toBe(false);
+  })
+  expect(attach.ok).toBe(true)
+  const child = k.table.requireProcess(CHILD)
+  expect(child.pendingPort).toBeUndefined()
+  expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD })
+  expect(laneReleased(attached.sab)).toBe(false)
   // The rollback of a staged exec is this exit: it releases the lane registration too.
-  await k.call({ type: "exitProcess", context: CHILD });
-  expect(laneReleased(attached.sab)).toBe(true);
-});
+  await k.call({ type: "exitProcess", context: CHILD })
+  expect(laneReleased(attached.sab)).toBe(true)
+})
 
 test("adopt refuses a missing or exited record and releases the lane registration", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const missing = lane(42);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const missing = lane(42)
   const refused = await k.call({
     type: "attachSpawnedLane",
     ...missing,
@@ -247,12 +247,12 @@ test("adopt refuses a missing or exited record and releases the lane registratio
     mode: "adopt",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(errno(refused)).toBe(Errno.ESRCH);
-  expect(laneReleased(missing.sab)).toBe(true);
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
-  await k.call({ type: "exitProcess", context: CHILD });
-  const exited = lane(43);
+  })
+  expect(errno(refused)).toBe(Errno.ESRCH)
+  expect(laneReleased(missing.sab)).toBe(true)
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
+  await k.call({ type: "exitProcess", context: CHILD })
+  const exited = lane(43)
   const late = await k.call({
     type: "attachSpawnedLane",
     ...exited,
@@ -260,14 +260,14 @@ test("adopt refuses a missing or exited record and releases the lane registratio
     mode: "adopt",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(errno(late)).toBe(Errno.ESRCH);
-  expect(laneReleased(exited.sab)).toBe(true);
-});
+  })
+  expect(errno(late)).toBe(Errno.ESRCH)
+  expect(laneReleased(exited.sab)).toBe(true)
+})
 
 test("create keeps the parent's exact caller after the parent exits and refuses a tombstone", async () => {
-  const k = await kernel();
-  await k.call({ type: "exitProcess", context: PARENT });
+  const k = await kernel()
+  await k.call({ type: "exitProcess", context: PARENT })
   const first = await k.call({
     type: "attachSpawnedLane",
     ...lane(44),
@@ -275,20 +275,20 @@ test("create keeps the parent's exact caller after the parent exits and refuses 
     mode: "create",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(first.ok).toBe(true);
-  const child = k.table.requireProcess(CHILD);
+  })
+  expect(first.ok).toBe(true)
+  const child = k.table.requireProcess(CHILD)
   expect(child.caller).toEqual({
     uid: 1000,
     gid: 1000,
     groups: [27, 44],
     contextKey: CHILD,
     umask: 0o022,
-  });
-  expect(child.staged).toBe(true);
-  expect(child.pendingPort).toBeUndefined();
-  await k.call({ type: "exitProcess", context: CHILD });
-  const late = lane(45);
+  })
+  expect(child.staged).toBe(true)
+  expect(child.pendingPort).toBeUndefined()
+  await k.call({ type: "exitProcess", context: CHILD })
+  const late = lane(45)
   const revived = await k.call({
     type: "attachSpawnedLane",
     ...late,
@@ -296,17 +296,17 @@ test("create keeps the parent's exact caller after the parent exits and refuses 
     mode: "create",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(errno(revived)).toBe(Errno.EEXIST);
-  expect(laneReleased(late.sab)).toBe(true);
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-});
+  })
+  expect(errno(revived)).toBe(Errno.EEXIST)
+  expect(laneReleased(late.sab)).toBe(true)
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+})
 
 test("a pid retired before any record existed refuses a late create attach and a clone", async () => {
-  const k = await kernel();
+  const k = await kernel()
   // The successor's cleanup reaches the kernel before its create-mode attach does.
-  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true);
-  const late = lane(46);
+  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true)
+  const late = lane(46)
   const attached = await k.call({
     type: "attachSpawnedLane",
     ...late,
@@ -314,35 +314,35 @@ test("a pid retired before any record existed refuses a late create attach and a
     mode: "create",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(errno(attached)).toBe(Errno.EEXIST);
-  expect(laneReleased(late.sab)).toBe(true);
-  const fd = await k.open("/retired");
+  })
+  expect(errno(attached)).toBe(Errno.EEXIST)
+  expect(laneReleased(late.sab)).toBe(true)
+  const fd = await k.open("/retired")
   const cloned = await k.call({
     type: "spawnFds",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [fd],
-  });
-  expect(errno(cloned)).toBe(Errno.EEXIST);
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
-  expect(Reflect.get(k.host, "supervisor").lanes.size).toBe(0);
-});
+  })
+  expect(errno(cloned)).toBe(Errno.EEXIST)
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
+  expect(Reflect.get(k.host, "supervisor").lanes.size).toBe(0)
+})
 
 test("procfs hides a staged record from listing, lookup and exe until it is published", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const pid = String(CHILD);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const pid = String(CHILD)
   const hidden = async () => {
-    expect(await procNames(k.call)).not.toContain(pid);
-    expect(errno(await k.call({ type: "stat", path: `/proc/${pid}` }))).toBe(Errno.ENOENT);
-    expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT);
-  };
+    expect(await procNames(k.call)).not.toContain(pid)
+    expect(errno(await k.call({ type: "stat", path: `/proc/${pid}` }))).toBe(Errno.ENOENT)
+    expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT)
+  }
   // `/proc` names a context by its task; the clone runs for task `CHILD`.
-  const task = { taskPid: CHILD, parentTaskPid: PARENT };
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, task, fds: [fd] });
-  await hidden();
+  const task = { taskPid: CHILD, parentTaskPid: PARENT }
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, task, fds: [fd] })
+  await hidden()
   await k.call({
     type: "attachSpawnedLane",
     ...lane(46),
@@ -350,34 +350,34 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
     mode: "adopt",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  await hidden();
-  expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true);
-  expect(await procNames(k.call)).toContain(pid);
-  expect((await k.call({ type: "stat", path: `/proc/${pid}` })).ok).toBe(true);
-  expect(await k.call({ type: "readlink", path: `/proc/${pid}/exe` })).toMatchObject({ ok: true });
-});
+  })
+  await hidden()
+  expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true)
+  expect(await procNames(k.call)).toContain(pid)
+  expect((await k.call({ type: "stat", path: `/proc/${pid}` })).ok).toBe(true)
+  expect(await k.call({ type: "readlink", path: `/proc/${pid}/exe` })).toMatchObject({ ok: true })
+})
 
 test("a stale publish after exit does not revive the record", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
-  await k.call({ type: "exitProcess", context: CHILD });
-  expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true);
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(await procNames(k.call)).not.toContain(String(CHILD));
-});
+  const k = await kernel()
+  const fd = await k.open("/f")
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
+  await k.call({ type: "exitProcess", context: CHILD })
+  expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true)
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(await procNames(k.call)).not.toContain(String(CHILD))
+})
 
-let nextAuthorityLane = 900;
+let nextAuthorityLane = 900
 
 /** The process owner's authority lane on this kernel, driven by the owner's own client. */
 async function authorityLane(k: Awaited<ReturnType<typeof kernel>>) {
-  const laneId = nextAuthorityLane++;
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
-  const attached = await k.call({ type: "attachAuthorityLane", laneId, sab });
-  if (!attached.ok) throw new Error(attached.message);
-  return { tag: laneId, sab, owner: new LaneKernel(sab, 1) };
+  const laneId = nextAuthorityLane++
+  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES)
+  Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1)
+  const attached = await k.call({ type: "attachAuthorityLane", laneId, sab })
+  if (!attached.ok) throw new Error(attached.message)
+  return { tag: laneId, sab, owner: new LaneKernel(sab, 1) }
 }
 
 /** One raw request on `client`'s lane, framed as the owner frames its requests. */
@@ -385,14 +385,14 @@ async function rawRequest(client: LaneKernel, opcode: number, fds: number[] = []
   const call = Reflect.get(client, "call") as (
     opcode: number,
     options: {
-      readonly flags: number;
-      readonly arg0: bigint;
-      readonly arg1: bigint;
-      readonly arg2: bigint;
-      readonly fds?: readonly number[];
-      readonly readReply: "none" | "ints" | "bytes";
+      readonly flags: number
+      readonly arg0: bigint
+      readonly arg1: bigint
+      readonly arg2: bigint
+      readonly fds?: readonly number[]
+      readonly readReply: "none" | "ints" | "bytes"
     },
-  ) => Promise<{ kind: string; errno?: number }>;
+  ) => Promise<{ kind: string; errno?: number }>
   return call.call(client, opcode, {
     flags: 0,
     arg0: BigInt(PARENT),
@@ -400,206 +400,206 @@ async function rawRequest(client: LaneKernel, opcode: number, fds: number[] = []
     arg2: 0n,
     fds,
     readReply: "none",
-  });
+  })
 }
 
 test("an authority lane tags its pending records and its fence reaps only them", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const lane = await authorityLane(k);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const lane = await authorityLane(k)
   expect(
     await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).toEqual([fd]);
-  expect(k.table.requireProcess(CHILD).pendingPort).toBe(lane.tag);
+  ).toEqual([fd])
+  expect(k.table.requireProcess(CHILD).pendingPort).toBe(lane.tag)
   // The page's own pending record is not the lane's to reap.
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] });
-  const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd;
-  expect(ofd.refCount).toBe(3);
-  expect((await k.call({ type: "fenceSpawnLane", laneId: lane.tag })).ok).toBe(true);
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.getProcess(12)).toBeDefined();
-  expect(ofd.refCount).toBe(2);
-});
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] })
+  const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd
+  expect(ofd.refCount).toBe(3)
+  expect((await k.call({ type: "fenceSpawnLane", laneId: lane.tag })).ok).toBe(true)
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.getProcess(12)).toBeDefined()
+  expect(ofd.refCount).toBe(2)
+})
 
 test("an authority lane may only spawn and exit, and serves nothing after its fence", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const lane = await authorityLane(k);
-  expect(await rawRequest(lane.owner, VfsOpcode.STAT_AT)).toMatchObject({ errno: Errno.EBADF });
-  await k.call({ type: "fenceSpawnLane", laneId: lane.tag });
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const lane = await authorityLane(k)
+  expect(await rawRequest(lane.owner, VfsOpcode.STAT_AT)).toMatchObject({ errno: Errno.EBADF })
+  await k.call({ type: "fenceSpawnLane", laneId: lane.tag })
   // The fence released the lane: the owner sees the loss before it publishes.
   await expect(
     lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
   ).rejects.toMatchObject({
     errno: 29,
     published: false,
-  });
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
-});
+  })
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
+})
 
 test("a guest lane is refused both authority requests and changes nothing", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const guest = lane(60);
-  Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1);
-  const attached = await k.call({ type: "attachLane", ...guest, context: PARENT, caller: CALLER });
-  expect(attached.ok).toBe(true);
-  const client = new LaneKernel(guest.sab, 1);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const guest = lane(60)
+  Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1)
+  const attached = await k.call({ type: "attachLane", ...guest, context: PARENT, caller: CALLER })
+  expect(attached.ok).toBe(true)
+  const client = new LaneKernel(guest.sab, 1)
   expect(await rawRequest(client, AuthorityOpcode.SPAWN_FDS, [fd])).toMatchObject({
     errno: Errno.EBADF,
-  });
+  })
   expect(await rawRequest(client, AuthorityOpcode.EXIT_PROCESS)).toMatchObject({
     errno: Errno.EBADF,
-  });
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.requireProcess(PARENT).alive).toBe(true);
-});
+  })
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.requireProcess(PARENT).alive).toBe(true)
+})
 
 test("an authority lane refuses more than 1,024 descriptions before it changes anything", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const lane = await authorityLane(k);
-  const fds = Array.from({ length: MAX_SPAWN_FDS + 1 }, () => fd);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const lane = await authorityLane(k)
+  const fds = Array.from({ length: MAX_SPAWN_FDS + 1 }, () => fd)
   expect(await rawRequest(lane.owner, AuthorityOpcode.SPAWN_FDS, fds)).toMatchObject({
     errno: Errno.E2BIG,
-  });
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
+  })
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
   // The lane still serves a clone within the bound.
   expect(
     await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).toEqual([fd]);
-});
+  ).toEqual([fd])
+})
 
 test("a spawnFds in flight when the fence arrives lands wholly and is reaped by it", async () => {
-  const k = await kernel();
-  const fd = await k.open("/f");
-  const lane = await authorityLane(k);
+  const k = await kernel()
+  const fd = await k.open("/f")
+  const lane = await authorityLane(k)
   const clone = lane.owner
     .spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 })
-    .catch((error: unknown) => error);
+    .catch((error: unknown) => error)
   // The fence waits for the dispatcher's request on the lane, whichever side wins.
-  const fence = k.call({ type: "fenceSpawnLane", laneId: lane.tag });
-  expect((await fence).ok).toBe(true);
-  await clone;
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
-});
+  const fence = k.call({ type: "fenceSpawnLane", laneId: lane.tag })
+  expect((await fence).ok).toBe(true)
+  await clone
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
+})
 
 test("the fence acknowledges only after the lane's in-flight descriptor release finishes", async () => {
-  const k = await kernel();
-  const parked = await parkedClose(k);
+  const k = await kernel()
+  const parked = await parkedClose(k)
   // The exit is already releasing on the lane when the fence arrives. The fence then loses the
   // lane, so this owner's exit waits for a kernel stop the test never sends.
-  void parked.lane.owner.exitProcess(CHILD);
-  await parked.entered;
-  let acknowledged = false;
+  void parked.lane.owner.exitProcess(CHILD)
+  await parked.entered
+  let acknowledged = false
   const fence = k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag }).then((response) => {
-    acknowledged = true;
-    return response;
-  });
+    acknowledged = true
+    return response
+  })
   // A later request is answered while the fence still waits for the release.
-  await procNames(k.call);
-  expect(acknowledged).toBe(false);
-  parked.release();
-  expect((await fence).ok).toBe(true);
-  expect(parked.closed()).toBe(true);
-});
+  await procNames(k.call)
+  expect(acknowledged).toBe(false)
+  parked.release()
+  expect((await fence).ok).toBe(true)
+  expect(parked.closed()).toBe(true)
+})
 
 /** A pending child that solely holds an OFD whose last close parks until `release`. */
 async function parkedClose(k: Awaited<ReturnType<typeof kernel>>) {
-  const entered = Promise.withResolvers<void>();
-  const closing = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>()
+  const closing = Promise.withResolvers<void>()
   // Released in teardown too, so a failed assertion cannot strand the parked close.
-  cleanup.push(() => closing.resolve());
-  let closed = false;
+  cleanup.push(() => closing.resolve())
+  let closed = false
   const slow = {
     mountId: "slow",
     inode: 1n,
     close: async () => {
-      entered.resolve();
-      await closing.promise;
-      closed = true;
+      entered.resolve()
+      await closing.promise
+      closed = true
     },
-  } as unknown as VfsOpenFile;
-  const parent = k.table.requireProcess(PARENT);
-  const fd = parent.fds.install(new CanonicalOfd({ kind: "vfs", file: slow }));
-  const lane = await authorityLane(k);
-  await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 });
-  await parent.fds.close(fd);
-  return { lane, entered: entered.promise, release: closing.resolve, closed: () => closed };
+  } as unknown as VfsOpenFile
+  const parent = k.table.requireProcess(PARENT)
+  const fd = parent.fds.install(new CanonicalOfd({ kind: "vfs", file: slow }))
+  const lane = await authorityLane(k)
+  await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 })
+  await parent.fds.close(fd)
+  return { lane, entered: entered.promise, release: closing.resolve, closed: () => closed }
 }
 
 for (const first of ["fence", "page exit"] as const)
   test(`a fence after a ${first} that is still closing joins that release`, async () => {
-    const k = await kernel();
-    const parked = await parkedClose(k);
+    const k = await kernel()
+    const parked = await parkedClose(k)
     const started =
       first === "fence"
         ? k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag })
-        : k.call({ type: "exitProcess", context: CHILD });
-    await parked.entered;
+        : k.call({ type: "exitProcess", context: CHILD })
+    await parked.entered
     // The child is already dead; only its last close is still running.
-    expect(k.table.getProcess(CHILD)).toBeUndefined();
-    let acknowledged = false;
+    expect(k.table.getProcess(CHILD)).toBeUndefined()
+    let acknowledged = false
     const fence = k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag }).then((reply) => {
-      acknowledged = true;
-      return reply;
-    });
+      acknowledged = true
+      return reply
+    })
     // A later request is answered while the fence still waits for the release.
-    await procNames(k.call);
-    expect(acknowledged).toBe(false);
-    parked.release();
-    expect((await fence).ok).toBe(true);
-    expect(parked.closed()).toBe(true);
-    expect((await started).ok).toBe(true);
-  });
+    await procNames(k.call)
+    expect(acknowledged).toBe(false)
+    parked.release()
+    expect((await fence).ok).toBe(true)
+    expect(parked.closed()).toBe(true)
+    expect((await started).ok).toBe(true)
+  })
 
 test("an exit for a reused pid settles alone while a fence still joins the old record's close", async () => {
-  const k = await kernel();
-  const parked = await parkedClose(k);
-  const started = k.call({ type: "exitProcess", context: CHILD });
-  await parked.entered;
+  const k = await kernel()
+  const parked = await parkedClose(k)
+  const started = k.call({ type: "exitProcess", context: CHILD })
+  await parked.entered
   // The pid is free once the old record exited; explicit kernel reuse takes it.
   const reused = k.table.createProcess({
     context: CHILD,
     caller: { ...CALLER, contextKey: CHILD },
-  });
-  let acknowledged = false;
+  })
+  let acknowledged = false
   const fence = k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag }).then((reply) => {
-    acknowledged = true;
-    return reply;
-  });
+    acknowledged = true
+    return reply
+  })
   // The new record's exit is its own: it settles while the old close is still parked.
-  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true);
-  expect(reused.alive).toBe(false);
-  expect(parked.closed()).toBe(false);
+  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true)
+  expect(reused.alive).toBe(false)
+  expect(parked.closed()).toBe(false)
   // Later requests are answered while the fence still waits for the old record's release.
-  expect(await procNames(k.call)).not.toContain(String(CHILD));
-  expect(acknowledged).toBe(false);
-  parked.release();
-  expect((await fence).ok).toBe(true);
-  expect(parked.closed()).toBe(true);
-  expect((await started).ok).toBe(true);
-});
+  expect(await procNames(k.call)).not.toContain(String(CHILD))
+  expect(acknowledged).toBe(false)
+  parked.release()
+  expect((await fence).ok).toBe(true)
+  expect(parked.closed()).toBe(true)
+  expect((await started).ok).toBe(true)
+})
 
 test("a late clone into a successor whose record already exited is refused", async () => {
-  const k = await kernel();
-  const fd = await k.open("/late");
+  const k = await kernel()
+  const fd = await k.open("/late")
   const clone = {
     type: "spawnFds",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [fd],
-  } as const;
-  expect((await k.call(clone)).ok).toBe(true);
-  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true);
+  } as const
+  expect((await k.call(clone)).ok).toBe(true)
+  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true)
   // The same request delivered again must not stage a live record an adopt could claim.
-  expect(errno(await k.call(clone))).toBe(Errno.EEXIST);
-  expect(k.table.getProcess(CHILD)).toBeUndefined();
-  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
-  const adopt = lane(47);
+  expect(errno(await k.call(clone))).toBe(Errno.EEXIST)
+  expect(k.table.getProcess(CHILD)).toBeUndefined()
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
+  const adopt = lane(47)
   const adopted = await k.call({
     type: "attachSpawnedLane",
     ...adopt,
@@ -607,95 +607,95 @@ test("a late clone into a successor whose record already exited is refused", asy
     mode: "adopt",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  });
-  expect(errno(adopted)).toBe(Errno.ESRCH);
+  })
+  expect(errno(adopted)).toBe(Errno.ESRCH)
   // Explicit kernel reuse of the pid still works.
   expect(
     k.table.createProcess({ context: CHILD, caller: { ...CALLER, contextKey: CHILD } }).alive,
-  ).toBe(true);
-});
+  ).toBe(true)
+})
 
 test("a refused duplicate attach leaves the accepted lane and child untouched", async () => {
-  const k = await kernel();
+  const k = await kernel()
   const create = {
     context: CHILD,
     mode: "create",
     sourceContext: PARENT,
     parentCaller: CALLER,
-  } as const;
-  const first = lane(50);
-  expect((await k.call({ type: "attachSpawnedLane", ...first, ...create })).ok).toBe(true);
+  } as const
+  const first = lane(50)
+  expect((await k.call({ type: "attachSpawnedLane", ...first, ...create })).ok).toBe(true)
   // The same lane id with a fresh doorbell, then a fresh lane id, for the same pid.
-  const sameLane = { ...lane(50), sab: new SharedArrayBuffer(LANE_TOTAL_BYTES) };
-  const duplicate = await k.call({ type: "attachSpawnedLane", ...sameLane, ...create });
-  expect(errno(duplicate)).toBe(Errno.EEXIST);
-  const otherLane = lane(51);
-  const second = await k.call({ type: "attachSpawnedLane", ...otherLane, ...create });
-  expect(errno(second)).toBe(Errno.EEXIST);
-  expect(laneReleased(otherLane.sab)).toBe(true);
-  expect(laneReleased(first.sab)).toBe(false);
-  expect(k.table.getProcess(CHILD)).toBeDefined();
-  const lanes = Reflect.get(Reflect.get(k.host, "supervisor"), "lanes") as Map<number, unknown>;
-  expect(Array.from(lanes.keys())).toEqual([50]);
+  const sameLane = { ...lane(50), sab: new SharedArrayBuffer(LANE_TOTAL_BYTES) }
+  const duplicate = await k.call({ type: "attachSpawnedLane", ...sameLane, ...create })
+  expect(errno(duplicate)).toBe(Errno.EEXIST)
+  const otherLane = lane(51)
+  const second = await k.call({ type: "attachSpawnedLane", ...otherLane, ...create })
+  expect(errno(second)).toBe(Errno.EEXIST)
+  expect(laneReleased(otherLane.sab)).toBe(true)
+  expect(laneReleased(first.sab)).toBe(false)
+  expect(k.table.getProcess(CHILD)).toBeDefined()
+  const lanes = Reflect.get(Reflect.get(k.host, "supervisor"), "lanes") as Map<number, unknown>
+  expect(Array.from(lanes.keys())).toEqual([50])
   // The accepted lane is still the child's: its exit releases it.
-  await k.call({ type: "exitProcess", context: CHILD });
-  expect(laneReleased(first.sab)).toBe(true);
-});
+  await k.call({ type: "exitProcess", context: CHILD })
+  expect(laneReleased(first.sab)).toBe(true)
+})
 
 test("authority opcodes are numerically disjoint from guest VFS opcodes", async () => {
-  const guestValues = new Set<number>(Object.values(VfsOpcode));
+  const guestValues = new Set<number>(Object.values(VfsOpcode))
   for (const [name, value] of Object.entries(AuthorityOpcode)) {
     expect(
       guestValues.has(value),
       `AuthorityOpcode.${name} (${value}) collides with VfsOpcode`,
-    ).toBe(false);
+    ).toBe(false)
   }
-  const k = await kernel();
-  const guest = lane(61);
-  Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1);
+  const k = await kernel()
+  const guest = lane(61)
+  Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1)
   expect((await k.call({ type: "attachLane", ...guest, context: PARENT, caller: CALLER })).ok).toBe(
     true,
-  );
-  const client = new LaneKernel(guest.sab, 1);
+  )
+  const client = new LaneKernel(guest.sab, 1)
   // Guest UMASK (70) must reach the guest path handler instead of an authority refusal.
-  expect(await rawRequest(client, VfsOpcode.UMASK)).toMatchObject({ errno: 0 });
+  expect(await rawRequest(client, VfsOpcode.UMASK)).toMatchObject({ errno: 0 })
   expect(await rawRequest(client, AuthorityOpcode.SPAWN_FDS)).toMatchObject({
     errno: Errno.EBADF,
-  });
+  })
   expect(await rawRequest(client, AuthorityOpcode.EXIT_PROCESS)).toMatchObject({
     errno: Errno.EBADF,
-  });
-});
+  })
+})
 
 test("an authority lane admits and clones fds even when all guest lane slots are full", async () => {
-  const k = await kernel();
-  const fd = await k.open("/full-table");
-  const guestIds: number[] = [];
+  const k = await kernel()
+  const fd = await k.open("/full-table")
+  const guestIds: number[] = []
   for (let i = 0; i < MAX_ADMITTED_LANES; i++) {
-    const id = 500 + i;
-    const g = lane(id);
-    Atomics.store(new Int32Array(g.sab), WORD_OWNER_EPOCH, 1);
+    const id = 500 + i
+    const g = lane(id)
+    Atomics.store(new Int32Array(g.sab), WORD_OWNER_EPOCH, 1)
     expect((await k.call({ type: "attachLane", ...g, context: PARENT, caller: CALLER })).ok).toBe(
       true,
-    );
-    guestIds.push(id);
+    )
+    guestIds.push(id)
   }
   // One more guest lane hits the guest cap.
-  const overflow = lane(600);
+  const overflow = lane(600)
   expect(
     errno(await k.call({ type: "attachLane", ...overflow, context: PARENT, caller: CALLER })),
-  ).toBe(Errno.ENOMEM);
+  ).toBe(Errno.ENOMEM)
   // Authority admission does not compete with guest slots and clones fds both while full and after freeing.
-  const auth = await authorityLane(k);
+  const auth = await authorityLane(k)
   expect(
     await auth.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).toEqual([fd]);
-  await auth.owner.exitProcess(CHILD);
+  ).toEqual([fd])
+  await auth.owner.exitProcess(CHILD)
   for (const id of guestIds) {
-    expect((await k.call({ type: "detachLane", laneId: id })).ok).toBe(true);
+    expect((await k.call({ type: "detachLane", laneId: id })).ok).toBe(true)
   }
   expect(
     await auth.owner.spawnFds(PARENT, CHILD + 1, [fd], { taskPid: CHILD + 1, parentTaskPid: 0 }),
-  ).toEqual([fd]);
-  await auth.owner.exitProcess(CHILD + 1);
-});
+  ).toEqual([fd])
+  await auth.owner.exitProcess(CHILD + 1)
+})

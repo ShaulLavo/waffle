@@ -1,5 +1,5 @@
-import { mock } from "bun:test";
-import { resolve } from "node:path";
+import { mock } from "bun:test"
+import { resolve } from "node:path"
 
 const browser = {
   browserType: () => ({ name: () => "chromium" }),
@@ -11,26 +11,26 @@ const browser = {
     }),
     close: async () => {},
   }),
-};
+}
 
 mock.module(resolve(import.meta.dir, "../../testing/browser-runner-lifecycle.ts"), () => ({
   engines: { chromium: {} },
   browserBundle: async () => "",
   BrowserRunnerLifecycle: class {
-    scratch = "";
+    scratch = ""
     async init() {}
     serve() {
-      return "http://localhost/";
+      return "http://localhost/"
     }
     async launch() {
-      return browser;
+      return browser
     }
     async closeBrowser() {}
     async close() {}
   },
-}));
+}))
 mock.module(resolve(import.meta.dir, "../../testing/storage-navigation-diagnostics.ts"), () => ({
   NavigationDiagnostics: class {},
   formatNavigationServerEvent: () => "",
   runStoragePage: ({ run }: { run: () => Promise<unknown> }) => run(),
-}));
+}))

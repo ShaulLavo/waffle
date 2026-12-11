@@ -1,10 +1,10 @@
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   stageProgram,
   verifyWasiGuest,
@@ -12,53 +12,53 @@ import {
   wasiSysrootCommand,
   wasiTarget,
   type WasiBuildRecipe,
-} from "../../../tools/program-build-tools.ts";
+} from "../../../tools/program-build-tools.ts"
 
-export const packageRoot = resolve(import.meta.dirname, "..");
-export const workspaceRoot = resolve(packageRoot, "../..");
-export const targetDirectory = ".build/grep";
-export const releaseDirectory = resolve(workspaceRoot, targetDirectory, wasiTarget, "release");
+export const packageRoot = resolve(import.meta.dirname, "..")
+export const workspaceRoot = resolve(packageRoot, "../..")
+export const targetDirectory = ".build/grep"
+export const releaseDirectory = resolve(workspaceRoot, targetDirectory, wasiTarget, "release")
 export const familyRecipe = {
   root: workspaceRoot,
   waffle: resolve(workspaceRoot, "packages/waffle"),
-} satisfies WasiBuildRecipe;
+} satisfies WasiBuildRecipe
 
-export const sourceFiles = ["grep.c", "file.c", "queue.c", "util.c"] as const;
-export const patchPath = resolve(packageRoot, "patches/freebsd-grep-wasi.patch");
+export const sourceFiles = ["grep.c", "file.c", "queue.c", "util.c"] as const
+export const patchPath = resolve(packageRoot, "patches/freebsd-grep-wasi.patch")
 
 export interface GrepSourceLock {
   readonly upstream: {
-    readonly name: string;
-    readonly version: string;
-    readonly repository: string;
-    readonly revision: string;
-    readonly baseUrl: string;
-    readonly licensePath: string;
-    readonly licenseSha256: string;
-    readonly files: Readonly<Record<string, { readonly sha256: string }>>;
-  };
+    readonly name: string
+    readonly version: string
+    readonly repository: string
+    readonly revision: string
+    readonly baseUrl: string
+    readonly licensePath: string
+    readonly licenseSha256: string
+    readonly files: Readonly<Record<string, { readonly sha256: string }>>
+  }
 }
 
 export type Execute = (
   command: string,
   args: readonly string[],
   options: { cwd: string; env?: NodeJS.ProcessEnv; input?: Uint8Array },
-) => Buffer;
+) => Buffer
 
 export interface GrepBuildOptions {
-  readonly nativeOnly?: boolean;
-  readonly recipe?: WasiBuildRecipe;
-  readonly releaseDir?: string;
-  readonly sourceDir?: string;
-  readonly execute?: Execute;
-  readonly fetchFile?: (url: string) => Promise<Uint8Array>;
-  readonly verifier?: typeof verifyWasiGuest;
+  readonly nativeOnly?: boolean
+  readonly recipe?: WasiBuildRecipe
+  readonly releaseDir?: string
+  readonly sourceDir?: string
+  readonly execute?: Execute
+  readonly fetchFile?: (url: string) => Promise<Uint8Array>
+  readonly verifier?: typeof verifyWasiGuest
 }
 
-const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 function scratchRoot(): string {
-  return process.env.GREP_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir();
+  return process.env.GREP_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir()
 }
 
 function defaultExecute(
@@ -72,20 +72,20 @@ function defaultExecute(
     env: options.env ?? { ...process.env, TMPDIR: scratchRoot() },
     stdio: ["pipe", "pipe", "inherit"],
     maxBuffer: 16 * 1024 * 1024,
-  });
+  })
 }
 
 async function defaultFetchFile(url: string): Promise<Uint8Array> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-  assert.ok(response.ok, `FreeBSD grep source download failed (${response.status}): ${url}`);
-  return new Uint8Array(await response.arrayBuffer());
+  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) })
+  assert.ok(response.ok, `FreeBSD grep source download failed (${response.status}): ${url}`)
+  return new Uint8Array(await response.arrayBuffer())
 }
 
 export function readSourceLock(): GrepSourceLock {
-  const raw: unknown = JSON.parse(readFileSync(resolve(packageRoot, "sources.lock.json"), "utf8"));
-  assert.ok(raw && typeof raw === "object" && "upstream" in raw);
-  const upstream = raw.upstream;
-  assert.ok(upstream && typeof upstream === "object");
+  const raw: unknown = JSON.parse(readFileSync(resolve(packageRoot, "sources.lock.json"), "utf8"))
+  assert.ok(raw && typeof raw === "object" && "upstream" in raw)
+  const upstream = raw.upstream
+  assert.ok(upstream && typeof upstream === "object")
   assert.ok(
     "name" in upstream &&
       typeof upstream.name === "string" &&
@@ -105,12 +105,12 @@ export function readSourceLock(): GrepSourceLock {
       "files" in upstream &&
       upstream.files &&
       typeof upstream.files === "object",
-  );
+  )
   assert.equal(
     upstream.baseUrl,
     `https://raw.githubusercontent.com/freebsd/freebsd-src/${upstream.revision}/usr.bin/grep`,
-  );
-  const files: Record<string, { readonly sha256: string }> = {};
+  )
+  const files: Record<string, { readonly sha256: string }> = {}
   for (const [name, entry] of Object.entries(upstream.files)) {
     assert.ok(
       entry &&
@@ -119,8 +119,8 @@ export function readSourceLock(): GrepSourceLock {
         typeof entry.sha256 === "string" &&
         /^[a-f0-9]{64}$/.test(entry.sha256),
       `invalid sha256 for ${name}`,
-    );
-    files[name] = { sha256: entry.sha256 };
+    )
+    files[name] = { sha256: entry.sha256 }
   }
   return {
     upstream: {
@@ -133,7 +133,7 @@ export function readSourceLock(): GrepSourceLock {
       licenseSha256: upstream.licenseSha256,
       files,
     },
-  };
+  }
 }
 
 async function prepareSource(
@@ -142,33 +142,33 @@ async function prepareSource(
   execute: Execute,
   fetchFile: (url: string) => Promise<Uint8Array>,
 ): Promise<string> {
-  const source = resolve(work, "source");
-  mkdirSync(source, { recursive: true });
-  const entries = Object.entries(lock.upstream.files);
+  const source = resolve(work, "source")
+  mkdirSync(source, { recursive: true })
+  const entries = Object.entries(lock.upstream.files)
   const downloaded = await Promise.all(
     entries.map(async ([name, meta]) => {
-      const bytes = await fetchFile(`${lock.upstream.baseUrl}/${name}`);
-      assert.equal(sha256(bytes), meta.sha256, `FreeBSD grep checksum mismatch: ${name}`);
-      return { name, bytes };
+      const bytes = await fetchFile(`${lock.upstream.baseUrl}/${name}`)
+      assert.equal(sha256(bytes), meta.sha256, `FreeBSD grep checksum mismatch: ${name}`)
+      return { name, bytes }
     }),
-  );
-  for (const item of downloaded) writeFileSync(resolve(source, item.name), item.bytes);
+  )
+  for (const item of downloaded) writeFileSync(resolve(source, item.name), item.bytes)
   assert.equal(
     sha256(readFileSync(resolve(packageRoot, lock.upstream.licensePath))),
     lock.upstream.licenseSha256,
     lock.upstream.licensePath,
-  );
+  )
   execute("patch", ["--batch", "--forward", "-p1"], {
     cwd: source,
     input: readFileSync(patchPath),
-  });
-  return source;
+  })
+  return source
 }
 
 function buildNative(source: string, lock: GrepSourceLock, execute: Execute): void {
-  const output = resolve(packageRoot, ".build/native/grep");
-  mkdirSync(dirname(output), { recursive: true });
-  execute("cc", ["-D_GNU_SOURCE", "-O2", "-o", output].concat(sourceFiles), { cwd: source });
+  const output = resolve(packageRoot, ".build/native/grep")
+  mkdirSync(dirname(output), { recursive: true })
+  execute("cc", ["-D_GNU_SOURCE", "-O2", "-o", output].concat(sourceFiles), { cwd: source })
   writeFileSync(
     `${output}.json`,
     JSON.stringify(
@@ -181,7 +181,7 @@ function buildNative(source: string, lock: GrepSourceLock, execute: Execute): vo
       null,
       2,
     ) + "\n",
-  );
+  )
 }
 
 function buildWasi(
@@ -191,11 +191,11 @@ function buildWasi(
   execute: Execute,
   verifier: typeof verifyWasiGuest,
 ): { guest: string; sdk: string; identity: string; sysroot: string; linker: string } {
-  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
-  const [command, args] = wasiSysrootCommand(recipe);
-  execute(command, args, { cwd: recipe.root });
-  const guest = resolve(releaseDir, "grep.wasm");
-  mkdirSync(dirname(guest), { recursive: true });
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true })
+  const [command, args] = wasiSysrootCommand(recipe)
+  execute(command, args, { cwd: recipe.root })
+  const guest = resolve(releaseDir, "grep.wasm")
+  mkdirSync(dirname(guest), { recursive: true })
   execute(
     config.linker,
     [
@@ -209,54 +209,54 @@ function buildWasi(
       guest,
     ].concat(config.cFlags, sourceFiles, config.cLinkFlags),
     { cwd: source },
-  );
-  verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
+  )
+  verifier(guest, { sdk: config.sdk, commandCwd: "shared" })
   return {
     guest,
     sdk: config.sdk,
     identity: config.identity,
     sysroot: config.sysroot,
     linker: config.linker,
-  };
+  }
 }
 
 export function stageGrep(sdk?: string) {
-  const guest = resolve(releaseDirectory, "grep.wasm");
+  const guest = resolve(releaseDirectory, "grep.wasm")
   const destinations = ["dist", "public/programs"].map((directory) =>
     resolve(packageRoot, directory, "grep.wasm"),
-  );
-  for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
+  )
+  for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true })
   return stageProgram(
     guest,
     destinations,
     sdk ? { sdk, commandCwd: "shared" } : { commandCwd: "shared" },
-  );
+  )
 }
 
 export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {
-  const recipe = options.recipe ?? familyRecipe;
-  const releaseDir = options.releaseDir ?? releaseDirectory;
-  const execute = options.execute ?? defaultExecute;
-  const fetchFile = options.fetchFile ?? defaultFetchFile;
-  const verifier = options.verifier ?? verifyWasiGuest;
-  const lock = readSourceLock();
-  const scratch = scratchRoot();
-  mkdirSync(scratch, { recursive: true });
-  const work = mkdtempSync(resolve(scratch, "waffle-grep-build-"));
+  const recipe = options.recipe ?? familyRecipe
+  const releaseDir = options.releaseDir ?? releaseDirectory
+  const execute = options.execute ?? defaultExecute
+  const fetchFile = options.fetchFile ?? defaultFetchFile
+  const verifier = options.verifier ?? verifyWasiGuest
+  const lock = readSourceLock()
+  const scratch = scratchRoot()
+  mkdirSync(scratch, { recursive: true })
+  const work = mkdtempSync(resolve(scratch, "waffle-grep-build-"))
   try {
-    const source = options.sourceDir ?? (await prepareSource(work, lock, execute, fetchFile));
+    const source = options.sourceDir ?? (await prepareSource(work, lock, execute, fetchFile))
     if (options.nativeOnly) {
-      buildNative(source, lock, execute);
-      return;
+      buildNative(source, lock, execute)
+      return
     }
-    const built = buildWasi(source, recipe, releaseDir, execute, verifier);
-    if (options.execute !== undefined) return;
-    const derivation = stageGrep(built.sdk);
-    const output = resolve(packageRoot, "dist/grep.wasm");
-    const raw = readFileSync(built.guest);
-    const stripped = readFileSync(output);
-    const compressed = readFileSync(`${output}.br`);
-    const gzip = readFileSync(`${output}.gz`);
+    const built = buildWasi(source, recipe, releaseDir, execute, verifier)
+    if (options.execute !== undefined) return
+    const derivation = stageGrep(built.sdk)
+    const output = resolve(packageRoot, "dist/grep.wasm")
+    const raw = readFileSync(built.guest)
+    const stripped = readFileSync(output)
+    const compressed = readFileSync(`${output}.br`)
+    const gzip = readFileSync(`${output}.gz`)
     const receipt = {
       schemaVersion: 1,
       revision: lock.upstream.revision,
@@ -272,20 +272,20 @@ export async function buildGrep(options: GrepBuildOptions = {}): Promise<void> {
       compiler: execute(built.linker, ["--version"], { cwd: packageRoot })
         .toString()
         .split("\n")[0],
-    };
+    }
     writeFileSync(
       resolve(packageRoot, "dist/grep.sizes.json"),
       JSON.stringify(receipt, null, 2) + "\n",
-    );
-    console.log(JSON.stringify(receipt, null, 2));
+    )
+    console.log(JSON.stringify(receipt, null, 2))
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true })
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   assert.ok(
     process.argv.length === 2 || (process.argv.length === 3 && process.argv[2] === "--native"),
-  );
-  await buildGrep({ nativeOnly: process.argv[2] === "--native" });
+  )
+  await buildGrep({ nativeOnly: process.argv[2] === "--native" })
 }

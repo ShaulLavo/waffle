@@ -1,4 +1,4 @@
-import { objectFreeze } from "../../proc/intrinsics/core.ts";
+import { objectFreeze } from "../../proc/intrinsics/core.ts"
 
 /** The errno names code branches on, so producers and consumers share one spelling. */
 export const ErrnoName = objectFreeze({
@@ -7,5 +7,5 @@ export const ErrnoName = objectFreeze({
   ENOENT: "ENOENT",
   ENOEXEC: "ENOEXEC",
   ENOTDIR: "ENOTDIR",
-} as const);
-export type ErrnoName = (typeof ErrnoName)[keyof typeof ErrnoName];
+} as const)
+export type ErrnoName = (typeof ErrnoName)[keyof typeof ErrnoName]

@@ -1,9 +1,9 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { resolve } from "node:path"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("native Bun embedders use lookup through prepared Node package exports", () => {
   const script = `
@@ -26,12 +26,12 @@ test("native Bun embedders use lookup through prepared Node package exports", ()
     } finally { await runtime.dispose(); }
     await assert.rejects(network.lookup("localhost"), /Runtime is disposed/);
     console.log("prepared Node lookup, hosts, DNS, structured errors and disposal passed");
-  `;
+  `
   expect(
     execFileSync(process.execPath, ["--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       encoding: "utf8",
       timeout: CHILD_LIMIT_MS,
     }),
-  ).toContain("prepared Node lookup");
-});
+  ).toContain("prepared Node lookup")
+})

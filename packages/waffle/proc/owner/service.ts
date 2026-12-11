@@ -3,29 +3,29 @@ import {
   WorkerLifetimeType,
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
-} from "../../core/worker-exit-lock.js";
-import type { CallerContext } from "../../vfs/types.js";
-import { controlLoad } from "../control.js";
-import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js";
-import { ProcessIdentityAllocator } from "../identity.js";
-import { readOutcome } from "../outcome.js";
+} from "../../core/worker-exit-lock.js"
+import type { CallerContext } from "../../vfs/types.js"
+import { controlLoad } from "../control.js"
+import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
+import { ProcessIdentityAllocator } from "../identity.js"
+import { readOutcome } from "../outcome.js"
 import {
   attachPipePublicationRegistry,
   type PipePublicationRegistryHandle,
   type PipeSharedHandle,
-} from "../pipes.js";
+} from "../pipes.js"
 import {
   claimedSignalPending,
   SIGNAL_BLOCKED,
   SignalClaim,
   SignalDisposition,
   wakeParkWord,
-} from "../signals.js";
-import { spawnError } from "../start-failure.js";
-import { callerSignalClaim, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
-import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js";
-import { allocateTtyTable } from "../tty/table.js";
-import { CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js";
+} from "../signals.js"
+import { spawnError } from "../start-failure.js"
+import { callerSignalClaim, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js"
+import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js"
+import { allocateTtyTable } from "../tty/table.js"
+import { CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js"
 import {
   deliverTtyGroupSignal,
   deliverTtySessionLeaderSignal,
@@ -35,15 +35,15 @@ import {
   serveGuestSetpgid,
   serveGuestSetsid,
   type GroupChangeOutcome,
-} from "./groups.js";
-import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
-import { OwnerDoorbell } from "./doorbell.js";
-import { OwnerControlType, OwnerPageType } from "./message-types.js";
-import { WakeTick } from "./wake.js";
-import { OwnerLaneView, type OwnerRequestCopy } from "./lane.js";
-import { decodeOwnerRequestFrame, OwnerRequestKind } from "./request-codec.js";
-import { OwnerPipeDirectory } from "./pipe-directory.js";
-import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js";
+} from "./groups.js"
+import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js"
+import { OwnerDoorbell } from "./doorbell.js"
+import { OwnerControlType, OwnerPageType } from "./message-types.js"
+import { WakeTick } from "./wake.js"
+import { OwnerLaneView, type OwnerRequestCopy } from "./lane.js"
+import { decodeOwnerRequestFrame, OwnerRequestKind } from "./request-codec.js"
+import { OwnerPipeDirectory } from "./pipe-directory.js"
+import { NamedPipeFence, OwnerFaulted, namedPipeIds } from "./pipe-fence.js"
 import {
   addImagePark,
   adoptImageTtyTransfers,
@@ -58,7 +58,7 @@ import {
   servePageSignalTargets,
   type GuestSignalOutcome,
   type OwnerSignalTarget,
-} from "./signals.js";
+} from "./signals.js"
 import {
   bodyNeedsAttachment,
   ForkContextFence,
@@ -71,9 +71,9 @@ import {
   type ForkFencePageMessage,
   type ForkResumeTarget,
   type OwnerForkHost,
-} from "./fork.js";
-export type { ForkResumeTarget };
-import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./guest-tty.js";
+} from "./fork.js"
+export type { ForkResumeTarget }
+import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./guest-tty.js"
 import {
   serveSpawn,
   type OwnerImage,
@@ -81,7 +81,7 @@ import {
   type OwnerRequestSource,
   type OwnerRoot,
   type OwnerSpawnStep,
-} from "./spawn.js";
+} from "./spawn.js"
 import {
   addLogicalMember,
   createLogicalStopStore,
@@ -94,24 +94,24 @@ import {
   serveGuestSignalDisposition,
   serveGuestSignalMask,
   wakeRootTtyWaiters,
-} from "./stop.js";
-import { OwnerHostTtyBridge } from "./host-tty.js";
+} from "./stop.js"
+import { OwnerHostTtyBridge } from "./host-tty.js"
 import {
   createSpawnStartReceiptStore,
   readSpawnStartReceipt,
   releaseSpawnStartReceipt,
   serveChildConfirmed,
-} from "./sigchld.js";
-import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js";
-import { OwnerThreads, refuseStartPermit } from "./threads.js";
+} from "./sigchld.js"
+import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js"
+import { OwnerThreads, refuseStartPermit } from "./threads.js"
 
 /** Refuse an image or thread the owner cannot admit: fail its start permit, close its kick port. */
 function refuseImage(message: {
-  readonly parkLane?: SharedArrayBuffer;
-  readonly kickPort?: MessagePort;
+  readonly parkLane?: SharedArrayBuffer
+  readonly kickPort?: MessagePort
 }): void {
-  refuseStartPermit(message.parkLane);
-  message.kickPort?.close();
+  refuseStartPermit(message.parkLane)
+  message.kickPort?.close()
 }
 
 /**
@@ -132,145 +132,145 @@ function threadImageBase(
     ...(main.cgroup === undefined ? {} : { cgroup: main.cgroup }),
     ...(main.hostPrograms === undefined ? {} : { hostPrograms: main.hostPrograms }),
     ...(main.commandTransfer ? { commandTransfer: main.commandTransfer } : {}),
-  };
+  }
 }
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
-const OWNER_RECHECK_MS = 250;
-const WASI_EIO = 29;
-const EMPTY_TTY_REPLY = new Uint8Array(0);
+const OWNER_RECHECK_MS = 250
+const WASI_EIO = 29
+const EMPTY_TTY_REPLY = new Uint8Array(0)
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
   | HoldWorkerLifetime
   | { readonly type: typeof OwnerControlType.DOORBELL; readonly doorbell: SharedArrayBuffer }
   | {
-      readonly type: typeof OwnerControlType.KERNEL;
-      readonly lane: SharedArrayBuffer;
-      readonly epoch: number;
-      readonly port?: MessagePort;
+      readonly type: typeof OwnerControlType.KERNEL
+      readonly lane: SharedArrayBuffer
+      readonly epoch: number
+      readonly port?: MessagePort
     }
   | { readonly type: typeof OwnerControlType.VFS_OWNER_LOST }
   | { readonly type: typeof OwnerControlType.KERNEL_STOPPED }
   | {
-      readonly type: typeof OwnerControlType.ROOT;
-      readonly key: number;
-      readonly directory: SharedArrayBuffer;
-      readonly identity: SharedArrayBuffer;
-      readonly pipeRegistry: PipePublicationRegistryHandle;
-      readonly vfsAllocator: SharedArrayBuffer;
-      readonly machineId?: string;
-      readonly ttyTable?: SharedArrayBuffer;
-      readonly acknowledgeSignals?: boolean;
-      readonly fenceForkContexts?: boolean;
+      readonly type: typeof OwnerControlType.ROOT
+      readonly key: number
+      readonly directory: SharedArrayBuffer
+      readonly identity: SharedArrayBuffer
+      readonly pipeRegistry: PipePublicationRegistryHandle
+      readonly vfsAllocator: SharedArrayBuffer
+      readonly machineId?: string
+      readonly ttyTable?: SharedArrayBuffer
+      readonly acknowledgeSignals?: boolean
+      readonly fenceForkContexts?: boolean
     }
   | { readonly type: typeof OwnerControlType.RELEASE_ROOT; readonly key: number }
   | {
-      readonly type: typeof OwnerControlType.EXEC_COMMIT;
-      readonly id: number;
-      readonly root: number;
-      readonly slot: number;
-      readonly pid: number;
-      readonly generation: number;
+      readonly type: typeof OwnerControlType.EXEC_COMMIT
+      readonly id: number
+      readonly root: number
+      readonly slot: number
+      readonly pid: number
+      readonly generation: number
     }
   | {
-      readonly type: typeof OwnerControlType.SIGNAL_PID;
-      readonly id: number;
-      readonly root: number;
-      readonly pid: number;
-      readonly signal: number;
+      readonly type: typeof OwnerControlType.SIGNAL_PID
+      readonly id: number
+      readonly root: number
+      readonly pid: number
+      readonly signal: number
     }
   | {
-      readonly type: typeof OwnerControlType.SIGNAL_JOB;
-      readonly id: number;
-      readonly root: number;
-      readonly job: number;
-      readonly signal: number;
+      readonly type: typeof OwnerControlType.SIGNAL_JOB
+      readonly id: number
+      readonly root: number
+      readonly job: number
+      readonly signal: number
     }
   | {
-      readonly type: typeof OwnerControlType.SIGNAL_TARGETS;
-      readonly id: number;
-      readonly root: number;
-      readonly targets: readonly OwnerSignalTarget[];
-      readonly signal: number;
+      readonly type: typeof OwnerControlType.SIGNAL_TARGETS
+      readonly id: number
+      readonly root: number
+      readonly targets: readonly OwnerSignalTarget[]
+      readonly signal: number
     }
   | {
-      readonly type: typeof OwnerControlType.SIGNAL_ACK;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly errno?: number;
+      readonly type: typeof OwnerControlType.SIGNAL_ACK
+      readonly id: number
+      readonly ok: boolean
+      readonly errno?: number
     }
   | {
-      readonly type: typeof OwnerControlType.PIPE_REGISTER;
-      readonly root: number;
-      readonly pipe: PipeSharedHandle;
+      readonly type: typeof OwnerControlType.PIPE_REGISTER
+      readonly root: number
+      readonly pipe: PipeSharedHandle
     }
   | {
-      readonly type: typeof OwnerControlType.PIPE_RETIRE;
-      readonly root: number;
-      readonly id: string;
+      readonly type: typeof OwnerControlType.PIPE_RETIRE
+      readonly root: number
+      readonly id: string
     }
   | {
-      readonly type: typeof OwnerControlType.PIPE_NOTICE;
-      readonly image: number;
-      readonly seq: number;
-      readonly disposition: PipeNoticeDisposition;
+      readonly type: typeof OwnerControlType.PIPE_NOTICE
+      readonly image: number
+      readonly seq: number
+      readonly disposition: PipeNoticeDisposition
     }
   | {
-      readonly type: typeof OwnerControlType.IMAGE;
-      readonly key: number;
-      readonly root: number;
-      readonly directory: SharedArrayBuffer;
-      readonly slot: number;
-      readonly pid: number;
-      readonly generation: number;
-      readonly contextKey: number;
-      readonly vfsLaneId?: number;
-      readonly caller: CallerContext;
-      readonly cgroup?: string;
-      readonly hostPrograms?: CommandPrograms;
-      readonly commandTransfer?: SharedArrayBuffer;
-      readonly hostCommand?: boolean;
-      readonly lane: SharedArrayBuffer;
-      readonly body: SharedArrayBuffer;
-      readonly ttyTransfers?: readonly number[];
-      readonly parkLane?: SharedArrayBuffer;
-      readonly kickPort?: MessagePort;
+      readonly type: typeof OwnerControlType.IMAGE
+      readonly key: number
+      readonly root: number
+      readonly directory: SharedArrayBuffer
+      readonly slot: number
+      readonly pid: number
+      readonly generation: number
+      readonly contextKey: number
+      readonly vfsLaneId?: number
+      readonly caller: CallerContext
+      readonly cgroup?: string
+      readonly hostPrograms?: CommandPrograms
+      readonly commandTransfer?: SharedArrayBuffer
+      readonly hostCommand?: boolean
+      readonly lane: SharedArrayBuffer
+      readonly body: SharedArrayBuffer
+      readonly ttyTransfers?: readonly number[]
+      readonly parkLane?: SharedArrayBuffer
+      readonly kickPort?: MessagePort
     }
   | {
       /**
        * A secondary thread of the epoch `mainImage` belongs to, with its own owner request area
        * and park lane. It reaches the process's TTY holds through the main image's holder.
        */
-      readonly type: typeof OwnerControlType.ADMIT_THREAD;
-      readonly key: number;
-      readonly mainImage: number;
-      readonly lane: SharedArrayBuffer;
-      readonly body: SharedArrayBuffer;
-      readonly parkLane: SharedArrayBuffer;
-      readonly kickPort?: MessagePort;
+      readonly type: typeof OwnerControlType.ADMIT_THREAD
+      readonly key: number
+      readonly mainImage: number
+      readonly lane: SharedArrayBuffer
+      readonly body: SharedArrayBuffer
+      readonly parkLane: SharedArrayBuffer
+      readonly kickPort?: MessagePort
     }
   | { readonly type: typeof OwnerControlType.RETIRE_IMAGE; readonly key: number }
   | {
-      readonly type: typeof OwnerControlType.IMAGE_STOPPED;
-      readonly root: number;
-      readonly logicalPid: number;
-      readonly pid: number;
-      readonly generation: number;
+      readonly type: typeof OwnerControlType.IMAGE_STOPPED
+      readonly root: number
+      readonly logicalPid: number
+      readonly pid: number
+      readonly generation: number
       /** The stopped image; absent when the member never launched one. */
-      readonly key?: number;
+      readonly key?: number
     }
   | {
-      readonly type: typeof OwnerControlType.TTY_RETAIN_TRANSFER;
-      readonly id: number;
-      readonly root: number;
-      readonly imageKey: number;
-      readonly endpointId: number;
+      readonly type: typeof OwnerControlType.TTY_RETAIN_TRANSFER
+      readonly id: number
+      readonly root: number
+      readonly imageKey: number
+      readonly endpointId: number
     }
   | {
-      readonly type: typeof OwnerControlType.TTY_RELEASE_TRANSFER;
-      readonly root: number;
-      readonly transferId: number;
+      readonly type: typeof OwnerControlType.TTY_RELEASE_TRANSFER
+      readonly root: number
+      readonly transferId: number
     }
   | {
       /**
@@ -278,70 +278,70 @@ export type OwnerControlMessage =
        * lane that did not release it (`EndpointHolds`): release the hold of the epoch whose
        * images run in fs context `contextKey`. An epoch that ended released its holds already.
        */
-      readonly type: typeof OwnerControlType.TTY_RELEASE_HOLD;
-      readonly contextKey: number;
-      readonly endpointId: number;
+      readonly type: typeof OwnerControlType.TTY_RELEASE_HOLD
+      readonly contextKey: number
+      readonly endpointId: number
     }
   | {
-      readonly type: typeof OwnerControlType.TTY_SESSION_LEADER_EXIT;
-      readonly root: number;
-      readonly sessionId: number;
+      readonly type: typeof OwnerControlType.TTY_SESSION_LEADER_EXIT
+      readonly root: number
+      readonly sessionId: number
     }
   | {
-      readonly type: typeof OwnerControlType.TTY_PROCESS_EXIT;
-      readonly root: number;
-      readonly logicalPid: number;
+      readonly type: typeof OwnerControlType.TTY_PROCESS_EXIT
+      readonly root: number
+      readonly logicalPid: number
     }
   | ForkFenceControlMessage
   | {
-      readonly type: typeof OwnerControlType.HOST_TTY_OPEN;
-      readonly id: number;
-      readonly root: number;
-      readonly cols: number;
-      readonly rows: number;
+      readonly type: typeof OwnerControlType.HOST_TTY_OPEN
+      readonly id: number
+      readonly root: number
+      readonly cols: number
+      readonly rows: number
     }
   | {
-      readonly type: typeof OwnerControlType.HOST_TTY_WRITE;
-      readonly id: number;
-      readonly root: number;
-      readonly endpointId: number;
-      readonly bytes: Uint8Array;
+      readonly type: typeof OwnerControlType.HOST_TTY_WRITE
+      readonly id: number
+      readonly root: number
+      readonly endpointId: number
+      readonly bytes: Uint8Array
     }
   | {
-      readonly type: typeof OwnerControlType.HOST_TTY_READ;
-      readonly id: number;
-      readonly root: number;
-      readonly endpointId: number;
-      readonly maxBytes: number;
+      readonly type: typeof OwnerControlType.HOST_TTY_READ
+      readonly id: number
+      readonly root: number
+      readonly endpointId: number
+      readonly maxBytes: number
     }
   | {
-      readonly type: typeof OwnerControlType.HOST_TTY_READ_CANCEL;
-      readonly id: number;
-      readonly root: number;
+      readonly type: typeof OwnerControlType.HOST_TTY_READ_CANCEL
+      readonly id: number
+      readonly root: number
     }
   | {
-      readonly type: typeof OwnerControlType.HOST_TTY_RESIZE;
-      readonly root: number;
-      readonly endpointId: number;
-      readonly cols: number;
-      readonly rows: number;
+      readonly type: typeof OwnerControlType.HOST_TTY_RESIZE
+      readonly root: number
+      readonly endpointId: number
+      readonly cols: number
+      readonly rows: number
     }
   | {
-      readonly type: typeof OwnerControlType.HOST_TTY_CLOSE;
-      readonly root: number;
-      readonly endpointId: number;
+      readonly type: typeof OwnerControlType.HOST_TTY_CLOSE
+      readonly root: number
+      readonly endpointId: number
     }
   | {
-      readonly type: typeof OwnerControlType.CONFIRM_PROCESS;
-      readonly id: number;
-      readonly root: number;
-      readonly slot: number;
-      readonly pid: number;
-      readonly retire?: boolean;
-    };
+      readonly type: typeof OwnerControlType.CONFIRM_PROCESS
+      readonly id: number
+      readonly root: number
+      readonly slot: number
+      readonly pid: number
+      readonly retire?: boolean
+    }
 
 /** accepted: registered, or already registered; closed: registered and retired at once. */
-export type PipeNoticeDisposition = "accepted" | "closed" | "rejected";
+export type PipeNoticeDisposition = "accepted" | "closed" | "rejected"
 
 /** Owner to page. */
 export type OwnerPageMessage =
@@ -349,9 +349,9 @@ export type OwnerPageMessage =
   | { readonly type: typeof OwnerPageType.LAUNCH; readonly payload: OwnerLaunchPayload }
   | { readonly type: typeof OwnerPageType.REFUSED; readonly key: number; readonly id: number }
   | {
-      readonly type: typeof OwnerPageType.FORK_DISPOSED;
-      readonly key: number;
-      readonly pid: number;
+      readonly type: typeof OwnerPageType.FORK_DISPOSED
+      readonly key: number
+      readonly pid: number
     }
   | { readonly type: typeof OwnerPageType.IMAGE_SETTLED; readonly key: number }
   | { readonly type: typeof OwnerPageType.ROOT_RETIRED; readonly key: number }
@@ -359,75 +359,75 @@ export type OwnerPageMessage =
   | { readonly type: typeof OwnerPageType.FAULT; readonly message: string }
   | { readonly type: typeof OwnerPageType.KERNEL_RELEASED }
   | {
-      readonly type: typeof OwnerPageType.EXEC_COMMITTED;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly fatal: number;
-      readonly errno?: number;
+      readonly type: typeof OwnerPageType.EXEC_COMMITTED
+      readonly id: number
+      readonly ok: boolean
+      readonly fatal: number
+      readonly errno?: number
     }
   | {
-      readonly type: typeof OwnerPageType.SIGNAL_RESULT;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly found: boolean;
-      readonly delivered: boolean;
-      readonly pids: readonly number[];
-      readonly fatalPids: readonly number[];
-      readonly errno?: number;
+      readonly type: typeof OwnerPageType.SIGNAL_RESULT
+      readonly id: number
+      readonly ok: boolean
+      readonly found: boolean
+      readonly delivered: boolean
+      readonly pids: readonly number[]
+      readonly fatalPids: readonly number[]
+      readonly errno?: number
     }
   | {
-      readonly type: typeof OwnerPageType.SIGNAL_NOTICE;
-      readonly root: number;
-      readonly pids: readonly number[];
-      readonly fatalPids: readonly number[];
-      readonly signal: number;
-      readonly ack?: number;
+      readonly type: typeof OwnerPageType.SIGNAL_NOTICE
+      readonly root: number
+      readonly pids: readonly number[]
+      readonly fatalPids: readonly number[]
+      readonly signal: number
+      readonly ack?: number
     }
   | {
-      readonly type: typeof OwnerPageType.TTY_TRANSFER_RETAINED;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly transfer?: TtyTransferRecord;
-      readonly errno?: number;
+      readonly type: typeof OwnerPageType.TTY_TRANSFER_RETAINED
+      readonly id: number
+      readonly ok: boolean
+      readonly transfer?: TtyTransferRecord
+      readonly errno?: number
     }
   | ForkFencePageMessage
   | {
-      readonly type: typeof OwnerPageType.PROCESS_CONFIRMED;
-      readonly id: number;
-      readonly root: number;
-      readonly pid: number;
-      readonly job: number;
-      readonly autoReaped: boolean;
+      readonly type: typeof OwnerPageType.PROCESS_CONFIRMED
+      readonly id: number
+      readonly root: number
+      readonly pid: number
+      readonly job: number
+      readonly autoReaped: boolean
     }
   | {
-      readonly type: typeof OwnerPageType.HOST_TTY_OPENED;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly slot?: number;
-      readonly generation?: number;
-      readonly endpointId?: number;
-      readonly errno?: number;
+      readonly type: typeof OwnerPageType.HOST_TTY_OPENED
+      readonly id: number
+      readonly ok: boolean
+      readonly slot?: number
+      readonly generation?: number
+      readonly endpointId?: number
+      readonly errno?: number
     }
   | {
-      readonly type: typeof OwnerPageType.HOST_TTY_WRITTEN;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly consumed: number;
-      readonly errno?: number;
+      readonly type: typeof OwnerPageType.HOST_TTY_WRITTEN
+      readonly id: number
+      readonly ok: boolean
+      readonly consumed: number
+      readonly errno?: number
     }
   | {
-      readonly type: typeof OwnerPageType.HOST_TTY_READ_REPLY;
-      readonly id: number;
-      readonly ok: boolean;
-      readonly bytes?: Uint8Array;
-      readonly eof?: boolean;
-      readonly errno?: number;
-    };
+      readonly type: typeof OwnerPageType.HOST_TTY_READ_REPLY
+      readonly id: number
+      readonly ok: boolean
+      readonly bytes?: Uint8Array
+      readonly eof?: boolean
+      readonly errno?: number
+    }
 
 export interface OwnerPage {
-  postMessage(message: OwnerPageMessage): void;
+  postMessage(message: OwnerPageMessage): void
   /** Optional host error sink when a fault notice cannot be posted; defaults to uncaught microtask throw. */
-  reportError?(error: unknown): void;
+  reportError?(error: unknown): void
 }
 
 /**
@@ -437,31 +437,31 @@ export interface OwnerPage {
  * nothing more, and the page terminates it.
  */
 export class ProcessOwnerService {
-  private readonly roots = new Map<number, OwnerRoot>();
-  private readonly images = new Map<number, OwnerImage>();
+  private readonly roots = new Map<number, OwnerRoot>()
+  private readonly images = new Map<number, OwnerImage>()
   /** Accepted spawn turns by image key. */
-  private readonly inflight = new Map<number, Set<Promise<unknown>>>();
+  private readonly inflight = new Map<number, Set<Promise<unknown>>>()
   /** Released roots whose receipt waits until the final image finishes retirement. */
-  private readonly releasedRoots = new Set<number>();
+  private readonly releasedRoots = new Set<number>()
   /** Pipe notices the page dispatched, per registered image; deleted with its retirement. */
-  private readonly received = new Map<number, number>();
+  private readonly received = new Map<number, number>()
   /** Pending page host-revocation acknowledgements for fatal guest signal notices. */
   private readonly signalAcks = new Map<
     number,
     { readonly root: number; resolve(result: number): void }
-  >();
-  private readonly forkFence: ForkContextFence;
-  private readonly hostTty: OwnerHostTtyBridge;
-  private nextSignalAck = 1;
-  private nextTtyTransferId = 1;
-  private readonly fence: NamedPipeFence;
-  private kernel?: LaneKernel;
-  private doorbell?: OwnerDoorbell;
+  >()
+  private readonly forkFence: ForkContextFence
+  private readonly hostTty: OwnerHostTtyBridge
+  private nextSignalAck = 1
+  private nextTtyTransferId = 1
+  private readonly fence: NamedPipeFence
+  private kernel?: LaneKernel
+  private doorbell?: OwnerDoorbell
   /** One backstop tick for the owner's doorbell and kernel reply waits (`null` disables it for tests). */
-  private readonly tick: WakeTick | null;
+  private readonly tick: WakeTick | null
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
-  private kernelStopped = false;
-  private faulted = false;
+  private kernelStopped = false
+  private faulted = false
 
   constructor(
     private readonly page: OwnerPage,
@@ -470,39 +470,39 @@ export class ProcessOwnerService {
     fenceRecheckMs?: number,
     tickMs: number | null = OWNER_RECHECK_MS,
   ) {
-    this.tick = tickMs === null ? null : new WakeTick(tickMs);
+    this.tick = tickMs === null ? null : new WakeTick(tickMs)
     this.fence = new NamedPipeFence({
       received: (key) => this.received.get(key),
       faulted: () => this.faulted,
       ...(fenceRecheckMs === undefined ? {} : { recheckMs: fenceRecheckMs }),
-    });
+    })
     this.forkFence = new ForkContextFence(
       (message) => this.postPageMessage(message),
       () => this.faulted,
       () => new OwnerFaulted(),
-    );
+    )
     this.hostTty = new OwnerHostTtyBridge((key) => this.roots.get(key), {
       postMessage: (message) => {
-        this.postPageMessage(message);
+        this.postPageMessage(message)
       },
-    });
+    })
   }
 
   /** The realm is ending (a test's in-process owner): stop scanning lanes. */
   stop(): void {
-    this.doorbell?.stop();
-    this.tick?.stop();
-    this.releaseAllSignalAcks();
-    this.forkFence.releaseAll();
-    for (const root of this.roots.values()) root.timers?.dispose();
+    this.doorbell?.stop()
+    this.tick?.stop()
+    this.releaseAllSignalAcks()
+    this.forkFence.releaseAll()
+    for (const root of this.roots.values()) root.timers?.dispose()
   }
 
   handle(message: OwnerControlMessage): void {
-    if (this.faulted) return;
+    if (this.faulted) return
     switch (message.type) {
       case WorkerLifetimeType.HOLD:
-        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply));
-        return;
+        reportWorkerLifetime(message, (reply) => this.page.postMessage(reply))
+        return
       case OwnerControlType.DOORBELL:
         this.doorbell ??= new OwnerDoorbell(
           message.doorbell,
@@ -510,8 +510,8 @@ export class ProcessOwnerService {
           this.tick,
           undefined,
           () => this.onDoorbellWake(),
-        );
-        return;
+        )
+        return
       case OwnerControlType.KERNEL:
         this.kernel = new LaneKernel(
           message.lane,
@@ -519,34 +519,34 @@ export class ProcessOwnerService {
           this.kernelBarrier,
           this.tick,
           message.port,
-        );
-        if (this.kernelStopped) this.releaseKernel(this.kernel);
-        return;
+        )
+        if (this.kernelStopped) this.releaseKernel(this.kernel)
+        return
       case OwnerControlType.VFS_OWNER_LOST:
-        this.kernel?.notifyOwnerLost();
-        return;
+        this.kernel?.notifyOwnerLost()
+        return
       case OwnerControlType.KERNEL_STOPPED:
-        this.kernelStopped = true;
-        if (this.kernel) this.releaseKernel(this.kernel);
-        return;
+        this.kernelStopped = true
+        if (this.kernel) this.releaseKernel(this.kernel)
+        return
       case OwnerControlType.ROOT: {
-        const ttyTable = message.ttyTable ?? allocateTtyTable();
+        const ttyTable = message.ttyTable ?? allocateTtyTable()
         const ttys = new TtyController(ttyTable, {
           signalGroup: (sessionId, pgid, signal, caller) => {
-            const root = this.roots.get(message.key);
-            if (!root) return undefined;
-            const outcome = deliverTtyGroupSignal(root, sessionId, pgid, signal, caller);
-            if (outcome.pids.length > 0) this.postSignalNotice(root.key, outcome);
+            const root = this.roots.get(message.key)
+            if (!root) return undefined
+            const outcome = deliverTtyGroupSignal(root, sessionId, pgid, signal, caller)
+            if (outcome.pids.length > 0) this.postSignalNotice(root.key, outcome)
             return {
               callerStopped: outcome.callerStopped,
               callerHandled: outcome.callerHandled,
-            };
+            }
           },
           signalSessionLeader: (sessionId, signal) => {
-            const root = this.roots.get(message.key);
-            if (!root) return;
-            const outcome = deliverTtySessionLeaderSignal(root, sessionId, signal);
-            if (outcome.pids.length > 0) this.postSignalNotice(root.key, outcome);
+            const root = this.roots.get(message.key)
+            if (!root) return
+            const outcome = deliverTtySessionLeaderSignal(root, sessionId, signal)
+            if (outcome.pids.length > 0) this.postSignalNotice(root.key, outcome)
           },
           hasLiveGroupInSession: (sessionId, pgid) =>
             hasLiveSessionGroup(message.directory, sessionId, pgid),
@@ -561,14 +561,14 @@ export class ProcessOwnerService {
           isOrphanedProcessGroup: (sessionId, pgid) =>
             isOrphanedProcessGroupLive(message.directory, sessionId, pgid),
           isCallerStopped: (caller) => {
-            const root = this.roots.get(message.key);
-            return root ? isLogicalProcessStopped(root, caller.logicalPid) : false;
+            const root = this.roots.get(message.key)
+            return root ? isLogicalProcessStopped(root, caller.logicalPid) : false
           },
           isCallerInterrupted: (caller) => this.isCallerSignalPending(caller),
           allocateTransferId: () => this.nextTtyTransferId++,
           resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
           onSlotNotify: () => wakeRootTtyWaiters(this.roots.get(message.key)),
-        });
+        })
         const root: OwnerRoot = {
           key: message.key,
           directory: message.directory,
@@ -582,8 +582,8 @@ export class ProcessOwnerService {
           jobControl: createLogicalStopStore((imageKey) => this.resolveLiveImageRow(imageKey)),
           threads: new OwnerThreads({
             jobStopped: (logicalPid) => {
-              const owner = this.roots.get(message.key);
-              return owner ? isLogicalProcessStopped(owner, logicalPid) : false;
+              const owner = this.roots.get(message.key)
+              return owner ? isLogicalProcessStopped(owner, logicalPid) : false
             },
           }),
           vfsAllocator: message.vfsAllocator,
@@ -596,112 +596,112 @@ export class ProcessOwnerService {
           ...(message.machineId === undefined ? {} : { machineId: message.machineId }),
           ...(message.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
           ...(message.fenceForkContexts ? { fenceForkContexts: true } : {}),
-        };
-        this.roots.set(message.key, root);
-        return;
+        }
+        this.roots.set(message.key, root)
+        return
       }
       case OwnerControlType.RELEASE_ROOT:
-        this.releaseRoot(message.key);
-        return;
+        this.releaseRoot(message.key)
+        return
       case OwnerControlType.EXEC_COMMIT:
-        this.handleExecCommit(message);
-        return;
+        this.handleExecCommit(message)
+        return
       case OwnerControlType.SIGNAL_PID:
         this.handlePageSignal(message.id, message.root, (root) =>
           servePageSignalPid(root, message.pid, message.signal),
-        );
-        return;
+        )
+        return
       case OwnerControlType.SIGNAL_JOB:
         this.handlePageSignal(message.id, message.root, (root) =>
           servePageSignalJob(root, message.job, message.signal),
-        );
-        return;
+        )
+        return
       case OwnerControlType.SIGNAL_TARGETS:
         this.handlePageSignal(message.id, message.root, (root) =>
           servePageSignalTargets(root, message.targets, message.signal),
-        );
-        return;
+        )
+        return
       case OwnerControlType.SIGNAL_ACK:
-        this.acknowledgeSignal(message.id, message.ok, message.errno);
-        return;
+        this.acknowledgeSignal(message.id, message.ok, message.errno)
+        return
       case OwnerControlType.IMAGE:
-        this.register(message);
-        return;
+        this.register(message)
+        return
       case OwnerControlType.ADMIT_THREAD:
-        this.admitThread(message);
-        return;
+        this.admitThread(message)
+        return
       case OwnerControlType.RETIRE_IMAGE:
-        this.retire(message.key);
-        return;
+        this.retire(message.key)
+        return
       case OwnerControlType.IMAGE_STOPPED: {
-        const root = this.roots.get(message.root);
-        if (!root) return;
-        if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation);
-        else root.threads?.imageStopped(message.key);
+        const root = this.roots.get(message.root)
+        if (!root) return
+        if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation)
+        else root.threads?.imageStopped(message.key)
         // The member leaves only once no image of its epoch still owes a stop witness.
         if (!root.threads?.epochLive(message.pid, message.generation))
-          removeLogicalMember(root, message.logicalPid, message.pid, message.generation);
-        this.reconcileRootLifecycles(root);
-        return;
+          removeLogicalMember(root, message.logicalPid, message.pid, message.generation)
+        this.reconcileRootLifecycles(root)
+        return
       }
       case OwnerControlType.PIPE_REGISTER:
-        this.roots.get(message.root)?.pipeDirectory.register(message.pipe);
-        this.fence.changed();
-        return;
+        this.roots.get(message.root)?.pipeDirectory.register(message.pipe)
+        this.fence.changed()
+        return
       case OwnerControlType.PIPE_RETIRE: {
-        const directory = this.roots.get(message.root)?.pipeDirectory;
-        directory?.retire(message.id);
-        if (directory) this.fence.retired(directory, message.id);
-        else this.fence.changed();
+        const directory = this.roots.get(message.root)?.pipeDirectory
+        directory?.retire(message.id)
+        if (directory) this.fence.retired(directory, message.id)
+        else this.fence.changed()
         this.postPageMessage({
           type: OwnerPageType.PIPE_RETIRED,
           root: message.root,
           id: message.id,
-        });
-        return;
+        })
+        return
       }
       case OwnerControlType.PIPE_NOTICE:
-        this.noticeReceived(message.image, message.seq);
-        return;
+        this.noticeReceived(message.image, message.seq)
+        return
       case OwnerControlType.TTY_RETAIN_TRANSFER:
-        this.handleTtyRetainTransfer(message);
-        return;
+        this.handleTtyRetainTransfer(message)
+        return
       case OwnerControlType.TTY_RELEASE_TRANSFER:
-        this.roots.get(message.root)?.ttys.releaseTransfer(message.transferId);
-        return;
+        this.roots.get(message.root)?.ttys.releaseTransfer(message.transferId)
+        return
       case OwnerControlType.TTY_RELEASE_HOLD:
-        this.releaseTtyHold(message.contextKey, message.endpointId);
-        return;
+        this.releaseTtyHold(message.contextKey, message.endpointId)
+        return
       case OwnerControlType.TTY_SESSION_LEADER_EXIT:
       case OwnerControlType.TTY_PROCESS_EXIT: {
-        const root = this.roots.get(message.root);
-        if (root) this.reconcileRootLifecycles(root);
-        return;
+        const root = this.roots.get(message.root)
+        if (root) this.reconcileRootLifecycles(root)
+        return
       }
       case OwnerControlType.HOST_TTY_OPEN:
-        this.hostTty.open(message);
-        return;
+        this.hostTty.open(message)
+        return
       case OwnerControlType.HOST_TTY_WRITE:
-        this.hostTty.write(message);
-        return;
+        this.hostTty.write(message)
+        return
       case OwnerControlType.HOST_TTY_READ:
-        this.hostTty.read(message);
-        return;
+        this.hostTty.read(message)
+        return
       case OwnerControlType.HOST_TTY_READ_CANCEL:
-        this.hostTty.cancelRead(message);
-        return;
+        this.hostTty.cancelRead(message)
+        return
       case OwnerControlType.HOST_TTY_RESIZE:
-        this.hostTty.resize(message);
-        return;
+        this.hostTty.resize(message)
+        return
       case OwnerControlType.HOST_TTY_CLOSE:
-        this.roots.get(message.root)?.ttys.closeHold(HOST_TTY_IMAGE_KEY, message.endpointId);
-        return;
+        this.roots.get(message.root)?.ttys.closeHold(HOST_TTY_IMAGE_KEY, message.endpointId)
+        return
       case OwnerControlType.FORK_CONTEXT_FENCED:
       case OwnerControlType.FORK_CONTEXT_RESUMED:
-        this.forkFence.acknowledge(message.id, message.ok, message.errno);
-        return;
+        this.forkFence.acknowledge(message.id, message.ok, message.errno)
+        return
       case OwnerControlType.CONFIRM_PROCESS: {
-        const root = this.roots.get(message.root);
+        const root = this.roots.get(message.root)
         if (!root) {
           this.postPageMessage({
             type: OwnerPageType.PROCESS_CONFIRMED,
@@ -710,12 +710,12 @@ export class ProcessOwnerService {
             pid: message.pid,
             job: 0,
             autoReaped: false,
-          });
-          return;
+          })
+          return
         }
         // The page's request is unchecked: only the literal `true` asks to retire the row.
-        const retire: unknown = message.retire;
-        const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true);
+        const retire: unknown = message.retire
+        const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true)
         this.postPageMessage({
           type: OwnerPageType.PROCESS_CONFIRMED,
           id: message.id,
@@ -723,33 +723,33 @@ export class ProcessOwnerService {
           pid: confirmed.pid,
           job: confirmed.job,
           autoReaped: confirmed.autoReaped,
-        });
-        return;
+        })
+        return
       }
     }
   }
 
   /** Sequence state exists only while the image is registered; a late forward never recreates it. */
   private noticeReceived(key: number, seq: number): void {
-    const received = this.received.get(key);
-    if (received === undefined || !(seq > received)) return;
-    this.received.set(key, seq);
-    this.fence.changed();
+    const received = this.received.get(key)
+    if (received === undefined || !(seq > received)) return
+    this.received.set(key, seq)
+    this.fence.changed()
   }
 
   private register(
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.IMAGE }>,
   ): void {
-    const root = this.roots.get(message.root);
+    const root = this.roots.get(message.root)
     if (!root || !this.doorbell) {
-      refuseImage(message);
-      return;
+      refuseImage(message)
+      return
     }
-    const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
+    const lane = new OwnerLaneView({ lane: message.lane, body: message.body })
     const park =
       message.parkLane && message.parkLane.byteLength >= 4
         ? new Int32Array(message.parkLane, 0, 1)
-        : undefined;
+        : undefined
     const image: OwnerImage = {
       key: message.key,
       holder: message.key,
@@ -766,17 +766,17 @@ export class ProcessOwnerService {
       lane,
       ...(park ? { park } : {}),
       retired: false,
-    };
-    if (park) addImagePark(root, message.pid, park);
-    if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
-      refuseImage(message);
-      return;
     }
-    this.images.set(message.key, image);
-    this.received.set(message.key, 0);
-    let row: ReturnType<typeof directoryState> | undefined;
+    if (park) addImagePark(root, message.pid, park)
+    if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
+      refuseImage(message)
+      return
+    }
+    this.images.set(message.key, image)
+    this.received.set(message.key, 0)
+    let row: ReturnType<typeof directoryState> | undefined
     try {
-      row = directoryState(image.handle);
+      row = directoryState(image.handle)
       if (row.parentPid !== 0) {
         addLogicalMember(
           root,
@@ -785,7 +785,7 @@ export class ProcessOwnerService {
           message.pid,
           message.generation,
           row,
-        );
+        )
       }
     } catch {
       /* Row already collected before registration arrived. */
@@ -799,9 +799,9 @@ export class ProcessOwnerService {
         generation: message.generation,
         parkLane: message.parkLane,
         ...(row ? { row } : {}),
-      });
+      })
     // The image may have published before its registration arrived: adding it scans it.
-    this.doorbell.add(message.key, lane, message.kickPort);
+    this.doorbell.add(message.key, lane, message.kickPort)
   }
 
   /**
@@ -813,37 +813,37 @@ export class ProcessOwnerService {
   private admitThread(
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.ADMIT_THREAD }>,
   ): void {
-    const main = this.images.get(message.mainImage);
-    const threads = main?.root.threads;
-    const row = main && !main.retired ? this.liveRow(main) : undefined;
+    const main = this.images.get(message.mainImage)
+    const threads = main?.root.threads
+    const row = main && !main.retired ? this.liveRow(main) : undefined
     if (!main || !row || !threads || !this.doorbell) {
-      refuseImage(message);
-      return;
+      refuseImage(message)
+      return
     }
     try {
       threads.admitThread(main.handle, main.generation, {
         key: message.key,
         parkLane: message.parkLane,
-      });
+      })
     } catch (error) {
-      if (!(error instanceof ProcessError)) throw error;
-      refuseImage(message);
-      return;
+      if (!(error instanceof ProcessError)) throw error
+      refuseImage(message)
+      return
     }
-    const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
-    const park = new Int32Array(message.parkLane, 0, 1);
+    const lane = new OwnerLaneView({ lane: message.lane, body: message.body })
+    const park = new Int32Array(message.parkLane, 0, 1)
     const image: OwnerImage = {
       ...threadImageBase(main),
       key: message.key,
       lane,
       park,
       retired: false,
-    };
-    addImagePark(main.root, main.handle.pid, park);
-    this.images.set(message.key, image);
-    this.received.set(message.key, 0);
-    threads.settlePermits(main.handle.pid, row);
-    this.doorbell.add(message.key, lane, message.kickPort);
+    }
+    addImagePark(main.root, main.handle.pid, park)
+    this.images.set(message.key, image)
+    this.received.set(message.key, 0)
+    threads.settlePermits(main.handle.pid, row)
+    this.doorbell.add(message.key, lane, message.kickPort)
   }
 
   /**
@@ -853,39 +853,39 @@ export class ProcessOwnerService {
    */
   private releaseTtyHold(contextKey: number, endpointId: number): void {
     for (const image of this.images.values()) {
-      if (image.contextKey !== contextKey) continue;
-      image.root.ttys.closeHold(image.holder, endpointId);
-      return;
+      if (image.contextKey !== contextKey) continue
+      image.root.ttys.closeHold(image.holder, endpointId)
+      return
     }
   }
 
   private liveRow(image: OwnerImage): ReturnType<typeof directoryState> | undefined {
     try {
-      return directoryState(image.handle);
+      return directoryState(image.handle)
     } catch (error) {
-      if (!isCollectedProcess(error)) throw error;
-      return undefined;
+      if (!isCollectedProcess(error)) throw error
+      return undefined
     }
   }
 
   private onDoorbellWake(): void {
     for (const root of this.roots.values()) {
-      if (root.ttys.parkedWaiterCount > 0) root.ttys.pruneCancelledWaiters();
-      reconcilePendingLogicalStops(root);
+      if (root.ttys.parkedWaiterCount > 0) root.ttys.pruneCancelledWaiters()
+      reconcilePendingLogicalStops(root)
     }
   }
 
   private reconcileRootLifecycles(root: OwnerRoot): void {
-    reconcileOwnerGroupLifecycles(root, (outcome) => this.postSignalNotice(root.key, outcome));
+    reconcileOwnerGroupLifecycles(root, (outcome) => this.postSignalNotice(root.key, outcome))
   }
 
   private resolveLiveImageRow(imageKey: number): ReturnType<typeof directoryState> | undefined {
-    const image = this.images.get(imageKey);
-    if (!image || !this.isImageCurrent(image)) return undefined;
+    const image = this.images.get(imageKey)
+    if (!image || !this.isImageCurrent(image)) return undefined
     try {
-      return directoryState(image.handle);
+      return directoryState(image.handle)
     } catch {
-      return undefined;
+      return undefined
     }
   }
 
@@ -895,73 +895,73 @@ export class ProcessOwnerService {
    * `EIO` and a background write goes through, as on Linux for a thread that blocks them.
    */
   private isCallerSignalIgnoredOrBlocked(caller: TtyCaller, signal: number): boolean {
-    if (callerSignalClaim(caller) !== SignalClaim.MAIN) return true;
-    const row = this.resolveLiveImageRow(caller.imageKey);
-    if (!row) return false;
+    if (callerSignalClaim(caller) !== SignalClaim.MAIN) return true
+    const row = this.resolveLiveImageRow(caller.imageKey)
+    if (!row) return false
     try {
-      const cell = controlLoad(row.signals.signalState, signal);
-      return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0;
+      const cell = controlLoad(row.signals.signalState, signal)
+      return (cell & 3) === SignalDisposition.IGNORE || (cell & SIGNAL_BLOCKED) !== 0
     } catch {
-      return false;
+      return false
     }
   }
 
   private isCallerSignalPending(caller: TtyCaller): boolean {
-    if (caller.forkChild) return false;
-    const row = this.resolveLiveImageRow(caller.imageKey);
-    if (!row) return false;
+    if (caller.forkChild) return false
+    const row = this.resolveLiveImageRow(caller.imageKey)
+    if (!row) return false
     try {
-      return claimedSignalPending(callerSignalClaim(caller), row.signals);
+      return claimedSignalPending(callerSignalClaim(caller), row.signals)
     } catch {
-      return false;
+      return false
     }
   }
 
   private handleTtyRetainTransfer(
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.TTY_RETAIN_TRANSFER }>,
   ): void {
-    const root = this.roots.get(message.root);
-    const image = this.images.get(message.imageKey);
+    const root = this.roots.get(message.root)
+    const image = this.images.get(message.imageKey)
     if (!root || !image) {
       this.postPageMessage({
         type: OwnerPageType.TTY_TRANSFER_RETAINED,
         id: message.id,
         ok: false,
         errno: ProcessErrno.SRCH,
-      });
-      return;
+      })
+      return
     }
     try {
-      const transfer = root.ttys.retainTransfer(image.holder, message.endpointId);
+      const transfer = root.ttys.retainTransfer(image.holder, message.endpointId)
       this.postPageMessage({
         type: OwnerPageType.TTY_TRANSFER_RETAINED,
         id: message.id,
         ok: true,
         transfer,
-      });
+      })
     } catch (error) {
       this.postPageMessage({
         type: OwnerPageType.TTY_TRANSFER_RETAINED,
         id: message.id,
         ok: false,
         errno: spawnError(error).errno,
-      });
+      })
     }
   }
 
   /** One claimed request from the doorbell's scan, served as its own task. */
   private serve(key: number, request: OwnerRequestCopy): void {
-    const image = this.images.get(key);
-    if (!image || image.retired) return;
-    this.track(key, this.imageRequest(image, request));
+    const image = this.images.get(key)
+    if (!image || image.retired) return
+    this.track(key, this.imageRequest(image, request))
   }
 
   private track(key: number, request: Promise<unknown>): void {
-    const requests = this.inflight.get(key) ?? new Set<Promise<unknown>>();
-    this.inflight.set(key, requests);
-    requests.add(request);
-    const settled = () => void requests.delete(request);
-    void request.then(settled, settled);
+    const requests = this.inflight.get(key) ?? new Set<Promise<unknown>>()
+    this.inflight.set(key, requests)
+    requests.add(request)
+    const settled = () => void requests.delete(request)
+    void request.then(settled, settled)
   }
 
   /**
@@ -969,54 +969,54 @@ export class ProcessOwnerService {
    * so nothing here still holds the root's buffers, and the work they accepted has finished.
    */
   private releaseRoot(key: number): void {
-    const root = this.roots.get(key);
-    root?.pipeDirectory.clear();
-    root?.ttys.dispose();
-    root?.timers?.dispose();
-    this.roots.delete(key);
-    this.releasedRoots.add(key);
-    this.releaseRootSignalAcks(key);
-    this.forkFence.releaseRoot(key);
-    this.hostTty.cancelRoot(key);
-    this.rootUnreferenced(key);
+    const root = this.roots.get(key)
+    root?.pipeDirectory.clear()
+    root?.ttys.dispose()
+    root?.timers?.dispose()
+    this.roots.delete(key)
+    this.releasedRoots.add(key)
+    this.releaseRootSignalAcks(key)
+    this.forkFence.releaseRoot(key)
+    this.hostTty.cancelRoot(key)
+    this.rootUnreferenced(key)
   }
 
   private handleTimerFatal(root: OwnerRoot, fatalPids: readonly number[], signal: number): void {
-    if (this.faulted || !this.live(root)) return;
-    this.reconcileRootLifecycles(root);
+    if (this.faulted || !this.live(root)) return
+    this.reconcileRootLifecycles(root)
     this.postPageMessage({
       type: OwnerPageType.SIGNAL_NOTICE,
       root: root.key,
       pids: fatalPids,
       fatalPids,
       signal,
-    });
+    })
   }
 
   private acknowledgeSignal(id: number, ok: boolean, errno?: number): void {
-    const pending = this.signalAcks.get(id);
-    if (!pending) return;
-    this.signalAcks.delete(id);
-    pending.resolve(ok ? 0 : -(errno ?? WASI_EIO));
+    const pending = this.signalAcks.get(id)
+    if (!pending) return
+    this.signalAcks.delete(id)
+    pending.resolve(ok ? 0 : -(errno ?? WASI_EIO))
   }
 
   private releaseRootSignalAcks(root: number): void {
     for (const [id, pending] of Array.from(this.signalAcks)) {
-      if (pending.root !== root) continue;
-      this.signalAcks.delete(id);
-      pending.resolve(-ProcessErrno.SRCH);
+      if (pending.root !== root) continue
+      this.signalAcks.delete(id)
+      pending.resolve(-ProcessErrno.SRCH)
     }
   }
 
   private releaseAllSignalAcks(): void {
-    for (const pending of Array.from(this.signalAcks.values())) pending.resolve(-WASI_EIO);
-    this.signalAcks.clear();
+    for (const pending of Array.from(this.signalAcks.values())) pending.resolve(-WASI_EIO)
+    this.signalAcks.clear()
   }
 
   private handleExecCommit(
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.EXEC_COMMIT }>,
   ): void {
-    const root = this.roots.get(message.root);
+    const root = this.roots.get(message.root)
     if (!root) {
       this.postPageMessage({
         type: OwnerPageType.EXEC_COMMITTED,
@@ -1024,20 +1024,20 @@ export class ProcessOwnerService {
         ok: false,
         fatal: 0,
         errno: ProcessErrno.SRCH,
-      });
-      return;
+      })
+      return
     }
-    let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED }>;
+    let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED }>
     try {
-      const outcome = serveExecCommit(root, message.slot, message.pid, message.generation);
-      if (outcome.fatal !== 0) this.reconcileRootLifecycles(root);
+      const outcome = serveExecCommit(root, message.slot, message.pid, message.generation)
+      if (outcome.fatal !== 0) this.reconcileRootLifecycles(root)
       reply = {
         type: OwnerPageType.EXEC_COMMITTED,
         id: message.id,
         ok: outcome.ok,
         fatal: outcome.fatal,
         ...(outcome.errno === undefined ? {} : { errno: outcome.errno }),
-      };
+      }
     } catch (error) {
       reply = {
         type: OwnerPageType.EXEC_COMMITTED,
@@ -1045,22 +1045,22 @@ export class ProcessOwnerService {
         ok: false,
         fatal: 0,
         errno: spawnError(error).errno,
-      };
+      }
     }
-    this.postPageMessage(reply);
+    this.postPageMessage(reply)
   }
 
   private handlePageSignal(
     id: number,
     rootKey: number,
     run: (root: OwnerRoot) => {
-      readonly found: boolean;
-      readonly delivered: boolean;
-      readonly pids: readonly number[];
-      readonly fatalPids: readonly number[];
+      readonly found: boolean
+      readonly delivered: boolean
+      readonly pids: readonly number[]
+      readonly fatalPids: readonly number[]
     },
   ): void {
-    const root = this.roots.get(rootKey);
+    const root = this.roots.get(rootKey)
     if (!root) {
       this.postPageMessage({
         type: OwnerPageType.SIGNAL_RESULT,
@@ -1071,13 +1071,13 @@ export class ProcessOwnerService {
         pids: [],
         fatalPids: [],
         errno: ProcessErrno.SRCH,
-      });
-      return;
+      })
+      return
     }
-    let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.SIGNAL_RESULT }>;
+    let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.SIGNAL_RESULT }>
     try {
-      const outcome = run(root);
-      if (outcome.fatalPids.length > 0) this.reconcileRootLifecycles(root);
+      const outcome = run(root)
+      if (outcome.fatalPids.length > 0) this.reconcileRootLifecycles(root)
       reply = {
         type: OwnerPageType.SIGNAL_RESULT,
         id,
@@ -1086,7 +1086,7 @@ export class ProcessOwnerService {
         delivered: outcome.delivered,
         pids: outcome.pids,
         fatalPids: outcome.fatalPids,
-      };
+      }
     } catch (error) {
       reply = {
         type: OwnerPageType.SIGNAL_RESULT,
@@ -1097,143 +1097,143 @@ export class ProcessOwnerService {
         pids: [],
         fatalPids: [],
         errno: spawnError(error).errno,
-      };
+      }
     }
-    this.postPageMessage(reply);
+    this.postPageMessage(reply)
   }
 
   private rootUnreferenced(key: number): void {
-    if (!this.releasedRoots.has(key)) return;
-    for (const image of this.images.values()) if (image.root.key === key) return;
-    this.releasedRoots.delete(key);
-    this.postPageMessage({ type: OwnerPageType.ROOT_RETIRED, key });
+    if (!this.releasedRoots.has(key)) return
+    for (const image of this.images.values()) if (image.root.key === key) return
+    this.releasedRoots.delete(key)
+    this.postPageMessage({ type: OwnerPageType.ROOT_RETIRED, key })
   }
 
   /** False once the page released `root`: its buffers take no new work. */
   private live(root: OwnerRoot): boolean {
-    return this.roots.get(root.key) === root;
+    return this.roots.get(root.key) === root
   }
 
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
-    const image = this.images.get(key);
-    if (image?.retired) return;
+    const image = this.images.get(key)
+    if (image?.retired) return
     if (image) {
-      image.retired = true;
-      image.root.threads?.retire(key);
-      clearImagePark(image, true);
+      image.retired = true
+      image.root.threads?.retire(key)
+      clearImagePark(image, true)
     }
-    this.doorbell?.delete(key);
-    this.doorbell?.rescan();
+    this.doorbell?.delete(key)
+    this.doorbell?.rescan()
     // Ends the image's claimed fences: their sequence state goes with the image.
-    this.received.delete(key);
-    this.fence.changed();
+    this.received.delete(key)
+    this.fence.changed()
     if (image) {
-      image.root.ttys.retireImage(key);
-      this.reconcileRootLifecycles(image.root);
+      image.root.ttys.retireImage(key)
+      this.reconcileRootLifecycles(image.root)
     }
-    const requests = Array.from(this.inflight.get(key) ?? []);
+    const requests = Array.from(this.inflight.get(key) ?? [])
     void Promise.allSettled(requests)
       .then(() => this.settleRetiredFork(image))
       .then((settled) => {
-        if (!settled || this.faulted) return;
-        this.images.delete(key);
-        this.inflight.delete(key);
-        this.postPageMessage({ type: OwnerPageType.IMAGE_SETTLED, key });
-        if (image) this.rootUnreferenced(image.root.key);
-      });
+        if (!settled || this.faulted) return
+        this.images.delete(key)
+        this.inflight.delete(key)
+        this.postPageMessage({ type: OwnerPageType.IMAGE_SETTLED, key })
+        if (image) this.rootUnreferenced(image.root.key)
+      })
   }
 
   private settleRetiredFork(image: OwnerImage | undefined): Promise<boolean> {
-    if (this.faulted) return Promise.resolve(false);
-    if (!image) return Promise.resolve(true);
+    if (this.faulted) return Promise.resolve(false)
+    if (!image) return Promise.resolve(true)
     return retireForkReservation(image, {
       ...(this.kernel ? { kernel: this.kernel } : {}),
       fault: (error) => this.faultOwner(error),
       forkDisposed: (imageKey, pid) => {
-        this.postPageMessage({ type: OwnerPageType.FORK_DISPOSED, key: imageKey, pid });
+        this.postPageMessage({ type: OwnerPageType.FORK_DISPOSED, key: imageKey, pid })
       },
       fenceForkContext: (img) =>
         img.root.fenceForkContexts && !this.faulted
           ? this.forkFence.fence(img.root.key, img.key).catch(() => {})
           : Promise.resolve(),
-    });
+    })
   }
 
   private async imageRequest(image: OwnerImage, copy: OwnerRequestCopy): Promise<void> {
-    const lane = image.lane;
-    const id = copy.id;
-    let result: number;
-    let replyPayload: Uint8Array | undefined;
-    let isTtyOp = false;
-    let emitRefused = true;
+    const lane = image.lane
+    const id = copy.id
+    let result: number
+    let replyPayload: Uint8Array | undefined
+    let isTtyOp = false
+    let emitRefused = true
     try {
       if (this.faulted || !this.live(image.root))
-        throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image");
-      if ("errno" in copy) throw new ProcessError(copy.errno, "request body is invalid");
-      const frame = decodeOwnerRequestFrame(copy.body, copy.length);
+        throw new ProcessError(ProcessErrno.SRCH, "process owner no longer serves this image")
+      if ("errno" in copy) throw new ProcessError(copy.errno, "request body is invalid")
+      const frame = decodeOwnerRequestFrame(copy.body, copy.length)
       switch (frame.kind) {
         case OwnerRequestKind.SPAWN:
-          result = await this.claimedSpawn(image, lane, id, frame.body);
-          break;
+          result = await this.claimedSpawn(image, lane, id, frame.body)
+          break
         case OwnerRequestKind.KILL_PID:
-          emitRefused = false;
+          emitRefused = false
           result = await this.claimedSignal(image, () =>
             serveGuestKillPid(image, frame.pid, frame.signal),
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.KILL_JOB:
-          emitRefused = false;
+          emitRefused = false
           result = await this.claimedSignal(image, () =>
             serveGuestKillJob(image, frame.job, frame.signal),
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.SETPGID:
-          emitRefused = false;
+          emitRefused = false
           result = await this.claimedGroupChange(image, () =>
             serveGuestSetpgid(image, frame.pid, frame.pgid),
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.SETSID:
-          emitRefused = false;
-          result = await this.claimedGroupChange(image, () => serveGuestSetsid(image));
-          break;
+          emitRefused = false
+          result = await this.claimedGroupChange(image, () => serveGuestSetsid(image))
+          break
         case OwnerRequestKind.KILL_GROUP:
-          emitRefused = false;
+          emitRefused = false
           result = await this.claimedSignal(image, () =>
             serveGuestKillGroup(image, frame.pgid, frame.signal),
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.SIGNAL_DISPOSITION:
-          emitRefused = false;
+          emitRefused = false
           result = await this.claimedStopControl(image, (preSwept) =>
             serveGuestSignalDisposition(image, frame.signal, frame.mode, preSwept),
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.SIGNAL_MASK:
-          emitRefused = false;
-          ({ result, replyPayload } = await this.claimedSignalMaskReply(
+          emitRefused = false
+          ;({ result, replyPayload } = await this.claimedSignalMaskReply(
             image,
             frame.how,
             frame.set,
-          ));
-          break;
+          ))
+          break
         case OwnerRequestKind.DEFAULT_STOP:
-          emitRefused = false;
+          emitRefused = false
           result = await this.claimedStopControl(image, (preSwept) =>
             serveGuestDefaultStop(image, frame.signal, preSwept),
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.START_STATUS:
-          emitRefused = false;
-          checkSignalCaller(image);
-          result = readSpawnStartReceipt(image.root, image.handle.pid, frame.pid);
-          break;
+          emitRefused = false
+          checkSignalCaller(image)
+          result = readSpawnStartReceipt(image.root, image.handle.pid, frame.pid)
+          break
         case OwnerRequestKind.RELEASE_START_STATUS:
-          emitRefused = false;
-          checkSignalCaller(image);
-          result = releaseSpawnStartReceipt(image.root, image.handle.pid, frame.pid);
-          break;
+          emitRefused = false
+          checkSignalCaller(image)
+          result = releaseSpawnStartReceipt(image.root, image.handle.pid, frame.pid)
+          break
         case OwnerRequestKind.ITIMER_GET:
         case OwnerRequestKind.ITIMER_SET:
         case OwnerRequestKind.TIMER_CREATE:
@@ -1242,10 +1242,10 @@ export class ProcessOwnerService {
         case OwnerRequestKind.TIMER_GETOVERRUN:
         case OwnerRequestKind.TIMER_DELETE:
         case OwnerRequestKind.CLAIM_TIMER_SIGNAL:
-          emitRefused = false;
-          checkSignalCaller(image);
-          ({ result, replyPayload } = serveTimerOwnerRequest(image, frame));
-          break;
+          emitRefused = false
+          checkSignalCaller(image)
+          ;({ result, replyPayload } = serveTimerOwnerRequest(image, frame))
+          break
         case OwnerRequestKind.TTY_OPENPT:
         case OwnerRequestKind.TTY_OPEN_PEER:
         case OwnerRequestKind.TTY_OPEN_SLAVE:
@@ -1255,26 +1255,26 @@ export class ProcessOwnerService {
         case OwnerRequestKind.TTY_IOCTL:
         case OwnerRequestKind.TTY_CLOSE:
         case OwnerRequestKind.TTY_DESCRIBE: {
-          emitRefused = false;
-          isTtyOp = true;
+          emitRefused = false
+          isTtyOp = true
           const ttyReply = serveGuestTtyRequest(image, frame, this.isImageCurrent(image), () =>
             this.ttyParkContext(image, lane, id),
-          );
-          if (ttyReply.parked) return;
-          result = ttyReply.result;
-          replyPayload = ttyReply.replyPayload;
-          break;
+          )
+          if (ttyReply.parked) return
+          result = ttyReply.result
+          replyPayload = ttyReply.replyPayload
+          break
         }
         case OwnerRequestKind.FORK_RESERVE:
-          emitRefused = false;
-          result = await serveForkReserve(image, this.forkHost());
-          break;
+          emitRefused = false
+          result = await serveForkReserve(image, this.forkHost())
+          break
         case OwnerRequestKind.FORK_CANCEL:
-          emitRefused = false;
-          result = await serveForkCancel(image, frame.reservationPid, this.forkHost());
-          break;
+          emitRefused = false
+          result = await serveForkCancel(image, frame.reservationPid, this.forkHost())
+          break
         case OwnerRequestKind.FORK_EXIT:
-          emitRefused = false;
+          emitRefused = false
           result = await serveForkExit(
             image,
             frame.reservationPid,
@@ -1282,8 +1282,8 @@ export class ProcessOwnerService {
             frame.outcomeCode,
             this.forkHost(),
             { id },
-          );
-          break;
+          )
+          break
         case OwnerRequestKind.FORK_EXEC:
           result = await this.claimedForkExec(
             image,
@@ -1292,17 +1292,17 @@ export class ProcessOwnerService {
             frame.reservationPid,
             frame.signals,
             frame.body,
-          );
-          break;
+          )
+          break
         default:
-          throw new ProcessError(ProcessErrno.INVAL, "unknown owner request kind");
+          throw new ProcessError(ProcessErrno.INVAL, "unknown owner request kind")
       }
     } catch (error) {
       // A fault ends the turn with no disposition: the page drops the dead owner's messages.
-      if (error instanceof OwnerFaulted) return;
-      result = -spawnError(error).errno;
+      if (error instanceof OwnerFaulted) return
+      result = -spawnError(error).errno
     }
-    if (this.faulted) return;
+    if (this.faulted) return
     // Every claimed spawn (or undecodable frame that may have posted an attachment) gets one
     // disposition before DONE: a payload, or this refusal. Non-attachment ops emit neither.
     if (
@@ -1310,32 +1310,32 @@ export class ProcessOwnerService {
       result < 0 &&
       !this.postPageMessage({ type: OwnerPageType.REFUSED, key: image.key, id })
     )
-      return;
-    lane.complete(id, result, isTtyOp ? (replyPayload ?? EMPTY_TTY_REPLY) : replyPayload);
-    wakeDirectory(image.handle.directory);
-    if (image.park) wakeParkWord(image.park);
+      return
+    lane.complete(id, result, isTtyOp ? (replyPayload ?? EMPTY_TTY_REPLY) : replyPayload)
+    wakeDirectory(image.handle.directory)
+    if (image.park) wakeParkWord(image.park)
   }
 
   private isImageCurrent(image: OwnerImage): boolean {
-    if (image.retired || this.faulted || !this.live(image.root)) return false;
+    if (image.retired || this.faulted || !this.live(image.root)) return false
     try {
-      const state = directoryState(image.handle);
+      const state = directoryState(image.handle)
       return (
         controlLoad(state.imageAdmission) === image.generation &&
         readOutcome(state.signals.outcome) === null
-      );
+      )
     } catch {
-      return false;
+      return false
     }
   }
 
   private resolveLiveTtyCaller(imageKey: number): TtyCaller | undefined {
-    const image = this.images.get(imageKey);
-    if (!image || !this.isImageCurrent(image)) return undefined;
+    const image = this.images.get(imageKey)
+    if (!image || !this.isImageCurrent(image)) return undefined
     try {
-      return buildOwnerTtyCaller(image, true);
+      return buildOwnerTtyCaller(image, true)
     } catch {
-      return undefined;
+      return undefined
     }
   }
 
@@ -1346,14 +1346,14 @@ export class ProcessOwnerService {
       id,
       () => this.isImageCurrent(image),
       () => this.faulted,
-    );
+    )
   }
 
   private async claimedGroupChange(
     image: OwnerImage,
     run: () => GroupChangeOutcome,
   ): Promise<number> {
-    const outcome = run();
+    const outcome = run()
     if (outcome.swept.length > 0) {
       // Wait for host reconciliation of unrelated swept jobs, without overwriting an
       // already-committed membership mutation or POSIX error with an unrelated ack failure.
@@ -1361,30 +1361,30 @@ export class ProcessOwnerService {
         pids: outcome.swept,
         fatalPids: outcome.swept,
         signal: Signal.SIGKILL,
-      }));
+      }))
     }
-    this.reconcileRootLifecycles(image.root);
-    return outcome.result;
+    this.reconcileRootLifecycles(image.root)
+    return outcome.result
   }
 
   private async claimedStopControl(
     image: OwnerImage,
     run: (preSwept: readonly number[]) => {
-      readonly result: number;
-      readonly fatalPids: readonly number[];
-      readonly fatalSignal: number;
+      readonly result: number
+      readonly fatalPids: readonly number[]
+      readonly fatalSignal: number
     },
   ): Promise<number> {
-    const preSwept = checkSignalCaller(image);
-    const outcome = run(preSwept);
+    const preSwept = checkSignalCaller(image)
+    const outcome = run(preSwept)
     if (outcome.fatalPids.length > 0) {
       await this.claimedSignal(image, () => ({
         pids: outcome.fatalPids,
         fatalPids: outcome.fatalPids,
         signal: outcome.fatalSignal,
-      }));
+      }))
     }
-    return outcome.result;
+    return outcome.result
   }
 
   private async claimedSignalMaskReply(
@@ -1392,37 +1392,37 @@ export class ProcessOwnerService {
     how: number,
     set: bigint | undefined,
   ): Promise<{ readonly result: number; readonly replyPayload: Uint8Array }> {
-    const preSwept = checkSignalCaller(image);
-    const outcome = serveGuestSignalMask(image, how, set, preSwept);
+    const preSwept = checkSignalCaller(image)
+    const outcome = serveGuestSignalMask(image, how, set, preSwept)
     if (outcome.fatalPids.length > 0) {
       await this.claimedSignal(image, () => ({
         pids: outcome.fatalPids,
         fatalPids: outcome.fatalPids,
         signal: outcome.fatalSignal,
-      }));
+      }))
     }
-    return { result: outcome.result, replyPayload: encodeSignalMaskReply(outcome.previous) };
+    return { result: outcome.result, replyPayload: encodeSignalMaskReply(outcome.previous) }
   }
 
   private async claimedSignal(image: OwnerImage, run: () => GuestSignalOutcome): Promise<number> {
-    const outcome = run();
-    if (outcome.fatalPids.length > 0) this.reconcileRootLifecycles(image.root);
-    if (outcome.pids.length === 0) return 0;
-    const waitAck = image.root.acknowledgeSignals === true && outcome.fatalPids.length > 0;
+    const outcome = run()
+    if (outcome.fatalPids.length > 0) this.reconcileRootLifecycles(image.root)
+    if (outcome.pids.length === 0) return 0
+    const waitAck = image.root.acknowledgeSignals === true && outcome.fatalPids.length > 0
     if (!waitAck) {
-      this.postSignalNotice(image.root.key, outcome);
-      return 0;
+      this.postSignalNotice(image.root.key, outcome)
+      return 0
     }
-    const ack = this.nextSignalAck++;
-    const acknowledged = Promise.withResolvers<number>();
-    this.signalAcks.set(ack, { root: image.root.key, resolve: acknowledged.resolve });
+    const ack = this.nextSignalAck++
+    const acknowledged = Promise.withResolvers<number>()
+    this.signalAcks.set(ack, { root: image.root.key, resolve: acknowledged.resolve })
     try {
-      this.postSignalNotice(image.root.key, outcome, ack);
+      this.postSignalNotice(image.root.key, outcome, ack)
     } catch (error) {
-      this.signalAcks.delete(ack);
-      throw error;
+      this.signalAcks.delete(ack)
+      throw error
     }
-    return acknowledged.promise;
+    return acknowledged.promise
   }
 
   private postSignalNotice(root: number, outcome: GuestSignalOutcome, ack?: number): void {
@@ -1433,8 +1433,8 @@ export class ProcessOwnerService {
       fatalPids: outcome.fatalPids,
       signal: outcome.signal,
       ...(ack === undefined ? {} : { ack }),
-    });
-    if (!posted) throw new OwnerFaulted();
+    })
+    if (!posted) throw new OwnerFaulted()
   }
 
   /**
@@ -1448,10 +1448,10 @@ export class ProcessOwnerService {
     request: unknown,
   ): Promise<number> {
     if (bodyNeedsAttachment(request) && lane.attached() !== id)
-      throw new ProcessError(ProcessErrno.INVAL, "spawn attachment was not posted");
-    const named = namedPipeIds(request);
-    if (named.length) await this.fence.wait(image, lane, named);
-    return this.spawn(image, request, { id });
+      throw new ProcessError(ProcessErrno.INVAL, "spawn attachment was not posted")
+    const named = namedPipeIds(request)
+    if (named.length) await this.fence.wait(image, lane, named)
+    return this.spawn(image, request, { id })
   }
 
   private async claimedForkExec(
@@ -1463,10 +1463,10 @@ export class ProcessOwnerService {
     request: unknown,
   ): Promise<number> {
     if (bodyNeedsAttachment(request) && lane.attached() !== id)
-      throw new ProcessError(ProcessErrno.INVAL, "fork-exec attachment was not posted");
-    const named = namedPipeIds(request);
-    if (named.length) await this.fence.wait(image, lane, named);
-    return serveForkExec(image, reservationPid, signals, request, this.forkHost(), { id });
+      throw new ProcessError(ProcessErrno.INVAL, "fork-exec attachment was not posted")
+    const named = namedPipeIds(request)
+    if (named.length) await this.fence.wait(image, lane, named)
+    return serveForkExec(image, reservationPid, signals, request, this.forkHost(), { id })
   }
 
   private forkHost(): OwnerForkHost {
@@ -1474,7 +1474,7 @@ export class ProcessOwnerService {
       ...(this.kernel ? { kernel: this.kernel } : {}),
       launch: (payload) => this.launch(payload),
       forkDisposed: (key, pid) => {
-        this.postPageMessage({ type: OwnerPageType.FORK_DISPOSED, key, pid });
+        this.postPageMessage({ type: OwnerPageType.FORK_DISPOSED, key, pid })
       },
       fenceForkContext: (img) =>
         img.root.fenceForkContexts && !this.faulted
@@ -1485,12 +1485,12 @@ export class ProcessOwnerService {
           ? this.forkFence.resume(img.root.key, img.key, target)
           : Promise.resolve(),
       fault: (error) => {
-        this.faultOwner(error);
-        throw new OwnerFaulted();
+        this.faultOwner(error)
+        throw new OwnerFaulted()
       },
       report: (error) => reportError(error),
       ...(this.barrier ? { barrier: this.barrier } : {}),
-    };
+    }
   }
 
   private spawn(image: OwnerImage, request: unknown, source: OwnerRequestSource): Promise<number> {
@@ -1504,68 +1504,68 @@ export class ProcessOwnerService {
         ...(this.barrier ? { barrier: this.barrier } : {}),
       },
       source,
-    );
+    )
   }
 
   /** A failed post faults the owner and unwinds the turn: nothing after it may run. */
   private launch(payload: OwnerLaunchPayload): void {
-    if (!this.postPageMessage({ type: OwnerPageType.LAUNCH, payload })) throw new OwnerFaulted();
+    if (!this.postPageMessage({ type: OwnerPageType.LAUNCH, payload })) throw new OwnerFaulted()
   }
 
   private postPageMessage(message: OwnerPageMessage): boolean {
-    if (this.faulted) return false;
+    if (this.faulted) return false
     try {
-      this.page.postMessage(message);
-      return true;
+      this.page.postMessage(message)
+      return true
     } catch (error) {
-      this.faultOwner(error);
-      return false;
+      this.faultOwner(error)
+      return false
     }
   }
 
   private faultOwner(error: unknown): void {
-    if (this.faulted) return;
-    this.faulted = true;
-    this.doorbell?.stop();
-    this.tick?.stop();
-    this.fence.changed();
-    this.releaseAllSignalAcks();
-    this.forkFence.releaseAll();
-    for (const image of this.images.values()) clearImagePark(image, true);
-    this.hostTty.clear();
+    if (this.faulted) return
+    this.faulted = true
+    this.doorbell?.stop()
+    this.tick?.stop()
+    this.fence.changed()
+    this.releaseAllSignalAcks()
+    this.forkFence.releaseAll()
+    for (const image of this.images.values()) clearImagePark(image, true)
+    this.hostTty.clear()
     for (const root of this.roots.values()) {
-      root.ttys.dispose();
-      root.timers?.dispose();
+      root.ttys.dispose()
+      root.timers?.dispose()
     }
-    this.reportFault(error);
+    this.reportFault(error)
   }
 
   /** Drop the lane, then tell the page once no call holds it: the page then frees its charge. */
   private releaseKernel(kernel: LaneKernel): void {
     void kernel.stopped().then(() => {
-      this.postPageMessage({ type: OwnerPageType.KERNEL_RELEASED });
-    });
+      this.postPageMessage({ type: OwnerPageType.KERNEL_RELEASED })
+    })
   }
 
   private reportFault(error: unknown): void {
     try {
-      this.page.postMessage({ type: OwnerPageType.FAULT, message: String(error) });
+      this.page.postMessage({ type: OwnerPageType.FAULT, message: String(error) })
     } catch {
-      this.reportFatalError(error);
+      this.reportFatalError(error)
     }
   }
 
   private reportFatalError(error: unknown): void {
     if (this.page.reportError) {
-      this.page.reportError(error);
-      return;
+      this.page.reportError(error)
+      return
     }
-    reportError(error);
+    reportError(error)
   }
 }
 
 function reportError(error: unknown): void {
   queueMicrotask(() => {
-    throw error;
-  });
+    throw error
+  })
 }

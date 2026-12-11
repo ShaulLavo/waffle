@@ -7,24 +7,24 @@
  */
 export function join(...parts: readonly string[]): string {
   for (const part of parts)
-    if (typeof part !== "string") throw new TypeError("A path must be a string");
-  const joined = parts.filter((part) => part.length > 0).join("/");
-  return joined === "" ? "." : normalize(joined);
+    if (typeof part !== "string") throw new TypeError("A path must be a string")
+  const joined = parts.filter((part) => part.length > 0).join("/")
+  return joined === "" ? "." : normalize(joined)
 }
 
 /** Drop empty and `.` segments, and fold each `..` into the segment before it. */
 function normalize(path: string): string {
-  const absolute = path.startsWith("/");
-  const trailing = path.endsWith("/");
-  const segments: string[] = [];
+  const absolute = path.startsWith("/")
+  const trailing = path.endsWith("/")
+  const segments: string[] = []
   for (const segment of path.split("/")) {
-    if (segment === "" || segment === ".") continue;
-    if (segment !== "..") segments.push(segment);
-    else if (segments.length > 0 && segments.at(-1) !== "..") segments.pop();
-    else if (!absolute) segments.push("..");
+    if (segment === "" || segment === ".") continue
+    if (segment !== "..") segments.push(segment)
+    else if (segments.length > 0 && segments.at(-1) !== "..") segments.pop()
+    else if (!absolute) segments.push("..")
   }
-  const body = segments.join("/");
-  if (absolute) return `/${body}${body && trailing ? "/" : ""}`;
-  if (body === "") return trailing ? "./" : ".";
-  return trailing ? `${body}/` : body;
+  const body = segments.join("/")
+  if (absolute) return `/${body}${body && trailing ? "/" : ""}`
+  if (body === "") return trailing ? "./" : "."
+  return trailing ? `${body}/` : body
 }

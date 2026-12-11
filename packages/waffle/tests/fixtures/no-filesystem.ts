@@ -1,4 +1,4 @@
-import { FilesystemError, type FileSystem } from "../../core/filesystem.js";
+import { FilesystemError, type FileSystem } from "../../core/filesystem.js"
 
 // Optional FileSystem members, including the nonblocking extensions the process ABI probes.
 const optionalCapabilities = new Set<PropertyKey>([
@@ -14,8 +14,8 @@ const optionalCapabilities = new Set<PropertyKey>([
   "ioReadiness",
   "ioPending",
   "readiness",
-]);
-const ENOTCAPABLE = 76;
+])
+const ENOTCAPABLE = 76
 
 /**
  * A filesystem for guests run with no preopens, such as trap fixtures. Optional capabilities are
@@ -24,10 +24,10 @@ const ENOTCAPABLE = 76;
 export function noFilesystem(): FileSystem {
   return new Proxy({} as FileSystem, {
     get(_target, key) {
-      if (optionalCapabilities.has(key)) return undefined;
+      if (optionalCapabilities.has(key)) return undefined
       return () => {
-        throw new FilesystemError(ENOTCAPABLE, `fixture has no filesystem: ${String(key)}`);
-      };
+        throw new FilesystemError(ENOTCAPABLE, `fixture has no filesystem: ${String(key)}`)
+      }
     },
-  });
+  })
 }

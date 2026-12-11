@@ -3,9 +3,9 @@
 The page owns the runtime and filesystem. Install the optional catalog without creating another runtime:
 
 ```ts
-import { procps } from "waffle-procps/programs";
+import { procps } from "waffle-procps/programs"
 
-await runtime.programs.onDemand(procps);
+await runtime.programs.onDemand(procps)
 // Or install only one canonical definition and its aliases:
 // await runtime.programs.onDemand(procps.pick("ps"));
 ```

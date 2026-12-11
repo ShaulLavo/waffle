@@ -1,5 +1,5 @@
-import { atomicsLoad, atomicsWaitAsyncFor } from "../intrinsics.ts";
-import { PipeDirection } from "../../core/slot-kind.js";
+import { atomicsLoad, atomicsWaitAsyncFor } from "../intrinsics.ts"
+import { PipeDirection } from "../../core/slot-kind.js"
 import {
   PipeState,
   REOPEN_REFUSED,
@@ -8,49 +8,49 @@ import {
   type PipeOptions,
   type PipeReservation,
   type PipeSharedHandle,
-} from "../pipes.js";
+} from "../pipes.js"
 
 /** Longest wait, in milliseconds, between a refused holder reopen and its next attempt. A relay
  * leaving the ring's section does not always notify, so the wait is bounded. */
-const HOLDER_REOPEN_RECHECK = 10;
+const HOLDER_REOPEN_RECHECK = 10
 
 /**
  * One pipe's shared state without an endpoint or a relay: what the process owner and the
  * page's receipt use to reserve, verify, bind and release a child's ends. It never disposes.
  */
 export class SharedPipe {
-  private readonly state: PipeState;
+  private readonly state: PipeState
   constructor(handle: PipeSharedHandle, options: Pick<PipeOptions, "allocateShared"> = {}) {
-    this.state = new PipeState(handle, options.allocateShared);
+    this.state = new PipeState(handle, options.allocateShared)
   }
   get id(): string {
-    return this.state.id;
+    return this.state.id
   }
   get closed(): boolean {
-    return this.state.closed;
+    return this.state.closed
   }
   ringCount(mode: PipeDirection): number {
-    return mode === PipeDirection.WRITE ? this.state.maxWriters : this.state.maxReaders;
+    return mode === PipeDirection.WRITE ? this.state.maxWriters : this.state.maxReaders
   }
   reserve(pid: number, mode: PipeDirection): PipeReservation {
-    return this.state.reserve(pid, mode);
+    return this.state.reserve(pid, mode)
   }
   bind(
     reservation: PipeReservation,
     lifetime: SharedArrayBuffer,
     fdflags: SharedArrayBuffer,
   ): PipeEndpoint {
-    return this.state.bind(reservation, lifetime, fdflags);
+    return this.state.bind(reservation, lifetime, fdflags)
   }
   release(reservation: PipeReservation): void {
-    this.state.release(reservation);
+    this.state.release(reservation)
   }
   holds(pid: number, mode: PipeDirection, slot: number, incarnation: number): boolean {
-    return this.state.holds(pid, mode, slot, incarnation);
+    return this.state.holds(pid, mode, slot, incarnation)
   }
   /** Whether `holder` has a reserved or live end in `mode` on its home ring. */
   holderPresent(holder: number, mode: PipeDirection): boolean {
-    return this.state.holderPresent(holder, mode);
+    return this.state.holderPresent(holder, mode)
   }
   /**
    * One more reference for `holder`, the only process that reserves on this pipe, on its home
@@ -66,11 +66,11 @@ export class SharedPipe {
     signal: AbortSignal,
   ): Promise<PipeReservation | undefined> {
     for (;;) {
-      signal.throwIfAborted();
-      const observed = atomicsLoad(this.state.changed, 0);
-      const result = this.state.reserveHolder(holder, mode);
-      if (result !== REOPEN_REFUSED) return result;
-      await atomicsWaitAsyncFor(this.state.changed, 0, observed, HOLDER_REOPEN_RECHECK).value;
+      signal.throwIfAborted()
+      const observed = atomicsLoad(this.state.changed, 0)
+      const result = this.state.reserveHolder(holder, mode)
+      if (result !== REOPEN_REFUSED) return result
+      await atomicsWaitAsyncFor(this.state.changed, 0, observed, HOLDER_REOPEN_RECHECK).value
     }
   }
   /**
@@ -79,7 +79,7 @@ export class SharedPipe {
    * ordinary memory; never close it.
    */
   view(reservation: PipeReservation): PipeEndpoint {
-    return this.state.bind(reservation, new ArrayBuffer(4), new ArrayBuffer(4));
+    return this.state.bind(reservation, new ArrayBuffer(4), new ArrayBuffer(4))
   }
 }
 
@@ -93,5 +93,5 @@ export function pipeSharedHandle(handle: PipeEndpointHandle): PipeSharedHandle {
     maxReaders: handle.maxReaders,
     wake: handle.wake,
     ...(handle.registry ? { registry: handle.registry } : {}),
-  };
+  }
 }
