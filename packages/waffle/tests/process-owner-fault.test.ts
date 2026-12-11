@@ -21,7 +21,12 @@ import { ProcessIdentityAllocator } from "../proc/identity.js"
 import { readOutcome } from "../proc/outcome.js"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js"
-import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js"
+import {
+  ProcessOwnerService,
+  type OwnerControlMessage,
+  type OwnerPageMessage,
+} from "../proc/owner/service.js"
+import { WorkerLifetimeType } from "../core/worker-exit-lock.js"
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js"
 import { PipeController, PipePublicationRegistry, type PipeSharedHandle } from "../proc/pipes.js"
 import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
@@ -1766,5 +1771,38 @@ test("a refused post drops only that message when the Worker's own post sends or
     if (sendsOrThrows)
       expect((Reflect.get(host, "ownerBackings") as Map<number, unknown>).size).toBe(backings)
     host.dispose()
+  }
+})
+
+test("a lifetime reply the page fails to receive faults the owner instead of rejecting unobserved", async () => {
+  const refused = new Error("lifetime reply refused")
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    const posted: OwnerPageMessage[] = []
+    const service = new ProcessOwnerService(
+      {
+        postMessage(message) {
+          if ((message as { type: string }).type === WorkerLifetimeType.REPORT) throw refused
+          posted.push(message)
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      null,
+    )
+    // Without Web Locks the arm is never held, and the owner still answers without a client.
+    service.handle({ type: WorkerLifetimeType.HOLD, arm: { exit: "exit", anchors: [] } })
+    const cap = performance.now() + 5_000
+    while (posted.length === 0 && performance.now() < cap)
+      await new Promise<void>((resolve) => setTimeout(resolve, 1))
+    expect(posted).toEqual([{ type: OwnerPageType.FAULT, message: String(refused) }])
+    // Unhandled rejections are reported after the microtask queue drains.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(unhandled).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
   }
 })
