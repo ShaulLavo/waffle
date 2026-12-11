@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { WasmImportModule } from "../memory/wasm-format.ts"
 import assert from "node:assert/strict"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -61,7 +62,7 @@ const defaultWasmOpt = resolve(monorepoRoot, ".build/binaryen-version_133/bin/wa
 const wasmOptExecutable =
   process.env.WASM_OPT ??
   (existsSync(defaultWasmOpt) ? defaultWasmOpt : "/work/cache/wasm-tools/binaryen/bin/wasm-opt")
-const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"
+const scratch = process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()
 let root = ""
 let temporary = ""
 let fixtures = ""

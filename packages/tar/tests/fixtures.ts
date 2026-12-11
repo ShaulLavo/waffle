@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
@@ -140,7 +141,7 @@ export interface FixtureSet {
 
 export async function withFixtures<T>(run: (fixtures: FixtureSet) => Promise<T>): Promise<T> {
   const directory = mkdtempSync(
-    resolve(process.env.TAR_SCRATCH_ROOT ?? "/work/tmp", "waffle-tar-fixture-"),
+    resolve(process.env.TAR_SCRATCH_ROOT ?? tmpdir(), "waffle-tar-fixture-"),
   )
   try {
     return await run(makeFixtures(directory))
