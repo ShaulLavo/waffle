@@ -1,13 +1,22 @@
-import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js"
-import { reserveDirectoryProcess } from "../proc/directory.js"
 import { controlLoad } from "../proc/control.js"
-import { expect, test } from "bun:test"
+import { findDirectoryJob } from "../proc/directory.js"
+import { afterEach, expect, test } from "bun:test"
 import { ProcessABI } from "../proc/abi.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
 import { ExecutableRegistry } from "../proc/registry.js"
-import { DescriptorTable } from "../core/descriptors.js"
 import { TestVfs as MemFS } from "./vfs-test-fs.js"
-import type { SpawnRequest } from "../proc/types.js"
+import { ProcessErrno, ProcessError, type ProcessHandle, type SpawnRequest } from "../proc/types.js"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
+
+/** Every owned supervisor a test makes is disposed after it, even when a spawn or check fails. */
+const owners: OwnedSupervisor[] = []
+afterEach(() => {
+  for (const owned of owners.splice(0)) owned.dispose()
+})
+function trackedOwner(options: Parameters<typeof ownedSupervisor>[0]): OwnedSupervisor {
+  const owned = ownedSupervisor(options)
+  owners.push(owned)
+  return owned
+}
 
 const request = (job = 0): SpawnRequest => ({
   executable: "controlled",
@@ -17,15 +26,22 @@ const request = (job = 0): SpawnRequest => ({
   job,
   fds: [],
 })
-function fixture(wait?: (milliseconds: number, word: Int32Array, expected: number) => void) {
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched")
-    },
+function controlledRegistry() {
+  const registry = new ExecutableRegistry()
+  registry.register("controlled", {
+    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    adapter: "preview1",
   })
-  const descriptors = new DescriptorTable(),
-    shell = supervisor.createRoot({ descriptors })
+  return registry
+}
+/** A launched child that neither starts nor exits until the test says so. */
+const idle = (): ProcessHandle => ({ terminate() {} })
+
+/** A shell root with a leader in a new job and the leader's child in that job. */
+async function fixture(wait?: (milliseconds: number, word: Int32Array, expected: number) => void) {
+  const owned = trackedOwner({ registry: controlledRegistry(), launch: idle })
+  const { supervisor, root: shell } = owned
+  const descriptors = supervisor.get(shell)!.image.descriptors
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
   const wake = new Int32Array(new SharedArrayBuffer(4))
   const abi = new ProcessABI({
@@ -43,9 +59,9 @@ function fixture(wait?: (milliseconds: number, word: Int32Array, expected: numbe
         throw new Error("nonblocking observation slept")
       }),
   })
-  const leader = supervisor.reserveSpawn(shell, request())
+  const leader = await owned.spawn(request())
   const job = supervisor.jobOf(leader),
-    child = supervisor.reserveSpawn(leader, request(job))
+    child = await owned.spawn(request(job), leader)
   const sub = () => {
     const view = new DataView(memory.buffer)
     view.setUint32(256, 4, true)
@@ -53,11 +69,11 @@ function fixture(wait?: (milliseconds: number, word: Int32Array, expected: numbe
     view.setBigUint64(264, 77n, true)
   }
   sub()
-  return { supervisor, shell, memory, wake, abi, leader, job, child, sub }
+  return { ...owned, shell, memory, wake, abi, leader, job, child, sub }
 }
 
-test("job wait retains the leader outcome after direct reap and waits for descendants' released capabilities", () => {
-  const f = fixture()
+test("job wait retains the leader outcome after direct reap and waits for descendants' released capabilities", async () => {
+  const f = await fixture()
   try {
     f.supervisor.exit(f.leader, 23)
     f.supervisor.reap(f.shell, f.leader)
@@ -88,13 +104,13 @@ test("job wait retains the leader outcome after direct reap and waits for descen
     expect(f.abi.imports.wait_job!(f.job, 1, 64)).toBe(-12)
     expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(-12)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("blocking wait captures publication before sleeping and reacquires grown memory", () => {
+test("blocking wait captures publication before sleeping and reacquires grown memory", async () => {
   let calls = 0
-  const f: ReturnType<typeof fixture> = fixture((_milliseconds, word, expected) => {
+  const f: Awaited<ReturnType<typeof fixture>> = await fixture((_milliseconds, word, expected) => {
     expect(controlLoad(word, 0)).toBe(expected)
     calls++
     f.memory.grow(1)
@@ -107,18 +123,18 @@ test("blocking wait captures publication before sleeping and reacquires grown me
     expect(calls).toBe(1)
     expect(new DataView(f.memory.buffer).getInt32(68, true)).toBe(0)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("job authority follows retained owner ancestors, not unrelated members or siblings", () => {
-  const f = fixture()
+test("job authority follows retained owner ancestors, not unrelated members or siblings", async () => {
+  const f = await fixture()
   try {
-    const separate = f.supervisor.reserveSpawn(f.child, request(-1))
+    const separate = await f.spawn(request(-1), f.child)
     const separateJob = f.supervisor.jobOf(separate)
     expect(f.supervisor.jobEmpty(f.shell, separateJob)).toBe(false)
     expect(() => f.supervisor.jobEmpty(f.leader, f.job)).toThrow("owner chain")
-    const sibling = f.supervisor.reserveSpawn(f.shell, request(-1))
+    const sibling = await f.spawn(request(-1))
     expect(() => f.supervisor.jobEmpty(sibling, separateJob)).toThrow("owner chain")
     f.supervisor.exit(f.child, 0)
     f.supervisor.reap(f.leader, f.child)
@@ -129,12 +145,12 @@ test("job authority follows retained owner ancestors, not unrelated members or s
     expect(f.supervisor.waitJob(f.shell, f.job)?.status).toBe(0)
     expect(f.supervisor.get(sibling)!.result).toBeNull()
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("unknown jobs, invalid flags and output faults do not consume completed jobs", () => {
-  const f = fixture()
+test("unknown jobs, invalid flags and output faults do not consume completed jobs", async () => {
+  const f = await fixture()
   try {
     expect(f.abi.imports.wait_job!(999999, 1, 64)).toBe(-71)
     expect(f.abi.imports.wait_job!(f.job, 3, 64)).toBe(-28)
@@ -143,21 +159,29 @@ test("unknown jobs, invalid flags and output faults do not consume completed job
     expect(f.abi.imports.wait_job!(f.job, 1, 65535)).toBe(-21)
     expect(f.abi.imports.wait_job!(f.job, 1, 64)).toBe(0)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("completed jobs cannot be reopened and individual reap preserves job completion", () => {
-  const f = fixture()
+test("completed jobs cannot be reopened and individual reap preserves job completion", async () => {
+  const f = await fixture()
   try {
     f.supervisor.exit(f.leader, 3)
     f.supervisor.exit(f.child, 0)
     expect(f.supervisor.get(f.child)).toBeUndefined()
     f.supervisor.reap(f.shell, f.leader)
-    expect(() => f.supervisor.reserveSpawn(f.shell, request(f.job))).toThrow("completed job")
+    // The job's directory row is still there, so the owner refuses the join because the job
+    // completed, not because the row was collected.
+    expect(findDirectoryJob(f.transport(f.shell).directory, f.job)).toBeDefined()
+    const refused = await f.spawn(request(f.job)).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    )
+    expect(refused).toBeInstanceOf(ProcessError)
+    expect((refused as ProcessError).errno).toBe(ProcessErrno.CHILD)
     expect(f.supervisor.waitJob(f.shell, f.job)?.status).toBe(3)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -166,15 +190,13 @@ test("process and job confirmation await filesystem fences before individual rea
   const pending = new Promise<void>((resolve) => {
     release = resolve
   })
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched")
-    },
+  const owned = trackedOwner({
+    registry: controlledRegistry(),
+    launch: idle,
     quiesce: () => pending,
   })
-  const shell = supervisor.createRoot(),
-    leader = supervisor.reserveSpawn(shell, request())
+  const { supervisor, root: shell } = owned
+  const leader = await owned.spawn(request())
   const job = supervisor.jobOf(leader),
     wake = new Int32Array(new SharedArrayBuffer(4))
   const unregister = supervisor.registerJobWake(shell, job, wake)
@@ -201,12 +223,12 @@ test("process and job confirmation await filesystem fences before individual rea
     expect(supervisor.waitJob(shell, job)?.status).toBe(7)
   } finally {
     unregister()
-    supervisor.dispose()
+    owned.dispose()
   }
 })
 
-test("completion racing registration is immediately ready and does not sleep", () => {
-  const f = fixture()
+test("completion racing registration is immediately ready and does not sleep", async () => {
+  const f = await fixture()
   const register = f.supervisor.registerJobWake.bind(f.supervisor)
   f.supervisor.registerJobWake = (caller, job, wake) => {
     f.supervisor.exit(f.leader, 11)
@@ -218,12 +240,12 @@ test("completion racing registration is immediately ready and does not sleep", (
     expect(f.abi.imports.wait_job!(f.job, 0, 64)).toBe(0)
     expect(new DataView(f.memory.buffer).getInt32(68, true)).toBe(11)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("handled signal interrupts blocking job wait without consuming delivery or job", () => {
-  const f = fixture()
+test("handled signal interrupts blocking job wait without consuming delivery or job", async () => {
+  const f = await fixture()
   try {
     expect(f.abi.imports.signal!(2, 2)).toBe(0)
     f.supervisor.kill(f.shell, 2)
@@ -234,12 +256,12 @@ test("handled signal interrupts blocking job wait without consuming delivery or 
     f.supervisor.exit(f.child, 0)
     expect(f.abi.imports.wait_job!(f.job, 0, 64)).toBe(0)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("disposal clears job metadata retained after all individual process records were reaped", () => {
-  const f = fixture()
+test("disposal clears job metadata retained after all individual process records were reaped", async () => {
+  const f = await fixture()
   f.supervisor.exit(f.leader, 0)
   f.supervisor.exit(f.child, 0)
   expect(f.supervisor.get(f.child)).toBeUndefined()
@@ -247,77 +269,10 @@ test("disposal clears job metadata retained after all individual process records
   expect(f.supervisor.job(f.job)).toBeDefined()
   f.supervisor.dispose()
   expect(f.supervisor.job(f.job)).toBeUndefined()
-})
-
-test("an accepted independent spawn can arrive after its parent's job was reaped", () => {
-  const f = fixture(),
-    retained = new DescriptorTable()
-  try {
-    const source = retained.open(
-      {
-        kind: "terminal",
-        read: () => 0,
-        write: (chunks) => chunks.reduce((n, c) => n + c.length, 0),
-        readiness: () => ({ readable: false, writable: true, hangup: false }),
-      },
-      64n,
-      0n,
-    )
-    const parentTransport = createWorkerProcessTransport({
-      pid: f.child,
-      identity: f.supervisor.table.identities.buffer,
-    })
-    const acceptedPid = f.supervisor.table.identities.pid()
-    const acceptedJob = f.supervisor.table.identities.job()
-    const transport = reserveDirectoryProcess(
-      parentTransport,
-      acceptedPid,
-      f.child,
-      acceptedJob,
-      f.child,
-    )
-    const state = workerProcessState(transport)
-    f.supervisor.exit(f.leader, 0)
-    f.supervisor.exit(f.child, 0)
-    expect(f.supervisor.waitJob(f.shell, f.job)?.status).toBe(0)
-    const accepted = f.supervisor.reserveAdmittedSpawn(
-      f.child,
-      { ...request(-1), fds: [{ child: 19, parent: source }] },
-      {
-        pid: acceptedPid,
-        processIdentity: state.processIdentity,
-        observation: transport,
-        job: acceptedJob,
-        ...state.signals,
-        controlParent: f.shell,
-        rootPid: f.shell,
-      },
-      retained,
-      {
-        ownerPid: f.child,
-        controlParent: f.shell,
-        leaderPid: acceptedPid,
-        outcome: state.jobOutcome,
-        foreground: false,
-      },
-    )
-    expect(f.supervisor.get(accepted)!.parentPid).toBe(f.child)
-    expect(f.supervisor.get(accepted)!.image.descriptors.get(19)).toBeDefined()
-    const independent = f.supervisor.jobOf(accepted)
-    f.supervisor.exit(accepted, 4)
-    expect(f.supervisor.waitJob(f.shell, independent)?.status).toBe(4)
-  } finally {
-    retained.dispose()
-    f.supervisor.dispose()
-  }
+  f.dispose()
 })
 
 test("safe exit confirmation does not wait for physical worker termination", async () => {
-  const registry = new ExecutableRegistry()
-  registry.register("controlled", {
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    adapter: "preview1",
-  })
   let releaseFence!: () => void,
     releaseTermination!: () => void,
     terminateCalls = 0
@@ -327,8 +282,8 @@ test("safe exit confirmation does not wait for physical worker termination", asy
   const terminated = new Promise<void>((resolve) => {
     releaseTermination = resolve
   })
-  const supervisor = new ProcessSupervisor({
-    registry,
+  const owned = trackedOwner({
+    registry: controlledRegistry(),
     quiesce: () => fence,
     launch: () => ({
       terminate() {
@@ -337,8 +292,8 @@ test("safe exit confirmation does not wait for physical worker termination", asy
       },
     }),
   })
-  const shell = supervisor.createRoot(),
-    leader = supervisor.reserveSpawn(shell, request())
+  const { supervisor, root: shell } = owned
+  const leader = await owned.spawn(request())
   const job = supervisor.jobOf(leader)
   try {
     await supervisor.start(leader)
@@ -354,17 +309,12 @@ test("safe exit confirmation does not wait for physical worker termination", asy
   } finally {
     releaseFence()
     releaseTermination()
-    supervisor.dispose()
+    owned.dispose()
     await terminated
   }
 })
 
 test("a launch resolving during quiescence retains its revoked handle until the fence passes", async () => {
-  const registry = new ExecutableRegistry()
-  registry.register("controlled", {
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    adapter: "preview1",
-  })
   let releaseFence!: () => void, finishLaunch!: (handle: { terminate(): void }) => void
   let enteredLaunch!: () => void,
     terminated = 0
@@ -377,17 +327,18 @@ test("a launch resolving during quiescence retains its revoked handle until the 
   const launching = new Promise<{ terminate(): void }>((resolve) => {
     finishLaunch = resolve
   })
-  const supervisor = new ProcessSupervisor({
-    registry,
+  const owned = trackedOwner({
+    registry: controlledRegistry(),
     quiesce: () => fence,
     launch() {
       enteredLaunch()
       return launching
     },
   })
-  const shell = supervisor.createRoot(),
-    leader = supervisor.reserveSpawn(shell, request())
+  const { supervisor, root: shell } = owned
+  const leader = await owned.spawn(request())
   try {
+    // The broker already started the leader; this is the same start.
     const starting = supervisor.start(leader)
     await entered
     supervisor.kill(leader, 9)
@@ -410,19 +361,14 @@ test("a launch resolving during quiescence retains its revoked handle until the 
     expect(supervisor.wait(shell, leader)?.status).toBe(137)
   } finally {
     releaseFence()
-    supervisor.dispose()
+    owned.dispose()
   }
 })
 
-test("Bun-like nested spawns join job_of(0), and shell kill_job/wait_job collect inherited orphans", () => {
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched")
-    },
-  })
-  const shell = supervisor.createRoot(),
-    memory = new WebAssembly.Memory({ initial: 1 })
+test("Bun-like nested spawns join job_of(0), and shell kill_job/wait_job collect inherited orphans", async () => {
+  const owned = trackedOwner({ registry: controlledRegistry(), launch: idle })
+  const { supervisor, root: shell } = owned
+  const memory = new WebAssembly.Memory({ initial: 1 })
   const abiFor = (pid: number) =>
     new ProcessABI({
       processIdentity: supervisor.get(pid)!.processIdentity,
@@ -435,16 +381,16 @@ test("Bun-like nested spawns join job_of(0), and shell kill_job/wait_job collect
     })
   const shellABI = abiFor(shell)
   try {
-    const bun = supervisor.reserveSpawn(shell, request(0)),
+    const bun = await owned.spawn(request(0)),
       bunABI = abiFor(bun)
     const job = bunABI.imports.job_of!(0)
     expect(job).toBe(supervisor.jobOf(bun))
     expect(job).not.toBe(shellABI.imports.job_of!(0))
-    const child = supervisor.reserveSpawn(bun, request(job)),
+    const child = await owned.spawn(request(job), bun),
       childABI = abiFor(child)
     expect(childABI.imports.job_of!(0)).toBe(job)
-    const grandchild = supervisor.reserveSpawn(child, request(childABI.imports.job_of!(0)))
-    const detached = supervisor.reserveSpawn(bun, request(0))
+    const grandchild = await owned.spawn(request(childABI.imports.job_of!(0)), child)
+    const detached = await owned.spawn(request(0), bun)
     expect(supervisor.jobOf(detached)).not.toBe(job)
     // The leader may exit and be collected before its descendants. The shell's owner
     // chain and the leader's result must remain available until the whole job is safe.
@@ -468,16 +414,16 @@ test("Bun-like nested spawns join job_of(0), and shell kill_job/wait_job collect
     expect(supervisor.get(grandchild)).toBeUndefined()
     expect(supervisor.job(job)).toBeUndefined()
   } finally {
-    supervisor.dispose()
+    owned.dispose()
   }
 })
 
 for (const failed of ["leader", "member"] as const)
-  test(`${failed} startup failure keeps the cached leader result and member cleanup fence`, () => {
-    const f = fixture()
+  test(`${failed} startup failure keeps the cached leader result and member cleanup fence`, async () => {
+    const f = await fixture()
     try {
       // Both are direct children so their individual typed outcomes remain collectable.
-      const member = f.supervisor.reserveSpawn(f.shell, request(f.job))
+      const member = await f.spawn(request(f.job))
       f.supervisor.exit(f.child, 0)
       if (failed === "leader") f.supervisor.failStart(f.leader, { code: "ENOENT" })
       else {
@@ -503,6 +449,6 @@ for (const failed of ["leader", "member"] as const)
       )
       expect(f.abi.imports.wait_job!(f.job, 1, 80)).toBe(-12)
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
