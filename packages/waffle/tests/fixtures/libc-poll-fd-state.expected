@@ -4,6 +4,8 @@ unix-reset ERR|HUP
 tcp-muted-unread none
 tcp-peer-fin none
 tcp-reset ERR|HUP
+pty-slave-open none
+pty-master-gone ERR|HUP
 pipe-open none
 pipe-reader-gone ERR
 pipe-writer-gone HUP

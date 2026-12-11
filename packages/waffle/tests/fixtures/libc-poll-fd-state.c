@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pty.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,8 @@ static void fail(const char *what) {
 // Waffle's FD_STATE subscription tag and its marked state bits: Linux's POLLERR, POLLHUP and
 // POLLNVAL shifted left by 8, under the REVENTS mark.
 #define EVENTTYPE_FD_STATE 3
+#define FD_USERDATA 1
+#define CLOCK_USERDATA 2
 #define REVENTS 0x8000
 #define MARKED_ERR 0x0800
 #define MARKED_HUP 0x1000
@@ -44,8 +47,8 @@ static void fail(const char *what) {
 // The states that ended the wait on fd, or 0 when the wait ran out.
 static int wait_state(int fd, int timeout_ms) {
   __wasi_subscription_t subscriptions[2] = {
-      {.userdata = 1, .u.tag = EVENTTYPE_FD_STATE, .u.u.fd_read.file_descriptor = fd},
-      {.userdata = 2,
+      {.userdata = FD_USERDATA, .u.tag = EVENTTYPE_FD_STATE, .u.u.fd_read.file_descriptor = fd},
+      {.userdata = CLOCK_USERDATA,
        .u.tag = __WASI_EVENTTYPE_CLOCK,
        .u.u.clock.id = __WASI_CLOCKID_MONOTONIC,
        .u.u.clock.timeout = (__wasi_timestamp_t)timeout_ms * 1000000},
@@ -57,17 +60,24 @@ static int wait_state(int fd, int timeout_ms) {
     errno = error;
     fail("poll_oneoff");
   }
-  for (__wasi_size_t i = 0; i < count; i++) {
-    if (events[i].userdata != 1) continue;
-    __wasi_eventrwflags_t flags = events[i].fd_readwrite.flags;
-    if ((flags & REVENTS) == 0) fail("unmarked FD_STATE event");
-    int state = 0;
-    if (flags & MARKED_ERR) state |= STATE_ERR;
-    if (flags & MARKED_HUP) state |= STATE_HUP;
-    if (flags & MARKED_NVAL) state |= STATE_NVAL;
-    return state;
+  if (count != 1) fail("expected exactly one poll event");
+  const __wasi_event_t *event = &events[0];
+  if (event->userdata == CLOCK_USERDATA) {
+    if (event->type != __WASI_EVENTTYPE_CLOCK || event->error != __WASI_ERRNO_SUCCESS)
+      fail("invalid clock event");
+    return 0;
   }
-  return 0;
+  if (event->userdata != FD_USERDATA || event->type != EVENTTYPE_FD_STATE ||
+      event->fd_readwrite.nbytes != 0)
+    fail("invalid FD_STATE event");
+  __wasi_eventrwflags_t flags = event->fd_readwrite.flags;
+  if ((flags & REVENTS) == 0) fail("unmarked FD_STATE event");
+  int state = 0;
+  if (flags & MARKED_ERR) state |= STATE_ERR;
+  if (flags & MARKED_HUP) state |= STATE_HUP;
+  if (flags & MARKED_NVAL) state |= STATE_NVAL;
+  if (!state) fail("FD_STATE fired without ERR, HUP or NVAL");
+  return state;
 }
 #else
 static int wait_state(int fd, int timeout_ms) {
@@ -114,7 +124,7 @@ static int connected_pair(int *client) {
 // Waits until fd is readable, so a peer's bytes or FIN have arrived.
 static void wait_readable(int fd) {
   struct pollfd entry = {.fd = fd, .events = POLLIN};
-  if (poll(&entry, 1, HANG_MS) != 1) fail("never readable");
+  if (poll(&entry, 1, HANG_MS) != 1 || !(entry.revents & POLLIN)) fail("never readable");
 }
 
 static void socket_rows(void) {
@@ -137,7 +147,11 @@ static void socket_rows(void) {
   if (send(peer, "x", 1, 0) != 1) fail("send");
   wait_readable(client);
   state_line("tcp-muted-unread", client, QUIET_MS);
+  char byte;
+  if (recv(client, &byte, 1, 0) != 1 || byte != 'x') fail("drain TCP byte");
   if (shutdown(peer, SHUT_WR) != 0) fail("SHUT_WR");
+  wait_readable(client);
+  if (recv(client, &byte, 1, 0) != 0) fail("expected EOF after FIN");
   state_line("tcp-peer-fin", client, QUIET_MS);
   close(client);
   close(peer);
@@ -151,6 +165,13 @@ static void socket_rows(void) {
 }
 
 static void descriptor_rows(void) {
+  int master, slave;
+  if (openpty(&master, &slave, NULL, NULL, NULL) != 0) fail("openpty");
+  state_line("pty-slave-open", slave, QUIET_MS);
+  if (close(master) != 0) fail("close master");
+  state_line("pty-master-gone", slave, HANG_MS);
+  close(slave);
+
   int ends[2];
   if (pipe(ends) != 0) fail("pipe");
   state_line("pipe-open", ends[1], QUIET_MS);
