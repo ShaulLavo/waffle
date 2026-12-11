@@ -12,12 +12,13 @@ import {
 import { existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { runBrowserSuite } from "../scripts/browser-command.js"
+import { SHORT_TEMPORARY_DIRECTORY } from "../testing/browser-tmpdir.ts"
 
 for (const dispatcher of [false, true])
   test.skipIf(process.platform !== "linux")(
     `bootstrap runner shares its outer supervisor, dispatcher TMPDIR=${dispatcher}`,
     async () => {
-      const base = await realpath("/tmp")
+      const base = await realpath(SHORT_TEMPORARY_DIRECTORY)
       const prefix = join(base, "bha-")
       const length = dispatcher ? 47 : "/home/runner/work/_temp".length
       const root = await mkdtemp(prefix + "x".repeat(length - prefix.length - 6))

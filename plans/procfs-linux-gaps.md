@@ -32,3 +32,64 @@ Linux's `proc_readfd_common` (`fd.c`) lists only `.` and `..` for a zombie: its 
 but `exit_files` has released its descriptor table. Waffle's `readDirectory` calls
 `requireProcess`, which refuses every zombie entry except the pid directory and `status`. Fix:
 list a zombie's open `fd` directory as empty, and keep `ENOENT` after the reap, as Linux does.
+
+## Memory counters are zeros
+
+`stat`'s `vsize` and `rss` and all seven `statm` fields are 0, so `ps` and `top` show no memory
+for any process. A guest's linear memory lives in its process Worker and the page's reservation
+ledger, which the filesystem kernel never sees. gVisor reports 0 for counters its sentry cannot
+know, in the same way (`pkg/sentry/fsimpl/proc/task_files.go`). Fix: the owner writes a process's
+memory size, in pages, into a word of its directory row whenever the memory grows, and `stat` and
+`statm` read it as `size` and `resident`. A growth is rare and already crosses the owner, so the
+write adds no hot-path work.
+
+## Writing `comm` fails `EROFS`
+
+Linux's `comm_write` (`base.c`) renames a task only when the writer is in its thread group
+(`same_thread_group(current, p)`): a process may rename itself through its own `comm`, and a
+write to any other process's `comm` fails `EINVAL`, even from the same user. The name is cut to
+`TASK_COMM_LEN - 1`, 15 bytes. `comm` has mode 0644 for that self-rename. Waffle reports the same
+mode, but `/proc` is mounted read-only, so the open for writing fails `EROFS`, as it would on a
+read-only Linux mount. That holds until a program needs the write: no traced `ps`, `top` or
+`pgrep` writes `comm`, and programs rename themselves with `prctl(PR_SET_NAME)`. Fix: let a
+process open its own `comm` for writing, route the write to the owner, which cuts it to 15 bytes
+and sets the image record's `comm` as `PR_SET_NAME` would, and fail `EINVAL` for any other
+process's.
+
+## `stat` reports no controlling terminal
+
+`stat`'s `tty_nr` is 0 and `tpgid` is -1 for every process, so `ps` shows `?` in its `TTY`
+column, and `ps -t pts/0` and `pgrep -t pts/0` find nothing. Linux's `do_task_stat` (`array.c`)
+prints the terminal's device number and its foreground group. Waffle has both: the TTY controller
+(`proc/tty/controller.ts`) keeps each process's controlling terminal and each terminal's foreground
+group, and devfs names a terminal's device number (`ptsDeviceNumber`). The controller lives with
+the process owner, and the filesystem kernel cannot read it. Fix: the owner writes the controlling
+terminal's slot into a word of the process's directory row when it changes, and the controller
+writes each terminal's foreground group into its slot of the TTY table, which the kernel already
+maps for devfs. `stat` reads both.
+
+## CPU times are zeros
+
+`stat`'s `utime`, `stime`, `cutime` and `cstime` are 0, and so are the page-fault counters, so
+`ps` and `top` show 0% CPU and `TIME` 0:00 for every process. Linux reads them from the task's
+scheduler accounting (`task_cputime_adjusted` in `array.c`). Waffle's processes run on their own
+Workers, and nothing measures their CPU use. Fix: the owner records each process's run time when
+it reports a wait or an exit, in a row word that `stat` reads. Run time across a Worker is wall
+time minus the time parked in a wait, which is an estimate; record which one it is in `docs/vfs.md`.
+
+## Every process counts one thread
+
+`stat`'s `num_threads` is 1, and `status` prints no `Threads:` line. Linux counts the thread
+group (`get_nr_threads`). The process directory already has a row per thread, published under the
+process's id with the thread kind, but `/proc` reads only each process's leader row. Fix: count a
+process's thread rows in the same capture that finds its leader, and add `/proc/<pid>/task/` once
+`/proc` lists threads.
+
+## A fork child that exits without exec shows its parent's start time
+
+A child that forks and exits without `exec`, such as a shell's `( exit 3 ) &`, is published as a
+zombie naming its parent image's context (`serveForkExit` in `proc/owner/fork.ts`). Its own
+context, stamped when it forked, has already left. `/proc` therefore shows the parent's start time,
+name and ids for the zombie's whole life, where Linux shows the time it forked. Fix: keep the fork
+child's context's identity when it leaves (`ProcfsSource.keepLeaving`), and name that context in
+the zombie's row. The test that pins today's value is in `tests/procfs-rows.test.ts`.

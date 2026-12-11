@@ -1,9 +1,9 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { testCap } from "../subprocess-caps.ts"
 import { type StallSession, stalledTest } from "./browser-controls-stall.js"
+import { scratchTemplate, SUPERVISED_TMPDIR_LAYOUT } from "../../testing/browser-tmpdir.js"
 
 const runner = join(import.meta.dir, "browser-controls-runner.ts")
 
@@ -90,7 +90,10 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
 }
 
 async function temporary(run: (root: string) => Promise<void>) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "w-bc-test-"))
+  const root = await mkdtemp(
+    // The supervised runs put the real supervisor's scratch under `<root>/scratch`.
+    scratchTemplate("wbc-", { layout: `/scratch${SUPERVISED_TMPDIR_LAYOUT}` }),
+  )
   try {
     await run(root)
   } finally {

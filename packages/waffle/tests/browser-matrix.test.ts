@@ -6,6 +6,7 @@ import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-comm
 import { installStorageBudget } from "./browser-matrix-fixture.ts"
 import { sourceClosure } from "./helpers/source-graph.ts"
 import { testCap } from "./subprocess-caps.ts"
+import { scratchTemplate, SUPERVISED_TMPDIR_LAYOUT } from "../testing/browser-tmpdir.ts"
 
 /**
  * Every test runs the matrix command (`scripts/matrix-entry.ts`), alone or several at once, under
@@ -290,7 +291,8 @@ async function matrix(failing: readonly string[]): Promise<void> {
 }
 
 async function runMatrix(failing: readonly string[]): Promise<void> {
-  const root = await mkdtemp(join(tmpdir(), "waffle-browser-matrix-"))
+  // The matrix runs the real supervisor under this root.
+  const root = await mkdtemp(scratchTemplate("wbm-", { layout: SUPERVISED_TMPDIR_LAYOUT }))
   let cleanupError: CommandCleanupError | undefined
   try {
     await mkdir(join(root, "scripts"))

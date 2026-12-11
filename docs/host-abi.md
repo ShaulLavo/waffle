@@ -2199,8 +2199,10 @@ record and its padding are unchanged. `fd_filestat_ext` and `path_filestat_ext` 
 
 Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
 filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
-profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO reports
-filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
+profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO
+reports filetype 0 (unknown) too, so wasi-libc's `readdir` stats the entry and reports `DT_FIFO` from
+the extended filestat. A Unix socket's entry reports filetype 6 (`SOCKET_STREAM`), which `readdir`
+reports as `DT_SOCK`, as it does filetype 5 (`SOCKET_DGRAM`).
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,

@@ -129,6 +129,8 @@ test("a guest cannot rewrite its own or another process's /proc image", async ()
   const targets = [
     "/proc/self/cmdline",
     "/proc/self/status",
+    // `comm`'s mode is 0644, as on Linux, but the mount is read-only.
+    "/proc/self/comm",
     `/proc/${parent.pid}/cmdline`,
     `/proc/${parent.pid}/status`,
   ]

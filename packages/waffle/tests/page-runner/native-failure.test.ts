@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import { tmpdir } from "node:os"
 import { Collector } from "../../testing/page-runner/collector.js"
 import { WebDriverError } from "../../testing/page-runner/driver.js"
 import { SafariDriver, type NativeCommandFailure } from "../../testing/page-runner/safari-driver.js"
@@ -12,6 +11,7 @@ import {
 } from "../../testing/page-runner/suite-host.js"
 import { record } from "../../testing/page-runner/protocol.js"
 import type { CommandFailure } from "../../testing/page-runner/framework-types.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const udid = "10128D70-92A7-4626-9CE5-1537CF27BE84"
 const secret = "PRIVATE_PAYLOAD_CANARY"
@@ -213,8 +213,9 @@ for (const cleanupFails of [false, true]) {
       budgets: () => ({ hello: 1000, heartbeat: 15, case: 2000, group: 2000, run: 4000 }),
     }
     try {
-      root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "native-facts-"))
-      expect(dirname(root)).toBe(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir())
+      const template = scratchTemplate("native-facts-", { layout: RUNNER_TMPDIR_LAYOUT })
+      root = await mkdtemp(template)
+      expect(dirname(root)).toBe(dirname(template))
       const reads = { value: 0 }
       const result = await runPageSuite(
         adapter,

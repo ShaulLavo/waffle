@@ -23,7 +23,6 @@
     "../packages/base/src",
     "../packages/coreutils/src/index.ts",
     "../packages/coreutils/scripts/notices.ts",
-    "../packages/coreutils/scripts/verify-transfer.ts",
     "../packages/coreutils/scripts/build-clear.ts",
     "../packages/coreutils/scripts/clear-source.test.ts",
     "../packages/coreutils/scripts/test-clear.ts",

@@ -37,6 +37,12 @@ const PIPE_READ_RIGHTS = (1n << 1n) | (1n << 21n) | (1n << 27n)
 const FILE_READ_RIGHTS = PIPE_READ_RIGHTS | (1n << 2n) | (1n << 5n)
 const DIR_READ_RIGHTS = (1n << 14n) | (1n << 21n)
 const WRITE_RIGHTS = (1n << 6n) | (1n << 21n) | (1n << 27n)
+
+/** The access a redirected file opens with, in the public open-access domain. */
+const RedirectAccess = {
+  READ: "read",
+  WRITE: "write",
+} as const satisfies Record<string, Parameters<FilesystemClient["openAsync"]>[1]["access"]>
 const PATH = "/usr/bin:/bin"
 
 export interface FamilyAcceptanceAssets {
@@ -321,47 +327,63 @@ class Session implements FamilyAcceptanceSession {
   }
 
   async outputFile(path: string) {
-    return this.openPathDescriptor(path, "file", WRITE_RIGHTS, 0)
+    return this.openPathDescriptor(path, "file", RedirectAccess.WRITE, WRITE_RIGHTS, 0)
   }
 
   async inputFile(path: string, offset = 0, rights = FILE_READ_RIGHTS) {
-    return this.openPathDescriptor(path, "file", rights, offset)
+    return this.openPathDescriptor(path, "file", RedirectAccess.READ, rights, offset)
   }
 
   async directoryFile(path: string, rights = DIR_READ_RIGHTS) {
-    return this.openPathDescriptor(path, "directory", rights, 0)
+    return this.openPathDescriptor(path, "directory", RedirectAccess.READ, rights, 0)
+  }
+
+  /**
+   * The root's filesystem lane takes one request at a time, and a page's main thread cannot block:
+   * every file operation runs asynchronously on this chain, in order.
+   */
+  private lane: Promise<void> = Promise.resolve()
+  private readonly releaseFailures: unknown[] = []
+
+  private onLane<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.lane.then(operation)
+    this.lane = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
+
+  /** Close `handle` on the lane; `dispose` reports a close that failed. */
+  private releaseLater(handle: number) {
+    this.onLane(() => this.files.releaseAsync(handle)).catch((error: unknown) => {
+      this.releaseFailures.push(error)
+    })
   }
 
   private async openPathDescriptor(
     path: string,
     kind: "file" | "directory",
+    access: (typeof RedirectAccess)[keyof typeof RedirectAccess],
     rights: bigint,
     offset: number,
   ) {
     assert(this.redirectFiles, "Expected a session with redirected files")
     const files = this.files
-    const slash = path.lastIndexOf("/")
-    assert(slash >= 0 && slash < path.length - 1, "Expected a non-root path")
-    const directory = files.preopen(path.slice(0, slash) || "/")
-    files.retain(directory)
+    const directory = kind === "directory"
+    const handle = await this.onLane(() => files.openAsync(path, { access, directory }))
     try {
-      const resolved = files.resolve(directory, path.slice(slash + 1))
-      assert(typeof resolved === "object" && resolved.node !== undefined, `Cannot open ${path}`)
-      const handle = resolved.node
-      files.retain(handle)
-      try {
-        if (kind === "file" && offset !== 0) files.seek(handle, BigInt(offset), "set")
-        const resource =
-          kind === "file"
-            ? ({ kind: "file", handle, append: false } as const)
-            : ({ kind: "directory", handle } as const)
-        return this.descriptors.open(resource, rights, 0n, () => files.release(handle))
-      } catch (error) {
-        files.release(handle)
-        throw error
+      if (!directory && offset !== 0) {
+        await this.onLane(() => files.seekAsync(handle, BigInt(offset), "set"))
       }
-    } finally {
-      files.release(directory)
+      const resource = directory
+        ? ({ kind: "directory", handle } as const)
+        : ({ kind: "file", handle, append: false } as const)
+      return this.descriptors.open(resource, rights, 0n, () => this.releaseLater(handle))
+    } catch (error) {
+      // Report the open's failure; a failed close of the handle shows up at `dispose`.
+      this.releaseLater(handle)
+      throw error
     }
   }
 
@@ -388,11 +410,18 @@ class Session implements FamilyAcceptanceSession {
 
   async dispose() {
     try {
-      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, Signal.SIGKILL)))
+      await Promise.all(
+        Array.from(this.children, (child) => this.service.kill(child, Signal.SIGKILL)),
+      )
       this.children.clear()
     } finally {
       this.descriptors.dispose()
+      await this.lane
       this.files.dispose()
+    }
+    // Reached only when the children were killed: a failed kill is the error to report then.
+    if (this.releaseFailures.length > 0) {
+      throw new AggregateError(this.releaseFailures, "A redirected file failed to close")
     }
   }
 }
