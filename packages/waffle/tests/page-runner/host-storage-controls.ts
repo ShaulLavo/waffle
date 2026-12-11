@@ -357,7 +357,7 @@ function checkStorageResult(
     check(
       observed.taskEnds === 0 &&
         record(observed.reporter) &&
-        (!!observed.reporter.failure ||
+        (Boolean(observed.reporter.failure) ||
           (mode === "policy" &&
             typeof observed.reporter.pending === "number" &&
             observed.reporter.pending > 0)),

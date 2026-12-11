@@ -258,7 +258,8 @@ export async function compileLeasedWasm(
       import("../memory/declarations.js"),
     ])
     let threadDecl: ReturnType<typeof inspectThreadSource> | undefined
-    const revisionKey = `${lease.fileIdentity}\0${lease.contentVersion}`
+    const revisionKey =
+      lease.reusable === false ? undefined : `${lease.fileIdentity}\0${lease.contentVersion}`
     const compiled = await compileInterruptibleRevision(
       revisionKey,
       lease.size,

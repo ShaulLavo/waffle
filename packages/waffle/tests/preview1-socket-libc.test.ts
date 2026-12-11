@@ -13,7 +13,7 @@ const cached =
   process.env.WAFFLE_LIBC_FIXTURES && join(process.env.WAFFLE_LIBC_FIXTURES, "socket.wasm")
 if (cached && !existsSync(cached)) throw Error("The libc fixture producer must build socket.wasm")
 const available =
-  !!cached ||
+  Boolean(cached) ||
   (existsSync(join(sdk, "bin/clang")) && existsSync(join(sysroot, "lib/wasm32-wasip1/libc.a")))
 let scratch: string | undefined
 let module: WebAssembly.Module

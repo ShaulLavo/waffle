@@ -474,7 +474,7 @@ export class MemoryGroupOwner {
   snapshot(): MemoryGroupSnapshot {
     // An ended group's budget charge is already returned; never charge it again.
     if (!this.ended) this.reconcile()
-    const live = this.members.filter((member): member is Member => !!member)
+    const live = this.members.filter((member): member is Member => Boolean(member))
     let holds = 0
     for (const region of this.regions.values())
       for (const count of region.holders.values()) holds += count

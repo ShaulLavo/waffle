@@ -160,7 +160,7 @@ export class LateConsoleControl implements SuiteFixture {
     const summary = this.observation?.console?.()
     const candidate = ledger.console()
     return (
-      !!summary &&
+      summary !== undefined &&
       (summary === candidate || (candidate.first !== null && candidate.first === summary.first))
     )
   }

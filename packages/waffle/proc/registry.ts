@@ -31,6 +31,8 @@ export interface ExecutableLeaseHandle {
   readonly fileIdentity: FileIdentity
   readonly contentVersion: ContentVersion
   readonly size: number
+  /** As `ContentRoot.reusable`: `false` when `fileIdentity` and `contentVersion` do not prove the bytes. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
   retain(): void
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
@@ -76,6 +78,7 @@ export function createExecutableLeaseHandle(
     fileIdentity: acquired.fileIdentity,
     contentVersion: acquired.contentVersion,
     size: acquired.size,
+    ...(acquired.reusable === false ? { reusable: false } : {}),
     prefix: acquired.prefix,
     retain() {
       if (released) throw new Error("Cannot retain a released executable lease")

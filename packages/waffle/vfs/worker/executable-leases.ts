@@ -18,6 +18,7 @@ function serializeExecutableProbe(probe: VfsExecutableProbe) {
     entryVersion: probe.entryVersion,
     size: Number(probe.size),
     ...(probe.verifiedDigest !== undefined ? { verifiedDigest: probe.verifiedDigest } : {}),
+    ...(probe.reusable === false ? { reusable: false } : {}),
     prefix: probe.prefix,
   }
 }

@@ -4,7 +4,7 @@ import hookPositions from "./fixtures/network-hook-positions.json"
 
 type Node = Record<string, unknown>
 function object(value: unknown): value is Node {
-  return !!value && typeof value === "object" && !Array.isArray(value)
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 function canonical(value: unknown): string {
   return JSON.stringify(clean(value))
