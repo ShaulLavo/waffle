@@ -4,11 +4,10 @@ Working plans for the agents and people who build Waffle. These files are not us
 
 Live plans: `001-vfs-family.md` (approved, in progress) and `browser-runtime.md` (boundaries overview plus two merged admission repairs). A finished plan becomes an ADR in `docs/adr/`, a public doc, or gets deleted.
 
-Shipped milestone: [Native guest threads](wasi-threads.md) M1 delivered the experimental
-source-admitted Runtime thread path and browser CI coverage, documented in
+Threaded programs run on the default launcher, with browser CI coverage documented in
 [Run the Runtime thread fixture](../docs/threads-runtime-runner.md).
 [Toolchain research and prior-art references](wasi-threads-references.md) keeps the background
-notes. General launch, broader import support, and physical iPhone qualification remain follow-up work.
+notes. Physical iPhone qualification remains follow-up work.
 
 Approved (owner, 2026-11-02): [Guest graphics](guest-graphics.md), an overview of three plans that
 let a WASI guest open a window and draw with WebGPU: [windows, input and a winit backend](guest-windows.md),
@@ -38,8 +37,8 @@ Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared st
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
 flag, a cheaper lane round trip and broker-registered pipe ids.
 
-Approved: [Thread fixture cutover](thread-fixture-cutover.md), deleting the legacy thread route's
-bundled-libc Rust fixture and C control when the thread route runs Waffle-sysroot threads.
+Approved, ready: [Thread fixture cutover](thread-fixture-cutover.md), replacing the bundled-libc
+Rust thread fixture and the C control with their Waffle-sysroot builds.
 
 Approved, scheduled later (owner, 2026-12-03): [Library adoption](library-adoption.md), terminal behavior from `line-discipline` and a disk image import and export tool. It also records the packet networking, Preview 2 and source-line ideas, and why `tcpip.js` was rejected.
 

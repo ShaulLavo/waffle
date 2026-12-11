@@ -168,14 +168,11 @@ while the underlying behavior persists.
   [Fast-exit runner](../packages/waffle/tests/fast-exit-browser-runner.ts).
 - **Cost.** None for a guest that starts. A process that ends before its Worker reported stops
   without running its guest, as it would after handling the claimed outcome.
-- **Open gap.** The thread runtime's service Worker receives a filesystem lane through
-  [its own owner](../packages/waffle/thread/runtime-owner.ts), and revocation still revokes that
-  lane before `terminal()`. Bringing it under this rule needs its own stop path: that owner
-  stops its service only after `drain` and `dispose` control replies, which an unstarted
-  service never sends, and it is created asynchronously, so revocation can run before it
-  exists. An unstarted service would need a separate fence, debt and capacity release. A
-  started Worker whose port is still entangling through a busy page
-  was not reproduced; closing then would need a message round trip on the port to prove.
+- **Open gap.** A thread image revokes its attachments before its Worker stops
+  ([thread launch](../packages/waffle/browser/process-broker/threads/launch.ts)); whether an
+  unstarted thread image follows this rule is not yet tested. A started Worker whose port is
+  still entangling through a busy page was not reproduced; closing then would need a message
+  round trip on the port to prove.
 - **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
   Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.
 

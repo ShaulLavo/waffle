@@ -2775,7 +2775,7 @@ jobs:
         run: |
           bun run --cwd packages/git build
           bun run --cwd packages/git test:browser:api
-      - name: Verify C pthread control debt in Chromium
+      - name: Run the C pthread fixture in Chromium
         if: needs.artifacts.outputs.browser == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux

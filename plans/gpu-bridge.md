@@ -228,7 +228,7 @@ than an uncounted growable arena or an unbounded pending queue.
 
 A later, measured optimization lets the service read upload bytes straight from the guest's shared
 memory for `wasm32-wasip1-threads` guests, whose memory is already a `SharedArrayBuffer` owned by
-the process controller in [guest threads](wasi-threads.md). The WebGPU spec allows it
+the process in [guest threads](../docs/host-abi.md#threaded-program-imports). The WebGPU spec allows it
 (`writeBuffer` and `writeTexture` take `AllowSharedBufferSource`). It still needs: each target
 engine accepting such views in practice (G0 measures it),
 the guest keeping the source range alive until the write's sequence number is reached, and the

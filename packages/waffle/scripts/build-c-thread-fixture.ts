@@ -36,10 +36,9 @@ const maximumPages = 16384
 export const C_THREAD_FIXTURE_WASM = "c-threads.wasm"
 export const C_THREAD_FIXTURE_RECEIPT = "c-threads.receipt.json"
 /**
- * The same source linked with the sysroot's Waffle command startup object. It is a link probe
- * only: the current threaded route serves Preview 1 and `thread-spawn`, not the `runtime_proc`
- * imports the startup object adds, so `c-threads.wasm` stays the runnable control until a
- * thread route serves them.
+ * The same source linked with the sysroot's Waffle command startup object, which adds
+ * `runtime_proc` imports. `c-threads.wasm` stays the runnable control until
+ * `plans/thread-fixture-cutover.md` moves the runners to this artifact.
  */
 export const C_THREAD_CWD_PROBE_WASM = "c-threads-cwd.wasm"
 const sysrootPlaceholder = "$SYSROOT"

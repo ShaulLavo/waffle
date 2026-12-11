@@ -1,12 +1,14 @@
 # Thread fixture cutover
 
-Status: Approved. Runs in the same change that lets the typed thread route run modules linked
-against the Waffle threads sysroot with `waffle-command-cwd.o`. Those modules import
-`runtime_proc.cwd`, `runtime_proc.signal`, `runtime_proc.signal_mask`, and for Rust std also
-`runtime_fs.getcwd`.
+Status: Approved, ready. The default launcher now runs threaded modules with every import the
+main thread has, so modules linked against the Waffle threads sysroot with
+`waffle-command-cwd.o` can run as thread fixtures. Those modules import `runtime_proc.cwd`,
+`runtime_proc.signal`, `runtime_proc.signal_mask`, and for Rust std also `runtime_fs.getcwd`.
+The cutover needs a CI job that produces the Rust sysroot fixture bundle, which no job builds
+yet.
 
-Today's thread route serves only Preview 1 and `wasi.thread-spawn`. Two fixtures exist only for
-that route. Both are deleted, not kept beside their replacements.
+Two fixtures exist only because the deleted thread route served only Preview 1 and
+`wasi.thread-spawn`. Both are deleted, not kept beside their replacements.
 
 ## Rust: bundled-libc `threads.wasm` to `threads-waffle.wasm`
 
