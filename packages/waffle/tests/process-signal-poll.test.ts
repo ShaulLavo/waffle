@@ -33,7 +33,6 @@ function fixture() {
     signals,
     service: {
       cwd: unused,
-      spawn: unused,
       startStatus: unused,
       waitJob: unused,
       jobEmpty: unused,

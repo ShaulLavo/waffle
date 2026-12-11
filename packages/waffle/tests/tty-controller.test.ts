@@ -81,7 +81,7 @@ import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
-import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
+import { ProcessError, Signal } from "../proc/types.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
@@ -277,7 +277,6 @@ function createDirectAbi(
     pid: caller.pid,
     service: {
       cwd: () => "/",
-      spawn: () => -ProcessErrno.NOTSUP,
       wait: () => null,
       waitid: () => null,
       childExited: () => false,

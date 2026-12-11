@@ -57,6 +57,7 @@ import {
 import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js";
 import { spawnableFilesystem } from "./owner-page-helpers.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { settledOwner } from "./support/spawn.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -412,6 +413,8 @@ test("guest JSON cannot supply another process as lifetime owner", () => {
     descriptors: s.get(root)!.image.descriptors,
     fs: testFilesystem(),
     service: s,
+    requestSpawn: settledOwner(s).requestSpawn,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     pid: root,
     signals: s.get(root)!,
   });
