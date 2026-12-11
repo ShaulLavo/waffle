@@ -116,7 +116,7 @@
         "@types/node": "26.6.3",
         "@waffle-os/runtime": "workspace:*",
         "buffer": "6.0.3",
-        "bun-wasm": "git+https://github.com/ShaulLavo/bun-wasm.git#59c88f03dc887fcafa9fa873fabcddca5e23cfa8",
+        "bun-wasm": "git+https://github.com/waffle-computer/bun-wasm.git#59c88f03dc887fcafa9fa873fabcddca5e23cfa8",
         "diff": "8.0.2",
         "esbuild": "0.28.2",
         "isomorphic-git": "1.44.5",
@@ -795,7 +795,7 @@
 
     "bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
 
-    "bun-wasm": ["bun-wasm@github:ShaulLavo/bun-wasm#59c88f0", { "peerDependencies": { "waffle": "git+https://github.com/ShaulLavo/waffle.git#c312af63a554602906b462a2b49c7d5e14a97c5b" }, "hasInstallScript": true }, "ShaulLavo-bun-wasm-59c88f0", "sha512-kruYP4AZJI/GnHYVBBu4pcHNr692uLMXYhLRc6adPAfgt327JuEq7/rC9SxVCIBJ4tv80gRKNgcBrX7xxzyVqA=="],
+    "bun-wasm": ["bun-wasm@github:waffle-computer/bun-wasm#59c88f0", { "peerDependencies": { "waffle": "git+https://github.com/ShaulLavo/waffle.git#c312af63a554602906b462a2b49c7d5e14a97c5b" }, "hasInstallScript": true }, "waffle-computer-bun-wasm-59c88f0", "sha512-pvbY+SPYokwFxZ7nBXsi5tHodhB1p7IzjFBZmNIZgLptUXu0XzF0LlirvlRy8GOIloen0maewZaZ1kPXfgTKgg=="],
 
     "cac": ["cac@7.1.1", "", {}, "sha512-8zc+h51HxpodKsA7L4PpBNd+9qlrfuUcyUDE5a793BJfN4NZgwk7v9NmrY3ptZ+Sk0+ToigxSzkb47AsEgyizw=="],
 
