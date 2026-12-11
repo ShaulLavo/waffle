@@ -592,11 +592,33 @@ static void fifo_open_case(const char *dir) {
 }
 
 #ifndef POSIX_MODES_PLAIN
+// Every revents bit by name, in this order. wasi-libc defines POLLIN as
+// POLLRDNORM and POLLOUT as POLLWRNORM, so a bit prints under its first name
+// only, and a bit with no name here prints in hex.
+static const struct {
+  short bit;
+  const char *name;
+} poll_bits[] = {
+    {POLLIN, "IN"},         {POLLPRI, "PRI"},       {POLLOUT, "OUT"},
+    {POLLERR, "ERR"},       {POLLHUP, "HUP"},       {POLLNVAL, "NVAL"},
+    {POLLRDNORM, "RDNORM"}, {POLLWRNORM, "WRNORM"},
+};
+
 static void poll_line(const char *label, int fd) {
   struct pollfd entry = {.fd = fd, .events = POLLIN};
   if (poll(&entry, 1, 0) < 0) fail("poll");
-  printf("%s in=%d hup=%d\n", label, (entry.revents & POLLIN) != 0,
-         (entry.revents & POLLHUP) != 0);
+  printf("%s", label);
+  int rest = entry.revents;
+  const char *separator = " ";
+  for (size_t i = 0; i < sizeof poll_bits / sizeof poll_bits[0]; i++) {
+    if ((rest & poll_bits[i].bit) == 0) continue;
+    printf("%s%s", separator, poll_bits[i].name);
+    rest &= ~poll_bits[i].bit;
+    separator = "|";
+  }
+  if (rest != 0) printf("%s0x%x", separator, rest);
+  if (entry.revents == 0) printf(" 0");
+  printf("\n");
 }
 
 static void read_line(const char *label, int fd) {
