@@ -66,6 +66,17 @@ import {
 } from "./descriptors.js"
 import { memoryViews } from "./memory-views.js"
 import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js"
+import {
+  FDSTAT_FLAGS_OFFSET,
+  FDSTAT_RIGHTS_BASE_OFFSET,
+  FDSTAT_RIGHTS_INHERITING_OFFSET,
+  IOVEC_BUF_LEN_OFFSET,
+  IOVEC_BYTES,
+  POINTER_BYTES,
+  PRESTAT_BYTES,
+  PRESTAT_DIR_NAME_LEN_OFFSET,
+  SIZE_BYTES,
+} from "./wasi/layout.js"
 import { truncatePathIn } from "./wasi/truncate.js"
 import { type GuestWatchReadiness } from "./guest-watch.js"
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js"
@@ -165,6 +176,8 @@ function hasNonEmptyChunks(chunks: readonly Uint8Array[]): boolean {
 }
 
 const SEEK_WHENCE = [SeekWhence.Set, SeekWhence.Current, SeekWhence.End] as const
+/** The host-call trampoline's `sock_send` payload is i32 words: the slot, then its arguments. */
+const HOST_CALL_WORD_BYTES = 4
 
 type FdWrite = (fd: number, iovs: number, count: number, nwritten: number) => number
 
@@ -618,11 +631,16 @@ export class Wasi {
   private iovecs(ptr: number, count: number): Uint8Array[] {
     const view = this.view()
     if (count === 1)
-      return [this.state.memory.range(view.getUint32(ptr, true), view.getUint32(ptr + 4, true))]
+      return [
+        this.state.memory.range(
+          view.getUint32(ptr, true),
+          view.getUint32(ptr + IOVEC_BUF_LEN_OFFSET, true),
+        ),
+      ]
     const out: Uint8Array[] = []
     for (let i = 0; i < count; i++) {
-      const buf = view.getUint32(ptr + i * 8, true)
-      const len = view.getUint32(ptr + i * 8 + 4, true)
+      const buf = view.getUint32(ptr + i * IOVEC_BYTES, true)
+      const len = view.getUint32(ptr + i * IOVEC_BYTES + IOVEC_BUF_LEN_OFFSET, true)
       out.push(this.state.memory.range(buf, len))
     }
     return out
@@ -712,12 +730,12 @@ export class Wasi {
     count >>>= 0
     out >>>= 0
     const size = this.bytes().length
-    if (out + 4 > size || count * 8 > size - ptr || ptr > size) return EFAULT
+    if (out + 4 > size || count * IOVEC_BYTES > size - ptr || ptr > size) return EFAULT
     if (flagsOut !== undefined && (flagsOut >>> 0) + 2 > size) return EFAULT
     const view = this.view()
     for (let i = 0; i < count; i++) {
-      const at = view.getUint32(ptr + i * 8, true)
-      const length = view.getUint32(ptr + i * 8 + 4, true)
+      const at = view.getUint32(ptr + i * IOVEC_BYTES, true)
+      const length = view.getUint32(ptr + i * IOVEC_BYTES + IOVEC_BUF_LEN_OFFSET, true)
       if (at + length > size) return EFAULT
     }
     return this.iovecs(ptr, count)
@@ -941,9 +959,9 @@ export class Wasi {
       return error.errno
     }
     const output = this.state.memory.range(buf, capacity)
-    const result = this.state.memory.range(used, 4)
+    const result = this.state.memory.range(used, SIZE_BYTES)
     const count = writePathBytes(target, output)
-    new DataView(result.buffer, result.byteOffset, 4).setUint32(0, count, true)
+    new DataView(result.buffer, result.byteOffset, SIZE_BYTES).setUint32(0, count, true)
     return SUCCESS
   }
 
@@ -1016,7 +1034,7 @@ export class Wasi {
       const view = this.view()
       const mem = this.bytes()
       list.forEach((item, i) => {
-        view.setUint32(ptrs + i * 4, buf, true)
+        view.setUint32(ptrs + i * POINTER_BYTES, buf, true)
         mem.set(item, buf)
         buf += item.length
       })
@@ -1073,9 +1091,13 @@ export class Wasi {
           if (typeof target === "number") return target
           const view = this.view()
           view.setUint8(ptr, FT_DIR)
-          view.setUint16(ptr + 2, 0, true)
-          view.setBigUint64(ptr + 8, target.entry.rightsBase, true)
-          view.setBigUint64(ptr + 16, target.entry.rightsInheriting, true)
+          view.setUint16(ptr + FDSTAT_FLAGS_OFFSET, 0, true)
+          view.setBigUint64(ptr + FDSTAT_RIGHTS_BASE_OFFSET, target.entry.rightsBase, true)
+          view.setBigUint64(
+            ptr + FDSTAT_RIGHTS_INHERITING_OFFSET,
+            target.entry.rightsInheriting,
+            true,
+          )
           return SUCCESS
         }
         const entry = this.descriptors.get(fd)
@@ -1104,9 +1126,9 @@ export class Wasi {
           fdflags = resource.fdflags ?? 0
         }
         view.setUint8(ptr, filetype)
-        view.setUint16(ptr + 2, fdflags, true)
-        view.setBigUint64(ptr + 8, entry.rightsBase, true)
-        view.setBigUint64(ptr + 16, entry.rightsInheriting, true)
+        view.setUint16(ptr + FDSTAT_FLAGS_OFFSET, fdflags, true)
+        view.setBigUint64(ptr + FDSTAT_RIGHTS_BASE_OFFSET, entry.rightsBase, true)
+        view.setBigUint64(ptr + FDSTAT_RIGHTS_INHERITING_OFFSET, entry.rightsInheriting, true)
         return SUCCESS
       },
       fd_fdstat_set_flags: this.descriptorCall(
@@ -1211,9 +1233,9 @@ export class Wasi {
           return EBADF
         ptr >>>= 0
         const view = this.view()
-        if (ptr + 8 > view.byteLength) return EFAULT
+        if (ptr + PRESTAT_BYTES > view.byteLength) return EFAULT
         view.setUint8(ptr, 0)
-        view.setUint32(ptr + 4, pathByteLength(entry.preopen), true)
+        view.setUint32(ptr + PRESTAT_DIR_NAME_LEN_OFFSET, pathByteLength(entry.preopen), true)
         return SUCCESS
       },
       fd_prestat_dir_name: (fd: number, ptr: number, len: number) => {
@@ -1544,7 +1566,7 @@ export class Wasi {
         if (!this.hostCall || siLen !== 5) return ENOTSUP
         const view = this.view()
         const at = siData >>> 0
-        const words = [0, 1, 2, 3, 4].map((i) => view.getInt32(at + 4 * i, true))
+        const words = [0, 1, 2, 3, 4].map((i) => view.getInt32(at + HOST_CALL_WORD_BYTES * i, true))
         const result = this.hostCall(words[0]!, words.slice(1))
         // Reacquire after reentry for hosts without length-tracking wasm views.
         this.view().setInt32(retPtr >>> 0, result, true)

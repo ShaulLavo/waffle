@@ -19,6 +19,7 @@ import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js"
 import { EFAULT, EINVAL, SUCCESS } from "../control/errno.js"
 import { NodeKinds } from "../node-kinds.js"
 import { LOOKUP_SYMLINK_FOLLOW } from "./preview1-flags.js"
+import { EVENT_BYTES, SIZE_BYTES, SUBSCRIPTION_BYTES } from "./layout.js"
 export {
   EACCES,
   EBADF,
@@ -325,7 +326,7 @@ export function pollMemoryError(
   count: number,
   events: number,
 ): number {
-  if (count === 0 || count * 48 > byteLength - input) return EINVAL
-  if (output + count * 32 > byteLength || events + 4 > byteLength) return EFAULT
+  if (count === 0 || count * SUBSCRIPTION_BYTES > byteLength - input) return EINVAL
+  if (output + count * EVENT_BYTES > byteLength || events + SIZE_BYTES > byteLength) return EFAULT
   return SUCCESS
 }

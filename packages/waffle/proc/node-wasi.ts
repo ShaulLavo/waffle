@@ -18,6 +18,32 @@ import { RIGHT_FD_FDSTAT_SET_FLAGS } from "../core/rights.js"
 import type { WorkerProcessClient } from "./worker-client.js"
 import { OpenAccess } from "../core/open-access.js"
 import { NodeKinds } from "../core/node-kinds.js"
+import {
+  FILESTAT_BYTES,
+  FILESTAT_FILETYPE_OFFSET,
+  FILESTAT_NLINK_OFFSET,
+} from "../core/wasi/filestat.js"
+import {
+  EVENT_BYTES,
+  EVENT_ERROR_OFFSET,
+  EVENT_FLAGS_OFFSET,
+  EVENT_NBYTES_OFFSET,
+  EVENT_TYPE_OFFSET,
+  FDSTAT_BYTES,
+  FDSTAT_FILETYPE_OFFSET,
+  FDSTAT_FLAGS_OFFSET,
+  FDSTAT_RIGHTS_BASE_OFFSET,
+  FDSTAT_RIGHTS_INHERITING_OFFSET,
+  IOVEC_BUF_LEN_OFFSET,
+  IOVEC_BYTES,
+  SIZE_BYTES,
+  SUBSCRIPTION_BYTES,
+  SUBSCRIPTION_CLOCK_FLAGS_OFFSET,
+  SUBSCRIPTION_CLOCK_ID_OFFSET,
+  SUBSCRIPTION_CLOCK_TIMEOUT_OFFSET,
+  SUBSCRIPTION_FD_OFFSET,
+  SUBSCRIPTION_TYPE_OFFSET,
+} from "../core/wasi/layout.js"
 
 const READ = 1n << 1n
 const WRITE = 1n << 6n
@@ -82,10 +108,10 @@ function isOpenedNativeDirectory(
   if ((oflags & 2) !== 0) return true
   if (!fdstatGet) return false
   const bytes = views().bytes()
-  if (bytes.length < 24) return false
-  const top = (bytes.length - 24) & ~7
+  if (bytes.length < FDSTAT_BYTES) return false
+  const top = (bytes.length - FDSTAT_BYTES) & ~7
   const at = outPtr + 4 <= top ? top : 0
-  const saved = bytes.slice(at, at + 24)
+  const saved = bytes.slice(at, at + FDSTAT_BYTES)
   try {
     return fdstatGet(fd, at) === 0 && views().view().getUint8(at) === 3
   } finally {
@@ -183,8 +209,8 @@ export function installNodeWasiDescriptors(
       const view = views().view()
       const chunks = Array.from({ length: count! }, (_, index) =>
         views().range(
-          view.getUint32(ptr! + index * 8, true),
-          view.getUint32(ptr! + index * 8 + 4, true),
+          view.getUint32(ptr! + index * IOVEC_BYTES, true),
+          view.getUint32(ptr! + index * IOVEC_BYTES + IOVEC_BUF_LEN_OFFSET, true),
         ),
       )
       const bytes = resource[operation](chunks)
@@ -207,7 +233,7 @@ export function installNodeWasiDescriptors(
       if (name === "fd_fdstat_get" && result === 0)
         views()
           .view()
-          .setUint16(ptr + 2, resource.fdflags, true)
+          .setUint16(ptr + FDSTAT_FLAGS_OFFSET, resource.fdflags, true)
       return result
     }
     const nativeFd = "nativeFd" in resource ? resource.nativeFd : undefined
@@ -216,20 +242,20 @@ export function installNodeWasiDescriptors(
       if (error !== 0 || name === "fd_filestat_get") return error
     } else {
       views()
-        .range(ptr!, name === "fd_fdstat_get" ? 24 : 64)
+        .range(ptr!, name === "fd_fdstat_get" ? FDSTAT_BYTES : FILESTAT_BYTES)
         .fill(0)
       views()
         .view()
         .setUint8(
-          ptr! + (name === "fd_fdstat_get" ? 0 : 16),
+          ptr! + (name === "fd_fdstat_get" ? FDSTAT_FILETYPE_OFFSET : FILESTAT_FILETYPE_OFFSET),
           resource.kind === NodeKinds.PIPE ? 6 : 2,
         )
     }
     const view = views().view()
     if (name === "fd_fdstat_get") {
-      view.setBigUint64(ptr! + 8, entry.rightsBase, true)
-      view.setBigUint64(ptr! + 16, entry.rightsInheriting, true)
-    } else view.setBigUint64(ptr! + 24, 1n, true)
+      view.setBigUint64(ptr! + FDSTAT_RIGHTS_BASE_OFFSET, entry.rightsBase, true)
+      view.setBigUint64(ptr! + FDSTAT_RIGHTS_INHERITING_OFFSET, entry.rightsInheriting, true)
+    } else view.setBigUint64(ptr! + FILESTAT_NLINK_OFFSET, 1n, true)
     return 0
   }
   for (const name of ["fd_fdstat_get", "fd_filestat_get"] as const) {
@@ -308,7 +334,7 @@ function installPoll(
   function restorePollSubscriptions(items: Subscription[], views: Views): void {
     for (const item of items) {
       if (item.type === 0) continue
-      views.view().setUint32(item.ptr + 16, item.fd, true)
+      views.view().setUint32(item.ptr + SUBSCRIPTION_FD_OFFSET, item.fd, true)
     }
   }
   function pollNative(
@@ -321,7 +347,13 @@ function installPoll(
   ): number {
     for (const item of items) {
       if (item.type === 0) continue
-      views.view().setUint32(item.ptr + 16, nodeWasiDescriptor(descriptors.get(item.fd))!, true)
+      views
+        .view()
+        .setUint32(
+          item.ptr + SUBSCRIPTION_FD_OFFSET,
+          nodeWasiDescriptor(descriptors.get(item.fd))!,
+          true,
+        )
     }
     try {
       return nativePoll!(input, output, count, result)
@@ -353,19 +385,19 @@ function installPoll(
     if ((entry.rightsBase & POLL) === 0n) return { ...event, error: 76 }
     const nativeFd = nodeWasiDescriptor(entry)
     if (nativeFd !== undefined) {
-      views.view().setUint32(item.ptr + 16, nativeFd, true)
+      views.view().setUint32(item.ptr + SUBSCRIPTION_FD_OFFSET, nativeFd, true)
       try {
         event.nativeError = nativePoll?.(item.ptr, at, 1, result) ?? 52
       } finally {
-        views.view().setUint32(item.ptr + 16, item.fd, true)
+        views.view().setUint32(item.ptr + SUBSCRIPTION_FD_OFFSET, item.fd, true)
       }
       if (event.nativeError) return event
       event.ready = views.view().getUint32(result, true) !== 0
       if (!event.ready) return event
       const view = views.view()
-      event.error = view.getUint16(at + 8, true)
-      event.nbytes = view.getBigUint64(at + 16, true)
-      event.hangup = (view.getUint16(at + 24, true) & 1) !== 0
+      event.error = view.getUint16(at + EVENT_ERROR_OFFSET, true)
+      event.nbytes = view.getBigUint64(at + EVENT_NBYTES_OFFSET, true)
+      event.hangup = (view.getUint16(at + EVENT_FLAGS_OFFSET, true) & 1) !== 0
       return event
     }
     if (entry.resource.kind !== NodeKinds.PIPE && entry.resource.kind !== NodeKinds.TERMINAL)
@@ -379,13 +411,13 @@ function installPoll(
     }
   }
   function emitPollEvent(item: Subscription, event: PollEvent, views: Views, ptr: number): void {
-    views.range(ptr, 32).fill(0)
+    views.range(ptr, EVENT_BYTES).fill(0)
     const view = views.view()
     view.setBigUint64(ptr, item.userdata, true)
-    view.setUint16(ptr + 8, event.error, true)
-    view.setUint8(ptr + 10, item.type)
-    view.setBigUint64(ptr + 16, BigInt(event.nbytes), true)
-    view.setUint16(ptr + 24, event.hangup ? 1 : 0, true)
+    view.setUint16(ptr + EVENT_ERROR_OFFSET, event.error, true)
+    view.setUint8(ptr + EVENT_TYPE_OFFSET, item.type)
+    view.setBigUint64(ptr + EVENT_NBYTES_OFFSET, BigInt(event.nbytes), true)
+    view.setUint16(ptr + EVENT_FLAGS_OFFSET, event.hangup ? 1 : 0, true)
   }
   function emitPollSubscription(
     item: Subscription,
@@ -394,11 +426,11 @@ function installPoll(
     result: number,
     state: PollState,
   ): number {
-    const event = pollSubscription(item, views, output + state.emitted * 32, result)
+    const event = pollSubscription(item, views, output + state.emitted * EVENT_BYTES, result)
     if (event.nativeError) return event.nativeError
     state.timeout = Math.min(state.timeout, event.remaining)
     if (!event.ready) return 0
-    emitPollEvent(item, event, views, output + state.emitted++ * 32)
+    emitPollEvent(item, event, views, output + state.emitted++ * EVENT_BYTES)
     return 0
   }
   function emitPollSubscriptions(
@@ -418,17 +450,18 @@ function installPoll(
     if (!count) return 28
     if (isSignalPending()) return 27
     const views = memoryViews(memory())
-    views.range(input!, count! * 48)
-    views.range(output!, count! * 32)
-    views.range(result!, 4)
+    views.range(input!, count! * SUBSCRIPTION_BYTES)
+    views.range(output!, count! * EVENT_BYTES)
+    views.range(result!, SIZE_BYTES)
     const initial = views.view()
     const subscriptions = Array.from({ length: count! }, (_, index) => {
-      const ptr = input! + index * 48
-      const type = initial.getUint8(ptr + 8)
-      const fd = initial.getUint32(ptr + 16, true)
-      const delay = Number(initial.getBigUint64(ptr + 24, true)) / 1e6
-      const absolute = (initial.getUint16(ptr + 40, true) & 1) !== 0
-      const clock = initial.getUint32(ptr + 16, true)
+      const ptr = input! + index * SUBSCRIPTION_BYTES
+      const type = initial.getUint8(ptr + SUBSCRIPTION_TYPE_OFFSET)
+      const fd = initial.getUint32(ptr + SUBSCRIPTION_FD_OFFSET, true)
+      const delay =
+        Number(initial.getBigUint64(ptr + SUBSCRIPTION_CLOCK_TIMEOUT_OFFSET, true)) / 1e6
+      const absolute = (initial.getUint16(ptr + SUBSCRIPTION_CLOCK_FLAGS_OFFSET, true) & 1) !== 0
+      const clock = initial.getUint32(ptr + SUBSCRIPTION_CLOCK_ID_OFFSET, true)
       return {
         ptr,
         type,

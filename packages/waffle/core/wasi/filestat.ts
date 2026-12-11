@@ -4,6 +4,8 @@ import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./p
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export const FILESTAT_BYTES = 64
+export const FILESTAT_FILETYPE_OFFSET = 16
+export const FILESTAT_NLINK_OFFSET = 24
 /**
  * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
  * guest worker can use its own captured intrinsics and this module calls no global at runtime.
@@ -81,8 +83,8 @@ export function writeFilestat(
   if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64)
   else write.u64Number(ptr + 8, node?.ino ?? 0)
   // filetype is one byte, followed by seven padding bytes.
-  write.u64Number(ptr + 16, type)
-  write.u64Number(ptr + 24, node?.nlink ?? 1)
+  write.u64Number(ptr + FILESTAT_FILETYPE_OFFSET, type)
+  write.u64Number(ptr + FILESTAT_NLINK_OFFSET, node?.nlink ?? 1)
   write.u64Number(ptr + 32, node?.size ?? 0)
   write.u64(ptr + 40, node?.atime ?? 0n)
   write.u64(ptr + 48, node?.mtime ?? 0n)
