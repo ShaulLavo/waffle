@@ -46,9 +46,10 @@ const MAX_CELLS = 1 << 16
 const FREE_OFFSET = BigInt64ArrayConstructor.BYTES_PER_ELEMENT
 const OWNERS_OFFSET = FREE_OFFSET + BigInt64ArrayConstructor.BYTES_PER_ELEMENT
 const CELL_BYTES = 16
-const CELL_WORDS = CELL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
+/** `CELL_BYTES` in int32 words. */
+export const CELL_WORDS = 4
 // Word indexes within a cell. The owner word of a free cell links to the next free one.
-const CELL_EPOCH = 0
+export const CELL_EPOCH = 0
 const CELL_OWNER = 1
 /** First of the two words holding the 64-bit cursor. */
 const CELL_CURSOR = 2

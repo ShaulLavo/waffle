@@ -33,6 +33,7 @@ import {
   type BootstrapClaimed,
 } from "../core/control/bootstrap-claim.ts"
 import {
+  ENDPOINT_CELL_BYTES,
   NO_DEMAND,
   NO_STAGED,
   PIPE_CLOSED_GENERATION,
@@ -565,8 +566,8 @@ export class PipeState {
   retain(pid: number, mode: PipeDirection, fdflags?: SharedArrayBuffer): PipeEndpoint {
     this.checkProcess(pid)
     // Allocate before acquiring a ring reference, so failed allocation owns no endpoint.
-    const flags = fdflags ?? this.allocateShared(4)
-    const lifetime = this.allocateShared(4)
+    const flags = fdflags ?? this.allocateShared(ENDPOINT_CELL_BYTES)
+    const lifetime = this.allocateShared(ENDPOINT_CELL_BYTES)
     return this.bind(this.reserve(pid, mode), lifetime, flags)
   }
   private checkProcess(pid: number): void {
@@ -1242,7 +1243,7 @@ export class PipeController {
         options.registry?.wake ??
         options.wake ??
         (options.allocateShared
-          ? new Int32ArrayConstructor(options.allocateShared(4))
+          ? new Int32ArrayConstructor(options.allocateShared(ENDPOINT_CELL_BYTES))
           : defaultPipeWake())
       if (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1)
         throw new TypeError("pipe wake must be one shared int32")

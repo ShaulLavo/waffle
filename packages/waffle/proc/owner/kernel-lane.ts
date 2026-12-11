@@ -19,6 +19,7 @@ import {
   ERRNO_OWNER_LOST,
   GUEST_FRAME_SEQ_START,
   LANE_CONTROL_BYTES,
+  LANE_CONTROL_WORDS,
   LANE_PAYLOAD_BYTES,
   LaneCancel,
   LaneState,
@@ -71,8 +72,6 @@ import { SequenceWait, WakeTick } from "./wake.js"
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250
-/** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
-const PAYLOAD_WORD = LANE_CONTROL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** The fds of every reply other than a successful clone, which no caller reads. */
 const NO_FDS: number[] = []
 const NO_BYTES = new Uint8Array(0)
@@ -486,7 +485,10 @@ export class LaneKernel {
           kind: ReplyKind.done,
           errno,
           res,
-          fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
+          fds:
+            count > 0
+              ? Array.from(ctrl.subarray(LANE_CONTROL_WORDS, LANE_CONTROL_WORDS + count))
+              : NO_FDS,
           bytes: NO_BYTES,
         }
       }
@@ -549,7 +551,7 @@ function writeFrame(
 ): void {
   let frameLen = 0
   if (request.fds !== undefined && request.fds.length > 0) {
-    ctrl.set(request.fds, PAYLOAD_WORD)
+    ctrl.set(request.fds, LANE_CONTROL_WORDS)
     frameLen = request.fds.length * Int32ArrayConstructor.BYTES_PER_ELEMENT
   } else if (request.payload !== undefined && request.payload.byteLength > 0) {
     payloadBytes.set(request.payload, 0)
