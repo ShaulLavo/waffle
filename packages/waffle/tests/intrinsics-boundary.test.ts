@@ -33,6 +33,7 @@ import {
   payloadExceptions,
   scanAuthorityProject,
 } from "../tooling/private-authority.ts"
+import { AUTHORITY_SCAN_HANG_CAP_MS } from "./helpers/authority-scan-cap.ts"
 
 const root = resolve(import.meta.dir, "..")
 const fixture = "tests/fixtures/private-authority-cases.ts"
@@ -616,125 +617,131 @@ describe("private process authority builtin boundary", () => {
     expect(() => captured.cryptoRandomUUID()).toThrow(/undefined|function/)
   })
 
-  test("guest-realm implementation does not hand private state to mutable builtins", async () => {
-    const findings = await scanAuthorityProject(root, [fixture])
-    const production = findings.filter((finding) => finding.file !== fixture)
-    expect(production).toEqual([])
-    const cases = findings.filter((finding) => finding.file === fixture)
-    const rejected = new Set(Array.from(cases, (finding) => finding.scope))
-    for (const name of [
-      "liveAtomics",
-      "liveConstructor",
-      "liveGetter",
-      "liveSubview",
-      "privateMap",
-      "inferredMap",
-      "liveIteration",
-      "privateArrayBinding",
-      "privateParameterBinding",
-      "privateCallbackBinding",
-      "privateImportBinding",
-      "liveSpread",
-      "liveArrayMethod",
-      "liveArrayFrom",
-      "liveReflection",
-      "liveApply",
-      "liveCall",
-      "liveBind",
-      "liveProxy",
-      "species",
-      "iterator",
-      "aliasedBuiltin",
-      "aliasedConstructor",
-      "privateFunctionReceiver",
-      "renamedCaptureGetter",
-      "livePrototypeCall",
-      "inheritedDescriptor",
-      "inheritedOptions",
-      "inheritedPropertyMap",
-      "inheritedProxyHandler",
-      "liveIdentity",
-      "liveMessage",
-      "liveGlobalMessage",
-      "liveSelfMessage",
-      "liveTypedPortMessage",
-      "liveWorkerConstructor",
-      "liveQualifiedWorkerConstructor",
-      "aliasedWorkerGlobal",
-      "destructuredWorkerGlobal",
-      "livePortCall",
-      "livePortApply",
-      "liveReflectWorker",
-      "liveReflectApply",
-      "liveQualifiedSelfMessage",
-      "liveAnnotatedPortAlias",
-      "liveAssertedPortAlias",
-      "liveRepeatedGlobalQualifier",
-      "liveQualifiedReflectApply",
-      "liveCapturedFunctionBind",
-      "typeAliasDoesNotShadow",
-      "liveObservationToken",
-      "liveObservationIteration",
-      "liveDescriptorEntrySort",
-    ])
-      expect(rejected.has(name), name).toBe(true)
-    for (const name of [
-      "captured",
-      "indexed",
-      "ordinaryPayload",
-      "ordinaryArrayBinding",
-      "runtimeMethod",
-      "plainObjectSpread",
-      "harmlessText",
-      "ordinaryNamedCall",
-      "renamedCaptured",
-      "capturedDescriptor",
-      "capturedPortMessage",
-      "ownedTransportMessage",
-      "destructuredOwnedTransport",
-      "reassignedTransportAlias",
-      "reassignedPortAlias",
-      "localFunctionParameterBind",
-    ])
-      expect(rejected.has(name), name).toBe(false)
-    for (const name of [
-      "liveMessageAfterCatch",
-      "liveMessageAfterFor",
-      "liveMessageAfterForIn",
-      "liveMessageAfterForOf",
-      "liveMessageAfterSwitch",
-      "liveMessageAfterLabel",
-      "liveMessageOutsideParameter",
-      "liveAfterNamedFunction",
-      "liveMessageInsideClass",
-    ]) {
-      const expressions = cases
-        .filter(
-          (finding) =>
-            finding.rule === "authority-global" &&
-            (finding.scope === name || finding.scope.startsWith(name + ".")),
-        )
-        .map((finding) => finding.expression)
-      expect(expressions, name).toEqual(["postMessage(0)"])
-    }
-    expect(
-      cases
-        .filter((finding) => finding.scope.startsWith("liveAfterNamedClass"))
-        .map((finding) => finding.expression),
-    ).toEqual(['new Worker("./worker.js")'])
-    expect(cases.some((finding) => finding.rule === "mutable-getter")).toBe(true)
-    expect(cases.some((finding) => finding.rule === "private-iteration")).toBe(true)
-    expect(cases.some((finding) => finding.rule === "species")).toBe(true)
-    expect(cases.some((finding) => finding.rule === "native-conversion")).toBe(true)
-    expect(cases.some((finding) => finding.rule === "authority-global")).toBe(true)
-    expect(enforcedModules).toContain("proc/intrinsics.ts")
-    expect(enforcedModules).toContain("proc/observation.ts")
-  }, 20_000)
+  test(
+    "guest-realm implementation does not hand private state to mutable builtins",
+    async () => {
+      const findings = await scanAuthorityProject(root, [fixture])
+      const production = findings.filter((finding) => finding.file !== fixture)
+      expect(production).toEqual([])
+      const cases = findings.filter((finding) => finding.file === fixture)
+      const rejected = new Set(Array.from(cases, (finding) => finding.scope))
+      for (const name of [
+        "liveAtomics",
+        "liveConstructor",
+        "liveGetter",
+        "liveSubview",
+        "privateMap",
+        "inferredMap",
+        "liveIteration",
+        "privateArrayBinding",
+        "privateParameterBinding",
+        "privateCallbackBinding",
+        "privateImportBinding",
+        "liveSpread",
+        "liveArrayMethod",
+        "liveArrayFrom",
+        "liveReflection",
+        "liveApply",
+        "liveCall",
+        "liveBind",
+        "liveProxy",
+        "species",
+        "iterator",
+        "aliasedBuiltin",
+        "aliasedConstructor",
+        "privateFunctionReceiver",
+        "renamedCaptureGetter",
+        "livePrototypeCall",
+        "inheritedDescriptor",
+        "inheritedOptions",
+        "inheritedPropertyMap",
+        "inheritedProxyHandler",
+        "liveIdentity",
+        "liveMessage",
+        "liveGlobalMessage",
+        "liveSelfMessage",
+        "liveTypedPortMessage",
+        "liveWorkerConstructor",
+        "liveQualifiedWorkerConstructor",
+        "aliasedWorkerGlobal",
+        "destructuredWorkerGlobal",
+        "livePortCall",
+        "livePortApply",
+        "liveReflectWorker",
+        "liveReflectApply",
+        "liveQualifiedSelfMessage",
+        "liveAnnotatedPortAlias",
+        "liveAssertedPortAlias",
+        "liveRepeatedGlobalQualifier",
+        "liveQualifiedReflectApply",
+        "liveCapturedFunctionBind",
+        "typeAliasDoesNotShadow",
+        "liveObservationToken",
+        "liveObservationIteration",
+        "liveDescriptorEntrySort",
+      ])
+        expect(rejected.has(name), name).toBe(true)
+      for (const name of [
+        "captured",
+        "indexed",
+        "ordinaryPayload",
+        "ordinaryArrayBinding",
+        "runtimeMethod",
+        "plainObjectSpread",
+        "harmlessText",
+        "ordinaryNamedCall",
+        "renamedCaptured",
+        "capturedDescriptor",
+        "capturedPortMessage",
+        "ownedTransportMessage",
+        "destructuredOwnedTransport",
+        "reassignedTransportAlias",
+        "reassignedPortAlias",
+        "localFunctionParameterBind",
+      ])
+        expect(rejected.has(name), name).toBe(false)
+      for (const name of [
+        "liveMessageAfterCatch",
+        "liveMessageAfterFor",
+        "liveMessageAfterForIn",
+        "liveMessageAfterForOf",
+        "liveMessageAfterSwitch",
+        "liveMessageAfterLabel",
+        "liveMessageOutsideParameter",
+        "liveAfterNamedFunction",
+        "liveMessageInsideClass",
+      ]) {
+        const expressions = cases
+          .filter(
+            (finding) =>
+              finding.rule === "authority-global" &&
+              (finding.scope === name || finding.scope.startsWith(name + ".")),
+          )
+          .map((finding) => finding.expression)
+        expect(expressions, name).toEqual(["postMessage(0)"])
+      }
+      expect(
+        cases
+          .filter((finding) => finding.scope.startsWith("liveAfterNamedClass"))
+          .map((finding) => finding.expression),
+      ).toEqual(['new Worker("./worker.js")'])
+      expect(cases.some((finding) => finding.rule === "mutable-getter")).toBe(true)
+      expect(cases.some((finding) => finding.rule === "private-iteration")).toBe(true)
+      expect(cases.some((finding) => finding.rule === "species")).toBe(true)
+      expect(cases.some((finding) => finding.rule === "native-conversion")).toBe(true)
+      expect(cases.some((finding) => finding.rule === "authority-global")).toBe(true)
+      expect(enforcedModules).toContain("proc/intrinsics.ts")
+      expect(enforcedModules).toContain("proc/observation.ts")
+    },
+    AUTHORITY_SCAN_HANG_CAP_MS,
+  )
 
-  test("var loop bindings and qualified globals use their local value bindings", async () => {
-    const entry = resolve(root, "browser/preview1-worker.ts")
-    const source = await Bun.file(entry).text()
-    const probe = `
+  test(
+    "var loop bindings and qualified globals use their local value bindings",
+    async () => {
+      const entry = resolve(root, "browser/preview1-worker.ts")
+      const source = await Bun.file(entry).text()
+      const probe = `
 function ownedAfterLoop(callbacks: readonly ((value: number) => void)[]) {
   for (var postMessage of callbacks) postMessage(1);
   postMessage?.(2);
@@ -743,76 +750,90 @@ function ownedQualifiedSender(globalThis: { self: { postMessage(value: number): 
   globalThis.self.postMessage(0);
 }
 `
-    expect(
-      await scanAuthorityProject(root, [], false, (path) =>
-        path === entry ? source + probe : undefined,
-      ),
-    ).toEqual([])
-  }, 20_000)
+      expect(
+        await scanAuthorityProject(root, [], false, (path) =>
+          path === entry ? source + probe : undefined,
+        ),
+      ).toEqual([])
+    },
+    AUTHORITY_SCAN_HANG_CAP_MS,
+  )
 
-  test("the default guest transport scan catches a reverted VFS doorbell", async () => {
-    const client = resolve(root, "vfs/transport/guest-client.ts")
-    const source = await Bun.file(client).text()
-    const reverted = source.replace("postPortMessage(this.port, 0)", "this.port.postMessage(0)")
-    expect(reverted).not.toBe(source)
-    const findings = await scanAuthorityProject(root, [], false, (path) =>
-      path === client ? reverted : undefined,
-    )
-    expect(findings).toEqual([
-      expect.objectContaining({
-        file: "vfs/transport/guest-client.ts",
-        scope: "VfsGuestClient.ringDoorbell",
-        rule: "authority-global",
-        expression: "this.port.postMessage(0)",
-      }),
-    ])
-  }, 20_000)
-
-  test("the Preview 1 entry and guest memory helper receive the transport scan", async () => {
-    const files = ["browser/preview1-worker.ts", "core/memory-views.ts"]
-    const sources = await Promise.all(
-      files.map(async (path) => {
-        const file = resolve(root, path)
-        return [file, (await Bun.file(file).text()) + "\nglobalThis.postMessage(908);\n"] as const
-      }),
-    )
-    const overlays = new Map(sources)
-    const findings = await scanAuthorityProject(root, [], false, (path) => overlays.get(path))
-    expect(findings).toHaveLength(files.length)
-    for (const file of files)
-      expect(findings).toContainEqual(
-        expect.objectContaining({ file, expression: "globalThis.postMessage(908)" }),
+  test(
+    "the default guest transport scan catches a reverted VFS doorbell",
+    async () => {
+      const client = resolve(root, "vfs/transport/guest-client.ts")
+      const source = await Bun.file(client).text()
+      const reverted = source.replace("postPortMessage(this.port, 0)", "this.port.postMessage(0)")
+      expect(reverted).not.toBe(source)
+      const findings = await scanAuthorityProject(root, [], false, (path) =>
+        path === client ? reverted : undefined,
       )
+      expect(findings).toEqual([
+        expect.objectContaining({
+          file: "vfs/transport/guest-client.ts",
+          scope: "VfsGuestClient.ringDoorbell",
+          rule: "authority-global",
+          expression: "this.port.postMessage(0)",
+        }),
+      ])
+    },
+    AUTHORITY_SCAN_HANG_CAP_MS,
+  )
 
-    const audit = await scanAuthorityProject(root, [], true, (path) => overlays.get(path))
-    expect(audit.filter((finding) => finding.file === "core/memory-views.ts")).toEqual([
-      expect.objectContaining({ expression: "globalThis.postMessage(908)" }),
-    ])
-  }, 20_000)
+  test(
+    "the Preview 1 entry and guest memory helper receive the transport scan",
+    async () => {
+      const files = ["browser/preview1-worker.ts", "core/memory-views.ts"]
+      const sources = await Promise.all(
+        files.map(async (path) => {
+          const file = resolve(root, path)
+          return [file, (await Bun.file(file).text()) + "\nglobalThis.postMessage(908);\n"] as const
+        }),
+      )
+      const overlays = new Map(sources)
+      const findings = await scanAuthorityProject(root, [], false, (path) => overlays.get(path))
+      expect(findings).toHaveLength(files.length)
+      for (const file of files)
+        expect(findings).toContainEqual(
+          expect.objectContaining({ file, expression: "globalThis.postMessage(908)" }),
+        )
 
-  test("only runtime module edges reach the page launcher", async () => {
-    const entry = resolve(root, "browser/worker.ts")
-    const source = await Bun.file(entry).text()
-    const withEdge = (edge: string) => (path: string) =>
-      path === entry ? source + "\n" + edge + "\n" : undefined
-    const types = [
-      'import type { WorkerSource as DefaultSource } from "./worker/source.js";',
-      'import { type WorkerSource as InlineSource } from "./worker/source.js";',
-      'export type { WorkerSource } from "./worker/source.js";',
-      'export { type WorkerSource as InlineExport } from "./worker/source.js";',
-    ].join("\n")
-    expect(await scanAuthorityProject(root, [], false, withEdge(types))).toEqual([])
+      const audit = await scanAuthorityProject(root, [], true, (path) => overlays.get(path))
+      expect(audit.filter((finding) => finding.file === "core/memory-views.ts")).toEqual([
+        expect.objectContaining({ expression: "globalThis.postMessage(908)" }),
+      ])
+    },
+    AUTHORITY_SCAN_HANG_CAP_MS,
+  )
 
-    const dynamic = await scanAuthorityProject(
-      root,
-      [],
-      false,
-      withEdge("void import(`./worker/source.js`);"),
-    )
-    expect(dynamic).toContainEqual(
-      expect.objectContaining({ file: "browser/worker/source.ts", rule: "authority-global" }),
-    )
-  }, 20_000)
+  test(
+    "only runtime module edges reach the page launcher",
+    async () => {
+      const entry = resolve(root, "browser/worker.ts")
+      const source = await Bun.file(entry).text()
+      const withEdge = (edge: string) => (path: string) =>
+        path === entry ? source + "\n" + edge + "\n" : undefined
+      const types = [
+        'import type { WorkerSource as DefaultSource } from "./worker/source.js";',
+        'import { type WorkerSource as InlineSource } from "./worker/source.js";',
+        'export type { WorkerSource } from "./worker/source.js";',
+        'export { type WorkerSource as InlineExport } from "./worker/source.js";',
+      ].join("\n")
+      expect(await scanAuthorityProject(root, [], false, withEdge(types))).toEqual([])
+
+      const dynamic = await scanAuthorityProject(
+        root,
+        [],
+        false,
+        withEdge("void import(`./worker/source.js`);"),
+      )
+      expect(dynamic).toContainEqual(
+        expect.objectContaining({ file: "browser/worker/source.ts", rule: "authority-global" }),
+      )
+    },
+    AUTHORITY_SCAN_HANG_CAP_MS,
+  )
 
   test("exceptions explain a precise payload boundary, not a whole implementation", () => {
     expect(enforcedModules).toContain("core/descriptors.ts")
@@ -831,19 +852,26 @@ function unlistedConstructor(buffer: SharedArrayBuffer): Int32Array {
   return new UnlistedView(buffer)
 }
 
-test("similarly named unlisted modules are neither captured imports nor trusted implementations", async () => {
-  expect(unlistedConstructor(new SharedArrayBuffer(4))).toBeInstanceOf(Int32Array)
-  const unlisted = "tests/fixtures/intrinsics.ts"
-  const findings = await scanAuthorityProject(root, [unlisted, "tests/intrinsics-boundary.test.ts"])
-  expect(
-    findings.some((finding) => finding.file === unlisted && finding.scope === "unlistedGetter"),
-  ).toBe(true)
-  expect(
-    findings.some(
-      (finding) => finding.scope === "unlistedConstructor" && finding.rule === "mutable-builtin",
-    ),
-  ).toBe(true)
-}, 20_000)
+test(
+  "similarly named unlisted modules are neither captured imports nor trusted implementations",
+  async () => {
+    expect(unlistedConstructor(new SharedArrayBuffer(4))).toBeInstanceOf(Int32Array)
+    const unlisted = "tests/fixtures/intrinsics.ts"
+    const findings = await scanAuthorityProject(root, [
+      unlisted,
+      "tests/intrinsics-boundary.test.ts",
+    ])
+    expect(
+      findings.some((finding) => finding.file === unlisted && finding.scope === "unlistedGetter"),
+    ).toBe(true)
+    expect(
+      findings.some(
+        (finding) => finding.scope === "unlistedConstructor" && finding.rule === "mutable-builtin",
+      ),
+    ).toBe(true)
+  },
+  AUTHORITY_SCAN_HANG_CAP_MS,
+)
 
 test("page-side process validation accepts cross-realm shared signal words and wakes while rejecting non-shared buffers", () => {
   const foreignSab = runInNewContext("new SharedArrayBuffer(4)") as SharedArrayBuffer
