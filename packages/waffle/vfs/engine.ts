@@ -124,6 +124,14 @@ export interface MountDriverOptions {
   readonly createMountPoint?: boolean
 }
 
+/** Options for {@link VfsEngine.unmount}. */
+interface UnmountOptions {
+  /** Detach a referenced mount instead of failing with EBUSY. */
+  readonly detach?: boolean
+  /** Runs inside the mutation, after new references are fenced, when nothing references the mount. */
+  readonly beforeDriverRelease?: () => Promise<void>
+}
+
 export interface VfsEngineOptions {
   readonly tmpfsBudget?: TmpfsBudget
   readonly locks?: VfsLockManager
@@ -340,24 +348,18 @@ export class VfsEngine {
    * Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`.
    *
    * The mount leaves the namespace inside the serialized mutation; its driver is released after
-   * it, as Linux's `umount -l` drains a detached mount in the background. Releasing waits for the
-   * driver's running calls, which for a host directory can be host calls that never return, so
-   * it must not hold back every other mutation in the engine. The returned promise still settles
-   * only once the driver is released.
+   * it, as Linux's umount(2) drops the namespace lock before the final teardown and still waits
+   * for that teardown to finish. Releasing waits for the driver's running calls, which for a host
+   * directory can be host calls that never return, so it must not hold back every other mutation
+   * in the engine. The returned promise still settles only once the driver is released.
    */
-  async unmount(
-    id: MountId,
-    options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
-  ): Promise<void> {
+  async unmount(id: MountId, options?: UnmountOptions): Promise<void> {
     const detached = await this.detachMount(id, options)
     if (detached) await this.finalizeDetachedMount(detached)
   }
 
   /** Take mount `id` out of the namespace; returns it when nothing references it any more. */
-  private detachMount(
-    id: MountId,
-    options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
-  ): Promise<MountNode | undefined> {
+  private detachMount(id: MountId, options?: UnmountOptions): Promise<MountNode | undefined> {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id)
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id")
