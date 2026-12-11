@@ -5,8 +5,13 @@ import {
 } from "../core/preview1-abi.ts";
 import {
   WASM_BLOCK_VOID,
+  WASM_F32_BYTES,
+  WASM_F64_BYTES,
   WASM_FUNC_TYPE,
   WASM_MEMORY_NAME,
+  WASM_V128_BYTES,
+  WASM_WAIT32_ALIGN_LOG2,
+  WASM_WAIT64_ALIGN_LOG2,
   WasmAtomic,
   WasmCatch,
   WasmCustomSection,
@@ -27,7 +32,7 @@ import { decodeWasmLimits } from "../memory/limits.ts";
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 32;
+export const INTERRUPT_REWRITER_REVISION = 34;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -84,11 +89,6 @@ const SHARED_LIMITS_FLAGS = 3;
 const TAG_ATTRIBUTE_EXCEPTION = 0;
 /** Parameters of the host wait imports; the wrapper stores the result in the next local. */
 const WAIT_PARAMETERS = 4;
-const WAIT32_ALIGNMENT = 2;
-const WAIT64_ALIGNMENT = 3;
-const F32_BYTES = 4;
-const F64_BYTES = 8;
-const V128_BYTES = 16;
 const CONSTANT_EXPRESSION_OPCODES: ReadonlySet<number> = new Set([
   WasmOp.End,
   WasmOp.GlobalGet,
@@ -101,11 +101,6 @@ const CONSTANT_EXPRESSION_OPCODES: ReadonlySet<number> = new Set([
   WasmOp.PrefixSimd,
 ]);
 const BLOCK_TYPES: ReadonlySet<number> = new Set(Object.values(WasmSignedType));
-const REFERENCE_HEAP_TYPES: ReadonlySet<number> = new Set([
-  WasmSignedType.FuncRef,
-  WasmSignedType.ExternRef,
-  WasmSignedType.ExnRef,
-]);
 const FATAL_IMPORT_NAME = "__waffle_fatal";
 
 type FunctionSignature = WasmFunctionSignature;
@@ -332,8 +327,11 @@ function referenceType(reader: Reader): void {
     fail("unsupported typed reference or GC heap type");
 }
 function blockType(reader: Reader): void {
+  const start = reader.position;
   const type = reader.signed(5);
-  if (type >= 0 || BLOCK_TYPES.has(type)) return;
+  if (type >= 0) return;
+  // The empty type and a value type are one byte; a padded negative LEB33 is neither.
+  if (reader.position - start === 1 && BLOCK_TYPES.has(type)) return;
   fail("unsupported block type (GC or typed reference)");
 }
 function limits(reader: Reader, memory: boolean): number {
@@ -405,7 +403,7 @@ function simdInstruction(reader: Reader, constant: boolean): void {
     return;
   }
   if (opcode === WasmSimd.V128Const || opcode === WasmSimd.Shuffle) {
-    reader.take(V128_BYTES);
+    reader.take(WASM_V128_BYTES);
     return;
   }
   if (SIMD_LANE_OPCODES.has(opcode)) {
@@ -557,22 +555,19 @@ function instructions(
         reader.signed(10);
         break; // value unused; no lossy re-encoding
       case WasmOp.F32Const:
-        reader.take(F32_BYTES);
+        reader.take(WASM_F32_BYTES);
         break;
       case WasmOp.F64Const:
-        reader.take(F64_BYTES);
+        reader.take(WASM_F64_BYTES);
         break;
       case WasmOp.PrefixSimd:
         simdInstruction(reader, constant);
         break;
-      case WasmOp.RefNull: {
-        // Unlike a table's reftype byte, ref.null carries signed LEB33.
-        // Accept its legal padded encodings, but never concrete/GC heap types.
-        const heapType = reader.signed(5);
-        if (!REFERENCE_HEAP_TYPES.has(heapType))
-          fail("unsupported typed reference or GC heap type");
+      case WasmOp.RefNull:
+        // An abstract heap type is one byte, the same byte as its nullable reference type; a
+        // padded or nonnegative LEB33 names a concrete (typed) heap type or none at all.
+        referenceType(reader);
         break;
-      }
       case WasmOp.PrefixMisc:
         miscInstruction(reader);
         break;
@@ -610,7 +605,9 @@ function atomicInstruction(
   const sub = reader.u32();
   if (sub === WasmAtomic.Wait32 || sub === WasmAtomic.Wait64) {
     if (!context.waits) fail("atomic.wait is unbounded and unsupported");
-    if (reader.u32() !== (sub === WasmAtomic.Wait32 ? WAIT32_ALIGNMENT : WAIT64_ALIGNMENT))
+    if (
+      reader.u32() !== (sub === WasmAtomic.Wait32 ? WASM_WAIT32_ALIGN_LOG2 : WASM_WAIT64_ALIGN_LOG2)
+    )
       fail("invalid atomic.wait alignment");
     const offset = reader.u32();
     writer.bytes(reader.bytes.subarray(copiedFrom, start));

@@ -1,6 +1,7 @@
 import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
 import type { WorkerProcessClient } from "../proc/worker-client.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 export interface FastExitOptions {
   readonly runs: number;
@@ -77,7 +78,7 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
       const batch = Math.min(options.concurrency, options.runs - done);
       const pids = await Promise.all(
         Array.from({ length: batch }, () =>
-          client.spawnAsync(root.pid, {
+          publishHostSpawn(client, root.pid, {
             executable: "/exit",
             argv: ["exit"],
             env: {},

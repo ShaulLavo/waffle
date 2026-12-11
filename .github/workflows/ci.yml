@@ -100,6 +100,8 @@ jobs:
               - "packages/waffle/tooling/check-network-rust.ts"
               - "packages/waffle/build.ts"
               - "packages/waffle/prepare.ts"
+              # The libc gate's Node leg runs on the Node Worker host.
+              - "packages/waffle/adapter/node*.ts"
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
@@ -575,6 +577,9 @@ jobs:
               - "tools/program-package.ts"
               - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
+              - "tools/waffle-family-metadata.ts"
+              - "packages/waffle/package.json"
+              - "packages/waffle/**/*.ts"
               - "packages/curl/**"
             awk:
               - ".github/workflows/ci.yml"
@@ -794,6 +799,13 @@ jobs:
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/python/**"
+              # Helpers outside the package that the browser gates' scripts and pages import.
+              - "tools/program-test-root.ts"
+              - "tools/test-assert.ts"
+              - "packages/waffle/testing/browser-session-bus.ts"
+              - "packages/waffle/tests/dns-lab.ts"
+              - "packages/waffle/tests/dns-world.ts"
+              - "packages/waffle/tests/udp-egress-world.ts"
               - "packages/waffle/core/control/bootstrap-claim.ts"
               - "packages/waffle/core/control/cells.ts"
               - "packages/waffle/core/control/errno-name.ts"
@@ -808,6 +820,7 @@ jobs:
               - "packages/waffle/memory/control.ts"
               - "packages/waffle/memory/wasm-format.ts"
               - "packages/waffle/proc/control.ts"
+              - "packages/waffle/proc/directory/admission.ts"
               - "packages/waffle/proc/directory/arbiter.ts"
               - "packages/waffle/proc/intrinsics.ts"
               - "packages/waffle/proc/intrinsics/channels.ts"
@@ -870,6 +883,11 @@ jobs:
               - "packages/waffle/package.json"
               - "bun.lock"
               - "packages/waffle/tests/wasi-libc.test.ts"
+              # test:libc ends with the same fixtures under Node through the packed package.
+              - "packages/waffle/adapter/node*.ts"
+              - "packages/waffle/build.ts"
+              - "packages/waffle/prepare.ts"
+              - "packages/waffle/tests/node-host/**"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
               - "packages/waffle/tests/signal-libc.test.ts"
@@ -969,6 +987,7 @@ jobs:
               - "packages/waffle/tests/fixtures/prepared-check.ts"
               - "packages/waffle/core/interrupt-profile.ts"
               - "packages/waffle/core/preview1-abi.ts"
+              - "packages/waffle/core/wasi/preview1-abi-summary.ts"
               - "packages/waffle/memory/declarations.ts"
               - "packages/waffle/memory/limits.ts"
               - "packages/waffle/memory/wasm-format.ts"
@@ -2795,7 +2814,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: packages/python/assets
-          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/core/open-access.ts', 'packages/waffle/core/rights.ts', 'packages/waffle/core/wasi/lock-commands.ts', 'packages/waffle/core/wasi/preview1-flags.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'packages/waffle/vfs/errno.ts', 'packages/waffle/vfs/locks.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/program-wasi-lock-table.ts', 'tools/program-wasi-locks.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
+          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/core/open-access.ts', 'packages/waffle/core/rights.ts', 'packages/waffle/core/wasi/lock-commands.ts', 'packages/waffle/core/wasi/preview1-flags.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/admission.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'packages/waffle/vfs/errno.ts', 'packages/waffle/vfs/locks.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/program-wasi-lock-table.ts', 'tools/program-wasi-locks.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
       - uses: actions/cache@v4
         id: sdk
         if: needs.artifacts.outputs.need_browser_wasi_sdk == 'true' || (needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true')
@@ -2989,7 +3008,8 @@ jobs:
       - name: Allow unprivileged user namespaces
         if: needs.artifacts.outputs.libc == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
+      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines,
+      # then under Node through nodeWorkers() against the packed package.
       - run: bun run test:libc
         if: needs.artifacts.outputs.libc == 'true'
         env:

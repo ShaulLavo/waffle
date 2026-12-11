@@ -4,6 +4,7 @@ import {
   createWorkerProcessTransport,
   WorkerPipeHost,
   type SpawnRequest,
+  publishHostSpawn,
 } from "@waffle-os/runtime/adapter/host";
 import {
   DescriptorTable,
@@ -121,7 +122,7 @@ export async function createProgramTestRoot(runtime: Runtime) {
     const input =
       request.input === undefined ? undefined : inputPipe(pipes, descriptors, request.input);
     try {
-      const child = await client.spawnAsync(transport.pid, {
+      const child = await publishHostSpawn(client, transport.pid, {
         executable: request.executable,
         argv: request.argv,
         env: request.env,

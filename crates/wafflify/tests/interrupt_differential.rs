@@ -3,7 +3,8 @@
 //!
 //! On every module the rewriter accepts, the pass must accept it too and produce the same bytes.
 //! On a module the rewriter refuses by its own rules, the pass must refuse it for the same reason;
-//! only a refusal by the engine's validator, which is the host's, may go unmatched. On fork
+//! only a refusal by the engine's validator, which is the host's, may go unmatched. Where
+//! wasmparser refuses an encoding that an engine accepts, the fixture names both refusals. On fork
 //! modules the pass also writes the fork transform's branch hints, which the rewriter drops; the
 //! comparison removes that one section, and checks that the hints name the input's hinted
 //! branches.
@@ -211,9 +212,12 @@ fn revision_interval_and_signatures_match_typescript() {
 enum Expect {
     Rewritten,
     Refused(&'static str),
+    /// Both refuse it, each for its own reason: the pass for the first, the rewriter for the
+    /// second.
+    RefusedApart(&'static str, &'static str),
 }
 
-use Expect::{Refused, Rewritten};
+use Expect::{Refused, RefusedApart, Rewritten};
 
 const NO_SHARED_MEMORY: &str =
     "supervised threads require one imported shared env.memory with a maximum";
@@ -446,6 +450,11 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
         both(Refused(REFERENCE_TYPE)),
     ),
     (
+        "itemless bottom reference element type",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (elem nullexnref))"#,
+        both(Refused(REFERENCE_TYPE)),
+    ),
+    (
         "bottom reference block type",
         r#"(module (import "env" "memory" (memory 1 1 shared)) (func (block (result nullexnref) unreachable) drop))"#,
         both(Refused(BLOCK_TYPE)),
@@ -456,6 +465,66 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
         both(Refused(VALUE_TYPE)),
     ),
 ];
+
+/// The pass's refusal when wasmparser's validator rejects the module.
+const NOT_VALID: &str = "original module is not valid WebAssembly";
+
+/// Bodies whose encoding the text format can't write: a module of one `() -> ()` function with
+/// each body (its instructions, without the local count).
+const ENCODED_FIXTURES: &[(&str, &[u8], [Expect; 2])] = &[
+    (
+        "padded ref.null heap type",
+        // ref.null with func (-16) padded to two bytes, then drop. JavaScriptCore validates it and
+        // the rewriter refuses it by its one-byte heap type rule. wasmparser reads only a one-byte
+        // abstract heap type, so it decodes the padding as a negative type index and the pass
+        // reports the module as invalid: a gap in the pass's wording, not in what it accepts.
+        // A supervised thread's rewriter refuses the missing shared memory before it reads code.
+        &[0xd0, 0xf0, 0x7f, 0x1a, 0x0b],
+        [
+            RefusedApart(NOT_VALID, REFERENCE_TYPE),
+            RefusedApart(NOT_VALID, NO_SHARED_MEMORY),
+        ],
+    ),
+    // JavaScriptCore refuses a padded block type, so the rewriter's engine check refuses these
+    // before its own rules read them.
+    (
+        "padded empty block type",
+        &[0x02, 0xc0, 0x7f, 0x0b, 0x0b],
+        both(RefusedApart(NOT_VALID, NOT_VALID)),
+    ),
+    (
+        "five-byte empty block type",
+        &[0x02, 0xc0, 0xff, 0xff, 0xff, 0x7f, 0x0b, 0x0b],
+        both(RefusedApart(NOT_VALID, NOT_VALID)),
+    ),
+    (
+        "padded i32 block type",
+        &[0x02, 0xff, 0x7f, 0x41, 0, 0x0b, 0x1a, 0x0b],
+        both(RefusedApart(NOT_VALID, NOT_VALID)),
+    ),
+    (
+        "padded block type index",
+        // Type index 0 padded to two bytes: a type index is an ordinary LEB33.
+        &[0x02, 0x80, 0x00, 0x0b, 0x0b],
+        ORDINARY_ONLY,
+    ),
+];
+
+/// A module whose one function, of type `() -> ()`, has `body` and no locals.
+fn one_function(body: &[u8]) -> Vec<u8> {
+    let mut module = common::module("(module)");
+    let mut entry = vec![0];
+    entry.extend_from_slice(body);
+    let mut code = vec![1];
+    wasm_encoder::Encode::encode(&entry.len(), &mut code);
+    code.extend(entry);
+    for (id, section) in [(1, vec![1, 0x60, 0, 0]), (3, vec![1, 0]), (10, code)] {
+        module.push(id);
+        wasm_encoder::Encode::encode(&section.len(), &mut module);
+        module.extend(section);
+    }
+    module
+}
 
 /// Whether the rewriter refuses `module` for `reason` too. A refusal by the pass's validator may
 /// be one of the rewriter's own rules, which the validator enforces through the feature list.
@@ -470,11 +539,27 @@ fn same_refusal(
     actual.starts_with(VALIDATOR_REFUSAL) || expected == actual
 }
 
+/// Whether the rewriter refuses `module` for exactly `reason`.
+fn refused_by_rewriter(
+    rewriter: &mut Rewriter,
+    module: &[u8],
+    options: &InterruptOptions,
+    reason: &str,
+) -> bool {
+    let expected = rewriter.rewrite(module, options).unwrap_err();
+    expected == format!("Cannot instrument WebAssembly: {reason}")
+}
+
 #[test]
 fn fixtures_match_typescript() {
     let mut rewriter = Rewriter::start();
-    for (name, wat, expect) in FIXTURES {
-        let module = common::module(wat);
+    let written = FIXTURES
+        .iter()
+        .map(|(name, wat, expect)| (*name, common::module(wat), *expect));
+    let encoded = ENCODED_FIXTURES
+        .iter()
+        .map(|(name, body, expect)| (*name, one_function(body), *expect));
+    for (name, module, expect) in written.chain(encoded) {
         for (profile, expect) in Profile::ALL.into_iter().zip(expect) {
             for policy in Policy::ALL {
                 for interval in [1, 3, interrupt::INTERVAL, interrupt::MAX_INTERVAL] {
@@ -490,6 +575,11 @@ fn fixtures_match_typescript() {
                             outcome == Outcome::BothRefused
                                 && reason.starts_with(expected)
                                 && same_refusal(&mut rewriter, &module, &options, reason)
+                        }
+                        (RefusedApart(expected, typescript), Some(reason)) => {
+                            outcome == Outcome::BothRefused
+                                && reason.starts_with(expected)
+                                && refused_by_rewriter(&mut rewriter, &module, &options, typescript)
                         }
                         _ => false,
                     };
@@ -680,36 +770,55 @@ fn section_hints(module: &[u8]) -> Result<Vec<(u32, u32, u32)>, String> {
     Ok(hinted)
 }
 
+/// What the import section says about the checkpoints: how many functions and globals it
+/// imports, and which function is the host check.
+#[derive(Default)]
+struct Imports {
+    functions: u32,
+    fatal: Option<u32>,
+    globals: u32,
+}
+
+impl Imports {
+    fn read(reader: wasmparser::ImportSectionReader<'_>) -> Result<Imports, String> {
+        let mut imports = Imports::default();
+        for import in reader.into_imports() {
+            let import = import.map_err(|error| error.to_string())?;
+            match import.ty {
+                wasmparser::TypeRef::Func(_) => {
+                    let host = (interrupt::HOST_MODULE, interrupt::FATAL_IMPORT);
+                    if (import.module, import.name) == host {
+                        imports.fatal = Some(imports.functions);
+                    }
+                    imports.functions += 1;
+                }
+                wasmparser::TypeRef::Global(_) => imports.globals += 1,
+                _ => {}
+            }
+        }
+        Ok(imports)
+    }
+}
+
 /// Where each hint lands. A hint must name an `if` or a `br_if`.
 fn hinted_branches(module: &[u8], hints: &[(u32, u32, u32)]) -> Result<Vec<HintedBranch>, String> {
     let mut bodies = Vec::new();
-    let mut imported = 0;
-    let mut fatal = None;
+    let mut imports = Imports::default();
     let mut globals = 0;
     for payload in Parser::new(0).parse_all(module) {
         match payload.map_err(|error| error.to_string())? {
-            Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
-                    let import = import.map_err(|error| error.to_string())?;
-                    match import.ty {
-                        wasmparser::TypeRef::Func(_) => {
-                            if (import.module, import.name)
-                                == (interrupt::HOST_MODULE, interrupt::FATAL_IMPORT)
-                            {
-                                fatal = Some(imported);
-                            }
-                            imported += 1;
-                        }
-                        wasmparser::TypeRef::Global(_) => globals += 1,
-                        _ => {}
-                    }
-                }
-            }
-            Payload::GlobalSection(reader) => globals += reader.count(),
+            Payload::ImportSection(reader) => imports = Imports::read(reader)?,
+            Payload::GlobalSection(reader) => globals = reader.count(),
             Payload::CodeSectionEntry(body) => bodies.push(body),
             _ => {}
         }
     }
+    let Imports {
+        functions: imported,
+        fatal,
+        globals: imported_globals,
+    } = imports;
+    let globals = imported_globals + globals;
     // The pass appends the countdown as the last global.
     let countdown = fatal.and(globals.checked_sub(1));
     let mut branches = Vec::new();

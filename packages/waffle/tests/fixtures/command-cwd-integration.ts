@@ -26,6 +26,7 @@ import { execCallerGuest } from "./exec-guest.js";
 import { installExecNodeWorkers } from "./exec-node-host.js";
 import { onAbandonedTest, realGlobalWorker } from "../helpers/global-worker.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "../owner-page-helpers.js";
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -376,7 +377,7 @@ export async function runCommandCwdIntegration(
             fds: initialFds,
           };
     attachOwner(broker, client);
-    const pid = await client.spawnAsync(rootTransport.pid, initialRequest);
+    const pid = await publishHostSpawn(client, rootTransport.pid, initialRequest);
     while (notices.length > 0) await broker.runtimeMessage(notices.shift()!, rootTransport.pid);
     await broker.admitted(pid);
     if (options.renameBeforeStart) renameFromOutside(seedClient, options.renameBeforeStart);

@@ -118,6 +118,15 @@ export const WasmOp = Object.freeze({
   PrefixAtomic: 0xfe,
 } as const);
 
+/** Immediate sizes in bytes of `f32.const`, `f64.const` and a `v128` constant or shuffle. */
+export const WASM_F32_BYTES = 4;
+export const WASM_F64_BYTES = 8;
+export const WASM_V128_BYTES = 16;
+
+/** The alignment exponent (log2 of bytes) the memarg of each atomic wait must carry. */
+export const WASM_WAIT32_ALIGN_LOG2 = 2;
+export const WASM_WAIT64_ALIGN_LOG2 = 3;
+
 /** Global mutability byte. */
 export const WasmMutability = Object.freeze({ Const: 0, Var: 1 } as const);
 

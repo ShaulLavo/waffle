@@ -13,6 +13,7 @@ import type {
 } from "../vfs/runtime-bridge.ts";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "../thread/guest-worker.ts";
 import type { ThreadServiceCommand } from "../thread/runtime-protocol.ts";
+import { publishHostSpawn } from "../proc/owner/host-spawn.ts";
 
 const selected = process.argv[2];
 const NativeWorker = globalThis.Worker;
@@ -240,7 +241,7 @@ try {
     runtime,
     descriptors,
   );
-  const pid = await client.spawnAsync(root.pid, {
+  const pid = await publishHostSpawn(client, root.pid, {
     executable: "/fault",
     argv: ["fault"],
     env: {},

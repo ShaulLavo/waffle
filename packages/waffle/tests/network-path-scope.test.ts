@@ -6,6 +6,7 @@ import { createWorkerProcessTransport, WorkerProcessClient } from "../proc/worke
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 let runtime: Runtime;
@@ -44,7 +45,7 @@ async function spawnFromRoot(executable: string) {
     postMessage() {},
   });
   const supervisor = await service.ready();
-  const child = await client.spawnAsync(transport.pid, {
+  const child = await publishHostSpawn(client, transport.pid, {
     executable,
     argv: [],
     env: {},

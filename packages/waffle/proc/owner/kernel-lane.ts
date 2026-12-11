@@ -70,7 +70,7 @@ import { SequenceWait, WakeTick } from "./wake.js";
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
 const REPLY_RECHECK_MS = 250;
 /** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
-const PAYLOAD_WORD = LANE_CONTROL_BYTES / 4;
+const PAYLOAD_WORD = LANE_CONTROL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT;
 /** The fds of every reply other than a successful clone, which no caller reads. */
 const NO_FDS: number[] = [];
 const NO_BYTES = new Uint8Array(0);
@@ -457,7 +457,7 @@ export class LaneKernel {
             bytes: len > 0 ? payloadBytes.slice(0, len) : NO_BYTES,
           };
         }
-        const count = frameLen >>> 2;
+        const count = ((frameLen >>> 0) / Int32ArrayConstructor.BYTES_PER_ELEMENT) | 0;
         return {
           kind: ReplyKind.done,
           errno,
@@ -526,7 +526,7 @@ function writeFrame(
   let frameLen = 0;
   if (request.fds !== undefined && request.fds.length > 0) {
     ctrl.set(request.fds, PAYLOAD_WORD);
-    frameLen = request.fds.length * 4;
+    frameLen = request.fds.length * Int32ArrayConstructor.BYTES_PER_ELEMENT;
   } else if (request.payload !== undefined && request.payload.byteLength > 0) {
     payloadBytes.set(request.payload, 0);
     frameLen = request.payload.byteLength;

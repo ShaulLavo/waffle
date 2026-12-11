@@ -302,7 +302,11 @@ for (const [mode, agent] of [
             "processOwner: service.processOwner(rootTransport.pid),",
             "prepareSpawn: () => ({ data: { filesystem: active.filesystem.createIdentity() } }),",
           )
-          .replace("await client.spawnAsync(parent,", "client.spawn(parent,")
+          .replace(
+            '  const { publishHostSpawn } = await import(url("proc/owner/host-spawn.ts"));\n',
+            "",
+          )
+          .replace("await publishHostSpawn(client, parent,", "client.spawn(parent,")
           .replace("await service.admitted(pid);", "")
           .replace(
             '"./memory-group-pie.js"',

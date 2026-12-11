@@ -3,7 +3,8 @@ import { objectFreeze } from "../../proc/intrinsics/core.js";
 import type { SurfaceTarget } from "./replay.js";
 import type { CompletionOwner } from "./completions.js";
 import type { ServiceSurface } from "../display/service-protocol.js";
-import { GpuCallError, GpuResourceError, type Handle } from "./protocol.js";
+import { GPU_SURFACE_LIMIT, GpuCallError, GpuResourceError, type Handle } from "./protocol.js";
+import { EINVAL } from "../../core/control/errno.js";
 
 const SurfaceAttachmentKind = objectFreeze({
   PENDING: "pending",
@@ -67,7 +68,7 @@ export class GpuSurfaces {
   register(id: number): void {
     if (!Number.isInteger(id) || id < 1 || id > 0xffffffff)
       throw new GpuCallError("Invalid surface identity");
-    if (!this.accepting() || this.#entries.has(id) || this.#entries.size >= 16)
+    if (!this.accepting() || this.#entries.has(id) || this.#entries.size >= GPU_SURFACE_LIMIT)
       throw new GpuCallError("Duplicate or excessive surface");
     this.#entries.set(id, { phase: "live", attachment: { kind: SurfaceAttachmentKind.PENDING } });
   }
@@ -456,5 +457,8 @@ function presentErrors(
 ): void {
   for (const error of errors)
     if (error)
-      owner?.publish("present-failed", 0, -28, { surface: { ...handle }, message: error.message });
+      owner?.publish("present-failed", 0, -EINVAL, {
+        surface: { ...handle },
+        message: error.message,
+      });
 }

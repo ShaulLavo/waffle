@@ -2,6 +2,7 @@ import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
 import type { WorkerProcessClient } from "../proc/worker-client.js";
 import { preview1CommandBytes } from "./fixtures/preview1-command.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -86,7 +87,7 @@ export async function browserStartupPool(): Promise<void> {
   };
   let supervisor: RuntimeSupervisor;
   const spawn = async (token: string, path = "/app") => {
-    const pid = await client.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(client, root.pid, {
       executable: path,
       argv: [token],
       env: { TOKEN: token },

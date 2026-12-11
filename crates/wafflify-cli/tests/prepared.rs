@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use wafflify::abi;
-use wafflify::runtime::{RESUME_BODY_SUFFIX, REWIND_COPY_SUFFIX};
+use wafflify::runtime::{OUTLINED_SUFFIX, RESUME_BODY_SUFFIX, REWIND_COPY_SUFFIX};
 use wasmparser::{KnownCustom, Name, Parser, Payload, TypeRef};
 
 const CHECK: &str = "packages/waffle/tests/fixtures/prepared-check.ts";
@@ -152,16 +152,25 @@ fn prepare_and_load(name: &str, wat: &str, fork: bool) -> (Value, Vec<Option<Str
                 .checked_sub(1)
                 .filter(|index| *index >= before_imported)?;
             let named = before_names.get(&index)?;
-            let base = [REWIND_COPY_SUFFIX, RESUME_BODY_SUFFIX]
-                .iter()
-                .find_map(|suffix| named.strip_suffix(suffix))
-                .unwrap_or(named);
+            let base = source_name(named);
             known
                 .contains(&&String::from(base))
                 .then(|| String::from(base))
         })
         .collect();
     (report, expected)
+}
+
+/// A transform output function's name without a rewind copy's, a resume body's or an outlined
+/// function's suffix.
+fn source_name(named: &str) -> &str {
+    if let Some((base, _)) = named.split_once(OUTLINED_SUFFIX) {
+        return base;
+    }
+    [REWIND_COPY_SUFFIX, RESUME_BODY_SUFFIX]
+        .iter()
+        .find_map(|suffix| named.strip_suffix(suffix))
+        .unwrap_or(named)
 }
 
 fn lookups(report: &Value) -> Vec<Option<String>> {

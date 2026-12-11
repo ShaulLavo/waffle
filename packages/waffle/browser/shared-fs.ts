@@ -101,7 +101,12 @@ import type {
   SpawnedFilesystem,
   StagedSuccessor,
 } from "./process-broker/contracts.js";
-import { createModuleWorker, type WorkerSource } from "./worker/source.js";
+import {
+  createModuleWorker,
+  ServiceWorker,
+  serviceWorkerSource,
+  type WorkerSource,
+} from "./worker/source.js";
 import {
   HostPathWriteQueue,
   type ConditionalFileMatchOptions,
@@ -192,9 +197,6 @@ const textDecoder = new TextDecoder();
 
 /** Docker's `stop` default: a graceful stop gets this long before the forced one. */
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
-
-const defaultFilesystemWorker = (): Worker =>
-  new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
 
 /**
  * How long a caller of `dispose()` waits for the kernel's exit proof once its stop is requested.
@@ -430,7 +432,7 @@ export class SharedFilesystem {
     this.opfsIo = opfsIo;
     let worker: Worker;
     try {
-      worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
+      worker = createModuleWorker(serviceWorkerSource(ServiceWorker.Filesystem, options.worker));
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
       opfsIo?.mount.opfsPort.close();

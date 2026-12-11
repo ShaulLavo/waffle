@@ -15,6 +15,8 @@ use wafflify::{ProcessError, ProcessOptions, TransformError, TransformOptions, p
 use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
+/// The interrupt pass's refusal when its validator rejects the input.
+const NOT_VALID: &str = "original module is not valid WebAssembly";
 
 struct Process;
 
@@ -53,8 +55,11 @@ impl Pass for Process {
                 Ok(Applied::Rejected(rules.collect()))
             }
             // A generated feature outside the interrupt pass's list, such as an extended
-            // constant expression.
-            Err(ProcessError::Interrupt(_)) => Ok(Applied::Rejected(vec!["interrupt"])),
+            // constant expression, which its validator refuses. Any other refusal of the
+            // transform's output is a bug.
+            Err(ProcessError::Interrupt(error)) if error.reason.starts_with(NOT_VALID) => {
+                Ok(Applied::Rejected(vec!["interrupt"]))
+            }
             Err(error) => Err(error.to_string()),
         }
     }
@@ -72,11 +77,11 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
     assert!(tally.forked > 0, "no case forked: {tally:?}");
 }
 
-/// The index map names each source definition once, each rewind copy and each resume body, and
-/// every function it names carries its source's name in the transform's name section, a copy's
-/// and a resume body's with their suffixes. The source is renamed first, every definition after its index, so no name is
-/// missing; names don't change the transform's code. The interrupt pass adds one import, so the
-/// transform's definitions sit one lower.
+/// The index map names each source definition once, each rewind copy, each resume body and each
+/// outlined function, and every function it names carries its source's name in the transform's
+/// name section, with the suffix of what it is. The source is renamed first, every definition
+/// after its index, so no name is missing; names don't change the transform's code. The interrupt
+/// pass adds one import, so the transform's definitions sit one lower.
 fn check_sources(
     source: &[u8],
     options: &TransformOptions,
@@ -95,12 +100,7 @@ fn check_sources(
             *seen.entry(from).or_default() += 1;
             let name = source_names.get(&from);
             let named = transformed_names.get(&(output - 1));
-            let suffixed = [
-                wafflify::runtime::REWIND_COPY_SUFFIX,
-                wafflify::runtime::RESUME_BODY_SUFFIX,
-            ]
-            .map(|suffix| name.map(|name| format!("{name}{suffix}")));
-            if named != name && !suffixed.iter().any(|suffixed| named == suffixed.as_ref()) {
+            if !named_after(named, name) {
                 return Err(format!(
                     "output function {output} maps to {from} ({name:?}) but is named {named:?}"
                 ));
@@ -108,19 +108,45 @@ fn check_sources(
         }
     }
     let mapped: u32 = seen.values().sum();
+    let generated = fork.copy_count
+        + fork.split_copies
+        + fork.outlined_functions
+        + fork.normal_outlined_functions;
     if seen.keys().copied().ne(definitions.clone())
-        || mapped != definitions.len() as u32 + fork.copy_count + fork.split_copies
+        || mapped != definitions.len() as u32 + generated
     {
         return Err(format!(
-            "the map covers {mapped} functions from {} sources, for {} definitions, {} copies \
-             and {} resume bodies",
+            "the map covers {mapped} functions from {} sources, for {} definitions and \
+             {generated} copies, resume bodies and outlined functions",
             seen.len(),
             definitions.len(),
-            fork.copy_count,
-            fork.split_copies
         ));
     }
     Ok(())
+}
+
+/// Whether an output function's name is its source's: the same, or with a rewind copy's, a resume
+/// body's or an outlined function's suffix, an outlined function's followed by its number.
+fn named_after(named: Option<&String>, source: Option<&String>) -> bool {
+    let (Some(named), Some(source)) = (named, source) else {
+        return named == source;
+    };
+    let Some(suffix) = named.strip_prefix(source.as_str()) else {
+        return false;
+    };
+    let whole = [
+        "",
+        wafflify::runtime::REWIND_COPY_SUFFIX,
+        wafflify::runtime::RESUME_BODY_SUFFIX,
+    ];
+    if whole.contains(&suffix) {
+        return true;
+    }
+    suffix
+        .strip_prefix(wafflify::runtime::OUTLINED_SUFFIX)
+        .is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// `module` without its name section, with one naming each definition `f<index>`.
@@ -299,6 +325,28 @@ fn hint_offsets(module: &[u8]) -> Vec<u32> {
 }
 
 #[test]
+fn hints_for_a_module_without_bodies_are_refused() {
+    let module = common::module("(module)");
+    let hint = wafflify::FunctionHints {
+        function: 0,
+        hints: vec![wasm_encoder::BranchHint {
+            branch_func_offset: 1,
+            branch_hint_value: 0,
+        }],
+    };
+    let error = interrupt::instrument(&module, &InterruptOptions::default(), &[hint]).unwrap_err();
+    assert!(error.reason.contains("no body"), "{error}");
+}
+
+#[test]
+fn input_over_the_size_limit_is_refused() {
+    let input = vec![0u8; wafflify::MAX_INPUT_BYTES + 1];
+    let error = interrupt::instrument(&input, &InterruptOptions::default(), &[]).unwrap_err();
+    let limit = format!("exceeds the {}-byte limit", wafflify::MAX_INPUT_BYTES);
+    assert!(error.reason.contains(&limit), "{error}");
+}
+
+#[test]
 fn a_misplaced_hint_is_a_pass_bug() {
     let module = common::module(r#"(module (func (if (i32.const 1) (then))))"#);
     let hint = |offset| wafflify::FunctionHints {
@@ -332,4 +380,98 @@ fn a_misplaced_hint_is_a_pass_bug() {
     };
     let error = interrupt::instrument(&module, &options, &[stray]).unwrap_err();
     assert!(error.reason.contains("no body"), "{error}");
+}
+
+/// A module with no fork whose one body is `nops` `nop`s and a `loop`.
+fn nops(nops: usize) -> Vec<u8> {
+    let body = "nop ".repeat(nops);
+    common::module(&format!(
+        r#"(module (func (export "_start") {body} (loop)))"#
+    ))
+}
+
+/// `process` holds the instrumented module to the transform's cutoff rules: a body that
+/// instrumentation pushes over the cutoff is a breach, and one that was over it already is not.
+#[test]
+fn bodies_instrumentation_pushes_over_the_cutoff_are_breaches() {
+    let cutoff = wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize;
+    // A body of 99,990 bytes: the local count, the `nop`s, the `loop` and the `end`.
+    let crossing = process(&nops(99_985), &ProcessOptions::default()).unwrap();
+    assert!(crossing.fork.is_none());
+    assert!(crossing.largest_body_bytes > cutoff);
+    assert_eq!(crossing.cutoff_breaches, 1);
+    let over = process(&nops(100_100), &ProcessOptions::default()).unwrap();
+    assert!(over.largest_body_bytes > cutoff);
+    assert_eq!(over.cutoff_breaches, 0);
+}
+
+/// The input functions whose bodies the module's branch hint section names.
+fn hinted_functions(module: &[u8]) -> Vec<u32> {
+    let mut functions = Vec::new();
+    for payload in Parser::new(0).parse_all(module) {
+        let Ok(Payload::CustomSection(reader)) = payload else {
+            continue;
+        };
+        let KnownCustom::BranchHints(section) = reader.as_known() else {
+            continue;
+        };
+        for function in section {
+            functions.push(function.unwrap().func);
+        }
+    }
+    functions
+}
+
+/// A fork program whose `$work` body, about 110 KB of statements with a fork every 1,500, is
+/// over the outline threshold.
+fn outlined_work() -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..14_000u32 {
+        if statement % 1500 == 700 {
+            body.push_str("(drop (call $fork))\n");
+        } else {
+            body.push_str(&format!(
+                "(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n"
+            ));
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// With the default thresholds, the transform outlines a normal body over the outline threshold
+/// and hints branches in the functions it outlines; instrumentation moves those hints with their
+/// branches, no body crosses the cutoff, and the program still forks and resumes the same way.
+#[test]
+fn hints_in_outlined_functions_ship_through_process() {
+    let input = outlined_work();
+    let processed = process(&input, &ProcessOptions::default()).unwrap();
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    assert!(fork.normal_outlined_functions > 0, "{fork:?}");
+    assert_eq!(processed.interrupt.branch_hints, fork.branch_hints);
+    assert_eq!(processed.cutoff_breaches, 0);
+    // Functions outlined from normal bodies follow the resume bodies and the functions outlined
+    // from those; instrumentation's one import moves every defined function up by one.
+    let first = fork.resume_base + fork.split_copies + fork.outlined_functions + 1;
+    let outlined = first..first + fork.normal_outlined_functions;
+    let hinted = hinted_functions(&processed.bytes);
+    assert!(
+        hinted.iter().any(|function| outlined.contains(function)),
+        "hinted {hinted:?}, outlined {outlined:?}"
+    );
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let comparison = oracle::compare(&engines, &input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert!(
+        matches!(comparison, oracle::Comparison::Matched { forks } if forks > 0),
+        "{comparison:?}"
+    );
 }

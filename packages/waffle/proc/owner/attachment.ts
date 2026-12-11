@@ -575,7 +575,7 @@ function appendSynthesizedResource(tokens: unknown[], resource: CommittedResourc
       file: resource.file,
       text: resource.text,
       fdflags: resource.fdflags,
-      offset: allocateSharedControl(8),
+      offset: allocateSharedControl(BigInt64Array.BYTES_PER_ELEMENT),
     } satisfies SyntheticFileToken);
     return true;
   }
@@ -685,7 +685,8 @@ function joinResource(
   if (resource.kind === ResourceKind.VFS) {
     const vfs = requireEntry(entry, ResourceKind.VFS);
     const fdflags = vfs.fdflags === undefined ? undefined : checkedFdflags(vfs.fdflags);
-    const ofd = vfs.ofd === undefined ? undefined : checkedCell(vfs.ofd, 4, "ofd");
+    const ofd =
+      vfs.ofd === undefined ? undefined : checkedCell(vfs.ofd, Int32Array.BYTES_PER_ELEMENT, "ofd");
     return {
       kind: "filesystem",
       resource: resource.resource,
@@ -701,16 +702,16 @@ function joinResource(
       file: resource.file,
       text: resource.text,
       fdflags: resource.fdflags,
-      offset: checkedCell(shared.offset, 8, "synthetic file offset"),
+      offset: checkedCell(shared.offset, BigInt64Array.BYTES_PER_ELEMENT, "synthetic file offset"),
     } satisfies SyntheticFileToken;
   }
   if (resource.kind === NodeKinds.PIPE) {
     const pipe = requireEntry(entry, ResourceKind.PIPE);
-    const fdflags = checkedCell(pipe.fdflags, 4, "pipe flags");
+    const fdflags = checkedCell(pipe.fdflags, Int32Array.BYTES_PER_ELEMENT, "pipe flags");
     return { kind: NodeKinds.PIPE, endpoint: bind(resource.reservation, fdflags) };
   }
   const tty = requireEntry(entry, ResourceKind.TTY);
-  const fdflags = checkedCell(tty.fdflags, 4, "tty flags");
+  const fdflags = checkedCell(tty.fdflags, Int32Array.BYTES_PER_ELEMENT, "tty flags");
   return {
     kind: ResourceKind.TTY,
     slot: resource.slot,

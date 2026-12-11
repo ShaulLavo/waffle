@@ -74,6 +74,8 @@ const {
   WorkerProcessClient,
   workerProcessState,
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client");
+const { publishHostSpawn } =
+  isolated.load<typeof import("../proc/owner/host-spawn.js")>("owner/host-spawn");
 const { PipePublicationRegistry } = isolated.load<typeof import("../proc/pipes.js")>("pipes");
 const { WorkerPipeHost, createWorkerPipeCodec } =
   isolated.load<typeof import("../proc/worker-pipes.js")>("worker-pipes");
@@ -368,7 +370,8 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
   try {
     // The root launches a leader, which is the parent whose worker will exit before its child
     // starts. The root reader remains alive as an observer of the leader's inherited writer.
-    const leaderPid = await root.spawnAsync(
+    const leaderPid = await publishHostSpawn(
+      root,
       1,
       request({ job: -1, fds: [{ child: 1, parent: writeFd }] }),
     );
@@ -385,7 +388,8 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
       });
       leader.installBindings();
       rootDescriptors.close(writeFd);
-      const childPid = await leader.spawnAsync(
+      const childPid = await publishHostSpawn(
+        leader,
         leaderPid,
         request({ job: workerProcessState(leaderTransport).job, fds: [{ child: 1, parent: 1 }] }),
       );
@@ -719,7 +723,7 @@ test("broker import and staged release failures finish admission with typed outc
   });
   try {
     owner.hold();
-    const pid = await client.spawnAsync(state.pid, request());
+    const pid = await publishHostSpawn(client, state.pid, request());
     owner.deliver();
     await owner.admitted(pid);
     expect(launches).toBe(0);
@@ -2013,8 +2017,8 @@ test("process and job authorization follow a retiring ancestor before its forwar
 
 test("collecting a captured completed member cannot interrupt signal delivery to live job members", async () => {
   const f = await fixture({ capacity: 3, thread: false });
-  const old = await f.root.spawnAsync(1, request({ job: f.root.job }));
-  const live = await f.root.spawnAsync(1, request({ job: f.root.job }));
+  const old = await publishHostSpawn(f.root, 1, request({ job: f.root.job }));
+  const live = await publishHostSpawn(f.root, 1, request({ job: f.root.job }));
   await f.flush();
   f.supervisor.exit(old, 4);
   const original = OutcomeCell.prototype.check;
@@ -2594,7 +2598,7 @@ for (const [error, name, code] of [
       processOwner: owner.channel(transport),
     });
     try {
-      const pid = await client.spawnAsync(client.pid, request());
+      const pid = await publishHostSpawn(client, client.pid, request());
       const state = workerProcessState(owner.transport(pid)),
         job = state.job;
       const pending = owner.admitted(pid);
@@ -2662,7 +2666,8 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
       processOwner: owner.channel(transport),
     });
     try {
-      const pid = await client.spawnAsync(
+      const pid = await publishHostSpawn(
+        client,
         client.pid,
         request({ fds: [{ child: 3, parent: inherited.fd }] }),
       );
