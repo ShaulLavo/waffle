@@ -6,13 +6,15 @@ import { waitIdDirectory } from "../proc/abi/waitid.js"
 import { confirmDirectoryProcess, confirmDirectoryProcessWithPolicy, directoryState, reserveDirectoryProcess, returnDirectoryProcess } from "../proc/directory.js"
 import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
 import { atomicsWait } from "../proc/intrinsics/core.js"
+import { allocateOwnerRequestArea } from "../proc/owner/lane.js"
+import { OwnerControlType } from "../proc/owner/message-types.js"
 import { imageUsage } from "../proc/owner/cpu.js"
 import { serveExecCommit } from "../proc/owner/signals.js"
 import { WaitIdOptions, WaitIdType } from "../proc/types.js"
 import { ProcLoad } from "../vfs/kernel/proc-load.js"
 import { ProcfsSource } from "../vfs/kernel/procfs-source.js"
 import { procRows } from "./fixtures/proc-rows.js"
-import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.js"
+import { makeS2a2OwnerEnv, mountS2a2OwnerService } from "./fixtures/s2a2-harness.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
 const cleanup: (() => unknown)[] = []
@@ -42,6 +44,29 @@ test("a worker carries fractions across waits and excludes parked wall time", ()
     finish()
   }
   expect(Atomics.load(parkLaneUserTicks(lane), 0)).toBe(2)
+})
+
+test("owner retirement drains a thread before its last doorbell and drops the lane", () => {
+  const env = makeS2a2OwnerEnv()
+  const main = new SharedArrayBuffer(PARK_LANE_BYTES)
+  const thread = new SharedArrayBuffer(PARK_LANE_BYTES)
+  const { service } = mountS2a2OwnerService(env, { parkLane: main, includeTtyTable: true })
+  cleanup.push(() => service.stop())
+  service.handle({
+    type: OwnerControlType.ADMIT_THREAD,
+    key: 3,
+    mainImage: 2,
+    parkLane: thread,
+    ...allocateOwnerRequestArea(),
+  })
+  const ticks = () => captureProcRow(env.root.directory, env.root.pid)?.userTicks
+  Atomics.store(parkLaneUserTicks(thread), 0, 11)
+  service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: 3 })
+  expect(ticks()).toBe(11)
+  Atomics.store(parkLaneUserTicks(thread), 0, 25)
+  Atomics.store(parkLaneUserTicks(main), 0, 7)
+  service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: 2 })
+  expect(ticks()).toBe(18)
 })
 
 test("one process retains each thread's final sample through exec without double counting", () => {
