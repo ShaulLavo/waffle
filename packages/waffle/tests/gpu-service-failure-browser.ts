@@ -614,7 +614,7 @@ function failureExits(failure: Record<string, unknown>, original: ReturnType<typ
 function terminalCall(events: readonly Record<string, unknown>[], token: unknown, name: unknown) {
   const last = events.at(-1)!,
     call = events.filter((event) => event.call === last.call),
-    entered = call[0]!
+    entered = call[0]
   const returnedTerminal = last.name === name && last.phase === "return" && last.result === -64
   const correlatedWithoutThrow = events.every(
     (event) => event.token === token && event.phase !== "throw",
@@ -622,10 +622,10 @@ function terminalCall(events: readonly Record<string, unknown>[], token: unknown
   const enteredThenWaited =
     call.length >= 2 &&
     call.length <= 3 &&
-    entered.phase === "enter" &&
+    entered?.phase === "enter" &&
     call.every((event) => event.name === name) &&
     call.slice(1, -1).every((event) => event.phase === "wait")
-  const sameConnection = last.connection === undefined || last.connection === entered.connection
+  const sameConnection = last.connection === undefined || last.connection === entered?.connection
   requireProof(
     returnedTerminal && correlatedWithoutThrow && enteredThenWaited && sameConnection,
     "uncorrelated terminal import outcome",
