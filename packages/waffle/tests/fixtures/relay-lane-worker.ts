@@ -25,8 +25,10 @@ import { createKernelLane, type KernelLane } from "./kernel-lane.js"
 import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js"
 import {
   fdstatLane,
+  fifoProfile,
   filestatLane,
   ioctlLane,
+  mkfifoLane,
   openLane,
   relayLanePreview1,
   seekLane,
@@ -52,6 +54,10 @@ interface Start {
    * through it, by the process's hold.
    */
   readonly tty?: TtyLaneArea
+  /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
+  readonly own?: boolean
+  /** The lane makes FIFOs: it links the libc profile with `path_mkfifo`. */
+  readonly fifos?: boolean
 }
 
 /**
@@ -99,7 +105,8 @@ function read(target: KernelLane, fd: number, count: number) {
   const length = errno === 0 ? view.getUint32(NBYTES, true) : 0
   return {
     errno,
-    // A copy: WebKit's decoder refuses a view of Wasm memory, which it backs with a resizable buffer.
+    // A copy: WebKit's decoder refuses a view of Wasm memory, which WebKit backs with a resizable
+    // buffer.
     text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
   }
 }
@@ -243,12 +250,15 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       )
     case RelayLaneOp.OPEN:
       return openLane(target, request.text ?? "", request)
+    case RelayLaneOp.MKFIFO:
+      return { errno: mkfifoLane(target, request.text ?? "") }
   }
 }
 
 async function start(data: Start): Promise<void> {
   lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
-    sibling: true,
+    sibling: data.own !== true,
+    ...(data.fifos ? { profile: fifoProfile() } : {}),
   })
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl)
@@ -265,7 +275,8 @@ async function start(data: Start): Promise<void> {
     tty = ownerTtyTransport(data.tty, { parkOnStop: true })
     installRelayedTerminals(lane.wasi.descriptors, tty)
   }
-  await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
+  ;(await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors)
+  ;(await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {

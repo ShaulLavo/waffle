@@ -6,13 +6,23 @@ import {
   resolveFileAliasModeRights,
   resolveNonFileAliasRights,
 } from "./rights.js"
-import { EACCES, EBADF, EINVAL, EISDIR, ENOTCAPABLE, ENOTDIR, ENXIO } from "./control/errno.js"
+import {
+  EACCES,
+  EBADF,
+  EINVAL,
+  EISDIR,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSUP,
+  ENXIO,
+} from "./control/errno.js"
 import type { Descriptor, DescriptorTable } from "./descriptors.js"
 import { createSyntheticFile } from "./devices.js"
 import { resolvePath } from "./embedder-paths.js"
 import type {
   FileStat,
   FileSystem,
+  LockWaitControl,
   ResolvedPath,
   RetainIntent,
   TtyDeviceIdentity,
@@ -194,10 +204,14 @@ export function openInode(
   fdflags: number,
   grant: WasiGrantRequest,
   stat: FileStat = fs.stat(handle),
+  fifoWait?: LockWaitControl,
 ): number {
   const { base, inheriting } = grant
   if (stat.kind === NodeKinds.SOCKET) return -ENXIO
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -ENOTDIR
+  if (stat.kind === NodeKinds.FIFO) {
+    return openFifoEnd(table, fs, handle, (oflags & O_TRUNC) !== 0, fdflags, grant, fifoWait)
+  }
   // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
   const truncate = (oflags & O_TRUNC) !== 0
   // A kernel-backed filesystem authorizes these rights against the authority directory's grant.
@@ -207,6 +221,28 @@ export function openInode(
       ? ({ kind, handle: owned } as const)
       : { kind, handle: owned, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags }
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource))
+}
+
+/**
+ * A FIFO end is a kernel slot: the kernel opens it, parking until a partner arrives when POSIX says
+ * so, and the table adopts the slot as a relayed pipe end. `wait` lets a signal or a job stop reach
+ * the parked open. The kernel decides access: `O_TRUNC` asks for write permission, as Linux's
+ * `build_open_flags` does, and truncates nothing but a regular file.
+ */
+function openFifoEnd(
+  table: DescriptorTable,
+  fs: FileSystem,
+  handle: number,
+  truncate: boolean,
+  fdflags: number,
+  grant: WasiGrantRequest,
+  wait: LockWaitControl | undefined,
+): number {
+  if (!fs.openFifo) return -ENOTSUP
+  const fd = fs.openFifo(handle, { ...retainIntent(grant.base, fdflags, truncate), grant }, wait)
+  if (table.get(fd) !== undefined) return fd
+  table.close(fd)
+  return -EBADF
 }
 
 /** These names are process-local WASI paths, never entries in the shared filesystem. */
