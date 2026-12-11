@@ -23,6 +23,8 @@ interface BrowserOptions {
   readonly entry: string
   readonly assets: ReadonlyMap<string, URL>
   readonly fsWorker: string
+  /** Absent for the packed workload page, which still starts its runtime with only `workers.fs`. */
+  readonly processOwnerWorker?: string
   readonly preview1Worker: string
   readonly engine: FamilyBrowser
   readonly workload?: boolean
@@ -64,6 +66,10 @@ async function runPage(page: Page, origin: string, workload: boolean) {
     })
   })
   page.on("pageerror", (error) => errors.push(String(error)))
+  // A Worker script the server does not have fails without a message, so name the missing URL.
+  page.on("response", (response) => {
+    if (!response.ok()) errors.push(`${response.status()} ${response.url()}`)
+  })
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text())
   })
@@ -78,7 +84,9 @@ async function runPage(page: Page, origin: string, workload: boolean) {
   const result: unknown = JSON.parse(await page.locator("body").innerText())
   assert.ok(
     result && typeof result === "object" && "ok" in result && result.ok === true,
-    JSON.stringify(result),
+    // The page's own errors (a Worker fault, a missing script) come with the result, so a failure
+    // names its first cause rather than only the cases it broke later.
+    JSON.stringify({ result, pageErrors: errors }, null, 2),
   )
   const disposed = await page.locator("body").getAttribute("data-disposed")
   assert.equal(disposed, "true")
@@ -106,28 +114,33 @@ async function runWorkloadSamples(browser: Browser, origin: string) {
   return samples
 }
 
+async function bundleEntry(output: string, entry: string) {
+  const bundle = await Bun.build({ entrypoints: [entry], target: "browser", outdir: output })
+  assert.ok(bundle.success, String(bundle.logs))
+  const js = bundle.outputs.find((artifact) => artifact.kind === "entry-point")
+  assert.ok(js, "No bundled entry for " + entry)
+  return js
+}
+
 export async function runFamilyBrowser(options: BrowserOptions) {
   const lifecycle = new BrowserRunnerLifecycle()
   try {
     await lifecycle.init()
     const output = await lifecycle.directory(lifecycle.scratch, "bundle-")
-    const entrypoints = [options.entry, options.fsWorker, options.preview1Worker]
-    const [app, fsWorker, preview1Worker] = await Promise.all(
-      entrypoints.map(async (entry) => {
-        const bundle = await Bun.build({ entrypoints: [entry], target: "browser", outdir: output })
-        assert.ok(bundle.success, String(bundle.logs))
-        const js = bundle.outputs.find((artifact) => artifact.kind === "entry-point")
-        assert.ok(js, "No bundled entry for " + entry)
-        return js
-      }),
+    // Every Worker the page starts is bundled and served here: a bundled runtime's default
+    // `new URL("../<worker>.ts", import.meta.url)` names a source file this server does not have.
+    const entries: [string, string][] = [
+      ["/app.js", options.entry],
+      ["/fs-worker.js", options.fsWorker],
+      ["/preview1-worker.js", options.preview1Worker],
+    ]
+    if (options.processOwnerWorker)
+      entries.push(["/process-owner-worker.js", options.processOwnerWorker])
+    const bundled = await Promise.all(
+      entries.map(async ([route, entry]) => [route, await bundleEntry(output, entry)] as const),
     )
-    assert.ok(app && fsWorker && preview1Worker)
-    const routes: Record<string, Blob | string> = {
-      "/": shell,
-      "/app.js": app,
-      "/fs-worker.js": fsWorker,
-      "/preview1-worker.js": preview1Worker,
-    }
+    const routes: Record<string, Blob | string> = Object.fromEntries(bundled)
+    routes["/"] = shell
     for (const [name, path] of options.assets)
       routes["/dist/" + name] = Bun.file(path, { type: "application/wasm" })
 

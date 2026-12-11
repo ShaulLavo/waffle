@@ -523,12 +523,23 @@ async function runCases(session: FamilyAcceptanceSession, cases: readonly Family
     if (error) errors.push(error)
     else completed.push(acceptanceCase.name)
   }
-  if (errors.length)
-    throw new AggregateError(
-      errors,
-      `Family acceptance failures; completed ${completed.length}/${cases.length}`,
-    )
-  return completed
+  if (!errors.length) return completed
+  // The message names each failed case and its cause, so a reporter that prints only the message
+  // or stack, such as the browser page's JSON, still shows why each case failed.
+  const failures = errors.map((error) => `- ${describeFailure(error)}`)
+  throw new AggregateError(
+    errors,
+    [`Family acceptance failures; completed ${completed.length}/${cases.length}`]
+      .concat(failures)
+      .join("\n"),
+  )
+}
+
+function describeFailure(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const cause =
+    error.cause instanceof Error ? (error.cause.stack ?? String(error.cause)) : error.cause
+  return `${error.message}: ${String(cause)}`
 }
 
 export async function runFamilyAcceptance(options: FamilyAcceptanceOptions): Promise<string[]> {
@@ -726,21 +737,13 @@ async function which(session: FamilyAcceptanceSession) {
   await whichThroughSymlink(session)
 }
 
+// The page's main thread cannot block, so the links go through the asynchronous rooted API.
 async function seedSymlinks(runtime: Runtime, links: readonly (readonly [string, string])[]) {
-  const files = new FilesystemClient(
-    runtime.filesystem.connect(runtime.filesystem.createIdentity()),
-  )
+  const root = await runtime.filesystem.root("/")
   try {
-    const root = files.preopen("/")
-    files.retain(root)
-    for (const [path, target] of links) {
-      const destination = files.resolve(root, path.slice(1))
-      assert(typeof destination === "object", `Cannot resolve symlink path: ${path}`)
-      const status = files.symlink(destination, target)
-      assert(status === 0, `Cannot create symlink: ${path}`)
-    }
+    for (const [path, target] of links) await root.symlink(target, path.slice(1))
   } finally {
-    files.dispose()
+    await root.close()
   }
 }
 

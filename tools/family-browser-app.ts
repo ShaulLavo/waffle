@@ -2,7 +2,10 @@ import { createRuntime } from "@waffle-os/runtime"
 import { runLazyBaseAcceptance } from "./family-integration.ts"
 
 const runtime = createRuntime({
-  workers: { fs: new URL("/fs-worker.js", location.href) },
+  workers: {
+    fs: new URL("/fs-worker.js", location.href),
+    processOwner: new URL("/process-owner-worker.js", location.href),
+  },
   filesystem: { storage: "memory" },
 })
 try {

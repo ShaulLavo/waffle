@@ -1918,6 +1918,49 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+test("family acceptance runs in Chromium once every base family is built", () => {
+  const families = ["coreutils", "findutils", "search", "sed"]
+  for (const group of families)
+    for (const path of [
+      "tools/family-browser.ts",
+      "tools/family-browser-app.ts",
+      "tools/family-browser-runner.ts",
+    ])
+      expect(selected(group, path), `${group} ${path}`).toBe(true)
+
+  const allFamilies = families
+    .map((group) => `needs.artifacts.outputs.${group} == 'true'`)
+    .join(" && ")
+  const resolved = "steps.family-playwright-cache.outcome == 'success'"
+  const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils")
+  const keyIndex = programsSteps.findIndex((step) => step.id === "family-playwright-cache")
+  const restoreIndex = programsSteps.findIndex(
+    (step) =>
+      step.uses === "actions/cache/restore@v4" &&
+      record(step.with).path === "~/.cache/ms-playwright",
+  )
+  const installIndex = programsSteps.findIndex(
+    (step) => step.uses === "./.github/actions/playwright-browsers",
+  )
+  const runIndex = programsSteps.findIndex((step) => step.run === "bun run programs:browser")
+
+  expect(keyIndex).toBeGreaterThan(packIndex)
+  expect(packIndex).toBeGreaterThan(0)
+  expect(programsSteps[keyIndex]?.if).toBe(allFamilies)
+  expect(restoreIndex).toBeGreaterThan(keyIndex)
+  expect(record(programsSteps[restoreIndex]?.with).key).toBe(
+    "${{ steps.family-playwright-cache.outputs.key }}",
+  )
+  expect(installIndex).toBeGreaterThan(restoreIndex)
+  expect(record(programsSteps[installIndex]?.with).browsers).toBe("chromium")
+  expect(runIndex).toBeGreaterThan(installIndex)
+  for (const index of [restoreIndex, installIndex, runIndex])
+    expect(programsSteps[index]?.if, String(programsSteps[index]?.name)).toBe(resolved)
+  // One job runs it; the browser jobs do not build the program families.
+  for (const steps of [coreSteps, browserParallelSteps, browserWebkitSteps])
+    expect(steps.some((step) => String(step.run ?? "").includes("programs:browser"))).toBe(false)
+})
+
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",
