@@ -20,7 +20,12 @@ import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
 import { procRows } from "./fixtures/proc-rows.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts"
-import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js"
+import {
+  kernelText,
+  mapProcRows,
+  procfsKernelHost,
+  type KernelRequestBody,
+} from "./helpers/procfs-kernel.js"
 
 // `/proc` renders from the process owner's rows: a row says which process a pid is, what state
 // it is in and which filesystem context runs its image. These tests write the rows the way the
@@ -53,16 +58,9 @@ async function kernel() {
       image: requestedImage(`/bin/${name}`, [name, "--flag"]),
     })
   }
-  const rows = procRows(ROOT, ROOT)
-  expect(
-    (await call({ type: "setProcessDirectory", root: ROOT, directory: rows.directory })).ok,
-  ).toBe(true)
+  const rows = await mapProcRows(call, ROOT)
   const child = rows.add(CHILD, FIRST)
-  const text = async (path: string) => {
-    const response = await call({ type: "readFile", path })
-    if (!response.ok) throw new Error(response.message)
-    return decoder.decode(response.result as Uint8Array)
-  }
+  const text = kernelText(call)
   const errno = async (body: KernelRequestBody) => {
     const response = await call(body)
     return response.ok ? undefined : response.errno
@@ -88,7 +86,7 @@ async function procListing(k: Awaited<ReturnType<typeof kernel>>): Promise<strin
 /** `State:` from a `status` file. */
 const stateLine = (status: string) => /^State:\t(.*)$/m.exec(status)?.[1]
 
-test("status reports the owner's run state, and a zombie keeps only status", async () => {
+test("status reports the owner's run state, and a zombie keeps only its name, state and counters", async () => {
   const k = await kernel()
   const status = () => k.text(`/proc/${CHILD}/status`)
   expect(stateLine(await status())).toBe("R (running)")
@@ -108,7 +106,7 @@ test("status reports the owner's run state, and a zombie keeps only status", asy
   const listed = await k.call({ type: "lookup", path: `/proc/${CHILD}` })
   if (!listed.ok) throw new Error(listed.message)
   expect(Array.from((listed.result as { children: Map<string, unknown> }).children.keys())).toEqual(
-    ["status"],
+    ["comm", "stat", "statm", "status"],
   )
   for (const name of ["cmdline", "exe", "fd"])
     expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT)
@@ -341,6 +339,9 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   }
 })
 
+/** When the shell in `ownerForkExit` started, in kernel-clock milliseconds. */
+const SH_STARTED_MS = 4_000
+
 /**
  * A root running `sh` whose subshell forked and exited without exec through the owner's own
  * `FORK_RESERVE` and `FORK_EXIT` turns, with `/proc` read through a source that exposes the
@@ -350,13 +351,14 @@ async function ownerForkExit() {
   const k = await kernel()
   const sh = 40
   const sleep = 41
-  const context = (key: number, argv: readonly string[]) =>
+  const context = (key: number, argv: readonly string[], started?: number) =>
     k.table.createProcess({
       context: key,
       caller: { ...CALLER, contextKey: key },
       image: requestedImage(`/bin/${argv[0]}`, argv),
+      ...(started === undefined ? {} : { started }),
     })
-  context(sh, ["sh"])
+  context(sh, ["sh"], SH_STARTED_MS)
   context(sleep, ["sleep", "30"])
   const env = makeS2a2OwnerEnv({ contextKey: sh })
   // The owner binds a root's row to its image's context at registration.
@@ -386,6 +388,9 @@ async function ownerForkExit() {
   const name = (pid: number) => decoder.decode(source.getProcess(pid)?.comm)
   expect(source.getProcess(fork)?.state).toBe("Z")
   expect(name(fork)).toBe("sh")
+  // Its start time is the shell's too, where Linux shows when it forked: a gap recorded in
+  // `plans/procfs-linux-gaps.md`, pinned here until it is fixed.
+  expect(source.getProcess(fork)?.started).toBe(SH_STARTED_MS)
   /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
   const exitAnother = async (key: number) => {
     context(key, ["true"])
