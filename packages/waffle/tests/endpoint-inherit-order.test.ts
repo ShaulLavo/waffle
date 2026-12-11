@@ -127,8 +127,8 @@ test("a parent's close during inheritance leaves the child every end it cloned",
   // The parent's reference goes after the child's is held, never before.
   expect(events).toEqual(["reserved:read", "reserved:write", "unpinned:write"])
   const child = table.getProcess(CHILD)!
-  expect(child.fds.holdsRing(writeOfd)).toBe(true)
-  expect(child.fds.holdsRing(child.fds.require(0).ofd)).toBe(true)
+  expect(child.fds.relaysBySlot(writeOfd)).toBe(true)
+  expect(child.fds.relaysBySlot(child.fds.require(0).ofd)).toBe(true)
 })
 
 test("a fork child whose inheritance fails gives back the references it took", async () => {
@@ -149,7 +149,7 @@ test("a fork child whose inheritance fails gives back the references it took", a
   expect(ended).not.toContain(read.holdId)
 })
 
-/** The fds a staged table reports as endpoints: those it holds a ring reference of its own for. */
+/** The fds a staged table reports as endpoints, which it relays by slot. */
 function endpointFds(staged: StageContextResult): number[] {
   return staged.vfsEntries
     .filter((entry) => entry.resource === ResourceKind.ENDPOINT)
@@ -163,14 +163,14 @@ test("an ordinary fork borrows its parent's references: it reserves none, and re
   const entered = table.enterForkChild(PARENT, parent.incarnation, CHILD, CHILD_PID, FORK_TAG)
   const child = table.getProcess(CHILD)!
   // The fork child reaches the end through the parent's ring, with no reservation of its own.
-  expect(child.fds.holdsRing(writeOfd)).toBe(true)
+  expect(child.fds.relaysBySlot(writeOfd)).toBe(true)
   child.fds.close(write)
   await table.exitForkChild(entered.childContextKey, ForkExitMode.EXIT)
   await settle()
   expect(reservations).toHaveLength(0)
   expect(retired).toHaveLength(0)
   expect(ended).toHaveLength(0)
-  expect(parent.fds.holdsRing(writeOfd)).toBe(true)
+  expect(parent.fds.relaysBySlot(writeOfd)).toBe(true)
 })
 
 test("a fork child's exec reserves only the ends it keeps by slot", async () => {

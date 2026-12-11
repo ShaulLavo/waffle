@@ -62,15 +62,15 @@ The thread launch waits for this item. A thread on its own lane adopts the main 
 until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
 pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
-- Exec and spawn carry a relayed pipe end by its kernel slot (`ResourceKind.ENDPOINT`). The kernel
-  clones the slot only when the parent's table holds the end's ring, and gives the child's or
-  successor's table a ring reference of its own through the page map
-  (`ProcessFdTable.inheritHolds`, `PipeRingRelay.reserve`); the relay keys each mapping by that
-  reference's hold id, so the parent's close never unmaps the child's end. The child's lane adopts
-  the slot through the relay (`DescriptorTable.adoptEndpoint`). A rolled-back exec successor
-  releases its references. What still fails `ENOTSUP` is every unmappable endpoint: a relayed FIFO
-  end (`plans/fifo-ends-across-processes.md`), a relayed terminal, a synthetic file another lane
-  opened and a host stream. A spawned child that imported a relayed end runs one lane and may fork.
+- Exec and spawn carry a relayed pipe end or FIFO end by its kernel slot
+  (`ResourceKind.ENDPOINT`). The kernel clones such a slot only when it relays the end by slot
+  (`ProcessFdTable.relaysBySlot`): a pipe end whose ring the parent's table holds, or a FIFO end.
+  It gives the child's or successor's table a ring reference of its own on a pipe end through the
+  page map (`ProcessFdTable.inheritHolds`, `PipeRingRelay.reserve`); the relay keys each mapping by
+  that reference's hold id, so the parent's close never unmaps the child's end. The child's lane
+  adopts the slot through the relay (`DescriptorTable.adoptEndpoint`). A rolled-back exec successor
+  releases its references. What still fails `ENOTSUP` is every unmappable endpoint: a relayed
+  terminal, a synthetic file another lane opened and a host stream. A spawned child that imported a relayed end runs one lane and may fork.
   A Phase 1 fork child exits with its parent (`FsContextTable.release`), so it borrows the parent's
   ring references with its slot table (`FsContextTable.enterForkChild`), reserves none, and its
   close releases nothing; an ordinary fork with open pipes pays no relay trip. The fork child's
@@ -125,7 +125,8 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
 another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
-ways. Pipe ends meet this (`tests/endpoint-relay-waits.test.ts`, `tests/endpoint-export.test.ts`).
+ways. Pipe ends and FIFO ends meet this (`tests/endpoint-relay-waits.test.ts`,
+`tests/endpoint-export.test.ts`, `tests/fifo-ends-across-processes.test.ts`).
 
 ## 4. An interruptible attach wait
 

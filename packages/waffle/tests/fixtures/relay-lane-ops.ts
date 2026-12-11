@@ -47,8 +47,9 @@ export const RelayLaneOp = {
   /** `path_mkfifo` of `text` under `/`, through the lane's libc profile: its errno. */
   MKFIFO: "mkfifo",
   /**
-   * Bind the endpoint slot `fd` a spawn or exec staged for the lane's process as a write end at
-   * guest fd `target`, through the process codec's endpoint import, as a starting image does.
+   * Bind the endpoint slot `fd` a spawn or exec staged for the lane's process at guest fd `target`,
+   * with `rights` (a write end's by default), through the process codec's endpoint import, as a
+   * starting image does.
    */
   IMPORT_ENDPOINT: "import-endpoint",
   /**

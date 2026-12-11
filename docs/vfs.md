@@ -181,8 +181,9 @@ with it: the next open makes a fresh pipe. A reader sees end of file only once n
 as on Linux, and a reader that stays open while writers come and go keeps reading each new writer's
 bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
 the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
-lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
-with `ENOTSUP`, so `cat < fifo` fails its exec. Every other open
+lives. Exec, spawn and fork carry a FIFO end by its kernel slot. Every copy refers to the one open
+file description, which holds the end's place in the reader and writer counts, so the other side
+sees end of file or `EPIPE` only when the last copy in any process closes. Every other open
 path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
 FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 
@@ -242,14 +243,14 @@ test process, joined by a `MessageChannel`, so Bun and Node unit tests get the s
 filesystems, handles, watches and errno codes as a runtime, with no browser or Worker.
 
 ```ts
-import { Errno } from "@waffle-os/runtime";
-import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem";
+import { Errno } from "@waffle-os/runtime"
+import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem"
 
-const fs = await createTestFilesystem({ storage: "disk" });
-const project = await fs.root("/");
-await project.mkdir("src");
-await project.mkdir("src").catch((error) => error.errno === Errno.EEXIST); // true
-await fs.dispose();
+const fs = await createTestFilesystem({ storage: "disk" })
+const project = await fs.root("/")
+await project.mkdir("src")
+await project.mkdir("src").catch((error) => error.errno === Errno.EEXIST) // true
+await fs.dispose()
 ```
 
 `root`, `sync` and `reconcile` match `runtime.filesystem`. `storage: "memory"`, the default, mounts
@@ -278,12 +279,12 @@ its parent reaps it.
 `status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
 the process's row. The state is one of:
 
-| State | Meaning |
-| --- | --- |
-| `R (running)` | The process is running. |
+| State          | Meaning                                                                                      |
+| -------------- | -------------------------------------------------------------------------------------------- |
+| `R (running)`  | The process is running.                                                                      |
 | `S (sleeping)` | A job-control stop is pending: the process is stopping but not every thread has stopped yet. |
-| `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
-| `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
+| `T (stopped)`  | Every thread of the process has stopped for a job-control signal.                            |
+| `Z (zombie)`   | The process has exited and its parent has not reaped it yet.                                 |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
 publishes a state only when it changes the process, not on every blocking call. `/proc` lists
