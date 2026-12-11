@@ -6673,7 +6673,7 @@ export const gpuStreamSources = {
   "tooling/gpu-stream-model.ts": "f9d62ad532bb49901b8014bdaadb813fe0c15890857e6eb1a281ac4b81ffab23",
   "tooling/gpu-stream-layout.ts":
     "415e992ee5b1f0e234b69ef7880fa540fc7fbb3008aab9e2a293ef63eeaaebb2",
-  "browser/gpu/metadata.ts": "13b933d1062f3c0dd79647fd04fe17b91cecab28ef7f88f014cfc56b38ba3b38",
+  "browser/gpu/metadata.ts": "aa280c4a9a155b373fab13bcc7484527dd0581516965c56a45a641d49685eeec",
   "browser/gpu/codec.ts": "a3428dcfd1cfb7a292ebac37de10679ce11e5e5aba3abed418db8b6723535734",
   "browser/gpu/wire-names.ts": "5662ab83bed814c6674cbc6c35ee06cffe9fd045196050daa7294ee94eb16685",
   "tests/fixtures/gpu/expected.json":

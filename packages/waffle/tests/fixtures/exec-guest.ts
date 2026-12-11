@@ -17,7 +17,7 @@ function signed(value: number): number[] {
   for (;;) {
     const part = value & 127
     value >>= 7
-    const done = (value === 0 && !(part & 64)) || (value === -1 && !!(part & 64))
+    const done = (value === 0 && !(part & 64)) || (value === -1 && Boolean(part & 64))
     bytes.push(part | (done ? 0 : 128))
     if (done) return bytes
   }

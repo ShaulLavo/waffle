@@ -3,7 +3,7 @@ import { fsErrno as errno } from "../../vfs/runtime-bridge.js"
 import { isValidExecAccessInput } from "../exec.js"
 import type { ExecutableRegistry } from "../registry.js"
 import { ImagePhase, type ProcessImage, type ProcessRecord, type ProcessTable } from "../table.js"
-import { CommandPrograms, ProcessErrno, ProcessError } from "../types.js"
+import { type CommandPrograms, ProcessErrno, ProcessError } from "../types.js"
 
 /** Both process adapters expose the same signed WASI result for admission errors. */
 export function executableAccessResult(error: unknown): number {

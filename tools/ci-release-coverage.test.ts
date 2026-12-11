@@ -33,7 +33,7 @@ test("CI release downloads cannot use public-only setup actions or curl", () => 
 })
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value)
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 function record(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw new Error("Expected mapping")

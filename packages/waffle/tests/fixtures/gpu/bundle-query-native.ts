@@ -1,5 +1,5 @@
 import { nativeCall, nativeObject, destroyNative } from "../../../browser/gpu/lowering.js"
-import { RecordRing } from "../../../browser/gpu/ring.js"
+import type { RecordRing } from "../../../browser/gpu/ring.js"
 import type { GpuConnection } from "../../../browser/gpu/scheduler.js"
 import {
   blob,

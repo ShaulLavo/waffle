@@ -6,7 +6,7 @@
       "name": "waffle-monorepo",
       "devDependencies": {
         "@changesets/cli": "^3.0.3",
-        "@shaulavo/standards": "0.2.15",
+        "@shaulavo/standards": "0.2.16",
         "@types/spdx-expression-parse": "4.0.0",
         "@waffle-os/base": "workspace:*",
         "@waffle-os/curl": "workspace:*",
@@ -605,7 +605,7 @@
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.0.1", "", {}, "sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw=="],
 
-    "@shaulavo/standards": ["@shaulavo/standards@0.2.15", "", { "dependencies": { "@tsconfig/bun": "1.0.12", "@tsconfig/node24": "24.0.6", "jscpd": "5.4.3", "knip": "6.48.0", "oxc-parser": "0.161.0", "oxc-plugin-react-compiler": "0.2.0", "oxfmt": "0.81.0", "oxlint": "1.96.0", "oxlint-plugin-eslint": "1.96.0", "oxlint-tsgolint": "7.0.2008", "publint": "0.3.25" }, "bin": { "standards": "dist/cli.js" } }, "sha512-BkINaRZFMByqkTK/0CJufceQ4Zn78z4rWT6zGb15+sEgAt3uR5jgbCzvk5AfknXnaeXcYEyK05WckT8F4TKvmw=="],
+    "@shaulavo/standards": ["@shaulavo/standards@0.2.16", "", { "dependencies": { "@tsconfig/bun": "1.0.12", "@tsconfig/node24": "24.0.6", "jscpd": "5.4.3", "knip": "6.48.0", "oxc-parser": "0.161.0", "oxc-plugin-react-compiler": "0.2.0", "oxfmt": "0.81.0", "oxlint": "1.96.0", "oxlint-plugin-eslint": "1.96.0", "oxlint-tsgolint": "7.0.2008", "publint": "0.3.25" }, "bin": { "standards": "dist/cli.js" } }, "sha512-/9SU/8LPybLMnLeCC6GdVwCpMa5L4/FxQgS4rUuj4ejdMqijNAuQ23f422xqvdJI0+4p8JEjwtDyIS93e5JJ8g=="],
 
     "@tootallnate/quickjs-emscripten": ["@tootallnate/quickjs-emscripten@0.23.0", "", {}, "sha512-C5Mc6rdnsaJDjO3UpGW/CQTHtCKaYlScZTly4JIu97Jxo/odCiH0ITnDXSJPTOrEKk/ycSZ0AOgTmkDtkOsvIA=="],
 

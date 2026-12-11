@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test"
 import { createRuntime, type Runtime } from "../index.js"
 import { defineProgramPackage } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { supervisedHost, type ProcessHostFactory } from "./support/process-host.js"
