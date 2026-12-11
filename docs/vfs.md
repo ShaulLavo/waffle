@@ -34,6 +34,8 @@ in one runtime, including a memory root, share a 512 MiB budget. A write past it
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` and the terminals, is a
 character device, as on Linux: `stat`, `fstat` and the directory entry report Preview 1 filetype 2
 (`CHARACTER_DEVICE`), which libc reports as `S_IFCHR` and `DT_CHR`.
+Device nodes have the page's mount time as their timestamps, which the terminal tables share. That
+is a file time, not the kernel's boot: `/proc` counts boot from the filesystem kernel's own clock.
 
 With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
 directories. Once created, those directories remain if opening or attaching the disk fails, as
@@ -153,9 +155,16 @@ or write waits on its process directory's wake word under the same stop and sign
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
-Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
-its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
-their ends release themselves on close as before.
+Exec and spawn carry a relayed end by its kernel slot, and fork copies it with the rest of the
+table. The kernel clones the slot into the child or exec successor and reserves a ring reference
+of the end for that process through the page's map of the pipe, which the new table holds as its
+own: the end stays open until every process that holds it has closed it, and the parent's close
+never unmaps the child's end. A fork child exits with its parent, so it uses the parent's reference
+and its close releases nothing; its exec successor reserves its own for the ends it keeps by slot.
+The child's lanes reach the end through the relay. A successor whose exec rolls back releases its
+references. The child's reads and writes each take an `ENDPOINT_IO` round trip, which a ring-mapped
+end does not. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no
+ring: their ends release themselves on close as before.
 
 A FIFO's ends are pipe ends the kernel itself holds. The kernel opens them in `vfs/kernel/fifo.ts`:
 the first open of a FIFO with no ends asks the page for a new pipe, charged to the opener's root,
@@ -174,8 +183,9 @@ with it: the next open makes a fresh pipe. A reader sees end of file only once n
 as on Linux, and a reader that stays open while writers come and go keeps reading each new writer's
 bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
 the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
-lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
-with `ENOTSUP`, as they refuse any relayed end, so `cat < fifo` fails its exec. Every other open
+lives. Exec, spawn and fork carry a FIFO end by its kernel slot. Every copy refers to the one open
+file description, which holds the end's place in the reader and writer counts, so the other side
+sees end of file or `EPIPE` only when the last copy in any process closes. Every other open
 path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
 FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 
@@ -296,6 +306,28 @@ thread. A process's controlling terminal and its foreground group live in the pr
 TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
 `ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
 but `/proc` is read-only, so writing it fails with `EROFS`.
+
+The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
+`meminfo` and `cpuinfo`, with `sys/kernel/pid_max` and `sys/kernel/osrelease`. Their numbers come
+from the following sources.
+
+- `uptime`, `stat`'s CPU lines and its `btime` use the same kernel clock as process start times,
+  so `ps` computes the same start from `btime` and a process's start ticks. Nothing measures CPU
+  use yet, so every CPU counts as idle since boot.
+- `loadavg` reports load averages of 0, and counts running and listed processes from the process
+  rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
+  has run a process for; pids are issued in order and never reused, so it never goes down.
+- `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
+  and available, and 0 for the fields Waffle does not count. A page that declares no budget
+  reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
+  per-process limit, not the host's memory.
+- `cpuinfo` and `stat` list one CPU, the count Waffle's libc `sysconf` reports, and `cpuinfo`
+  says nothing about it beyond its `processor` number.
+- `pid_max` is one past the largest pid the kernel issues. `osrelease` is `0.0.0`, the release
+  Waffle's libc `uname` reports.
+
+`pid_max` has Linux's mode 0644, but writing it fails with `EROFS`. The files Linux makes
+`seq_file`s fail `SEEK_END` with `EINVAL`; the two `sys/kernel` files seek from their size of 0.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking

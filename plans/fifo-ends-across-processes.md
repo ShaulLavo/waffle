@@ -1,48 +1,28 @@
 # FIFO ends across processes
 
-Status: Approved. Next after FIFO open lands. Depends on export by slot (below).
+Status: Approved. Section 1 is on `main`; sections 2 to 4 remain.
 
-FIFO open serves every FIFO end through the fs kernel, but only the process that opened an end can
-use it. Exec and spawn refuse a FIFO end with `ENOTSUP`, as they refuse every relayed end, so in a
-shell `cat < fifo` and `exec 3<fifo; child` open the FIFO and then fail the exec. Before FIFO open
-the same commands failed earlier, at the open, also with `ENOTSUP`, so nothing regressed. This plan
-moves FIFO ends across exec, spawn and fork.
+FIFO open serves every FIFO end through the fs kernel. Exec, spawn and fork carry a FIFO end by its
+kernel slot, as they carry a relayed plain-pipe end, so the end works in a child, an exec successor
+and a fork child as in the process that opened it.
 
-## Dependency: export by slot
+## 1. A FIFO end crosses on the adopted slot path (done)
 
-The export-by-slot slice that follows this PR gives every kernel-backed endpoint one way across
-exec and spawn. Exec and spawn export such an end by its `(fd, incarnation)`, and kernel staging
-gives the child or the exec successor its own ring reference through the page map. That slice also:
+A relayed FIFO end is marked `markSlotRelayedEndpoint` (`core/relay/pipe.ts`), the marker the
+relayed plain-pipe end uses, so the descriptor codec exports it as a `ResourceKind.ENDPOINT` token
+by its `(fd, incarnation)`. The kernel clones a slot it relays by slot
+(`ProcessFdTable.relaysBySlot`): a pipe end whose ring the parent's table holds, or a FIFO end. A
+staged table reports either as an endpoint entry. The child adopts the end through the relay
+(`DescriptorTable.adoptEndpoint`) and never maps it as a ring binding. A FIFO end's ring
+reservation belongs to its open file description, so `inheritHolds` takes none for it: every copy
+is a reference to the same description, the FIFO node's reader and writer counts do not change when
+an end crosses, and end of file and `EPIPE` follow the description's last close in any process.
 
-- makes the kernel's descriptor-table clone refuse a pipe slot, so a child never inherits one by
-  copying the parent's table;
-- gives a cloned table no endpoint holds of its own: the child takes its references through
-  staging;
-- keys the endpoint relay by a description id the parent and the child share, not by the process
-  that installed the end;
-- makes an exec that rolls back forget the holds staging took for the successor.
-
-Its first user is the relayed plain-pipe end. FIFO ends use the same mechanism and add no export
-path of their own. This plan starts once that slice is on `main`.
-
-## 1. A FIFO end crosses on the adopted slot path
-
-A FIFO end is an adopted relay-only end: it has no `PipeRingBinding` and is never REQUEST-mapped.
-Passed to a child or an exec successor, it stays that way.
-
-- Exec and spawn export a FIFO end through export by slot, with the same kernel-backed marker the
-  relayed plain-pipe end uses. If that change names the marker, FIFO ends reuse it; nothing defines
-  a second one.
-- The child adopts the end as a relayed slot, as its opener did, and never maps it as a ring
-  binding.
-- The child's reference is a reference to the same open file description, so the FIFO node's
-  reader and writer counts do not change when an end crosses. End of file, `ENXIO` and `SIGPIPE`
-  follow the description's last close in any process, and the kernel holder row is collected only
-  after the last process unmaps the pipe.
-
-Tests: a FIFO end inherited across spawn and exec is exported by slot and adopted as a relayed end
-in the child; a writer that crosses to a child keeps the held reader from seeing end of file until
-the child's copy closes too.
+`tests/fifo-ends-across-processes.test.ts` covers a FIFO writer and a FIFO reader crossing into a
+spawned child by both clone paths, into an exec successor, into a fork child, and from a fork child
+into its exec successor; in each the other side sees end of file or `EPIPE` only once the last copy
+closes. `tests/fifo-open.test.ts` checks that exact and legacy spawn and exec export the end as an
+endpoint token.
 
 ## 2. `addopen` closes first
 
@@ -55,9 +35,12 @@ a live slot on an open, which a FIFO open that parks would otherwise need.
 Test: `addopen` close-first through `planExactStage`, with a pipe-bound target and a dup-shared
 target, against the native oracle.
 
-## 3. Tests that need an end to cross a process
+## 3. Tests through real programs
 
-- A FIFO end inherited across spawn, across exec, and across a fork.
+- On the default launcher, a guest spawns a child with a FIFO reader as its stdin, and the child
+  reads the writer's bytes and then end of file. The page's descriptor codec, which registers a
+  guest's spawn, refuses an endpoint token today ("endpoint import requires a relaying lane"), so
+  this lands once that codec records the token for the child's lane to adopt.
 - `cat < fifo` in bash reads a writer's bytes, and `exec 3<fifo; child` reads through fd 3.
 - A spawn file action that opens a FIFO (`posix_spawn_file_actions_addopen`) parks until a writer
   arrives, as Linux's does in the child.
@@ -71,6 +54,4 @@ and the process-groups libc guest. One remains:
 - A `mkfifo` utility row. No program package ships a `mkfifo` utility yet, and the `posix-modes`
   `fifo` case covers `mkfifo(3)`. The row lands with the package that adds the utility.
 
-Done when the spawn and exec paths export a FIFO end, every test above passes on Bun and in
-Chromium, Firefox and WebKit Workers, and `docs/vfs.md` no longer limits a FIFO end to the process
-that opened it.
+Done when every test above passes on Bun and in Chromium, Firefox and WebKit Workers.

@@ -86,6 +86,19 @@ async function verifySpecialFileTypes(session: FamilyAcceptanceSession) {
   for (const device of ["/dev/null", "/dev/zero"]) assert.ok(listed.includes(device), devices)
 }
 
-test("packed find tells FIFOs and Unix sockets apart from unknown files", async () => {
-  await withPackedFindutils("file-types", verifySpecialFileTypes, [await specialFilesPackage(DIR)])
+/**
+ * Every mount root is inode 1 of its own filesystem, so only the device tells `/tmp` from `/`,
+ * `/dev`, `/proc` or `/run`. find's `-samefile` compares device and inode.
+ */
+async function verifyMountRootIdentity(session: FamilyAcceptanceSession) {
+  const argv = ["find", "/", "-maxdepth", "1", "-samefile", "/tmp"]
+  assert.equal(await run(session, "/usr/bin/find", argv), "/tmp\n")
+}
+
+test("packed find tells special files apart, and mount roots apart by their device", async () => {
+  const verify = async (session: FamilyAcceptanceSession) => {
+    await verifySpecialFileTypes(session)
+    await verifyMountRootIdentity(session)
+  }
+  await withPackedFindutils("file-types", verify, [await specialFilesPackage(DIR)])
 }, 90_000)

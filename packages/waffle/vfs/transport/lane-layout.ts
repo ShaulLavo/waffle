@@ -381,6 +381,8 @@ export const StageContextFlagBit = objectFreeze({
   HELD_FDS: 1 << 8,
   /** The payload ends with the child's image frame (`vfs/kernel/image-record.ts`). */
   WITH_IMAGE: 1 << 9,
+  /** The payload lists the fds whose held pipe ends the child keeps by slot (`endpointFds`). */
+  WITH_ENDPOINT_FDS: 1 << 10,
 } as const)
 
 export const SpawnFdsFlagBit = objectFreeze({

@@ -4,6 +4,7 @@ import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../co
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js"
 import { runTtyIoctl } from "../../proc/abi/tty.js"
 import type { PipeEndpointHandle } from "../../proc/pipes.js"
+import type { WorkerProcessTransport } from "../../proc/worker-client.js"
 import { ttyIoctlOutputLength } from "../../proc/tty/table.js"
 import { guestModule } from "./publication-wasm.js"
 
@@ -33,8 +34,13 @@ export const RelayLaneOp = {
   TELL: "tell",
   /** `fd_filestat_get`: the errno, the file type and the size. */
   FILESTAT: "filestat",
-  /** `fd_fdstat_get`: the errno and the file type, which tells a terminal (`isatty`). */
+  /**
+   * `fd_fdstat_get`: the errno, the file type, which tells a terminal (`isatty`), and the status
+   * flags (`F_GETFL`).
+   */
   FDSTAT: "fdstat",
+  /** Set close-on-exec on `fd`, as `fcntl(F_SETFD, FD_CLOEXEC)` does: the errno. */
+  CLOEXEC: "cloexec",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
   /** Install `pipe`'s two ends in the lane's own table, which then holds both rings. */
@@ -45,6 +51,42 @@ export const RelayLaneOp = {
   OPEN: "open",
   /** `path_mkfifo` of `text` under `/`, through the lane's libc profile: its errno. */
   MKFIFO: "mkfifo",
+  /**
+   * Bind the endpoint slot `fd` a spawn or exec staged for the lane's process at guest fd `target`,
+   * with `rights` (a write end's by default), through the process codec's endpoint import, as a
+   * starting image does.
+   */
+  IMPORT_ENDPOINT: "import-endpoint",
+  /**
+   * `count` rounds of writing `text` to `fd` and reading it back from `target`, for the endpoint
+   * relay benchmark: the errno and the elapsed milliseconds.
+   */
+  ECHO_LOOP: "echo-loop",
+  /**
+   * The lane's descriptor table enters Phase 1 fork child mode, once the kernel rebound the lane to
+   * the fork child (`DescriptorTable.enterForkChild`).
+   */
+  FORK_ENTER: "fork-enter",
+  /** The lane's descriptor table returns to its parent's, once the kernel rebound the lane back. */
+  FORK_EXIT: "fork-exit",
+  /**
+   * Describe an exact exec of the process's descriptors, as the image posts it: its bindings and
+   * descriptor tokens (`DescribedImage`).
+   */
+  DESCRIBE_EXEC: "describe-exec",
+  /**
+   * Plan an exact spawn of the process's descriptors on the owner's root `transport`, as the image
+   * publishes it: the owner request and its attachment (`OwnerSpawnPlan`). With `legacy`, the
+   * spawn names `fd` (`SpawnRequest.fds`) and stages one file action, `dup2(target, fd)` with
+   * `target`, so the owner stages the child's table from the fds it names
+   * (`StageContextRequest.heldFds`), at their own numbers.
+   */
+  PLAN_SPAWN: "plan-spawn",
+  /**
+   * Install a launched image's `bindings` and `resources` in the lane's table, through the process
+   * bindings a starting Worker builds (`processBindingOptions`): the errno.
+   */
+  INSTALL_BINDINGS: "install-bindings",
 } as const
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp]
 
@@ -117,6 +159,25 @@ export interface RelayLaneRequest {
   readonly pipe?: { readonly read: PipeEndpointHandle; readonly write: PipeEndpointHandle }
   /** An `OPEN_PTY`'s process. */
   readonly pid?: number
+  /** The guest fd an `IMPORT_ENDPOINT` binds the slot at, or a legacy `PLAN_SPAWN` dup2s from. */
+  readonly target?: number
+  /**
+   * A `SPAWN` or `PLAN_SPAWN` names `fd` as the child's fd 1 (`SpawnRequest.fds`), not its exact
+   * descriptors.
+   */
+  readonly legacy?: boolean
+  /** A `PLAN_SPAWN`'s owner root transport. */
+  readonly transport?: WorkerProcessTransport
+  /** An `INSTALL_BINDINGS`'s image bindings. */
+  readonly bindings?: WorkerProcessTransport["bindings"]
+  /** An `INSTALL_BINDINGS`'s joined descriptor tokens. */
+  readonly resources?: readonly unknown[]
+}
+
+/** What a `DESCRIBE_EXEC` posted. */
+export interface DescribedImage {
+  readonly bindings: WorkerProcessTransport["bindings"]
+  readonly resources: readonly unknown[]
 }
 
 /** What a `PIPE` installed: the descriptors of its two ends. */
@@ -135,6 +196,7 @@ export interface IoctlResult {
 export interface FdstatResult {
   readonly errno: number
   readonly filetype: number
+  readonly fdflags: number
 }
 
 /** What an `OPEN` returned. */
@@ -176,6 +238,8 @@ export interface PollResult {
 export interface ProcessAttempt {
   readonly errno: number
   readonly posted: number
+  /** The kinds of the descriptor tokens a planned spawn or exec carries, in reference order. */
+  readonly resources?: readonly unknown[]
 }
 
 /** The Preview 1 calls both relay test lanes make. */
@@ -274,8 +338,14 @@ export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
 /** `fd_fdstat_get` on `lane`. */
 export function fdstatLane(lane: CallingLane, fd: number): FdstatResult {
   const errno = lane.call("fd_fdstat_get", fd, FDSTAT_OUT)
-  const filetype = errno === 0 ? new DataView(lane.memory.buffer).getUint8(FDSTAT_OUT) : 0
-  return { errno, filetype }
+  if (errno !== 0) return { errno, filetype: 0, fdflags: 0 }
+  const view = new DataView(lane.memory.buffer)
+  // A Preview 1 fdstat: the file type byte, then the 16-bit flags at offset 2.
+  return {
+    errno,
+    filetype: view.getUint8(FDSTAT_OUT),
+    fdflags: view.getUint16(FDSTAT_OUT + 2, true),
+  }
 }
 
 /** A terminal ioctl on `lane`'s descriptor `fd`, through the guest ABI's own dispatch. */

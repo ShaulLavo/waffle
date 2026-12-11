@@ -2,13 +2,16 @@
 // table the way production admits them: the owner commits the directory row and the page adopts
 // it with `reserveAdmittedSpawn`.
 import { DescriptorTable } from "../../core/descriptors.js"
+import { controlLoad } from "../../proc/control.js"
+import { directoryJobIdentity, type DirectoryHandle } from "../../proc/directory.js"
 import { ProcessIdentityAllocator } from "../../proc/identity.js"
 import { publishHostSpawn } from "../../proc/owner/host-spawn.js"
 import { SignalClaim } from "../../proc/signals.js"
 import { ProcessSupervisor } from "../../proc/supervisor.js"
 import type { SupervisorOptions } from "../../proc/supervisor/helpers.js"
+import { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js"
 import { ProcessTable } from "../../proc/table.js"
-import type { SpawnRequest } from "../../proc/types.js"
+import type { AdmittedSpawnReservation, SpawnRequest } from "../../proc/types.js"
 import { WorkerProcessBroker } from "../../proc/worker-broker.js"
 import {
   createWorkerProcessTransport,
@@ -63,6 +66,8 @@ export interface ProcessRealm {
   readonly createWorkerProcessTransport: typeof createWorkerProcessTransport
   readonly workerProcessState: typeof workerProcessState
   readonly publishHostSpawn: typeof publishHostSpawn
+  readonly controlLoad: typeof controlLoad
+  readonly directoryJobIdentity: typeof directoryJobIdentity
 }
 const mainRealm: ProcessRealm = {
   ProcessSupervisor,
@@ -73,6 +78,8 @@ const mainRealm: ProcessRealm = {
   createWorkerProcessTransport,
   workerProcessState,
   publishHostSpawn,
+  controlLoad,
+  directoryJobIdentity,
 }
 
 /** A directory root in the supervisor's table, adopted by the page broker. */
@@ -93,6 +100,30 @@ function adoptRoot(
   })
   broker.adoptRoot(transport)
   return transport
+}
+
+/** The process modules of an isolated process graph (`tests/fixtures/isolated-process.ts`). */
+export function isolatedRealm(isolated: { load<T>(name: string): T }): ProcessRealm {
+  const clients = isolated.load<typeof import("../../proc/worker-client.js")>("worker-client")
+  return {
+    ProcessSupervisor:
+      isolated.load<typeof import("../../proc/supervisor.js")>("supervisor").ProcessSupervisor,
+    ProcessTable: isolated.load<typeof import("../../proc/table.js")>("table").ProcessTable,
+    ProcessIdentityAllocator:
+      isolated.load<typeof import("../../proc/identity.js")>("identity").ProcessIdentityAllocator,
+    WorkerProcessBroker:
+      isolated.load<typeof import("../../proc/worker-broker.js")>("worker-broker")
+        .WorkerProcessBroker,
+    WorkerProcessClient: clients.WorkerProcessClient,
+    createWorkerProcessTransport: clients.createWorkerProcessTransport,
+    workerProcessState: clients.workerProcessState,
+    publishHostSpawn:
+      isolated.load<typeof import("../../proc/owner/host-spawn.js")>("owner/host-spawn")
+        .publishHostSpawn,
+    controlLoad: isolated.load<typeof import("../../proc/control.js")>("control").controlLoad,
+    directoryJobIdentity:
+      isolated.load<typeof import("../../proc/directory.js")>("directory").directoryJobIdentity,
+  }
 }
 
 /** `options.table` is replaced: the owners and the table share one identity space. */
@@ -220,4 +251,43 @@ export async function threadedOwnedSupervisor(
     dispose()
     throw error
   }
+}
+
+/**
+ * Adopt a directory row a test reserved itself, with the values the page broker passes for an
+ * owner's spawn: the row's identity, job, ancestry and signal cells, its shared job identity and
+ * a finalizer. `reservation` overrides row values for refusal tests, and `realm` is the process
+ * graph the supervisor and row come from.
+ */
+export function adoptDirectoryChild(
+  supervisor: ProcessSupervisor,
+  parentPid: number,
+  request: SpawnRequest,
+  transport: DirectoryHandle & AdmittedSpawnReservation["observation"],
+  reservation: Partial<AdmittedSpawnReservation> = {},
+  realm: ProcessRealm = mainRealm,
+): number {
+  const state = realm.workerProcessState(transport)
+  const finalizer = new SpawnFinalizer({
+    publishNativeReturn() {},
+    settleStamp() {},
+    untrack() {},
+  })
+  return supervisor.reserveAdmittedSpawn(
+    parentPid,
+    request,
+    {
+      pid: state.pid,
+      processIdentity: state.processIdentity,
+      observation: transport,
+      job: state.job,
+      controlParent: realm.controlLoad(state.controlParent),
+      rootPid: state.rootPid,
+      nativeReturn() {},
+      ...state.signals,
+      ...reservation,
+    },
+    realm.directoryJobIdentity(state),
+    { finalizer, confirmDirect() {} },
+  )
 }

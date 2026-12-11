@@ -1,11 +1,6 @@
 import { expect, test } from "bun:test"
 import { createNullDevice } from "../core/devices.js"
-import {
-  describeResource,
-  descriptorKernelFd,
-  DescriptorTable,
-  type Stream,
-} from "../core/descriptors.js"
+import { describeResource, descriptorKernelFd, type Stream } from "../core/descriptors.js"
 import { FilesystemError, type DescriptorControl } from "../core/filesystem.js"
 import {
   RIGHT_FD_FILESTAT_GET,
@@ -20,7 +15,6 @@ import { SharedFilesystem } from "../browser/shared-fs.js"
 import { exportExactSpawnBindings } from "../proc/owner/exact-bindings.js"
 import { LaneKernel } from "../proc/owner/kernel-lane.js"
 import { PipeController, PipeErrno } from "../proc/pipes.js"
-import { inheritSpawnDescriptors } from "../proc/supervisor/helpers.js"
 import { TtyEndpoint, type TtyEndpointTransport } from "../proc/tty/endpoint.js"
 import { allocateTtyTable, TtyRole, TtyTableView } from "../proc/tty/table.js"
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js"
@@ -98,29 +92,6 @@ function countCalls(control: DescriptorControl, name: keyof DescriptorControl): 
   })
   return () => calls
 }
-
-test("a spawned child that inherits a slot-backed pipe end releases it on its own close", () => {
-  withLane((lane) => {
-    const pipe = new PipeController({ capacity: 64 })
-    const reader = pipe.retain(PARENT, "read")
-    const parentWriter = lane.wasi.descriptors.add(
-      describeResource(pipe.retain(PARENT, "write")),
-      writerRights(),
-    )
-    const child = new DescriptorTable()
-    inheritSpawnDescriptors(
-      CHILD,
-      [{ parent: parentWriter, child: 1 }],
-      lane.wasi.descriptors,
-      child,
-      new Set(),
-    )
-    lane.wasi.descriptors.close(parentWriter)
-    expect(reader.tryRead([new Uint8Array(4)])).toBe(-PipeErrno.AGAIN)
-    child.close(1)
-    expect(reader.tryRead([new Uint8Array(4)])).toBe(0)
-  })
-})
 
 test("exact spawn export sends a dup'd slot-backed pipe end as one resource", () => {
   withLane((lane) => {

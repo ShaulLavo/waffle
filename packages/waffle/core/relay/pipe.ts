@@ -1,7 +1,7 @@
 import { atomicsLoad, atomicsWait } from "../../proc/intrinsics/core.js"
 import { EAGAIN, EBADF, EINTR } from "../control/errno.js"
 import { FDFLAG_NONBLOCK } from "../fd-flags.js"
-import { markUnmappableEndpoint } from "../descriptor-adopt.js"
+import { markSlotRelayedEndpoint } from "../descriptor-adopt.js"
 import type { DescriptorTable, Readiness, Stream } from "../descriptors.js"
 import type { AdoptedSlot, FileHandle } from "../filesystem.js"
 import type { EndpointRelay, RelaySlot } from "./endpoint.js"
@@ -39,6 +39,11 @@ export function installRelayedPipes(
   table.setSlotMaterializer(SlotKind.PIPE, (slot) => relayedPipe(slot, relay, wait))
 }
 
+/**
+ * Only the kernel reaches the ring, so spawn and exec carry the end by its slot
+ * (`markSlotRelayedEndpoint`). A plain pipe end's child holds a ring reference of its own; a FIFO
+ * end's shares the description's reservation.
+ */
 function relayedPipe(
   slot: AdoptedSlot,
   relay: EndpointRelay,
@@ -46,13 +51,9 @@ function relayedPipe(
 ): Stream | undefined {
   if (!slot.relay) return undefined
   const handle = slot.binding.handle
-  if (slot.kernelStatus) return endpoint(new RelayedFifo(handle, relay, wait, slot.directoryWake))
-  return endpoint(new RelayedPipe(handle, relay, wait, slot.directoryWake))
-}
-
-/** Only the kernel reaches the ring, so exec and spawn cannot carry the end yet. */
-function endpoint(pipe: RelayedPipe): RelayedPipe {
-  return markUnmappableEndpoint(pipe)
+  if (slot.kernelStatus)
+    return markSlotRelayedEndpoint(new RelayedFifo(handle, relay, wait, slot.directoryWake))
+  return markSlotRelayedEndpoint(new RelayedPipe(handle, relay, wait, slot.directoryWake))
 }
 
 /**
@@ -81,7 +82,9 @@ class RelayedPipe implements Stream {
     return this.directoryWake ? this.wait.wake : undefined
   }
   withHandle(handle: FileHandle): Stream {
-    return endpoint(new RelayedPipe(handle, this.relay, this.wait, this.directoryWake))
+    return markSlotRelayedEndpoint(
+      new RelayedPipe(handle, this.relay, this.wait, this.directoryWake),
+    )
   }
   protected slot(): RelaySlot | undefined {
     return this.relay.slotOf(this.kernelHandle)
@@ -134,6 +137,8 @@ class RelayedFifo extends RelayedPipe {
   /** The kernel description holds the flags: `fd_fdstat_set_flags` set them there. */
   set fdflags(_flags: number) {}
   override withHandle(handle: FileHandle): Stream {
-    return endpoint(new RelayedFifo(handle, this.relay, this.wait, this.directoryWake))
+    return markSlotRelayedEndpoint(
+      new RelayedFifo(handle, this.relay, this.wait, this.directoryWake),
+    )
   }
 }

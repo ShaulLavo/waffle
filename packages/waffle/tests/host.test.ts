@@ -6,6 +6,9 @@ import type { WasiOptions } from "../core/wasi.js"
 import assert from "node:assert/strict"
 import { TestVfs } from "./vfs-test-fs.js"
 import { withoutResizableBuffer } from "./fixtures/memory-conversion.js"
+import { createSyntheticFile } from "../core/devices.js"
+import { SyntheticFile } from "../core/synthetic-files.js"
+import { EACCES, EBADF, EFBIG, EINVAL, EISDIR, ENOTCAPABLE, ESPIPE } from "../core/control/errno.js"
 
 const filesystems: TestVfs[] = []
 class MemFS extends TestVfs {
@@ -143,6 +146,7 @@ test("WASI duplicates really share the seek cursor, append flags, and lifetime",
 test("core uses only the filesystem contract and accepts a zero-valued opaque handle", () => {
   const record = {
     kind: "file",
+    dev: 1,
     ino: 89,
     nlink: 1,
     size: 4,
@@ -311,6 +315,66 @@ for (const operation of ["read", "write"] as const)
       h.wasi.descriptors.dispose()
     })
   }
+
+test("pread and pwrite check a negative offset before the descriptor's kind, and a huge one after", () => {
+  const fs = new MemFS()
+  fs.writeFile("/file", "abc")
+  const h = host(fs)
+  const unexpected = (): never => {
+    throw new Error("a refused offset reached the stream")
+  }
+  const pipe: Stream = { kind: "pipe", read: unexpected, write: unexpected, readiness: unexpected }
+  const hostsText = "127.0.0.1 localhost\n"
+  const hosts = h.wasi.descriptors.open(
+    createSyntheticFile(SyntheticFile.HOSTS, hostsText),
+    ALL,
+    ALL,
+  )
+  const unauthorized = h.wasi.descriptors.open(
+    createSyntheticFile(SyntheticFile.HOSTS, hostsText),
+    0n,
+    0n,
+  )
+  // A stream that holds the seek right, as a standard stream can, reaches the kind check.
+  const pipeFd = h.wasi.descriptors.open(pipe, ALL, ALL)
+  h.wasi.descriptors.get(pipeFd)!.rightsBase = ALL
+  const file = h.open("file")
+  const largest = BigInt(Number.MAX_SAFE_INTEGER)
+  h.view.setUint32(0, 512, true)
+  h.view.setUint32(4, 4, true)
+  const nread = (fd: number, offset: bigint) => {
+    h.view.setUint32(1024, 1234, true)
+    const errno = h.calls.fd_pread(fd, 0, 1, offset, 1024)
+    return errno === 0 ? h.view.getUint32(1024, true) : -errno
+  }
+  // A u64 offset of 2^63 or more arrives as a negative i64: EINVAL whatever the descriptor is.
+  for (const fd of [file, hosts, pipeFd, 3])
+    for (const offset of [-1n, -(1n << 63n)]) {
+      expect([fd, offset, nread(fd, offset)]).toEqual([fd, offset, -EINVAL])
+      expect([fd, offset, h.calls.fd_pwrite(fd, 0, 1, offset, 1024)]).toEqual([fd, offset, EINVAL])
+    }
+  // Past the largest file offset the kind decides first, then a read finds the end and a write
+  // is too big, as Linux's read past `s_maxbytes` and `generic_write_check_limits` answer.
+  for (const offset of [largest + 1n, 1n << 60n]) {
+    expect([file, hosts, pipeFd, 3].map((fd) => nread(fd, offset))).toEqual([
+      0,
+      0,
+      -ESPIPE,
+      -EISDIR,
+    ])
+    expect([file, hosts, pipeFd, 3].map((fd) => h.calls.fd_pwrite(fd, 0, 1, offset, 1024))).toEqual(
+      [EFBIG, EACCES, ESPIPE, EISDIR],
+    )
+  }
+  expect(new TextDecoder().decode(fs.readFile("/file"))).toBe("abc")
+  // A missing descriptor and missing rights come first.
+  expect(h.calls.fd_pread(999, 0, 1, -1n, 1024)).toBe(EBADF)
+  expect(h.calls.fd_pwrite(unauthorized, 0, 1, -1n, 1024)).toBe(ENOTCAPABLE)
+  // At the largest offset the file and /etc/hosts read nothing, as at any offset past their end.
+  expect([nread(file, largest), nread(hosts, largest)]).toEqual([0, 0])
+  expect(h.calls.fd_pwrite(hosts, 0, 1, largest, 1024)).toBe(EACCES)
+  h.wasi.descriptors.dispose()
+})
 
 test("filesystem resize errors propagate through allocation and resize", () => {
   const fs = new MemFS()

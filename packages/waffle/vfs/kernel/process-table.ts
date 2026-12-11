@@ -176,6 +176,12 @@ export interface StageContextRequest {
   readonly sourceFds?: readonly number[]
   /** `sourceFds` are fds to keep: any kind, and one the parent does not hold is skipped. */
   readonly heldFds?: boolean
+  /**
+   * The parent fds the child keeps by slot: each held pipe end among them gets the child's own ring
+   * reference (`inheritHolds`). Absent, exact staging's `sourceFds`, and otherwise none: an end the
+   * child's bindings carry by ring transfer replaces its slot, so it needs no reference.
+   */
+  readonly endpointFds?: readonly number[]
   /** Initial staged guest-fd table for `/dev/fd/N` and `/dev/std*` open-action resolution. */
   readonly guestFds?: readonly StageGuestFdSpec[]
   /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
@@ -231,7 +237,7 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
  * The filesystem kernel's contexts, by context key:
  * - multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, and `caller`
  * - signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
- * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
+ * - `enterForkChild` snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
  *   successor context without the `FD_CLOEXEC` descriptors and retires the predecessor
  */
 export class FsContextTable {
@@ -272,6 +278,8 @@ export class FsContextTable {
   /** The FIFOs open now, across every process: loaded on the first FIFO open. */
   private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
+  /** The highest task pid any context has run for; see `lastTaskPid`. */
+  private highestTaskPid = NO_TASK
 
   constructor(
     private readonly engine: VfsEngine,
@@ -350,6 +358,7 @@ export class FsContextTable {
       )
     }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, context)
+    this.highestTaskPid = Math.max(this.highestTaskPid, task.taskPid)
     const proc: FsContext = {
       context,
       contextKey: BigInt(context),
@@ -381,10 +390,11 @@ export class FsContextTable {
    * pending under `port`, each at its `targets` entry (`0..n-1` when absent). A spawned child
    * runs for `task`; without one the record is the source's exec successor and keeps its task
    * and start time. The record runs `image`, or the source's without one. Every entry is checked
-   * before any is retained, so a refused request retains nothing and leaves no record. Returns
-   * the child fds, in request order.
+   * before any is retained, so a refused request retains nothing and leaves no record. A held pipe
+   * end gets the record's own ring reference (`inheritHolds`); a refused reference retires the
+   * record. Resolves to the child fds, in request order.
    */
-  spawnProcess(
+  async spawnProcess(
     sourceContext: number,
     childContext: number,
     fds: readonly number[],
@@ -393,7 +403,7 @@ export class FsContextTable {
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
     image?: ImageRecord,
-  ): number[] {
+  ): Promise<number[]> {
     this.admitImage(image)
     const source = this.requireProcess(sourceContext)
     this.assertUnusedContext(childContext)
@@ -405,8 +415,9 @@ export class FsContextTable {
       ...(targets ? { targets } : {}),
     })
     const childCwd = source.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined
+    let child: FsContext
     try {
-      const child = this.createStaged(
+      child = this.createStaged(
         {
           context: childContext,
           ...lineage,
@@ -418,10 +429,34 @@ export class FsContextTable {
         sourceContext,
       )
       child.pendingPort = port
-      return targets ? targets.slice() : Array.from(fds, (_fd, index) => index)
     } catch (err) {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
       void table.closeAll().catch(() => {})
+      throw err
+    }
+    await this.inheritHolds(source, child)
+    return targets ? targets.slice() : Array.from(fds, (_fd, index) => index)
+  }
+
+  /**
+   * Give new record `child` its own ring reference on each held pipe end it cloned from `source`,
+   * or on those at the fds `keep` names, for its task's pid: a spawned child's own, an exec
+   * successor's its source's. A refusal releases the references `child` already took, whatever its
+   * pid's fate, and retires `child` before it rejects.
+   */
+  private async inheritHolds(
+    source: FsContext,
+    child: FsContext,
+    keep?: readonly number[],
+  ): Promise<void> {
+    try {
+      await source.fds.inheritHolds(child.fds, child.taskPid, keep)
+      if (!child.alive) {
+        throw new VfsErrnoError(Errno.ESRCH, `Process ${child.context} retired during staging`)
+      }
+    } catch (err) {
+      child.fds.retireHolds()
+      await this.retireContext(child.context).catch(() => {})
       throw err
     }
   }
@@ -518,6 +553,7 @@ export class FsContextTable {
       void childFds.retireContext().catch(() => {})
       throw err
     }
+    await this.inheritHolds(parent, staged, stagedEndpointFds(req))
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
@@ -816,6 +852,11 @@ export class FsContextTable {
    * Enter Phase 1 fork child mode (I7/I13): snapshot `parent -> child` with a fresh `taskPid`,
    * temporarily detach `parent.fds`'s `slotTableSab` and attach it in place to `child.fds`
    * (zero extra SAB allocation), and tag `child` with `authorityTag` so owner-loss fences sweep it.
+   * The child exits with its parent (`release`), so it borrows the parent's ring references on the
+   * held pipe ends it shares and reserves none; only an exec successor, which may outlive the
+   * forking process, takes references of its own. The borrow ends when the parent's release
+   * starts: that release drops the parent's references before it exits the fork child, so the
+   * dying fork child's relayed I/O fails in between.
    */
   enterForkChild(
     parentContext: number,
@@ -831,6 +872,7 @@ export class FsContextTable {
       lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
       keepReservations: true,
       keepRuntimeBand: true,
+      borrowHolds: true,
     })
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
     let child: FsContext
@@ -932,6 +974,15 @@ export class FsContextTable {
       if (record.parentContextKey === parentContextKey) keys.push(record.childContextKey)
     }
     return keys
+  }
+
+  /**
+   * The highest task pid any context has run for, never lower after a reap. Pids are issued in
+   * order and never reused, so it is the last pid issued among the processes that reached this
+   * kernel: `/proc` reports it as Linux's last pid and count of processes created.
+   */
+  lastTaskPid(): number {
+    return this.highestTaskPid
   }
 
   /** Make a live staged record visible. A record that already exited stays gone. */
@@ -1244,46 +1295,6 @@ export class FsContextTable {
   }
 
   /**
-   * K7 `fork()`: atomically reserve child identity, snapshot & retain shared OFDs and `cwdRef`
-   * synchronously before yielding (POSIX record locks are NOT inherited).
-   */
-  async forkProcess(
-    parentContext: number,
-    childContext: number,
-    childTaskPid: number = NO_TASK,
-  ): Promise<FsContext> {
-    const parent = this.requireProcess(parentContext)
-    this.assertContextAvailable(childContext)
-    const childCaller = cloneCaller(parent.caller, childContext)
-    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
-    try {
-      const childFds = parent.fds.cloneForFork({
-        lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
-        keepReservations: true,
-      })
-      const child: FsContext = {
-        context: childContext,
-        contextKey: BigInt(childContext),
-        taskPid: childTaskPid,
-        incarnation: this.nextIncarnation++,
-        image: parent.image,
-        // A fork child is a new process: it starts now.
-        started: this.clock.sinceBoot(),
-        caller: childCaller,
-        cwdRef: childCwd,
-        cwdGeneration: 0,
-        fds: childFds,
-        threadCancels: new Map(),
-        alive: true,
-      }
-      return this.commitChild(child, parentContext)
-    } catch (err) {
-      if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
-      throw err
-    }
-  }
-
-  /**
    * Retire a superseded context (exec predecessor on commit, or staged successor on rollback):
    * fences the old identity immediately, keeps a joinable tombstone while OFDs drain, releases
    * `FD_CLOEXEC` POSIX record locks when retiring an active predecessor, and preserves its task's
@@ -1422,9 +1433,14 @@ export class FsContextTable {
     adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, -1)
     const isLastLiveForTask = !this.liveLockOwners.has(proc.fds.lockOwnerPid)
     const releaseCloexecLocks = options?.releaseCloexecLocks ?? !proc.staged
+    // A record that never ran keeps no pid of its own to revoke: an exec successor's lives on in
+    // its source, so the ring references it inherited go back here.
     const detachedFds =
       mode === "exit" || isLastLiveForTask
-        ? proc.fds.detachAllForExit({ releaseTaskLocks: isLastLiveForTask })
+        ? proc.fds.detachAllForExit({
+            releaseTaskLocks: isLastLiveForTask,
+            retireHolds: proc.staged === true,
+          })
         : proc.fds.detachAllForContextRetire({ releaseCloexecLocks })
     this.onContextRetired?.(context)
     for (const listener of Array.from(this.exitListeners)) {
@@ -1521,6 +1537,13 @@ function taskOf(proc: FsContext): TaskBinding {
 /** The context a bigint context key names; a key no context can have names none. */
 function contextOfKey(key: bigint): number {
   return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
+}
+
+/** The fds whose held pipe ends a staged child keeps by slot (`StageContextRequest.endpointFds`). */
+function stagedEndpointFds(req: StageContextRequest): readonly number[] {
+  if (req.endpointFds !== undefined) return req.endpointFds
+  if (req.heldFds || req.sourceFds === undefined) return []
+  return req.sourceFds
 }
 
 /** The staged child's first descriptor table: the selected parent fds, or all of them for a fork. */

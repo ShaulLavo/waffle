@@ -1,4 +1,13 @@
-import { DescriptorTable, type Descriptor, type Resource } from "../core/descriptors.ts"
+import {
+  DescriptorTable,
+  type Descriptor,
+  type Resource,
+  type VirtualFileState,
+} from "../core/descriptors.ts"
+import { readVirtualFileBytes, seekVirtualFile, tellVirtualFile } from "../core/devices.ts"
+import { EACCES } from "../core/control/errno.ts"
+import { SeekWhence } from "../core/seek-whence.ts"
+import { VirtualWhence } from "../core/virtual-cursor.ts"
 import { FilesystemError, type FileStat } from "../core/filesystem.ts"
 import {
   RIGHT_FD_READ,
@@ -27,6 +36,7 @@ import {
   ThreadResultKind,
 } from "./protocol.ts"
 import { NodeKinds } from "../core/node-kinds.js"
+import { syntheticFileStat } from "../core/synthetic-files.js"
 import { filetype } from "../core/wasi/filestat.ts"
 import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_UNKNOWN } from "../core/wasi/preview1-flags.ts"
 
@@ -38,16 +48,31 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
   device: FT_CHAR,
   socket: FT_SOCKET,
 }
-/** A stream's Preview 1 filetype; a socket reports its own, so datagram sockets read as `SOCKET_DGRAM`. */
+/**
+ * A descriptor's Preview 1 filetype, as the main thread reports it: a socket reports its own, so
+ * datagram sockets read as `SOCKET_DGRAM`, and a synthetic `/etc` file is a regular file.
+ */
 function resourceFiletype(resource: Resource): number {
   if (resource.kind === NodeKinds.SOCKET) return resource.filetype?.() ?? filetypes.socket
+  if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return FT_FILE
   return filetypes[resource.kind]
 }
+
 const FDFLAG_APPEND = 1
 const FDFLAG_NONBLOCK = 4
 const MAX_SAFE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER)
 function cursorValue(pos: bigint): number | bigint {
   return pos <= MAX_SAFE_OFFSET ? Number(pos) : pos
+}
+/** A synthetic file's offset, or the WASI errno its cursor returned as a negative number. */
+function syntheticCursorResult(pos: bigint | number): ThreadResult {
+  if (typeof pos === "number") return { kind: ThreadResultKind.ERROR, errno: -pos }
+  return { kind: ThreadResultKind.OK, value: cursorValue(pos) }
+}
+const VIRTUAL_WHENCE: Readonly<Record<SeekWhence, number>> = {
+  [SeekWhence.Set]: VirtualWhence.SET,
+  [SeekWhence.Current]: VirtualWhence.CUR,
+  [SeekWhence.End]: VirtualWhence.END,
 }
 function descriptorFlags(resource: Resource, filesystem: FilesystemClient): number {
   if (resource.kind === NodeKinds.DIRECTORY) return 0
@@ -61,6 +86,15 @@ function descriptorFlags(resource: Resource, filesystem: FilesystemClient): numb
   }
   if (live !== undefined) return (flags & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
   return (flags & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0)
+}
+
+/** The reply for an inode's stat, with the Preview 1 filetype the main writer derives from it. */
+function inodeStat(stat: FileStat): ThreadResult {
+  const { ino, nlink, size, atime, mtime, ctime } = stat
+  return {
+    kind: ThreadResultKind.OK,
+    value: { inodeType: filetype(stat), ino, nlink, size, atime, mtime, ctime },
+  }
 }
 
 function descriptorStat(entry: Descriptor, filesystem: FilesystemClient): ThreadDescriptorStat {
@@ -307,8 +341,10 @@ export class ThreadService {
       this.live()
       this.rights(operation)
       if (operation.request.kind === ThreadOp.Stat) return await this.stat(operation)
-      if (operation.pin.resource.kind !== NodeKinds.FILE) return await this.stream(operation)
       const resource = operation.pin.resource
+      if (resource.kind === NodeKinds.DEVICE && resource.virtualFile)
+        return await this.syntheticFile(operation, resource.virtualFile)
+      if (resource.kind !== NodeKinds.FILE) return await this.stream(operation)
       if (
         operation.request.kind === ThreadOp.Write &&
         operation.request.spans.every((span) => span.length === 0)
@@ -443,14 +479,39 @@ export class ThreadService {
   /** An inode's stat, or the Preview 1 filetype of a stream with none, as the main writer reports. */
   private async stat(operation: Operation): Promise<ThreadResult> {
     const resource = operation.pin.resource
+    if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
+      const { file, data } = resource.virtualFile
+      return inodeStat(syntheticFileStat(file, data.length))
+    }
     if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
       return { kind: ThreadResultKind.OK, value: { stream: resourceFiletype(resource) } }
     const stat: FileStat = await this.request(operation, FsCall.STAT, [resource.handle])
     this.live()
-    const { ino, nlink, size, atime, mtime, ctime } = stat
+    return inodeStat(stat)
+  }
+
+  /**
+   * A synthetic `/etc` file through the cursor its open description shares with the main thread,
+   * as the main thread's `fd_seek`, `fd_tell`, `fd_pread` and `fd_pwrite` use it.
+   */
+  private async syntheticFile(
+    operation: Operation,
+    state: VirtualFileState,
+  ): Promise<ThreadResult> {
+    const request = operation.request
+    if (request.kind === ThreadOp.Tell) return syntheticCursorResult(tellVirtualFile(state))
+    if (request.kind === ThreadOp.Seek)
+      return syntheticCursorResult(
+        seekVirtualFile(state, BigInt(request.offset), VIRTUAL_WHENCE[request.whence]),
+      )
+    if (request.kind === ThreadOp.Write && request.position !== undefined)
+      throw new FilesystemError(EACCES)
+    if (request.kind !== ThreadOp.Read || request.position === undefined)
+      return await this.stream(operation)
+    const chunks = request.spans.map((span) => this.span(span))
     return {
       kind: ThreadResultKind.OK,
-      value: { inodeType: filetype(stat), ino, nlink, size, atime, mtime, ctime },
+      value: readVirtualFileBytes(state.data, chunks, request.position),
     }
   }
 

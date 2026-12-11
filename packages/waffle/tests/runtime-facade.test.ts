@@ -394,6 +394,13 @@ test("page filesystem stat reports metadata and live sizes without reading file 
   expect(dirStat).toBeDefined()
   expect(dirStat!.kind).toBe("dir")
   expect(dirStat!.size).toBe(0)
+  // Each mount has its own device: the root store's nodes share one, and /dev's root, inode 1
+  // like the root's, has another.
+  const root = await runtime.filesystem.stat("/")
+  const devfs = await runtime.filesystem.stat("/dev")
+  expect([fileStat!.dev, dirStat!.dev]).toEqual([root!.dev, root!.dev])
+  expect(devfs!.ino).toBe(root!.ino)
+  expect(devfs!.dev).not.toBe(root!.dev)
 
   // Symlink: follow=true (default) resolves target; follow=false reports the symlink itself.
   // The page API has no symlink creation; make the links in the kernel the page talks to.
@@ -484,7 +491,6 @@ test.each(["filesystem", "process", "supervisor"] as const)(
           "dispose",
           // Embedders spawn only through the process owner.
           "spawn",
-          "reserveSpawn",
           "reserveAdmittedSpawn",
         ],
       },

@@ -2,6 +2,8 @@
 // /etc files"). Every lookup path (ordinary WASI opens, cooperative opens, staged spawn opens,
 // probes, stat and access) consults this one table; a physical file at the same path always wins.
 import { objectFreeze, reflectApply } from "../proc/intrinsics/core.ts"
+import { ReservedDevice, type FileStat } from "./filesystem.js"
+import { NodeKinds } from "./node-kinds.js"
 
 const stringCharCodeAt = String.prototype.charCodeAt
 
@@ -133,6 +135,12 @@ const SYNTHETIC_FILES: Readonly<Record<SyntheticFileName, SyntheticFileEntry>> =
   },
 })
 
+/**
+ * The inode the null device reports when no filesystem entry stands behind it: next below the
+ * synthetic files' inodes, outside the range any physical backend assigns.
+ */
+export const NULL_DEVICE_INODE = 0x7fff_fffa
+
 const SYNTHETIC_FILE_NAMES: readonly SyntheticFileName[] = objectFreeze([
   SyntheticFile.MACHINE_ID,
   SyntheticFile.HOSTS,
@@ -187,6 +195,21 @@ export function isSyntheticFileText(file: SyntheticFileName, text: string): bool
 
 export function syntheticFileInode(file: SyntheticFileName): number {
   return SYNTHETIC_FILES[file].ino
+}
+
+/** A synthetic file stats as a read-only regular file of `size` bytes, its text's length. */
+export function syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
+  return {
+    kind: NodeKinds.FILE,
+    dev: ReservedDevice.RUNTIME,
+    ino: syntheticFileInode(file),
+    nlink: 1,
+    size,
+    atime: 0n,
+    mtime: 0n,
+    ctime: 0n,
+    mode: 0o444,
+  }
 }
 
 export function syntheticFileCode(file: SyntheticFileName): number {

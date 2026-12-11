@@ -13,7 +13,6 @@ import {
   setAdd,
   unlistenAbort,
 } from "../../proc/intrinsics.ts"
-import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import { controlWait, type ControlCells } from "../../proc/control.js"
 import { selectOutcome } from "../../proc/outcome.js"
 import { isCollectedProcess } from "../../proc/directory.js"
@@ -125,7 +124,12 @@ export function processBindingOptions(
     : undefined
   // So are synthetic files' offset cells, which the kernel relays to the process's other lanes.
   if (attachments) fs.publishCursors(attachments.cursors)
-  const fsCodecOptions = options.importSocket ? { importSocket: options.importSocket } : undefined
+  const descriptors = wasi.descriptors
+  // A spawned or exec'd image adopts a kernel-backed endpoint its parent exported by slot.
+  const fsCodecOptions = {
+    ...(options.importSocket ? { importSocket: options.importSocket } : {}),
+    importEndpoint: (kernelFd: number) => descriptors.adoptEndpoint(kernelFd),
+  }
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
@@ -135,7 +139,6 @@ export function processBindingOptions(
     fallback: createFilesystemDescriptorCodec(fs, fsCodecOptions),
     registry: workerProcessPipeRegistry(transport),
   })
-  const descriptors = wasi.descriptors
 
   // Exec describes its descriptors and holds nothing new: the page mints the successor's
   // identity and lane, clones its kernel fds and retains its pipe ends before the commit.
@@ -407,12 +410,6 @@ export function captureNetworkPort(
     closed = true
     closePort(port)
   }
-}
-
-export async function attachStartupStderr(handle: PipeEndpointHandle): Promise<() => void> {
-  const { attachPipeEndpoint } = await import("../../proc/pipes.js")
-  const endpoint = attachPipeEndpoint(handle)
-  return () => endpoint.close()
 }
 
 export async function attachWorkerSockets(

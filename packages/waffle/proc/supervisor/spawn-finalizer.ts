@@ -1,4 +1,5 @@
 import { objectFreeze } from "../intrinsics/core.ts"
+import type { ResolvedExecutable } from "../registry.js"
 export const SpawnFinalizerState = objectFreeze({
   PENDING: "pending",
   LIVE: "live",
@@ -17,6 +18,14 @@ export interface SpawnFinalizerHooks {
   settleStamp: () => void
   untrack: () => void
   onSettled?: (finalizer: SpawnFinalizer) => void
+}
+
+/** What the page broker hands the supervisor with each owner-admitted spawn it adopts. */
+export interface SpawnFinalization {
+  readonly finalizer: SpawnFinalizer
+  readonly confirmDirect: () => void | Promise<void>
+  readonly forkExec?: true
+  readonly preparedExecutable?: ResolvedExecutable
 }
 
 /** Flatten non-empty AggregateErrors into `target` without duplicating entries. */

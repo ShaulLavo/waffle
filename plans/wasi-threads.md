@@ -57,7 +57,7 @@ Successful API termination is not proof of RSS/address-space reclamation. See
 
 ### J11 reuse and producer boundary
 
-Read-only J11 reference is [bun-wasm PR 657](https://github.com/ShaulLavo/bun-wasm/pull/657),
+Read-only J11 reference is [bun-wasm PR 657](https://github.com/waffle-computer/bun-wasm/pull/657),
 unmerged head `525c62fe6becade2243ef69407a1ff196b885d6b`. Its
 `docs/shared-group-profile.md`, `docs/bun-patches/native-memory-group-service.md`,
 `docs/host-abi.md`, `docs/worker-threads.md`, `crates/bunwasm-host/src/shm.rs`, and

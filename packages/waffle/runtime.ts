@@ -753,6 +753,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           (active = startPreparedCommand(runtime, executable, input, started, killedAt)),
       )
       const result = pending.then((command) => command.result)
+      // Marked handled, as a stream's `closed` promise is: a caller that never reads the result gets
+      // no unhandled rejection when the runtime is disposed under the command, and one that awaits
+      // it still sees the rejection.
+      void result.catch(() => {})
       function kill() {
         if (active) void active.signal(9)
         else killedAt ??= performance.now()

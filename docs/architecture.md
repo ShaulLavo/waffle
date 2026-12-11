@@ -20,7 +20,7 @@ start with [Getting started](getting-started.md).
 | `@waffle-os/runtime/adapter/host`   | Runtime adapters (page)   | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `RuntimeTerminal`, `OpenTerminalOptions`, `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
 | `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, `SignalClaim`, pipe and terminal codecs                                                                     |
 | `@waffle-os/runtime/adapter/net`    | Network adapters          | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol                                                                                                                                                    |
-| `@waffle-os/runtime/adapter/node`   | Node/Bun CLIs & tests     | Node WASI descriptor bridge, `Wasi`, `FilesystemClient`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes)                                                                                                                 |
+| `@waffle-os/runtime/adapter/node`   | Node/Bun CLIs & tests     | `nodeWorkers()` for `createRuntime` on `worker_threads`, `Wasi`, `FilesystemClient`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes)                                                                                                                 |
 | `@waffle-os/runtime/workers/*`      | Non-Vite bundlers         | Explicit worker entries (`./workers/fs`, `./workers/preview1`, `./workers/notification`, `./workers/gpu`)                                                                                                                                |
 | `@waffle-os/runtime/tooling`        | Build scripts             | `wasiBuildConfiguration`, `stageProgram`, `verifyWasiGuest`, `stripWasmNames`                                                                                                                                                            |
 
@@ -66,11 +66,11 @@ The current request, cwd, descriptors and handle live on `ProcessRecord.image`; 
 The process owner serves every spawn: guests request one through `ProcessABI`, Worker-side
 callers through the blocking `WorkerProcessClient.spawn`, a page command root through
 `publishHostSpawn`, and embedders through `runtime.spawn` or `runtime.run`. The owner commits the
-child's directory row, then the page adopts it with `reserveAdmittedSpawn`, which synchronously
-snapshots argv/env/cwd and retains descriptor bindings (including nonstandard fds); `start`
-asynchronously resolves the module and launches the worker. The borrowed `RuntimeSupervisor`
-exposes neither reservation. `reserveSpawn`, which reserves without an owner, serves only
-supervisor-level tests. `ProcessIdentityAllocator` supplies monotonic ids in shared
+child's directory row, then the page adopts it with `reserveAdmittedSpawn`, which takes the row's
+identity, job and signal cells unchanged and snapshots argv/env/cwd; the broker then installs the
+descriptors the owner staged (including nonstandard fds), and `start` asynchronously resolves the
+module and launches the worker. The borrowed `RuntimeSupervisor` does not expose the adoption.
+`ProcessIdentityAllocator` supplies monotonic ids in shared
 memory so a blocked guest can reserve its pid before the page imports the service.
 `wait` is nonblocking; `waitForExit` and `onChildExit` provide asynchronous completion.
 Missing and non-runnable executables publish a typed `start-failed` outcome with

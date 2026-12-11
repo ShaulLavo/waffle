@@ -186,6 +186,11 @@ export interface RelayLanes {
   readonly directories: MappedDirectories
   /** Each root's pipe registry, which holds the root's kernel FIFO holder row. */
   readonly registries: ReadonlyMap<number, PipePublicationRegistry>
+  /**
+   * Start another lane on `connection` in a Worker of its own, such as a spawned child's or an
+   * exec successor's, with the relay installed. It stops with the lanes.
+   */
+  startLane(connection: VfsConnection): Promise<RemoteLane>
   /** Lane B's root retires, as its last process exited (`foreignRoot`). */
   retireB(): void
   /**
@@ -511,6 +516,8 @@ export async function withRelayLanes(
       },
       directories,
       registries,
+      startLane: (connection) =>
+        startRemoteLane(laneWorker(), connection, wake, control, terminal.open().connection, {}),
       retireB: () => {
         retired.add(B_ROOT)
         ledger.rootRetired(B_ROOT)

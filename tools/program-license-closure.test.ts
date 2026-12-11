@@ -762,7 +762,7 @@ describe("artifact-level SPDX license closure", () => {
     const wasiLibc = closure.components.find((component) => component.role === "wasi-libc")
     const pin = readWasiLibcPin(resolve(repository, "packages/waffle"))
     expect(wasiLibc?.version).toBe(`${pin.tag}+${pin.commit.slice(0, 12)}`)
-    expect(wasiLibc?.source).toBe("https://github.com/ShaulLavo/wasi-libc")
+    expect(wasiLibc?.source).toBe("https://github.com/waffle-computer/wasi-libc")
     expect(wasiLibc?.licenseTexts).toEqual([
       { path: "dist/THIRD_PARTY_NOTICES.txt", sha256: noticeSha },
     ])

@@ -65,7 +65,12 @@ import {
   type Stream,
 } from "./descriptors.js"
 import { memoryViews } from "./memory-views.js"
-import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js"
+import {
+  DataViewFilestatWriter,
+  PREVIEW1_FILESTAT,
+  filetype as statFiletype,
+  type FilestatRecord,
+} from "./wasi/filestat.js"
 import { Fdstat, Iovec, GuestPointer, Prestat, WasiSize } from "./wasi/layout.js"
 import { truncatePathIn } from "./wasi/truncate.js"
 import { type GuestWatchReadiness } from "./guest-watch.js"
@@ -74,12 +79,13 @@ import { DeviceEndpoint } from "./slot-kind.js"
 import { SyntheticName } from "./synthetic-names.js"
 import {
   createNullDevice,
+  nullDeviceStat,
   readVirtualFileBytes,
   seekVirtualFile,
   tellVirtualFile,
 } from "./devices.js"
 import {
-  syntheticFileInode,
+  syntheticFileStat,
   syntheticFileText,
   validateMachineId,
   type SyntheticFileName,
@@ -205,20 +211,6 @@ export class Wasi {
   private hostWrite?: FdWrite
   private args: Uint8Array[]
   private env: Uint8Array[]
-  /** A synthetic `/etc` file (core/synthetic-files.ts) stats as a read-only regular file. */
-  private syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
-    return {
-      kind: NodeKinds.FILE,
-      ino: syntheticFileInode(file),
-      nlink: 1,
-      size,
-      atime: 0n,
-      mtime: 0n,
-      ctime: 0n,
-      mode: 0o444,
-    }
-  }
-
   private readStdin(iovecs: readonly Uint8Array[]): number {
     if (!this.opts.stdin) return 0
     const size = iovecs.reduce((n, chunk) => n + chunk.length, 0)
@@ -839,7 +831,7 @@ export class Wasi {
     const encode = record.encode
     if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
       const { file, data } = resource.virtualFile
-      encode(this.filestatWriter(), ptr, this.syntheticFileStat(file, data.length), FT_FILE)
+      encode(this.filestatWriter(), ptr, syntheticFileStat(file, data.length), FT_FILE)
       return SUCCESS
     }
     let streamType = FT_CHAR
@@ -854,7 +846,7 @@ export class Wasi {
       node = resource.stat?.() ?? null
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
-      streamRdev = DeviceNumber.NULL
+      node = nullDeviceStat()
     } else if (
       resource.kind === NodeKinds.PIPE &&
       resource.fifo &&
@@ -902,17 +894,24 @@ export class Wasi {
         const source = this.state.descriptors.get(missed.source)
         return source ? this.fdFilestat(source.resource, buf, record) : ENOENT
       }
+      // `/dev/null` with no filesystem entry stats as an opened `/dev/null` does.
+      if (missed !== undefined && "device" in missed) {
+        const device = nullDeviceStat()
+        encode(this.filestatWriter(), buf, device, statFiletype(device))
+        return SUCCESS
+      }
       if (missed === undefined || !("syntheticFile" in missed)) return ENOENT
       return this.syntheticFilestat(missed.syntheticFile, buf, record)
     }
-    encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR)
+    const node = this.opts.fs.stat(path.node)
+    encode(this.filestatWriter(), buf, node, statFiletype(node))
     return SUCCESS
   }
 
   private syntheticFilestat(file: SyntheticFileName, buf: number, record: FilestatRecord): number {
     const text = syntheticFileText(file, wasiMachineId(this.state))
     if (text === undefined) return ENOENT
-    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_FILE)
+    record.encode(this.filestatWriter(), buf, syntheticFileStat(file, text.length), FT_FILE)
     return SUCCESS
   }
 
@@ -1176,12 +1175,14 @@ export class Wasi {
           return typeof requestedTimes(atim, mtim, flags) === "number" ? EINVAL : SUCCESS
         },
       ),
+      // Linux's order (docs/host-abi.md): a negative offset is EINVAL before the descriptor's
+      // kind decides. Past the largest file offset a read finds the end and a write is EFBIG.
       fd_pread: this.descriptorCall(
         RIGHT_FD_READ | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nreadPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-            if (offset < 0n) return EINVAL
             return wasiWriteResult(
               this.state,
               readVirtualFileBytes(
@@ -1193,7 +1194,7 @@ export class Wasi {
             )
           }
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return wasiWriteResult(this.state, 0, nreadPtr)
           return this.runInterruptibleIo(
             () => this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
             nreadPtr,
@@ -1203,10 +1204,11 @@ export class Wasi {
       fd_pwrite: this.descriptorCall(
         RIGHT_FD_WRITE | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nwrittenPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return EFBIG
           return this.runInterruptibleIo(
             () => this.writeOut(resource, iovs, count, Number(offset)),
             nwrittenPtr,

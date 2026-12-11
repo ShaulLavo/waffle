@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { EAGAIN, EINVAL, ENOTSUP, ENXIO, SUCCESS } from "../core/control/errno.js"
+import { EAGAIN, EINVAL, ENXIO, SUCCESS } from "../core/control/errno.js"
+import { ResourceKind } from "../proc/owner/resource-kind.js"
 import {
   RIGHT_FD_FDSTAT_SET_FLAGS,
   RIGHT_FD_READ,
@@ -355,7 +356,7 @@ test(
 )
 
 test(
-  "exact spawn and exec refuse a FIFO end with NOTSUP until it closes",
+  "spawn and exec carry a FIFO end as its kernel slot",
   async () => {
     await withRelayLanes(
       async ({ a, b, mkfifo }) => {
@@ -367,11 +368,17 @@ test(
           rights: READ | WRITE,
         })
         expect(both.errno).toBe(SUCCESS)
-        const refused = { errno: ENOTSUP, posted: 0 } satisfies ProcessAttempt
-        expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)).toEqual(refused)
-        expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, both.fd)).toEqual(refused)
-        expect(await b.run(RelayLaneOp.CLOSE, both.fd)).toEqual({ errno: SUCCESS })
-        expect((await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)).errno).toBe(SUCCESS)
+        // Each attempt carries the FIFO end as an endpoint token, beside the root's directory.
+        const spawned = await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)
+        expect(spawned).toMatchObject({ errno: SUCCESS, posted: 0 })
+        expect(spawned.resources).toContain(ResourceKind.ENDPOINT)
+        const execed = await b.run<ProcessAttempt>(RelayLaneOp.EXEC, both.fd)
+        expect(execed).toMatchObject({ errno: SUCCESS, posted: 1 })
+        expect(execed.resources).toContain(ResourceKind.ENDPOINT)
+        // A spawn that names the end as one of the child's fds carries it the same way.
+        const named = await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd, { legacy: true })
+        expect(named).toMatchObject({ errno: SUCCESS, posted: 0 })
+        expect(named.resources).toContain(ResourceKind.ENDPOINT)
       },
       { fifos: true },
     )

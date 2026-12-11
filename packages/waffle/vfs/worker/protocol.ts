@@ -75,6 +75,11 @@ export interface KernelWorkerInitConfig {
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number
   /**
+   * The page's shared-memory budget, which `/proc/meminfo` reports as `MemTotal`. Unset when the
+   * platform declares no budget.
+   */
+  readonly memoryBytes?: number
+  /**
    * Set when the page answers release requests: how long a takeover waits for its answer before
    * counting the silence as a decline. Without it, a takeover releases at once.
    */
