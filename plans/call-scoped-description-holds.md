@@ -1,6 +1,8 @@
 # Call-scoped description holds
 
-Status: Approved, scheduled after the threads launcher (#1390).
+Status: Implemented on the threaded launcher. The implementation decision below records how the kernel borrows and releases descriptions.
+
+## Original problem
 
 A WASI call names a descriptor by number. When another thread of the process replaces or closes
 that number during the call, the call should act on the description the number held when it
@@ -102,8 +104,7 @@ scope.
 
 The first kernel request under a grant scope resolves both operands in one dispatcher turn.
 Each lane borrows the actual slot entries, so a rights reduction still applies at the next
-request and at open commit. The table promotes a borrow to an OFD reference just before
-removing the entry, while the table still owns its reference. Only a displaced borrow needs
+request and at open commit. The table promotes a borrow to an OFD reference on removal, before dropping the slot's reference. Only a displaced borrow needs
 a wake when the guest clears its call word. The kernel also checks that word on the next
 request and drops the lane's references at revocation. Closing the slot still releases POSIX
 locks immediately. Endpoint retirement counts displaced borrows alongside table slots.

@@ -203,10 +203,10 @@ and a refused install withdraws it. Another lane reads, seeks, tells and polls w
 needs it, waiting for the post if the request arrives first, and drops it, and tells the page to
 drop it, once the description is gone. The request names the fs context that installed the
 description. A cell posted under another root is not served for it, whether the request found it
-posted or waited for it. Every request is answered. The kernel asks only while the description is open, so the description's release
-always follows, and an operation the description outlived fails with `EBADF`. The installing lane
-counts its post before it installs, so by the time a request arrives the post is counted on its
-image. While an image of the root still has counted notices in flight, the request waits. Once
+posted or waited for it. A read already waiting for the cell keeps its description even if a
+sibling closes the last slot. The read finishes once the cell arrives, then releases the cursor.
+A new read on a closed slot fails with `EBADF`. The installing lane counts its post before
+installation, so by the time a request arrives the post is counted on its image. While an image of the root still has counted notices in flight, the request waits. Once
 none does, an id still unknown was lost with an image whose stop gave up waiting for it: the page
 answers with nothing, and every operation on that description from another lane fails with `EIO`,
 while the opening lane keeps its own offset. A post that arrives after its description is gone
