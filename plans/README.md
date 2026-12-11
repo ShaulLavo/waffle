@@ -36,6 +36,8 @@ Approved (2026-12-11): [Packed workload in the browser](packed-workload-browser.
 
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 
+Approved, scheduled after the threads launcher: [Call-scoped description holds](call-scoped-description-holds.md), so a call keeps the description its descriptor named when another thread replaces it mid-call.
+
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
 flag, a cheaper lane round trip and broker-registered pipe ids.
 
