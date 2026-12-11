@@ -30,14 +30,28 @@ tree.
   against a directory descriptor it holds, through `/proc/self/fd/<fd>/<name>` with
   `O_NOFOLLOW`. On every other platform a host mount fails with `ENOTSUP`, and the message names
   the platform.
-- **macOS (decision slice).** Try Darwin's `O_NOFOLLOW_ANY` (macOS 11+) first: passed
-  numerically to `fs.open`, it fails on a symlink anywhere in the path, so opens of paths joined
-  from the root are safe against symlink swaps. The namespace calls (`mkdir`, `rename`, `unlink`,
-  `link`, `symlink`) take no such flag; the slice measures and records that residual, or supplies
-  a native `openat`-style helper. Otherwise macOS stays unsupported. A fallback that checks each
-  path component with `lstat` and then uses the joined path is ruled out: a guest running two
-  processes can replace a directory inside the mount with a symlink to outside between one
-  process's check and its use, and escape the mount.
+- **macOS (decided: stays unsupported, read-only mounts included).** Probes on macOS 27.2.1
+  (APFS, Node 26 and Bun 1.4, three runs each) ruled out every Darwin replacement for the Linux
+  mechanism:
+  - `O_NOFOLLOW_ANY` (numeric `0x20000000`) does refuse a symlink anywhere in an open's path.
+    It covers opens only. `lstat`, `readlink`, `opendir` and the namespace calls still follow an
+    intermediate symlink.
+  - `/dev/fd/N` matches the held directory itself, but a child lookup through it fails `ENOENT`
+    and listing it fails `ENOTDIR`, so it cannot stand in for `/proc/self/fd/N/name`.
+  - `fcntl(F_GETPATH)` returns a path that goes stale after a host rename. Node and Bun expose no
+    `openat` or other `*at` calls.
+  - `O_EVTONLY`, the only metadata-only open, has observable effects on FIFOs, so it cannot check
+    an entry's type before the data open.
+  - APFS birth time is settable through `utimes`, so APFS must never count as a
+    stable-birth-time filesystem.
+  - `renameatx_np(RENAME_EXCL)` through `node:ffi` and `bun:ffi` does give an atomic no-replace
+    rename, but that fixes one operation only.
+
+  Reopen only with a descriptor-relative native backend behind `HostCalls`. It must check type
+  and mount before every data open, prove a mount key on real Darwin mounts, and keep blocking
+  calls off the kernel thread. A fallback that checks each path component with `lstat` and then
+  uses the joined path stays ruled out: a guest running two processes can swap a directory for an
+  outside symlink between one process's check and its use.
 - **Owed by the host-directory driver.** The driver interface it needs (description hooks and
   `ContentRoot.reusable`) is in place; these land with the driver itself:
   - **Mid-read `ESTALE`.** A revision read can fail with `ESTALE` once the host changes the file.
