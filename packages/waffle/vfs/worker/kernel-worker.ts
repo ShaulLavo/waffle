@@ -173,8 +173,6 @@ function bytePathText(path: BytePath): string {
 
 /** Strategies a kernel host resolves once, at construction. */
 export interface KernelWorkerHostOptions {
-  /** Node supplies os.availableParallelism() in its filesystem entry. */
-  readonly cpus?: number
   /**
    * Joins admitted host requests and guest-lane requests before a drain answers, a takeover
    * commits or disposal closes the disks. It receives the host's own join and settles with it;
@@ -289,7 +287,6 @@ export class VfsKernelWorkerHost {
     this.processTable = new FsContextTable(this.engine, {
       // `/proc` reads the same clock: start times, `uptime` and `btime` share one boot.
       clock: workerClock,
-      cpus: options.cpus,
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
@@ -1617,13 +1614,10 @@ export class VfsKernelWorkerHost {
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
-export function installVfsKernelWorker(
-  scope: WorkerMessageScope,
-  options?: KernelWorkerHostOptions,
-): VfsKernelWorkerHost {
+export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWorkerHost {
   const host = new VfsKernelWorkerHost((event, transfer) => {
     scope.postMessage(event, transfer ?? [])
-  }, options)
+  })
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? [])
   }

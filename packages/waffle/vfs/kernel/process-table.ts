@@ -113,8 +113,6 @@ export interface FsContextTableOptions {
   readonly fifoPipes?: () => FifoPipes | undefined
   /** What stamps a new process's start time. Absent: the kernel Worker's own clock. */
   readonly clock?: KernelClock
-  /** CPU count from a host without a browser Worker navigator. */
-  readonly cpus?: number
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -300,7 +298,7 @@ export class FsContextTable {
     this.onContextRetired = options?.onContextRetired
     this.clock = options?.clock ?? workerClock
     this.systemInfo = {
-      cpus: options?.cpus ?? navigator.hardwareConcurrency,
+      cpus: navigator.hardwareConcurrency,
       release: KERNEL_RELEASE,
     }
   }

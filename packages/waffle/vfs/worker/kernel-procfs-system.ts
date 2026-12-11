@@ -13,8 +13,8 @@ const WASM32_MAX_PAGES = 65_536
 const WASM32_ADDRESS_SPACE_BYTES = WASM32_MAX_PAGES * PAGE_BYTES
 
 /**
- * What the kernel Worker's `/proc` reports machine-wide: `clock` and the facts fixed at start,
- * `memoryBytes` among them. The release and CPU count agree with what Waffle's libc reports.
+ * Every procfs mount reads the kernel's clock and startup values. The libc profile queries
+ * the same CPU count and release through `SYSTEM_INFO`.
  */
 export function kernelProcfsSystem(
   clock: KernelClock,

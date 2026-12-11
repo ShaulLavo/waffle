@@ -107,6 +107,12 @@ Fix: the page posts that total to the kernel whenever a charge changes, on the r
 already uses for the kernel, and `meminfo` reports `MemFree` as the budget minus the charged total.
 A page that declares no budget keeps reporting 4 GiB.
 
+## Threaded programs lack the system information imports
+
+Stock Preview 1 links keep one CPU and release `0.0.0`. The supervised thread route still needs
+`runtime_fs.nprocessors` and `runtime_fs.uname_release` so threaded programs can size pools from
+the kernel's CPU count and report the same release as procfs.
+
 ## `cpuinfo` lists only processor numbers
 
 Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU. The browser
