@@ -183,7 +183,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
       network.dispose()
       await networkOwner.dispose()
       descriptors.dispose()
-      lanes.forEach((lane) => lane.dispose())
+      for (const lane of lanes) lane.dispose()
       reservations.dispose()
     })
     try {
@@ -230,7 +230,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
       network.dispose()
       await networkOwner.dispose()
       descriptors.dispose()
-      lanes.forEach((lane) => lane.dispose())
+      for (const lane of lanes) lane.dispose()
       reservations.dispose()
       restoreWorker()
       disarm()

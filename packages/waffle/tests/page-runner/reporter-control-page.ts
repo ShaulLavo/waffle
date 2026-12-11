@@ -3,12 +3,13 @@ import { storageTests, opfsStorageTests } from "../../testing/storage-browser.js
 import { validateWorkerLabel } from "../../testing/page-runner/protocol.js"
 import { storageCase, type WorkerRequest } from "../../testing/page-runner/storage-worker.js"
 import type { Configuration } from "../../testing/page-runner/page-main.js"
+import { bodyText } from "./request-body.js"
 declare const PAGE_RUNNER_CONTROL: string
 const mode = PAGE_RUNNER_CONTROL
 const config = window.__suiteConfiguration as Configuration<WorkerRequest>
 const post = async (input: string, init: RequestInit) => {
   const response = await fetch(input, init)
-  if (mode === "final-ack-loss" && String(init.body).includes('"kind":"run-complete"'))
+  if (mode === "final-ack-loss" && bodyText(init).includes('"kind":"run-complete"'))
     throw new Error("Injected final acknowledgement loss")
   return response
 }

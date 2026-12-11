@@ -12,6 +12,7 @@ import {
   applySymlinkTarget,
   assertDirectoryCreatable,
   buildSharedOfdState,
+  admitDriverDescription,
   computeEntryVersionForDir,
   createIntermediateDirectory,
   createSpecialInodeInParent,
@@ -30,6 +31,7 @@ import {
   traverseMountedChildren,
   validateOpenTarget,
   walkVirtualDirectory,
+  type DescriptionAdmission,
   type DriverAttachment,
   type ExistingTarget,
   type MountNode,
@@ -1538,28 +1540,33 @@ export class VfsEngine {
     // Pin mount and inode refs BEFORE awaiting async getattr or serialized O_TRUNC.
     this.retainMountRef(target.mount.id)
     let inodeRetained = false
+    let admission: DescriptionAdmission | undefined
     try {
       retainWalkedInode(target.mount.driver, target.inode.ino)
       inodeRetained = true
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino))
       }
+      admission = admitDriverDescription(
+        target.mount.driver,
+        policy.caller,
+        target.inode.ino,
+        options,
+      )
+      if (admission) await admission.admitted
     } catch (err) {
       if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino)
       await this.releaseMountRef(target.mount.id)
       throw err
     }
 
-    const shared = buildSharedOfdState({
-      id: this.nextOfdId++,
-      mountId: target.mount.id,
-      fsId: target.mount.driverRef.fsId,
-      driver: target.mount.driver,
-      flags: target.mount.flags,
-      inode: target.inode.ino,
-      kind: target.inode.kind,
+    const shared = buildSharedOfdState(
+      this.nextOfdId++,
+      target.mount,
+      target.inode,
       options,
-    })
+      admission?.access,
+    )
     const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller)
     const needsTruncate = Boolean(
       options.truncate && target.inode.kind === NodeKinds.FILE && !createdNow,
@@ -1608,19 +1615,10 @@ export class VfsEngine {
       getMount: (mountId) => this.mounts.get(mountId) ?? this.detachedMounts.get(mountId),
       retainMountRef: (mountId) => this.retainMountRef(mountId),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
-      createOfd: (mount, inode, options, caller) =>
+      createOfd: (mount, inode, options, caller, description) =>
         createOpenFileHandle(
           this.ofdHost(),
-          buildSharedOfdState({
-            id: this.nextOfdId++,
-            mountId: mount.id,
-            fsId: mount.driverRef.fsId,
-            driver: mount.driver,
-            flags: mount.flags,
-            inode: inode.ino,
-            kind: inode.kind,
-            options,
-          }),
+          buildSharedOfdState(this.nextOfdId++, mount, inode, options, description),
           caller,
         ),
       emitMutation: (ev) => this.emitMutationAndInvalidate(ev),

@@ -161,7 +161,7 @@ export function relayAdapter(inputs: NetworkInputs, target: NetworkTarget): Suit
           results.map((result) => result.mode),
           webtransport ? ["selected", "websocket", "bad-certificate"] : ["websocket"],
         )
-        results.forEach(verifyRelayMode)
+        for (const result of results) verifyRelayMode(result)
         fixture.verify(results.map((result) => result.carrier))
         console.log(
           JSON.stringify({

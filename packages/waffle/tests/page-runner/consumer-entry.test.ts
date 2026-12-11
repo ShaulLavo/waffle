@@ -170,7 +170,8 @@ test("sequential exact-name reuse keeps one ledger entry", () => {
     kind: "allocation",
     entry: { kind: "indexeddb", name: "waffle-diskfs-consumer-r" },
   }))
-  bodies.concat(allocations).forEach((body, seq) => c.receive({ run: "r", doc: "d", seq, ...body }))
+  for (const [seq, body] of bodies.concat(allocations).entries())
+    c.receive({ run: "r", doc: "d", seq, ...body })
   expect(c.ledger).toEqual([{ kind: "indexeddb", name: "waffle-diskfs-consumer-r" }])
 })
 for (const startedAt of [NaN, Infinity, -Infinity, performance.now() + 1e9]) {

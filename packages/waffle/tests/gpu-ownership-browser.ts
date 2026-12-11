@@ -2,6 +2,7 @@ import type { Page } from "playwright"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { invoke, pixels, assertTrianglePixels, assertRetired } from "./gpu-browser-shared.js"
 import { qualificationRecord as record } from "./fixtures/gpu/qualification-contract.js"
+import { describeValue } from "./support/describe-value.js"
 
 type Mode = "append" | "completions"
 type PhaseName = "live" | "armed" | "blocked" | "retired" | "released"
@@ -385,7 +386,7 @@ export async function checkpoint(page: Page, marker: string, slot = 0) {
 }
 export async function current(page: Page) {
   const value = record(await invoke(page, "serviceCommand", ["ownership-snapshot"]))
-  if (value.observerError) throw new Error(String(value.observerError))
+  if (value.observerError) throw new Error(describeValue(value.observerError))
   return value
 }
 export async function until(page: Page, ready: (value: Record<string, unknown>) => boolean) {
@@ -482,7 +483,7 @@ async function ownershipCase(page: Page, mode: Mode) {
         { token, surface: victimSurface, mode },
       ]),
     )
-    if (armed.observerError) throw new Error(String(armed.observerError))
+    if (armed.observerError) throw new Error(describeValue(armed.observerError))
     await capture("armed")
     await invoke(page, "launchTriangle", [
       mode === "append" ? ["--fairness-heavy"] : [],

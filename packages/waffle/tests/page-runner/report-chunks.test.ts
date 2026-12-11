@@ -11,6 +11,7 @@ import type { ReportStream } from "../../testing/page-runner/report-stream.js"
 import { resultByteLimit, type Body } from "../../testing/page-runner/protocol.js"
 import { Collector } from "../../testing/page-runner/collector.js"
 import { dispatchReports } from "../../testing/page-runner/collector-fetch.js"
+import { bodyText } from "./request-body.js"
 
 function stream(): ReportStream {
   return { messages: [], cutoff: null }
@@ -141,7 +142,7 @@ test("reporter byte capacity preserves its prefix, snapshots no later event, and
   const reporter = new OrderedReporter<object>("run", async (_url, init) => {
     posts++
     await gate.promise
-    const body = JSON.parse(String(init.body))
+    const body = JSON.parse(bodyText(init))
     const offset = body.offset + body.data.length
     return Response.json({
       ackedThrough: offset === body.length ? body.seq : body.seq - 1,
@@ -187,7 +188,7 @@ test("chunks share the original event retry deadline rather than renewing it", a
     "run",
     async (_url, init) => {
       posts++
-      const body = JSON.parse(String(init.body))
+      const body = JSON.parse(bodyText(init))
       elapsed = 2
       return Response.json({ ackedThrough: -1, offset: body.offset + body.data.length })
     },

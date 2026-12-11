@@ -44,7 +44,9 @@ async function openSharedFilePair(path: string, content: string, append = false)
   const root = parentFs.preopen("/")
   const resolved = parentFs.resolve(root, path.slice(1), true)
   if (typeof resolved === "number" || resolved.node === undefined) {
-    throw new Error(`resolve failed: ${String(resolved)}`)
+    throw new Error(
+      `resolve failed: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+    )
   }
   const parentHandle = resolved.node
   parentFs.retain(parentHandle, { access: "readwrite", append })

@@ -649,7 +649,8 @@ export function installOpfsIoWorker(scope: {
       | { readonly type?: string; readonly port?: MessagePort }
       | null
     if (msg?.type === WorkerLifetimeType.HOLD && "arm" in msg) {
-      reportWorkerLifetime(msg, (reply) => scope.postMessage?.(reply))
+      // The reply is plain strings posted to this worker's own scope, which cannot throw.
+      void reportWorkerLifetime(msg, (reply) => scope.postMessage?.(reply))
       return
     }
     if (msg?.type === "attach-port" && "port" in msg && msg.port) {

@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { DirectoryEntry, EntryVersion, NodeKind, PathStat } from "../types.js"
 import { NodeKinds } from "../../core/node-kinds.js"
-import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js"
+import type { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js"
 
 export interface GuestWatchEvent {
   readonly type: "change" | "rename"

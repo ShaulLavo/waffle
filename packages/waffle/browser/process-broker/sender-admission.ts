@@ -8,7 +8,7 @@ import {
 import { isCollectedProcess } from "../../proc/directory.js"
 import { readOutcome } from "../../proc/outcome.js"
 import {
-  CommandPrograms,
+  type CommandPrograms,
   ProcessExitKind,
   ProcessError,
   ProcessErrno,

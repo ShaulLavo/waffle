@@ -4,7 +4,7 @@ import hookPositions from "./fixtures/network-hook-positions.json"
 
 type Node = Record<string, unknown>
 function object(value: unknown): value is Node {
-  return !!value && typeof value === "object" && !Array.isArray(value)
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 function canonical(value: unknown): string {
   return JSON.stringify(clean(value))
@@ -246,7 +246,7 @@ const hookKinds = new Map([
 ])
 function hookLocations(value: unknown, path: string, found: string[] = []): string[] {
   if (Array.isArray(value)) {
-    value.forEach((child, index) => hookLocations(child, `${path}[${index}]`, found))
+    for (const [index, child] of value.entries()) hookLocations(child, `${path}[${index}]`, found)
     return found
   }
   if (!object(value)) return found

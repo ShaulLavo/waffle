@@ -64,7 +64,7 @@ export function atomicHost(fs: FileSystem, preopens: Record<string, string> = { 
   wasi.start({ exports: { memory, _start() {} } } as unknown as WebAssembly.Instance)
   const calls = wasi.imports(module).wasi_snapshot_preview1 as Record<
     string,
-    (...args: any[]) => number
+    (...args: (number | bigint)[]) => number
   >
   function view() {
     return new DataView(memory.buffer)
