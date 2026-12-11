@@ -5,7 +5,7 @@
 // - `unaccepted-dial`: an earlier zero-byte close for the same echo host (no open) logged right
 //   away, while the real 6-byte echo exchange's open and close are both delayed.
 // - `post-dial-denied`: target accepts a 0-byte connection that the relay denies after dialing,
-//   logging `denied` and never logging `close`.
+//   logging `denied` (delayed) and never logging `close`.
 import { readFileSync } from "node:fs"
 import { connect } from "node:net"
 
@@ -48,7 +48,10 @@ line({
   diagnostics: { host: "127.0.0.1", port: diagnostics.port },
 })
 if (mode === "post-dial-denied") {
-  line({ event: "denied", carrier: "websocket", code: "header_timeout", destination })
+  setTimeout(
+    () => line({ event: "denied", carrier: "websocket", reason: "header_timeout", destination }),
+    LINE_DELAY_MS,
+  )
 } else {
   if (mode === "unaccepted-dial") {
     line({
