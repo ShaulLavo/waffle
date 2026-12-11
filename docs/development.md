@@ -87,7 +87,7 @@ bun packages/waffle/testing/storage-browser-runner.ts chromium
 bun run test:browser
 ```
 
-Set `STORAGE_SCRATCH_ROOT` to a scratch directory before you run a storage suite. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
+Browser runners keep their profiles under `STORAGE_SCRATCH_ROOT`. Each runner makes its browser temporary directory, `<root>/w-XXXXXX`, under that root, and the browser needs that path within 48 bytes, so the root's real path can have at most 39 bytes. The reporter controls make `<root>/wt-XXXXXX`, which leaves 38 bytes. When `STORAGE_SCRATCH_ROOT` is unset, runners use the system temporary directory if it fits, else `/tmp`, as on macOS, whose per-user temporary directory is too long. A `STORAGE_SCRATCH_ROOT` that is too long fails with its budget. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
 
 [Run storage tests on iOS Safari](storage-browser-runner.md) covers the native command and local reporter failure controls. [Run process recycling tests on iOS Safari](process-recycling-browser-runner.md) covers the complete process command and its failure controls.
 
@@ -219,7 +219,7 @@ Reporter controls prepare their shared framework bootstrap once, then run Chromi
 ### Qualify notification fairness under load
 
 ```sh
-STORAGE_SCRATCH_ROOT=/work/tmp bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium firefox webkit
+STORAGE_SCRATCH_ROOT=/absolute/scratch/root bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium firefox webkit
 ```
 
 This bounded command runs the shipped relay with real filesystem writes, process-pipe

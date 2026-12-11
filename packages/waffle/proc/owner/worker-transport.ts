@@ -5,18 +5,14 @@ import type {
   Stream,
 } from "../../core/descriptors.js"
 import { requireBootstrapClaim } from "../../core/control/bootstrap-claim.ts"
-import {
-  Int32ArrayConstructor,
-  isInstance,
-  isSharedArrayBuffer,
-  Uint32ArrayConstructor,
-} from "../intrinsics.ts"
+import { Int32ArrayConstructor, isInstance, isSharedArrayBuffer } from "../intrinsics.ts"
 import { createInitialWorkerProcessTransport } from "../client-fork.js"
 import {
   confirmDirectoryProcess,
   directorySlots,
   directoryState,
   wakeDirectory,
+  directoryDomainId,
 } from "../directory.js"
 import {
   OwnerAttachmentPort,
@@ -156,8 +152,7 @@ export const workerProcessState = directoryState
 export function workerProcessDirectoryId(transport: {
   readonly directory: SharedArrayBuffer
 }): string {
-  const header = new Uint32ArrayConstructor(transport.directory, 0, 8)
-  return `${header[2]}:${header[3]}`
+  return directoryDomainId(transport.directory)
 }
 
 export const createWorkerProcessTransport = createInitialWorkerProcessTransport
