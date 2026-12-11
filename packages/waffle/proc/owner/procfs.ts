@@ -2,7 +2,12 @@ import { MAX_USER_TICKS } from "../../core/control/clock-ticks.js"
 import { parkLaneUserTicks } from "../../core/control/park-lane.js"
 import { controlLoad, controlStore } from "../control.js"
 import { directoryRow, SLOT_USER_TICKS } from "../directory/admission.js"
-import { directoryState, isCollectedProcess, peekDirectoryProcess, type DirectoryHandle } from "../directory.js"
+import {
+  directoryState,
+  isCollectedProcess,
+  peekDirectoryProcess,
+  type DirectoryHandle,
+} from "../directory.js"
 
 /**
  * One absolute sample per image. Threads have distinct park lanes and charge the leader.
@@ -20,9 +25,10 @@ export function imageUsage(handle: DirectoryHandle, lane: SharedArrayBuffer): ()
     seen = ticks
     try {
       const state = directoryState(handle)
-      const process = state.processKind === "thread"
-        ? peekDirectoryProcess(handle.directory, state.processIdentity.pid)
-        : state
+      const process =
+        state.processKind === "thread"
+          ? peekDirectoryProcess(handle.directory, state.processIdentity.pid)
+          : state
       // Publish the machine total first. It can never trail the task that contributed to it.
       Atomics.add(raw, SLOT_USER_TICKS, BigInt(delta))
       if (!process) return

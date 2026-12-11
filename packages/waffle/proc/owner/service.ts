@@ -7,11 +7,7 @@ import {
 import type { CallerContext } from "../../vfs/types.js"
 import { bindRootContext, imageUsage, publishControllingTty } from "./procfs.js"
 import { controlLoad, controlStore } from "../control.js"
-import {
-  directoryState,
-  isCollectedProcess,
-  wakeDirectory,
-} from "../directory.js"
+import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
 import {
