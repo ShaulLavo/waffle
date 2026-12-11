@@ -257,9 +257,14 @@ test("owner disposal removes live listeners and pending sockets without touching
   }
 })
 
-test.each([false, true])(
-  "preview retirement delivers one error (accepted: %s)",
-  async (accepted) => {
+const closedWithoutResponse = "error:the server closed the connection without a response"
+test.each([
+  [false, false, closedWithoutResponse],
+  [true, false, "error:the server reset the connection"],
+  [true, true, closedWithoutResponse],
+] as const)(
+  "preview retirement delivers one error (accepted: %s, read: %s)",
+  async (accepted, read, expected) => {
     const f = await fixture()
     try {
       const server = f.add()
@@ -279,13 +284,21 @@ test.each([false, true])(
           },
         ),
       ).toBe(true)
-      if (accepted)
-        await until(
+      // Retiring immediately cancels the queued request before the first write. After accept,
+      // wait for the request bytes so that disposal observes either unread data or a full read.
+      if (accepted) {
+        const conn = await until(
           () => server.host.accept(listener),
           (id) => id > 0,
         )
+        await until(
+          () => server.host.socketState(conn).nbytes,
+          (size) => size > 0,
+        )
+        if (read) expect(text(server.host.read(conn, REQUEST_CAP))).toStartWith("GET / ")
+      }
       server.helper.dispose()
-      expect(events).toEqual(["error:the server closed the connection without a response"])
+      expect(events).toEqual([expected])
       expect(server.host.listen("localhost", 32129)).toBe(ERROR)
     } finally {
       f.close()
@@ -296,7 +309,7 @@ test.each([false, true])(
 test.each([
   ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", ["head:200", "data:ok", "end"]],
   ["INVALID\r\n\r\n", ['error:malformed status line: "INVALID"']],
-  ["", ["error:the server closed the connection without a response"]],
+  ["", [closedWithoutResponse]],
 ])("preview response has one terminal callback for %j", async (response, expected) => {
   const f = await fixture()
   try {
