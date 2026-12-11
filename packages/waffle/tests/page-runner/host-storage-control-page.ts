@@ -177,7 +177,7 @@ startPage<Request>({
       return {
         constructors: state.constructors,
         opens: state.opens,
-        runtimePresent: !!runtime,
+        runtimePresent: Boolean(runtime),
         lateOperation,
       }
     },

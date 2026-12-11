@@ -1377,7 +1377,7 @@ export class ProcessABI {
     subscriptions: readonly PollSubscription[],
   ): PollWakeRegistration {
     const wake = this.options.wake
-    let covered = !!wake && sameWord(this.options.service.wake, wake)
+    let covered = wake !== undefined && sameWord(this.options.service.wake, wake)
     for (let index = 0; index < subscriptions.length; index++) {
       if (!sharedPollSource(ctx, subscriptions[index]!, wake)) covered = false
     }
