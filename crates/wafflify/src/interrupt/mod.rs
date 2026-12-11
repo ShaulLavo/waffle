@@ -20,6 +20,7 @@ pub mod signatures;
 mod types;
 
 use crate::MAX_INPUT_BYTES;
+use crate::functions::FunctionMap;
 use crate::hints::FunctionHints;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -27,7 +28,7 @@ use wasmparser::{BinaryReaderError, Validator, WasmFeatures};
 
 /// The TypeScript rewriter revision this pass is equivalent to. A behavior change on either side
 /// is a new revision on both.
-pub const REWRITER_REVISION: u32 = 33;
+pub const REWRITER_REVISION: u32 = 34;
 
 /// The production countdown interval.
 pub const INTERVAL: u32 = 4096;
@@ -182,6 +183,8 @@ pub struct InterruptStats {
 pub struct Instrumented {
     pub bytes: Vec<u8>,
     pub stats: InterruptStats,
+    /// The input's defined functions, moved past the added imports.
+    pub functions: FunctionMap,
 }
 
 /// Instruments one module. `hints` are branch hints on the input's defined functions, by input
@@ -205,7 +208,7 @@ pub fn instrument(
             "original module is not valid WebAssembly: {reason}"
         ))
     })?;
-    let (output, mut stats) = sections::rewrite(bytes, options, hints)?;
+    let (output, mut stats, functions) = sections::rewrite(bytes, options, hints)?;
     validate(&output).map_err(|reason| {
         InterruptError::new(alloc::format!(
             "rewritten module failed validation: {reason}"
@@ -216,6 +219,7 @@ pub fn instrument(
     Ok(Instrumented {
         bytes: output,
         stats,
+        functions,
     })
 }
 

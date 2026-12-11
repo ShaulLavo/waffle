@@ -140,8 +140,10 @@ root control; importing them must not pull in the service barrel. The bundle gat
 boundary and the approximately 1 KiB compressed first-spawn stub. Bun's existing pipe/slot transport
 is measured separately and remains available alongside the lazy generic process adapters.
 Source-backed program registrations compile through Waffle's interrupt rewriter, which inserts
-checkpoints for CPU-bound WebAssembly, including standard SIMD guests. Precompiled modules require `cooperative: true` from their
-adapter instead. Handled signals dispatch during cooperative event-loop turns; unhandled default
+checkpoints for CPU-bound WebAssembly, including standard SIMD guests. Source bytes the page
+registers with a prepared receipt were instrumented at build time and skip the rewriter; the
+receipt pins the bytes, and that they carry the checkpoints is the page's claim. Precompiled
+modules require `cooperative: true` from their adapter instead. Handled signals dispatch during cooperative event-loop turns; unhandled default
 actions select their outcomes immediately. See [the host ABI](host-abi.md) for executable-entry
 and interrupt contracts.
 

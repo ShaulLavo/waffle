@@ -253,6 +253,9 @@ export const WasiThreads = {
   Start: "wasi_thread_start",
 } as const;
 
+/** The checkpoint's host call, which the interrupt rewriter adds to `WasmImportModule.RuntimeProc`. */
+export const WASM_FATAL_IMPORT = "__waffle_fatal";
+
 /** Supervised wait imports the interrupt rewriter adds to `WasmImportModule.RuntimeProc`. */
 export const WasmWaitImport = {
   Wait32: "__waffle_wait32",

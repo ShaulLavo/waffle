@@ -1,6 +1,6 @@
 import { sha256Hex } from "./admitted-store.js";
-import { InterruptProfile } from "../core/interrupt-profile.js";
 import { admittedModuleDiagnostics, type AdmittedModuleDiagnostics } from "./diagnostics.js";
+import { sourceFunction, type FunctionRun } from "./functions.js";
 
 const DEFAULT_MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 5_000;
@@ -53,7 +53,7 @@ export interface LoadSymbolSidecarOptions {
 export interface SymbolTable {
   readonly diagnostics: AdmittedModuleDiagnostics;
   readonly sidecar: WasmSymbolSidecar;
-  /** Reverse the interrupt-rewriter import shift and return the original function name, or undefined. */
+  /** The source name of an admitted function, through the diagnostics' function map, or undefined. */
   lookup(admittedFunctionIndex: number): string | undefined;
 }
 
@@ -243,28 +243,42 @@ export async function parseSymbolSidecar(
   }
 }
 
-/** Bind a validated sidecar to recorded admission diagnostics, verifying source hash and layout. */
+/** Whether the map's sources are exactly the sidecar's definitions: none outside them, and the
+ * first and last among them. */
+function coversDefinitions(functions: readonly FunctionRun[], sidecar: WasmSymbolSidecar): boolean {
+  const first = sidecar.importedFunctions;
+  const end = first + sidecar.names.length;
+  if (functions.length === 0) return sidecar.names.length === 0;
+  let low = end;
+  let high = first;
+  for (const [, source, count] of functions) {
+    if (source < first || source + count > end) return false;
+    low = Math.min(low, source);
+    high = Math.max(high, source + count);
+  }
+  return low === first && high === end;
+}
+
+/** Bind a validated sidecar to recorded admission diagnostics, verifying the source hash and that
+ * the function map names the sidecar's definitions. */
 export function bindSymbolSidecar(
   diagnostics: AdmittedModuleDiagnostics,
   sidecar: WasmSymbolSidecar,
 ): SymbolTable | undefined {
-  const expectedAdded = diagnostics.profile === InterruptProfile.Supervised ? 3 : 1;
-  if (diagnostics.addedImports !== expectedAdded) return undefined;
   if (!SAFE_NONCE.test(diagnostics.nonce)) return undefined;
   if (sidecar.source.sha256 !== diagnostics.sourceSha256) return undefined;
-  if (sidecar.importedFunctions !== diagnostics.originalImports) return undefined;
-  if (sidecar.names.length !== diagnostics.originalDefinitions) return undefined;
-  const firstDefinition = diagnostics.originalImports + diagnostics.addedImports;
-  const definitions = diagnostics.originalDefinitions;
+  if (!coversDefinitions(diagnostics.functions, sidecar)) return undefined;
+  const firstDefinition = sidecar.importedFunctions;
   const names = sidecar.names;
+  const functions = diagnostics.functions;
   return Object.freeze({
     diagnostics,
     sidecar,
     lookup(admittedFunctionIndex: number): string | undefined {
       if (!Number.isSafeInteger(admittedFunctionIndex)) return undefined;
-      const defIndex = admittedFunctionIndex - firstDefinition;
-      if (defIndex < 0 || defIndex >= definitions) return undefined;
-      const symbol = names[defIndex];
+      const source = sourceFunction(functions, admittedFunctionIndex);
+      if (source === undefined) return undefined;
+      const symbol = names[source - firstDefinition];
       return typeof symbol === "string" && symbol.length > 0 ? symbol : undefined;
     },
   });

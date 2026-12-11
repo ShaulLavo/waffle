@@ -539,7 +539,7 @@ fn same_refusal(
     actual.starts_with(VALIDATOR_REFUSAL) || expected == actual
 }
 
-/// Whether the rewriter refuses `module` for a reason that starts with `reason`.
+/// Whether the rewriter refuses `module` for exactly `reason`.
 fn refused_by_rewriter(
     rewriter: &mut Rewriter,
     module: &[u8],
@@ -547,7 +547,7 @@ fn refused_by_rewriter(
     reason: &str,
 ) -> bool {
     let expected = rewriter.rewrite(module, options).unwrap_err();
-    expected.starts_with(&format!("Cannot instrument WebAssembly: {reason}"))
+    expected == format!("Cannot instrument WebAssembly: {reason}")
 }
 
 #[test]

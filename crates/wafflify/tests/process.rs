@@ -11,7 +11,7 @@ mod sweep;
 
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
-use wafflify::{ProcessError, ProcessOptions, TransformError, process};
+use wafflify::{ProcessError, ProcessOptions, TransformError, TransformOptions, process};
 use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
@@ -34,6 +34,7 @@ impl Pass for Process {
             Ok(processed) => {
                 let fork = processed
                     .fork
+                    .as_ref()
                     .ok_or("a fork module skipped the transform")?;
                 if processed.interrupt.branch_hints != fork.branch_hints {
                     return Err(format!(
@@ -43,6 +44,7 @@ impl Pass for Process {
                 }
                 let transformed = wafflify::transform(wasm, &options.transform)
                     .map_err(|error| error.to_string())?;
+                check_sources(wasm, &options.transform, &processed)?;
                 Ok(Applied::Output(with_names(
                     processed.bytes,
                     &transformed.bytes,
@@ -73,6 +75,137 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
     );
     assert!(tally.mismatches.is_empty(), "{:?}", tally.mismatches);
     assert!(tally.forked > 0, "no case forked: {tally:?}");
+}
+
+/// The index map names each source definition once, each rewind copy, each resume body and each
+/// outlined function, and every function it names carries its source's name in the transform's
+/// name section, with the suffix of what it is. The source is renamed first, every definition
+/// after its index, so no name is missing; names don't change the transform's code. The interrupt
+/// pass adds one import, so the transform's definitions sit one lower.
+fn check_sources(
+    source: &[u8],
+    options: &TransformOptions,
+    processed: &wafflify::Processed,
+) -> Result<(), String> {
+    let definitions = defined_functions(source);
+    let named = renamed(source, definitions.clone());
+    let transformed = wafflify::transform(&named, options).map_err(|error| error.to_string())?;
+    let source_names = function_names(&named);
+    let transformed_names = function_names(&transformed.bytes);
+    let fork = processed.fork.as_ref().ok_or("no transform")?;
+    let mut seen = std::collections::BTreeMap::<u32, u32>::new();
+    for run in processed.functions.runs() {
+        for offset in 0..run.count {
+            let (output, from) = (run.output + offset, run.source + offset);
+            *seen.entry(from).or_default() += 1;
+            let name = source_names.get(&from);
+            let named = transformed_names.get(&(output - 1));
+            if !named_after(named, name) {
+                return Err(format!(
+                    "output function {output} maps to {from} ({name:?}) but is named {named:?}"
+                ));
+            }
+        }
+    }
+    let mapped: u32 = seen.values().sum();
+    let generated = fork.copy_count
+        + fork.split_copies
+        + fork.outlined_functions
+        + fork.normal_outlined_functions;
+    if seen.keys().copied().ne(definitions.clone())
+        || mapped != definitions.len() as u32 + generated
+    {
+        return Err(format!(
+            "the map covers {mapped} functions from {} sources, for {} definitions and \
+             {generated} copies, resume bodies and outlined functions",
+            seen.len(),
+            definitions.len(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an output function's name is its source's: the same, or with a rewind copy's, a resume
+/// body's or an outlined function's suffix, an outlined function's followed by its number.
+fn named_after(named: Option<&String>, source: Option<&String>) -> bool {
+    let (Some(named), Some(source)) = (named, source) else {
+        return named == source;
+    };
+    let Some(suffix) = named.strip_prefix(source.as_str()) else {
+        return false;
+    };
+    let whole = [
+        "",
+        wafflify::runtime::REWIND_COPY_SUFFIX,
+        wafflify::runtime::RESUME_BODY_SUFFIX,
+    ];
+    if whole.contains(&suffix) {
+        return true;
+    }
+    suffix
+        .strip_prefix(wafflify::runtime::OUTLINED_SUFFIX)
+        .is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// `module` without its name section, with one naming each definition `f<index>`.
+fn renamed(module: &[u8], definitions: std::ops::Range<u32>) -> Vec<u8> {
+    let mut out = wasm_encoder::Module::new();
+    for payload in Parser::new(0).parse_all(module) {
+        let payload = payload.unwrap();
+        if let Payload::CustomSection(reader) = &payload
+            && reader.name() == "name"
+        {
+            continue;
+        }
+        if let Some((id, range)) = payload.as_section() {
+            out.section(&wasm_encoder::RawSection {
+                id,
+                data: &module[range.start as usize..range.end as usize],
+            });
+        }
+    }
+    let mut names = wasm_encoder::NameMap::new();
+    for function in definitions {
+        names.append(function, &format!("f{function}"));
+    }
+    let mut section = wasm_encoder::NameSection::new();
+    section.functions(&names);
+    out.section(&section);
+    out.finish()
+}
+
+fn defined_functions(module: &[u8]) -> std::ops::Range<u32> {
+    let imported = function_imports(module).len() as u32;
+    let mut defined = 0;
+    for payload in Parser::new(0).parse_all(module) {
+        if let Payload::FunctionSection(reader) = payload.unwrap() {
+            defined = reader.count();
+        }
+    }
+    imported..imported + defined
+}
+
+fn function_names(module: &[u8]) -> std::collections::BTreeMap<u32, String> {
+    let mut names = std::collections::BTreeMap::new();
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CustomSection(reader) = payload.unwrap() else {
+            continue;
+        };
+        let wasmparser::KnownCustom::Name(section) = reader.as_known() else {
+            continue;
+        };
+        for subsection in section.into_iter().flatten() {
+            let wasmparser::Name::Function(map) = subsection else {
+                continue;
+            };
+            for naming in map.into_iter().flatten() {
+                names.insert(naming.index, String::from(naming.name));
+            }
+        }
+    }
+    names
 }
 
 /// `processed` with the transform's function names, so the oracle can say which function

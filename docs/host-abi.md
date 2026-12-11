@@ -32,7 +32,48 @@ requests a sync. Page operations use the VFS worker host client.
 
 ## Process admission
 
-`BrowserProcessBroker` reserves identities and descriptor bindings synchronously, then activates the lazy supervisor. Worker bootstrap receives a compiled module, argv, environment, filesystem connection and optional process transport. Source bytes must pass interruption admission; a precompiled module is accepted only with explicit cooperative execution.
+`BrowserProcessBroker` reserves identities and descriptor bindings synchronously, then activates the lazy supervisor. Worker bootstrap receives a compiled module, argv, environment, filesystem connection and optional process transport. Source bytes must pass interruption admission: the interrupt rewriter runs on them at load time, unless the page registers them as [prepared](#prepared-programs), already instrumented at build time. A precompiled module is accepted only with explicit cooperative execution.
+
+### Prepared programs
+
+A program can be prepared at build time: `wafflify process --receipt` instruments it, runs the
+fork transform when it imports `wafflify.suspend`, and writes a receipt beside it. The program is
+then registered with its bytes and that receipt, as `prepared` on a `ProgramDefinition` with
+`source` or on a `PackageProgram`. The receipt records:
+
+- `revision`: the tool revision that prepared the bytes;
+- `source` and `output`: size and SHA-256 of the bytes before and after processing;
+- `profile`: `ordinary` or `supervised-thread`;
+- `fork`: `continuation` when the fork transform ran, otherwise `null`;
+- `functions`: `[output, source, count]` runs saying which source function each output function
+  came from. Rewind copies, the resume bodies split from large copies and the functions
+  outlined from large bodies map to the function they come from; imports and generated
+  functions have no entry.
+
+The loader compiles prepared bytes without the interrupt rewrite and without the cross-reload
+store. It still checks and records everything the rewrite path does:
+
+- the bytes' size and SHA-256 against `output`, before the in-page module cache is consulted;
+- the profile, from thread inspection of the bytes, against `profile`;
+- the instrumentation imports the profile needs;
+- the `__wafflify_abi` export against `fork`;
+- the module's memory declaration, its thread declaration and its default-launcher summary;
+- with symbol diagnostics on, the module-name nonce and the source hash and function map.
+
+Any mismatch, a malformed receipt, or a receipt from another tool revision is `ENOEXEC`.
+Prepared bytes can't be prepared again, so a receipt from another revision names the rebuild.
+
+A receipt pins the bytes, the way a subresource integrity hash does, but it does not prove they
+are the tool's output: that is the page's claim. The import check shows the instrumentation
+imports are there, not that the checkpoints are. A prepared module stays interruptible, so the
+threaded launcher accepts it where it refuses a cooperative module, and a program whose
+checkpoints are missing can't be stopped while it runs CPU-bound code. Only the page registers a
+prepared program, through a `ProgramDefinition` or a `PackageProgram`; no guest path can supply
+a receipt.
+
+A symbol sidecar binds to a module whose diagnostics carry its source hash, through the function
+map. That holds for both paths: a module rewritten at load time maps its definitions past the
+imports the rewriter added.
 
 ## WASI clocks
 

@@ -7,6 +7,7 @@
 //! section, so the composition does not depend on how the transform shapes its code (§4.8).
 
 use crate::abi;
+use crate::functions::FunctionMap;
 use crate::interrupt::{self, InterruptError, InterruptOptions, InterruptStats};
 use crate::transform::{self, TransformError, TransformOptions, TransformStats, over_cutoff};
 use alloc::vec::Vec;
@@ -40,14 +41,20 @@ pub struct Processed {
     /// What the fork transform did, when the module imports the intrinsic.
     pub fork: Option<TransformStats>,
     pub interrupt: InterruptStats,
+    /// Where each output function came from: the input's defined functions and their rewind
+    /// copies.
+    pub functions: FunctionMap,
     /// The output's largest function body, in encoded bytes.
     pub largest_body_bytes: usize,
     /// Bodies over the optimizing tier's cutoff
     /// ([`OPTIMIZING_TIER_MAX_BODY_BYTES`](crate::OPTIMIZING_TIER_MAX_BODY_BYTES)) that the
     /// transform's rules allow none to be: the fork transform's breaches, and every body that
-    /// instrumentation pushes over the cutoff. Instrumentation adds no function, so each body
-    /// keeps the verdict it had before it, and a non-fork module's input bodies over the cutoff
-    /// stay allowed.
+    /// instrumentation pushes over the cutoff. Instrumentation keeps the bodies it reads in their
+    /// order and adds its own functions (the wait wrappers and the start wrapper) after them, so
+    /// each body it read keeps the verdict it had: a body already over the cutoff, such as a
+    /// non-fork module's input body, stays allowed. The transform's exemption for functions with
+    /// too many values to outline is not carried: such a body that instrumentation pushes over
+    /// the cutoff counts as a breach.
     pub cutoff_breaches: u32,
 }
 
@@ -61,6 +68,7 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
             instrumented.bytes,
             None,
             instrumented.stats,
+            instrumented.functions,
         ));
     }
     let transformed =
@@ -75,6 +83,7 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
         instrumented.bytes,
         Some(transformed.stats),
         interrupt,
+        instrumented.functions.after(&transformed.functions),
     ))
 }
 
@@ -85,6 +94,7 @@ impl Processed {
         bytes: Vec<u8>,
         fork: Option<TransformStats>,
         interrupt: InterruptStats,
+        functions: FunctionMap,
     ) -> Processed {
         let before = body_sizes(before);
         let after = body_sizes(&bytes);
@@ -100,6 +110,7 @@ impl Processed {
             bytes,
             fork,
             interrupt,
+            functions,
             largest_body_bytes: after.iter().copied().max().unwrap_or(0),
             cutoff_breaches: breaches + pushed_over,
         }
