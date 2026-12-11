@@ -21,11 +21,13 @@ polls fd 1.
 ## A host connection's close with unread bytes resets the peer
 
 A kernel socket that closes with received bytes unread resets its loopback peer, as Linux's
-`tcp_close` does. A `NetHost` connection does not: the bytes it received sit in the host's
-`chunks`, where `LoopbackSocket.close` cannot see them, so the helper's close sends a FIN and the
-peer reads EOF.
+`tcp_close` does. A connection owned through the `NetHelper` ring (the worker host API, used by
+Preview 1 guests) does not. The bytes it received sit in the host's `chunks`, where
+`LoopbackSocket.close` cannot see them, and the helper's `close(id)` calls `socket.close()` with no
+reset, so the peer reads EOF where Linux gives `ECONNRESET`.
 
-Fix: the host's close request carries whether unread bytes remained, and the helper closes with
-`LoopbackSocket.close(true)` for it, so the relay or Node host aborts the connection instead of
-ending it. Add a test that closes a host connection with unread bytes and expects the peer to read
-`ECONNRESET`, polling `IN | OUT | ERR | HUP`.
+Fix: `LoopbackSocket` counts the bytes it delivered to its sink minus the bytes the reader credited
+back. A non-zero count at close means the owner left bytes unread, and the close resets the peer.
+That covers the helper path without a new field in its close request, and the kernel endpoint's
+`recvQueue` check then reduces to the same count. Add a test that closes a host connection with
+unread bytes and expects the peer to read `ECONNRESET` and poll `IN | OUT | ERR | HUP`.

@@ -176,3 +176,48 @@ test("a closing Unix listener resets a client that never sent a byte", async () 
     expect(drainedRead(client)).toBe(0)
   })
 })
+
+test("an accept claimed before its listener closed and then released resets its peer", async () => {
+  await withTable((table) => {
+    const name = "\0loopback-reset-claimed"
+    const unixServer = stream(table, NetDomain.UNIX)
+    expect(table.bindUnixAbstract(unixServer, name)).toBe(0)
+    expect(table.listen(unixServer, 4)).toBe(0)
+    const unixClient = stream(table, NetDomain.UNIX)
+    expect(table.connectUnixAbstract(unixClient, name)).toEqual({ kind: SocketState.Connected })
+
+    const tcpServer = stream(table)
+    expect(table.bindTcp(tcpServer, v4(LOOPBACK, 0))).toBe(0)
+    expect(table.listen(tcpServer, 4)).toBe(0)
+    const port = tcpServer.localAddr?.domain === NetDomain.INET4 ? tcpServer.localAddr.port : 0
+    const tcpClient = stream(table)
+    expect(table.connectTcp(tcpClient, v4(LOOPBACK, port))).toEqual({
+      kind: SocketState.Connected,
+    })
+
+    // An accept claims the connection, the listener's last descriptor closes, and the accept
+    // fails to install its descriptor, as an EMFILE or a cancel does.
+    for (const server of [unixServer, tcpServer]) {
+      expect(server.claimNextAccept(1)).toBeDefined()
+      table.onLastFdClosed(server.id)
+      expect(server.releaseClaimedAccept(1)).toBe(true)
+    }
+    for (const client of [unixClient, tcpClient]) {
+      expect(state(client)).toBe(RESET)
+      expect(drainedRead(client)).toBe(ECONNRESET)
+    }
+  })
+})
+
+test("a reset on a TCP connection already shut both ways is ignored", async () => {
+  await withTable((table) => {
+    const { client, peer } = connectedPair(table)
+    expect(peer.shutdown(NetShutdownHow.WR)).toBe(0)
+    expect(send(client).kind).toBe(SocketCallResult.Sent)
+    expect(client.shutdown(NetShutdownHow.WR)).toBe(0)
+    table.onLastRef(peer.id)
+    expect(state(client)).toBe(POLLIN | POLLOUT | POLLHUP)
+    expect(client.takeSoError()).toBe(0)
+    expect(drainedRead(client)).toBe(0)
+  })
+})

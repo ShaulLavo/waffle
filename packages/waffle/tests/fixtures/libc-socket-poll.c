@@ -244,6 +244,19 @@ static void reset_rows(void) {
   read_line("reset-linger-read", client);
   close(client);
 
+  // A connection already shut both ways is closed, and tcp_reset ignores the peer's reset.
+  peer = connected_pair(&client);
+  if (shutdown(peer, SHUT_WR) != 0) fail("SHUT_WR");
+  wait_readable(client, "the FIN never arrived");
+  if (send(client, "x", 1, 0) != 1) fail("send");
+  wait_readable(peer, "the byte never arrived");
+  if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR");
+  close(peer);
+  poll_line("closed-both-ways", client);
+  so_error_line("closed-both-ways-so-error", client);
+  read_line("closed-both-ways-read", client);
+  close(client);
+
   // A peer that closed cleanly answers the next send with a reset: EPIPE, as the FIN came first.
   peer = connected_pair(&client);
   close(peer);

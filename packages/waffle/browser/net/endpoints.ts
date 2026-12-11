@@ -719,11 +719,13 @@ export class KernelSocketEndpoint {
   /**
    * The peer's reset: Linux's tcp_reset and unix_release_sock shut both directions and leave
    * `ECONNRESET` pending, or `EPIPE` for a TCP socket that had already received the peer's FIN.
+   * A TCP connection already shut both ways is closed, and tcp_reset ignores a reset there.
    */
   private resetByPeer(): void {
+    const tcp = this.domain !== NetDomain.UNIX
+    if (tcp && this.peerEnded && this.shutWr) return
     this.peerReset = true
-    const finned = this.peerEnded && this.domain !== NetDomain.UNIX
-    this.setSoError(finned ? EPIPE : ECONNRESET)
+    this.setSoError(tcp && this.peerEnded ? EPIPE : ECONNRESET)
   }
 
   /** Create an `OutboundSink` wired to this endpoint's shared receive queue and `SO_ERROR`. */
@@ -884,7 +886,7 @@ export class KernelSocketEndpoint {
     const entry = this.pendingAccepts[idx]!
     if (this.fdsClosed || this.state !== SocketState.Listening) {
       this.pendingAccepts.splice(idx, 1)
-      this.table.onLastRef(entry.endpointId)
+      this.abandonAccept(entry.endpointId)
       return true
     }
     entry.claimedBy = undefined

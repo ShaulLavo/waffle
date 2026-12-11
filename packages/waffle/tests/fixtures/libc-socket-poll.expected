@@ -22,6 +22,9 @@ reset-after-fin-so-error EPIPE
 reset-linger IN|OUT|ERR|HUP
 reset-linger-send -1 ECONNRESET
 reset-linger-read 0
+closed-both-ways IN|OUT|HUP
+closed-both-ways-so-error 0
+closed-both-ways-read 0
 closed-peer IN|OUT
 closed-peer-send 1
 closed-peer-reset IN|OUT|ERR|HUP
