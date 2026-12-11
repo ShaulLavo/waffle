@@ -140,8 +140,7 @@ while the underlying behavior persists.
   [builder](../packages/waffle/browser/process-broker/bootstrap-claims.ts) produces every
   runtime-owned capability record in the bootstrap and puts the word on each: the process
   transport, the filesystem connection and the identity nested in the transport, the pipe
-  registry handle, inherited pipe and pty tokens, the startup stderr endpoint, and the
-  serialized outcome. User spawn metadata passes through unchanged. Every decoder of those
+  registry handle, inherited pipe and pty tokens, and the serialized outcome. User spawn metadata passes through unchanged. Every decoder of those
   (process state, the pipe registry, pipe and pty endpoints, inherited bindings, the
   filesystem client and its sections, and the outcome) compare-and-swaps it to claimed before
   it yields any authority, so `bootstrap()` and custom workers claim alike, and the broker swaps it to retired just

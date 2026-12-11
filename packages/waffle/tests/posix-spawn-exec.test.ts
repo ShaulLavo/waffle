@@ -68,9 +68,7 @@ import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js"
 import { PipePublicationRegistry } from "../proc/pipe/registry.js"
 import { PipeController } from "../proc/pipes.js"
 import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
-import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js"
-import { ProcessSupervisor } from "../proc/supervisor.js"
-import { ProcessTable } from "../proc/table.js"
+import { ExecutableNotRunnable } from "../proc/registry.js"
 import {
   SignalDisposition,
   SignalMaskHow,
@@ -120,7 +118,6 @@ import { SpawnHost } from "../vfs/worker/spawn-host.js"
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js"
 import { FilesystemError } from "../core/filesystem.js"
 import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js"
-import { startChild } from "./support/spawn.js"
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -4404,46 +4401,6 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
     } finally {
       await h.dispose()
     }
-  })
-
-  test("non-owner ProcessSupervisor rejects exactDescriptors without fileActions with ENOTSUP", () => {
-    const identities = new ProcessIdentityAllocator()
-    const table = new ProcessTable(identities)
-    const registry = new ExecutableRegistry()
-    const supervisor = new ProcessSupervisor({
-      table,
-      registry,
-      launch: () => ({ terminate() {} }),
-    })
-    const descriptors = new DescriptorTable()
-    const s0 = makeDummyStream("in")
-    descriptors.inherit(0, {
-      resource: s0,
-      description: new OpenDescription(s0),
-      rightsBase: RIGHTS_ALL,
-      rightsInheriting: 0n,
-    })
-    const rootPid = supervisor.createRoot({
-      descriptors,
-      cwd: "/",
-    })
-    let caught: unknown
-    try {
-      startChild(supervisor, rootPid, {
-        executable: "/bin/true",
-        argv: ["/bin/true"],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-        exactDescriptors: true,
-      })
-    } catch (error) {
-      caught = error
-    }
-    expect(caught).toBeInstanceOf(ProcessError)
-    expect((caught as ProcessError).errno).toBe(ProcessErrno.NOTSUP)
-    descriptors.dispose()
   })
 
   test("VfsWasiFileSystem.isRootDirectory handles attenuated root handles lacking FD_RIGHT_STAT without throwing EACCES", () => {

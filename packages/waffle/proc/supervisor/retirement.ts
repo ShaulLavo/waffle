@@ -895,24 +895,10 @@ export class ProcessRetirement {
       if (!record.retirement || record.retirement.kind === "failed") return false
     return true
   }
+  /** Every live owned job is shared: its directory owner closes or disarms it, and the page pump
+   * mirrors that state here. The supervisor still closes collected jobs it captured attached. */
   private closeOwnedJobs(owner: ProcessRecord, result: ProcessExit): Promise<void> | undefined {
-    this.settleOwnedJobs()
     const pending: Promise<void>[] = []
-    for (const job of this.table.jobValues()) {
-      if (
-        job.ownerPid !== owner.pid ||
-        job.shared ||
-        job.lifetimeState === JobLifetimeState.INDEPENDENT ||
-        job.lifetimeState === JobLifetimeState.DISARMED
-      )
-        continue
-      job.lifetimeState =
-        result.kind === ProcessExitKind.SIGNALED
-          ? JobLifetimeState.CLOSING
-          : JobLifetimeState.DISARMED
-      if (job.lifetimeState === JobLifetimeState.CLOSING)
-        pending.push(this.ownedClosure(owner.pid, job))
-    }
     for (const job of this.collectedOwned.values()) {
       if (job.ownerPid !== owner.pid) continue
       if (result.kind !== ProcessExitKind.SIGNALED) {
@@ -926,29 +912,7 @@ export class ProcessRetirement {
       const work = cleanup(owner.pid, result)
       if (work) pending.push(work)
     }
-    this.settleOwnedJobs()
     return pending.length ? Promise.all(pending).then(() => {}) : undefined
-  }
-  private settleOwnedJobs(): void {
-    let changed: boolean
-    do {
-      changed = false
-      for (const job of this.table.jobValues()) changed = this.settleOwnedJob(job) || changed
-    } while (changed)
-  }
-  private settleOwnedJob(job: ProcessJob): boolean {
-    if (job.shared || job.lifetimeState !== JobLifetimeState.ATTACHED) return false
-    const owner = this.table.get(job.ownerPid) ?? this.finishing.get(job.ownerPid)
-    if (!owner) throw new ProcessError(ProcessErrno.SRCH, "owned job lost its owner")
-    const result = readOutcome(owner.outcome)
-    if (!result) return false
-    job.lifetimeState =
-      result.kind === ProcessExitKind.SIGNALED
-        ? JobLifetimeState.CLOSING
-        : JobLifetimeState.DISARMED
-    if (job.lifetimeState !== JobLifetimeState.CLOSING) return true
-    for (const pid of job.members) this.host.recordKill(this.table.require(pid))
-    return true
   }
   /** Completion rescans for late-adopted jobs; each captured job keeps one closure barrier. */
   private ownedClosure(owner: number, job: ProcessJob): Promise<void> {

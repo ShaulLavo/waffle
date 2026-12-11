@@ -16,7 +16,6 @@ import type { ProcessABI } from "../../proc/abi.js"
 import type { ControlCells } from "../../proc/control.js"
 import type { ProcessObservationTransfer } from "../../proc/observation.js"
 import type { OutcomeTransfer, OutcomeWord } from "../../proc/outcome.js"
-import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import type { StartFailure } from "../../proc/start-failure.js"
 import type { ProcessExit } from "../../proc/types.js"
 import type {
@@ -55,8 +54,6 @@ export interface RuntimeWorkerRequest {
   runtimeProcess?: WorkerProcessTransport
   /** This image's process-owner port, lane and fault word; spawns go through it. */
   processOwner?: ProcessOwnerChannel
-  /** Broker-owned diagnostic lifetime. Close synchronously at entry, not on startup failure. */
-  startupStderr?: PipeEndpointHandle
   /** Authoritative terminal word available before loading process adapters. */
   outcome?: OutcomeTransfer
   observation?: ProcessObservationTransfer

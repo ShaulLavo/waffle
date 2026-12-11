@@ -296,7 +296,6 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
     T,
     | "filesystem"
     | "runtimeProcess"
-    | "startupStderr"
     | "hostIdentity"
     | "notifications"
     | "memoryObservation"

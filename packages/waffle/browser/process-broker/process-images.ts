@@ -110,7 +110,6 @@ import {
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js"
 import { WorkerPipeBroker } from "../../proc/worker-pipes.js"
-import { PipeEndpoint } from "../../proc/pipes.js"
 import { type TerminalOutputReader } from "../terminal-output.js"
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../worker.js"
 import { preview1Launch } from "../../programs/preview1.js"
@@ -504,10 +503,6 @@ export class ProcessImages {
     return this.children.get(record.pid)?.start === record
   }
 
-  diagnosticStderr(pid: number): PipeEndpoint | undefined {
-    return this.children.get(pid)?.startupStderr
-  }
-
   groupAcquisition(pid: number, key: string): boolean | undefined {
     const child = this.children.get(pid)
     if (!child || observationKey(child.transport) !== key || !this.currentChild(child)) return
@@ -861,16 +856,6 @@ export class ProcessImages {
       this.owners.rootDirectories.bindPipeRegistry(transport)
       output = child.output = this.owners.terminalOutputs.open(state.rootPid)
       context.registerRevocation(() => output.close())
-      const stderr = context.descriptors.get(2)?.resource
-      if (stderr instanceof PipeEndpoint) {
-        // Imported page/worker descriptions share one close-once lifetime. Keep an independent
-        // diagnostic capability through worker cleanup; bootstrap closes it at executable entry
-        // so it cannot postpone ordinary guest fd2 closure or EOF.
-        child.startupStderr = this.owners.pipes
-          .attach(stderr.handle(), state.rootPid)
-          .duplicate(stderr)
-        context.registerRevocation(() => child.startupStderr!.close())
-      }
       const notification = options.notificationWorker ?? this.options.notificationWorker
       if (notification !== undefined || options[preview1Launch])
         child.notifications = createNotificationBridge(notification)
@@ -920,7 +905,6 @@ export class ProcessImages {
         filesystem: connection!,
         runtimeProcess: transport,
         outcome: serializeOutcome(context.outcome),
-        startupStderr: child.startupStderr?.handle(),
       }),
       observation: context.observation,
       notifications: child.notifications?.connection,

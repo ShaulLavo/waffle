@@ -28,7 +28,6 @@ import {
 } from "../memory/control.js"
 import {
   adoptStdio,
-  attachStartupStderr,
   attachWorkerSockets,
   bindingTargets,
   captureNetworkPort,
@@ -594,7 +593,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let hostOutput: TerminalOutputWriter | undefined
   let memorySampler: ReturnType<typeof createWorkerMemorySampler> | undefined
   let groupMember: GroupAttachment = noGroup
-  let releaseStartupStderr: (() => void) | undefined
   let done = false
   let socketNetwork:
     | ReturnType<(typeof import("./preview1-socket.js"))["attachPreview1Sockets"]>
@@ -846,7 +844,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         collect(error)
       }
     }
-    if (winner?.kind !== ProcessExitKind.START_FAILED) attempt(() => releaseStartupStderr?.())
     attempt(() => executor.beforeFinish?.())
     attempt(() => forkController?.dispose())
     attempt(() => memorySampler?.sample())
@@ -1051,7 +1048,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive)
     const processModules = loadProcessModules(req.runtimeProcess)
     const supervisedWaits = loadSupervisedWaits(req)
-    if (req.startupStderr) releaseStartupStderr = await attachStartupStderr(req.startupStderr)
     const runtime = processModules ? await processModules.client : null
     startStep(memorySampler, "runtime-loaded")
     const { runtimeState, interrupt } = adoptRuntimeState(runtime)
@@ -1179,7 +1175,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         if (runtimeProcess) committed = runtimeProcess.started()
         else if (outcome) committed = markStarted(outcome)
         if (!committed) checkFatal()
-        releaseStartupStderr?.()
         started = true
       }
       parkWhileJobStopped()

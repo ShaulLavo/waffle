@@ -495,17 +495,10 @@ export class BrowserProcessBroker {
         report: (error) => this.report(error),
       },
     )
-    this.diagnostics = new StartupDiagnostics(
-      options,
-      this.admission,
-      this.transport,
-      this.images,
-      {
-        suspended: () => this.suspended,
-        controllerFor: (pid) => this.controllers.get(pid),
-        report: (error) => this.report(error),
-      },
-    )
+    this.diagnostics = new StartupDiagnostics(options.table, this.admission, {
+      controllerFor: (pid) => this.controllers.get(pid),
+      report: (error) => this.report(error),
+    })
     this.stopTracking = subscribeVfsRuntimeHooks(
       options.filesystem,
       (contextKey) => this.images.rootTransportForContextKey(contextKey),
@@ -1274,7 +1267,6 @@ export class BrowserProcessBroker {
       },
       activation: this.activation,
       disposeSupervisor: () => this.supervisor?.dispose(),
-      drains: () => this.diagnostics.drains(),
       fenceAndSweep: () => this.owners.fenceAndSweep(),
       fenceReceipts: () => this.owners.receipts.fence(false),
       quiesce: () => this.quiesce(),

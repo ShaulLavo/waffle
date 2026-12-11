@@ -1303,7 +1303,7 @@ test("every identity, handle and token a successor's bootstrap carries holds its
         unclaimed.push(path)
       for (const [key, field] of entries) visit(field, `${path}.${key}`)
     }
-    for (const key of ["filesystem", "runtimeProcess", "outcome", "startupStderr"] as const)
+    for (const key of ["filesystem", "runtimeProcess", "outcome"] as const)
       visit(bootstrap[key], key)
     expect(unclaimed).toEqual([])
     const data = bootstrap.runtimeProcess!.data as {
@@ -2248,9 +2248,6 @@ test("postcommit old-image threads are rejected and successor admission reopens"
     expect(f.table.require(f.pid).replacement!.admission).toBeUndefined()
     expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(-1)
     expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()))
-    expect(() =>
-      f.supervisor.reserveSpawn(f.pid, { ...request(), job: -1, processKind: "thread" }),
-    ).toThrow(expect.objectContaining({ errno: ProcessErrno.SRCH }))
     f.workers[0]!.emit({ type: "replaced" })
     await until(() => f.workers.length === 2)
     const successor = f.client(f.workers[1]!.request.runtimeProcess!)

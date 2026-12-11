@@ -12,7 +12,6 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
 import { ProcessABI, ProcessSignalExit, type ProcessABIOptions } from "../proc/abi.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
-import { settledOwner } from "./support/spawn.ts"
 import { ownedSupervisor, threadedOwnedSupervisor } from "./support/owned-supervisor.js"
 import { ProcessTable, type ProcessRecord } from "../proc/table.js"
 import {
@@ -54,12 +53,8 @@ function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTabl
     fs.close()
     supervisor.dispose()
   })
-  // Only the fd-binding spawn tests still use this owner; their subject is the supervisor-side
-  // descriptor inheritance that only a non-admitted reservation reaches.
-  return guestFixture(supervisor, pid, descriptors, fs, {
-    requestSpawn: settledOwner(supervisor).requestSpawn,
-    ...overrides,
-  })
+  // A plain supervisor serves no spawns: spawning tests use the owner fixtures below.
+  return guestFixture(supervisor, pid, descriptors, fs, overrides)
 }
 
 const childModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
@@ -283,29 +278,6 @@ for (const pid of [37, 0x7fffffff])
     expect((guest.exports.getpid as () => number)()).toBe(pid)
     expect(f.waits()).toBe(0)
   })
-
-test("spawn snapshots JSON and retains arbitrary fd bindings before returning", () => {
-  const f = fixture()
-  const [read, write] = f.pipe()
-  const child = f.spawn([
-    { child: 0, parent: read },
-    { child: 1, parent: write },
-    { child: 2, parent: write },
-    { child: 19, parent: write },
-  ])
-  expect(child).toBeGreaterThan(0)
-  f.bytes().fill(0, 2048)
-  f.descriptors.close(read)
-  f.descriptors.close(write)
-  const childTable = f.supervisor.get(child)!.image.descriptors
-  expect(childTable.get(0)!.resource.kind).toBe("pipe")
-  expect(childTable.get(19)!.resource.kind).toBe("pipe")
-  expect(f.supervisor.get(child)!.image.request!.argv).toEqual(["fixture", "a b"])
-  expect(f.abi.imports.job_of!(child)).toBe(f.supervisor.jobOf(child))
-  expect(f.abi.imports.waitid!(1, child, 5, 64)).toBe(0)
-  expect(f.view().getInt32(64, true)).toBe(0)
-  expect(f.waits()).toBe(0)
-})
 
 test("spawn decodes resizable guest memory through a fixed WebIDL buffer", async () => {
   const f = await threadedFixture()
@@ -1915,32 +1887,4 @@ test("spawn asks the owner only for bindings whose parent descriptor is not clos
   // The parent keeps its own flagged descriptors.
   expect(f.abi.imports.fd_cloexec!(reader, 2)).toBe(1)
   expect(f.abi.imports.fd_cloexec!(flagged, 2)).toBe(1)
-})
-
-test("spawn drops bindings whose parent descriptor is close-on-exec", () => {
-  const f = fixture()
-  expect(f.abi.imports.pipe2!(32, 1)).toBe(0)
-  const reader = f.view().getUint32(32, true)
-  const writer = f.view().getUint32(36, true)
-  const [plain] = f.pipe()
-  const flagged = f.abi.imports.fd_dup!(plain, 20, 1)
-  const child = f.spawn([
-    { child: 3, parent: reader },
-    { child: 4, parent: writer },
-    { child: 5, parent: plain },
-    { child: 6, parent: flagged },
-  ])
-  expect(child).toBeGreaterThan(0)
-  const image = f.supervisor.get(child)!.image
-  expect(image.request!.fds).toEqual([{ child: 5, parent: plain }])
-  expect([3, 4, 5, 6].map((fd) => image.descriptors.get(fd) !== undefined)).toEqual([
-    false,
-    false,
-    true,
-    false,
-  ])
-  // A child binding starts without close-on-exec.
-  expect(image.descriptors.closeOnExec(5)).toBe(false)
-  // The parent keeps its own flagged descriptors.
-  expect(f.abi.imports.fd_cloexec!(reader, 2)).toBe(1)
 })

@@ -2,7 +2,6 @@ import type { GraphicsGrant } from "../display/protocol.js"
 import type { MemberLease } from "../../group/state.js"
 import type { Headroom, Ticket } from "../../memory/reservations.js"
 import type { ProcessContext, ProcessHandle } from "../../proc/types.js"
-import type { PipeEndpoint } from "../../proc/pipes.js"
 import type { WorkerProcessMessage, WorkerProcessTransport } from "../../proc/worker-client.js"
 import type {
   VfsConnection as FilesystemConnection,
@@ -76,7 +75,6 @@ export interface RuntimeChild {
   /** Exact accepted entry handle, captured before acquisition is published. */
   adapter?: ProcessHandle
   replacing?: boolean
-  startupStderr?: PipeEndpoint
   network?: Preview1Network
   socketLane?: SocketLaneHold
   threadPark?: ThreadParkHold

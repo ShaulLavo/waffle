@@ -4,6 +4,7 @@ import { expect, test } from "bun:test"
 import type { ProcessContext, SpawnRequest } from "../proc/index.js"
 import { isolatedProcess } from "./fixtures/isolated-process.js"
 import { emptyWasm } from "./interrupt-admitted-fixture.ts"
+import { adoptDirectoryChild, isolatedRealm } from "./support/owned-supervisor.ts"
 
 const isolated = await isolatedProcess()
 const Atomics = isolated.atomics
@@ -26,6 +27,7 @@ const { reserveDirectoryProcess } =
   isolated.load<typeof import("../proc/directory.js")>("directory")
 const { publishSignal } = isolated.load<typeof import("../proc/signals.js")>("signals")
 
+const realm = isolatedRealm(isolated)
 const module = new WebAssembly.Module(emptyWasm())
 const request = (): SpawnRequest => ({
   executable: "fixture",
@@ -42,7 +44,7 @@ const sharedWords = (cells: ControlCells) => (cells instanceof TaggedCells ? cel
 
 /**
  * A directory root whose children are admitted the way the page broker admits them: the
- * directory row is reserved first, then the supervisor adopts it with `reserveAdmittedSpawn`.
+ * directory row is reserved first, then the supervisor adopts it with `adoptDirectoryChild`.
  * The process owner is outside this bundle, so the fixture reserves the row itself.
  */
 function fixture() {
@@ -76,14 +78,7 @@ function fixture() {
       root,
       rootState.jobSlot,
     )
-    const state = workerProcessState(transport)
-    supervisor.reserveAdmittedSpawn(root, request(), {
-      pid,
-      processIdentity: state.processIdentity,
-      observation: transport,
-      job: state.job,
-      ...state.signals,
-    })
+    adoptDirectoryChild(supervisor, root, request(), transport, {}, realm)
     await supervisor.start(pid)
     return { pid, context: contexts.get(pid)! }
   }
