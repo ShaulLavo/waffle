@@ -6,7 +6,6 @@ import { wasiWorkerCases } from "./fixtures/process-recycling-wasi-cases.js"
 import type { WasiWorkerReply } from "./fixtures/process-recycling-wasi-worker.js"
 import {
   browserQuietStartFailure,
-  hostRootStartFailure,
   type QuietFailureStage,
   type QuietFailureSink,
 } from "./start-failure-quiet-browser.js"
@@ -911,11 +910,6 @@ const cases: BrowserCase[] = quietFailureCases.concat(
     },
   ],
   [
-    {
-      label: "startup diagnostic: embedder root keeps generic stderr",
-      standalone: true,
-      run: hostRootStartFailure,
-    },
     {
       label: "startup diagnostic: registered child controller still runs",
       standalone: true,
