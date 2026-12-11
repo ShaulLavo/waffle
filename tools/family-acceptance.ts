@@ -7,6 +7,7 @@ import {
   type ProcessExit,
   type RuntimeSupervisor,
   publishHostSpawn,
+  Signal,
 } from "@waffle-os/runtime/adapter/host"
 import {
   DescriptorTable,
@@ -188,6 +189,14 @@ function expectExit(exit: ProcessExit, code: number) {
   )
 }
 
+/** A process ended by a signal's default action; `status` is what a shell reports for it. */
+function expectSignaled(exit: ProcessExit, signal: number) {
+  assert(
+    exit.kind === "signaled" && exit.code === signal && exit.status === 128 + signal,
+    `Unexpected process exit: ${JSON.stringify(exit)}`,
+  )
+}
+
 function normalizedEnv(env: Record<string, string>) {
   return JSON.stringify(Object.entries(env).sort(([left], [right]) => left.localeCompare(right)))
 }
@@ -272,7 +281,7 @@ class Session implements FamilyAcceptanceSession {
     await this.flush()
     await this.service.admitted(child)
     return {
-      interrupt: () => this.service.kill(child, 2),
+      interrupt: () => this.service.kill(child, Signal.SIGINT),
       exit: this.supervisor
         .waitForExit(this.pid, child)
         .then(async (exit) => {
@@ -379,7 +388,7 @@ class Session implements FamilyAcceptanceSession {
 
   async dispose() {
     try {
-      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, 9)))
+      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, Signal.SIGKILL)))
       this.children.clear()
     } finally {
       this.descriptors.dispose()
@@ -678,7 +687,9 @@ async function interruption(session: FamilyAcceptanceSession) {
     const running = await session.spawn(request(["cat"], "/", [{ child: 0, parent: stdin }]))
     await session.waitForOutput("first\n")
     await running.interrupt()
-    expectExit(await running.exit, 130)
+    // cat has no SIGINT handler, so the default action ends it. Linux reports WIFSIGNALED with
+    // SIGINT; 130 is only the status a shell gives that.
+    expectSignaled(await running.exit, Signal.SIGINT)
   } finally {
     writer.close?.()
   }

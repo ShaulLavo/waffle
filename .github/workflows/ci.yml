@@ -264,6 +264,8 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/family-integration.ts"
+              - "tools/family-integration.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
@@ -361,6 +363,8 @@ jobs:
               - "tools/program-wasi-locks.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
+              - "tools/family-integration.ts"
+              - "tools/family-integration.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/sed/**"
@@ -404,6 +408,8 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/family-integration.ts"
+              - "tools/family-integration.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/coreutils/fixtures/cut-tr.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
@@ -440,6 +446,8 @@ jobs:
               - "tools/program-wasi-locks.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
+              - "tools/family-integration.ts"
+              - "tools/family-integration.test.ts"
               - "tools/search-wasi.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
@@ -2516,6 +2524,10 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
+      # Every base family is present only when all four of its filters selected this run.
+      - name: Run base family integration
+        if: needs.artifacts.outputs.coreutils == 'true' && needs.artifacts.outputs.findutils == 'true' && needs.artifacts.outputs.search == 'true' && needs.artifacts.outputs.sed == 'true'
+        run: bun test tools/family-integration.test.ts
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:

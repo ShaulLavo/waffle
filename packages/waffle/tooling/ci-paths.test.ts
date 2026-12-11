@@ -1918,6 +1918,29 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+test("the base family integration runs once every base family is present", () => {
+  const families = ["coreutils", "findutils", "search", "sed"]
+  for (const family of families)
+    for (const path of ["tools/family-integration.ts", "tools/family-integration.test.ts"])
+      expect(selected(family, path), `${family}: ${path}`).toBe(true)
+
+  const name = "Run base family integration"
+  const index = programsSteps.findIndex((step) => step.name === name)
+  const step = programsSteps[index]
+  expect(step?.if).toBe(
+    families.map((family) => `needs.artifacts.outputs.${family} == 'true'`).join(" && "),
+  )
+  expect(step?.run).toBe("bun test tools/family-integration.test.ts")
+  // Coreutils is the last family the job produces; a failure must not save any snapshot.
+  const packed = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
+  const firstSave = programsSteps.findIndex((item) =>
+    String(item.name ?? "").startsWith("Save validated"),
+  )
+  expect(packed).toBeGreaterThan(-1)
+  expect(index).toBeGreaterThan(packed)
+  expect(index).toBeLessThan(firstSave)
+})
+
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",
