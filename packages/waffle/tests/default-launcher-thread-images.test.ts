@@ -2,9 +2,9 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { enterClaimedReleases } from "../core/control/bootstrap-claim.js"
 import { parkLaneStopAck } from "../core/control/park-lane.js"
 import { JOB_STOP_ACK_FUTEX } from "../proc/signals.js"
-import { createRuntime, type Runtime } from "../index.js"
-import { defineProgramPackage, installPrograms } from "../programs/index.js"
+import type { createRuntime } from "../index.js"
 import { eventually } from "./fixtures/relay-lanes.js"
+import { ThreadedProgram, type ThreadedCommand } from "./fixtures/threaded-program.js"
 import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-guest-module.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { ThreadImageWorkers } from "./threads-runtime-images.js"
@@ -70,40 +70,17 @@ const spawnThread = i32(START_ARG).concat(call(THREAD_SPAWN), [DROP])
 /** Main spawns a thread, waits for it to arrive, and exits on its own. */
 const exitAfterArrival = spawnThread.concat(wait32(FLAG), i32(MAIN_EXIT), call(PROC_EXIT))
 
-let runtime: Runtime | undefined
-afterEach(async () => {
-  await runtime?.dispose()
-  runtime = undefined
-})
+const program = new ThreadedProgram()
+afterEach(() => program.dispose())
 useGlobalWorkerRestore(afterEach)
 
 type GuestInput = Parameters<typeof guestModule>[0]
 type RuntimeOptions = Parameters<typeof createRuntime>[0]
 
 /** Install the guest as `/bin/threaded` in a fresh runtime and start it. */
-async function start(input: GuestInput, options?: RuntimeOptions) {
-  const source = guestModule({ imports: IMPORTS, ...input })
-  runtime = createRuntime(options)
-  await installPrograms(runtime, [
-    defineProgramPackage({
-      name: "threaded",
-      programs: [{ path: "/bin/threaded", source: async () => source }],
-    }),
-  ])
-  return runtime.spawn("/bin/threaded", [])
-}
-
-/** The command's result once every image stopped and passed the images fence. */
-async function settled(command: Awaited<ReturnType<typeof start>>) {
-  const result = await command.result
-  const owner = runtime!
-  const retired = () =>
-    owner.sharedMemory
-      .snapshot()
-      .sharedGuests.every((backing) => backing.phase === "awaiting-collection")
-  await eventually(retired, true)
-  return result
-}
+const start = (input: GuestInput, options?: RuntimeOptions) =>
+  program.start(guestModule({ imports: IMPORTS, ...input }), options)
+const settled = (command: ThreadedCommand) => program.settled(command)
 
 async function spawn(input: GuestInput, options?: RuntimeOptions) {
   return settled(await start(input, options))
@@ -111,7 +88,7 @@ async function spawn(input: GuestInput, options?: RuntimeOptions) {
 
 /** The thread ids of the operation diagnostics rows `rows` names, in order. */
 function diagnosticTids(rows: "owned" | "departed"): string {
-  const diagnostics = runtime!.operationDiagnostics()
+  const diagnostics = program.runtime.operationDiagnostics()
   if (diagnostics.status !== "recording") return diagnostics.status
   return diagnostics[rows].map(({ tid }) => tid).join()
 }
@@ -138,7 +115,7 @@ test("operation diagnostics record a thread blocked at exit as departed with its
     { observeOperations: true },
   )
   expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
-  const diagnostics = runtime!.operationDiagnostics()
+  const diagnostics = program.runtime.operationDiagnostics()
   if (diagnostics.status !== "recording") throw new Error(`diagnostics ${diagnostics.status}`)
   expect(diagnostics.owned).toEqual([])
   // Both images of the one process: main, then the thread that departed with it.
@@ -292,7 +269,7 @@ test("a trap in a thread ends the whole process as a trap in its main thread doe
     initial: spawnThread.concat(wait32(NEVER)),
     secondary: [UNREACHABLE],
   })
-  await runtime?.dispose()
+  await program.dispose()
   const mainTrapped = await spawn({ initial: [UNREACHABLE] })
   expect(trapped.exit).toEqual(mainTrapped.exit)
   // Each wrote its trap diagnostic before the process's filesystem was revoked.

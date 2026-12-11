@@ -441,34 +441,30 @@ export class Wasi {
     this.state.memory = memoryViews(memory)
     // The final startup layout: exec has installed its bindings and closed unlisted preopens.
     this.state.rootedSnapshot = wasiRootNamespace(this.state)
+    return this.enter(() => start(), beforeStart)
+  }
+
+  /**
+   * Runs a secondary thread's `wasi_thread_start(tid, startArg)` on the memory its imports bound;
+   * returns the `proc_exit` code, or null when the thread returned. It enters as `launch` does.
+   */
+  enterThread(instance: WebAssembly.Instance, tid: number, startArg: number): number | null {
+    const entry = instance.exports.wasi_thread_start
+    if (typeof entry !== "function") throw new TypeError("guest has no wasi_thread_start entry")
+    if (!this.boundMemory) throw new TypeError("thread entry has no bound memory")
+    // `bindMemory` took the namespace snapshot once the image's table adopted its process's slots.
+    return this.enter(() => entry(tid, startArg), undefined)
+  }
+
+  /** Enter guest code with `run`; returns the `proc_exit` code, or null when `run` returned. */
+  private enter(run: () => unknown, beforeStart: (() => void) | undefined): number | null {
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.()
     // While the guest runs, a descriptor lookup's kernel wait unwinds on a fatal signal and parks
     // for a job stop; the host's own lookups before and after wait without the guest's control.
     this.descriptors.superviseKernelWaits(this.guestWait)
     try {
-      start()
-      return null
-    } catch (err) {
-      if (err instanceof WasiExit) return err.code
-      throw err
-    } finally {
-      this.descriptors.superviseKernelWaits(undefined)
-    }
-  }
-
-  /**
-   * Runs a secondary thread's `wasi_thread_start(tid, startArg)` on the memory its imports bound;
-   * returns the `proc_exit` code, or null when the thread returned. Kernel waits inside it are
-   * supervised by the guest's wait control, as `launch` does for `_start`.
-   */
-  enterThread(instance: WebAssembly.Instance, tid: number, startArg: number): number | null {
-    const entry = instance.exports.wasi_thread_start
-    if (typeof entry !== "function") throw new TypeError("guest has no wasi_thread_start entry")
-    if (!this.boundMemory) throw new TypeError("thread entry has no bound memory")
-    this.descriptors.superviseKernelWaits(this.guestWait)
-    try {
-      entry(tid, startArg)
+      run()
       return null
     } catch (err) {
       if (err instanceof WasiExit) return err.code
@@ -1023,10 +1019,22 @@ export class Wasi {
     operation: (resource: Resource, ...args: Args) => number,
   ): (fd: number, ...args: Args) => number {
     return (fd, ...args) => {
-      const entry = this.descriptors.get(fd)
-      if (!entry) return EBADF
-      if ((entry.rightsBase & right) !== right) return ENOTCAPABLE
-      return this.descriptors.withGrantRight(entry, right, () => operation(entry.resource, ...args))
+      let entry = this.descriptors.get(fd)
+      for (;;) {
+        if (!entry) return EBADF
+        if ((entry.rightsBase & right) !== right) return ENOTCAPABLE
+        const resource = entry.resource
+        const result = this.descriptors.withGrantRight(entry, right, () =>
+          operation(resource, ...args),
+        )
+        if (result !== EBADF) return result
+        // The kernel refused the slot this binding cached: another image of the process replaced
+        // or closed it after the lookup, before the request acted. Resolve `fd` again and run on
+        // what it names now, as if the call came after that change; a closed slot stays EBADF.
+        const current = this.descriptors.get(fd)
+        if (current === entry) return result
+        entry = current
+      }
     }
   }
 
