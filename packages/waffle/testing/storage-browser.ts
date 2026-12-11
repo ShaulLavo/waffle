@@ -209,9 +209,8 @@ async function expectRefusedUnchanged(
   check(opened instanceof Error, `Expected the mount to be refused, got ${String(opened)}`)
   inspect?.(opened)
   const after = await readDiskRecords(workspace, keys)
-  keys.forEach((key, i) => {
+  for (const [i, key] of keys.entries())
     check(sameRecord(before[i], after[i]), `Refused mount changed ${JSON.stringify(key)}`)
-  })
 }
 
 interface WorkspaceFixture {

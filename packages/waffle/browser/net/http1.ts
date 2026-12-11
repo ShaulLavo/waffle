@@ -67,6 +67,11 @@ export interface ResponseSink {
   error(message: string): void
 }
 
+/** The parser's sink takes body bytes synchronously and keeps any delivery receipt itself. */
+export interface ParsedResponseSink extends Omit<ResponseSink, "data"> {
+  data(chunk: Uint8Array<ArrayBuffer>): void
+}
+
 /** Where the response parser is in the current message; the value also names the state in limit errors. */
 const ParserState = {
   Head: "head",
@@ -99,7 +104,7 @@ export class ResponseParser {
   private trailerBytes = 0
 
   constructor(
-    private sink: ResponseSink,
+    private sink: ParsedResponseSink,
     /** Responses to HEAD have no body whatever their headers say. */
     private isHead = false,
   ) {}

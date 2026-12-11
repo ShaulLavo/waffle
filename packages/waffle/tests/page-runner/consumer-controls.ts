@@ -8,6 +8,7 @@ import {
   type SuiteResult,
 } from "@waffle-os/runtime/testing/page-runner"
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright"
+import { describeValue } from "../support/describe-value.js"
 
 export const consumerControlModes = [
   "pass",
@@ -218,7 +219,7 @@ class ConsumerDriver extends PlaywrightDriver {
       failure = error
     }
     const result = await super.stop(signal)
-    if (failure) result.session = { status: "unconfirmed", detail: String(failure) }
+    if (failure) result.session = { status: "unconfirmed", detail: describeValue(failure) }
     return result
   }
 }

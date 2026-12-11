@@ -26,7 +26,7 @@ import { SignalDispatchKind } from "../core/control/signal-restart.js"
 import { WatchBatchKind, WatchDrainKind } from "../core/watch-batch-kind.js"
 import { Errno } from "../vfs/errno.js"
 import { GrantTarget } from "../vfs/kernel/grant.js"
-import { PollEvent } from "../vfs/kernel/readiness.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
 import { SlotAccess, SlotKind } from "../vfs/kernel/slot-table.js"
 import { StageGuestFdFlag } from "../vfs/kernel/staged-open.js"
 import {

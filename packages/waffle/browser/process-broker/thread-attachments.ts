@@ -420,7 +420,8 @@ export function ownerAttachment(
       }
       owner.channel.attachments.close()
       owner.channel.kick?.close()
-      host.retire(owner.key)
+      // The owner's acknowledgement only fulfills, and no Worker holds the area to wait for.
+      void host.retire(owner.key)
       // No Worker ever received the request area: its guest side is unmapped.
       host.stopped(owner.key, true)
     },

@@ -4,6 +4,7 @@ import type { GpuConnection } from "../../../browser/gpu/scheduler.js"
 import type { ObjectKind } from "../../../browser/gpu/handles.js"
 import type { RecordRing } from "../../../browser/gpu/ring.js"
 import { blob, call, create, encoded, h, publish } from "./bundle-query-fixture.js"
+import { describeValue } from "../../support/describe-value.js"
 
 export function bind(connection: GpuConnection, id: number, kind: ObjectKind, value: object): void {
   connection.replay.handles.reserve(h(id), kind)
@@ -36,7 +37,9 @@ export function replies(ring: RecordRing, rejectExceptions = false): number[] {
     const kind = new DataView(bytes.buffer).getUint16(0, true)
     if (kind === 8 && rejectExceptions) {
       const reader = new WireReader(bytes.subarray(0, entry.bytes), 16)
-      throw new Error(`Native call exception at opcode ${reader.u32()}: ${reader.type("string")}`)
+      throw new Error(
+        `Native call exception at opcode ${reader.u32()}: ${describeValue(reader.type("string"))}`,
+      )
     }
     result.push(kind)
   }
