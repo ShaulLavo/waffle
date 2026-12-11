@@ -45,13 +45,17 @@ const MAX_CELLS = 1 << 16
 // Header: the allocated-cell count at byte 0, the free-stack head, then one owner word per slot.
 const FREE_OFFSET = BigInt64ArrayConstructor.BYTES_PER_ELEMENT
 const OWNERS_OFFSET = FREE_OFFSET + BigInt64ArrayConstructor.BYTES_PER_ELEMENT
-const CELL_BYTES = 16
-const CELL_WORDS = CELL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
-// Word indexes within a cell. The owner word of a free cell links to the next free one.
-const CELL_EPOCH = 0
-const CELL_OWNER = 1
-/** First of the two words holding the 64-bit cursor. */
-const CELL_CURSOR = 2
+/** A cell in int32 words: the word indexes within it, then its length. An `enum`, so bundlers
+ * inline the members into the ring's read and write paths. */
+export enum CellWord {
+  Epoch = 0,
+  /** The owner word of a free cell links to the next free one. */
+  Owner = 1,
+  /** First of the two words holding the 64-bit cursor. */
+  Cursor = 2,
+  Stride = 4,
+}
+const CELL_BYTES = CellWord.Stride * Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** Host-only service capability: never expose this control buffer as guest WASM memory.
  * Authorization (parent chain/job ownership) belongs to the process service, BEFORE revoke.
  * The service enrolls each newly issued, never-reused PID before exporting any endpoints.
@@ -79,7 +83,7 @@ export class PipePublicationRegistry {
   private readonly allocated: Int32Array
   /** Tagged free-stack head: low word is index + 1 (0 when empty), high word an ABA count. */
   private readonly free: BigInt64Array
-  /** Length-tracking view of the cells, `CELL_WORDS` per cell. */
+  /** Length-tracking view of the cells, `CellWord.Stride` per cell. */
   private readonly cells: Int32Array
   private readonly cellBase: number
   private readonly maxCells: number
@@ -185,7 +189,7 @@ export class PipePublicationRegistry {
       if (!top) break
       // The link lives in the free cell's owner word. A cell popped and reused meanwhile
       // gives a garbage link, but then the head's ABA count has moved and the CAS fails.
-      const next = atomicsLoad(this.cells, (top - 1) * CELL_WORDS + CELL_OWNER)
+      const next = atomicsLoad(this.cells, (top - 1) * CellWord.Stride + CellWord.Owner)
       if (atomicsCompareExchange(this.free, 0, head, pack(next, high(head) + 1)) === head)
         return top - 1
     }
@@ -203,10 +207,10 @@ export class PipePublicationRegistry {
   private releaseCell(index: number, tag: number): void {
     // A cell out of tags stays retired with no holds, so no reference can enter it again.
     if (tag >= LAST_CELL_TAG) return
-    atomicsStore(this.cells, index * CELL_WORDS + CELL_EPOCH, (tag + 1) << CELL_TAG_SHIFT)
+    atomicsStore(this.cells, index * CellWord.Stride + CellWord.Epoch, (tag + 1) << CELL_TAG_SHIFT)
     for (;;) {
       const head = atomicsLoad(this.free, 0)
-      atomicsStore(this.cells, index * CELL_WORDS + CELL_OWNER, low(head))
+      atomicsStore(this.cells, index * CellWord.Stride + CellWord.Owner, low(head))
       if (atomicsCompareExchange(this.free, 0, head, pack(index + 1, high(head) + 1)) === head)
         return
     }
@@ -235,13 +239,13 @@ export class PipePublicationRegistry {
     const owner = this.process(pid)
     if (!owner || owner.value & OWNER_REVOKED) throw new Error("pipe process is revoked")
     const index = this.reserveCell()
-    const tag = atomicsLoad(this.cells, index * CELL_WORDS + CELL_EPOCH) >>> CELL_TAG_SHIFT
+    const tag = atomicsLoad(this.cells, index * CellWord.Stride + CellWord.Epoch) >>> CELL_TAG_SHIFT
     const ref = (tag << CELL_TAG_SHIFT) | index
     const cell = this.canonical(ref)
     // Nobody can enter a cell with no holds, so these stores precede any other use of it.
-    atomicsStore(this.cells, index * CELL_WORDS + CELL_OWNER, pid)
+    atomicsStore(this.cells, index * CellWord.Stride + CellWord.Owner, pid)
     atomicsStore(cell, 0, ALLOCATED)
-    atomicsStore(this.cells, index * CELL_WORDS + CELL_EPOCH, (tag << CELL_TAG_SHIFT) | 1)
+    atomicsStore(this.cells, index * CellWord.Stride + CellWord.Epoch, (tag << CELL_TAG_SHIFT) | 1)
     // Dekker pair with revocation: the owner store above precedes this row load, and a
     // killer's revoked-row CAS precedes its scan. Either this load sees the revocation or
     // the scan sees this cell.
@@ -255,7 +259,7 @@ export class PipePublicationRegistry {
   }
   /** Take one hold on this incarnation of a cell. False once it was released. */
   enter(ref: number): boolean {
-    const at = (ref & CELL_INDEX) * CELL_WORDS + CELL_EPOCH,
+    const at = (ref & CELL_INDEX) * CellWord.Stride + CellWord.Epoch,
       tag = ref >>> CELL_TAG_SHIFT
     for (;;) {
       const epoch = atomicsLoad(this.cells, at)
@@ -268,13 +272,14 @@ export class PipePublicationRegistry {
   /** Drop one hold; the last one returns the cell for reuse. */
   leave(ref: number): void {
     const index = ref & CELL_INDEX
-    const previous = atomicsAdd(this.cells, index * CELL_WORDS + CELL_EPOCH, -1)
+    const previous = atomicsAdd(this.cells, index * CellWord.Stride + CellWord.Epoch, -1)
     if ((previous & CELL_HOLDS) === 1) this.releaseCell(index, previous >>> CELL_TAG_SHIFT)
   }
   /** Whether this incarnation is still unreleased: validates a cursor loaded without a hold. */
   current(ref: number): boolean {
     return (
-      atomicsLoad(this.cells, (ref & CELL_INDEX) * CELL_WORDS + CELL_EPOCH) >>> CELL_TAG_SHIFT ===
+      atomicsLoad(this.cells, (ref & CELL_INDEX) * CellWord.Stride + CellWord.Epoch) >>>
+        CELL_TAG_SHIFT ===
       ref >>> CELL_TAG_SHIFT
     )
   }
@@ -286,7 +291,7 @@ export class PipePublicationRegistry {
   canonical(ref: number): BigInt64Array {
     const index = ref & CELL_INDEX
     const offset =
-      this.cellBase + index * CELL_BYTES + CELL_CURSOR * Int32ArrayConstructor.BYTES_PER_ELEMENT
+      this.cellBase + index * CELL_BYTES + CellWord.Cursor * Int32ArrayConstructor.BYTES_PER_ELEMENT
     if (
       !Number.isInteger(ref) ||
       ref < 0 ||
@@ -303,7 +308,7 @@ export class PipePublicationRegistry {
     let count = 0
     const limit = atomicsLoad(this.allocated, 0)
     for (let index = 0; index < limit; index++)
-      if (atomicsLoad(this.cells, index * CELL_WORDS + CELL_EPOCH) & CELL_HOLDS) count++
+      if (atomicsLoad(this.cells, index * CellWord.Stride + CellWord.Epoch) & CELL_HOLDS) count++
     return count
   }
   /** Mark the owner revoked. The caller then freezes its cells: the scan follows the CAS. */
@@ -334,12 +339,15 @@ export class PipePublicationRegistry {
     if (failure !== undefined) throw failure
   }
   private freezeCell(index: number, pid: number): void {
-    const epoch = atomicsLoad(this.cells, index * CELL_WORDS + CELL_EPOCH)
-    if (!(epoch & CELL_HOLDS) || atomicsLoad(this.cells, index * CELL_WORDS + CELL_OWNER) !== pid)
+    const epoch = atomicsLoad(this.cells, index * CellWord.Stride + CellWord.Epoch)
+    if (
+      !(epoch & CELL_HOLDS) ||
+      atomicsLoad(this.cells, index * CellWord.Stride + CellWord.Owner) !== pid
+    )
       return
     const ref = (epoch & ~CELL_HOLDS) | index
     if (!this.enter(ref)) return
-    if (atomicsLoad(this.cells, index * CELL_WORDS + CELL_OWNER) === pid)
+    if (atomicsLoad(this.cells, index * CellWord.Stride + CellWord.Owner) === pid)
       atomicsOr(this.canonical(ref), 0, STOP)
     this.leave(ref)
   }

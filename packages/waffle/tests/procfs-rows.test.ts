@@ -32,6 +32,7 @@ const FIRST = 11
 const SECOND = 12
 const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [], contextKey: ROOT, umask: 0o022 }
 const decoder = new TextDecoder()
+const encoder = new TextEncoder()
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
@@ -552,4 +553,51 @@ test("listing a pid directory after its process is reaped fails ENOENT, as Linux
   k.rows.exit(k.child)
   k.rows.reap(k.child)
   await expect(k.listOpen(directory)).rejects.toMatchObject({ errno: Errno.ENOENT })
+})
+
+test("a /proc file reports size 0, and SEEK_END follows Linux per file", async () => {
+  const k = await kernel()
+  const status = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => status.close())
+  expect((await status.stat()).size).toBe(0n)
+  // `status` is a `seq_file` on Linux, whose `seq_lseek` refuses SEEK_END.
+  await expect(status.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  // Reads still return the whole render: its size never bounds them.
+  expect(await readByteAtATime(status)).toBe(await k.text(`/proc/${CHILD}/status`))
+  // `cmdline` uses `generic_file_llseek`, which seeks from its size of 0.
+  const cmdline = await k.open(`/proc/${CHILD}/cmdline`)
+  cleanup.push(() => cmdline.close())
+  expect((await cmdline.stat()).size).toBe(0n)
+  expect(await cmdline.seek(3n, "end")).toBe(3n)
+})
+
+test("a whole-file read of a size-0 /proc file returns the render, bounded by its own length", async () => {
+  const k = await kernel()
+  const whole = await k.text(`/proc/${CHILD}/status`)
+  expect(whole).toStartWith("Name:\tfirst\n")
+  // The page's whole-file read reads to end of file, up to its limit and no further.
+  const bytes = encoder.encode(whole).byteLength
+  const hostRead = (maxBytes: number) =>
+    k.errno({ type: "readFile", path: `/proc/${CHILD}/status`, maxBytes })
+  expect(await hostRead(bytes)).toBeUndefined()
+  expect(await hostRead(bytes - 1)).toBe(Errno.ERANGE)
+  const proc = await k.engine.openRoot(`/proc/${CHILD}`, {}, ROOT_CALLER)
+  cleanup.push(() => proc.close())
+  expect(decoder.decode((await proc.readFile("status")).bytes)).toBe(whole)
+  const exact = await proc.readFile("status", { maxBytes: bytes })
+  expect(decoder.decode(exact.bytes)).toBe(whole)
+  await expect(proc.readFile("status", { maxBytes: bytes - 1 })).rejects.toMatchObject({
+    errno: Errno.ERANGE,
+  })
+  const stream = await k.engine.openFusedReadStream(
+    encodeBytePath(`/proc/${CHILD}/cmdline`),
+    4096,
+    ROOT_CALLER,
+  )
+  cleanup.push(() => stream.close())
+  const into = new Uint8Array(64)
+  expect(decoder.decode(into.subarray(0, await stream.readChunk(into, 0n)))).toBe("first\0--flag\0")
+  await expect(
+    k.engine.openFusedReadStream(encodeBytePath(`/proc/${CHILD}/status`), 4, ROOT_CALLER),
+  ).rejects.toMatchObject({ errno: Errno.ERANGE })
 })

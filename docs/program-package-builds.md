@@ -46,8 +46,8 @@ and owns its loopback server, headless browser and bundle cleanup.
 The packed command installs the actual tarballs in a disposable consumer outside the
 workspace. It uses task-local file dependencies and overrides for all seven packages,
 then verifies module and guest paths stay inside that installation before running the
-same acceptance cases. It removes the consumer after the runtime stops. Set
-`PROGRAM_CONSUMER_SCRATCH` if `/work/tmp` is unsuitable on your machine.
+same acceptance cases. It removes the consumer after the runtime stops. The consumer goes under the system
+temporary directory; set `PROGRAM_CONSUMER_SCRATCH` to put it elsewhere.
 
 The [packed Coreutils browser profile](program-workload-profile.md) verifies one
 binary pipeline, explicit disk checkpointing through the browser, and repeated

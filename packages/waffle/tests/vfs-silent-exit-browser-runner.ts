@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import type { Page } from "playwright"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -146,7 +147,7 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
 
 await runIsolatedPages({
   label: "vfs-silent-exit-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wsilent-exit-",
   port: 0,
   sources: {
