@@ -13,19 +13,21 @@ export type InterruptWorkerRequest =
       outcome: import("../../proc/outcome.js").OutcomeWord
     }
   | {
-      kind: "bun-build"
+      kind: "wasi"
       module: WebAssembly.Module
+      args: readonly string[]
+      env: Record<string, string>
       interrupt: Int32Array
-      /** Page-prepared kernel lane holding /work/main.ts and /tmp. The page reads the output. */
+      /** Page-prepared kernel lane holding the program's files. The page reads any output files. */
       filesystem: VfsConnection
     }
-export interface BunBuildRun {
+export interface WasiRun {
   ms: number
   code: number
   stdout: string
   stderr: string
 }
-export interface BunBuildSample extends BunBuildRun {
+export interface BunBuildSample extends WasiRun {
   outputBytes: number
   checksum: number
 }
@@ -64,11 +66,15 @@ scope.onmessage = ({ data }: MessageEvent<InterruptWorkerRequest>) => {
     const sleeper = new Int32Array(new SharedArrayBuffer(4))
     const interrupted = () => Atomics.load(data.interrupt, 0)
     const wasi = new Wasi({
-      args: ["bun", "build", "/work/main.ts", "--outfile", "/work/out.js"],
-      env: { PWD: "/work", HOME: "/work", TMPDIR: "/tmp", NO_COLOR: "1" },
+      args: data.args,
+      env: data.env,
       fs,
       preopens: { "/": "/" },
-      namespaces: { runtime_proc: { interrupted }, __interrupt: { interrupted } },
+      // The spike rewriter imports `interrupted`; the production rewriter imports `__waffle_fatal`.
+      namespaces: {
+        runtime_proc: { interrupted, __waffle_fatal: () => 0 },
+        __interrupt: { interrupted },
+      },
       sleep: (ms) => {
         Atomics.wait(sleeper, 0, 0, ms)
       },
@@ -83,7 +89,7 @@ scope.onmessage = ({ data }: MessageEvent<InterruptWorkerRequest>) => {
     const started = performance.now(),
       code = wasi.start(instance),
       ms = performance.now() - started
-    scope.postMessage({ kind: "built", ms, code, stdout, stderr } satisfies BunBuildRun & {
+    scope.postMessage({ kind: "exited", ms, code, stdout, stderr } satisfies WasiRun & {
       kind: string
     })
   } catch (error) {
