@@ -27,6 +27,20 @@ export async function retryVanishedInode<T>(attempt: () => Promise<T>): Promise<
   }
 }
 
+/**
+ * Run `attempt` once more if it failed with `ESTALE`: a revision it read changed under it, as a
+ * host directory mount reports. The second failure is the caller's.
+ */
+export async function retryStaleRevision<T>(attempt: () => Promise<T>): Promise<T> {
+  try {
+    return await attempt()
+  } catch (err) {
+    if (err instanceof VanishedInodeError) throw err
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) throw err
+    return attempt()
+  }
+}
+
 /** Await the first call on a walked inode, reporting its ENOENT as a vanished inode. */
 export async function useWalkedInode<T>(call: Promise<T>): Promise<T> {
   try {

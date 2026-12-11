@@ -11,6 +11,7 @@ import {
 } from "../../proc/registry.js"
 import type { VfsEngine } from "../../vfs/engine.js"
 import { DEFAULT_EXEC_CALLER } from "../../vfs/engine-host-ops.js"
+import { ESTALE as WASI_ESTALE } from "../../core/control/errno.js"
 import { Errno, isVfsErrnoError } from "../../vfs/errno.js"
 import type { FsContextTable } from "../../vfs/kernel/process-table.js"
 import {
@@ -28,6 +29,7 @@ const POSIX_TO_WASI: Readonly<Record<number, number>> = {
   [Errno.ELOOP]: 32,
   [Errno.ENOENT]: 44,
   [Errno.ENOTDIR]: 54,
+  [Errno.ESTALE]: WASI_ESTALE,
 }
 
 function normalizeVfsError(err: unknown): never {
@@ -59,7 +61,8 @@ function wrapEngineLease(lease: VfsExecutableLease): ExecutableLeaseHandle {
       refs++
     },
     readAll(maxBytes: number) {
-      return lease.readAll(maxBytes)
+      // As the kernel worker does, a lease read reports a VFS errno in the WASI space.
+      return lease.readAll(maxBytes).catch(normalizeVfsError)
     },
     release() {
       if (released) return

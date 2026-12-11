@@ -38,20 +38,10 @@ tree.
   path component with `lstat` and then uses the joined path is ruled out: a guest running two
   processes can replace a directory inside the mount with a symlink to outside between one
   process's check and its use, and escape the mount.
-- **Owed by the host-directory driver.** The driver interface it needs (description hooks and
-  `ContentRoot.reusable`) is in place; these land with the driver itself:
-  - **Mid-read `ESTALE`.** A revision read can fail with `ESTALE` once the host changes the file.
-    Exec retries the lookup and capture once and then fails the spawn with `ESTALE`; rooted
-    `readFile` retries the capture once; archive export fails with `ESTALE`; conditional writes
-    treat it as a version mismatch (`EAGAIN`); `RevisionReader` returns it and its docs say so.
-    Tests drive each consumer with a driver that returns it.
-  - **Concurrent execs of a non-reusable revision.** They do not join while compiling: each exec
-    takes its own active-load reservation before reading, so four concurrent execs of one 60 MiB
-    program exceed the 192 MiB budget and fail with `ENOMEM`, where a keyed revision joins one
-    load. Join in-flight unkeyed compiles of the same capture, keyed by
-    `fileIdentity\0contentVersion` only while the producer runs and never in the revision index,
-    or wait for settlement instead of refusing. The exec-after-build benchmark gains a concurrent
-    case.
+- **Owed by the host-directory driver.** The kernel side it needs is in place: description
+  hooks, `ContentRoot.reusable`, consumers that handle a revision read failing with `ESTALE`, and
+  concurrent execs of one non-reusable revision sharing one load. These land with the driver:
+  - **Exec after build.** The benchmark includes concurrent execs of one non-reusable program.
   - **Program bindings inside a host mount.** A binding keys on the embedder's host-write receipt
     and runs the registered program, never the file's bytes. If the host rewrites a bound file
     with the same size within the racy window, its identity and version do not change, so the

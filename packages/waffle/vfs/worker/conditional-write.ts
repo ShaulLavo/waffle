@@ -400,6 +400,7 @@ async function rejectConditionalUnsupported(
   throw new VfsErrnoError(Errno.EAGAIN, "Conditional writeFile target does not match")
 }
 
+/** Whether `rev` holds `expected`. A revision whose file changed mid-read (`ESTALE`) does not. */
 async function revisionBytesEqual(
   driver: RootedPublishContext["driver"],
   rev: Awaited<ReturnType<RootedPublishContext["driver"]["captureRevision"]>>,
@@ -408,8 +409,13 @@ async function revisionBytesEqual(
   if (rev.size !== BigInt(expected.byteLength)) return false
   if (expected.byteLength === 0) return true
   const buf = new Uint8Array(expected.byteLength)
-  const n = await readFromRevision(driver, rev, buf, 0n)
-  return n === buf.byteLength && bytesEqual(buf, expected)
+  try {
+    const n = await readFromRevision(driver, rev, buf, 0n)
+    return n === buf.byteLength && bytesEqual(buf, expected)
+  } catch (err) {
+    if (hasErrno(err, Errno.ESTALE)) return false
+    throw err
+  }
 }
 
 async function matchReplaceCandidate(
