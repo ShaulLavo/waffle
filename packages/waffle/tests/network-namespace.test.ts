@@ -5,6 +5,8 @@ import { AGAIN, ERROR, Kind, OK } from "../browser/net/protocol.js"
 import { CAPACITY, createRing, RingReader } from "../browser/net/ring.js"
 
 const bytes = (text: string) => new TextEncoder().encode(text)
+// Enough to read a preview request in one call.
+const REQUEST_CAP = 65_536
 function text(value: Uint8Array | number): string {
   if (typeof value === "number") throw Error(`Expected bytes, got ${value}`)
   return new TextDecoder().decode(value)
@@ -325,9 +327,48 @@ test.each([
       () => server.host.accept(listener),
       (id) => id > 0,
     )
+    // The server reads the whole request, so an empty response closes with a FIN.
+    await until(
+      () => server.host.read(conn, REQUEST_CAP),
+      (chunk) => typeof chunk !== "number",
+    )
     if (response) expect(server.host.write(conn, bytes(response))).toBe(response.length)
     else server.host.close(conn)
     expect(events).toEqual(expected)
+  } finally {
+    f.close()
+  }
+})
+
+test("a preview server that closes without reading the request resets it", async () => {
+  const f = await fixture()
+  try {
+    const server = f.add()
+    const listener = server.host.listen("localhost", 32129)
+    const events: string[] = []
+    const request = { method: "GET", target: "/", headers: [], body: null }
+    expect(
+      server.helper.request(32129, request, {
+        head: (head) => events.push(`head:${head.status}`),
+        data: (chunk) => {
+          events.push(`data:${text(chunk)}`)
+        },
+        end: () => events.push("end"),
+        error: (message) => events.push(`error:${message}`),
+      }),
+    ).toBe(true)
+    const conn = await until(
+      () => server.host.accept(listener),
+      (id) => id > 0,
+    )
+    // The request reaches the server's ring, and it closes without reading it, as tcp_close
+    // resets for bytes never read.
+    await until(
+      () => server.host.socketState(conn),
+      (state) => state.readable,
+    )
+    server.host.close(conn)
+    expect(events).toEqual(["error:the server reset the connection"])
   } finally {
     f.close()
   }

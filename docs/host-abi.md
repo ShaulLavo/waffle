@@ -1869,7 +1869,9 @@ connector; helper disposal cancels every connector stream.
 The helper limits unread inbound bytes and unsettled outbound writes to 1 MiB per direction. A
 `tcp-read` acknowledgement releases inbound credit; `Kind.Writable` releases a blocked writer.
 Target EOF is `Kind.End` and does not prevent guest writes. Shutdown closes only the local write
-side, while full close closes the write side gracefully and cancels reads.
+side, while full close closes the write side gracefully and cancels reads. A loopback TCP
+connection that closes with inbound bytes no `tcp-read` acknowledged resets its peer in place of
+the FIN, as `tcp_close` does for bytes never read.
 
 ### Preview 1 launch sockets
 

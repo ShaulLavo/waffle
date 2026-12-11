@@ -7,7 +7,11 @@ import {
   NetShutdownHow,
   NetType,
 } from "../browser/net/endpoints.js"
-import { SocketCallResult, SocketState } from "../browser/net/net-constants.js"
+import { NetHelper } from "../browser/net/helper.js"
+import type { NetNamespace } from "../browser/net/namespace.js"
+import { SocketCallResult, SocketState, TcpReplyCell } from "../browser/net/net-constants.js"
+import { NetRequestType } from "../browser/net/protocol.js"
+import { createRing } from "../browser/net/ring.js"
 import { recvTerminalReply } from "../browser/net/socket-router-helpers.js"
 import { NET_RECV_STOP, NET_SOL_SOCKET, NET_SO_LINGER } from "../browser/net/socket-lane-layout.js"
 import { ECONNRESET, EPIPE } from "../core/control/errno.js"
@@ -22,6 +26,9 @@ const { POLLIN, POLLOUT, POLLERR, POLLHUP } = PollEvent
 const LOOPBACK = "127.0.0.1"
 const RESET = POLLIN | POLLOUT | POLLERR | POLLHUP
 const enc = new TextEncoder()
+// The ring connection's id, and the bytes of a TCP request's reply cells.
+const RING_CONNECTION = 7
+const TCP_REPLY_BYTES = (TcpReplyCell.Value + 1) * Int32Array.BYTES_PER_ELEMENT
 
 function stream(
   table: KernelSocketTable,
@@ -223,5 +230,61 @@ test("a reset on a TCP connection already shut both ways is ignored", async () =
     expect(state(client)).toBe(POLLIN | POLLOUT | POLLHUP)
     expect(client.takeSoError()).toBe(0)
     expect(drainedRead(client)).toBe(0)
+  })
+})
+
+/**
+ * A kernel listener and a connection to it owned through the NetHelper ring, as a Preview 1
+ * guest's host connection is, with the listener's accepted end.
+ */
+function ringConnection(table: KernelSocketTable, ns: NetNamespace) {
+  const server = stream(table)
+  expect(table.bindTcp(server, v4(LOOPBACK, 0))).toBe(0)
+  expect(table.listen(server, 4)).toBe(0)
+  const port = server.localAddr?.domain === NetDomain.INET4 ? server.localAddr.port : 0
+  const helper = new NetHelper(createRing(), () => Promise.reject(new Error("no fetch")), {}, ns)
+  const reply = new Int32Array(new SharedArrayBuffer(TCP_REPLY_BYTES))
+  helper.handle({
+    type: NetRequestType.TCP_CONNECT,
+    id: RING_CONNECTION,
+    port,
+    host: LOOPBACK,
+    reply: reply.buffer,
+  })
+  const peer = server.claimNextAccept(1)
+  if (!peer) throw new Error("no pending accept")
+  expect(server.commitClaimedAccept(1)).toBe(true)
+  table.onLastRef(server.id)
+  return { helper, peer }
+}
+
+test("a ring connection's close with received bytes unread resets the kernel peer", async () => {
+  await withTable((table, ns) => {
+    const { helper, peer } = ringConnection(table, ns)
+    try {
+      // The bytes reach the ring, and the guest never reads them.
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      helper.handle({ type: NetRequestType.CLOSE, id: RING_CONNECTION })
+      expect(state(peer)).toBe(RESET)
+      expect(drainedRead(peer)).toBe(ECONNRESET)
+    } finally {
+      helper.dispose()
+    }
+  })
+})
+
+test("a ring connection's close after the guest read every byte ends the kernel peer", async () => {
+  await withTable((table, ns) => {
+    const { helper, peer } = ringConnection(table, ns)
+    try {
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      helper.handle({ type: NetRequestType.TCP_READ, id: RING_CONNECTION, bytes: 1 })
+      helper.handle({ type: NetRequestType.CLOSE, id: RING_CONNECTION })
+      expect(state(peer)).toBe(POLLIN | POLLOUT)
+      expect(peer.takeSoError()).toBe(0)
+      expect(drainedRead(peer)).toBe(0)
+    } finally {
+      helper.dispose()
+    }
   })
 })

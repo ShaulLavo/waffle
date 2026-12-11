@@ -184,6 +184,13 @@ export class NetHelper {
   private nextConn = CONN_BASE
   private disposed = false
   private sockets = new Map<number, LoopbackSocket>()
+  /**
+   * Bytes a loopback TCP connection put on the ring that the guest has not acknowledged with
+   * `tcp-read`. A close with any left resets the peer, as Linux's `tcp_close` does for received
+   * bytes never read. Unix connections have no entry: their reset needs the host's write to fail
+   * EPIPE and leave ECONNRESET for the read, which it does not yet.
+   */
+  private unread = new Map<number, number>()
   private outbound = new Map<number, OutboundSocket>()
   private pending = new Map<number, Set<number>>()
   private pathListeners = new Map<number, PathBinding>()
@@ -236,6 +243,7 @@ export class NetHelper {
         }
         return
       case NetRequestType.TCP_READ:
+        this.acknowledge(req.id, req.bytes)
         this.sockets.get(req.id)?.consumed(req.bytes)
         this.outbound.get(req.id)?.consumed(req.bytes)
         return
@@ -268,6 +276,7 @@ export class NetHelper {
     this.pathBacklog.clear()
     this.pathOperations.clear()
     this.sockets.clear()
+    this.unread.clear()
     this.outbound.clear()
     this.pending.clear()
     this.fetches.clear()
@@ -572,6 +581,10 @@ export class NetHelper {
         },
         end: () => sink.end(),
         reset: () => sink.error("the network stopped"),
+        // A server that resets sends no end: the request fails in its place.
+        peerClosed: (reset) => {
+          if (reset) sink.error("the server reset the connection")
+        },
       },
       host,
     )
@@ -662,6 +675,8 @@ export class NetHelper {
     let sending = Promise.resolve()
     return {
       data: (bytes: Uint8Array) => {
+        const unread = this.unread.get(id)
+        if (unread !== undefined) this.unread.set(id, unread + bytes.byteLength)
         sending = sending.then(() => this.writeChunks(id, bytes))
       },
       end: () => {
@@ -690,6 +705,7 @@ export class NetHelper {
   ): void {
     const conn = this.nextConn++
     this.sockets.set(conn, socket)
+    if (peer.family !== "Unix") this.unread.set(conn, 0)
     this.pending.get(listener)?.add(conn)
     void this.ring.write(listener, Kind.Conn, json({ conn, peer, local } satisfies NewConn))
     socket.receive(this.socketSink(conn))
@@ -909,6 +925,7 @@ export class NetHelper {
     const socket = this.sockets.get(conn)
     if (!socket) return this.close(conn)
     this.sockets.delete(conn)
+    this.unread.delete(conn)
     socket.close(true)
   }
 
@@ -940,6 +957,7 @@ export class NetHelper {
       if (typeof connected === "number")
         return [connected === BACKLOG_FULL ? TCP_REFUSED : connected, 0]
       this.sockets.set(req.id, connected.socket)
+      this.unread.set(req.id, 0)
       return [0, connected.port]
     }
     if (!this.connectRequest) return [UNSUPPORTED, 0]
@@ -1220,6 +1238,12 @@ export class NetHelper {
 
   // ---------- listeners and connections ----------
 
+  /** The guest read `bytes` of a loopback connection's ring data. */
+  private acknowledge(id: number, bytes: number): void {
+    const unread = this.unread.get(id)
+    if (unread !== undefined) this.unread.set(id, unread - bytes)
+  }
+
   private close(id: number): void {
     const lookup = this.lookups.get(id)
     if (lookup) {
@@ -1232,7 +1256,9 @@ export class NetHelper {
     const socket = this.sockets.get(id)
     if (socket) {
       this.sockets.delete(id)
-      socket.close()
+      const unread = this.unread.get(id) ?? 0
+      this.unread.delete(id)
+      socket.close(unread > 0)
       return
     }
     const outbound = this.outbound.get(id)

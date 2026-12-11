@@ -18,16 +18,15 @@ Fix: install a stdio stream with the rights of its direction (read for 0, write 
 let a pipe stream say which ends it holds. Add a test that hangs up a stdio pipe stream's reader and
 polls fd 1.
 
-## A host connection's close with unread bytes resets the peer
+## A host Unix connection's close with unread bytes resets the peer
 
-A kernel socket that closes with received bytes unread resets its loopback peer, as Linux's
-`tcp_close` does. A connection owned through the `NetHelper` ring (the worker host API, used by
-Preview 1 guests) does not. The bytes it received sit in the host's `chunks`, where
-`LoopbackSocket.close` cannot see them, and the helper's `close(id)` calls `socket.close()` with no
-reset, so the peer reads EOF where Linux gives `ECONNRESET`.
+A loopback TCP connection owned through the `NetHelper` ring resets its peer when it closes with
+bytes the guest never acknowledged with `tcp-read`, as Linux's `tcp_close` does. A Unix stream
+connection on the ring still closes with an end, where Linux's `unix_release_sock` resets the peer
+for unread bytes. Resetting it needs the host API to report the peer's reset as Linux's Unix
+sockets do: a write fails `EPIPE` and the read reports `ECONNRESET` after the queued bytes. The
+host connection keeps one sticky error today and reports it on every write.
 
-Fix: `LoopbackSocket` counts the bytes it delivered to its sink minus the bytes the reader credited
-back. A non-zero count at close means the owner left bytes unread, and the close resets the peer.
-That covers the helper path without a new field in its close request, and the kernel endpoint's
-`recvQueue` check then reduces to the same count. Add a test that closes a host connection with
-unread bytes and expects the peer to read `ECONNRESET` and poll `IN | OUT | ERR | HUP`.
+Fix: let a host Unix connection fail a write after its peer's close with `EPIPE` and keep a reset
+for the read, then count unread bytes for Unix ring connections in `NetHelper` as for TCP. Extend
+`tests/network-unix.test.ts`'s full-close test to read `ECONNRESET` after the delivered bytes.
