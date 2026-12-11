@@ -176,7 +176,8 @@ export class PathCleanup {
       },
     )
     this.closing.set(scope, closed)
-    this.track(closed)
+    // `closed` records its own failure, so tracking it cannot reject.
+    void this.track(closed)
   }
 
   /** True while any lease, scope or admitted operation still needs the filesystem. */

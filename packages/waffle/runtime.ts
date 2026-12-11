@@ -753,7 +753,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         kill,
         async signal(signal) {
           if (signal === 9) {
-            kill()
+            // The result is already marked handled; a signal settles on delivery, not on exit.
+            void kill()
             return
           }
           await (await pending).signal(signal)
