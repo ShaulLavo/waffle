@@ -24,7 +24,7 @@ import {
 } from "../packages/waffle/memory/wasm-format.ts"
 import { guestModule } from "../packages/waffle/tests/threads-guest-module.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
-import { stageProgram } from "./program-build-tools.ts"
+import { stagedProgramFiles, stageProgram } from "./program-build-tools.ts"
 import { validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
 import {
@@ -79,6 +79,10 @@ test("staging prepares the stripped program and publishes its receipt module", s
     assert.notDeepEqual(receipt.output, strip.output, "instrumentation changes the bytes")
     assert.deepEqual(preparedReceiptOf(receipt), step.receipt)
     validateProgramDerivation(receipt, bytes, undefined, undefined, wafflifyPreparation)
+    assert.deepEqual(
+      readdirSync(dirname(output)).toSorted(),
+      stagedProgramFiles("program", { prepare: wafflifyPreparation }).toSorted(),
+    )
     assert.equal(
       readFileSync(output.replace(/\.wasm$/, "-prepared.ts"), "utf8"),
       preparedReference("program", step.receipt),
@@ -152,6 +156,10 @@ test("a prepared program's symbols bind through the receipt's function map", sta
     const names = ["_start", "outer", "inner_trap"]
     const { receipt, output, bytes } = staged(directory, namedWasiFixture(names), true)
     const sidecar = readFileSync(output.replace(/\.wasm$/, "-symbols.json"))
+    assert.deepEqual(
+      readdirSync(dirname(output)).toSorted(),
+      stagedProgramFiles("program", { prepare: wafflifyPreparation, emitSymbols: true }).toSorted(),
+    )
     validateProgramDerivation(receipt, bytes, undefined, sidecar, wafflifyPreparation)
     const parsed = JSON.parse(sidecar.toString())
     const { functions, source } = preparedReceiptOf(receipt)

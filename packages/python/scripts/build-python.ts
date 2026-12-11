@@ -266,6 +266,9 @@ export function pythonGuestVerification(sdk?: string): WasiGuestVerification {
   return sdk === undefined ? checks : { sdk, ...checks }
 }
 
+/** How the interpreter is staged: prepared by the wafflify step, without a symbol sidecar. */
+export const pythonStagingOptions = { prepare: wafflifyPreparation } as const
+
 export function stagePythonArtifact(source: string, output: string, sdk?: string) {
   const manifest = validatePythonPayload(source)
   const wasmPath = resolve(source, "python.wasm")
@@ -297,7 +300,7 @@ export function stagePythonArtifact(source: string, output: string, sdk?: string
     resolve(output, "python.wasm"),
     verification,
     resolve(source, "python-build.json"),
-    { prepare: wafflifyPreparation },
+    pythonStagingOptions,
   )
   cpSync(resolve(source, "python-files"), tree, {
     recursive: true,

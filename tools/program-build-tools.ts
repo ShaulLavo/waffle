@@ -534,6 +534,20 @@ export interface StageProgramOptions {
   readonly prepare?: ProgramPreparation
 }
 
+/** The files `stageProgram` publishes for `<base>.wasm` under these options, the program
+ * included. tools/program-wafflify.test.ts checks the list against what staging writes. */
+export function stagedProgramFiles(
+  base: string,
+  options: Pick<StageProgramOptions, "emitSymbols" | "prepare"> = {},
+): readonly string[] {
+  const symbols = options.emitSymbols ? [`${base}-symbols.json`, `${base}-symbols.ts`] : []
+  const companion = options.prepare?.companion
+  return [`${base}.wasm`, `${base}.wasm.gz`, `${base}.wasm.br`, `${base}-program.json`].concat(
+    symbols,
+    companion ? [`${base}${companion.suffix}`] : [],
+  )
+}
+
 type BytesIdentity = ReturnType<typeof programBytesIdentity>
 
 interface SymbolsReceipt {
