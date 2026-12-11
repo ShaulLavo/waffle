@@ -1,3 +1,4 @@
+import { omittedOr } from "../core/omitted.js"
 import { initializeCommandExec } from "./command-transfer.js"
 import { refuseUnmappableEndpoint } from "../core/descriptor-adopt.js"
 import {
@@ -361,7 +362,7 @@ export function createInitialWorkerProcessTransport(
   } = {},
 ): WorkerProcessTransport {
   const capacity = options.capacity ?? 1024
-  const cwd = checkedProcessCwd(options.cwd === undefined ? "/" : options.cwd)
+  const cwd = checkedProcessCwd(omittedOr(options.cwd, "/"))
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 65536)
     throw new RangeError("invalid process directory capacity")
   const identities = new ProcessIdentityAllocator(options.identity)

@@ -1,3 +1,4 @@
+import { omittedOr } from "../core/omitted.js"
 import { admitProcessObservation } from "./observation.js"
 import { wakeDirectory, type DirectoryHandle } from "./directory.js"
 import {
@@ -330,8 +331,7 @@ export class ProcessSupervisor {
       this.table.job(options.job)?.jobLifetime === JobLifetime.CALLER_FATAL
     )
       throw new ProcessError(ProcessErrno.NOTSUP, "external roots cannot join caller-fatal jobs")
-    const initialCwd = options.cwd
-    const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd)
+    const cwd = checkedProcessCwd(omittedOr(options.cwd, "/"))
     const pid = options.pid ?? this.table.identities.pid()
     this.table.checkPid(pid, options.outcome)
     const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(options),
