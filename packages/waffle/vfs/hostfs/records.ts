@@ -176,9 +176,14 @@ export function createRecord(fields: NewRecord, clock: VersionClock): HostRecord
   }
 }
 
-/** Whether `stat` names the same host inode as `record`. */
+/**
+ * Whether `stat` names the same host inode as `record`. ext4 and others hand a freed inode number
+ * to the next object created, so a symlink or FIFO put where a removed file was can carry its
+ * number; an object's type never changes, so a different type is a different object.
+ */
 export function sameHostInode(record: HostRecord, stat: HostStat): boolean {
-  return stat.dev === record.hostDev && stat.ino === record.hostIno
+  if (stat.dev !== record.hostDev || stat.ino !== record.hostIno) return false
+  return (stat.mode & S_IFMT) === (record.stat.mode & S_IFMT)
 }
 
 export interface RecordView {

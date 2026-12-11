@@ -5,6 +5,7 @@ import {
   mkdirSync,
   openSync,
   renameSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -166,16 +167,26 @@ async function symlinkSwapMidWalk(): Promise<void> {
   })
 }
 
+/** The file the swap scenarios replace. */
+const FILE_NAME = "f.txt"
+
 /**
  * A file a host process replaces, by a symlink to an outside file or by a FIFO, between its
- * lookup and its data open. The open checks identity on an `O_PATH` handle first, so nothing but
+ * lookup and its data open. ext4 hands the freed inode number straight to the replacement, so
+ * `fstat` on a handle opened by the file's name reports the removed file's number, as it would
+ * there. The open checks identity, type included, on an `O_PATH` handle first, so nothing but
  * the file looked up is ever opened for data.
  */
 async function swappedBeforeDataOpen(replace: (path: string, outside: string) => void) {
   await withTree(async ({ root, outside }) => {
-    writeFileSync(join(root, "f.txt"), "inside")
+    writeFileSync(join(root, FILE_NAME), "inside")
+    const removed = statSync(join(root, FILE_NAME), { bigint: true })
     const opened: number[] = []
-    const calls = hostCallsWith(({ base }) => ({
+    const calls = hostCallsWith(({ base, nameOf }) => ({
+      fstat: async (handle) => {
+        const stat = await base.fstat(handle)
+        return nameOf(handle) === FILE_NAME ? { ...stat, ino: removed.ino } : stat
+      },
       reopenRead: async (handle) => {
         opened.push((await base.fstat(handle)).mode & S_IFMT)
         return base.reopenRead(handle)
@@ -183,9 +194,9 @@ async function swappedBeforeDataOpen(replace: (path: string, outside: string) =>
     }))
     const driver = await HostDirectoryDriver.open(root, { calls })
     try {
-      const file = await lookupIn(driver, driver.rootInode, "f.txt")
-      unlinkSync(join(root, "f.txt"))
-      replace(join(root, "f.txt"), outside)
+      const file = await lookupIn(driver, driver.rootInode, FILE_NAME)
+      unlinkSync(join(root, FILE_NAME))
+      replace(join(root, FILE_NAME), outside)
       await rejectsWith(driver.readRange(ROOT_CALLER, file, 0n, new Uint8Array(1)), Errno.ENOENT)
       assert.deepEqual(opened, [])
     } finally {
