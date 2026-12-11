@@ -460,6 +460,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   // beside the rest of bootstrap and installs before the first adoption.
   const relayedEndpoints = fs.relayedEndpoints()
   relayedEndpoints.catch(() => {})
+  // Images of a threaded process also adopt each other's synthetic `/etc` files.
+  const relayedSyntheticFiles = req.sharedMemory ? fs.relayedSyntheticFiles() : undefined
+  relayedSyntheticFiles?.catch(() => {})
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
     fs,
@@ -1270,6 +1273,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       wasi.descriptors,
       relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
     )
+    if (relayedSyntheticFiles) (await relayedSyntheticFiles)(wasi.descriptors)
     // An image of a threaded process reaches the root's page destinations another image bound
     // through its own terminal output.
     if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)

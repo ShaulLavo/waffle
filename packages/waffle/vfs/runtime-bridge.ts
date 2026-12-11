@@ -614,8 +614,8 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
 
   /**
    * Load the relay for synthetic files a table adopts from another realm, such as another lane's
-   * `/etc/hosts`, and return its installer. No process Worker installs it by default: only a lane
-   * that serves those files asks for it.
+   * `/etc/hosts`, and return its installer. Only the images of a threaded process install it: a
+   * spawn or exec never carries a synthetic file, so no other process Worker adopts one.
    */
   async relayedSyntheticFiles(): Promise<(...install: RelayedSyntheticInstall) => void> {
     const { installRelayedSyntheticEndpoints } = await loadRelayChunk(this.loadSyntheticRelay)
