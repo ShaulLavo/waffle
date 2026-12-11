@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
-import { FilesystemError, type FileHandle } from "../core/filesystem.js"
+import { FilesystemError } from "../core/filesystem.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { OpenAccess } from "../core/open-access.js"
+import { RIGHT_FD_READ } from "../core/rights.js"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
 import { VfsGuestClient } from "../vfs/transport/guest-client.js"
 import { TestVfs } from "./vfs-test-fs.js"
@@ -15,12 +16,6 @@ function testVfs(options: ConstructorParameters<typeof TestVfs>[0] = {}): TestVf
   const fs = new TestVfs(options)
   cleanup.push(() => fs.close())
   return fs
-}
-
-/** The node kind an open handle records (white-box: no public call reports it). */
-function recordedKind(fs: TestVfs, handle: FileHandle): string | undefined {
-  const handles = (fs as unknown as { handles: Map<FileHandle, { nodeKind?: string }> }).handles
-  return handles.get(handle)?.nodeKind
 }
 
 const PAGE_WAIT_REFUSAL = "Atomics.wait cannot be called in this context"
@@ -91,13 +86,14 @@ test("a blocking release the thread refuses fails loudly instead of leaking the 
 
 test("openAsync records the kind of node it opened", async () => {
   const fs = testVfs()
-  fs.writeFile("/plain", new TextEncoder().encode("x"))
-  const file = await fs.openAsync("/plain", { access: OpenAccess.READ })
-  // Opened without `directory`, the root is still recorded as a directory.
+  // Opened without `directory`, the root is still recorded as a directory: a granted reopen asking
+  // for write access opens it as a directory, which a node recorded as a file would refuse.
   const root = await fs.openAsync("/", { access: OpenAccess.READ })
-  expect(recordedKind(fs, file)).toBe(NodeKinds.FILE)
-  expect(recordedKind(fs, root)).toBe(NodeKinds.DIRECTORY)
-  await fs.releaseAsync(file)
+  const grant = { base: RIGHT_FD_READ, inheriting: 0n, authority: fs.preopen("/") }
+  const reopened = fs.retain(root, { access: OpenAccess.WRITE, grant })
+  expect(reopened).not.toBe(root)
+  expect(fs.stat(reopened).kind).toBe(NodeKinds.DIRECTORY)
+  fs.release(reopened)
   await fs.releaseAsync(root)
 })
 
