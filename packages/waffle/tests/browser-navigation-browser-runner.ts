@@ -116,6 +116,6 @@ try {
   await lifecycle.init()
   for (const engine of process.argv.slice(2)) await verifyEngine(engine)
 } finally {
-  server.stop(true)
+  await server.stop(true)
   await lifecycle.close()
 }

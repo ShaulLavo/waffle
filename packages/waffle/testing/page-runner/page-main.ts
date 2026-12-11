@@ -131,7 +131,8 @@ export function startPage<R>(suite: PageSuite<R>): void {
   window.addEventListener("pagehide", () => {
     reporter.cancelDelivery("Document hidden")
     reporter.observation.retired = true
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
   })
   window.addEventListener("error", (event) => pageError(event.message))
   window.addEventListener("unhandledrejection", (event) => pageError(String(event.reason)))

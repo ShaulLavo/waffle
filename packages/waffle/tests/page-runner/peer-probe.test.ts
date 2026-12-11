@@ -70,7 +70,8 @@ async function heldProbe(hold: Hold): Promise<void> {
           const document = driver.windows.get(driver.selected)
           if (!document) throw new Error("Coordinator document missing")
           expect(document.config.role).toBe("case")
-          document.reporter.stop()
+          // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+          void document.reporter.stop()
           driver.armed = true
           if (hold === "predecessor") return host.script(`return '${marker}';`)
           await host.sleep(10_000)

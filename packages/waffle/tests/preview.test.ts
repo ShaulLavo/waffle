@@ -27,7 +27,8 @@ function fixture(response = "hello") {
             ["content-length", "999"],
           ],
         })
-        sink.data(encoder.encode(response))
+        // The test reads the response through the router; it does not wait for receipt credit.
+        void sink.data(encoder.encode(response))
         sink.end()
       })
       return true
@@ -35,7 +36,8 @@ function fixture(response = "hello") {
     connect(_port, sink) {
       return {
         write(bytes) {
-          sink.data(bytes.slice())
+          // The test reads the response through the router; it does not wait for receipt credit.
+          void sink.data(bytes.slice())
         },
         close() {
           sink.end()
@@ -425,7 +427,8 @@ test("synchronous transports finish without dropping their response", async () =
   f.router.register(8123, {
     request(_port, _request, sink) {
       sink.head({ status: 200, statusText: "OK", headers: [] })
-      sink.data(encoder.encode("sync"))
+      // A synchronous transport hands over its body without waiting for receipt credit.
+      void sink.data(encoder.encode("sync"))
       sink.end()
       return true
     },

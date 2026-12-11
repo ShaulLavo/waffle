@@ -46,6 +46,6 @@ test("reference host routes initial requests, queries, POST bodies and assets th
   } finally {
     host.close()
     await native.close()
-    app.stop(true)
+    await app.stop(true)
   }
 })
