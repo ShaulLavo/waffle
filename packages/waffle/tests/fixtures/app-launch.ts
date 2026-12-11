@@ -1,10 +1,12 @@
 import type { Runtime } from "../../runtime.js"
 import type { SupervisedHost } from "../support/process-host.js"
+import { adoptPageRoot } from "../support/page-root.js"
 
 /**
- * Register `/app` on a test adapter that launches with `launch`, then start it as the only child of
- * a new root on `host`, the runtime's injected process host. Resolves before the start settles,
- * with that start as `starting`.
+ * Register `/app` on a test adapter that launches with `launch`, then spawn it through the process
+ * owner as the only child of a page runtime root. `host` is the runtime's injected process host,
+ * and the runtime needs a process-owner Worker. Resolves once the page admitted the child, before
+ * its start settles, with that start as `starting`.
  */
 export async function startApp(
   runtime: Runtime,
@@ -18,14 +20,7 @@ export async function startApp(
     cooperative: true,
   })
   const supervisor = await host.supervisor(runtime)
-  const root = supervisor.createRoot()
-  const child = supervisor.reserveSpawn(root, {
-    executable: "/app",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
+  const root = await adoptPageRoot(runtime)
+  const child = await root.spawn({ executable: "/app" })
   return { starting: supervisor.start(child) }
 }
