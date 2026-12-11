@@ -1,9 +1,10 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-command.ts"
 import { installStorageBudget } from "./browser-matrix-fixture.ts"
+import { sourceClosure } from "./helpers/source-graph.ts"
 import { testCap } from "./subprocess-caps.ts"
 
 /**
@@ -278,6 +279,11 @@ try {
 }
 `
 
+/** The matrix command and the supervisor it launches by path. */
+const supervisorEntries = ["scripts/test-browser.ts", "scripts/browser-supervisor.ts"]
+/** Written by `installStorageBudget`, so the copy leaves it alone. */
+const STORAGE_BUDGET = "testing/storage-run-budget.ts"
+
 async function matrix(failing: readonly string[]): Promise<void> {
   return realMatrixLimit(() => runMatrix(failing))
 }
@@ -290,17 +296,11 @@ async function runMatrix(failing: readonly string[]): Promise<void> {
     await mkdir(join(root, "tests"))
     await mkdir(join(root, "testing"))
     await installStorageBudget(root)
-    await copyFile(
-      join(import.meta.dir, "../scripts/test-browser.ts"),
-      join(root, "scripts/test-browser.ts"),
-    )
-    await copyFile(
-      join(import.meta.dir, "../scripts/owned-command.ts"),
-      join(root, "scripts/owned-command.ts"),
-    )
-    for (const name of ["browser-command.ts", "browser-supervisor.ts"])
-      await copyFile(join(import.meta.dir, "../scripts", name), join(root, "scripts", name))
-    await copyFile(join(import.meta.dir, "../testing/pidfd.ts"), join(root, "testing/pidfd.ts"))
+    // The real command and supervisor, with every module they import; the budget is stubbed.
+    for (const path of sourceClosure(supervisorEntries, [STORAGE_BUDGET])) {
+      await mkdir(dirname(join(root, path)), { recursive: true })
+      await copyFile(join(import.meta.dir, "..", path), join(root, path))
+    }
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry)
     for (const runner of runners
       .concat(isolatedBase, [notification, assetRecovery, notificationFairness])
