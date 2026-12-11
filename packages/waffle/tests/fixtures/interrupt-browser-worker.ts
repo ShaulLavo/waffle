@@ -1,4 +1,5 @@
 import { fatalInterrupt } from "../../interrupt/check"
+import { reviveOutcome } from "../../proc/outcome"
 import { Wasi } from "../../core/wasi"
 import { VfsRuntimeClient } from "../../vfs/runtime-bridge"
 import { InterruptWord } from "./interrupt-browser-loops"
@@ -16,9 +17,10 @@ scope.onmessage = ({ data }: MessageEvent<InterruptWorkerRequest>) => {
   if (data.kind === "loop") {
     const words = new Int32Array(data.memory.buffer)
     try {
+      const outcome = reviveOutcome(data.outcome)
       const instance = new WebAssembly.Instance(data.module, {
         env: { memory: data.memory },
-        runtime_proc: { __waffle_fatal: () => fatalInterrupt(data.outcome) },
+        runtime_proc: { __waffle_fatal: () => fatalInterrupt(outcome) },
       })
       scope.postMessage({ kind: InterruptWorkerReply.running })
       ;(instance.exports[data.shape] as () => void)()

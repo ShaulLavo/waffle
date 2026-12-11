@@ -30,6 +30,16 @@ export function createAuthorityProgram(
   )
 }
 
+/**
+ * Parsed files kept across programs, by compiler options, parse target and path, so repeated
+ * scans of one tree, as the authority tests run, parse the declaration libraries and unchanged
+ * runtime modules once. A file is bound once, under the options of the first program that uses
+ * it, so the key includes the options, as the language service's document registry keys its
+ * buckets by compilation settings. Only the text check keeps an entry current: a file whose text
+ * changed, such as a test overlay, is parsed again and replaces the old entry.
+ */
+const parsedFiles = new Map<string, ts.SourceFile>()
+
 export function createReadOnlyProgram(
   files: readonly string[],
   options: ts.CompilerOptions,
@@ -38,5 +48,16 @@ export function createReadOnlyProgram(
   const host = ts.createCompilerHost(options)
   const read = host.readFile
   host.readFile = (file) => readFile?.(file) ?? read(file)
+  const settings = JSON.stringify(options)
+  host.getSourceFile = (fileName, target) => {
+    const text = host.readFile(fileName)
+    if (text === undefined) return undefined
+    const key = `${settings}\0${JSON.stringify(target)}\0${fileName}`
+    const parsed = parsedFiles.get(key)
+    if (parsed?.text === text) return parsed
+    const file = ts.createSourceFile(fileName, text, target)
+    parsedFiles.set(key, file)
+    return file
+  }
   return ts.createProgram({ rootNames: files, options, host })
 }
