@@ -1,7 +1,7 @@
 # Host the Waffle relay
 
 Download the Linux x86-64 or AArch64 musl archive and its SHA-256 file from the matching
-[`@waffle-os/relay` release](https://github.com/ShaulLavo/waffle/releases). Verify the archive with
+[`@waffle-os/relay` release](https://github.com/waffle-computer/kernel/releases). Verify the archive with
 `sha256sum -c` before extracting it. The archive contains the `waffle-relay` executable and its
 dependency license inventory. For container hosting, pin the released image by digest.
 
@@ -75,11 +75,11 @@ server=$(bun run --cwd packages/waffle-relay server:build)
 Development mode binds loopback, accepts explicit loopback overrides, and prints a short-lived
 token to stderr. Keep this output local. `bun run relay:check` checks the client build, types,
 tests and packed exports, including clean npm and Bun installs. The
-[conformance suite](https://github.com/ShaulLavo/waffle/blob/main/packages/waffle-relay/conformance/README.md) checks the running server.
+[conformance suite](https://github.com/waffle-computer/kernel/blob/main/packages/waffle-relay/conformance/README.md) checks the running server.
 
 ## Publish the server image
 
-Dispatch `relay-image.yml` on main in `ShaulLavo/waffle`. The workflow builds the Linux x86-64
+Dispatch `relay-image.yml` on main in `waffle-computer/kernel`. The workflow builds the Linux x86-64
 musl image, runs WebSocket and forced WebTransport smoke rows, and publishes the tested OCI archive
-to `ghcr.io/shaullavo/waffle-relay`. Use the attested digest from the workflow receipt. Mount the
+to `ghcr.io/waffle-computer/waffle-relay`. Use the attested digest from the workflow receipt. Mount the
 config at `/etc/waffle-relay/relay.json` and supply the protected signing secret binding.

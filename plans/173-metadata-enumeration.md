@@ -1,7 +1,7 @@
 # Metadata and directory enumeration
 
-Status: Done. Both fixes merged on October 25, 2026. [PR #133](https://github.com/ShaulLavo/waffle/pull/133)
-shipped [file link counts](../docs/file-link-counts.md). [PR #136](https://github.com/ShaulLavo/waffle/pull/136)
+Status: Done. Both fixes merged on October 25, 2026. [PR #133](https://github.com/waffle-computer/kernel/pull/133)
+shipped [file link counts](../docs/file-link-counts.md). [PR #136](https://github.com/waffle-computer/kernel/pull/136)
 shipped [directory pages](../docs/directory-pages.md) and bounded WASI `fd_readdir`.
 The original plan and source grants remain below as history.
 

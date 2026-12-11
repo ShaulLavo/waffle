@@ -18,7 +18,7 @@ bun scripts/program-release.ts --tag "$PROGRAM_TAG" --out "$OUTPUT" \
 
 The script derives program family asset URLs under
 `https://github.com/<repository>/releases/download/<tag>/`. The default repository is
-`ShaulLavo/waffle`. `--asset-origin URL` instead places them under `<URL>/<tag>/`, for example
+`waffle-computer/kernel`. `--asset-origin URL` instead places them under `<URL>/<tag>/`, for example
 `https://packages.waffleos.dev/v1/program-releases`. The origin must be a plain HTTPS prefix. The
 release then packs every family-to-family edge and corresponding-source URL against that origin.
 The npm and GitHub release publisher accepts only GitHub-origin releases, so the workflow's

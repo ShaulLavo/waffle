@@ -3,12 +3,12 @@
   "implementation": "Original TypeScript adapter; no cli/cli or go-gh source is bundled.",
   "fixtures": {
     "cases.json": {
-      "sha256": "13ab992cc75fae7f3e1280ea300fea75416a3a80f93c288e2a4f7ca48f153b19",
+      "sha256": "ab1ad17e12ce7c7d2610cbae8134f208bb1dd71e5c0f87547b27e78be004a3fc",
       "oracle": "gh 2.103.0",
       "collectedAt": "2026-10-30"
     },
     "online-oracle.json": {
-      "sha256": "ede6639100eacde37412f691bc54a88e3c455790589dc196923413e3ca920fce",
+      "sha256": "321e262c8105c2274bea4cfe07811f76fc9e5336b190ea3d2c9bbbd4b1650a31",
       "oracle": "gh 2.103.0 public read-only observations",
       "collectedAt": "2026-10-30"
     }
