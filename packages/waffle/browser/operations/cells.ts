@@ -19,7 +19,8 @@ export const Field = {
 
 export const OPERATION_SLOTS = 16
 const ROW_WORDS = Object.keys(Field).length
-export const OPERATION_BYTES = OPERATION_SLOTS * ROW_WORDS * 8
+const ROW_BYTES = ROW_WORDS * BigInt64ArrayConstructor.BYTES_PER_ELEMENT
+export const OPERATION_BYTES = OPERATION_SLOTS * ROW_BYTES
 export const MAX_VALUE = 0xffffffff
 const MASK = 0xffffffffn
 
@@ -48,11 +49,7 @@ export class OperationCells {
   readonly #words: BigInt64Array
   readonly #tag: bigint
   constructor(binding: OperationBinding | GuestOperationBinding) {
-    this.#words = new BigInt64ArrayConstructor(
-      binding.buffer,
-      binding.slot * ROW_WORDS * 8,
-      ROW_WORDS,
-    )
+    this.#words = new BigInt64ArrayConstructor(binding.buffer, binding.slot * ROW_BYTES, ROW_WORDS)
     this.#tag = BigIntConstructor(binding.captureId)
   }
   read(index: number): number | undefined {
