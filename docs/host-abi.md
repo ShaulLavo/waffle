@@ -875,29 +875,16 @@ an observed worker failure). The supervisor handles the selected startup failure
 regardless of which producer selected the result; a competing exit or signal emits none.
 The generic worker does not also emit this startup diagnostic.
 
-For a child spawned through `runtime_proc`, the typed START_FAILED outcome and the optional
-`spawn_error` query let its guest parent inspect the failure. Waffle's generic startup fallback writes zero
-bytes to that child's stdio, pipes or terminal, including failures during registry resolution,
-lazy loading, invalid Wasm, missing `_start` and adapter entry. The full error and stack are
-reported once through the broker's host-side diagnostic channel (`onError`, or `console.error`
-by default), the same channel used for worker cleanup errors. A registered controller's
-`startFailed(error, active)` hook still runs unchanged; adapters own any output from that hook.
-The parent owns its user-facing diagnostic and may print a shell error or emit a spawn error.
-This policy applies to every generation, including grandchildren and retained orphan spawns.
-
-The broker identifies these children by **both** a nonzero immutable process-table `parentPid`
-and an admitted worker-process transport (`transportFor(pid)`). `controlParent` is not suitable:
-it can be compressed to zero when ancestors are reaped. An adopted runtime root has
-`parentPid === 0`, even though it has a transport. Embedder-controlled launches via the host
-supervisor have no admitted `runtime_proc` transport, even when they have a nonzero bookkeeping
-parent PID. Those roots keep the generic `runtime: process start failed: ...` line on stderr
-unless their controller supplies its own hook; they have no runtime_proc parent consuming it.
-There is no configuration switch.
-
-For an inherited pipe, the broker retains an independent diagnostic-only writer lifetime:
-the worker may release its imported endpoint before the final error acknowledgement. Bootstrap
-closes the diagnostic-only lifetime synchronously when executable entry commits, before guest
-code runs; normal guest stderr closure therefore produces EOF without an extra broker turn.
+Every launched image is a child its process owner admitted, so a parent always consumes its
+START_FAILED. The typed outcome and the optional `spawn_error` query let that parent inspect the
+failure. Waffle's generic startup fallback writes zero bytes to the child's stdio, pipes or
+terminal, including failures during registry resolution, lazy loading, invalid Wasm, missing
+`_start` and adapter entry. The full error and stack are reported once through the broker's
+host-side diagnostic channel (`onError`, or `console.error` by default), the same channel used for
+worker cleanup errors. A registered controller's `startFailed(error, active)` hook still runs
+unchanged; adapters own any output from that hook. The parent owns its user-facing diagnostic and
+may print a shell error or emit a spawn error. This policy applies to every generation, including
+grandchildren and retained orphan spawns. There is no configuration switch.
 A selected startup failure instead retains that lifetime through error acknowledgement and cleanup;
 for a suppressed runtime_proc child it is released without writing any diagnostic bytes.
 
@@ -1010,8 +997,8 @@ already had its only failure condition (a missing memory export) checked.
 A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
 record the bootstrap carries holds one claim word for that Worker image: the process
 transport, the filesystem connection and the filesystem identity nested in the transport,
-the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, the startup stderr
-endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
+the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, and the
+serialized outcome and its tagged diagnostic. The broker publishes user
 spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
 constructing `WorkerProcessClient`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a

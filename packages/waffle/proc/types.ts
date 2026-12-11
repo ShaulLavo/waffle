@@ -286,8 +286,14 @@ export interface SpawnReservation {
   jobStopAck?: ControlCells | SharedArrayBuffer
   outcome?: OutcomeWord | SharedArrayBuffer
 }
+/** An owner-admitted spawn's published row: the supervisor adopts these values unchanged. */
 export interface AdmittedSpawnReservation extends SpawnReservation {
   readonly processIdentity: LogicalProcessIdentity
+  readonly observation: ProcessObservationTransfer
+  nativeReturn(): void
+  pid: number
+  job: number
+  rootPid: number
 }
 export interface ProcessHandle {
   /** Physical teardown only: revoked shared buffers are never reused, even after this returns. */

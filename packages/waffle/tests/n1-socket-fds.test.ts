@@ -39,7 +39,7 @@ import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-co
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js"
 import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js"
 import { PipePublicationRegistry } from "../proc/pipe/registry.js"
-import { checkInheritedDescriptor } from "../proc/supervisor/helpers.js"
+import { resolveSpawnSources } from "../proc/client-fork.js"
 import { ProcessErrno, ProcessError } from "../proc/types.js"
 import {
   WorkerProcessClient,
@@ -759,15 +759,22 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       { kind: "socket", kernelFd: 7 },
     ])
 
-    // 2. Spawn admission: kernel-backed socket allowed; legacy non-kernel socket still ENOTSUP.
+    // 2. The client's spawn admission: kernel-backed socket allowed; legacy non-kernel socket
+    // still ENOTSUP.
+    const inherit = (descriptors: DescriptorTable, fd: number) =>
+      resolveSpawnSources(descriptors, {
+        executable: "/bin/child",
+        argv: ["/bin/child"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [{ child: 3, parent: fd }],
+      })
     const legacyTable = new DescriptorTable()
     const legacyFd = legacyTable.open(makeLegacySocketStream(), RIGHT_FD_READ, 0n)
-    expect(() => checkInheritedDescriptor(legacyTable, legacyFd)).toThrow(ProcessError)
-    try {
-      checkInheritedDescriptor(legacyTable, legacyFd)
-    } catch (err) {
-      expect((err as ProcessError).errno).toBe(ProcessErrno.NOTSUP)
-    }
+    expect(() => inherit(legacyTable, legacyFd)).toThrow(
+      expect.objectContaining({ errno: ProcessErrno.NOTSUP }),
+    )
 
     // 3. Full live kernel: spawnFds, STAGE_CONTEXT (posix_spawn with socket dup2 + CLOEXEC), ExecStaging, and Phase 1 fork!
     const parentIdentity = sharedFs.createIdentity()
@@ -811,7 +818,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         0n,
         () => parentFs.release(keepHandle),
       )
-      expect(() => checkInheritedDescriptor(parentWasi.descriptors, keepFd)).not.toThrow()
+      expect(inherit(parentWasi.descriptors, keepFd)).toHaveLength(1)
 
       // WorkerProcessClient.ownerRequest exports kernel-backed socket cleanly.
       const rootTransport = createWorkerProcessTransport({

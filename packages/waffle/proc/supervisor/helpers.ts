@@ -1,12 +1,5 @@
 import { allocateSharedControl } from "../../memory/control.ts"
-import {
-  DescriptorTable,
-  MAX_DESCRIPTOR,
-  OpenDescription,
-  descriptorKernelFd,
-  isKernelSocket,
-  type Descriptor,
-} from "../../core/descriptors.js"
+import { DescriptorTable } from "../../core/descriptors.js"
 import {
   controlLoad,
   controlNotify,
@@ -14,7 +7,7 @@ import {
   TaggedCells,
   type ControlCells,
 } from "../control.js"
-import { directoryState, type DirectoryHandle } from "../directory.js"
+import { directoryJobIdentity, directoryState, type DirectoryHandle } from "../directory.js"
 import { isInt32Array, isSharedArrayBuffer } from "../intrinsics/host.js"
 import { captureNativeReturn, createPresetDirectoryObservation } from "../observation.js"
 import { claimOutcome, outcomeWord, publishWaitStopEvent, readOutcome } from "../outcome.js"
@@ -25,10 +18,8 @@ import {
   createSignalState,
   defaultSignalTerminates,
   encodeJobStop,
-  initializeSpawnSignals,
   requestSignal,
   resetImageSignalsWithStop,
-  signalMask,
   stopsByDefault,
   SignalAction,
 } from "../signals.js"
@@ -46,15 +37,14 @@ import {
   snapshotLogicalProcessIdentity,
   snapshotSpawnWorker,
   type CommandProcessContext,
-  type DescriptorBinding,
   JobLifetime,
   type LogicalProcessIdentity,
   type ProcessContext,
   type ProcessExit,
   type ProcessHandle,
-  type ProcessKind,
   type SharedJobIdentity,
   type SpawnRequest,
+  type AdmittedSpawnReservation,
   type SpawnReservation,
 } from "../types.js"
 import { NodeKinds } from "../../core/node-kinds.js"
@@ -108,10 +98,6 @@ function signalWord(source?: ControlCells | SharedArrayBuffer): ControlCells {
   return word
 }
 
-function validFd(fd: number): boolean {
-  return Number.isInteger(fd) && fd >= 0 && fd <= MAX_DESCRIPTOR
-}
-
 export function resolveSpawnCommandPrograms(
   parent: ProcessRecord | undefined,
   parentPid: number,
@@ -130,11 +116,11 @@ export function resolveSpawnCommandPrograms(
 export function checkAdmittedIdentity(
   parentPid: number,
   spec: SpawnRequest,
-  reservation: SpawnReservation,
+  reservation: AdmittedSpawnReservation,
 ): LogicalProcessIdentity {
-  const pair = snapshotLogicalProcessIdentity(reservation.processIdentity!)
+  const pair = snapshotLogicalProcessIdentity(reservation.processIdentity)
   const observation = reservation.observation
-  if (observation?.kind !== NodeKinds.DIRECTORY)
+  if (observation.kind !== NodeKinds.DIRECTORY)
     throw new ProcessError(ProcessErrno.INVAL, "admitted spawn requires a published directory row")
   const state = directoryState(observation)
   if (
@@ -148,21 +134,7 @@ export function checkAdmittedIdentity(
       ProcessErrno.INVAL,
       "admitted process identity conflicts with published row",
     )
-  return pair
-}
-
-export function spawnIdentity(
-  pid: number,
-  kind: ProcessKind,
-  parent: ProcessRecord | undefined,
-  captured: LogicalProcessIdentity | undefined,
-): LogicalProcessIdentity {
-  const pair =
-    captured ??
-    snapshotLogicalProcessIdentity(
-      kind === "thread" ? parent!.processIdentity : { pid, parentPid: parent!.processIdentity.pid },
-    )
-  if (kind === "process" && pair.pid !== pid)
+  if (state.processKind === "process" && pair.pid !== state.pid)
     throw new ProcessError(ProcessErrno.INVAL, "process leader must own its execution identity")
   return pair
 }
@@ -194,110 +166,12 @@ export function snapshot(
   }
 }
 
-export function checkInheritedDescriptor(table: DescriptorTable, fd: number): void {
-  const source = table.get(fd)
-  if (!source) throw new ProcessError(ProcessErrno.BADF, `missing parent descriptor ${fd}`)
-  if (source.resource.kind === NodeKinds.SOCKET && !isKernelSocket(source))
-    throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported")
-}
-
-export function validateSpawnFdBindings(
-  fds: readonly DescriptorBinding[],
-  parentDescriptors: DescriptorTable,
-): void {
-  const bindings = new Set<number>()
-  for (const binding of fds) {
-    if (!validFd(binding.child) || !validFd(binding.parent) || bindings.has(binding.child)) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid or duplicate descriptor binding")
-    }
-    checkInheritedDescriptor(parentDescriptors, binding.parent)
-    bindings.add(binding.child)
-  }
-}
-
-export function prepareReservedControls(
-  reservation: SpawnReservation,
-  spec: SpawnRequest,
-  admitted: boolean,
-  parent: ProcessRecord | undefined,
-) {
+/** Adopt an admitted spawn's shared control words, which its directory owner initialized. */
+export function prepareReservedControls(reservation: SpawnReservation) {
   const { interrupt, requestedSignal, jobStop, jobStopAck } = allocateRecordSignals(reservation)
   const outcome = outcomeWord(reservation.outcome)
   const signalState = createSignalState(reservation.signalState)
-  // An admitted child's cells were initialized and published by its directory owner, and
-  // may already hold a delivery: adoption takes them unchanged.
-  if (!admitted) {
-    initializeSpawnSignals(
-      signalState,
-      parent ? signalMask(parent.signalState) : 0n,
-      {
-        inheritIgnored: spec.exactDescriptors === true,
-        signalMask: spec.signalMask,
-        signalDefault: spec.signalDefault,
-      },
-      parent?.signalState,
-    )
-  }
   return { interrupt, requestedSignal, jobStop, jobStopAck, outcome, signalState }
-}
-
-function descriptorForProcess(
-  source: Descriptor,
-  pid: number,
-  revocations: Set<() => void>,
-): Descriptor {
-  const resource = source.resource
-  if (
-    (resource.kind !== NodeKinds.PIPE && resource.kind !== NodeKinds.TERMINAL) ||
-    !resource.forProcess
-  )
-    return source
-  const owned = resource.forProcess(pid)
-  // Only the description, resource and rights travel: the parent binding's slot handle and table
-  // ownership belong to the parent's endpoint, not this process's.
-  const target: Descriptor =
-    owned === resource
-      ? source
-      : {
-          description: new OpenDescription(owned, () => owned.close?.()),
-          resource: owned,
-          rightsBase: source.rightsBase,
-          rightsInheriting: source.rightsInheriting,
-        }
-  if (owned.revoke) revocations.add(() => owned.revoke!())
-  return target
-}
-
-export function inheritSpawnDescriptors(
-  pid: number,
-  bindings: readonly DescriptorBinding[],
-  parentDescriptors: DescriptorTable,
-  descriptors: DescriptorTable,
-  revocations: Set<() => void>,
-): void {
-  const inherited = new Map<OpenDescription, Descriptor>()
-  for (const binding of bindings) {
-    const source = parentDescriptors.get(binding.parent)!
-    const kernelResource =
-      source.resource.kind === NodeKinds.FILE ||
-      source.resource.kind === NodeKinds.DIRECTORY ||
-      isKernelSocket(source)
-    if (kernelResource && descriptorKernelFd(source) !== undefined) {
-      descriptors.inherit(binding.child, source)
-      continue
-    }
-    let target = inherited.get(source.description)
-    if (!target) {
-      target = descriptorForProcess(source, pid, revocations)
-      inherited.set(source.description, target)
-    }
-    descriptors.inherit(binding.child, {
-      description: target.description,
-      resource: target.resource,
-      rightsBase: source.rightsBase,
-      rightsInheriting: source.rightsInheriting,
-    })
-  }
 }
 
 export function isMissingRecordError(error: unknown): boolean {
@@ -345,14 +219,7 @@ export function admitPresetRecordInto(
 ): { readonly record: ProcessRecord; readonly state: ReturnType<typeof directoryState> } {
   const state = directoryState(handle)
   const observation = createPresetDirectoryObservation(handle)
-  const jobIdentity: SharedJobIdentity = {
-    ownerPid: state.jobOwner,
-    controlParent: controlLoad(state.jobControlParent),
-    leaderPid: state.jobLeaderPid,
-    outcome: state.jobOutcome,
-    foreground: state.jobForeground,
-    jobLifetime: state.jobLifetime,
-  }
+  const jobIdentity = directoryJobIdentity(state)
   const parent = table.get(state.parentPid)
   const controlParent = controlLoad(state.controlParent)
   const { job, createdJob } = adoptSharedJob(
