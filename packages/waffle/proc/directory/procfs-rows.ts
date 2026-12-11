@@ -38,7 +38,7 @@ export interface ProcRow {
   readonly pgid: number
   readonly sid: number
   readonly state: ProcState
-  /** The filesystem context key of the image the row runs; 0 when it names none. */
+  /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
   /** Every word the capture read, compared whole by `procRowCurrent`. */
   readonly words: readonly bigint[]

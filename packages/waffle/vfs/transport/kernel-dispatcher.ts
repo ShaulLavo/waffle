@@ -851,8 +851,9 @@ export class VfsKernelDispatcher {
       LaneState.IN_PROGRESS,
     )
     if (claimed !== LaneState.REQUEST_READY) return
-    // The lane releases what its last reply handed it before it publishes another request.
-    this.handover.collected(state.view.laneId)
+    // The lane ran the releases it claimed from its last reply before it published this request;
+    // any it declined are the kernel's.
+    this.handover.reclaim(state.view.laneId)
     state.active = true
     const task = this.runRequest(state)
     state.activeTask = task

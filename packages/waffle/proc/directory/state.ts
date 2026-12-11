@@ -2,7 +2,7 @@ import { allocateSharedControl } from "../../memory/control.ts"
 import { requireBootstrapClaim, type BootstrapClaimed } from "../../core/control/bootstrap-claim.ts"
 import { TaggedCells, packedControl, controlLoad, type CellValidity } from "../control.js"
 import {
-  HEADER_BYTES,
+  HEADER_WORDS,
   MEMBERSHIP_SEQ_OFFSET,
   SLOTS_USED,
   PROCESS_ID,
@@ -33,6 +33,10 @@ import {
   directoryCapacity,
   directoryRow as row,
   wakeDirectory,
+  directoryBytes,
+  directoryDomain,
+  directoryDomainWords,
+  directoryWake,
   type DirectoryStampUnit,
   ProcessKindWord,
 } from "./admission.js"
@@ -74,9 +78,9 @@ export interface DirectoryHandle extends BootstrapClaimed {
 }
 
 export function createDirectory(capacity: number): SharedArrayBuffer {
-  const directory = allocateSharedControl(HEADER_BYTES + capacity * (PROCESS_WORDS + JOB_WORDS) * 8)
+  const directory = allocateSharedControl(directoryBytes(capacity))
   typedArraySet(
-    new Uint32ArrayConstructor(directory, 8, 2),
+    directoryDomainWords(directory),
     cryptoGetRandomValues(new Uint32ArrayConstructor(2)),
   )
   return directory
@@ -89,11 +93,7 @@ export function initializeDirectoryLifetime(
   lifetime: SharedArrayBuffer,
 ): SharedArrayBuffer {
   const observation = new BigInt64ArrayConstructor(lifetime)
-  atomicsStore(
-    observation,
-    ObservationWord.DOMAIN,
-    atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0),
-  )
+  atomicsStore(observation, ObservationWord.DOMAIN, directoryDomain(directory))
   atomicsStore(observation, ObservationWord.STATE, packedControl(pid, ObservationState.ACTIVE))
   return lifetime
 }
@@ -129,7 +129,7 @@ export function slotTable(directory: SharedArrayBuffer, job: boolean): SlotTable
     capacity,
     used: used < capacity ? used : capacity,
     stride: job ? JOB_WORDS : PROCESS_WORDS,
-    base: HEADER_BYTES / 8 + (job ? capacity * PROCESS_WORDS : 0),
+    base: HEADER_WORDS + (job ? capacity * PROCESS_WORDS : 0),
     words,
   }
 }
@@ -307,7 +307,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get runState() {
       return liveCells(raw, pid, PROCESS_RUN_STATE)
     },
-    /** The filesystem context key of the image on this row; 0 names none. */
+    /** The filesystem context key of the image on this row; `NO_CONTEXT` names none. */
     get context() {
       return liveCells(raw, pid, PROCESS_CONTEXT)
     },
@@ -350,7 +350,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
       jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),
       sigchldInfo: typedArraySubarray(raw, PROCESS_SIGCHLD_INFO, PROCESS_SIGCHLD_INFO + 1),
     } satisfies SignalTransport,
-    wake: new Int32ArrayConstructor(handle.directory, 4, 1),
+    wake: directoryWake(handle.directory),
   }
   if (!valid(raw, pid))
     throw new ProcessError(ProcessErrno.SRCH, "process incarnation was collected")
@@ -703,7 +703,7 @@ export function directoryObservationLocation(handle: DirectoryHandle): {
     identity: typedArraySubarray(raw, 0, 1),
     outcome: typedArraySubarray(raw, ProcessRow.OUTCOME, ProcessRow.OUTCOME + 1),
     nativeReturn: typedArraySubarray(raw, ProcessRow.NATIVE_RETURN, ProcessRow.NATIVE_RETURN + 1),
-    domain: atomicsLoad(new BigInt64ArrayConstructor(handle.directory, 8, 1), 0),
+    domain: directoryDomain(handle.directory),
   }
 }
 

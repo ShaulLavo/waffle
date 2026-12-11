@@ -28,7 +28,7 @@ import {
   type WasiGrantRequest,
 } from "../filesystem.js"
 import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js"
-import { isInterruptPending, lockWaitControl } from "./poll-locks.js"
+import { isInterruptPending, wasiWaitControl } from "./poll-locks.js"
 import { capturedCooperativePath, resolvePath } from "../embedder-paths.js"
 import { pathByteLength, writePathBytes } from "../path-bytes.js"
 import {
@@ -888,7 +888,7 @@ function openExisting(
   grant: WasiGrantRequest,
 ): number {
   const kind = stat.kind === NodeKinds.DIRECTORY ? "directory" : "file"
-  const fifoWait = stat.kind === NodeKinds.FIFO ? lockWaitControl(state.opts) : undefined
+  const fifoWait = stat.kind === NodeKinds.FIFO ? wasiWaitControl(state.opts) : undefined
   try {
     return openInode(
       state.descriptors,

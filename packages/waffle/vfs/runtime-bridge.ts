@@ -435,8 +435,8 @@ export function createSiblingVfsIdentity(
     allocator: parent.allocator,
     caller: parent.caller,
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
-    // It shares the parent's section count, so it carries the parent image's claim.
-    ...(parent.bootstrapClaim !== undefined ? { bootstrapClaim: parent.bootstrapClaim } : {}),
+    // No image claim word: a word fences one image's own lane, and a thread's stop is not that
+    // image's stop (see core/control/bootstrap-claim).
   }
 }
 
@@ -560,7 +560,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   constructor(
     connection: VfsConnection,
     park?: Int32Array,
-    hooks: Pick<GuestClientOptions, "onRequest"> & {
+    hooks: Pick<GuestClientOptions, "onRequest" | "onReleasesClaimed"> & {
       /** Loads the pipe-end relay's chunk; the production import by default. */
       readonly loadRelay?: RelayedEndpointsLoader | undefined
       /** Loads the synthetic-file relay's chunk; the production import by default. */
@@ -579,7 +579,9 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       attachGeneration: connection.attachGeneration,
       slotTable: connection.slotTable,
       ...(park ? { park } : {}),
+      bootstrapClaim: connection.bootstrapClaim,
       onRequest: hooks.onRequest,
+      onReleasesClaimed: hooks.onReleasesClaimed,
     })
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {})
     this.connection = connection

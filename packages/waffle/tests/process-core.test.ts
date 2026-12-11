@@ -883,16 +883,37 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
   expect(supervisor.wait(root, pid)!.status).toBe(137)
 })
 
-test("the source-graph walk keeps a value import used only as a type, as Node does", () => {
+test("the source-graph walk counts the imports Node's type stripping keeps", () => {
   const root = mkdtempSync(join(tmpdir(), "source-graph-"))
+  // tsc accepts each module, but Node keeps the import and cannot resolve `./thing.js` from source.
+  const loads = {
+    "value-as-type.ts": 'import { Thing } from "./thing.js"\nexport type Named = Thing\n',
+    "inline-type.ts": 'import { type Thing } from "./thing.js"\nexport type Named = Thing\n',
+    "inline-type-export.ts": 'export { type Thing } from "./thing.js"\n',
+    "inline-type-after-comment.ts":
+      'import {\n  // the class\n  type Thing,\n} from "./thing.js"\nexport type Named = Thing\n',
+    "brace-in-comment.ts":
+      'import { /* } */ type Thing } from "./thing.js"\nexport type Named = Thing\n',
+    // A value import of an export named `type`, not a modifier.
+    "named-type.ts": 'import { type } from "./thing.js"\nexport const value = type\n',
+    "named-type-renamed.ts":
+      'import { type as kind } from "./thing.js"\nexport const value = kind\n',
+    "dynamic.ts": 'export const load = () => import("./thing.js")\n',
+  }
+  // Node erases these whole, so they load nothing.
+  const erased = {
+    "type-only.ts": 'import type { Thing } from "./thing.js"\nexport type Named = Thing\n',
+    "type-only-export.ts": 'export type { Thing } from "./thing.js"\n',
+    "type-only-after-comment.ts":
+      'import type /* { */ { Thing } from "./thing.js"\nexport type Named = Thing\n',
+  }
   try {
     writeFileSync(join(root, "thing.ts"), "export class Thing {}\n")
-    // tsc accepts this, but Node keeps the import and cannot resolve `./thing.js` from source.
-    writeFileSync(
-      join(root, "entry.ts"),
-      'import { Thing } from "./thing.js";\nexport type Named = Thing;\n',
-    )
-    expect(sourceGraphViolations(["entry.ts"], root)).toEqual(["entry.ts imports ./thing.js"])
+    for (const [name, code] of Object.entries({ ...loads, ...erased }))
+      writeFileSync(join(root, name), code)
+    for (const name of Object.keys(loads))
+      expect(sourceGraphViolations([name], root)).toEqual([`${name} imports ./thing.js`])
+    for (const name of Object.keys(erased)) expect(sourceGraphViolations([name], root)).toEqual([])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
