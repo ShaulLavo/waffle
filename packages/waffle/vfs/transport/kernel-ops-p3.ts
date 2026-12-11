@@ -104,18 +104,29 @@ function takeGrantRequest(req: Phase2OpRequest): {
  * Authorize `grant` against its authority slot now and return the check the commit repeats: the
  * commit is the open's linearization point, and the slot must still be the one checked here.
  */
-function openAuthorizer(proc: ProcessState, grant: AuthorizedOpenRequest): () => SlotGrant {
+function openAuthorizer(
+  host: Phase2DispatchHost,
+  proc: ProcessState,
+  grant: AuthorizedOpenRequest,
+): () => SlotGrant {
   const { authority, request } = grant
   if (authority.fd < 0) {
     throw new VfsErrnoError(Errno.ENOTCAPABLE, "No directory grant authorizes this open")
   }
-  const entry = proc.fds.get(authority.fd)
+  const entry = proc.fds.get(authority.fd, host.descriptors)
   if (!entry || (authority.incarnation !== 0 && entry.slotIncarnation !== authority.incarnation)) {
     throw new VfsErrnoError(Errno.EBADF, `Directory descriptor ${authority.fd} is not open`)
   }
   authorizeOpenGrant(entry.grant, request)
-  const incarnation = entry.slotIncarnation
-  return () => authorizeOpenGrant(directoryGrantAtCommit(proc, authority.fd, incarnation), request)
+  return () => {
+    if (proc.fds.get(authority.fd, host.descriptors) !== entry) {
+      throw new VfsErrnoError(
+        Errno.EBADF,
+        `Directory descriptor ${authority.fd} closed during open`,
+      )
+    }
+    return authorizeOpenGrant(entry.grant, request)
+  }
 }
 
 async function handleOpenAt(
@@ -132,18 +143,18 @@ async function handleOpenAt(
     if (emptyPath) {
       throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor")
     }
-    const authorize = grant ? openAuthorizer(proc, grant) : undefined
+    const authorize = grant ? openAuthorizer(host, proc, grant) : undefined
     await handleOpenAtCwd(host, { context, proc, req, authorize, signal })
     return
   }
-  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT)
+  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT, host.descriptors)
   if (dirEntry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(
       emptyPath ? Errno.EBADF : Errno.ENOTDIR,
       `Descriptor ${dirFd} is not a VFS handle`,
     )
   }
-  const authorize = grant ? openAuthorizer(proc, grant) : undefined
+  const authorize = grant ? openAuthorizer(host, proc, grant) : undefined
   await handleOpenAtVfsDir(
     host,
     { context, proc, req, authorize, signal },
@@ -237,20 +248,8 @@ function describesOpen(flags: number): boolean {
 
 /** Reply with the opened slot's exact grant, so the guest binds it without a second call. */
 function describeOpened(host: Phase2DispatchHost, proc: ProcessState, fd: number): number {
+  host.descriptors?.opened(fd)
   return encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView())
-}
-
-/** The authority slot's grant when the open commits; the slot must still be the one checked. */
-function directoryGrantAtCommit(
-  proc: ProcessState,
-  dirFd: number,
-  slotIncarnation: number,
-): SlotGrant {
-  const entry = proc.fds.get(dirFd)
-  if (!entry || entry.slotIncarnation !== slotIncarnation) {
-    throw new VfsErrnoError(Errno.EBADF, `Directory descriptor ${dirFd} closed during open`)
-  }
-  return entry.grant
 }
 
 async function handleOpenAtCwd(host: Phase2DispatchHost, call: OpenAtCall): Promise<void> {
@@ -404,7 +403,7 @@ async function handleReaddirFd(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(context)
   const dirFd = Number(req.arg0)
-  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ)
+  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ, host.descriptors)
   const limit = Math.max(1, Math.min(256, Number(req.arg1) || 128))
   // The payload is only the continuation name; `arg2` repeats its length.
   if (Number(req.arg2) !== req.payload.byteLength) {

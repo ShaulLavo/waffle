@@ -17,6 +17,7 @@ import {
 import {
   CanonicalOfd,
   allocateDescriptionId,
+  type DescriptorBorrow,
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
@@ -1223,9 +1224,9 @@ export class FsContextTable {
   }
 
   /** Change process current working directory to the directory referenced by `dirFd`. */
-  async fchdir(context: number, dirFd: number): Promise<void> {
+  async fchdir(context: number, dirFd: number, call?: DescriptorBorrow): Promise<void> {
     const proc = this.requireProcess(context)
-    const entry = proc.fds.get(dirFd)
+    const entry = proc.fds.get(dirFd, call)
     if (!entry || entry.ofd.isClosed) {
       throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${dirFd}`)
     }

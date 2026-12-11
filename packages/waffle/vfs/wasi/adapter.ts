@@ -1561,10 +1561,12 @@ export class VfsWasiFileSystem implements FileSystem {
   private grantWire(grant: WasiGrantRequest | undefined): OpenGrantRequestWire | undefined {
     if (grant === undefined) return undefined
     const rec = grant.authority === undefined ? undefined : this.handles.get(grant.authority)
-    const authority =
-      rec?.kind === "open"
-        ? { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 }
-        : NO_GRANT_AUTHORITY
+    let authority = NO_GRANT_AUTHORITY
+    if (rec?.kind === "open") {
+      // A scoped open takes its authority from the entry the kernel bound on first use.
+      const incarnation = this.client.holdsDescriptor(rec.fd) ? 0 : (rec.slotIncarnation ?? 0)
+      authority = { fd: rec.fd, incarnation }
+    }
     return { base: grant.base, inheriting: grant.inheriting, authority }
   }
 

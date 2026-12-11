@@ -145,12 +145,17 @@ the kernel releases it otherwise, once those operations finish. A closing lane t
 it reads the reply leaves the release to the kernel. A process with one lane makes no extra
 request, and the kernel never maps its pipes.
 
-Each descriptor of a relayed end, a dup included, reaches the end through its own slot. An
-`ENDPOINT_IO` request names the slot of the descriptor the guest called with, and its incarnation,
-and the kernel checks that slot's grant for the right the operation needs: `fd_read` to read,
-`fd_write` to write and `poll_fd_readwrite` to poll. A slot that another lane closed or replaced
-fails with `EBADF`, even while another descriptor of the end stays open, and a grant without the
-right fails with `ENOTCAPABLE`, even when another descriptor's grant has it. A blocked relayed read
+The first kernel request under a WASI grant binds the call to the open descriptions of its
+descriptor operands. A sibling can close or replace either number immediately. The call continues
+on the original entries, and the next call sees the new slots. Narrowing a live entry's grant
+still takes effect on the next request. Closing a slot releases the process's POSIX record locks
+on that inode immediately. A call that still holds the description delays its final close,
+including release of its OFD locks and retirement of its pipe end.
+
+Each descriptor of a relayed end, a dup included, has its own grant. The kernel checks
+`fd_read` to read, `fd_write` to write and `poll_fd_readwrite` to poll. A descriptor already
+closed when the call starts fails with `EBADF`, and a grant without the right fails with
+`ENOTCAPABLE`, even when another descriptor's grant has it. A blocked relayed read
 or write waits on its process directory's wake word under the same stop and signal checks as a
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere

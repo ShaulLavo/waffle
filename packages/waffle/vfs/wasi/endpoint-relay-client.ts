@@ -74,7 +74,10 @@ export function endpointRelayClient(
     slotOf(handle) {
       const binding = control.inspectHandle(handle)
       const live = binding?.snapshot
-      // A handle whose slot closed or was replaced names no slot: the transfer fails `EBADF`.
+      // A blocked call keeps its endpoint across EAGAIN, even after another lane reuses the fd.
+      if (binding && client.holdsDescriptor(binding.kernelFd)) {
+        return { fd: binding.kernelFd, incarnation: 0 }
+      }
       return live && { fd: binding.kernelFd, incarnation: live.slotIncarnation }
     },
     tryRead(slot, chunks) {
@@ -109,7 +112,10 @@ export function endpointRelayClient(
     nonBlocking(slot) {
       // The shared slot table publishes the description's flags; a lane without one asks.
       const live = client.readSlot(slot.fd)
-      if (live) return live.slotIncarnation === slot.incarnation && live.nonBlock
+      if (live)
+        return (
+          (slot.incarnation === 0 || live.slotIncarnation === slot.incarnation) && live.nonBlock
+        )
       try {
         const flags = client.fcntlFdSync(slot.fd, FcntlFdCmd.F_GETFL, 0n, slot.incarnation)
         return (Number(flags) & STATUS_FLAG_NONBLOCK) !== 0

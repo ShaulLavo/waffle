@@ -205,6 +205,7 @@ export class Wasi {
   readonly descriptors = new DescriptorTable()
   readonly state: WasiState
   private readonly filesystem: Readonly<FilesystemImports>
+  private inImport = false
   /** How the guest's kernel waits end; the descriptor table takes it once the guest starts. */
   private readonly guestWait: LockWaitControl | undefined
   private importedMemory?: WebAssembly.Memory
@@ -596,6 +597,8 @@ export class Wasi {
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace
     const call = (args: never[]) => {
+      const outer = this.inImport
+      this.inImport = true
       try {
         const result = fn(...args)
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`)
@@ -607,6 +610,8 @@ export class Wasi {
           encoder.encode(`[wasi] ${name} failed: ${String(err)}\n`),
         )
         return EIO
+      } finally {
+        this.inImport = outer
       }
     }
     return (...args: never[]) => {
@@ -614,9 +619,12 @@ export class Wasi {
       if (name === "proc_exit" && this.descriptors.inForkChild) {
         throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
       }
-      // One guest call, run again while another thread replaced a descriptor it named before it
-      // changed state (`CallScope`): a refusal must reach the rerun as the errno it answers.
-      return this.descriptors.rerunReplaced(call, args)
+      // A signal handler can enter another import before its caller returns. In particular
+      // an import with no descriptor must never inherit the interrupted operation's grants.
+      if (this.inImport && this.opts.fs.descriptorControl) {
+        return this.opts.fs.descriptorControl.withGrantRights([], () => call(args))
+      }
+      return call(args)
     }
   }
 
