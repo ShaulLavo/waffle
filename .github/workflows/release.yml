@@ -13,7 +13,7 @@ env:
 jobs:
   qualify:
     name: Require successful main CI for the version commit
-    if: github.repository == 'ShaulLavo/waffle'
+    if: github.repository == 'waffle-computer/kernel'
     runs-on: ubuntu-latest
     timeout-minutes: 95
     permissions:
