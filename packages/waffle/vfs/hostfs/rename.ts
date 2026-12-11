@@ -4,7 +4,14 @@ import type { PreparedMutation } from "../types.js"
 import { hostCall, isErrno } from "./errors.js"
 import type { PathHandle } from "./host-calls.js"
 import { toHostName, type HostName } from "./names.js"
-import { touchedDirectory, unlinked, writableDirectory, type MutationOutcome } from "./namespace.js"
+import { linksKeepInodeNumber } from "./fs-types.js"
+import {
+  applied,
+  touchedDirectory,
+  unlinked,
+  writableDirectory,
+  type MutationOutcome,
+} from "./namespace.js"
 import { sameHostInode, type HostRecord } from "./records.js"
 import type { HostTree } from "./tree.js"
 
@@ -59,7 +66,8 @@ async function linkThenUnlink(tree: HostTree, source: HostRecord, move: Move): P
 
 /**
  * Move the entry on the host. Node has no `renameat2`, so a no-replace move of a file is a link
- * and an unlink; anything else renames, after the caller found the destination absent.
+ * and an unlink where the moved file keeps its inode number; anything else renames, after the
+ * caller found the destination absent.
  */
 async function move(
   tree: HostTree,
@@ -67,7 +75,8 @@ async function move(
   names: Move,
   noReplace: boolean,
 ): Promise<void> {
-  const linkFirst = noReplace && source.kind !== NodeKinds.DIRECTORY
+  const linkFirst =
+    noReplace && source.kind !== NodeKinds.DIRECTORY && linksKeepInodeNumber(source.fsType)
   if (linkFirst && (await linkThenUnlink(tree, source, names))) return
   await hostCall(tree.calls.rename(names.fromDir, names.fromName, names.toDir, names.toName))
 }
@@ -99,7 +108,7 @@ export async function renameEntry(tree: HostTree, tx: RenameMutation): Promise<M
   if (replaced) await unlinked(tree, replaced, toParent, toName)
   tree.records.unlink(source, fromParent, fromName)
   tree.records.link(source, toParent, toName)
-  tree.clock.applied(source, await tree.statRecord(source), { metadata: true })
+  await applied(tree, source, { metadata: true })
   await touchedDirectory(tree, fromParent)
   if (toParent !== fromParent) await touchedDirectory(tree, toParent)
   return {

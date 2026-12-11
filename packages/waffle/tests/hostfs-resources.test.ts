@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
-import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs"
+import { mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER } from "../vfs/index.js"
 import type { InodeId } from "../vfs/types.js"
 import { HostDirectoryDriver } from "../vfs/hostfs/driver.js"
-import { hostCallsWith, rejectsWith } from "./support/hostfs-harness.js"
+import { HandleKind } from "../vfs/hostfs/host-calls.js"
+import { hostCallsWith, rejectsWith, reportingInode } from "./support/hostfs-harness.js"
 import { makeHostScratch } from "./support/host-tree.js"
 
 const enc = new TextEncoder()
@@ -24,6 +25,8 @@ const CONCURRENT_LISTINGS = 3
 const SMALL_BUDGET = 10
 /** The mount root's handle and two files' read handles. */
 const HELD_WITH_TWO_READS = 3
+/** The file that takes a removed file's inode number. */
+const NEW_NAME = new Set(["new"])
 
 /** A case on a fresh scratch directory, removed when it ends. */
 function hostTest(title: string, body: (path: string) => Promise<void>): void {
@@ -228,7 +231,7 @@ hostTest("a stat racing the last close of a file's handle still succeeds", async
   })
   const calls = hostCallsWith(({ base }) => ({
     fstat: async (handle) => {
-      if ("kind" in handle && handle.kind === "data" && pause === undefined) {
+      if ("kind" in handle && handle.kind === HandleKind.DATA && pause === undefined) {
         await new Promise<void>((resolve) => {
           pause = resolve
           reached()
@@ -398,3 +401,59 @@ hostTest("a lookup during a directory's reopen leaves the reopen its handle", as
   await driver.release()
   expect(await driver.hostDescriptorCount()).toBe(0)
 })
+
+hostTest(
+  "a record that holds a descriptor survives a changed birth time and leaks none",
+  async (path) => {
+    writeFileSync(join(path, "f"), "x")
+    let shifted = false
+    // overlayfs reports a new birth time after copy-up; the open descriptor proves the same file.
+    const calls = hostCallsWith(({ base, nameOf }) => ({
+      fstat: async (handle) => {
+        const stat = await base.fstat(handle)
+        if (!shifted || nameOf(handle) !== "f") return stat
+        return { ...stat, birthtimeNs: stat.birthtimeNs + 1n }
+      },
+    }))
+    const driver = await HostDirectoryDriver.open(path, { calls })
+    try {
+      const before = await driver.hostDescriptorCount()
+      const ino = await lookupIno(driver, driver.rootInode, "f")
+      driver.retainOpen(ino)
+      await driver.openDescription(ROOT_CALLER, ino, READ)
+      shifted = true
+      expect(await lookupIno(driver, driver.rootInode, "f")).toBe(ino)
+      driver.closeDescription(ino, READ)
+      driver.releaseOpen(ino)
+      expect(await driver.hostDescriptorCount()).toBe(before)
+    } finally {
+      await driver.release()
+    }
+  },
+)
+
+hostTest(
+  "a reused host number gives the new object its own inode while the old one is held",
+  async (path) => {
+    writeFileSync(join(path, "old"), "old")
+    const original = statSync(join(path, "old"), { bigint: true })
+    const calls = hostCallsWith((tools) => reportingInode(tools, NEW_NAME, original.ino))
+    const driver = await HostDirectoryDriver.open(path, { calls })
+    try {
+      const oldIno = await lookupIno(driver, driver.rootInode, "old")
+      // A search-only open pins the record without a host descriptor, so the inode can be freed.
+      driver.retainOpen(oldIno)
+      // Another type tells the objects apart on every filesystem, birth times or not.
+      unlinkSync(join(path, "old"))
+      mkdirSync(join(path, "new"))
+      const newIno = await lookupIno(driver, driver.rootInode, "new")
+      expect(newIno).not.toBe(oldIno)
+      expect(await lookupIno(driver, driver.rootInode, "new")).toBe(newIno)
+      expect((await driver.getattr(ROOT_CALLER, newIno)).kind).toBe("directory")
+      await rejectsWith(driver.getattr(ROOT_CALLER, oldIno), Errno.ENOENT)
+      driver.releaseOpen(oldIno)
+    } finally {
+      await driver.release()
+    }
+  },
+)

@@ -120,6 +120,15 @@ export class RecordTable {
     this.drop(record)
   }
 
+  /**
+   * Detach `record`, still in use, from its names: the host reused its number for another object
+   * while a guest held it. It keeps its number, so that guest's calls on it fail as removed, and
+   * `trim` drops it, closing its handles, once nothing holds it.
+   */
+  retire(record: HostRecord): void {
+    this.unlinkAll(record)
+  }
+
   private drop(record: HostRecord): void {
     this.records.delete(record.ino)
     this.unlinkAll(record)

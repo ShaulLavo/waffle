@@ -1,5 +1,6 @@
 import { NodeKinds } from "../../core/node-kinds.js"
 import type { InodeId, InodeRecord, NodeKind, ParentLink } from "../types.js"
+import { hasStableBirthTime } from "./fs-types.js"
 import type { DataHandle, DataMode, HostStat, PathHandle } from "./host-calls.js"
 
 /** `st_mode`'s file type field and its values. */
@@ -55,6 +56,8 @@ function mapId(id: number, processId: number, ownerId: number): number {
 /** A refcounted data handle on a file, shared by everything that uses its mode. */
 export interface SharedDataHandle {
   readonly opened: Promise<DataHandle>
+  /** The descriptor once `opened` settles with one. */
+  handle: DataHandle | undefined
   refs: number
 }
 
@@ -208,13 +211,23 @@ export function hostDirectoryMode(mode: number): number {
 /**
  * Whether `stat` names the same host inode as `record`. ext4 and others hand a freed inode number
  * to the next object created, so a file put where a removed one was can carry its number. An
- * object's type and birth time never change, so either differing is a different object; a
- * filesystem without birth times reports 0 for both, and there only the type tells them apart.
+ * object's type never changes, and on a filesystem whose birth times are stable neither does its
+ * birth time, so either differing is a different object. Elsewhere a same-type replacement that
+ * reuses the number reads as the same inode, still inside the mount.
  */
 export function sameHostInode(record: HostRecord, stat: HostStat): boolean {
   if (stat.dev !== record.hostDev || stat.ino !== record.hostIno) return false
-  if (stat.birthtimeNs !== record.stat.birthtimeNs) return false
-  return (stat.mode & S_IFMT) === (record.stat.mode & S_IFMT)
+  if ((stat.mode & S_IFMT) !== (record.stat.mode & S_IFMT)) return false
+  return !hasStableBirthTime(record.fsType) || stat.birthtimeNs === record.stat.birthtimeNs
+}
+
+/**
+ * Whether the driver holds a host descriptor on `record`'s object. While it does, the host cannot
+ * free the inode, so its number names no other object.
+ */
+export function holdsHostDescriptor(record: HostRecord): boolean {
+  for (const shared of record.data.values()) if (shared.handle) return true
+  return record.directory?.handle !== undefined
 }
 
 export interface RecordView {

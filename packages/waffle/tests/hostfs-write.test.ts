@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import {
   appendFileSync,
+  chmodSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -8,20 +9,24 @@ import {
   readlinkSync,
   renameSync,
   statSync,
+  statfsSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER, type CallerContext } from "../vfs/index.js"
 import { MutationKind, type InodeId } from "../vfs/types.js"
 import { HostDirectoryDriver } from "../vfs/hostfs/driver.js"
+import { linksKeepInodeNumber } from "../vfs/hostfs/fs-types.js"
 import type { HostCalls } from "../vfs/hostfs/host-calls.js"
 import {
   HOST_MOUNT,
   hostCallsWith,
   mountHost,
   rejectsWith,
+  reportingInode,
   type MountedHost,
 } from "./support/hostfs-harness.js"
 import { makeHostScratch } from "./support/host-tree.js"
@@ -30,7 +35,8 @@ const enc = new TextEncoder()
 const dec = new TextDecoder()
 const LINUX = process.platform === "linux"
 const PERMISSION_BITS = 0o7777
-/** Node sets times as seconds in a double: about 0.1 µs, so compare within a microsecond. */
+const OWNER_READ = 0o400
+/** Node sets times as seconds in a double: about 0.24 µs today, so compare within a microsecond. */
 const SET_TIME_PRECISION_NS = 1000n
 /** 2001-09-09T01:46:40.123456789Z, with nanoseconds a double cannot all keep. */
 const SET_TIME_NS = 1_000_000_000_123_456_789n
@@ -43,9 +49,12 @@ const REUSED_NAMES = new Set(["src", "copy"])
 /** The `openPath` that opens a looked-up file for data: the lookup's own open comes first. */
 const DATA_OPEN_PATH = 2
 
+/** Whether the scratch filesystem moves a file by link and unlink for a no-replace rename. */
+const LINKS_FIRST = LINUX && linksKeepInodeNumber(BigInt(statfsSync(tmpdir()).type))
+
 /** A case on a fresh scratch directory, removed when it ends. */
-function hostTest(title: string, body: (path: string) => Promise<void>): void {
-  test.skipIf(!LINUX)(title, async () => {
+function hostTest(title: string, body: (path: string) => Promise<void>, run = LINUX): void {
+  test.skipIf(!run)(title, async () => {
     const scratch = makeHostScratch()
     try {
       await body(scratch.path)
@@ -134,6 +143,24 @@ hostTest(
   },
 )
 
+hostTest(
+  "an append create with mode 000 appends through its create, as Linux does",
+  async (path) => {
+    await withGuest(path, async (root, host) => {
+      const before = await host.driver.hostDescriptorCount()
+      const options = { access: "write", create: true, append: true, mode: 0o000 } as const
+      const appended = await root.open("log", options)
+      expect(await appended.write(enc.encode("one"))).toBe(3)
+      await appended.close()
+      expect(hostMode(join(path, "log"))).toBe(0)
+      // The create's own append handle closed with its description.
+      expect(await host.driver.hostDescriptorCount()).toBe(before)
+    })
+    chmodSync(join(path, "log"), OWNER_READ)
+    expect(readFileSync(join(path, "log"), "utf8")).toBe("one")
+  },
+)
+
 hostTest("setuid and setgid never reach a host file; a directory keeps setgid", async (path) => {
   writeFileSync(join(path, "tool"), "#!/bin/sh\n")
   await withGuest(path, async (root) => {
@@ -211,100 +238,114 @@ hostTest(
   },
 )
 
-hostTest("a no-replace rename of a file links and unlinks, and never replaces", async (path) => {
-  writeFileSync(join(path, "a"), "A")
-  writeFileSync(join(path, "taken"), "T")
-  const counts = new Map<string, number>()
-  await withGuest(
-    path,
-    async (root) => {
-      await rejectsWith(root.rename("a", "taken", { noReplace: true }), Errno.EEXIST)
-      await root.rename("a", "b", { noReplace: true })
-    },
-    countingCalls(counts),
-  )
-  expect(readdirSync(path).sort()).toEqual(["b", "taken"])
-  expect(readFileSync(join(path, "b"), "utf8")).toBe("A")
-  expect(readFileSync(join(path, "taken"), "utf8")).toBe("T")
-  expect([counts.get("link"), counts.get("unlink"), counts.get("rename")]).toEqual([
-    1,
-    1,
-    undefined,
-  ])
-})
-
-hostTest("a no-replace rename renames when the host refuses the hard link", async (path) => {
-  writeFileSync(join(path, "a"), "A")
-  const counts = new Map<string, number>()
-  const refuse = async () => {
-    throw hostError("EPERM")
-  }
-  await withGuest(
-    path,
-    (root) => root.rename("a", "b", { noReplace: true }),
-    countingCalls(counts, { link: refuse }),
-  )
-  expect(readdirSync(path)).toEqual(["b"])
-  expect([counts.get("link"), counts.get("rename")]).toEqual([1, 1])
-})
-
-hostTest("a no-replace rename whose unlink fails removes the new name again", async (path) => {
-  writeFileSync(join(path, "a"), "A")
-  const calls = hostCallsWith(({ base }) => ({
-    unlink: async (dir, name) => {
-      if (dec.decode(name) === "a") throw hostError("EACCES")
-      return base.unlink(dir, name)
-    },
-  }))
-  await withGuest(
-    path,
-    (root) => rejectsWith(root.rename("a", "b", { noReplace: true }), Errno.EACCES),
-    calls,
-  )
-  expect(readdirSync(path)).toEqual(["a"])
-})
-
-hostTest("a no-replace rename that cannot clean up fails EIO", async (path) => {
-  writeFileSync(join(path, "a"), "A")
-  const calls = hostCallsWith(() => ({
-    unlink: async () => {
-      throw hostError("EACCES")
-    },
-  }))
-  await withGuest(
-    path,
-    (root) => rejectsWith(root.rename("a", "b", { noReplace: true }), Errno.EIO),
-    calls,
-  )
-  expect(readdirSync(path).sort()).toEqual(["a", "b"])
-})
+hostTest(
+  "a no-replace rename of a file links and unlinks, and never replaces",
+  async (path) => {
+    writeFileSync(join(path, "a"), "A")
+    writeFileSync(join(path, "taken"), "T")
+    const counts = new Map<string, number>()
+    await withGuest(
+      path,
+      async (root) => {
+        await rejectsWith(root.rename("a", "taken", { noReplace: true }), Errno.EEXIST)
+        await root.rename("a", "b", { noReplace: true })
+      },
+      countingCalls(counts),
+    )
+    expect(readdirSync(path).sort()).toEqual(["b", "taken"])
+    expect(readFileSync(join(path, "b"), "utf8")).toBe("A")
+    expect(readFileSync(join(path, "taken"), "utf8")).toBe("T")
+    expect([counts.get("link"), counts.get("unlink"), counts.get("rename")]).toEqual([
+      1,
+      1,
+      undefined,
+    ])
+  },
+  LINKS_FIRST,
+)
 
 hostTest(
-  "a link whose source a host process replaced fails and leaves no new name",
+  "a no-replace rename renames when the host refuses the hard link",
+  async (path) => {
+    writeFileSync(join(path, "a"), "A")
+    const counts = new Map<string, number>()
+    const refuse = async () => {
+      throw hostError("EPERM")
+    }
+    await withGuest(
+      path,
+      (root) => root.rename("a", "b", { noReplace: true }),
+      countingCalls(counts, { link: refuse }),
+    )
+    expect(readdirSync(path)).toEqual(["b"])
+    expect([counts.get("link"), counts.get("rename")]).toEqual([1, 1])
+  },
+  LINKS_FIRST,
+)
+
+hostTest(
+  "a no-replace rename whose unlink fails removes the new name again",
+  async (path) => {
+    writeFileSync(join(path, "a"), "A")
+    const calls = hostCallsWith(({ base }) => ({
+      unlink: async (dir, name) => {
+        if (dec.decode(name) === "a") throw hostError("EACCES")
+        return base.unlink(dir, name)
+      },
+    }))
+    await withGuest(
+      path,
+      (root) => rejectsWith(root.rename("a", "b", { noReplace: true }), Errno.EACCES),
+      calls,
+    )
+    expect(readdirSync(path)).toEqual(["a"])
+  },
+  LINKS_FIRST,
+)
+
+hostTest(
+  "a no-replace rename that cannot clean up fails EIO",
+  async (path) => {
+    writeFileSync(join(path, "a"), "A")
+    const calls = hostCallsWith(() => ({
+      unlink: async () => {
+        throw hostError("EACCES")
+      },
+    }))
+    await withGuest(
+      path,
+      (root) => rejectsWith(root.rename("a", "b", { noReplace: true }), Errno.EIO),
+      calls,
+    )
+    expect(readdirSync(path).sort()).toEqual(["a", "b"])
+  },
+  LINKS_FIRST,
+)
+
+hostTest(
+  "a link whose source a host process replaced links what the name holds, as link(2) does",
   async (path) => {
     writeFileSync(join(path, "src"), "original")
     // ext4 gives the impostor the original's inode number; report it so on every filesystem.
     const original = statSync(join(path, "src"), { bigint: true })
-    const calls = hostCallsWith(({ base, nameOf }) => ({
-      fstat: async (handle) => {
-        const stat = await base.fstat(handle)
-        return REUSED_NAMES.has(nameOf(handle) ?? "") ? { ...stat, ino: original.ino } : stat
-      },
+    const calls = hostCallsWith((tools) => ({
+      ...reportingInode(tools, REUSED_NAMES, original.ino),
       link: async (fromDir, fromName, toDir, toName) => {
         unlinkSync(join(path, "src"))
         writeFileSync(join(path, "src"), "impostor")
-        return base.link(fromDir, fromName, toDir, toName)
+        return tools.base.link(fromDir, fromName, toDir, toName)
       },
     }))
     await withGuest(
       path,
       async (root) => {
         await root.stat("src")
-        await rejectsWith(root.link("src", "copy"), Errno.ESTALE)
+        await root.link("src", "copy")
+        expect(dec.decode((await root.readFile("copy")).bytes)).toBe("impostor")
       },
       calls,
     )
-    expect(readdirSync(path)).toEqual(["src"])
+    expect(readdirSync(path).sort()).toEqual(["copy", "src"])
   },
 )
 

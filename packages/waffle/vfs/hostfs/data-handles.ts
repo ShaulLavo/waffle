@@ -11,6 +11,17 @@ import type { HostRecord, SharedDataHandle } from "./records.js"
  */
 const MAX_PENDING_CREATES = 16
 
+/** A created file whose create still holds its handles, and whether one is an append handle. */
+interface PendingCreate {
+  readonly record: HostRecord
+  readonly append: boolean
+}
+
+/** A handle a create opened, counted once for the create itself. */
+function createdHandle(handle: DataHandle): SharedDataHandle {
+  return { opened: Promise.resolve(handle), handle, refs: 1 }
+}
+
 /** The error a data open of a `kind` that is not a regular file fails with. */
 function notOpenable(kind: HostRecord["kind"]): VfsErrnoError {
   if (kind === NodeKinds.DIRECTORY) return new VfsErrnoError(Errno.EISDIR, "Is a directory")
@@ -39,7 +50,7 @@ export interface DataOpeners {
  * write handle until the first description takes it, or until newer creates push it out.
  */
 export class DataHandles {
-  private readonly pendingCreates: HostRecord[] = []
+  private readonly pendingCreates: PendingCreate[] = []
 
   constructor(
     private readonly held: HeldDirectories,
@@ -53,12 +64,17 @@ export class DataHandles {
     let shared = record.data.get(mode)
     if (!shared) {
       const opened = this.open(record, mode)
-      const created: SharedDataHandle = { opened, refs: 0 }
+      const created: SharedDataHandle = { opened, handle: undefined, refs: 0 }
       shared = created
       record.data.set(mode, created)
-      opened.catch(() => {
-        if (record.data.get(mode) === created) record.data.delete(mode)
-      })
+      opened.then(
+        (handle) => {
+          created.handle = handle
+        },
+        () => {
+          if (record.data.get(mode) === created) record.data.delete(mode)
+        },
+      )
     }
     shared.refs++
     try {
@@ -91,19 +107,28 @@ export class DataHandles {
     for (const [key, value] of record.data) {
       if (value === shared) record.data.delete(key)
     }
-    void shared.opened.then(
-      (handle) => this.held.close(handle),
-      () => undefined,
-    )
+    // A settled handle starts closing now, so a descriptor count that follows waits for it.
+    if (shared.handle) {
+      void this.held.close(shared.handle)
+    } else {
+      void shared.opened.then(
+        (handle) => this.held.close(handle),
+        () => undefined,
+      )
+    }
     this.onIdle()
   }
 
-  /** Keep a created file's read-write handle for the description that follows its create. */
-  adoptCreated(record: HostRecord, handle: DataHandle): void {
-    const shared: SharedDataHandle = { opened: Promise.resolve(handle), refs: 1 }
+  /**
+   * Keep a created file's read-write handle, and the append handle opened before its exact mode
+   * was set if it has one, for the description that follows its create.
+   */
+  adoptCreated(record: HostRecord, handle: DataHandle, append: DataHandle | undefined): void {
+    const shared = createdHandle(handle)
     record.data.set(DataMode.READ, shared)
     record.data.set(DataMode.WRITE, shared)
-    this.pendingCreates.push(record)
+    if (append) record.data.set(DataMode.APPEND, createdHandle(append))
+    this.pendingCreates.push({ record, append: append !== undefined })
     if (this.pendingCreates.length > MAX_PENDING_CREATES) {
       this.releaseCreated(this.pendingCreates.shift()!)
     }
@@ -111,10 +136,9 @@ export class DataHandles {
 
   /** A description of `record` opened: the create's own reference is no longer needed. */
   settleCreated(record: HostRecord): void {
-    const index = this.pendingCreates.indexOf(record)
+    const index = this.pendingCreates.findIndex((created) => created.record === record)
     if (index < 0) return
-    this.pendingCreates.splice(index, 1)
-    this.releaseCreated(record)
+    this.releaseCreated(this.pendingCreates.splice(index, 1)[0]!)
   }
 
   /**
@@ -150,8 +174,9 @@ export class DataHandles {
     await Promise.all(closing)
   }
 
-  private releaseCreated(record: HostRecord): void {
-    this.release(record, DataMode.WRITE)
+  private releaseCreated(created: PendingCreate): void {
+    this.release(created.record, DataMode.WRITE)
+    if (created.append) this.release(created.record, DataMode.APPEND)
   }
 
   /** A new mode reopens through a handle the file already has: exact, and unlinked files work. */

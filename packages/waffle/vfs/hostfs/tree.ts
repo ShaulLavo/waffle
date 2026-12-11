@@ -34,7 +34,9 @@ import { RecordTable } from "./record-table.js"
 import {
   VersionClock,
   createRecord,
+  holdsHostDescriptor,
   hostKind,
+  isRecordIdle,
   sameHostInode,
   toInodeRecord,
   type HostRecord,
@@ -268,14 +270,29 @@ export class HostTree {
       throw new VfsErrnoError(Errno.EACCES, "The entry is an ancestor on another host mount")
     }
     const known = this.records.get(found.ino)
-    if (known && sameHostInode(known, found.stat)) {
+    if (!known) return { record: createRecord(found, this.clock), created: true }
+    // While the driver holds a descriptor on the known object, its number names no other one. A
+    // foreign record is an empty stand-in for whatever its mount point holds.
+    if (sameHostInode(known, found.stat) || holdsHostDescriptor(known) || found.foreign) {
       this.clock.observe(known, found.stat)
       return { record: known, created: false }
     }
-    // A live inode keeps its number, so a known record of another object describes a freed one.
-    if (known) this.records.forget(known)
-    const record = createRecord(found, this.clock)
-    return { record, created: true }
+    return { record: this.replacement(known, found), created: true }
+  }
+
+  /**
+   * A record for the new object at a number whose previous object `known` described. An idle
+   * record goes. One a guest still holds is retired, as gVisor's gofer keeps a still-referenced
+   * inode when the host recycles its number, and the new object takes a number of its own.
+   */
+  private replacement(known: HostRecord, found: Identity): HostRecord {
+    if (isRecordIdle(known)) {
+      this.records.forget(known)
+      return createRecord(found, this.clock)
+    }
+    this.records.retire(known)
+    const ino = this.numbers.renumber(found.stat.dev, found.stat.ino)
+    return createRecord({ ...found, ino }, this.clock)
   }
 
   /** `record`'s current host stat, from its own handle when it has one. */

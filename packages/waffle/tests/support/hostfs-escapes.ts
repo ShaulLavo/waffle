@@ -4,6 +4,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readFileSync,
   renameSync,
   statSync,
   symlinkSync,
@@ -24,6 +25,7 @@ import {
   mountHost,
   namesIn,
   rejectsWith,
+  type MountedHost,
 } from "./hostfs-harness.js"
 import { makeHostScratch } from "./host-tree.js"
 
@@ -41,6 +43,8 @@ const INODE_BOUND = { binding: "inode" } as const
 const TAKE_ATTEMPTS = 64
 /** Event-loop turns an unmount gets to reach the driver's release. */
 const REFUSAL_TURNS = 1000
+/** The mode a guest create asks for. */
+const CREATE_MODE = 0o644
 /** `st_mode`'s file type field. */
 const S_IFMT = 0o170000
 /** Added to a real mount id, for an entry the test places on another host mount. */
@@ -213,6 +217,60 @@ function fifoSwapBeforeOpen(): Promise<void> {
   return swappedBeforeDataOpen((path) => {
     const made = spawnSync("mkfifo", [path])
     assert.equal(made.status, 0, String(made.stderr))
+  })
+}
+
+/** Open `path` for writing and write to it; a refusal is fine, a write outside is the escape. */
+async function writeIfOpened(
+  engine: MountedHost["engine"],
+  path: string,
+  exclusive: boolean,
+): Promise<void> {
+  const options = { access: "write", create: true, exclusive, mode: CREATE_MODE } as const
+  const file = await engine.openPath(path, options).catch((error: unknown) => {
+    if (error instanceof VfsErrnoError) return undefined
+    throw error
+  })
+  if (!file) return
+  try {
+    await file.write(enc.encode("planted"))
+  } finally {
+    await file.close()
+  }
+}
+
+/**
+ * A host process plants a symlink to a file outside at the name a guest create is about to make.
+ * The create opens `O_CREAT|O_EXCL|O_NOFOLLOW`, so it fails instead of following the link, and the
+ * guest then sees the symlink, which resolves in the guest namespace.
+ */
+async function symlinkPlantedBeforeCreate(): Promise<void> {
+  await withTree(async ({ root, outside }) => {
+    const secretPath = join(outside, "secret.txt")
+    const secretMode = statSync(secretPath).mode
+    const calls = hostCallsWith(({ base }) => ({
+      create: async (dir, name, mode) => {
+        symlinkSync(secretPath, join(root, dec.decode(name)))
+        return base.create(dir, name, mode)
+      },
+    }))
+    const host = await mountHost(root, { calls })
+    try {
+      await rejectsWith(
+        host.engine.openPath(inHost("exclusive"), {
+          access: "write",
+          create: true,
+          exclusive: true,
+          mode: CREATE_MODE,
+        }),
+        Errno.EEXIST,
+      )
+      await writeIfOpened(host.engine, inHost("plain"), false)
+    } finally {
+      await host.close()
+    }
+    assert.equal(readFileSync(secretPath, "utf8"), SECRET)
+    assert.equal(statSync(secretPath).mode, secretMode)
   })
 }
 
@@ -586,6 +644,7 @@ export const ESCAPE_SCENARIOS: readonly EscapeScenario[] = [
   { name: "a directory swapped for a symlink mid-walk", run: symlinkSwapMidWalk },
   { name: "a file swapped for a symlink before its open", run: symlinkSwapBeforeOpen },
   { name: "a file swapped for a FIFO before its open", run: fifoSwapBeforeOpen },
+  { name: "a symlink planted before a create", run: symlinkPlantedBeforeCreate },
   { name: "a held directory moved out of the root", run: heldDirectoryMovedOut },
   { name: "an evicted directory swapped for a symlink", run: evictedDirectorySwapped },
   { name: "descriptors are not reused under eviction", run: descriptorReuseUnderEviction },

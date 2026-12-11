@@ -20,27 +20,32 @@ const DATA_OPEN = constants.O_NONBLOCK | constants.O_NOCTTY
 /** A create makes a new regular file or fails; it never follows a symlink at the name. */
 const CREATE_OPEN = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW
 const NS_PER_SECOND = 1_000_000_000
-/** The largest byte position a JavaScript number holds exactly. */
-const MAX_EXACT_POSITION = BigInt(Number.MAX_SAFE_INTEGER)
 const MAGIC_DIRECTORY = "/proc/self/fd/"
 const FDINFO_DIRECTORY = "/proc/self/fdinfo/"
 const MOUNT_ID_FIELD = /^mnt_id:\s*(\d+)$/m
 const NS_PER_MS = 1_000_000n
 
+/** What a host handle was opened for. */
+export const HandleKind = {
+  PATH: "path",
+  DATA: "data",
+} as const
+type HandleKind = (typeof HandleKind)[keyof typeof HandleKind]
+
 /** A host descriptor the driver holds; `/proc/self/fd/<fd>` names it as a magic link. */
 export interface HostHandle {
   readonly fd: number
-  readonly kind: "path" | "data"
+  readonly kind: HandleKind
 }
 
 /** An `O_PATH` handle on a directory, symlink or other object. */
 export interface PathHandle extends HostHandle {
-  readonly kind: "path"
+  readonly kind: typeof HandleKind.PATH
 }
 
 /** A handle open for data I/O. */
 export interface DataHandle extends HostHandle {
-  readonly kind: "data"
+  readonly kind: typeof HandleKind.DATA
 }
 
 /** How a data handle may use its file, exactly as a guest description asked. */
@@ -137,7 +142,7 @@ export interface HostCalls {
 
 const files = new WeakMap<HostHandle, FileHandle>()
 
-function wrap<Kind extends "path" | "data">(file: FileHandle, kind: Kind) {
+function wrap<Kind extends HandleKind>(file: FileHandle, kind: Kind) {
   const handle = Object.freeze({ fd: file.fd, kind })
   files.set(handle, file)
   return handle
@@ -176,7 +181,7 @@ function toHostStat(stats: BigIntStats): HostStat {
 }
 
 async function openPath(dir: PathHandle, name: HostName): Promise<PathHandle> {
-  return wrap(await fsp.open(childPath(dir, name), O_PATH | NO_FOLLOW_NO_TTY), "path")
+  return wrap(await fsp.open(childPath(dir, name), O_PATH | NO_FOLLOW_NO_TTY), HandleKind.PATH)
 }
 
 async function readdir(dir: PathHandle, onName: (name: Uint8Array) => void): Promise<void> {
@@ -197,7 +202,7 @@ async function mountId(handle: HostHandle): Promise<bigint> {
   return BigInt(match[1]!)
 }
 
-/** Node takes times as seconds in a `double`, so a set time keeps about 0.1 µs. */
+/** Node takes times as seconds in a `double`, so a set time today keeps about 0.24 µs. */
 function toSeconds(ns: bigint): number {
   return Number(ns) / NS_PER_SECOND
 }
@@ -212,24 +217,20 @@ async function write(
 }
 
 /**
- * A write position as Node takes it: a `number`, or `null` for the end of an append handle. A
- * position past 2^53 bytes cannot be passed exactly, so it fails as the host would, `EFBIG`.
+ * A write position as Node takes it: a `number`, or `null` for the end of an append handle. The
+ * engine refuses a write that would end past the largest file size, so every position is exact.
  */
 function at(position: bigint | undefined): number | null {
-  if (position === undefined) return null
-  if (position > MAX_EXACT_POSITION) {
-    throw Object.assign(new Error("Write position is too large"), { code: "EFBIG" })
-  }
-  return Number(position)
+  return position === undefined ? null : Number(position)
 }
 
 async function chmod(handle: HostHandle, mode: number): Promise<void> {
-  if (handle.kind === "data") return fileOf(handle).chmod(mode)
+  if (handle.kind === HandleKind.DATA) return fileOf(handle).chmod(mode)
   return fsp.chmod(magicPath(handle), mode)
 }
 
 async function utimes(handle: HostHandle, atimeNs: bigint, mtimeNs: bigint): Promise<void> {
-  if (handle.kind === "data") {
+  if (handle.kind === HandleKind.DATA) {
     return fileOf(handle).utimes(toSeconds(atimeNs), toSeconds(mtimeNs))
   }
   return fsp.utimes(magicPath(handle), toSeconds(atimeNs), toSeconds(mtimeNs))
@@ -248,7 +249,10 @@ export const nodeHostCalls: HostCalls = {
   realpath: (path) => fsp.realpath(path),
   statfsProc: async (path) => (await fsp.statfs(path, { bigint: true })).type,
   openRoot: async (realPath) =>
-    wrap(await fsp.open(realPath, O_PATH | constants.O_DIRECTORY | NO_FOLLOW_NO_TTY), "path"),
+    wrap(
+      await fsp.open(realPath, O_PATH | constants.O_DIRECTORY | NO_FOLLOW_NO_TTY),
+      HandleKind.PATH,
+    ),
   statMagic: async (handle) => toHostStat(await fsp.stat(magicPath(handle), { bigint: true })),
   openPath,
   lstat: async (dir, name) => toHostStat(await fsp.lstat(childPath(dir, name), { bigint: true })),
@@ -259,9 +263,9 @@ export const nodeHostCalls: HostCalls = {
   statfsType: async (handle) => (await fsp.statfs(magicPath(handle), { bigint: true })).type,
   // A magic link fails `O_NOFOLLOW` with ELOOP, so this one open follows it, as gVisor's does.
   reopenData: async (handle, mode) =>
-    wrap(await fsp.open(magicPath(handle), ACCESS_FLAGS[mode] | DATA_OPEN), "data"),
+    wrap(await fsp.open(magicPath(handle), ACCESS_FLAGS[mode] | DATA_OPEN), HandleKind.DATA),
   create: async (dir, name, mode) =>
-    wrap(await fsp.open(childPath(dir, name), CREATE_OPEN | DATA_OPEN, mode), "data"),
+    wrap(await fsp.open(childPath(dir, name), CREATE_OPEN | DATA_OPEN, mode), HandleKind.DATA),
   read,
   write,
   truncate: (handle, size) => fileOf(handle).truncate(Number(size)),

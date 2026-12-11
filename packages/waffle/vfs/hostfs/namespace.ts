@@ -2,9 +2,9 @@ import { NodeKinds } from "../../core/node-kinds.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { AppliedMutation, EntryVersion, InodeId, PreparedMutation } from "../types.js"
 import { changedOnHost, hostCall, isErrno } from "./errors.js"
-import type { DataHandle, HostStat, PathHandle } from "./host-calls.js"
+import { DataMode, type DataHandle, type HostStat, type PathHandle } from "./host-calls.js"
 import { toHostName, type HostName } from "./names.js"
-import { hostDirectoryMode, hostFileMode, type HostRecord } from "./records.js"
+import { hostDirectoryMode, hostFileMode, type AppliedChange, type HostRecord } from "./records.js"
 import type { HostTree } from "./tree.js"
 
 /** What a mutation reports, before the mount numbers it. */
@@ -13,6 +13,8 @@ type Mutation<Kind extends PreparedMutation["kind"]> = Extract<PreparedMutation,
 
 /** The create's own open needs these bits under any requested mode and host umask. */
 const OWNER_READ_WRITE = 0o600
+/** Without this bit in the exact mode, no later open of the new file may write it. */
+const OWNER_WRITE = 0o200
 /** `mkdir` keeps these bits until the exact mode is set, so the new entry can be opened. */
 const OWNER_ALL = 0o700
 const TEMPORARY_NAME_BYTES = 8
@@ -53,9 +55,35 @@ function assertEntryVersion(
   if (!matches) throw new VfsErrnoError(Errno.ESTALE, "Entry version mismatch")
 }
 
+/**
+ * `record`'s stat after a host call changed it, or `fallback` when no handle and no known name
+ * reaches it any more: the host call completed, so a failed stat never fails the guest's call.
+ */
+async function statAfter(
+  tree: HostTree,
+  record: HostRecord,
+  fallback: HostStat,
+): Promise<HostStat> {
+  try {
+    return await tree.statRecord(record)
+  } catch (error) {
+    if (!isErrno(error, Errno.ENOENT)) throw error
+    return fallback
+  }
+}
+
+/** Record that the driver changed `record`, even within the host's time granularity. */
+export async function applied(
+  tree: HostTree,
+  record: HostRecord,
+  changed: AppliedChange,
+): Promise<void> {
+  tree.clock.applied(record, await statAfter(tree, record, record.stat), changed)
+}
+
 /** Record that the driver changed `dir`'s entries, even within the host's time granularity. */
-export async function touchedDirectory(tree: HostTree, dir: HostRecord): Promise<void> {
-  tree.clock.applied(dir, await tree.statRecord(dir), { directory: true })
+export function touchedDirectory(tree: HostTree, dir: HostRecord): Promise<void> {
+  return applied(tree, dir, { directory: true })
 }
 
 /** Record that the driver removed `parent`'s entry `name` for `record`, and `record`'s stat now. */
@@ -66,15 +94,9 @@ export async function unlinked(
   name: Uint8Array,
 ): Promise<void> {
   tree.records.unlink(record, parent, name)
-  let stat: HostStat
-  try {
-    stat = await tree.statRecord(record)
-  } catch (error) {
-    if (!isErrno(error, Errno.ENOENT)) throw error
-    // No handle and no known name is left to stat; the inode has one link fewer.
-    const nlink = record.stat.nlink > 0n ? record.stat.nlink - 1n : 0n
-    stat = { ...record.stat, nlink }
-  }
+  // With no handle and no known name left to stat it, the inode has one link fewer.
+  const nlink = record.stat.nlink > 0n ? record.stat.nlink - 1n : 0n
+  const stat = await statAfter(tree, record, { ...record.stat, nlink })
   tree.clock.applied(record, stat, { metadata: true })
 }
 
@@ -99,6 +121,20 @@ async function openNew(
 }
 
 /**
+ * An append handle on the file `handle` just created, opened while its mode still lets the
+ * owner write, when the exact mode will not: an append is its own open, and a file created
+ * `O_APPEND` with mode 000 is still appended to through its creating open.
+ */
+function openCreatedAppend(
+  tree: HostTree,
+  handle: DataHandle,
+  exact: number,
+): Promise<DataHandle | undefined> {
+  if ((exact & OWNER_WRITE) !== 0) return Promise.resolve(undefined)
+  return tree.held.open(() => tree.calls.reopenData(handle, DataMode.APPEND))
+}
+
+/**
  * Create the file, set its exact mode through the creating handle, and keep that handle for the
  * description that follows: the process may be unable to open the file again.
  */
@@ -111,15 +147,19 @@ function createFile(
   return tree.held.use([parent], async ([dir]) => {
     const handle = await openNew(tree, dir!, name, mode)
     if (!handle) return undefined
+    let append: DataHandle | undefined
     try {
-      await hostCall(tree.calls.chmod(handle, hostFileMode(mode)))
+      const exact = hostFileMode(mode)
+      append = await openCreatedAppend(tree, handle, exact)
+      await hostCall(tree.calls.chmod(handle, exact))
       const found = await tree.recordFor(parent, handle)
       tree.records.link(found.record, parent, name)
       if (found.created) tree.records.add(found.record)
-      tree.data.adoptCreated(found.record, handle)
+      tree.data.adoptCreated(found.record, handle, append)
       return found.record
     } catch (error) {
       await tree.held.close(handle)
+      if (append) await tree.held.close(append)
       throw error
     }
   })
@@ -199,7 +239,12 @@ export async function symlinkEntry(
   return created(tree, parent, record, name)
 }
 
-/** Link by one of the target's names, then check the new name reaches the target's inode. */
+/**
+ * Link by one of the target's names, as `link(2)` does by path, and report what the new name
+ * reaches. That is the target, unless a host process put another file at the source name first,
+ * or the host is an overlayfs without an index, where each name of a copied-up file reports its
+ * own inode number. Either way the host completed the link, so the guest's call succeeds.
+ */
 export async function linkEntry(tree: HostTree, tx: Mutation<"link">): Promise<MutationOutcome> {
   const parent = writableDirectory(tree, tx.parent)
   assertParentRevision(parent, tx.expectParentRevision)
@@ -214,26 +259,10 @@ export async function linkEntry(tree: HostTree, tx: Mutation<"link">): Promise<M
       return true
     }),
   )
-  const linked = await tree.lookup(parent, name)
-  // The record, not its number: a file put where the source was can take its inode number.
-  if (linked !== target) {
-    // A host process put another inode at the source name before the link.
-    if (linked) await removeName(tree, parent, linked, name)
-    throw new VfsErrnoError(Errno.ESTALE, "The link source changed on the host")
-  }
-  tree.clock.applied(target, await tree.statRecord(target), { metadata: true })
+  await applied(tree, target, { metadata: true })
+  const linked = (await tree.lookup(parent, name)) ?? target
   await touchedDirectory(tree, parent)
-  return created(tree, parent, target, name)
-}
-
-async function removeName(
-  tree: HostTree,
-  parent: HostRecord,
-  record: HostRecord,
-  name: HostName,
-): Promise<void> {
-  await tree.held.use([parent], ([dir]) => hostCall(tree.calls.unlink(dir!, name)))
-  tree.records.unlink(record, parent, name)
+  return created(tree, parent, linked, name)
 }
 
 interface Removal {

@@ -236,7 +236,7 @@
           "tests/fixtures/{exec,kernel-dispose,kernel-exit}-node-control.ts",
           "tests/fixtures/{lifetime-live,group-member}-node-control.ts",
           "tests/fixtures/lifetime-node-worker.ts",
-          "tests/fixtures/hostfs-{escapes-node,namespace-child}.ts",
+          "tests/fixtures/hostfs-{escapes-node,namespace-child,overlay-child}.ts",
           // The interrupt pass's differential test (crates/wafflify) runs the rewriter through it,
           // and the CLI's prepared test (crates/wafflify-cli) the prepared load path.
           "tests/fixtures/{interrupt-oracle,prepared-check}.ts",
