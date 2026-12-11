@@ -81,7 +81,6 @@ function memoryGroupPolicy(options: MemoryGroupPolicyOptions = {}): MemoryGroupP
   const configured = { ...defaultMemoryGroupPolicy, ...options }
   const policy = {
     ...configured,
-    // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- Host input: only an omitted value defaults; null must reach validation.
     memberPages: options.memberPages === undefined ? configured.maximumPages : options.memberPages,
   }
   for (const [name, value] of Object.entries(policy)) {

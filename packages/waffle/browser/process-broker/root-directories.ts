@@ -215,7 +215,6 @@ export class RootDirectories {
     if (this.host.suspended()) throw new Error("Process broker is disposed")
     this.options.assertProgramsCoherent?.()
     const initialCwd = root.cwd
-    // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- Host input: only an omitted value defaults; null must reach validation.
     const cwd = checkedProcessCwd(initialCwd === undefined ? "/" : initialCwd)
     const pid = root.pid ?? this.options.identities.pid(),
       job = root.job ?? this.options.identities.job()

@@ -386,7 +386,6 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       const info = await deps.catalog.createRecord(
         options.name,
         // Only an omitted bag defaults; `null` is not a JSON object and fails EINVAL.
-        // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- Host input: only an omitted value defaults; null must reach validation.
         checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
       )
       // After the record lands: the sweep's catalog scan would make the draft write wait.

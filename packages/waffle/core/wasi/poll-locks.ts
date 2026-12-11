@@ -230,7 +230,6 @@ export function releasePosixHandle(state: WasiState, resource: Resource): void {
 export function releaseUninheritedPosixLocks(state: WasiState, keptFds: ReadonlySet<number>): void {
   state.descriptors.setOnClose(undefined)
   const closedResources: Resource[] = []
-  // oxlint-disable-next-line unicorn/no-array-for-each -- DescriptorTable.forEach walks its Map through captured intrinsics; it is not an array.
   state.descriptors.forEach((entry, fd) => {
     if (!keptFds.has(fd)) closedResources.push(entry.resource)
   })
