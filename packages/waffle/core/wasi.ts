@@ -896,7 +896,8 @@ export class Wasi {
       }
       // `/dev/null` with no filesystem entry stats as an opened `/dev/null` does.
       if (missed !== undefined && "device" in missed) {
-        encode(this.filestatWriter(), buf, nullDeviceStat(), FT_CHAR)
+        const device = nullDeviceStat()
+        encode(this.filestatWriter(), buf, device, statFiletype(device))
         return SUCCESS
       }
       if (missed === undefined || !("syntheticFile" in missed)) return ENOENT

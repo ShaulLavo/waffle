@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import type { FileStat, FileSystem } from "../core/filesystem.js"
+import { DeviceNumber, type FileStat, type FileSystem } from "../core/filesystem.js"
 import {
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
@@ -344,6 +344,16 @@ test("the extended filestat reports each character device's Linux number, so std
 test("stat of /dev/null with no filesystem entry reports what fstat of an opened one does", () => {
   const fs = new TestVfs()
   cleanup.push(() => fs.close())
+  // Links to the null device, absolute and relative, which a followed stat resolves to it.
+  const links = [
+    ["absolute", "/dev/null"],
+    ["relative", "dev/null"],
+  ] as const
+  for (const [name, target] of links) {
+    const link = fs.resolve(fs.preopen("/"), name, false)
+    if (typeof link === "number") throw new Error(`resolve errno ${link}`)
+    expect(fs.symlink(link, target)).toBe(0)
+  }
   const harness = createExtHarness(fs)
   const ino = () => new DataView(harness.memory.buffer).getBigUint64(STAT + 8, true)
   const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
@@ -355,14 +365,22 @@ test("stat of /dev/null with no filesystem entry reports what fstat of an opened
     filetype: FT_CHAR,
     size: 0n,
     mode: 0o666,
-    rdev: 0x103n,
+    rdev: DeviceNumber.NULL,
     ino: BigInt(NULL_DEVICE_INODE),
   })
   expect(expected.flags & FILESTAT_EXT_RDEV).toBe(FILESTAT_EXT_RDEV)
-  for (const flags of [FOLLOW, 0]) {
-    const stat = harness.pathExt("dev/null", flags)
-    expect([flags, stat.errno]).toEqual([flags, 0])
-    expect([flags, { ...stat.stat!, ino: ino() }]).toEqual([flags, expected])
+  const spellings = [
+    ["dev/null", FOLLOW],
+    ["dev/null", 0],
+    ["dev/./null", FOLLOW],
+    ["dev/../dev/null", 0],
+    ["absolute", FOLLOW],
+    ["relative", FOLLOW],
+  ] as const
+  for (const [name, flags] of spellings) {
+    const stat = harness.pathExt(name, flags)
+    expect([name, flags, stat.errno]).toEqual([name, flags, 0])
+    expect([name, flags, { ...stat.stat!, ino: ino() }]).toEqual([name, flags, expected])
   }
   expect(harness.pathExt("dev/null/").errno).toBe(ENOTDIR)
 })
