@@ -6,10 +6,15 @@ import {
   type Stream,
   type VirtualFileState,
 } from "./descriptors.js"
-import type { KernelEndpoint } from "./filesystem.js"
+import { DeviceNumber, type FileStat, type KernelEndpoint } from "./filesystem.js"
 import { NodeKinds } from "./node-kinds.js"
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js"
-import { syntheticFileCode, syntheticFileInode, type SyntheticFileName } from "./synthetic-files.ts"
+import {
+  NULL_DEVICE_INODE,
+  syntheticFileCode,
+  syntheticFileInode,
+  type SyntheticFileName,
+} from "./synthetic-files.ts"
 import {
   CURSOR_CELL_BYTES,
   CursorCell,
@@ -61,6 +66,24 @@ export function readVirtualFileBytes(
     }
   }
   return total
+}
+
+/**
+ * The null device with no filesystem entry behind it stats as devfs's `/dev/null` does: a
+ * character device numbered 1:3 that everyone may read and write.
+ */
+export function nullDeviceStat(): FileStat {
+  return {
+    kind: NodeKinds.FILE,
+    ino: NULL_DEVICE_INODE,
+    nlink: 1,
+    size: 0,
+    atime: 0n,
+    mtime: 0n,
+    ctime: 0n,
+    mode: 0o666,
+    rdev: DeviceNumber.NULL,
+  }
 }
 
 const NULL_ENDPOINT = deviceEndpoint(DeviceEndpoint.NULL)

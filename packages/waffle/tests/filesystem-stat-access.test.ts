@@ -9,6 +9,7 @@ import {
   RIGHTS_ALL,
 } from "../core/rights.js"
 import { createNullDevice } from "../core/devices.js"
+import { NULL_DEVICE_INODE } from "../core/synthetic-files.js"
 import { Wasi } from "../core/wasi.js"
 import { installLibcProfile } from "../core/wasi/libc-profile.js"
 import { filetype } from "../core/wasi/filestat.js"
@@ -338,6 +339,32 @@ test("the extended filestat reports each character device's Linux number, so std
   // A regular file has no device number.
   expect(harness.pathExt("file").stat).toMatchObject({ rdev: 0n })
   expect(rdev(harness.pathExt("file").stat)).toBeUndefined()
+})
+
+test("stat of /dev/null with no filesystem entry reports what fstat of an opened one does", () => {
+  const fs = new TestVfs()
+  cleanup.push(() => fs.close())
+  const harness = createExtHarness(fs)
+  const ino = () => new DataView(harness.memory.buffer).getBigUint64(STAT + 8, true)
+  const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
+  const fstat = harness.fdExt(opened)
+  expect(fstat.errno).toBe(0)
+  const expected = { ...fstat.stat!, ino: ino() }
+  // A character device numbered 1:3 that everyone may read and write, with one synthetic inode.
+  expect(expected).toMatchObject({
+    filetype: FT_CHAR,
+    size: 0n,
+    mode: 0o666,
+    rdev: 0x103n,
+    ino: BigInt(NULL_DEVICE_INODE),
+  })
+  expect(expected.flags & FILESTAT_EXT_RDEV).toBe(FILESTAT_EXT_RDEV)
+  for (const flags of [FOLLOW, 0]) {
+    const stat = harness.pathExt("dev/null", flags)
+    expect([flags, stat.errno]).toEqual([flags, 0])
+    expect([flags, { ...stat.stat!, ino: ino() }]).toEqual([flags, expected])
+  }
+  expect(harness.pathExt("dev/null/").errno).toBe(ENOTDIR)
 })
 
 test("an opened /dev/zero reports 1:5 through its descriptor", () => {
