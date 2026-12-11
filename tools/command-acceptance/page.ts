@@ -1,13 +1,13 @@
-import { controls } from "./controls.ts";
+import { controls } from "./controls.ts"
 import {
   bytes,
   createRuntime,
   declareSharedMemoryPlatform,
   type Runtime,
   type ProcessAdmissionEvent,
-} from "@waffle-os/runtime";
-import type { GuestLauncher } from "@waffle-os/runtime/programs";
-import { coreutils } from "@waffle-os/coreutils";
+} from "@waffle-os/runtime"
+import type { GuestLauncher } from "@waffle-os/runtime/programs"
+import { coreutils } from "@waffle-os/coreutils"
 
 const launcher: GuestLauncher = (context, service) =>
   service.launchWorker(context, {
@@ -18,11 +18,11 @@ const launcher: GuestLauncher = (context, service) =>
       env: context.request.env,
       interruptible: context.interruptible,
     },
-  });
-const admission: ProcessAdmissionEvent[] = [];
+  })
+const admission: ProcessAdmissionEvent[] = []
 const runtime = createRuntime({
   onProcessAdmission: (event) => {
-    admission.push(event);
+    admission.push(event)
   },
   workers: { fs: "/fs-worker.js" },
   filesystem: { storage: "memory" },
@@ -32,21 +32,21 @@ const runtime = createRuntime({
     budgetBytes: bytes(3 * 1024 * 1024 * 1024),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   }),
-});
+})
 
 async function copyLine(runtime: Runtime): Promise<string> {
-  await runtime.programs.onDemand(coreutils.pick("cat"));
+  await runtime.programs.onDemand(coreutils.pick("cat"))
   const command = runtime.spawn("/usr/bin/cat", [], {
     stdin: new TextEncoder().encode("hello from cat\n"),
     deadlineMs: 10_000,
-  });
-  let starting: unknown;
+  })
+  let starting: unknown
   const observation = setTimeout(() => {
     void runtime.processes().then((service) => {
-      starting = service.startStates();
-    });
-  }, 2000);
-  const { exit, stdout } = await command.result.finally(() => clearTimeout(observation));
+      starting = service.startStates()
+    })
+  }, 2000)
+  const { exit, stdout } = await command.result.finally(() => clearTimeout(observation))
   if (exit?.kind !== "exited" || exit.code !== 0 || stdout.truncated)
     throw new Error(
       `cat did not copy the full line: ${JSON.stringify({
@@ -64,23 +64,23 @@ async function copyLine(runtime: Runtime): Promise<string> {
           .filter((entry) => entry.name.includes("cat.wasm"))
           .map((entry) => entry.duration),
       })}`,
-    );
-  return new TextDecoder().decode(stdout.bytes);
+    )
+  return new TextDecoder().decode(stdout.bytes)
 }
 
 try {
-  const line = await copyLine(runtime);
-  if (line !== "hello from cat\n") throw new Error(`Unexpected cat output: ${line}`);
-  runtime.registerAdapter("command-controls", launcher);
-  const counts = await controls(runtime);
-  document.body.textContent = JSON.stringify({ ok: true, line, counts });
+  const line = await copyLine(runtime)
+  if (line !== "hello from cat\n") throw new Error(`Unexpected cat output: ${line}`)
+  runtime.registerAdapter("command-controls", launcher)
+  const counts = await controls(runtime)
+  document.body.textContent = JSON.stringify({ ok: true, line, counts })
 } catch (error) {
   document.body.textContent = JSON.stringify({
     ok: false,
     error: String(error),
     stack: error instanceof Error ? error.stack : undefined,
-  });
+  })
 } finally {
-  await runtime.dispose();
+  await runtime.dispose()
 }
-document.body.dataset.done = "true";
+document.body.dataset.done = "true"

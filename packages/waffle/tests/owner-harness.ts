@@ -1,99 +1,99 @@
-import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
-import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
-import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js";
-import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
+import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js"
+import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js"
+import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js"
+import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js"
 import {
   createDirectoryLifetime,
   findDirectoryJob,
   reserveDirectorySpawn,
   wakeDirectory,
-} from "../proc/directory.js";
+} from "../proc/directory.js"
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
   OwnerLaneView,
-} from "../proc/owner/lane.js";
+} from "../proc/owner/lane.js"
 import {
   ProcessOwnerService,
   type OwnerControlMessage,
   type OwnerPageMessage,
-} from "../proc/owner/service.js";
-import type { OwnerSignalTarget } from "../proc/owner/signals.js";
+} from "../proc/owner/service.js"
+import type { OwnerSignalTarget } from "../proc/owner/signals.js"
 import type {
   OwnerLaunchPayload,
   OwnerSpawnLaunchPayload,
   OwnerSpawnStep,
-} from "../proc/owner/spawn.js";
-import { PipePublicationRegistry } from "../proc/pipe/registry.js";
+} from "../proc/owner/spawn.js"
+import { PipePublicationRegistry } from "../proc/pipe/registry.js"
 import type {
   PipeEndpointHandle,
   PipePublicationRegistryHandle,
   PipeSharedHandle,
-} from "../proc/pipes.js";
-import { WorkerPipeBroker } from "../proc/worker-pipes.js";
-import type { WorkerProcessBroker } from "../proc/worker-broker.js";
+} from "../proc/pipes.js"
+import { WorkerPipeBroker } from "../proc/worker-pipes.js"
+import type { WorkerProcessBroker } from "../proc/worker-broker.js"
 import {
   ownerAttachmentPort,
   type WorkerProcessOwner,
   type WorkerProcessTransport,
-} from "../proc/worker-client.js";
-import type { VfsIdentity } from "../vfs/runtime-bridge.js";
-import type { CallerContext } from "../vfs/types.js";
-import { initializeCommandExec } from "../proc/command-transfer.js";
-import { ProcessIdentityAllocator } from "../proc/identity.js";
-import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/types.js";
-import { fakeKernelLane, type FakeKernel } from "./fixtures/authority-lane.js";
-import { watchOwner, type OwnerWatch } from "./owner-watch.js";
+} from "../proc/worker-client.js"
+import type { VfsIdentity } from "../vfs/runtime-bridge.js"
+import type { CallerContext } from "../vfs/types.js"
+import { initializeCommandExec } from "../proc/command-transfer.js"
+import { ProcessIdentityAllocator } from "../proc/identity.js"
+import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/types.js"
+import { fakeKernelLane, type FakeKernel } from "./fixtures/authority-lane.js"
+import { watchOwner, type OwnerWatch } from "./owner-watch.js"
 
 /** A fake VFS kernel behind the owner's authority lane. */
-type OwnerHarnessKernel = FakeKernel;
+type OwnerHarnessKernel = FakeKernel
 
 export interface OwnerHarnessOptions {
-  readonly broker: WorkerProcessBroker;
-  readonly root: WorkerProcessTransport;
-  readonly kernel?: OwnerHarnessKernel;
-  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  readonly broker: WorkerProcessBroker
+  readonly root: WorkerProcessTransport
+  readonly kernel?: OwnerHarnessKernel
+  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void
   /** Page attach of a spawned child's filesystem; the default attaches at once. */
-  readonly attachSpawned?: ProcessFilesystem["attachSpawned"];
-  readonly exitSpawned?: (pid: number) => Promise<void>;
+  readonly attachSpawned?: ProcessFilesystem["attachSpawned"]
+  readonly exitSpawned?: (pid: number) => Promise<void>
   /**
    * Run the owner on its own Worker thread, so a guest client on this thread can use the
    * blocking `spawn`; `settle` then waits for every launch it already committed. Its channels
    * come only from the function `ready()` resolves to. Barrier and kernel options need the
    * in-process owner.
    */
-  readonly thread?: boolean;
+  readonly thread?: boolean
   /**
    * The threaded owner's hang cap for one spawn request (see `owner-watch.ts`); tests of the
    * watchdog shorten it. It never shortens the owner thread's start.
    */
-  readonly hangCap?: number;
+  readonly hangCap?: number
   /** Test hook for the watchdog: the threaded owner holds each commit until it is probed. */
-  readonly holdUntilProbe?: boolean;
+  readonly holdUntilProbe?: boolean
   /** Test hooks for a failed owner start: the owner service module, or the Worker itself. */
-  readonly ownerModule?: URL;
-  readonly ownerWorker?: URL;
+  readonly ownerModule?: URL
+  readonly ownerWorker?: URL
   /** The in-process owner's fence backstop; tests of fence races keep it out of reach. */
-  readonly fenceRecheckMs?: number;
+  readonly fenceRecheckMs?: number
   /**
    * The page's pipe broker, when the test owns one; route its `forward` to the harness's
    * `pipeForward`. The default broker forwards already.
    */
-  readonly pipes?: WorkerPipeBroker;
+  readonly pipes?: WorkerPipeBroker
   /** Optional observer for owner-emitted signal notices (e.g. pipe/host revocation checks). */
-  readonly onSignalNotice?: (notice: Extract<OwnerPageMessage, { type: "signal-notice" }>) => void;
+  readonly onSignalNotice?: (notice: Extract<OwnerPageMessage, { type: "signal-notice" }>) => void
   /** Optional hook overriding the immediate ok=true `signal-ack` reply (for hold/failure tests). */
   readonly onSignalAck?: (
     notice: Extract<OwnerPageMessage, { type: "signal-notice" }>,
     ack: (ok: boolean, errno?: number) => void,
-  ) => void;
+  ) => void
   /** Require `signal-ack` reconciliation on fatal guest signals, as the page broker does. */
-  readonly acknowledgeSignals?: boolean;
+  readonly acknowledgeSignals?: boolean
 }
 
-const caller: CallerContext = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
+const caller: CallerContext = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 }
 /** A hang cap on the owner thread's start, not a timing assertion: it takes milliseconds. */
-const OWNER_START_CAP_MS = 60_000;
+const OWNER_START_CAP_MS = 60_000
 
 /**
  * The production process owner and page receipt, run in-process for proc-level tests. The
@@ -101,22 +101,22 @@ const OWNER_START_CAP_MS = 60_000;
  * spawn with `publishHostSpawn`; the page side admits through the real `WorkerProcessBroker`.
  */
 export function createOwnerHarness(options: OwnerHarnessOptions) {
-  const { broker, root } = options;
-  const errors: unknown[] = [];
-  const payloads = new Map<number, OwnerSpawnLaunchPayload>();
-  const admissions = new Map<number, Promise<void>>();
-  const ports: MessagePort[] = [];
-  const fault = new SharedArrayBuffer(4);
-  let open = true;
-  let holding = false;
-  const held: OwnerLaunchPayload[] = [];
+  const { broker, root } = options
+  const errors: unknown[] = []
+  const payloads = new Map<number, OwnerSpawnLaunchPayload>()
+  const admissions = new Map<number, Promise<void>>()
+  const ports: MessagePort[] = []
+  const fault = new SharedArrayBuffer(4)
+  let open = true
+  let holding = false
+  const held: OwnerLaunchPayload[] = []
   /** Images the owner settled while one of their payloads was still held. */
-  const deferredSettles = new Set<number>();
-  let nextKey = 2;
-  let nextContextKey = 1000;
-  const pipeRegistry = ensurePipeRegistry(root);
-  const vfsAllocator = new SharedArrayBuffer(8);
-  Atomics.store(new Int32Array(vfsAllocator), 1, nextContextKey);
+  const deferredSettles = new Set<number>()
+  let nextKey = 2
+  let nextContextKey = 1000
+  const pipeRegistry = ensurePipeRegistry(root)
+  const vfsAllocator = new SharedArrayBuffer(8)
+  Atomics.store(new Int32Array(vfsAllocator), 1, nextContextKey)
   const filesystem = {
     attachSpawned:
       options.attachSpawned ??
@@ -127,16 +127,16 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         rollback: async () => {},
       })),
     exitSpawned: options.exitSpawned ?? (async () => {}),
-  } as unknown as ProcessFilesystem;
+  } as unknown as ProcessFilesystem
   /** The page's canonical attach point, mirrored to the owner's directory for root 1. */
   const pipeForward = {
     register: (_root: number, pipe: PipeSharedHandle) =>
       send({ type: "pipe-register", root: 1, pipe }),
     retire: (_root: number, id: string) => send({ type: "pipe-retire", root: 1, id }),
-  };
-  const pipes = options.pipes ?? new WorkerPipeBroker({ relay: "manual", forward: pipeForward });
-  const lanes = new Map<number, OwnerLaneView>();
-  let rootLive = true;
+  }
+  const pipes = options.pipes ?? new WorkerPipeBroker({ relay: "manual", forward: pipeForward })
+  const lanes = new Map<number, OwnerLaneView>()
+  let rootLive = true
   const joins = new AttachmentJoins({
     attachPipe: (handle) =>
       pipes.attach(handle as PipeEndpointHandle, root.pid).closed ? "closed" : "accepted",
@@ -147,7 +147,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     published: (key) => lanes.get(key)?.published() ?? 0,
     settlePorts: () => {},
     report: (error) => errors.push(error),
-  });
+  })
   const receipts = new SpawnReceipts({
     filesystem,
     template: () => ({ contextKey: 1, caller }) as VfsIdentity,
@@ -171,64 +171,64 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     rollback: (_pid, staged) => staged.rollback(),
     handedOut: () => false,
     report: (error) => errors.push(error),
-  });
+  })
   /** Image keys the owner reported dropped, and each channel's key. */
-  const retired: number[] = [];
+  const retired: number[] = []
   /** Root keys the owner reported dropped. */
-  const retiredRoots: number[] = [];
-  const keys = new Map<WorkerProcessOwner, number>();
+  const retiredRoots: number[] = []
+  const keys = new Map<WorkerProcessOwner, number>()
   const page = {
     postMessage(message: OwnerPageMessage) {
-      if (message.type === "fault") errors.push(new Error(message.message));
-      if (message.type === "refused") joins.refused(message.key, message.id);
+      if (message.type === "fault") errors.push(new Error(message.message))
+      if (message.type === "refused") joins.refused(message.key, message.id)
       if (message.type === "signal-notice") {
-        options.onSignalNotice?.(message);
+        options.onSignalNotice?.(message)
         if (message.ack !== undefined) {
-          const ackId = message.ack;
+          const ackId = message.ack
           const reply = (ok: boolean, errno?: number) =>
             send({
               type: "signal-ack",
               id: ackId,
               ok,
               ...(errno === undefined ? {} : { errno }),
-            });
-          if (options.onSignalAck) options.onSignalAck(message, reply);
-          else reply(true);
+            })
+          if (options.onSignalAck) options.onSignalAck(message, reply)
+          else reply(true)
         }
       }
       if (message.type === "image-settled") {
-        retired.push(message.key);
+        retired.push(message.key)
         // The owner's channel is FIFO: a held payload reaches the page before this settles.
         if (held.some((payload) => payload.sourceImage === message.key))
-          deferredSettles.add(message.key);
-        else imageSettled(message.key);
+          deferredSettles.add(message.key)
+        else imageSettled(message.key)
       }
-      if (message.type === "root-retired") retiredRoots.push(message.key);
-      if (message.type !== "launch") return;
+      if (message.type === "root-retired") retiredRoots.push(message.key)
+      if (message.type !== "launch") return
       if (message.payload.kind === "spawn")
-        payloads.set(message.payload.transport.pid, message.payload);
-      if (holding) held.push(message.payload);
-      else receive(message.payload);
+        payloads.set(message.payload.transport.pid, message.payload)
+      if (holding) held.push(message.payload)
+      else receive(message.payload)
     },
-  };
+  }
   function receive(payload: OwnerLaunchPayload) {
-    const pid = payloadPid(payload);
-    receipts.receive(payload);
-    admissions.set(pid, receipts.admitted(pid));
-    const key = payload.sourceImage;
-    if (key === undefined || !deferredSettles.has(key)) return;
-    if (held.some((other) => other.sourceImage === key)) return;
-    deferredSettles.delete(key);
-    imageSettled(key);
+    const pid = payloadPid(payload)
+    receipts.receive(payload)
+    admissions.set(pid, receipts.admitted(pid))
+    const key = payload.sourceImage
+    if (key === undefined || !deferredSettles.has(key)) return
+    if (held.some((other) => other.sourceImage === key)) return
+    deferredSettles.delete(key)
+    imageSettled(key)
   }
   function imageSettled(key: number) {
-    joins.ownerSettled(key);
+    joins.ownerSettled(key)
     // The harness's images have no Worker: the owner's drop is their stop.
-    joins.stopSettled(key);
+    joins.stopSettled(key)
   }
   function faultOwner() {
-    Atomics.store(new Int32Array(fault), 0, 1);
-    wakeDirectory(root.directory);
+    Atomics.store(new Int32Array(fault), 0, 1)
+    wakeDirectory(root.directory)
   }
   const owner = options.thread
     ? threadOwner(
@@ -243,13 +243,13 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       )
     : inProcessOwner(
         new ProcessOwnerService(page, options.barrier, undefined, options.fenceRecheckMs),
-      );
-  const service = owner.service;
-  const send = owner.send;
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
-  send({ type: "doorbell", doorbell });
-  const kernelLane = options.kernel ? fakeKernelLane(options.kernel) : undefined;
-  if (kernelLane) send({ type: "kernel", lane: kernelLane.sab, epoch: kernelLane.ownerEpoch });
+      )
+  const service = owner.service
+  const send = owner.send
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
+  send({ type: "doorbell", doorbell })
+  const kernelLane = options.kernel ? fakeKernelLane(options.kernel) : undefined
+  if (kernelLane) send({ type: "kernel", lane: kernelLane.sab, epoch: kernelLane.ownerEpoch })
   send({
     type: "root",
     key: 1,
@@ -261,9 +261,9 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     pipeRegistry,
     vfsAllocator,
     ...(options.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
-  });
+  })
 
-  const bound = new WeakSet<WorkerProcessTransport>();
+  const bound = new WeakSet<WorkerProcessTransport>()
 
   /**
    * Register `transport` as a guest image; the result goes into its client's options. With
@@ -274,14 +274,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     transport: WorkerProcessTransport,
     { lost = false }: { readonly lost?: boolean } = {},
   ): WorkerProcessOwner {
-    const area = allocateOwnerRequestArea();
-    const lane = area.lane;
-    const registered = lost ? allocateOwnerRequestArea() : area;
-    const attachments = new MessageChannel();
-    ports.push(attachments.port2);
-    const key = nextKey++;
-    lanes.set(key, new OwnerLaneView(area));
-    joins.open(key, root.pid, attachments.port1);
+    const area = allocateOwnerRequestArea()
+    const lane = area.lane
+    const registered = lost ? allocateOwnerRequestArea() : area
+    const attachments = new MessageChannel()
+    ports.push(attachments.port2)
+    const key = nextKey++
+    lanes.set(key, new OwnerLaneView(area))
+    joins.open(key, root.pid, attachments.port1)
     send(
       {
         type: "image",
@@ -299,24 +299,24 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         body: registered.body,
       },
       [],
-    );
-    owner.watch?.lane(lane, transport.directory, `image ${key} (pid ${transport.pid})`);
+    )
+    owner.watch?.lane(lane, transport.directory, `image ${key} (pid ${transport.pid})`)
     const processOwner = {
       lane,
       body: area.body,
       doorbell,
       fault,
       attachments: attachments.port2,
-    };
-    keys.set(processOwner, key);
-    return processOwner;
+    }
+    keys.set(processOwner, key)
+    return processOwner
   }
 
-  let nextControlId = 1;
+  let nextControlId = 1
   return {
     /** Deliver captured terminal targets (e.g. SIGWINCH) through the process owner. */
     signalTargets(targets: readonly OwnerSignalTarget[], signal: number) {
-      send({ type: "signal-targets", id: nextControlId++, root: 1, targets, signal });
+      send({ type: "signal-targets", id: nextControlId++, root: 1, targets, signal })
     },
     service,
     receipts,
@@ -325,14 +325,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     joins,
     /** A guest pipe host's notice route for `channel`: its attachment port, then its count. */
     notice(channel: WorkerProcessOwner) {
-      const port = ownerAttachmentPort(channel);
-      return (handle: PipeEndpointHandle) => port.postPipe(handle);
+      const port = ownerAttachmentPort(channel)
+      return (handle: PipeEndpointHandle) => port.postPipe(handle)
     },
     /** A page-held pipe host's notice: the canonical attach, synchronously. */
     attachNotice: (handle: PipeEndpointHandle) => void pipes.attach(handle, root.pid),
     /** The root is released: later notices are rejected. */
     releaseRootNotices() {
-      rootLive = false;
+      rootLive = false
     },
     payloads,
     errors,
@@ -342,103 +342,103 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
      * `ready()`: a guest may block on that owner only once its thread started.
      */
     channel(transport: WorkerProcessTransport): WorkerProcessOwner {
-      if (owner.watch) throw new Error("a threaded owner's channels come from its ready()");
-      return openChannel(transport);
+      if (owner.watch) throw new Error("a threaded owner's channels come from its ready()")
+      return openChannel(transport)
     },
     /** Retire `owner`'s image, as the page does when its process is revoked. */
     retire(owner: WorkerProcessOwner) {
-      send({ type: "retire-image", key: keys.get(owner)! });
+      send({ type: "retire-image", key: keys.get(owner)! })
     },
     /** Release the root, as the page does once its tree is reaped. */
     releaseRoot() {
-      send({ type: "release-root", key: 1 });
+      send({ type: "release-root", key: 1 })
     },
     /** Whether the owner reported the root dropped. */
     rootDropped(): boolean {
-      return retiredRoots.includes(1);
+      return retiredRoots.includes(1)
     },
     /** The image key `owner`'s channel was registered under. */
     key(owner: WorkerProcessOwner): number {
-      return keys.get(owner)!;
+      return keys.get(owner)!
     },
     /** Whether the owner reported `owner`'s image dropped. */
     dropped(owner: WorkerProcessOwner): boolean {
-      return retired.includes(keys.get(owner)!);
+      return retired.includes(keys.get(owner)!)
     },
     /** The child's launch transport, as the page admitted it. */
     transport(pid: number): WorkerProcessTransport {
-      const payload = payloads.get(pid);
-      if (!payload || payload.kind !== "spawn") throw new Error(`no launch payload for ${pid}`);
+      const payload = payloads.get(pid)
+      if (!payload || payload.kind !== "spawn") throw new Error(`no launch payload for ${pid}`)
       return Object.assign(payload.transport, {
         lifetime:
           (payload.transport as Partial<WorkerProcessTransport>).lifetime ??
           createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
-      }) as WorkerProcessTransport;
+      }) as WorkerProcessTransport
     },
     /**
      * The child's launch transport with its attachment joined and every reservation bound, as
      * the page's receipt binds it, for commit-only tests that start the child by hand.
      */
     async launched(pid: number): Promise<WorkerProcessTransport> {
-      const payload = payloads.get(pid);
-      if (!payload || payload.kind !== "spawn") throw new Error(`no launch payload for ${pid}`);
+      const payload = payloads.get(pid)
+      if (!payload || payload.kind !== "spawn") throw new Error(`no launch payload for ${pid}`)
       const transport = Object.assign(payload.transport, {
         lifetime:
           (payload.transport as Partial<WorkerProcessTransport>).lifetime ??
           createDirectoryLifetime(payload.transport.directory, payload.transport.pid),
-      }) as WorkerProcessTransport;
-      if (bound.has(transport)) return transport;
-      bound.add(transport);
+      }) as WorkerProcessTransport
+      if (bound.has(transport)) return transport
+      bound.add(transport)
       const attachment =
         payload.id === undefined
           ? undefined
-          : await joins.payload(payload.sourceImage!, payload.id, payload.attachment);
-      const committed = transport.resources as CommittedResource[];
+          : await joins.payload(payload.sourceImage!, payload.id, payload.attachment)
+      const committed = transport.resources as CommittedResource[]
       transport.resources = joinSpawnResources(
         committed,
         attachment,
         (reservation, fdflags) => pipes.bind(reservation, fdflags),
         transport.bindings,
-      );
-      transport.data = { ...attachment?.data, ...(transport.data as object | undefined) };
-      return transport;
+      )
+      transport.data = { ...attachment?.data, ...(transport.data as object | undefined) }
+      return transport
     },
     /** Resolves once the page registered `pid` or settled its refusal. */
     admitted(pid: number): Promise<void> {
-      return admissions.get(pid) ?? receipts.admitted(pid);
+      return admissions.get(pid) ?? receipts.admitted(pid)
     },
     /**
      * Wait for the page to settle every spawn whose `spawn` call already returned: with a
      * threaded owner, its launch payload is posted before its reply.
      */
     async settle() {
-      await owner.echo();
-      await Promise.allSettled(Array.from(admissions.values()));
+      await owner.echo()
+      await Promise.allSettled(Array.from(admissions.values()))
     },
     /** Keep launch payloads in flight between the owner and the page until `deliver`. */
     hold() {
-      holding = true;
+      holding = true
     },
     /** Hand every held payload to the page receipt, in commit order. */
     deliver() {
-      holding = false;
-      for (const payload of held.splice(0)) receive(payload);
+      holding = false
+      for (const payload of held.splice(0)) receive(payload)
     },
     /** Hand only `pid`'s held payload to the page receipt; later launches stay held. */
     deliverOne(pid: number) {
-      const index = held.findIndex((payload) => payloadPid(payload) === pid);
-      if (index < 0) throw new Error(`no held launch payload for ${pid}`);
-      receive(held.splice(index, 1)[0]!);
+      const index = held.findIndex((payload) => payloadPid(payload) === pid)
+      if (index < 0) throw new Error(`no held launch payload for ${pid}`)
+      receive(held.splice(index, 1)[0]!)
     },
     /** Close page admission, as a process-owner fault or suspension does. */
     close() {
-      open = false;
+      open = false
     },
     /** The owner faulted: waiting guests see EIO. */
     faultOwner,
     /** The watchdog's record of a spawn the threaded owner never answered. */
     hang(): string | undefined {
-      return owner.watch?.record();
+      return owner.watch?.record()
     },
     /**
      * Resolves, once the owner thread started, to the function that registers a guest image
@@ -447,56 +447,56 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
      * channel comes only from here, so a start nobody awaited opens nothing.
      */
     async ready(): Promise<typeof openChannel> {
-      await owner.watch?.started(OWNER_START_CAP_MS);
-      return openChannel;
+      await owner.watch?.started(OWNER_START_CAP_MS)
+      return openChannel
     },
     /** The last request the watchdog judged past the cap and left alone as answered; 0 if none. */
     spared(): number {
-      return owner.watch?.spared() ?? 0;
+      return owner.watch?.spared() ?? 0
     },
     /** The error that escaped the threaded owner, which faulted it. */
     ownerError(): string | undefined {
-      return owner.watch?.ownerError();
+      return owner.watch?.ownerError()
     },
     /**
      * Throws the watchdog's record and any error that escaped the threaded owner, so a test
      * whose spawn hung or whose owner failed fails with them.
      */
     dispose() {
-      open = false;
-      joins.releaseAll(new Error("harness disposed"));
-      if (!options.pipes) pipes.dispose();
-      owner.terminate();
-      for (const port of ports) port.close();
-      kernelLane?.close();
-      const failures = [owner.watch?.record(), owner.watch?.ownerError()].filter(Boolean);
-      owner.watch?.close();
-      if (failures.length) throw new Error(failures.join("\n"));
+      open = false
+      joins.releaseAll(new Error("harness disposed"))
+      if (!options.pipes) pipes.dispose()
+      owner.terminate()
+      for (const port of ports) port.close()
+      kernelLane?.close()
+      const failures = [owner.watch?.record(), owner.watch?.ownerError()].filter(Boolean)
+      owner.watch?.close()
+      if (failures.length) throw new Error(failures.join("\n"))
     },
-  };
+  }
 }
 
-export type OwnerHarness = ReturnType<typeof createOwnerHarness>;
+export type OwnerHarness = ReturnType<typeof createOwnerHarness>
 
 interface OwnerEndpoint {
   /** The in-process service, when the owner runs on this thread. */
-  readonly service?: ProcessOwnerService;
+  readonly service?: ProcessOwnerService
   /** The watchdog of a threaded owner. */
-  readonly watch?: OwnerWatch;
-  send(message: OwnerControlMessage, transfer?: Transferable[]): void;
-  echo(): Promise<void>;
-  terminate(): void;
+  readonly watch?: OwnerWatch
+  send(message: OwnerControlMessage, transfer?: Transferable[]): void
+  echo(): Promise<void>
+  terminate(): void
 }
 
 function inProcessOwner(service: ProcessOwnerService): OwnerEndpoint & {
-  readonly service: ProcessOwnerService;
+  readonly service: ProcessOwnerService
 } {
   return {
     service,
     send: (message) => service.handle(message),
     echo: () => new Promise((resolve) => setTimeout(resolve, 0)),
     terminate: () => service.stop(),
-  };
+  }
 }
 
 function threadOwner(
@@ -505,52 +505,52 @@ function threadOwner(
   fault: () => void,
   url = new URL("./fixtures/owner-harness-worker.ts", import.meta.url),
 ): OwnerEndpoint {
-  const worker = new Worker(url, { type: "module" });
-  worker.postMessage(watch.setup, [watch.setup.probe]);
+  const worker = new Worker(url, { type: "module" })
+  worker.postMessage(watch.setup, [watch.setup.probe])
   // As the page does: a failed owner thread is an owner fault.
   worker.onerror = (event: ErrorEvent) => {
-    event.preventDefault();
-    const failure = `owner thread failed: ${event.message}`;
-    watch.ownerFailed(failure);
-    page.postMessage({ type: "fault", message: failure });
-    fault();
-  };
-  const echoes = new Map<number, () => void>();
-  let nextEcho = 1;
+    event.preventDefault()
+    const failure = `owner thread failed: ${event.message}`
+    watch.ownerFailed(failure)
+    page.postMessage({ type: "fault", message: failure })
+    fault()
+  }
+  const echoes = new Map<number, () => void>()
+  let nextEcho = 1
   worker.onmessage = (event: MessageEvent) => {
-    const message = event.data as OwnerPageMessage | { type: "echo"; id: number };
+    const message = event.data as OwnerPageMessage | { type: "echo"; id: number }
     if (message.type !== "echo") {
-      page.postMessage(message);
-      return;
+      page.postMessage(message)
+      return
     }
-    echoes.get(message.id)?.();
-    echoes.delete(message.id);
-  };
+    echoes.get(message.id)?.()
+    echoes.delete(message.id)
+  }
   return {
     watch,
     send: (message, transfer = []) => worker.postMessage(message, transfer),
     echo() {
-      const id = nextEcho++;
+      const id = nextEcho++
       return new Promise<void>((resolve) => {
-        echoes.set(id, resolve);
-        worker.postMessage({ type: "echo", id });
-      });
+        echoes.set(id, resolve)
+        worker.postMessage({ type: "echo", id })
+      })
     },
     terminate: () => worker.terminate(),
-  };
+  }
 }
 
 function ensurePipeRegistry(root: WorkerProcessTransport): PipePublicationRegistryHandle {
   const data = (root.data ?? {}) as {
-    pipeRegistry?: PipePublicationRegistryHandle;
-  };
-  if (data.pipeRegistry) return data.pipeRegistry;
+    pipeRegistry?: PipePublicationRegistryHandle
+  }
+  if (data.pipeRegistry) return data.pipeRegistry
   // A root is enrolled in its own registry, as the page enrolls an adopted root.
-  const registry = new PipePublicationRegistry();
-  registry.registerProcess(root.pid);
-  const handle = registry.handle();
-  root.data = { ...data, pipeRegistry: handle };
-  return handle;
+  const registry = new PipePublicationRegistry()
+  registry.registerProcess(root.pid)
+  const handle = registry.handle()
+  root.data = { ...data, pipeRegistry: handle }
+  return handle
 }
 
 /**
@@ -567,10 +567,10 @@ export function createOwnerCommits(
 ): OwnerHarness {
   const broker = {
     admitSpawned: () => Promise.reject(new Error("this test has no page admission")),
-  } as unknown as WorkerProcessBroker;
-  const owner = createOwnerHarness({ broker, root, ...options });
-  owner.hold();
-  return owner;
+  } as unknown as WorkerProcessBroker
+  const owner = createOwnerHarness({ broker, root, ...options })
+  owner.hold()
+  return owner
 }
 
 /**
@@ -582,11 +582,11 @@ export function reserveOwnerChild(
   parent: WorkerProcessTransport,
   options: { readonly job?: number; readonly processKind?: ProcessKind } = {},
 ): WorkerProcessTransport {
-  const identities = new ProcessIdentityAllocator(parent.identity);
-  const selector = options.job ?? -1;
-  const existing = selector > 0 ? findDirectoryJob(parent.directory, selector) : undefined;
-  if (selector > 0 && !existing) throw new ProcessError(71, "unknown job");
-  const job = selector > 0 ? selector : identities.job();
+  const identities = new ProcessIdentityAllocator(parent.identity)
+  const selector = options.job ?? -1
+  const existing = selector > 0 ? findDirectoryJob(parent.directory, selector) : undefined
+  if (selector > 0 && !existing) throw new ProcessError(71, "unknown job")
+  const job = selector > 0 ? selector : identities.job()
   const reserved = reserveDirectorySpawn(
     { directory: parent.directory, slot: parent.slot, pid: parent.pid },
     identities.pid(),
@@ -596,7 +596,7 @@ export function reserveOwnerChild(
     selector === 0,
     checkedJobLifetime(selector, undefined),
     options.processKind ?? "process",
-  );
+  )
   const transport: WorkerProcessTransport = {
     ...reserved,
     lifetime: createDirectoryLifetime(reserved.directory, reserved.pid),
@@ -606,11 +606,11 @@ export function reserveOwnerChild(
     resources: [],
     cwd: "/",
     ...(parent.commandTransfer ? { commandTransfer: parent.commandTransfer } : {}),
-  };
-  initializeCommandExec(transport);
-  return transport;
+  }
+  initializeCommandExec(transport)
+  return transport
 }
 
 function payloadPid(payload: OwnerLaunchPayload): number {
-  return payload.kind === "spawn" ? payload.transport.pid : payload.handle.pid;
+  return payload.kind === "spawn" ? payload.transport.pid : payload.handle.pid
 }

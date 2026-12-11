@@ -1,26 +1,26 @@
-import { ENOTSUP } from "./control/errno.js";
-import { reflectApply } from "../proc/intrinsics/core.ts";
-import type { AdoptedSlot } from "./filesystem.js";
-import { SlotKind } from "./slot-kind.js";
-import type { Stream } from "./descriptors.js";
+import { ENOTSUP } from "./control/errno.js"
+import { reflectApply } from "../proc/intrinsics/core.ts"
+import type { AdoptedSlot } from "./filesystem.js"
+import { SlotKind } from "./slot-kind.js"
+import type { Stream } from "./descriptors.js"
 
 /** Builds the stream for an adopted slot of one kind, or `undefined` when it cannot here. */
-export type SlotMaterializer = (slot: AdoptedSlot) => Stream | undefined;
+export type SlotMaterializer = (slot: AdoptedSlot) => Stream | undefined
 
 const UNMAPPABLE_STREAM_KIND = {
   [SlotKind.PIPE]: "pipe",
   [SlotKind.TTY]: "terminal",
   [SlotKind.SOCKET]: "socket",
   [SlotKind.DEVICE]: "device",
-} as const satisfies Partial<Record<number, Stream["kind"]>>;
+} as const satisfies Partial<Record<number, Stream["kind"]>>
 
-const WeakMapConstructor = WeakMap;
-const weakMapHas = WeakMap.prototype.has;
-const weakMapSet = WeakMap.prototype.set;
-const unmappableStreams = new WeakMapConstructor<object, true>();
+const WeakMapConstructor = WeakMap
+const weakMapHas = WeakMap.prototype.has
+const weakMapSet = WeakMap.prototype.set
+const unmappableStreams = new WeakMapConstructor<object, true>()
 
 function unmappableKind(slotKind: number): Stream["kind"] {
-  return UNMAPPABLE_STREAM_KIND[slotKind as keyof typeof UNMAPPABLE_STREAM_KIND] ?? "device";
+  return UNMAPPABLE_STREAM_KIND[slotKind as keyof typeof UNMAPPABLE_STREAM_KIND] ?? "device"
 }
 
 /**
@@ -31,7 +31,7 @@ function unmappableKind(slotKind: number): Stream["kind"] {
  * `EAGAIN` would invite a retry that can never succeed, and `EIO` would report a device fault.
  */
 export function unmappableEndpoint(slotKind: number): Stream {
-  const refuse = () => -ENOTSUP;
+  const refuse = () => -ENOTSUP
   const stream: Stream = {
     kind: unmappableKind(slotKind),
     read: refuse,
@@ -39,8 +39,8 @@ export function unmappableEndpoint(slotKind: number): Stream {
     tryRead: refuse,
     tryWrite: refuse,
     readiness: () => ({ readable: false, writable: false, hangup: false, error: ENOTSUP }),
-  };
-  return markUnmappableEndpoint(stream);
+  }
+  return markUnmappableEndpoint(stream)
 }
 
 /**
@@ -48,8 +48,8 @@ export function unmappableEndpoint(slotKind: number): Stream {
  * kernel's relay): an exec or spawn that would carry it fails `ENOTSUP`.
  */
 export function markUnmappableEndpoint<T extends Stream>(stream: T): T {
-  reflectApply(weakMapSet, unmappableStreams, [stream, true]);
-  return stream;
+  reflectApply(weakMapSet, unmappableStreams, [stream, true])
+  return stream
 }
 
 /**
@@ -57,5 +57,5 @@ export function markUnmappableEndpoint<T extends Stream>(stream: T): T {
  * fails `ENOTSUP` until the kernel's endpoint relay exports it by slot.
  */
 export function isUnmappableEndpoint(resource: object): boolean {
-  return reflectApply(weakMapHas, unmappableStreams, [resource]) as boolean;
+  return reflectApply(weakMapHas, unmappableStreams, [resource]) as boolean
 }

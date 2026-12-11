@@ -1,72 +1,72 @@
-import { TcpFailure, frameCredit, type TcpFrame } from "./tcp-protocol.js";
-import type { TcpFlow, FrameTransport } from "./tcp-flow.js";
-import { ByteChannel, type ByteStream, type ResetCode } from "./tcp-byte-channel.js";
+import { TcpFailure, frameCredit, type TcpFrame } from "./tcp-protocol.js"
+import type { TcpFlow, FrameTransport } from "./tcp-flow.js"
+import { ByteChannel, type ByteStream, type ResetCode } from "./tcp-byte-channel.js"
 
 export function encodeStreamFrame(frame: TcpFrame): Uint8Array<ArrayBuffer> {
-  if (frame.kind === "credit") return frameCredit(frame.bytes);
-  if (frame.kind === "fin") return Uint8Array.of(1);
-  const bytes = new Uint8Array(frame.bytes.length + 5);
-  new DataView(bytes.buffer).setUint32(1, frame.bytes.length);
-  bytes.set(frame.bytes, 5);
-  return bytes;
+  if (frame.kind === "credit") return frameCredit(frame.bytes)
+  if (frame.kind === "fin") return Uint8Array.of(1)
+  const bytes = new Uint8Array(frame.bytes.length + 5)
+  new DataView(bytes.buffer).setUint32(1, frame.bytes.length)
+  bytes.set(frame.bytes, 5)
+  return bytes
 }
 export class StreamFrameDecoder {
-  private type: number | undefined;
-  private prefix = new Uint8Array(4);
-  private prefixBytes = 0;
-  private remaining = 0;
+  private type: number | undefined
+  private prefix = new Uint8Array(4)
+  private prefixBytes = 0
+  private remaining = 0
   constructor(private flow: Pick<TcpFlow, "startData" | "data" | "receive">) {}
   push(bytes: Uint8Array): void {
-    let offset = 0;
+    let offset = 0
     while (offset < bytes.length) {
       if (this.remaining) {
-        const size = Math.min(this.remaining, bytes.length - offset);
-        this.flow.data(bytes.subarray(offset, offset + size));
-        offset += size;
-        this.remaining -= size;
-        continue;
+        const size = Math.min(this.remaining, bytes.length - offset)
+        this.flow.data(bytes.subarray(offset, offset + size))
+        offset += size
+        this.remaining -= size
+        continue
       }
       if (this.type === undefined) {
-        this.type = bytes[offset++]!;
-        if (this.begin()) continue;
+        this.type = bytes[offset++]!
+        if (this.begin()) continue
       }
-      const size = Math.min(4 - this.prefixBytes, bytes.length - offset);
-      this.prefix.set(bytes.subarray(offset, offset + size), this.prefixBytes);
-      this.prefixBytes += size;
-      offset += size;
-      if (this.prefixBytes === 4) this.header();
+      const size = Math.min(4 - this.prefixBytes, bytes.length - offset)
+      this.prefix.set(bytes.subarray(offset, offset + size), this.prefixBytes)
+      this.prefixBytes += size
+      offset += size
+      if (this.prefixBytes === 4) this.header()
     }
   }
   eof(): void {
     if (this.type !== undefined || this.remaining || this.prefixBytes)
-      throw new TcpFailure("protocol");
+      throw new TcpFailure("protocol")
   }
   private begin(): boolean {
     if (this.type === 1) {
-      this.flow.receive({ kind: "fin" });
-      this.type = undefined;
-      return true;
+      this.flow.receive({ kind: "fin" })
+      this.type = undefined
+      return true
     }
-    if (this.type !== 0 && this.type !== 2) throw new TcpFailure("protocol");
-    return false;
+    if (this.type !== 0 && this.type !== 2) throw new TcpFailure("protocol")
+    return false
   }
   private header(): void {
-    const size = new DataView(this.prefix.buffer).getUint32(0);
+    const size = new DataView(this.prefix.buffer).getUint32(0)
     if (this.type === 0) {
-      this.flow.startData(size);
-      this.remaining = size;
-    } else this.flow.receive({ kind: "credit", bytes: size });
-    this.type = undefined;
-    this.prefixBytes = 0;
+      this.flow.startData(size)
+      this.remaining = size
+    } else this.flow.receive({ kind: "credit", bytes: size })
+    this.type = undefined
+    this.prefixBytes = 0
   }
 }
 export class StreamTransport implements FrameTransport {
-  readonly kind = "webtransport";
-  readonly channel: ByteChannel;
-  readonly inputEnded = Promise.withResolvers<void>();
-  private closing: Promise<void> | undefined;
-  private finished = false;
-  private resetReceipt: Promise<void> | undefined;
+  readonly kind = "webtransport"
+  readonly channel: ByteChannel
+  readonly inputEnded = Promise.withResolvers<void>()
+  private closing: Promise<void> | undefined
+  private finished = false
+  private resetReceipt: Promise<void> | undefined
   constructor(
     stream: ByteStream,
     receiveWindow: number,
@@ -74,49 +74,49 @@ export class StreamTransport implements FrameTransport {
     private sessionClosed?: Promise<unknown>,
     private onAbort?: (handoff: Promise<void>) => void,
   ) {
-    this.channel = new ByteChannel(stream, resetReason, receiveWindow);
-    void this.inputEnded.promise.catch(() => {});
+    this.channel = new ByteChannel(stream, resetReason, receiveWindow)
+    void this.inputEnded.promise.catch(() => {})
   }
   async write(frame: TcpFrame, handoff: () => void): Promise<void> {
-    const bytes = encodeStreamFrame(frame);
-    handoff();
-    await this.channel.write(bytes);
+    const bytes = encodeStreamFrame(frame)
+    handoff()
+    await this.channel.write(bytes)
   }
   finish(): Promise<void> {
     this.closing ??= Promise.all([this.channel.close(), this.inputEnded.promise]).then(() => {
-      this.finished = true;
-      this.channel.release();
-    });
-    return this.closing;
+      this.finished = true
+      this.channel.release()
+    })
+    return this.closing
   }
   reset(code: ResetCode, _budget?: import("./tcp-flow.js").CleanupBudget): Promise<void> {
-    if (this.finished) return Promise.resolve();
-    if (this.resetReceipt) return this.resetReceipt;
-    const resetting = this.channel.reset(code);
-    if (this.channel.abortHandedOff) this.onAbort?.(this.channel.abortHandedOff);
-    this.resetReceipt = this.cancel(resetting);
-    return this.resetReceipt;
+    if (this.finished) return Promise.resolve()
+    if (this.resetReceipt) return this.resetReceipt
+    const resetting = this.channel.reset(code)
+    if (this.channel.abortHandedOff) this.onAbort?.(this.channel.abortHandedOff)
+    this.resetReceipt = this.cancel(resetting)
+    return this.resetReceipt
   }
   private async cancel(resetting: Promise<void>): Promise<void> {
-    if (this.sessionClosed) await Promise.race([resetting, this.sessionClosed.catch(() => {})]);
-    else await resetting;
-    this.channel.release();
+    if (this.sessionClosed) await Promise.race([resetting, this.sessionClosed.catch(() => {})])
+    else await resetting
+    this.channel.release()
   }
   async readFrames(flow: TcpFlow): Promise<void> {
-    const decoder = new StreamFrameDecoder(flow);
+    const decoder = new StreamFrameDecoder(flow)
     try {
       for (;;) {
-        const bytes = await this.channel.read();
-        if (!bytes) break;
-        decoder.push(bytes);
+        const bytes = await this.channel.read()
+        if (!bytes) break
+        decoder.push(bytes)
       }
-      decoder.eof();
-      flow.eof();
-      this.inputEnded.resolve();
+      decoder.eof()
+      flow.eof()
+      this.inputEnded.resolve()
     } catch (error) {
-      this.inputEnded.reject(error);
-      void flow.reset(error, 3);
-      throw error;
+      this.inputEnded.reject(error)
+      void flow.reset(error, 3)
+      throw error
     }
   }
 }

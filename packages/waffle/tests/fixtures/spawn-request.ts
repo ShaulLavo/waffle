@@ -1,4 +1,4 @@
-import type { SpawnRequest } from "../../proc/types.js";
+import type { SpawnRequest } from "../../proc/types.js"
 
 /** Small process fixture shared by worker ownership and pipe tests. */
 export function fixtureSpawnRequest(overrides: Partial<SpawnRequest> = {}): SpawnRequest {
@@ -10,5 +10,5 @@ export function fixtureSpawnRequest(overrides: Partial<SpawnRequest> = {}): Spaw
     job: 0,
     fds: [],
     ...overrides,
-  };
+  }
 }

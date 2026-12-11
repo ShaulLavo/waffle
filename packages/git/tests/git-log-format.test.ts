@@ -1,13 +1,13 @@
-import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, before, test, type TestContext } from "node:test";
-import { runGit } from "../src/git-command.ts";
-import { nodeGitFilesystem } from "../src/node-filesystem.ts";
-import type { GitFilesystem } from "../src/git-types.ts";
-import { captureGit } from "./helpers/git-output.ts";
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { after, before, test, type TestContext } from "node:test"
+import { runGit } from "../src/git-command.ts"
+import { nodeGitFilesystem } from "../src/node-filesystem.ts"
+import type { GitFilesystem } from "../src/git-types.ts"
+import { captureGit } from "./helpers/git-output.ts"
 
 const environment = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -22,7 +22,7 @@ const environment = {
   GIT_COMMITTER_EMAIL: "log@example.invalid",
   GIT_AUTHOR_DATE: "1700000000 +0000",
   GIT_COMMITTER_DATE: "1700000000 +0000",
-};
+}
 
 /**
  * Messages whose subjects a careless renderer gets wrong: replacement patterns, a subject that
@@ -37,35 +37,45 @@ const MESSAGES = [
   "tab\there\r\nwith cr\n",
   "subject %s %H literal\n",
   "",
-];
+]
 
-let repository = "";
+let repository = ""
 
 before(() => {
-  repository = mkdtempSync(join(tmpdir(), "waffle-git-log-format-"));
-  execFileSync("git", ["-C", repository, "init", "-q", "-b", "main"], { env: environment });
+  repository = mkdtempSync(join(tmpdir(), "waffle-git-log-format-"))
+  execFileSync("git", ["-C", repository, "init", "-q", "-b", "main"], { env: environment })
   for (const message of MESSAGES)
     execFileSync(
       "git",
-      ["-C", repository, "commit", "-q", "--allow-empty", "--allow-empty-message", "--cleanup=verbatim", "-F", "-"],
+      [
+        "-C",
+        repository,
+        "commit",
+        "-q",
+        "--allow-empty",
+        "--allow-empty-message",
+        "--cleanup=verbatim",
+        "-F",
+        "-",
+      ],
       { env: environment, input: message },
-    );
-});
+    )
+})
 
-after(() => rmSync(repository, { recursive: true, force: true }));
+after(() => rmSync(repository, { recursive: true, force: true }))
 
 async function waffle(argv: readonly string[]) {
   const result = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
     argv,
     cwd: repository,
     env: environment,
-  });
-  return { status: result.status, stdout: result.stdout };
+  })
+  return { status: result.status, stdout: result.stdout }
 }
 
 function native(argv: readonly string[]) {
-  const result = spawnSync("git", argv, { cwd: repository, env: environment, encoding: "utf8" });
-  return { status: result.status, stdout: result.stdout };
+  const result = spawnSync("git", argv, { cwd: repository, env: environment, encoding: "utf8" })
+  return { status: result.status, stdout: result.stdout }
 }
 
 for (const argv of [
@@ -83,12 +93,12 @@ for (const argv of [
   ["log", "-n", "2", "--format=%s"],
 ])
   test(`git ${argv.join(" ")} prints what native Git prints`, async () =>
-    assert.deepEqual(await waffle(argv), native(argv)));
+    assert.deepEqual(await waffle(argv), native(argv)))
 
 /** Native prints `%an` and the like; Waffle refuses a placeholder it does not render. */
 for (const format of ["%an", "100%"])
   test(`git log --format=${format} is refused`, async () =>
-    assert.deepEqual(await waffle(["log", `--format=${format}`]), { status: 129, stdout: "" }));
+    assert.deepEqual(await waffle(["log", `--format=${format}`]), { status: 129, stdout: "" }))
 
 /**
  * Bare text names a format, matched as native `find_commit_format` does: a case-insensitive
@@ -104,21 +114,21 @@ for (const argv of [
   ["log", "--pretty=%H", "--pretty=bogus"],
 ])
   test(`git ${argv.join(" ")} matches native Git`, async () =>
-    assert.deepEqual(await waffle(argv), native(argv)));
+    assert.deepEqual(await waffle(argv), native(argv)))
 
 /** `m` names `medium`, the shortest of `medium` and `mboxrd` and the earlier on the tie. */
 for (const name of ["m", "MED"])
   test(`git log --pretty=${name} prints native's medium layout`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n\nbody\n"));
-    const { waffle, native: expected } = await both(dir, ["log", `--pretty=${name}`]);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n\nbody\n"))
+    const { waffle, native: expected } = await both(dir, ["log", `--pretty=${name}`])
+    assert.deepEqual(waffle, expected)
+  })
 
 /** A built-in format Waffle does not render is refused, not printed as another. */
 for (const name of ["full", "f", "raw", "reference"])
   test(`git log --pretty=${name} is refused`, async () =>
-    assert.deepEqual(await waffle(["log", `--pretty=${name}`]), { status: 129, stdout: "" }));
+    assert.deepEqual(await waffle(["log", `--pretty=${name}`]), { status: 129, stdout: "" }))
 
 /**
  * `pretty.<name>` aliases join the lookup after the built-in formats: one naming a format, one
@@ -134,38 +144,38 @@ for (const [label, argv] of [
   ["an alias loop", ["log", "--pretty=loop"]],
 ] as const)
   test(`git log with ${label} matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n"));
-    native(["config", "pretty.my", "%h|%s"]);
-    native(["config", "pretty.on", "format:ON %s"]);
-    native(["config", "pretty.al", "my"]);
-    native(["config", "pretty.loop", "loop2"]);
-    native(["config", "pretty.loop2", "loop"]);
-    native(["config", "pretty.medium", "%s"]);
-    const { waffle, native: expected } = await both(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n"))
+    native(["config", "pretty.my", "%h|%s"])
+    native(["config", "pretty.on", "format:ON %s"])
+    native(["config", "pretty.al", "my"])
+    native(["config", "pretty.loop", "loop2"])
+    native(["config", "pretty.loop2", "loop"])
+    native(["config", "pretty.medium", "%s"])
+    const { waffle, native: expected } = await both(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /** A `pretty.<name>` without a value ends the command when a named format is looked up. */
 test("git log --pretty=<name> with a valueless pretty alias exits 128", async (context) => {
-  const { dir, native } = scratch(context);
-  commitBytes(native, Buffer.from("one\n"));
-  appendFileSync(join(dir, ".git/config"), "[pretty]\n\tbare\n");
-  const named = await both(dir, ["log", "--pretty=oneline"]);
-  assert.deepEqual(named.waffle, named.native);
-  assert.equal(named.waffle.status, 128);
-  const user = await both(dir, ["log", "--format=%s"]);
-  assert.deepEqual(user.waffle, user.native);
-});
+  const { dir, native } = scratch(context)
+  commitBytes(native, Buffer.from("one\n"))
+  appendFileSync(join(dir, ".git/config"), "[pretty]\n\tbare\n")
+  const named = await both(dir, ["log", "--pretty=oneline"])
+  assert.deepEqual(named.waffle, named.native)
+  assert.equal(named.waffle.status, 128)
+  const user = await both(dir, ["log", "--format=%s"])
+  assert.deepEqual(user.waffle, user.native)
+})
 
 /** A new repository, removed when the test ends, and a native Git runner in it. */
 function scratch(context: TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), "waffle-git-log-format-"));
-  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-log-format-"))
+  context.after(() => rmSync(dir, { recursive: true, force: true }))
   const native = (args: readonly string[], input?: Buffer | string) =>
-    execFileSync("git", ["-C", dir].concat(args), { env: environment, input });
-  native(["init", "-q", "-b", "main"]);
-  return { dir, native };
+    execFileSync("git", ["-C", dir].concat(args), { env: environment, input })
+  native(["init", "-q", "-b", "main"])
+  return { dir, native }
 }
 
 /** Commit `message` as raw bytes, with `encoding` recorded in the commit when given. */
@@ -174,26 +184,26 @@ function commitBytes(
   message: Buffer,
   encoding?: string,
 ) {
-  const config = encoding ? ["-c", `i18n.commitEncoding=${encoding}`] : [];
-  const commit = ["commit", "-q", "--allow-empty", "--cleanup=verbatim", "-F", "-"];
-  native(config.concat(commit), message);
+  const config = encoding ? ["-c", `i18n.commitEncoding=${encoding}`] : []
+  const commit = ["commit", "-q", "--allow-empty", "--cleanup=verbatim", "-F", "-"]
+  native(config.concat(commit), message)
 }
 
 /** Waffle's and native's exit status and stdout bytes for `argv` in `dir`. */
 async function both(dir: string, argv: readonly string[], fs: GitFilesystem = nodeGitFilesystem) {
-  const chunks: Uint8Array[] = [];
+  const chunks: Uint8Array[] = []
   const status = await runGit(fs, {
     argv,
     cwd: dir,
     env: environment,
     stdout: (bytes) => void chunks.push(bytes),
     stderr: () => undefined,
-  });
-  const result = spawnSync("git", argv, { cwd: dir, env: environment });
+  })
+  const result = spawnSync("git", argv, { cwd: dir, env: environment })
   return {
     waffle: { status, stdout: Buffer.concat(chunks).toString("hex") },
     native: { status: result.status, stdout: result.stdout.toString("hex") },
-  };
+  }
 }
 
 /**
@@ -213,43 +223,43 @@ for (const [name, message, encoding, config] of [
   ],
 ] as const)
   test(`git log --format=%s keeps the subject bytes of ${name}`, async (context) => {
-    const { dir, native } = scratch(context);
-    if (config.length) native(["config"].concat(config));
-    commitBytes(native, message, encoding);
-    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    if (config.length) native(["config"].concat(config))
+    commitBytes(native, message, encoding)
+    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"])
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * glibc's names for ISO-8859-1, which native converts from byte for byte, 0x80 to 0x9F included,
  * where WHATWG's Windows-1252 would not.
  */
-const LATIN1 = ["latin1", "LATIN1", "ISO-IR-100", "l1", "8859_1", "IBM819", "iso_8859-1:1987"];
+const LATIN1 = ["latin1", "LATIN1", "ISO-IR-100", "l1", "8859_1", "IBM819", "iso_8859-1:1987"]
 for (const encoding of LATIN1)
   test(`git log --format=%s converts a commit in ${encoding} like native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from([0x63, 0xe9, 0x80, 0x9f, 0x0a, 0x0a, 0xff, 0x0a]), encoding);
-    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from([0x63, 0xe9, 0x80, 0x9f, 0x0a, 0x0a, 0xff, 0x0a]), encoding)
+    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"])
+    assert.deepEqual(waffle, expected)
+  })
 
 /** Native converts from any encoding iconv has; Waffle refuses one it cannot convert. */
 for (const encoding of ["Shift_JIS", "windows-1252", "UTF-16", "no-such-encoding"])
   test(`git log --format=%s refuses a commit in ${encoding}`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from([0x93, 0xfa, 0x0a]), encoding);
-    const { waffle } = await both(dir, ["log", "--format=%s"]);
-    assert.deepEqual(waffle, { status: 128, stdout: "" });
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from([0x93, 0xfa, 0x0a]), encoding)
+    const { waffle } = await both(dir, ["log", "--format=%s"])
+    assert.deepEqual(waffle, { status: 128, stdout: "" })
+  })
 
 /** A commit object written byte for byte, which `commit` would not write. */
 function rawCommit(native: ReturnType<typeof scratch>["native"], object: Buffer) {
-  const oid = native(["hash-object", "-t", "commit", "--literally", "-w", "--stdin"], object);
-  native(["update-ref", "HEAD", oid.toString().trim()]);
+  const oid = native(["hash-object", "-t", "commit", "--literally", "-w", "--stdin"], object)
+  native(["update-ref", "HEAD", oid.toString().trim()])
 }
 
-const TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const PEOPLE = "author A <a@x> 1700000000 +0000\ncommitter A <a@x> 1700000000 +0000\n";
+const TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const PEOPLE = "author A <a@x> 1700000000 +0000\ncommitter A <a@x> 1700000000 +0000\n"
 
 /**
  * Native reads the commit buffer as a C string: a NUL ends the subject, and one before the
@@ -261,45 +271,51 @@ for (const [label, object] of [
   ["a NUL after a Latin-1 subject", `tree ${TREE}\n${PEOPLE}encoding l1\n\n\xe9\0\xe8\n`],
   ["a NUL that starts a header line", `tree ${TREE}\n${PEOPLE}\0x\n\nsubject\n`],
   ["an encoding header after an empty line", `tree ${TREE}\n${PEOPLE}\nencoding latin1\n\xe9\n`],
-  ["a NUL after a UTF-8 encoding header", `tree ${TREE}\n${PEOPLE}encoding UTF-8\nx\0later\n\nsubject\n`],
+  [
+    "a NUL after a UTF-8 encoding header",
+    `tree ${TREE}\n${PEOPLE}encoding UTF-8\nx\0later\n\nsubject\n`,
+  ],
 ] as const)
   test(`git log --format=%s with ${label} matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    rawCommit(native, Buffer.from(object, "latin1"));
-    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    rawCommit(native, Buffer.from(object, "latin1"))
+    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"])
+    assert.deepEqual(waffle, expected)
+  })
 
 /** UTF-8 output is checked for every layout, `medium` included. */
 for (const format of ["medium", "%H"])
   test(`git log --pretty=${format} with another output encoding is refused`, async (context) => {
-    const { dir, native } = scratch(context);
-    native(["config", "i18n.commitEncoding", "ISO-8859-1"]);
-    commitBytes(native, Buffer.from("subject\n"));
-    const { waffle } = await both(dir, ["log", `--pretty=${format}`]);
-    assert.deepEqual(waffle, { status: 129, stdout: "" });
-  });
+    const { dir, native } = scratch(context)
+    native(["config", "i18n.commitEncoding", "ISO-8859-1"])
+    commitBytes(native, Buffer.from("subject\n"))
+    const { waffle } = await both(dir, ["log", `--pretty=${format}`])
+    assert.deepEqual(waffle, { status: 129, stdout: "" })
+  })
 
 /** Native converts to another output encoding; Waffle writes only UTF-8 and refuses first. */
 test("git log --format=%s with another output encoding is refused", async (context) => {
-  const { dir, native } = scratch(context);
-  native(["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
-  commitBytes(native, Buffer.from("subject\n"));
-  const { waffle } = await both(dir, ["log", "--format=%s"]);
-  assert.deepEqual(waffle, { status: 129, stdout: "" });
-});
+  const { dir, native } = scratch(context)
+  native(["config", "i18n.logOutputEncoding", "ISO-8859-1"])
+  commitBytes(native, Buffer.from("subject\n"))
+  const { waffle } = await both(dir, ["log", "--format=%s"])
+  assert.deepEqual(waffle, { status: 129, stdout: "" })
+})
 
 /** `%h` and `--oneline` abbreviate to `core.abbrev`. */
 for (const abbrev of ["12", "no"])
-  for (const argv of [["log", "--format=%h"], ["log", "--oneline"]])
+  for (const argv of [
+    ["log", "--format=%h"],
+    ["log", "--oneline"],
+  ])
     test(`git ${argv.join(" ")} with core.abbrev=${abbrev} matches native Git`, async (context) => {
-      const { dir, native } = scratch(context);
-      native(["config", "core.abbrev", abbrev]);
-      commitBytes(native, Buffer.from("one\n"));
-      commitBytes(native, Buffer.from("two\n"));
-      const { waffle, native: expected } = await both(dir, argv);
-      assert.deepEqual(waffle, expected);
-    });
+      const { dir, native } = scratch(context)
+      native(["config", "core.abbrev", abbrev])
+      commitBytes(native, Buffer.from("one\n"))
+      commitBytes(native, Buffer.from("two\n"))
+      const { waffle, native: expected } = await both(dir, argv)
+      assert.deepEqual(waffle, expected)
+    })
 
 /** Native keeps the last of `--oneline`, `--format` and `--pretty`. */
 for (const argv of [
@@ -310,9 +326,9 @@ for (const argv of [
   ["log", "-n", "1", "--format=%H", "--oneline"],
 ])
   test(`git ${argv.join(" ")} uses the last layout, as native Git does`, async () => {
-    const { waffle, native: expected } = await both(repository, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { waffle, native: expected } = await both(repository, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * A bare `--pretty` is the default layout and takes no value, and a bare `--format` is not an
@@ -328,12 +344,12 @@ for (const argv of [
   ["log", "--pretty=bogus", "--format"],
 ])
   test(`git ${argv.join(" ")} matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n\nbody\n"));
-    commitBytes(native, Buffer.from("two\n"));
-    const { waffle, native: expected } = await both(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n\nbody\n"))
+    commitBytes(native, Buffer.from("two\n"))
+    const { waffle, native: expected } = await both(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * `--oneline` abbreviates commit IDs for the rest of the command, so `medium` after it prints an
@@ -344,20 +360,32 @@ for (const [argv, config] of [
   [["log", "--oneline", "--pretty=medium"], []],
   [["log", "--pretty=medium", "--oneline"], []],
   [["log", "--oneline", "--pretty"], []],
-  [["log", "--pretty=oneline"], ["log.abbrevCommit", "true"]],
+  [
+    ["log", "--pretty=oneline"],
+    ["log.abbrevCommit", "true"],
+  ],
   [["log"], ["log.abbrevCommit", "yes"]],
-  [["log", "--format=%H %h"], ["log.abbrevCommit", "1"]],
-  [["log", "--format=%H"], ["log.abbrevCommit", "maybe"]],
-  [["log", "--pretty=bogus"], ["log.abbrevCommit", "maybe"]],
+  [
+    ["log", "--format=%H %h"],
+    ["log.abbrevCommit", "1"],
+  ],
+  [
+    ["log", "--format=%H"],
+    ["log.abbrevCommit", "maybe"],
+  ],
+  [
+    ["log", "--pretty=bogus"],
+    ["log.abbrevCommit", "maybe"],
+  ],
 ] as const)
   test(`git ${argv.join(" ")} with ${config.join("=") || "defaults"} matches native`, async (t) => {
-    const { dir, native } = scratch(t);
-    if (config.length) native(["config"].concat(config));
-    commitBytes(native, Buffer.from("one\n"));
-    commitBytes(native, Buffer.from("two\n"));
-    const { waffle, native: expected } = await both(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(t)
+    if (config.length) native(["config"].concat(config))
+    commitBytes(native, Buffer.from("one\n"))
+    commitBytes(native, Buffer.from("two\n"))
+    const { waffle, native: expected } = await both(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * `pretty.<name>` keeps native's quirks: a name once an alias stays one, so a later user format
@@ -378,12 +406,12 @@ for (const [label, text, argv] of [
   ["a valueless alias", "[pretty]\n\tbare\n", "--oneline"],
 ] as const)
   test(`git log ${argv} with ${label} matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n"));
-    appendFileSync(join(dir, ".git/config"), text);
-    const { waffle, native: expected } = await both(dir, ["log", argv]);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n"))
+    appendFileSync(join(dir, ".git/config"), text)
+    const { waffle, native: expected } = await both(dir, ["log", argv])
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * An empty output encoding turns off conversion for built-in `oneline`, which prints the raw
@@ -396,22 +424,22 @@ for (const argv of [
   ["log", "--pretty=oneline"],
 ])
   test(`git ${argv.join(" ")} with an empty output encoding matches native Git`, async (t) => {
-    const { dir, native } = scratch(t);
-    commitBytes(native, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]), "ISO-8859-1");
-    native(["config", "i18n.logOutputEncoding", ""]);
-    const { waffle, native: expected } = await both(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(t)
+    commitBytes(native, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]), "ISO-8859-1")
+    native(["config", "i18n.logOutputEncoding", ""])
+    const { waffle, native: expected } = await both(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 test("git log --format=%s with an empty output encoding refuses Shift_JIS", async (context) => {
-  const { dir, native } = scratch(context);
-  commitBytes(native, Buffer.from([0x93, 0xfa, 0x0a]), "Shift_JIS");
-  native(["config", "i18n.logOutputEncoding", ""]);
-  const { waffle } = await both(dir, ["log", "--format=%s"]);
-  assert.deepEqual(waffle, { status: 128, stdout: "" });
-  const oneline = await both(dir, ["log", "--oneline"]);
-  assert.deepEqual(oneline.waffle, oneline.native);
-});
+  const { dir, native } = scratch(context)
+  commitBytes(native, Buffer.from([0x93, 0xfa, 0x0a]), "Shift_JIS")
+  native(["config", "i18n.logOutputEncoding", ""])
+  const { waffle } = await both(dir, ["log", "--format=%s"])
+  assert.deepEqual(waffle, { status: 128, stdout: "" })
+  const oneline = await both(dir, ["log", "--oneline"])
+  assert.deepEqual(oneline.waffle, oneline.native)
+})
 
 /**
  * Built-in `oneline` scans the header as native `pp_header` does: a NUL anywhere in it leaves the
@@ -423,53 +451,59 @@ for (const [label, object] of [
   ["a NUL that starts a header line", `tree ${TREE}\n${PEOPLE}\0x\n\nsubject\n`],
   ["a NUL in the subject", `tree ${TREE}\n${PEOPLE}\nab\0cd\nmore\n`],
   ["a padded two-line subject", `tree ${TREE}\n${PEOPLE}\n  sub  \n line2\t\n\nbody\n`],
-  ["a NUL after a UTF-8 encoding header", `tree ${TREE}\n${PEOPLE}encoding UTF-8\nx\0later\n\nsubject\n`],
+  [
+    "a NUL after a UTF-8 encoding header",
+    `tree ${TREE}\n${PEOPLE}encoding UTF-8\nx\0later\n\nsubject\n`,
+  ],
 ] as const)
-  for (const argv of [["log", "--oneline"], ["log", "--pretty=oneline"]])
+  for (const argv of [
+    ["log", "--oneline"],
+    ["log", "--pretty=oneline"],
+  ])
     test(`git ${argv.join(" ")} with ${label} matches native Git`, async (context) => {
-      const { dir, native } = scratch(context);
-      rawCommit(native, Buffer.from(object, "latin1"));
-      const { waffle, native: expected } = await both(dir, argv);
-      assert.deepEqual(waffle, expected);
-    });
+      const { dir, native } = scratch(context)
+      rawCommit(native, Buffer.from(object, "latin1"))
+      const { waffle, native: expected } = await both(dir, argv)
+      assert.deepEqual(waffle, expected)
+    })
 
 /** Reads under `.git/objects`, by path: directory listings and file reads. */
 function countingObjects() {
-  const listed = new Map<string, number>();
-  const read = new Map<string, number>();
-  const loose = new Map<string, number>();
-  const count = (map: Map<string, number>, path: string) => map.set(path, (map.get(path) ?? 0) + 1);
+  const listed = new Map<string, number>()
+  const read = new Map<string, number>()
+  const loose = new Map<string, number>()
+  const count = (map: Map<string, number>, path: string) => map.set(path, (map.get(path) ?? 0) + 1)
   const fs: GitFilesystem = {
     promises: {
       ...nodeGitFilesystem.promises,
       readdir: (path, ...rest) => {
-        if (String(path).includes("/.git/objects")) count(listed, path);
-        return nodeGitFilesystem.promises.readdir(path, ...rest);
+        if (String(path).includes("/.git/objects")) count(listed, path)
+        return nodeGitFilesystem.promises.readdir(path, ...rest)
       },
       readFile: (path, ...rest) => {
-        if (String(path).endsWith(".idx")) count(read, path);
-        if (LOOSE.test(String(path))) count(loose, path);
-        return nodeGitFilesystem.promises.readFile(path, ...rest);
+        if (String(path).endsWith(".idx")) count(read, path)
+        if (LOOSE.test(String(path))) count(loose, path)
+        return nodeGitFilesystem.promises.readFile(path, ...rest)
       },
     },
-  };
-  return { fs, listed, read, loose };
+  }
+  return { fs, listed, read, loose }
 }
 
 /** A loose object file. */
-const LOOSE = /\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/u;
+const LOOSE = /\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/u
 
 /** A loose object fan-out directory. */
-const FANOUT = /\/objects\/[0-9a-f]{2}$/u;
+const FANOUT = /\/objects\/[0-9a-f]{2}$/u
 
 /** A log of 40 commits, half packed and half loose, so the lookups cover both stores. */
 function history(context: TestContext) {
-  const { dir, native } = scratch(context);
+  const { dir, native } = scratch(context)
   for (let index = 0; index < 40; index++) {
-    commitBytes(native, Buffer.from(`commit ${index}\n`));
-    if (index === 19) native(["repack", "-q", "-a", "-d"]);
+    commitBytes(native, Buffer.from(`commit ${index}\n`))
+    if (index === 19) native(["repack", "-q", "-a", "-d"])
   }
-  return dir;
+  return dir
 }
 
 /**
@@ -477,56 +511,59 @@ function history(context: TestContext) {
  * beyond what reading the commits themselves takes, which a `%H` log measures.
  */
 test("git log --format=%h reads each object directory and pack index once", async (context) => {
-  const dir = history(context);
-  const plain = countingObjects();
-  const abbreviated = countingObjects();
-  const full = await both(dir, ["log", "--format=%H %s"], plain.fs);
-  assert.deepEqual(full.waffle, full.native);
-  const short = await both(dir, ["log", "--format=%h %s"], abbreviated.fs);
-  assert.deepEqual(short.waffle, short.native);
-  const fanouts = Array.from(abbreviated.listed).filter(([path]) => FANOUT.test(path));
-  assert.ok(fanouts.length > 0, "no loose fan-out directory was listed");
-  for (const [path, times] of fanouts) assert.equal(times, 1, `${path} was listed ${times} times`);
-  const pack = `${dir}/.git/objects/pack`;
-  const packListings = (abbreviated.listed.get(pack) ?? 0) - (plain.listed.get(pack) ?? 0);
-  assert.equal(packListings, 1, `%h listed objects/pack ${packListings} more times than %H`);
-  assert.ok(abbreviated.read.size > 0, "no pack index was read");
+  const dir = history(context)
+  const plain = countingObjects()
+  const abbreviated = countingObjects()
+  const full = await both(dir, ["log", "--format=%H %s"], plain.fs)
+  assert.deepEqual(full.waffle, full.native)
+  const short = await both(dir, ["log", "--format=%h %s"], abbreviated.fs)
+  assert.deepEqual(short.waffle, short.native)
+  const fanouts = Array.from(abbreviated.listed).filter(([path]) => FANOUT.test(path))
+  assert.ok(fanouts.length > 0, "no loose fan-out directory was listed")
+  for (const [path, times] of fanouts) assert.equal(times, 1, `${path} was listed ${times} times`)
+  const pack = `${dir}/.git/objects/pack`
+  const packListings = (abbreviated.listed.get(pack) ?? 0) - (plain.listed.get(pack) ?? 0)
+  assert.equal(packListings, 1, `%h listed objects/pack ${packListings} more times than %H`)
+  assert.ok(abbreviated.read.size > 0, "no pack index was read")
   // The walk and the abbreviation share upstream's pack index cache: one read in all.
   for (const [path, times] of abbreviated.read)
-    assert.equal(times, 1, `${path} was read ${times} times`);
-});
+    assert.equal(times, 1, `${path} was read ${times} times`)
+})
 
 /** A format without `%h` makes no abbreviation lookup: no loose fan-out directory is listed. */
 test("git log --format=%H %s lists no loose object directory", async (context) => {
-  const dir = history(context);
-  const { fs, listed } = countingObjects();
-  const { waffle, native: expected } = await both(dir, ["log", "--format=%H %s"], fs);
-  assert.deepEqual(waffle, expected);
-  assert.deepEqual(Array.from(listed.keys()).filter((path) => FANOUT.test(path)), []);
-});
+  const dir = history(context)
+  const { fs, listed } = countingObjects()
+  const { waffle, native: expected } = await both(dir, ["log", "--format=%H %s"], fs)
+  assert.deepEqual(waffle, expected)
+  assert.deepEqual(
+    Array.from(listed.keys()).filter((path) => FANOUT.test(path)),
+    [],
+  )
+})
 
 /** `%s` comes from the bytes the walk read: however often it appears, no object is read again. */
 test("git log --format=%s%s%s reads no object the walk did not", async (context) => {
-  const dir = history(context);
-  const plain = countingObjects();
-  const subjects = countingObjects();
-  const full = await both(dir, ["log", "--format=%H"], plain.fs);
-  assert.deepEqual(full.waffle, full.native);
-  const repeated = await both(dir, ["log", "--format=%s%s%s"], subjects.fs);
-  assert.deepEqual(repeated.waffle, repeated.native);
-  assert.ok(plain.loose.size > 0, "the walk read no loose object");
-  assert.deepEqual(subjects.loose, plain.loose);
-});
+  const dir = history(context)
+  const plain = countingObjects()
+  const subjects = countingObjects()
+  const full = await both(dir, ["log", "--format=%H"], plain.fs)
+  assert.deepEqual(full.waffle, full.native)
+  const repeated = await both(dir, ["log", "--format=%s%s%s"], subjects.fs)
+  assert.deepEqual(repeated.waffle, repeated.native)
+  assert.ok(plain.loose.size > 0, "the walk read no loose object")
+  assert.deepEqual(subjects.loose, plain.loose)
+})
 
 /** A packed history with a file in `objects/pack` whose name is not UTF-8. */
 function strayPackEntry(context: TestContext) {
-  const { dir, native } = scratch(context);
-  commitBytes(native, Buffer.from("one\n"));
-  commitBytes(native, Buffer.from("two\n"));
-  native(["repack", "-q", "-a", "-d"]);
-  const pack = Buffer.from(join(dir, ".git/objects/pack/ignored-"));
-  writeFileSync(Buffer.concat([pack, Buffer.from([0xff])]), "");
-  return dir;
+  const { dir, native } = scratch(context)
+  commitBytes(native, Buffer.from("one\n"))
+  commitBytes(native, Buffer.from("two\n"))
+  native(["repack", "-q", "-a", "-d"])
+  const pack = Buffer.from(join(dir, ".git/objects/pack/ignored-"))
+  writeFileSync(Buffer.concat([pack, Buffer.from([0xff])]), "")
+  return dir
 }
 
 /**
@@ -534,30 +571,30 @@ function strayPackEntry(context: TestContext) {
  * output, and never abbreviates as if the packed objects were missing.
  */
 test("git log --format=%h refuses a pack directory it cannot list", async (context) => {
-  const dir = strayPackEntry(context);
-  const { waffle } = await both(dir, ["log", "--format=%h"]);
-  assert.deepEqual(waffle, { status: 128, stdout: "" });
-});
+  const dir = strayPackEntry(context)
+  const { waffle } = await both(dir, ["log", "--format=%h"])
+  assert.deepEqual(waffle, { status: 128, stdout: "" })
+})
 
 /**
  * Waffle's and native's exit status, stdout and stderr for `argv` in `dir`. Waffle names itself
  * where native says `fatal:`.
  */
 async function withErrors(dir: string, argv: readonly string[]) {
-  let stdout = "";
-  let stderr = "";
+  let stdout = ""
+  let stderr = ""
   const status = await runGit(nodeGitFilesystem, {
     argv,
     cwd: dir,
     env: environment,
     stdout: (bytes) => void (stdout += Buffer.from(bytes).toString()),
     stderr: (bytes) => void (stderr += Buffer.from(bytes).toString()),
-  });
-  const result = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" });
+  })
+  const result = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" })
   return {
     waffle: { status, stdout, stderr: stderr.replace(/^git: /gm, "fatal: ") },
     native: { status: result.status, stdout: result.stdout, stderr: result.stderr },
-  };
+  }
 }
 
 /**
@@ -575,11 +612,11 @@ for (const argv of [
   ["log", "--format", "HEAD", "--", "no-such-file"],
 ])
   test(`git ${argv.join(" ")} matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n"));
-    const { waffle, native: expected } = await withErrors(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n"))
+    const { waffle, native: expected } = await withErrors(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * A bare `--format` masks no error native reports before it: a bad count or an unknown revision
@@ -592,13 +629,13 @@ for (const argv of [
   ["log", "no-such-ref"],
 ])
   test(`git log --format ${argv.slice(1).join(" ")} reports as without it`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n"));
-    const plain = await withErrors(dir, argv);
-    const bare = await withErrors(dir, ["log", "--format"].concat(argv.slice(1)));
-    assert.deepEqual(bare.native, plain.native);
-    assert.deepEqual(bare.waffle, plain.waffle);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n"))
+    const plain = await withErrors(dir, argv)
+    const bare = await withErrors(dir, ["log", "--format"].concat(argv.slice(1)))
+    assert.deepEqual(bare.native, plain.native)
+    assert.deepEqual(bare.waffle, plain.waffle)
+  })
 
 /**
  * Native reads the config in one pass, in file order, before the options: the first bad
@@ -639,12 +676,12 @@ for (const [label, config, argv] of [
   ["a valueless encoding at the end of the file", "[i18n]\n\tlogOutputEncoding", ["log"]],
 ] as const)
   test(`git ${argv.join(" ")} with ${label} matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n"));
-    appendFileSync(join(dir, ".git/config"), config);
-    const { waffle, native: expected } = await withErrors(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n"))
+    appendFileSync(join(dir, ".git/config"), config)
+    const { waffle, native: expected } = await withErrors(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * A backslash before a newline continues a config value onto the next line, inside quotes or
@@ -663,25 +700,25 @@ for (const [label, config, argv] of [
   ["a quoted comment character", '[pretty]\n\tx = "format:%s\\\n#%H"\n', ["log", "--pretty=x"]],
 ] as const)
   test(`git ${argv.join(" ")} with ${label} continued matches native Git`, async (context) => {
-    const { dir, native } = scratch(context);
-    commitBytes(native, Buffer.from("one\n"));
-    appendFileSync(join(dir, ".git/config"), config);
-    const { waffle, native: expected } = await withErrors(dir, argv);
-    assert.deepEqual(waffle, expected);
-  });
+    const { dir, native } = scratch(context)
+    commitBytes(native, Buffer.from("one\n"))
+    appendFileSync(join(dir, ".git/config"), config)
+    const { waffle, native: expected } = await withErrors(dir, argv)
+    assert.deepEqual(waffle, expected)
+  })
 
 /**
  * The reader takes each line of a continued value once, so a value over 65,536 lines reads as
  * native's does; reading each line again from the first took minutes at this length.
  */
 test("git config reads a value continued over 65,536 lines as native Git does", async (context) => {
-  const { dir } = scratch(context);
-  const lines = Array.from({ length: 65_536 }, (_, index) => `\\\n${index % 10}`);
-  appendFileSync(join(dir, ".git/config"), `[user]\n\tname = x${lines.join("")}\n`);
-  const { waffle, native: expected } = await withErrors(dir, ["config", "user.name"]);
-  assert.equal(expected.stdout.length, 65_538);
-  assert.deepEqual(waffle, expected);
-});
+  const { dir } = scratch(context)
+  const lines = Array.from({ length: 65_536 }, (_, index) => `\\\n${index % 10}`)
+  appendFileSync(join(dir, ".git/config"), `[user]\n\tname = x${lines.join("")}\n`)
+  const { waffle, native: expected } = await withErrors(dir, ["config", "user.name"])
+  assert.equal(expected.stdout.length, 65_538)
+  assert.deepEqual(waffle, expected)
+})
 
 /**
  * A backslash before a space or tab escapes it, which native refuses as a bad config line; it
@@ -694,29 +731,29 @@ for (const [label, ending] of [
   ["a space and CRLF", " \r"],
 ] as const)
   test(`a backslash before ${label} does not continue a config value`, async (context) => {
-    const { dir } = scratch(context);
-    appendFileSync(join(dir, ".git/config"), `[user]\n\tname = a\\${ending}\n\temail = e@x\n`);
-    const { waffle, native } = await withErrors(dir, ["config", "user.email"]);
-    assert.equal(native.status, 128);
-    assert.deepEqual(waffle, { status: 0, stdout: "e@x\n", stderr: "" });
-  });
+    const { dir } = scratch(context)
+    appendFileSync(join(dir, ".git/config"), `[user]\n\tname = a\\${ending}\n\temail = e@x\n`)
+    const { waffle, native } = await withErrors(dir, ["config", "user.email"])
+    assert.equal(native.status, 128)
+    assert.deepEqual(waffle, { status: 0, stdout: "e@x\n", stderr: "" })
+  })
 
 /** Reading a continued value, and replacing it, gives what native Git gives. */
 test("git config reads and replaces a continued value as native Git does", async (context) => {
-  const config = '[user]\n\tname = "a\\\n b"\n\temail = e\\\n@x\n[core]\n\tbare = false\n';
-  const copies = [scratch(context), scratch(context)];
-  for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config);
-  const [ours, theirs] = copies;
+  const config = '[user]\n\tname = "a\\\n b"\n\temail = e\\\n@x\n[core]\n\tbare = false\n'
+  const copies = [scratch(context), scratch(context)]
+  for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config)
+  const [ours, theirs] = copies
   for (const key of ["user.name", "user.email"]) {
-    const { waffle, native: expected } = await withErrors(ours!.dir, ["config", key]);
-    assert.deepEqual(waffle, expected);
+    const { waffle, native: expected } = await withErrors(ours!.dir, ["config", key])
+    assert.deepEqual(waffle, expected)
   }
-  const set = ["config", "user.name", "c"];
-  assert.equal((await withErrors(ours!.dir, set)).waffle.status, 0);
-  theirs!.native(set);
-  const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
-  assert.equal(read(ours!.dir), read(theirs!.dir));
-});
+  const set = ["config", "user.name", "c"]
+  assert.equal((await withErrors(ours!.dir, set)).waffle.status, 0)
+  theirs!.native(set)
+  const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8")
+  assert.equal(read(ours!.dir), read(theirs!.dir))
+})
 
 /**
  * Native removes a section by line as written: a header line a continued value holds still
@@ -744,10 +781,7 @@ for (const [label, config, branch = "side"] of [
     '[branch "side"]\n\ta = b\n[Branch "side"]\n\tx = y\n[branch "Side"]\n\tz = w\n',
   ],
   ["a header holding ']'", '[branch "a]b"]\n\tdescription = a\n', "a]b"],
-  [
-    "a final continued section",
-    '[user]\n\tname = kept\n[branch "side"] description = a\\\nb\n',
-  ],
+  ["a final continued section", '[user]\n\tname = kept\n[branch "side"] description = a\\\nb\n'],
   [
     "a final continued section in CRLF",
     '[user]\r\n\tname = kept\r\n[branch "side"]\r\n\tdescription = a\\\r\nb\r\n',
@@ -755,23 +789,23 @@ for (const [label, config, branch = "side"] of [
   ["a final section in CRLF", '[user]\r\n\tname = kept\r\n[branch "side"]\r\n\tx = a\r\n'],
 ] as const)
   test(`git branch -D after ${label} leaves the config as native Git does`, async (context) => {
-    const copies = [scratch(context), scratch(context)];
+    const copies = [scratch(context), scratch(context)]
     for (const { native } of copies) {
-      commitBytes(native, Buffer.from("one\n"));
-      native(["branch", branch]);
+      commitBytes(native, Buffer.from("one\n"))
+      native(["branch", branch])
     }
-    for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config);
-    const [ours, theirs] = copies;
-    const argv = ["branch", "-D", branch];
+    for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config)
+    const [ours, theirs] = copies
+    const argv = ["branch", "-D", branch]
     const status = await runGit(nodeGitFilesystem, {
       argv,
       cwd: ours!.dir,
       env: environment,
       stdout: () => undefined,
       stderr: () => undefined,
-    });
-    assert.equal(status, 0);
-    theirs!.native(argv);
-    const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
-    assert.equal(read(ours!.dir), read(theirs!.dir));
-  });
+    })
+    assert.equal(status, 0)
+    theirs!.native(argv)
+    const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8")
+    assert.equal(read(ours!.dir), read(theirs!.dir))
+  })

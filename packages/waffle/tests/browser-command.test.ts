@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "bun:test"
 import {
   existsSync,
   mkdirSync,
@@ -8,35 +8,35 @@ import {
   realpathSync,
   rmSync,
   writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { runBrowserSuite } from "../scripts/browser-command.ts";
-import { readPidFile, waitForPidFile } from "./pid-file.ts";
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { runBrowserSuite } from "../scripts/browser-command.ts"
+import { readPidFile, waitForPidFile } from "./pid-file.ts"
 
-const linuxTest = process.platform === "linux" ? test : test.skip;
-const repo = resolve(import.meta.dir, "..");
+const linuxTest = process.platform === "linux" ? test : test.skip
+const repo = resolve(import.meta.dir, "..")
 function alive(pid: number): boolean {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] !== "Z"
   } catch {
-    return false;
+    return false
   }
 }
 function kill(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (pid === undefined) return;
+  if (pid === undefined) return
   try {
-    process.kill(pid, signal);
+    process.kill(pid, signal)
   } catch {}
 }
 
 linuxTest(
   "browser cancellation waits for bounded owner cleanup and retires detached children",
   async () => {
-    const root = mkdtempSync(join(tmpdir(), "wc-"));
-    const controller = new AbortController();
-    const suite = join(root, "suite.ts");
+    const root = mkdtempSync(join(tmpdir(), "wc-"))
+    const controller = new AbortController()
+    const suite = join(root, "suite.ts")
     writeFileSync(
       suite,
       `
@@ -47,33 +47,33 @@ process.once("SIGTERM", () => { setTimeout(() => { browser.kill("SIGKILL"); writ
 writeFileSync(process.env.PROBE + "/ready", String(process.pid));
 setInterval(() => {}, 1000);
 `,
-    );
-    let execution: Promise<void> | undefined;
+    )
+    let execution: Promise<void> | undefined
     try {
       execution = runBrowserSuite([process.execPath, suite], {
         cwd: root,
         env: { ...process.env, PROBE: root },
         signal: controller.signal,
-      });
+      })
       // Attach immediately: cancellation must reject, not leak an unhandled rejection.
       const outcome = execution.then(
         () => false,
         () => true,
-      );
-      await waitForPidFile(join(root, "ready"), 5000);
-      controller.abort();
-      expect(await outcome).toBe(true);
-      expect(existsSync(join(root, "cleaned"))).toBe(true);
-      expect(alive(await waitForPidFile(join(root, "browser"), 0))).toBe(false);
+      )
+      await waitForPidFile(join(root, "ready"), 5000)
+      controller.abort()
+      expect(await outcome).toBe(true)
+      expect(existsSync(join(root, "cleaned"))).toBe(true)
+      expect(alive(await waitForPidFile(join(root, "browser"), 0))).toBe(false)
     } finally {
-      controller.abort();
-      await execution?.catch(() => {});
-      kill(readPidFile(join(root, "browser")), "SIGKILL");
-      rmSync(root, { recursive: true, force: true });
+      controller.abort()
+      await execution?.catch(() => {})
+      kill(readPidFile(join(root, "browser")), "SIGKILL")
+      rmSync(root, { recursive: true, force: true })
     }
   },
   15_000,
-);
+)
 
 type ContainedMode =
   | "normal"
@@ -81,7 +81,7 @@ type ContainedMode =
   | "killed-owner"
   | "hung-owner"
   | "killed-launcher"
-  | "deadline";
+  | "deadline"
 const stopReasons: Record<ContainedMode, string | undefined> = {
   normal: undefined,
   "fast-exit": undefined,
@@ -89,11 +89,11 @@ const stopReasons: Record<ContainedMode, string | undefined> = {
   "hung-owner": "it received SIGTERM",
   "killed-launcher": "its launcher exited",
   deadline: "its 100 ms deadline passed",
-};
+}
 async function containedFixture(mode: ContainedMode): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), "wc-"));
-  const suite = join(root, "suite.ts");
-  const supervisor = resolve(repo, "scripts/browser-supervisor.ts");
+  const root = mkdtempSync(join(tmpdir(), "wc-"))
+  const suite = join(root, "suite.ts")
+  const supervisor = resolve(repo, "scripts/browser-supervisor.ts")
   writeFileSync(
     suite,
     `
@@ -107,19 +107,19 @@ if (process.env.MODE === "fast-exit") process.exit(0);
 if (process.env.MODE === "normal") { browser.kill("SIGKILL"); await browser.exited; process.exit(0); }
 setInterval(() => {}, 1000);
 `,
-  );
-  const outer = join(root, "outer.ts");
+  )
+  const outer = join(root, "outer.ts")
   writeFileSync(
     outer,
     `
 const supervisor = Bun.spawn([process.execPath, ${JSON.stringify(supervisor)}, "100", process.execPath, ${JSON.stringify(suite)}], {env:{...process.env, WAFFLE_BROWSER_PARENT:String(process.pid)}, detached:true, stdout:"ignore", stderr:"inherit"});
 await supervisor.exited;
 `,
-  );
+  )
   const command =
     mode === "killed-launcher"
       ? [process.execPath, outer]
-      : [process.execPath, supervisor, "100", process.execPath, suite];
+      : [process.execPath, supervisor, "100", process.execPath, suite]
   const child = Bun.spawn(command, {
     env: {
       ...process.env,
@@ -131,41 +131,41 @@ await supervisor.exited;
     detached: true,
     stdout: "ignore",
     stderr: "pipe",
-  });
-  const stderr = new Response(child.stderr).text();
+  })
+  const stderr = new Response(child.stderr).text()
   try {
-    const owner = await waitForPidFile(join(root, "ready"), 5000);
-    if (mode === "killed-owner") kill(owner, "SIGKILL");
-    if (mode === "hung-owner") child.kill("SIGTERM");
-    if (mode === "killed-launcher") child.kill("SIGKILL");
+    const owner = await waitForPidFile(join(root, "ready"), 5000)
+    if (mode === "killed-owner") kill(owner, "SIGKILL")
+    if (mode === "hung-owner") child.kill("SIGTERM")
+    if (mode === "killed-launcher") child.kill("SIGKILL")
     const exit = await Promise.race([
       child.exited,
       Bun.sleep(5000).then(() => {
-        throw Error("supervisor did not retire child");
+        throw Error("supervisor did not retire child")
       }),
-    ]);
-    expect(exit === 0).toBe(mode === "normal" || mode === "fast-exit");
-    const browser = await waitForPidFile(join(root, "browser"), 0);
-    const scratch = readFileSync(join(root, "scratch"), "utf8").split("\n");
-    const end = Date.now() + 5000;
+    ])
+    expect(exit === 0).toBe(mode === "normal" || mode === "fast-exit")
+    const browser = await waitForPidFile(join(root, "browser"), 0)
+    const scratch = readFileSync(join(root, "scratch"), "utf8").split("\n")
+    const end = Date.now() + 5000
     while (alive(browser) || scratch.some(existsSync)) {
-      if (Date.now() >= end) throw Error("orphan supervisor did not finish cleanup");
-      await Bun.sleep(10);
+      if (Date.now() >= end) throw Error("orphan supervisor did not finish cleanup")
+      await Bun.sleep(10)
     }
-    expect(alive(browser)).toBe(false);
+    expect(alive(browser)).toBe(false)
     for (const directory of readFileSync(join(root, "scratch"), "utf8").split("\n"))
-      expect(existsSync(directory)).toBe(false);
+      expect(existsSync(directory)).toBe(false)
     const stops = (await stderr).match(
       /Browser supervisor sent SIGTERM after \d+ ms because [^:]+/g,
-    );
-    const reason = stopReasons[mode];
-    expect(stops ?? []).toEqual(reason ? [expect.stringContaining(`because ${reason}`)] : []);
+    )
+    const reason = stopReasons[mode]
+    expect(stops ?? []).toEqual(reason ? [expect.stringContaining(`because ${reason}`)] : [])
   } finally {
-    child.kill("SIGKILL");
-    await child.exited;
-    kill(readPidFile(join(root, "browser")), "SIGKILL");
-    kill(readPidFile(join(root, "ready")), "SIGKILL");
-    rmSync(root, { recursive: true, force: true });
+    child.kill("SIGKILL")
+    await child.exited
+    kill(readPidFile(join(root, "browser")), "SIGKILL")
+    kill(readPidFile(join(root, "ready")), "SIGKILL")
+    rmSync(root, { recursive: true, force: true })
   }
 }
 for (const mode of Object.keys(stopReasons) as ContainedMode[])
@@ -173,20 +173,20 @@ for (const mode of Object.keys(stopReasons) as ContainedMode[])
     `browser containment retires detached children after ${mode}`,
     () => containedFixture(mode),
     10_000,
-  );
+  )
 
 for (const mode of ["success", "failure", "interrupted"] as const)
   linuxTest(
     `browser supervisor preserves dispatcher short TMPDIR after ${mode}`,
     async () => {
-      const base = realpathSync(existsSync("/work/tmp") ? "/work/tmp" : "/tmp");
-      const prefix = join(base, "wc-short-");
-      const root = mkdtempSync(prefix + "x".repeat(47 - prefix.length - 6));
-      const suite = join(root, "suite.ts");
+      const base = realpathSync(existsSync("/work/tmp") ? "/work/tmp" : "/tmp")
+      const prefix = join(base, "wc-short-")
+      const root = mkdtempSync(prefix + "x".repeat(47 - prefix.length - 6))
+      const suite = join(root, "suite.ts")
       try {
-        expect(realpathSync(root).length).toBe(47);
-        mkdirSync(join(root, "unrelated"));
-        writeFileSync(join(root, "unrelated", "keep"), "dispatcher-owned");
+        expect(realpathSync(root).length).toBe(47)
+        mkdirSync(join(root, "unrelated"))
+        writeFileSync(join(root, "unrelated", "keep"), "dispatcher-owned")
         writeFileSync(
           suite,
           `import { writeFileSync } from "node:fs";
@@ -206,7 +206,7 @@ try {
   }
 } finally { await lifecycle.close(); }
 `,
-        );
+        )
         const failure = await runBrowserSuite([process.execPath, suite], {
           cwd: repo,
           env: {
@@ -221,48 +221,48 @@ try {
         }).then(
           () => undefined,
           (error: unknown) => error,
-        );
-        expect(readFileSync(join(root, "initialized"), "utf8")).toBe(root);
-        expect(failure instanceof Error).toBe(mode !== "success");
-        const state: unknown = JSON.parse(readFileSync(join(root, "state.json"), "utf8"));
-        expect(state).toMatchObject({ tmp: root, scratch: root });
+        )
+        expect(readFileSync(join(root, "initialized"), "utf8")).toBe(root)
+        expect(failure instanceof Error).toBe(mode !== "success")
+        const state: unknown = JSON.parse(readFileSync(join(root, "state.json"), "utf8"))
+        expect(state).toMatchObject({ tmp: root, scratch: root })
         expect(readdirSync(root).sort()).toEqual([
           "initialized",
           "state.json",
           "suite.ts",
           "unrelated",
-        ]);
-        expect(readFileSync(join(root, "unrelated", "keep"), "utf8")).toBe("dispatcher-owned");
+        ])
+        expect(readFileSync(join(root, "unrelated", "keep"), "utf8")).toBe("dispatcher-owned")
         if (!state || typeof state !== "object" || !("owned" in state) || !("shm" in state))
-          throw Error("Missing supervisor ownership report");
-        expect(typeof state.owned).toBe("string");
-        expect(typeof state.shm).toBe("string");
+          throw Error("Missing supervisor ownership report")
+        expect(typeof state.owned).toBe("string")
+        expect(typeof state.shm).toBe("string")
         if (typeof state.owned !== "string" || typeof state.shm !== "string")
-          throw Error("Invalid supervisor ownership report");
-        expect(state.owned.startsWith(root + "/wb-")).toBe(true);
-        expect(state).toMatchObject({ gpu: state.owned });
-        expect(state.shm.startsWith("/dev/shm/wb-")).toBe(true);
-        expect(existsSync(state.owned)).toBe(false);
-        expect(existsSync(state.shm)).toBe(false);
+          throw Error("Invalid supervisor ownership report")
+        expect(state.owned.startsWith(root + "/wb-")).toBe(true)
+        expect(state).toMatchObject({ gpu: state.owned })
+        expect(state.shm.startsWith("/dev/shm/wb-")).toBe(true)
+        expect(existsSync(state.owned)).toBe(false)
+        expect(existsSync(state.shm)).toBe(false)
       } finally {
-        rmSync(root, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true })
       }
     },
     15_000,
-  );
+  )
 
 linuxTest(
   "browser supervisor falls back for a 47-character, 91-byte dispatcher TMPDIR",
   async () => {
-    const base = realpathSync(existsSync("/work/tmp") ? "/work/tmp" : "/tmp");
-    const root = mkdtempSync(join(base, "wc-byte-"));
-    const dispatcher = join(root, "x".repeat(47 - root.length - 1 - 22) + "界".repeat(22));
+    const base = realpathSync(existsSync("/work/tmp") ? "/work/tmp" : "/tmp")
+    const root = mkdtempSync(join(base, "wc-byte-"))
+    const dispatcher = join(root, "x".repeat(47 - root.length - 1 - 22) + "界".repeat(22))
     try {
-      mkdirSync(dispatcher);
-      writeFileSync(join(dispatcher, "keep"), "dispatcher-owned");
-      expect(realpathSync(dispatcher).length).toBe(47);
-      expect(Buffer.byteLength(realpathSync(dispatcher), "utf8")).toBe(91);
-      const suite = join(root, "suite.ts");
+      mkdirSync(dispatcher)
+      writeFileSync(join(dispatcher, "keep"), "dispatcher-owned")
+      expect(realpathSync(dispatcher).length).toBe(47)
+      expect(Buffer.byteLength(realpathSync(dispatcher), "utf8")).toBe(91)
+      const suite = join(root, "suite.ts")
       writeFileSync(
         suite,
         `import { writeFileSync } from "node:fs";
@@ -275,7 +275,7 @@ try {
   writeFileSync(process.env.PROBE + "/initialized", process.env.TMPDIR);
 } finally { await lifecycle.close(); }
 `,
-      );
+      )
       await runBrowserSuite([process.execPath, suite], {
         cwd: repo,
         env: {
@@ -287,29 +287,29 @@ try {
           PROCESS_SCRATCH_ROOT: root,
         },
         timeoutMs: 5000,
-      });
-      const before = readFileSync(join(root, "before"), "utf8");
-      expect(before).not.toBe(dispatcher);
-      expect(before.startsWith(root + "/wb-")).toBe(true);
-      expect(Buffer.byteLength(before, "utf8")).toBeLessThanOrEqual(48);
+      })
+      const before = readFileSync(join(root, "before"), "utf8")
+      expect(before).not.toBe(dispatcher)
+      expect(before.startsWith(root + "/wb-")).toBe(true)
+      expect(Buffer.byteLength(before, "utf8")).toBeLessThanOrEqual(48)
       expect(
         Buffer.byteLength(readFileSync(join(root, "initialized"), "utf8"), "utf8"),
-      ).toBeLessThanOrEqual(48);
-      expect(readFileSync(join(dispatcher, "keep"), "utf8")).toBe("dispatcher-owned");
-      expect(readdirSync(dispatcher)).toEqual(["keep"]);
-      const owned = readFileSync(join(root, "owned"), "utf8").split("\n");
-      expect(owned).toHaveLength(2);
-      for (const directory of owned) expect(existsSync(directory)).toBe(false);
+      ).toBeLessThanOrEqual(48)
+      expect(readFileSync(join(dispatcher, "keep"), "utf8")).toBe("dispatcher-owned")
+      expect(readdirSync(dispatcher)).toEqual(["keep"])
+      const owned = readFileSync(join(root, "owned"), "utf8").split("\n")
+      expect(owned).toHaveLength(2)
+      for (const directory of owned) expect(existsSync(directory)).toBe(false)
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true })
     }
   },
-);
+)
 
 linuxTest("passing control output cannot clear an outer supervisor deadline", async () => {
-  const root = mkdtempSync(join(tmpdir(), "wc-deadline-"));
-  const suite = join(root, "suite.ts");
-  const recorder = join(root, "recorder.ts");
+  const root = mkdtempSync(join(tmpdir(), "wc-deadline-"))
+  const suite = join(root, "suite.ts")
+  const recorder = join(root, "recorder.ts")
   try {
     writeFileSync(
       suite,
@@ -319,7 +319,7 @@ process.on("SIGTERM", () => interrupted.resolve());
 await interrupted.promise;
 writeFileSync(process.env.PROBE + "/verdict", JSON.stringify({status:"pass"}));
 `,
-    );
+    )
     writeFileSync(
       recorder,
       `import { writeFileSync } from "node:fs";
@@ -329,18 +329,18 @@ const code=await child.exited;
 writeFileSync(process.env.PROBE + "/child-exit", String(code));
 process.exitCode=code;
 `,
-    );
+    )
     await expect(
       runBrowserSuite([process.execPath, recorder], {
         cwd: root,
         env: { ...process.env, PROBE: root, STORAGE_SCRATCH_ROOT: root },
         timeoutMs: 200,
       }),
-    ).rejects.toThrow("Browser suite failed (1)");
-    expect(readFileSync(join(root, "child-exit"), "utf8")).toBe("0");
-    expect(JSON.parse(readFileSync(join(root, "verdict"), "utf8"))).toEqual({ status: "pass" });
-    expect(readdirSync(root).filter((name) => name.startsWith("wb-"))).toEqual([]);
+    ).rejects.toThrow("Browser suite failed (1)")
+    expect(readFileSync(join(root, "child-exit"), "utf8")).toBe("0")
+    expect(JSON.parse(readFileSync(join(root, "verdict"), "utf8"))).toEqual({ status: "pass" })
+    expect(readdirSync(root).filter((name) => name.startsWith("wb-"))).toEqual([])
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true })
   }
-});
+})

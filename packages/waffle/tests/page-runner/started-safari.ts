@@ -2,10 +2,10 @@ import {
   SafariDriver,
   type NativeCommandFailure,
   type SafariDriverOptions,
-} from "../../testing/page-runner/safari-driver.js";
+} from "../../testing/page-runner/safari-driver.js"
 
 /** The WebDriver session a test's server stands behind. */
-type SessionAnswer = { readonly endpoint: string; readonly id: string };
+type SessionAnswer = { readonly endpoint: string; readonly id: string }
 
 /**
  * Starts a SafariDriver at `session.endpoint` through `start`, answering only session creation and
@@ -19,9 +19,9 @@ export async function startedSafari(
   observeFailure?: (facts: NativeCommandFailure) => void,
   options: SafariDriverOptions = {},
 ): Promise<SafariDriver> {
-  const forward = options.fetch ?? fetch;
-  const timeouts = `/session/${encodeURIComponent(session.id)}/timeouts`;
-  const answered = new Set(["POST /session", `POST ${timeouts}`]);
+  const forward = options.fetch ?? fetch
+  const timeouts = `/session/${encodeURIComponent(session.id)}/timeouts`
+  const answered = new Set(["POST /session", `POST ${timeouts}`])
   const created = {
     sessionId: session.id,
     capabilities: {
@@ -31,16 +31,16 @@ export async function startedSafari(
       "safari:useSimulator": true,
       "safari:deviceUDID": udid,
     },
-  };
+  }
   const driver = new SafariDriver(udid, scratch, observeFailure, {
     ...options,
     launcher: async () => session.endpoint,
     fetch: async (input, init) => {
-      const { pathname } = new URL(input instanceof Request ? input.url : input);
-      if (!answered.has(`${init?.method} ${pathname}`)) return forward(input, init);
-      return Response.json({ value: pathname === timeouts ? null : created });
+      const { pathname } = new URL(input instanceof Request ? input.url : input)
+      if (!answered.has(`${init?.method} ${pathname}`)) return forward(input, init)
+      return Response.json({ value: pathname === timeouts ? null : created })
     },
-  });
-  await driver.start(AbortSignal.timeout(5000));
-  return driver;
+  })
+  await driver.start(AbortSignal.timeout(5000))
+  return driver
 }

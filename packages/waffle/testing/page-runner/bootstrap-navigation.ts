@@ -1,4 +1,4 @@
-import type { Driver } from "./driver.js";
+import type { Driver } from "./driver.js"
 
 /** Native navigation must join the bootstrap request before admitting observation. */
 export async function settleBootstrapNavigation(
@@ -6,7 +6,7 @@ export async function settleBootstrapNavigation(
   url: string,
   signal: AbortSignal,
 ): Promise<void> {
-  if (new URL(url).pathname !== "/_waffle_observation_bootstrap") return;
+  if (new URL(url).pathname !== "/_waffle_observation_bootstrap") return
   const settled = await driver.script(
     `return globalThis.__waffleObservationArrival.then(result => {
       if (result.error !== undefined) throw new Error(result.error);
@@ -14,6 +14,6 @@ export async function settleBootstrapNavigation(
       return true;
     });`,
     signal,
-  );
-  if (settled !== true) throw new Error("Bootstrap arrival did not settle");
+  )
+  if (settled !== true) throw new Error("Bootstrap arrival did not settle")
 }

@@ -1,37 +1,31 @@
-import type { Stream, Wasi } from "../../core/index.js";
-import {
-  SetConstructor,
-  arrayAppend,
-  objectFreeze,
-  setAdd,
-  setHas,
-} from "../../proc/intrinsics.ts";
-import type { WorkerProcessTransport } from "../../proc/worker-client.js";
-import { guardedStream } from "../guarded-stream.js";
+import type { Stream, Wasi } from "../../core/index.js"
+import { SetConstructor, arrayAppend, objectFreeze, setAdd, setHas } from "../../proc/intrinsics.ts"
+import type { WorkerProcessTransport } from "../../proc/worker-client.js"
+import { guardedStream } from "../guarded-stream.js"
 import {
   attachTerminalOutput,
   type TerminalOutputConnection,
   hostTerminalStream,
   type TerminalOutputWriter,
   type TerminalOutputWriterOptions,
-} from "../terminal-output.js";
-import type { RuntimeWorkerState, WorkerExecutor } from "../worker.js";
+} from "../terminal-output.js"
+import type { RuntimeWorkerState, WorkerExecutor } from "../worker.js"
 
 export function ownedStreams(stdio: WorkerExecutor["stdio"]): Stream[] {
-  const streams = [stdio?.[0], stdio?.[1], stdio?.[2]];
-  const owned: Stream[] = [];
+  const streams = [stdio?.[0], stdio?.[1], stdio?.[2]]
+  const owned: Stream[] = []
   for (let index = 0; index < streams.length; index++) {
-    const stream = streams[index];
-    if (stream) arrayAppend(owned, stream);
+    const stream = streams[index]
+    if (stream) arrayAppend(owned, stream)
   }
-  return owned;
+  return owned
 }
 
 export function hostOutputWriter(
   connection: TerminalOutputConnection | undefined,
   options: TerminalOutputWriterOptions,
 ): TerminalOutputWriter | undefined {
-  return connection ? attachTerminalOutput(connection, options) : undefined;
+  return connection ? attachTerminalOutput(connection, options) : undefined
 }
 
 export function initialStdio(
@@ -41,14 +35,14 @@ export function initialStdio(
   hostOutput: TerminalOutputWriter | undefined,
   transport?: WorkerProcessTransport,
 ): {
-  stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined;
-  discarded: Stream[];
+  stdio: Partial<Record<0 | 1 | 2, Stream | null>> | undefined
+  discarded: Stream[]
 } {
   if (transport?.exactDescriptors === true || (runtimeState && runtimeState.parentPid !== 0))
     return {
       stdio: { 0: null, 1: null, 2: null },
       discarded: ownedStreams(ownedStdio),
-    };
+    }
   // The root's stdio are its page destinations. Stdin has no input, so a read is end of file, as
   // a child's inherited stdin is; naming it lets every lane of the process reach the same one.
   if (!ownedStdio && hostOutput)
@@ -59,8 +53,8 @@ export function initialStdio(
         2: hostTerminalStream(2, hostOutput, checkIoActive),
       },
       discarded: [],
-    };
-  if (!ownedStdio) return { stdio: undefined, discarded: [] };
+    }
+  if (!ownedStdio) return { stdio: undefined, discarded: [] }
   return {
     stdio: {
       ...(ownedStdio[0] ? { 0: guardedStream(ownedStdio[0], checkIoActive) } : {}),
@@ -68,44 +62,44 @@ export function initialStdio(
       ...(ownedStdio[2] ? { 2: guardedStream(ownedStdio[2], checkIoActive) } : {}),
     },
     discarded: [],
-  };
+  }
 }
 
 export function initialPreopens(
   transport: WorkerProcessTransport | undefined,
 ): Record<string, string> {
-  return transport?.exactDescriptors === true ? {} : { "/": "/" };
+  return transport?.exactDescriptors === true ? {} : { "/": "/" }
 }
 
 function tableOwnedStdio(
   descriptors: Wasi["descriptors"],
   discarded: readonly Stream[],
 ): Set<Stream> {
-  const tableOwned = new SetConstructor<Stream>();
+  const tableOwned = new SetConstructor<Stream>()
   for (let index = 0; index < discarded.length; index++) {
-    const stream = discarded[index]!;
-    if (descriptors.hasResource(stream)) setAdd(tableOwned, stream);
+    const stream = discarded[index]!
+    if (descriptors.hasResource(stream)) setAdd(tableOwned, stream)
   }
-  return tableOwned;
+  return tableOwned
 }
 
 export function closeDiscardedStdio(
   discarded: readonly Stream[],
   tableOwned: ReadonlySet<Stream>,
 ): void {
-  const closed = new SetConstructor<Stream>();
-  const errors: unknown[] = [];
+  const closed = new SetConstructor<Stream>()
+  const errors: unknown[] = []
   for (let index = 0; index < discarded.length; index++) {
-    const stream = discarded[index]!;
-    if (setHas(tableOwned, stream) || setHas(closed, stream)) continue;
-    setAdd(closed, stream);
+    const stream = discarded[index]!
+    if (setHas(tableOwned, stream) || setHas(closed, stream)) continue
+    setAdd(closed, stream)
     try {
-      stream.close?.();
+      stream.close?.()
     } catch (error) {
-      errors.push(error);
+      errors.push(error)
     }
   }
-  if (errors.length) throw new AggregateError(errors, "stdio release failed");
+  if (errors.length) throw new AggregateError(errors, "stdio release failed")
 }
 
 /** Why a Worker tears down its POSIX descriptor state: the process exits, a thread member
@@ -114,38 +108,38 @@ export const PosixTeardownKind = objectFreeze({
   PROCESS_EXIT: "process-exit",
   THREAD_MEMBER: "thread-member",
   EXEC: "exec",
-} as const);
+} as const)
 
 export type PosixTeardownMode =
   | { readonly kind: typeof PosixTeardownKind.PROCESS_EXIT }
   | { readonly kind: typeof PosixTeardownKind.THREAD_MEMBER }
-  | { readonly kind: typeof PosixTeardownKind.EXEC; readonly keptFds: ReadonlySet<number> };
+  | { readonly kind: typeof PosixTeardownKind.EXEC; readonly keptFds: ReadonlySet<number> }
 
 export function disposeProcessDescriptors(
   wasi: Wasi,
   discarded: readonly Stream[],
   posixMode: PosixTeardownMode = { kind: PosixTeardownKind.PROCESS_EXIT },
 ): void {
-  const tableOwned = tableOwnedStdio(wasi.descriptors, discarded);
-  const errors: unknown[] = [];
-  wasi.dropWatches();
+  const tableOwned = tableOwnedStdio(wasi.descriptors, discarded)
+  const errors: unknown[] = []
+  wasi.dropWatches()
   try {
     if (posixMode.kind === PosixTeardownKind.EXEC)
-      wasi.releaseUninheritedPosixLocks(posixMode.keptFds);
-    else if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose();
-    else wasi.releasePosixLocks();
+      wasi.releaseUninheritedPosixLocks(posixMode.keptFds)
+    else if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose()
+    else wasi.releasePosixLocks()
   } catch (error) {
-    errors.push(error);
+    errors.push(error)
   }
   try {
-    wasi.descriptors.dispose();
+    wasi.descriptors.dispose()
   } catch (error) {
-    errors.push(error);
+    errors.push(error)
   }
   try {
-    closeDiscardedStdio(discarded, tableOwned);
+    closeDiscardedStdio(discarded, tableOwned)
   } catch (error) {
-    errors.push(error);
+    errors.push(error)
   }
-  if (errors.length) throw new AggregateError(errors, "descriptor release failed");
+  if (errors.length) throw new AggregateError(errors, "descriptor release failed")
 }

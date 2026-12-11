@@ -1,15 +1,15 @@
-import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { test } from "node:test";
-import { type WasiGuestVerification } from "../../../tools/program-build-tools.ts";
-import { wasiLibcLicenseTexts } from "../../../tools/program-notices.ts";
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { test } from "node:test"
+import { type WasiGuestVerification } from "../../../tools/program-build-tools.ts"
+import { wasiLibcLicenseTexts } from "../../../tools/program-notices.ts"
 import {
   createReceiptedWasiRecipe,
   expectedSjljCompileFlags,
   expectedSjljLinkFlags,
-} from "../../../tools/wasi-sjlj-flags-fixture.ts";
+} from "../../../tools/wasi-sjlj-flags-fixture.ts"
 import {
   jqConfigureArgs,
   jqDepthMacros,
@@ -19,41 +19,41 @@ import {
   packageRoot,
   source,
   sourceLock,
-} from "./build-config.ts";
-import { buildJq, canonicalConfigOptionsLine } from "./build-jq.ts";
-import { jq } from "../src/index.ts";
+} from "./build-config.ts"
+import { buildJq, canonicalConfigOptionsLine } from "./build-jq.ts"
+import { jq } from "../src/index.ts"
 
-const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 test("upstream jq archive and license closure are immutably pinned", () => {
-  assert.equal(sourceLock.upstream.name, "jq");
-  assert.equal(sourceLock.upstream.version, "1.8.2");
-  assert.equal(sourceLock.upstream.tag, "jq-1.8.2");
-  assert.equal(sourceLock.upstream.revision, "34f7186b86743a083a589741b6cea95293524108");
+  assert.equal(sourceLock.upstream.name, "jq")
+  assert.equal(sourceLock.upstream.version, "1.8.2")
+  assert.equal(sourceLock.upstream.tag, "jq-1.8.2")
+  assert.equal(sourceLock.upstream.revision, "34f7186b86743a083a589741b6cea95293524108")
   assert.equal(
     sourceLock.upstream.archive,
     "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz",
-  );
+  )
   assert.equal(
     sourceLock.upstream.archiveSha256,
     "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af",
-  );
+  )
   assert.equal(
     sha256(readFileSync(resolve(packageRoot, "LICENSE.jq"))),
     sourceLock.upstream.licenseSha256,
-  );
+  )
   assert.equal(
     sha256(readFileSync(resolve(packageRoot, "licenses/oniguruma-COPYING.txt"))),
     sourceLock.upstream.bundled.oniguruma.licenseSha256,
-  );
+  )
   for (const notice of sourceLock.upstream.bundled.oniguruma.sourceNotices) {
     assert.equal(
       sha256(readFileSync(resolve(packageRoot, "licenses", notice.fileName))),
       notice.sha256,
       notice.fileName,
-    );
+    )
   }
-  assert.ok(wasiLibcLicenseTexts().length > 0);
+  assert.ok(wasiLibcLicenseTexts().length > 0)
   for (const obsolete of [
     "LICENSE.jaq",
     "patches/jaq-wasi.patch",
@@ -63,74 +63,74 @@ test("upstream jq archive and license closure are immutably pinned", () => {
     "licenses/hifijson-0.5.0",
     "licenses/wasi-libc.json",
   ]) {
-    assert.equal(existsSync(resolve(packageRoot, obsolete)), false, `obsolete file: ${obsolete}`);
+    assert.equal(existsSync(resolve(packageRoot, obsolete)), false, `obsolete file: ${obsolete}`)
   }
-});
+})
 
 test("catalog stays separately selectable and lazy", () => {
-  assert.equal(jq.name, "jq");
-  assert.equal(jq.programs.length, 1);
-  assert.equal(jq.programs[0]?.path, "/usr/bin/jq");
-  assert.deepEqual(jq.programs[0]?.aliases, ["/bin/jq"]);
-  assert.ok(jq.programs[0]?.wasm instanceof URL);
-  assert.equal(jq.pick("/bin/jq").programs[0], jq.programs[0]);
-});
+  assert.equal(jq.name, "jq")
+  assert.equal(jq.programs.length, 1)
+  assert.equal(jq.programs[0]?.path, "/usr/bin/jq")
+  assert.deepEqual(jq.programs[0]?.aliases, ["/bin/jq"])
+  assert.ok(jq.programs[0]?.wasm instanceof URL)
+  assert.equal(jq.pick("/bin/jq").programs[0], jq.programs[0])
+})
 
 test("build recipe compiles upstream jq with shared K2 command-cwd startup and bounded WASI flags", async (context) => {
-  const fixture = createReceiptedWasiRecipe({ env: { INHERITED: "yes" } });
-  context.after(fixture.cleanup);
+  const fixture = createReceiptedWasiRecipe({ env: { INHERITED: "yes" } })
+  context.after(fixture.cleanup)
   const invocations: Array<{
-    command: string;
-    args: readonly string[];
-    cwd: string;
-    env: NodeJS.ProcessEnv;
-  }> = [];
-  const verified: Array<{ path: string; options: WasiGuestVerification | undefined }> = [];
-  const buildDir = resolve(fixture.root, "build");
+    command: string
+    args: readonly string[]
+    cwd: string
+    env: NodeJS.ProcessEnv
+  }> = []
+  const verified: Array<{ path: string; options: WasiGuestVerification | undefined }> = []
+  const buildDir = resolve(fixture.root, "build")
   await buildJq({
     recipe: fixture.recipe,
     buildDirectory: buildDir,
     prepare: async () => {},
     execute: (command, args, options) => {
-      invocations.push({ command, args, cwd: options.cwd, env: options.env });
+      invocations.push({ command, args, cwd: options.cwd, env: options.env })
     },
     verifier: (path, options) => verified.push({ path, options }),
-  });
-  assert.equal(invocations.length, 2);
-  const configure = invocations[0];
-  assert.ok(configure);
-  assert.equal(configure.command, resolve(source, "configure"));
-  assert.deepEqual(configure.args, jqConfigureArgs);
-  assert.equal(configure.env.INHERITED, "yes");
-  assert.equal(configure.env.WASI_SDK_PATH, fixture.sdk);
-  assert.equal(configure.env.CC, fixture.config.linker);
-  assert.equal(configure.env.AR, resolve(fixture.sdk, "bin/llvm-ar"));
-  assert.equal(configure.env.ARFLAGS, "crD");
-  assert.equal(configure.env.SOURCE_DATE_EPOCH, "0");
-  assert.equal(configure.env.LC_ALL, "C");
-  assert.equal(configure.env.TZ, "UTC");
-  const cflags = configure.env.CFLAGS ?? "";
-  assert.match(cflags, /-Oz\b/);
-  assert.match(cflags, /-D_WASI_EMULATED_SIGNAL\b/);
-  assert.match(cflags, /-ffile-prefix-map=.*=jq-1\.8\.2/);
+  })
+  assert.equal(invocations.length, 2)
+  const configure = invocations[0]
+  assert.ok(configure)
+  assert.equal(configure.command, resolve(source, "configure"))
+  assert.deepEqual(configure.args, jqConfigureArgs)
+  assert.equal(configure.env.INHERITED, "yes")
+  assert.equal(configure.env.WASI_SDK_PATH, fixture.sdk)
+  assert.equal(configure.env.CC, fixture.config.linker)
+  assert.equal(configure.env.AR, resolve(fixture.sdk, "bin/llvm-ar"))
+  assert.equal(configure.env.ARFLAGS, "crD")
+  assert.equal(configure.env.SOURCE_DATE_EPOCH, "0")
+  assert.equal(configure.env.LC_ALL, "C")
+  assert.equal(configure.env.TZ, "UTC")
+  const cflags = configure.env.CFLAGS ?? ""
+  assert.match(cflags, /-Oz\b/)
+  assert.match(cflags, /-D_WASI_EMULATED_SIGNAL\b/)
+  assert.match(cflags, /-ffile-prefix-map=.*=jq-1\.8\.2/)
   for (const macro of jqDepthMacros) {
-    assert.ok(cflags.includes(`-D${macro}=${jqWasiDepthLimit}`), `missing ${macro}`);
+    assert.ok(cflags.includes(`-D${macro}=${jqWasiDepthLimit}`), `missing ${macro}`)
   }
-  const ldflags = configure.env.LDFLAGS ?? "";
-  assert.match(ldflags, /--no-wasm-opt\b/);
-  assert.ok(ldflags.includes(`-Wl,--max-memory=${jqWasiMaxMemoryBytes}`));
-  assert.ok(ldflags.includes(`-Wl,-z,stack-size=${jqWasiStackSizeBytes}`));
-  assert.ok(ldflags.includes("-lwasi-emulated-signal"));
-  assert.ok(ldflags.includes(`-Wl,${fixture.config.commandCwdObject}`));
-  assert.ok(cflags.includes(expectedSjljCompileFlags.join(" ")));
-  assert.ok(ldflags.includes(expectedSjljLinkFlags.join(" ")));
-  const make = invocations[1];
-  assert.ok(make);
-  assert.equal(make.command, "make");
-  assert.equal(make.args[0], "-C");
-  assert.equal(verified.length, 1);
-  assert.equal(verified[0]?.path, resolve(buildDir, "jq"));
-  assert.deepEqual(verified[0]?.options, { sdk: fixture.sdk, commandCwd: "shared" });
-  assert.ok(canonicalConfigOptionsLine.includes("--with-oniguruma=builtin"));
-  assert.ok(!canonicalConfigOptionsLine.includes(fixture.config.sysroot));
-});
+  const ldflags = configure.env.LDFLAGS ?? ""
+  assert.match(ldflags, /--no-wasm-opt\b/)
+  assert.ok(ldflags.includes(`-Wl,--max-memory=${jqWasiMaxMemoryBytes}`))
+  assert.ok(ldflags.includes(`-Wl,-z,stack-size=${jqWasiStackSizeBytes}`))
+  assert.ok(ldflags.includes("-lwasi-emulated-signal"))
+  assert.ok(ldflags.includes(`-Wl,${fixture.config.commandCwdObject}`))
+  assert.ok(cflags.includes(expectedSjljCompileFlags.join(" ")))
+  assert.ok(ldflags.includes(expectedSjljLinkFlags.join(" ")))
+  const make = invocations[1]
+  assert.ok(make)
+  assert.equal(make.command, "make")
+  assert.equal(make.args[0], "-C")
+  assert.equal(verified.length, 1)
+  assert.equal(verified[0]?.path, resolve(buildDir, "jq"))
+  assert.deepEqual(verified[0]?.options, { sdk: fixture.sdk, commandCwd: "shared" })
+  assert.ok(canonicalConfigOptionsLine.includes("--with-oniguruma=builtin"))
+  assert.ok(!canonicalConfigOptionsLine.includes(fixture.config.sysroot))
+})

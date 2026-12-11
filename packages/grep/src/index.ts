@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 export const grep = defineProgramPackage({
   name: "grep",
@@ -9,4 +9,4 @@ export const grep = defineProgramPackage({
       wasm: new URL("../dist/grep.wasm", import.meta.url),
     },
   ],
-});
+})

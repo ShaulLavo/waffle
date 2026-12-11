@@ -32,7 +32,7 @@ export const cases = [
     stderr: "",
     pwd: "stale",
   },
-] as const;
+] as const
 
 export const sources: Record<string, string> = {
   "script with spaces.py":
@@ -41,33 +41,33 @@ export const sources: Record<string, string> = {
     "import json, math\nfrom pathlib import Path\nPath('created.json').write_text(json.dumps({'answer': 42, 'square': math.isqrt(2401)}))\nprint(Path('created.json').read_text())\nprint('stdlib file written')\n",
   "exit.py": "import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.exit(7)\n",
   "cwd.py": "import os\nprint(os.getcwd())\nprint(os.environ.get('PWD'))\n",
-};
+}
 
 export type PublicUsageCase =
   | {
-      readonly name: string;
-      readonly kind: "script";
-      readonly script: string;
-      readonly input?: string;
-      readonly cwd?: string;
-      readonly files?: Record<string, string>;
-      readonly status: number;
-      readonly stdout: string;
-      readonly stderr?: string;
-      readonly stderrIncludes?: never;
+      readonly name: string
+      readonly kind: "script"
+      readonly script: string
+      readonly input?: string
+      readonly cwd?: string
+      readonly files?: Record<string, string>
+      readonly status: number
+      readonly stdout: string
+      readonly stderr?: string
+      readonly stderrIncludes?: never
     }
   | {
-      readonly name: string;
-      readonly kind: "command" | "module";
-      readonly args: readonly string[];
-      readonly input?: string;
-      readonly cwd?: string;
-      readonly files?: Record<string, string>;
-      readonly status: number;
-      readonly stdout: string;
-      readonly stderr?: string;
-      readonly stderrIncludes?: string;
-    };
+      readonly name: string
+      readonly kind: "command" | "module"
+      readonly args: readonly string[]
+      readonly input?: string
+      readonly cwd?: string
+      readonly files?: Record<string, string>
+      readonly status: number
+      readonly stdout: string
+      readonly stderr?: string
+      readonly stderrIncludes?: string
+    }
 
 export const publicUsageCases: readonly PublicUsageCase[] = [
   {
@@ -156,11 +156,11 @@ export const publicUsageCases: readonly PublicUsageCase[] = [
     stdout: "payload\n",
     stderr: "",
   },
-];
+]
 
 export const publicUsageSources: Record<string, string> = {
   "stdin-utf8.py":
     "import json, sys\ntext = sys.stdin.read()\nprint(json.dumps({'text': text, 'bytes': len(text.encode()), 'eof': sys.stdin.read() == ''}, ensure_ascii=False))\n",
   "資料 dir/script with spaces.py":
     "from pathlib import Path\nprint(Path('input file.txt').read_text(), end='')\n",
-};
+}

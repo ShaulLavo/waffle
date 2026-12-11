@@ -1,12 +1,12 @@
 // The files Waffle serves in a root's `/etc` without storing them (docs/host-abi.md, "Synthetic
 // /etc files"). Every lookup path (ordinary WASI opens, cooperative opens, staged spawn opens,
 // probes, stat and access) consults this one table; a physical file at the same path always wins.
-import { objectFreeze, reflectApply } from "../proc/intrinsics/core.ts";
+import { objectFreeze, reflectApply } from "../proc/intrinsics/core.ts"
 
-const stringCharCodeAt = String.prototype.charCodeAt;
+const stringCharCodeAt = String.prototype.charCodeAt
 
 /** The directory every synthetic file lives in, as a root-relative name and as a guest path. */
-export const SyntheticDirectory = objectFreeze({ NAME: "etc", PATH: "/etc" } as const);
+export const SyntheticDirectory = objectFreeze({ NAME: "etc", PATH: "/etc" } as const)
 
 /** The names of the synthetic files inside {@link SyntheticDirectory}. */
 export const SyntheticFile = objectFreeze({
@@ -14,8 +14,8 @@ export const SyntheticFile = objectFreeze({
   HOSTS: "hosts",
   RESOLV_CONF: "resolv.conf",
   SERVICES: "services",
-} as const);
-export type SyntheticFileName = (typeof SyntheticFile)[keyof typeof SyntheticFile];
+} as const)
+export type SyntheticFileName = (typeof SyntheticFile)[keyof typeof SyntheticFile]
 
 /** When a root serves an entry. */
 const SyntheticCondition = objectFreeze({
@@ -23,23 +23,23 @@ const SyntheticCondition = objectFreeze({
   ALWAYS: "always",
   /** Roots with a machine ID: a memory root, or any root given `filesystem.machineId`. */
   MACHINE_ID: "machine-id",
-} as const);
-type SyntheticCondition = (typeof SyntheticCondition)[keyof typeof SyntheticCondition];
+} as const)
+type SyntheticCondition = (typeof SyntheticCondition)[keyof typeof SyntheticCondition]
 
 /** Byte length of a machine-id(5) value: 32 lowercase hexadecimal characters. */
-const MACHINE_ID_LENGTH = 32;
-const LINE_FEED = "\n";
+const MACHINE_ID_LENGTH = 32
+const LINE_FEED = "\n"
 
 // musl reads /etc/hosts by name, never through NSS; both loopback families name localhost.
 const HOSTS_TEXT = ["127.0.0.1\tlocalhost", "::1\tlocalhost ip6-localhost ip6-loopback", ""].join(
   LINE_FEED,
-);
+)
 
 // The kernel DNS forwarder (browser/net/dns-forwarder.ts) listens on 127.0.0.1:53. The options
 // are musl's defaults written out: one 2 s forwarder exchange leaves room for a TC-to-TCP retry.
 const RESOLV_CONF_TEXT = ["nameserver 127.0.0.1", "options timeout:5 attempts:2", ""].join(
   LINE_FEED,
-);
+)
 
 // Common service names and ports from the IANA Service Name and Transport Protocol Port Number
 // Registry (https://www.iana.org/assignments/service-names-port-numbers), with only the
@@ -81,29 +81,29 @@ const SERVICES: readonly (readonly [name: string, port: number, protocols: strin
   ["mysql", 3306, "tcp udp"],
   ["postgresql", 5432, "tcp udp"],
   ["http-alt", 8080, "tcp udp"],
-];
+]
 
-let servicesCache: string | undefined;
+let servicesCache: string | undefined
 
 function servicesText(): string {
-  if (servicesCache !== undefined) return servicesCache;
-  const lines: string[] = [];
+  if (servicesCache !== undefined) return servicesCache
+  const lines: string[] = []
   for (const [name, port, protocols] of SERVICES) {
-    for (const protocol of protocols.split(" ")) lines.push(`${name}\t${port}/${protocol}`);
+    for (const protocol of protocols.split(" ")) lines.push(`${name}\t${port}/${protocol}`)
   }
-  lines.push("");
-  servicesCache = lines.join(LINE_FEED);
-  return servicesCache;
+  lines.push("")
+  servicesCache = lines.join(LINE_FEED)
+  return servicesCache
 }
 
 interface SyntheticFileEntry {
   /** The file's number on the kernel authority lane's stage reply. */
-  readonly code: number;
+  readonly code: number
   /** Inode number; outside the range any physical backend assigns. */
-  readonly ino: number;
-  readonly condition: SyntheticCondition;
+  readonly ino: number
+  readonly condition: SyntheticCondition
   /** The file's text on a root whose machine ID is `machineId`; called only when served. */
-  text(machineId: string | undefined): string;
+  text(machineId: string | undefined): string
 }
 
 const SYNTHETIC_FILES: Readonly<Record<SyntheticFileName, SyntheticFileEntry>> = objectFreeze({
@@ -131,22 +131,22 @@ const SYNTHETIC_FILES: Readonly<Record<SyntheticFileName, SyntheticFileEntry>> =
     condition: SyntheticCondition.ALWAYS,
     text: servicesText,
   },
-});
+})
 
 const SYNTHETIC_FILE_NAMES: readonly SyntheticFileName[] = objectFreeze([
   SyntheticFile.MACHINE_ID,
   SyntheticFile.HOSTS,
   SyntheticFile.RESOLV_CONF,
   SyntheticFile.SERVICES,
-]);
+])
 
 function isServed(entry: SyntheticFileEntry, hasMachineId: boolean): boolean {
-  return entry.condition === SyntheticCondition.ALWAYS || hasMachineId;
+  return entry.condition === SyntheticCondition.ALWAYS || hasMachineId
 }
 
 /** Whether `value` names an entry of the table, served or not. */
 export function isSyntheticFileName(value: unknown): value is SyntheticFileName {
-  return typeof value === "string" && SYNTHETIC_FILE_NAMES.includes(value as SyntheticFileName);
+  return typeof value === "string" && SYNTHETIC_FILE_NAMES.includes(value as SyntheticFileName)
 }
 
 /** The table entry a directory entry `name` of `/etc` names on a root, if that root serves it. */
@@ -154,16 +154,16 @@ export function servedSyntheticFile(
   name: string,
   hasMachineId: boolean,
 ): SyntheticFileName | undefined {
-  if (!isSyntheticFileName(name)) return undefined;
-  return isServed(SYNTHETIC_FILES[name], hasMachineId) ? name : undefined;
+  if (!isSyntheticFileName(name)) return undefined
+  return isServed(SYNTHETIC_FILES[name], hasMachineId) ? name : undefined
 }
 
 /** Whether a path's text contains some entry's name; a cheap filter before a full lookup. */
 export function mentionsSyntheticFile(path: string): boolean {
   for (let index = 0; index < SYNTHETIC_FILE_NAMES.length; index++) {
-    if (path.includes(SYNTHETIC_FILE_NAMES[index]!)) return true;
+    if (path.includes(SYNTHETIC_FILE_NAMES[index]!)) return true
   }
-  return false;
+  return false
 }
 
 /** The text a root with machine ID `machineId` serves for `file`, or undefined if it serves none. */
@@ -171,8 +171,8 @@ export function syntheticFileText(
   file: SyntheticFileName,
   machineId: string | undefined,
 ): string | undefined {
-  const entry = SYNTHETIC_FILES[file];
-  return isServed(entry, machineId !== undefined) ? entry.text(machineId) : undefined;
+  const entry = SYNTHETIC_FILES[file]
+  return isServed(entry, machineId !== undefined) ? entry.text(machineId) : undefined
 }
 
 /**
@@ -181,16 +181,16 @@ export function syntheticFileText(
  * with this before a worker serves their bytes.
  */
 export function isSyntheticFileText(file: SyntheticFileName, text: string): boolean {
-  const id = text.slice(0, MACHINE_ID_LENGTH);
-  return syntheticFileText(file, isValidMachineId(id) ? id : undefined) === text;
+  const id = text.slice(0, MACHINE_ID_LENGTH)
+  return syntheticFileText(file, isValidMachineId(id) ? id : undefined) === text
 }
 
 export function syntheticFileInode(file: SyntheticFileName): number {
-  return SYNTHETIC_FILES[file].ino;
+  return SYNTHETIC_FILES[file].ino
 }
 
 export function syntheticFileCode(file: SyntheticFileName): number {
-  return SYNTHETIC_FILES[file].code;
+  return SYNTHETIC_FILES[file].code
 }
 
 /**
@@ -198,35 +198,35 @@ export function syntheticFileCode(file: SyntheticFileName): number {
  * is always 32 hexadecimal characters and a newline.
  */
 export function syntheticFileLength(file: SyntheticFileName): number {
-  if (file === SyntheticFile.MACHINE_ID) return MACHINE_ID_LENGTH + LINE_FEED.length;
-  return SYNTHETIC_FILES[file].text(undefined).length;
+  if (file === SyntheticFile.MACHINE_ID) return MACHINE_ID_LENGTH + LINE_FEED.length
+  return SYNTHETIC_FILES[file].text(undefined).length
 }
 
 export function syntheticFileFromCode(code: number): SyntheticFileName | undefined {
   for (let index = 0; index < SYNTHETIC_FILE_NAMES.length; index++) {
-    const file = SYNTHETIC_FILE_NAMES[index]!;
-    if (SYNTHETIC_FILES[file].code === code) return file;
+    const file = SYNTHETIC_FILE_NAMES[index]!
+    if (SYNTHETIC_FILES[file].code === code) return file
   }
-  return undefined;
+  return undefined
 }
 
 /** Validate a systemd machine-id(5) string: exactly 32 lowercase ASCII hex digits. */
 function isValidMachineId(value: string): boolean {
-  if (value.length !== MACHINE_ID_LENGTH) return false;
+  if (value.length !== MACHINE_ID_LENGTH) return false
   for (let i = 0; i < MACHINE_ID_LENGTH; i++) {
-    const code = reflectApply(stringCharCodeAt, value, [i]) as number;
-    const isDigit = code >= 48 && code <= 57;
-    const isLowerHex = code >= 97 && code <= 102;
-    if (!isDigit && !isLowerHex) return false;
+    const code = reflectApply(stringCharCodeAt, value, [i]) as number
+    const isDigit = code >= 48 && code <= 57
+    const isLowerHex = code >= 97 && code <= 102
+    if (!isDigit && !isLowerHex) return false
   }
-  return true;
+  return true
 }
 
 /** Assert a valid 32-char lowercase hex machine-id(5) string. */
 export function validateMachineId(value: unknown): string {
   if (typeof value !== "string" || !isValidMachineId(value))
-    throw new TypeError("machineId must be 32 lowercase hexadecimal characters");
-  return value;
+    throw new TypeError("machineId must be 32 lowercase hexadecimal characters")
+  return value
 }
 
 /**
@@ -238,7 +238,7 @@ export function rootMachineId(
   explicit: string | undefined,
   persistent: boolean,
 ): string | undefined {
-  if (explicit !== undefined) return validateMachineId(explicit);
-  if (persistent) return undefined;
-  return crypto.randomUUID().replaceAll("-", "");
+  if (explicit !== undefined) return validateMachineId(explicit)
+  if (persistent) return undefined
+  return crypto.randomUUID().replaceAll("-", "")
 }

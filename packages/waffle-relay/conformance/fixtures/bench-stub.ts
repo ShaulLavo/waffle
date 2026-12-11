@@ -9,11 +9,11 @@
 // moved 64 MiB), `no-workload` (no window or size stated) or `rejected`. BENCH_STUB_SERVER and BENCH_STUB_WINDOW make it report another server or window than
 // it was asked for. BENCH_STUB_LOG names a file that each run appends the server artifact settings
 // it received to, one JSON line per run.
-import { appendFileSync } from "node:fs";
-import { nativeRole } from "../support/role.ts";
+import { appendFileSync } from "node:fs"
+import { nativeRole } from "../support/role.ts"
 
-const scenarios = ["up1", "latency"];
-const endpoint = (role: string, mainCores = 0.4, seconds = 1) => ({ role, seconds, mainCores });
+const scenarios = ["up1", "latency"]
+const endpoint = (role: string, mainCores = 0.4, seconds = 1) => ({ role, seconds, mainCores })
 const good = {
   scenarios,
   rows: [
@@ -32,8 +32,8 @@ const good = {
       headroom: { limit: 0.8, busiest: 0.2, unjudged: [] },
     },
   ],
-};
-const up1 = good.rows[0]!;
+}
+const up1 = good.rows[0]!
 const variants: Record<string, unknown> = {
   good,
   empty: { scenarios, rows: [] },
@@ -85,13 +85,13 @@ const variants: Record<string, unknown> = {
   "short-transfer": { scenarios, rows: [{ ...up1, bytes: 64 * 2 ** 20 }, good.rows[1]] },
   "no-workload": { scenarios, rows: good.rows, window: undefined, gib: undefined },
   rejected: { scenarios, rows: [], rejected: "stub rejection" },
-};
+}
 const identity = {
   ...nativeRole,
   server: process.env.BENCH_STUB_SERVER ?? nativeRole.server,
   window: Number(process.env.BENCH_STUB_WINDOW ?? 262144),
   gib: 1,
-};
+}
 if (process.env.BENCH_STUB_LOG)
   appendFileSync(
     process.env.BENCH_STUB_LOG,
@@ -99,7 +99,7 @@ if (process.env.BENCH_STUB_LOG)
       bin: process.env.WAFFLE_RELAY_SERVER_BIN ?? null,
       image: process.env.WAFFLE_RELAY_SERVER_IMAGE ?? null,
     }) + "\n",
-  );
-const report = { ...identity, ...(variants[process.env.BENCH_STUB ?? "good"] as object) };
-process.stdout.write(JSON.stringify(report) + "\n");
-process.exit(process.env.BENCH_STUB === "rejected" ? 1 : 0);
+  )
+const report = { ...identity, ...(variants[process.env.BENCH_STUB ?? "good"] as object) }
+process.stdout.write(JSON.stringify(report) + "\n")
+process.exit(process.env.BENCH_STUB === "rejected" ? 1 : 0)

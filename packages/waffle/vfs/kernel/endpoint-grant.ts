@@ -20,10 +20,10 @@ import {
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_SOCK_ACCEPT,
   RIGHTS_ALL,
-} from "../../core/rights.js";
-import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js";
-import type { SlotGrant } from "./grant.js";
-import { OfdResourceKind } from "./ofd-resource-kind.js";
+} from "../../core/rights.js"
+import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js"
+import type { SlotGrant } from "./grant.js"
+import { OfdResourceKind } from "./ofd-resource-kind.js"
 
 // The kernel bounds every endpoint slot's grant by what its kind can serve, whatever the lane
 // asked for: guest code shares the adapter's realm, so a requested grant is never proof.
@@ -44,7 +44,7 @@ const PATH_RIGHTS =
   RIGHT_PATH_FILESTAT_SET_MODE |
   RIGHT_PATH_SYMLINK |
   RIGHT_PATH_REMOVE_DIRECTORY |
-  RIGHT_PATH_UNLINK_FILE;
+  RIGHT_PATH_UNLINK_FILE
 
 /**
  * Every stream endpoint (pipe end, terminal, host stream) follows one policy: its ceiling removes
@@ -55,26 +55,26 @@ const PATH_RIGHTS =
  * `pipe()` itself still asks only for its read or write, `fd_filestat_get`, `poll_fd_readwrite`
  * and `fd_fdstat_set_flags`.
  */
-const STREAM_CEILING = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL | PATH_RIGHTS);
-const PIPE_READ_CEILING = STREAM_CEILING & ~RIGHT_FD_WRITE;
-const PIPE_WRITE_CEILING = STREAM_CEILING & ~RIGHT_FD_READ;
+const STREAM_CEILING = RIGHTS_ALL & ~(RIGHT_FD_SEEK | RIGHT_FD_TELL | PATH_RIGHTS)
+const PIPE_READ_CEILING = STREAM_CEILING & ~RIGHT_FD_WRITE
+const PIPE_WRITE_CEILING = STREAM_CEILING & ~RIGHT_FD_READ
 /** Host streams include the sockets the host relays (preview1 listeners and what they accept). */
-const HOST_STREAM_CEILING = STREAM_CEILING | RIGHT_SOCK_ACCEPT;
+const HOST_STREAM_CEILING = STREAM_CEILING | RIGHT_SOCK_ACCEPT
 /** Devices may serve a seekable virtual file. */
-const DEVICE_CEILING = RIGHTS_ALL & ~PATH_RIGHTS;
+const DEVICE_CEILING = RIGHTS_ALL & ~PATH_RIGHTS
 
 /** What an endpoint slot's grant is bounded by. */
 export type EndpointCeilingTarget =
   | { readonly kind: typeof OfdResourceKind.PIPE_END; readonly direction: PipeDirection }
   | { readonly kind: typeof OfdResourceKind.TTY }
-  | { readonly kind: typeof OfdResourceKind.DEVICE; readonly deviceKind: number };
+  | { readonly kind: typeof OfdResourceKind.DEVICE; readonly deviceKind: number }
 
 function endpointCeiling(target: EndpointCeilingTarget): bigint {
   if (target.kind === OfdResourceKind.PIPE_END) {
-    return target.direction === PipeDirection.READ ? PIPE_READ_CEILING : PIPE_WRITE_CEILING;
+    return target.direction === PipeDirection.READ ? PIPE_READ_CEILING : PIPE_WRITE_CEILING
   }
-  if (target.kind === OfdResourceKind.TTY) return STREAM_CEILING;
-  return target.deviceKind === DeviceEndpoint.HOST_STREAM ? HOST_STREAM_CEILING : DEVICE_CEILING;
+  if (target.kind === OfdResourceKind.TTY) return STREAM_CEILING
+  return target.deviceKind === DeviceEndpoint.HOST_STREAM ? HOST_STREAM_CEILING : DEVICE_CEILING
 }
 
 /**
@@ -82,5 +82,5 @@ function endpointCeiling(target: EndpointCeilingTarget): bigint {
  * passes on no rights.
  */
 export function boundEndpointGrant(requested: SlotGrant, target: EndpointCeilingTarget): SlotGrant {
-  return { base: requested.base & endpointCeiling(target), inheriting: 0n };
+  return { base: requested.base & endpointCeiling(target), inheriting: 0n }
 }

@@ -1,25 +1,25 @@
-import { atomicsWaitAsync } from "./intrinsics/host.js";
-import type { DescriptorTable, Resource } from "../core/descriptors.js";
-import { FilesystemSection } from "../core/filesystem-section.js";
-import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js";
-import { VfsGuestClient } from "../vfs/transport/guest-client.js";
-import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js";
-import { NodeKinds } from "../core/node-kinds.js";
+import { atomicsWaitAsync } from "./intrinsics/host.js"
+import type { DescriptorTable, Resource } from "../core/descriptors.js"
+import { FilesystemSection } from "../core/filesystem-section.js"
+import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js"
+import { VfsGuestClient } from "../vfs/transport/guest-client.js"
+import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js"
+import { NodeKinds } from "../core/node-kinds.js"
 
-const READ = 1n << 1n;
-const WRITE = 1n << 6n;
-const CHUNK = 64 * 1024;
+const READ = 1n << 1n
+const WRITE = 1n << 6n
+const CHUNK = 64 * 1024
 
 /** Owns every admitted operation, including writes the trusted callback did not await. */
 export class CommandStdio {
-  readonly stdin: CommandInput;
-  readonly stdout: CommandOutput;
-  readonly stderr: CommandOutput;
-  private readonly connection: VfsConnection | undefined;
-  private readonly guest: VfsGuestClient | undefined;
-  private section: FilesystemSection | undefined;
-  private readonly pending = new Set<Promise<unknown>>();
-  private readonly queues = new WeakMap<object, Promise<unknown>>();
+  readonly stdin: CommandInput
+  readonly stdout: CommandOutput
+  readonly stderr: CommandOutput
+  private readonly connection: VfsConnection | undefined
+  private readonly guest: VfsGuestClient | undefined
+  private section: FilesystemSection | undefined
+  private readonly pending = new Set<Promise<unknown>>()
+  private readonly queues = new WeakMap<object, Promise<unknown>>()
 
   constructor(
     private readonly descriptors: DescriptorTable,
@@ -27,7 +27,7 @@ export class CommandStdio {
     connection: VfsConnection | undefined,
     private readonly isCanceled?: () => boolean,
   ) {
-    this.connection = connection;
+    this.connection = connection
     this.guest = connection
       ? new VfsGuestClient({
           laneId: connection.laneId,
@@ -37,89 +37,89 @@ export class CommandStdio {
           caller: connection.caller,
           attachGeneration: connection.attachGeneration,
         })
-      : undefined;
-    this.stdin = Object.freeze({ read: () => this.admit(0, () => this.read()) });
-    this.stdout = this.output(1);
-    this.stderr = this.output(2);
+      : undefined
+    this.stdin = Object.freeze({ read: () => this.admit(0, () => this.read()) })
+    this.stdout = this.output(1)
+    this.stderr = this.output(2)
   }
 
   private output(fd: number): CommandOutput {
-    return Object.freeze({ write: (bytes: Uint8Array) => this.admitWrite(fd, bytes) });
+    return Object.freeze({ write: (bytes: Uint8Array) => this.admitWrite(fd, bytes) })
   }
 
   private admitWrite(fd: number, bytes: Uint8Array): Promise<void> {
     try {
-      this.check();
-      if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected bytes");
-      const owned = new Uint8Array(bytes);
-      return this.admit(fd, () => this.write(fd, owned));
+      this.check()
+      if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected bytes")
+      const owned = new Uint8Array(bytes)
+      return this.admit(fd, () => this.write(fd, owned))
     } catch (error) {
-      return rejected<void>(error);
+      return rejected<void>(error)
     }
   }
 
   private admit<T>(fd: number, operation: () => Promise<T>): Promise<T> {
     try {
-      this.check();
-      const descriptor = this.descriptors.get(fd);
-      if (!descriptor) throw new CommandStdioError("EBADF");
-      const previous = this.queues.get(descriptor.description) ?? Promise.resolve();
-      const pending = previous.then(operation, operation);
-      this.queues.set(descriptor.description, pending);
-      this.pending.add(pending);
+      this.check()
+      const descriptor = this.descriptors.get(fd)
+      if (!descriptor) throw new CommandStdioError("EBADF")
+      const previous = this.queues.get(descriptor.description) ?? Promise.resolve()
+      const pending = previous.then(operation, operation)
+      this.queues.set(descriptor.description, pending)
+      this.pending.add(pending)
       void pending.then(
         () => this.pending.delete(pending),
         () => this.pending.delete(pending),
-      );
-      return pending;
+      )
+      return pending
     } catch (error) {
-      return rejected<T>(error);
+      return rejected<T>(error)
     }
   }
 
   private check(): void {
-    if (this.abort.aborted || this.isCanceled?.()) throw new CommandStdioError("CANCELED");
+    if (this.abort.aborted || this.isCanceled?.()) throw new CommandStdioError("CANCELED")
   }
 
   private resource(fd: number, right: bigint): Exclude<Resource, { kind: "directory" }> {
-    this.check();
-    const descriptor = this.descriptors.get(fd);
-    if (!descriptor || !(descriptor.rightsBase & right)) throw new CommandStdioError("EBADF");
-    if (descriptor.resource.kind === NodeKinds.DIRECTORY) throw new CommandStdioError("EBADF");
-    return descriptor.resource;
+    this.check()
+    const descriptor = this.descriptors.get(fd)
+    if (!descriptor || !(descriptor.rightsBase & right)) throw new CommandStdioError("EBADF")
+    if (descriptor.resource.kind === NodeKinds.DIRECTORY) throw new CommandStdioError("EBADF")
+    return descriptor.resource
   }
 
   private async read(): Promise<Uint8Array | null> {
-    const bytes = new Uint8Array(CHUNK);
-    const count = await this.transfer(0, bytes, false);
-    return count ? bytes.subarray(0, count) : null;
+    const bytes = new Uint8Array(CHUNK)
+    const count = await this.transfer(0, bytes, false)
+    return count ? bytes.subarray(0, count) : null
   }
 
   private async write(fd: number, bytes: Uint8Array): Promise<void> {
-    let offset = 0;
+    let offset = 0
     while (offset < bytes.length) {
-      const count = await this.transfer(fd, bytes.subarray(offset, offset + CHUNK), true);
-      if (!count) throw new CommandStdioError("EIO", "Output accepted no bytes");
-      offset += count;
+      const count = await this.transfer(fd, bytes.subarray(offset, offset + CHUNK), true)
+      if (!count) throw new CommandStdioError("EIO", "Output accepted no bytes")
+      offset += count
     }
-    this.resource(fd, WRITE);
+    this.resource(fd, WRITE)
   }
 
   private async transfer(fd: number, bytes: Uint8Array, writing: boolean): Promise<number> {
     for (;;) {
-      const resource = this.resource(fd, writing ? WRITE : READ);
+      const resource = this.resource(fd, writing ? WRITE : READ)
       if (resource.kind === NodeKinds.FILE) {
-        return await this.transferAsyncFile(resource, bytes, writing);
+        return await this.transferAsyncFile(resource, bytes, writing)
       }
-      const words = resource.notification ? [resource.notification] : [];
-      const observed = words.map((word) => Atomics.load(word, 0));
-      const count = writing ? resource.tryWrite?.([bytes]) : resource.tryRead?.([bytes]);
-      this.check();
-      if (count === undefined) throw new CommandStdioError("EIO", "Nonblocking I/O is unavailable");
-      if (count >= 0) return count;
-      if (count !== -6) throw stdioError(count);
-      if (!words.length) throw new CommandStdioError("EIO", "I/O has no readiness notification");
-      await this.wait(words, observed);
+      const words = resource.notification ? [resource.notification] : []
+      const observed = words.map((word) => Atomics.load(word, 0))
+      const count = writing ? resource.tryWrite?.([bytes]) : resource.tryRead?.([bytes])
+      this.check()
+      if (count === undefined) throw new CommandStdioError("EIO", "Nonblocking I/O is unavailable")
+      if (count >= 0) return count
+      if (count !== -6) throw stdioError(count)
+      if (!words.length) throw new CommandStdioError("EIO", "I/O has no readiness notification")
+      await this.wait(words, observed)
     }
   }
 
@@ -128,30 +128,30 @@ export class CommandStdio {
     bytes: Uint8Array,
     writing: boolean,
   ): Promise<number> {
-    const guest = this.guest;
-    const connection = this.connection;
+    const guest = this.guest
+    const connection = this.connection
     if (!guest || !connection) {
-      throw new CommandStdioError("EBADF", "File descriptor has no filesystem connection");
+      throw new CommandStdioError("EBADF", "File descriptor has no filesystem connection")
     }
-    this.check();
+    this.check()
     // Every step holds the filesystem section, reads too: quiescence must not release the
     // connection or the fd record under a pending read. Revocation wakes a parked one.
-    let section: FilesystemSection;
+    let section: FilesystemSection
     try {
-      section = this.section ??= new FilesystemSection(connection);
-      section.enter();
+      section = this.section ??= new FilesystemSection(connection)
+      section.enter()
     } catch (error) {
-      this.check();
-      throw stdioError(-fsErrno(error));
+      this.check()
+      throw stdioError(-fsErrno(error))
     }
     try {
-      return await this.runFileIoStep(guest, resource, bytes, writing);
+      return await this.runFileIoStep(guest, resource, bytes, writing)
     } catch (error) {
-      this.check();
-      if (error instanceof CommandStdioError) throw error;
-      throw stdioError(-fsErrno(error));
+      this.check()
+      if (error instanceof CommandStdioError) throw error
+      throw stdioError(-fsErrno(error))
     } finally {
-      section.exit();
+      section.exit()
     }
   }
 
@@ -164,51 +164,51 @@ export class CommandStdio {
     // The command's fd already sits in its own kernel table: SPAWN_FDS or exec staging cloned
     // it there, and the process teardown closes it with the record. Sequential writes honor live
     // kernel OFD `O_APPEND` atomically without relying on a stale guest-local copy.
-    const kfd = resource.handle;
-    const count = writing ? await guest.writev(kfd, [bytes]) : await guest.readv(kfd, [bytes]);
-    this.check();
-    return count;
+    const kfd = resource.handle
+    const count = writing ? await guest.writev(kfd, [bytes]) : await guest.readv(kfd, [bytes])
+    this.check()
+    return count
   }
 
   private async wait(words: Int32Array[], observed: number[]): Promise<void> {
-    this.check();
-    const cancelled = Promise.withResolvers<string>();
+    this.check()
+    const cancelled = Promise.withResolvers<string>()
     const cancel = () => {
-      cancelled.resolve("cancelled");
-      for (const word of words) Atomics.notify(word, 0);
-    };
-    this.abort.addEventListener("abort", cancel, { once: true });
+      cancelled.resolve("cancelled")
+      for (const word of words) Atomics.notify(word, 0)
+    }
+    this.abort.addEventListener("abort", cancel, { once: true })
     try {
-      const waits = words.map((word, index) => atomicsWaitAsync(word, 0, observed[index]!).value);
-      if (this.abort.aborted || this.isCanceled?.()) cancel();
-      await Promise.race(waits.concat([cancelled.promise]));
-      for (const word of words) Atomics.notify(word, 0);
-      this.check();
+      const waits = words.map((word, index) => atomicsWaitAsync(word, 0, observed[index]!).value)
+      if (this.abort.aborted || this.isCanceled?.()) cancel()
+      await Promise.race(waits.concat([cancelled.promise]))
+      for (const word of words) Atomics.notify(word, 0)
+      this.check()
     } finally {
-      this.abort.removeEventListener("abort", cancel);
+      this.abort.removeEventListener("abort", cancel)
     }
   }
 
   /** Wake any parked async VFS request when the Page observes VFS owner loss. */
   notifyOwnerLost(): void {
-    this.guest?.notifyOwnerLost();
+    this.guest?.notifyOwnerLost()
   }
 
   async settle(): Promise<void> {
-    while (this.pending.size) await Promise.allSettled(Array.from(this.pending));
-    this.guest?.close();
+    while (this.pending.size) await Promise.allSettled(Array.from(this.pending))
+    this.guest?.close()
   }
 }
 
 function stdioError(result: number): CommandStdioError {
-  if (result === -64) return new CommandStdioError("EPIPE");
-  if (result === -8 || result === -76) return new CommandStdioError("EBADF");
-  if (result === -11) return new CommandStdioError("CANCELED");
-  return new CommandStdioError("EIO", `I/O failed with errno ${-result}`);
+  if (result === -64) return new CommandStdioError("EPIPE")
+  if (result === -8 || result === -76) return new CommandStdioError("EBADF")
+  if (result === -11) return new CommandStdioError("CANCELED")
+  return new CommandStdioError("EIO", `I/O failed with errno ${-result}`)
 }
 
 function rejected<T>(error: unknown): Promise<T> {
-  const pending = Promise.reject<T>(error);
-  void pending.catch(() => {});
-  return pending;
+  const pending = Promise.reject<T>(error)
+  void pending.catch(() => {})
+  return pending
 }

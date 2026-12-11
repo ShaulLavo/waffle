@@ -1,12 +1,12 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import wabt from "wabt";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import wabt from "wabt"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("rejected construction cannot disable the active bounded platform or its admission", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   const source = `
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -22,15 +22,15 @@ test("rejected construction cannot disable the active bounded platform or its ad
     } finally {await runtime.dispose()}
     assert.throws(()=>createRuntime({sharedMemory:declareSharedMemoryPlatform({kind:"unbounded"}),hostIdentity:{uid:-1}}));
     assert.deepEqual(runtime.sharedMemory.snapshot().platform,platform);
-  `;
+  `
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
     timeout: CHILD_LIMIT_MS,
-  });
-  expect(result.error).toBeUndefined();
-  expect(result.stderr).toBe("");
-  expect(result.status).toBe(0);
-});
+  })
+  expect(result.error).toBeUndefined()
+  expect(result.stderr).toBe("")
+  expect(result.status).toBe(0)
+})
 
 /**
  * Script lines, with `runtime`, `service` and `commandOwners` in scope: every image's stop and
@@ -40,20 +40,20 @@ const settled = `
   const owner=Reflect.get(Reflect.get((await commandOwners.get(runtime)()).broker,"owners"),"host");
   while (Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
   await runtime.filesystem.drain();
-`;
+`
 
 function runScript(source: string) {
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
     timeout: 20_000,
-  });
-  expect(result.error).toBeUndefined();
-  expect(result.stderr).toBe("");
-  expect(result.status).toBe(0);
+  })
+  expect(result.error).toBeUndefined()
+  expect(result.stderr).toBe("")
+  expect(result.status).toBe(0)
 }
 
 test("a failed filesystem stop keeps the runtime's charges and the page guard", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -71,8 +71,8 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
     assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
     // The kernel Worker this page could not stop keeps the process alive.
     process.exit(0);
-  `);
-});
+  `)
+})
 
 for (const { stopFailures, fenceFails } of [
   { stopFailures: 1, fenceFails: false },
@@ -80,9 +80,9 @@ for (const { stopFailures, fenceFails } of [
   { stopFailures: 1, fenceFails: true },
   { stopFailures: 3, fenceFails: true },
 ]) {
-  const fence = fenceFails ? "a rejected controller fence" : "a working controller fence";
+  const fence = fenceFails ? "a rejected controller fence" : "a working controller fence"
   test(`runtime retries ${stopFailures} failed owner stops with ${fence}`, () => {
-    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
     runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -175,8 +175,8 @@ for (const { stopFailures, fenceFails } of [
       if(worker) Worker.prototype.terminate.call(worker);
     }
     process.exit(0);
-  `);
-  });
+  `)
+  })
 }
 
 for (const [kind, ending] of [
@@ -186,7 +186,7 @@ for (const [kind, ending] of [
   ["command", "disposal"],
 ] as const) {
   test(`the owner keeps its ${kind} root backing charged through failed ${ending}`, () => {
-    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
     runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -272,8 +272,8 @@ for (const [kind, ending] of [
       Worker.prototype.terminate.call(worker);
       await runtime.dispose().catch(()=>{});
     }
-    `);
-  }, 30_000);
+    `)
+  }, 30_000)
 }
 
 for (const [source, ending] of [
@@ -283,7 +283,7 @@ for (const [source, ending] of [
   ["page image", "disposal"],
 ] as const) {
   test(`an accepted ${source} spawn keeps its request area charged through failed ${ending}`, () => {
-    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
     runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -382,12 +382,12 @@ for (const [source, ending] of [
       Worker.prototype.terminate.call(worker);
       await runtime.dispose().catch(()=>{});
     }
-    `);
-  }, 30_000);
+    `)
+  }, 30_000)
 }
 
 test("a launched child's pipe ring and receipt-bound lifetime are charged on the page", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -422,27 +422,27 @@ test("a launched child's pipe ring and receipt-bound lifetime are charged on the
     } finally {
       await runtime.dispose();
     }
-  `);
-}, 30_000);
+  `)
+}, 30_000)
 
 async function compileInheritedBackingProgram(): Promise<string> {
-  const compiler = await wabt();
+  const compiler = await wabt()
   const module = compiler.parseWat(
     "inherited-backing.wat",
     '(module (memory (export "memory") 1 1) (func (export "_start")))',
-  );
+  )
   try {
-    return JSON.stringify(Array.from(module.toBinary({}).buffer));
+    return JSON.stringify(Array.from(module.toBinary({}).buffer))
   } finally {
-    module.destroy();
+    module.destroy()
   }
 }
 
 function inheritedBackingScript(program: string, body: string): string {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   const worker = JSON.stringify(
     new URL("./fixtures/inherited-backing-worker.ts", import.meta.url).href,
-  );
+  )
   return `
     import assert from "node:assert/strict";
     import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
@@ -503,11 +503,11 @@ function inheritedBackingScript(program: string, body: string): string {
       descriptors.dispose();
       await runtime.dispose();
     }
-  `;
+  `
 }
 
 test("a grandchild keeps the page charge after its parent is reaped", async () => {
-  const program = await compileInheritedBackingProgram();
+  const program = await compileInheritedBackingProgram()
   runScript(
     inheritedBackingScript(
       program,
@@ -535,11 +535,11 @@ test("a grandchild keeps the page charge after its parent is reaped", async () =
       assert.equal(Atomics.load(markers,3),42);
       `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 test("a grandchild retains inherited page charges after its root image and parent settle until it stops", async () => {
-  const program = await compileInheritedBackingProgram();
+  const program = await compileInheritedBackingProgram()
   runScript(
     inheritedBackingScript(
       program,
@@ -617,11 +617,11 @@ test("a grandchild retains inherited page charges after its root image and paren
       assert.equal(holders.has(child.id),false);
       `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     let terminated=0;
@@ -633,11 +633,11 @@ test("a startup observer that throws after the filesystem Worker exists stops th
     assert.equal(terminated,1);
     const runtime=createRuntime();
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("an exit-watch post that throws before the filesystem client exists stops the Worker and keeps that error", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     let terminated=0;
@@ -659,11 +659,11 @@ test("an exit-watch post that throws before the filesystem client exists stops t
     // The Worker stopped, so the page and its charges were released.
     const runtime=createRuntime();
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("an adopted root's control buffers stay charged while its embedder still holds them", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../index.ts")};
@@ -695,11 +695,11 @@ test("an adopted root's control buffers stay charged while its embedder still ho
     // No finalization ran: the embedder still reaches every one of them.
     assert.deepEqual(charged(),before);
     assert.ok(Object.values(held).every((buffer)=>buffer.byteLength>0));
-  `);
-});
+  `)
+})
 
 test("a startup whose Worker cannot be stopped keeps the runtime's charges and the page guard", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const Native=globalThis.Worker;
@@ -718,11 +718,11 @@ test("a startup whose Worker cannot be stopped keeps the runtime's charges and t
     assert.ok(lanes.every((holder)=>holder.state==="live"));
     // The kernel Worker this page could not stop keeps the process alive.
     process.exit(0);
-  `);
-});
+  `)
+})
 
 test("an owner whose exit is unproven keeps its authority lane charged past runtime disposal", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -761,12 +761,12 @@ test("an owner whose exit is unproven keeps its authority lane charged past runt
       Worker.prototype.terminate.call(worker);
     }
     process.exit(0);
-  `);
-});
+  `)
+})
 
 for (const failures of [1, Infinity])
   test(`an OPFS Worker whose ${failures === 1 ? "first stop" : "every stop"} throws is stopped before the runtime lets go`, () => {
-    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
     runScript(`
       import assert from "node:assert/strict";
       let attempts=0;
@@ -807,11 +807,11 @@ for (const failures of [1, Infinity])
       assert.ok(lanes.every((holder)=>holder.state==="live"));
       assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
       process.exit(0);
-    `);
-  });
+    `)
+  })
 
 test("repeated runtime.run commands return their filesystem lanes with finalization withheld", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -834,11 +834,11 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
     { ${settled} }
     assert.equal(lanes(),settledCount);
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("runtime.run returns its child's filesystem lane after the lagging kernel exit ack settles", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -900,11 +900,11 @@ test("runtime.run returns its child's filesystem lane after the lagging kernel e
     assert.equal(releasedBeforeAck,false);
     assert.equal(lanes(),before);
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("a filesystem lane collected before its kernel exit resolves still returns its charge", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -943,8 +943,8 @@ test("a filesystem lane collected before its kernel exit resolves still returns 
     assert.equal(lanes(),before);
     await fs.dispose();
     reservations.dispose();
-  `);
-});
+  `)
+})
 
 /**
  * Every way the process service, or a record that names a process directory, leaves the
@@ -1007,22 +1007,22 @@ const handOuts = {
     install: "",
     program: "",
   },
-} as const;
+} as const
 
 /** Script prelude: a page ledger without finalization, a runtime, and an installed cat. */
 /** How a command-root script builds its runtime; `prelude` runs before `createRuntime`. */
 interface HandOut {
-  readonly runtime: string;
-  readonly setup: string;
-  readonly install: string;
-  readonly program: string;
-  readonly prelude?: string;
+  readonly runtime: string
+  readonly setup: string
+  readonly install: string
+  readonly program: string
+  readonly prelude?: string
 }
 
 function commandRootScript(handOut: keyof typeof handOuts | HandOut, body: string): string {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  const config: HandOut = typeof handOut === "string" ? handOuts[handOut] : handOut;
-  const { runtime, setup, install, program } = config;
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
+  const config: HandOut = typeof handOut === "string" ? handOuts[handOut] : handOut
+  const { runtime, setup, install, program } = config
   return `
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1062,28 +1062,28 @@ function commandRootScript(handOut: keyof typeof handOuts | HandOut, body: strin
     };
     ${body}
     await runtime.dispose();
-  `;
+  `
 }
 
 /** The cases that never hand out the process service: their command roots' buffers return. */
-const handsNothingOut = new Set<keyof typeof handOuts>(["none", "filesystemWorker"]);
+const handsNothingOut = new Set<keyof typeof handOuts>(["none", "filesystemWorker"])
 
 /**
  * The process directories and pipe registries four runs leave charged. An embedder `workers.fs`
  * Worker receives each root's directory for `/proc`, so the directories stay with their receipts.
  */
 function retainedDirectoryCharges(handOut: keyof typeof handOuts): number {
-  if (handOut === "none") return 0;
-  if (handOut === "filesystemWorker") return 4;
-  return 8;
+  if (handOut === "none") return 0
+  if (handOut === "filesystemWorker") return 4
+  return 8
 }
 
 function commandRootCase(handOut: keyof typeof handOuts): string {
   if (handOut === "none")
-    return "return their roots' process directories with finalization withheld";
+    return "return their roots' process directories with finalization withheld"
   if (handOut === "filesystemWorker")
-    return "return their roots' pipe registries and keep the directories an embedder kernel maps";
-  return `keep their roots' process directories once ${handOut} handed out the process service`;
+    return "return their roots' pipe registries and keep the directories an embedder kernel maps"
+  return `keep their roots' process directories once ${handOut} handed out the process service`
 }
 
 for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
@@ -1111,8 +1111,8 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
         assert.equal(transfers.filter(charged).length,${handsNothingOut.has(handOut) ? 0 : 4});
       `,
       ),
-    );
-  }, 30_000);
+    )
+  }, 30_000)
 
 for (const midRun of [false, true])
   test(`live command roots ${midRun ? "keep their directories once the process service is handed out mid-run" : "return their directories when nothing hands out the process service"}`, () => {
@@ -1152,8 +1152,8 @@ for (const midRun of [false, true])
         assert.equal(directories(),before+${midRun ? 4 : 0});
       `,
       ),
-    );
-  }, 30_000);
+    )
+  }, 30_000)
 
 test("a command killed right after adoption keeps its root's buffers until the command settles", () => {
   runScript(
@@ -1186,11 +1186,11 @@ test("a command killed right after adoption keeps its root's buffers until the c
       assert.equal(directories(),before);
     `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 test("a processHost assigned after createRuntime never receives the runtime's roots", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {createRuntime}=await import(${url("../runtime.ts")});
@@ -1207,8 +1207,8 @@ test("a processHost assigned after createRuntime never receives the runtime's ro
     assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
     assert.equal(injected,0);
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 for (const latched of [false, true])
   test(`a retired root's buffers ${latched ? "stay charged when the service is handed out before the owner's receipt" : "return when the owner's receipt arrives late"}`, () => {
@@ -1233,8 +1233,8 @@ for (const latched of [false, true])
         assert.equal(directories(),before+${latched ? 2 : 0});
       `,
       ),
-    );
-  }, 30_000);
+    )
+  }, 30_000)
 
 for (const retry of [false, true])
   test(`a private command root refunds all its buffers when the owner ${retry ? "stops on retry" : "stops before acknowledging retirement"}`, () => {
@@ -1289,8 +1289,8 @@ for (const retry of [false, true])
         assert.equal(reported.length,${retry ? 1 : 0});
       `,
       ),
-    );
-  }, 30_000);
+    )
+  }, 30_000)
 
 test("a command root's directory stays charged until the kernel drops its /proc mapping", () => {
   runScript(
@@ -1323,11 +1323,11 @@ test("a command root's directory stays charged until the kernel drops its /proc 
       assert.equal(charged(directory),false);
     `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 test("a /proc drop the kernel rejects keeps the directory charged until the kernel's stop is proven", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   // The runtime's own kernel, run in this realm, answers each /proc drop as a lost kernel would.
   const lostDrops: HandOut = {
     prelude: `
@@ -1347,7 +1347,7 @@ test("a /proc drop the kernel rejects keeps the directory charged until the kern
     setup: "",
     install: "",
     program: "",
-  };
+  }
   runScript(
     commandRootScript(
       lostDrops,
@@ -1369,8 +1369,8 @@ test("a /proc drop the kernel rejects keeps the directory charged until the kern
       assert.equal(charged(directory),false);
     `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 /**
  * Every hand-out of a process's lanes, through the process service or the exported broker an
@@ -1385,11 +1385,11 @@ const laneHandOuts = [
   ["broker", "networkPathScope"],
   ["broker", "launchWorker"],
   ["preview1Worker", "launch"],
-] as const;
+] as const
 
 for (const [via, handle] of laneHandOuts)
   test(`a lane handed out through the ${via}'s ${handle} keeps its charge after the run`, () => {
-    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
     runScript(`
       import assert from "node:assert/strict";
       const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1449,12 +1449,12 @@ for (const [via, handle] of laneHandOuts)
       const values=Reflect.get(ledger,"values");
       for (const sab of kept) assert.equal(values.get(sab)?.state,"live");
       await runtime.dispose();
-    `);
-  });
+    `)
+  })
 
 /** An injected processHost whose filesystem adapter neither refunds through nor exposes lanes. */
 function hookLessHost(adapter: string, body: string): string {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   return `
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1479,11 +1479,11 @@ function hookLessHost(adapter: string, body: string): string {
     await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
     await runtime.filesystem.writeFile("/hello","hello");
     ${body}
-  `;
+  `
 }
 
 test("an injected filesystem Worker keeps exactly the lanes it receives through disposal", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1522,8 +1522,8 @@ test("an injected filesystem Worker keeps exactly the lanes it receives through 
     const keptIds=new Set(Array.from(kept,(sab)=>values.get(sab)?.id));
     const lanes=Array.from(holders.values()).filter((holder)=>holder.label==="filesystem-root");
     assert.deepEqual(lanes.filter((holder)=>!keptIds.has(holder.id)).map((holder)=>holder.id),[]);
-  `);
-}, 30_000);
+  `)
+}, 30_000)
 
 test("a lane an injected processHost handed out keeps its charge through disposal", () => {
   runScript(
@@ -1546,8 +1546,8 @@ test("a lane an injected processHost handed out keeps its charge through disposa
       for (const sab of kept) assert.ok(holders.has(values.get(sab)?.id));
     `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 test("a filesystem adapter that refunds inside its attach rollback cannot refund a handed-out lane", () => {
   runScript(
@@ -1591,11 +1591,11 @@ test("a filesystem adapter that refunds inside its attach rollback cannot refund
       await runtime.dispose();
     `,
     ),
-  );
-}, 30_000);
+  )
+}, 30_000)
 
 test("a refused spawn's lane returns once its transport drops when nothing handed it out", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1628,11 +1628,11 @@ test("a refused spawn's lane returns once its transport drops when nothing hande
     assert.ok(lanes()<=counts[0],JSON.stringify(counts.concat(lanes())));
     assert.equal(Reflect.get(broker,"options").processesPrivate?.(),true);
     await runtime.dispose();
-  `);
-}, 30_000);
+  `)
+}, 30_000)
 
 test("an embedder launch that throws keeps the lane it was handed", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1667,11 +1667,11 @@ test("an embedder launch that throws keeps the lane it was handed", () => {
     assert.ok(errors.some((error)=>String(error).includes("no Worker")));
     assert.equal(Reflect.get(ledger,"values").get(lane)?.state,"live");
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("a supervisor record's observation carries no filesystem lane", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {createRuntime}=await import(${url("../runtime.ts")});
@@ -1695,11 +1695,11 @@ test("a supervisor record's observation carries no filesystem lane", () => {
       assert.deepEqual(Object.keys(observation).filter((key)=>!["kind","pid","lifetime","directory","slot","domain","source","bootstrapClaim"].includes(key)),[]);
     }
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("a command root whose adoption fails after admission keeps its lane while its transport is served", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1729,11 +1729,11 @@ test("a command root whose adoption fails after admission keeps its lane while i
     assert.equal(values.get(lane)?.state,"live");
     await runtime.dispose();
     assert.notEqual(values.get(lane)?.state,"live");
-  `);
-});
+  `)
+})
 
 test("a command root whose admission fails returns its private lane", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1750,11 +1750,11 @@ test("a command root whose admission fails returns its private lane", () => {
     while (lanes()!==before&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,10));
     assert.equal(lanes(),before);
     await runtime.dispose();
-  `);
-});
+  `)
+})
 
 test("a command whose request area is denied fails its run and installs nothing", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1810,12 +1810,12 @@ test("a command whose request area is denied fails its run and installs nothing"
     // The positive control: the next run is admitted and runs.
     assert.deepEqual((await run()).exit,{kind:"exited",code:0,status:0});
     await runtime.dispose();
-  `);
-}, 30_000);
+  `)
+}, 30_000)
 
 for (const pastDisposal of [false, true])
   test(`a non-group guest whose terminate returns without exit proof keeps its charges ${pastDisposal ? "past runtime disposal" : "until exit is proven"}`, () => {
-    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
     runScript(`
       import assert from "node:assert/strict";
       const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1905,11 +1905,11 @@ for (const pastDisposal of [false, true])
         await runtime.dispose().catch(()=>{});
       }
       process.exit(0);
-    `);
-  }, 30_000);
+    `)
+  }, 30_000)
 
 test("runtime.dispose settles without hanging while exec waits on an unproven worker exit", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   runScript(`
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -2035,5 +2035,5 @@ test("runtime.dispose settles without hanging while exec waits on an unproven wo
       await runtime.dispose().catch(()=>{});
     }
     process.exit(0);
-  `);
-}, 30_000);
+  `)
+}, 30_000)

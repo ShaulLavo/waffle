@@ -1,81 +1,81 @@
-import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer, type Server, type Socket } from "node:net";
+import assert from "node:assert/strict"
+import { once } from "node:events"
+import { createServer, type Server, type Socket } from "node:net"
 import {
   launchWith,
   type Launcher,
   type RunningServer,
-} from "../../waffle-relay/conformance/launcher.ts";
-import { binaryLauncher } from "../../waffle-relay/conformance/launchers/native.ts";
-import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
-import { mintRelayToken } from "../../waffle-relay/src/token.js";
-import type { LogEvent } from "../../waffle-relay/conformance/contract.ts";
-import type { RelayBrowserConfig, RelayModeResult } from "./network-relay-contract.js";
-import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
+} from "../../waffle-relay/conformance/launcher.ts"
+import { binaryLauncher } from "../../waffle-relay/conformance/launchers/native.ts"
+import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts"
+import { mintRelayToken } from "../../waffle-relay/src/token.js"
+import type { LogEvent } from "../../waffle-relay/conformance/contract.ts"
+import type { RelayBrowserConfig, RelayModeResult } from "./network-relay-contract.js"
+import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts"
 
 // The refused target must stay refused. A port that was bound and released can be taken by any
 // other listener; this one is never handed out, and loading fails if something listens on it.
-const REFUSED_PORT = await refusedPort();
+const REFUSED_PORT = await refusedPort()
 
 export interface RelayBrowserFixtureOptions {
   /** Starts the relay server; the default runs the built release binary. */
-  readonly launcher?: () => Launcher;
+  readonly launcher?: () => Launcher
 }
 
 export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = {}) {
-  const sockets = new Set<Socket>();
-  const servers = new Set<Server>();
-  const received = { echo: 0, ssl: 0 };
+  const sockets = new Set<Socket>()
+  const servers = new Set<Server>()
+  const received = { echo: 0, ssl: 0 }
   /** Target connections that received payload bytes: every one must log its open and close. */
-  const exchanges = { echo: 0, ssl: 0 };
-  let relay: RunningServer | undefined;
-  let starting: Promise<RelayBrowserConfig> | undefined;
-  let config: RelayBrowserConfig | undefined;
-  let closing: Promise<void> | undefined;
+  const exchanges = { echo: 0, ssl: 0 }
+  let relay: RunningServer | undefined
+  let starting: Promise<RelayBrowserConfig> | undefined
+  let config: RelayBrowserConfig | undefined
+  let closing: Promise<void> | undefined
   const own = (socket: Socket) => {
-    sockets.add(socket);
-    socket.on("error", () => {});
-    socket.once("close", () => sockets.delete(socket));
-  };
+    sockets.add(socket)
+    socket.on("error", () => {})
+    socket.once("close", () => sockets.delete(socket))
+  }
   const echo = createServer({ allowHalfOpen: true }, (socket) => {
-    own(socket);
-    let sawData = false;
+    own(socket)
+    let sawData = false
     echoBytes(socket, (count) => {
       if (!sawData && count > 0) {
-        sawData = true;
-        exchanges.echo += 1;
+        sawData = true
+        exchanges.echo += 1
       }
-      received.echo += count;
-    });
-  });
+      received.echo += count
+    })
+  })
   const ssl = createServer({ allowHalfOpen: true }, (socket) => {
-    own(socket);
-    let sawData = false;
-    let request = Buffer.alloc(0);
+    own(socket)
+    let sawData = false
+    let request = Buffer.alloc(0)
     socket.on("data", (chunk: Buffer) => {
       if (!sawData && chunk.length > 0) {
-        sawData = true;
-        exchanges.ssl += 1;
+        sawData = true
+        exchanges.ssl += 1
       }
-      received.ssl += chunk.length;
-      request = Buffer.concat([request, chunk]);
-      if (request.length < 8) return;
-      if (!request.equals(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]))) socket.resetAndDestroy();
-      else socket.end("N");
-    });
-    socket.on("end", () => socket.end());
-  });
-  servers.add(echo);
-  servers.add(ssl);
-  const close = () => (closing ??= teardown());
+      received.ssl += chunk.length
+      request = Buffer.concat([request, chunk])
+      if (request.length < 8) return
+      if (!request.equals(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]))) socket.resetAndDestroy()
+      else socket.end("N")
+    })
+    socket.on("end", () => socket.end())
+  })
+  servers.add(echo)
+  servers.add(ssl)
+  const close = () => (closing ??= teardown())
   async function teardown(): Promise<void> {
-    await starting?.catch(() => {});
-    const results = await Promise.allSettled([relay?.stop()]);
-    await Promise.all(Array.from(sockets, destroy));
-    await Promise.all(Array.from(servers, stopServer));
-    assert.equal(sockets.size, 0, "target sockets remain after fixture disposal");
-    assert.ok(Array.from(servers).every((server) => !server.listening));
-    for (const result of results) if (result.status === "rejected") throw result.reason;
+    await starting?.catch(() => {})
+    const results = await Promise.allSettled([relay?.stop()])
+    await Promise.all(Array.from(sockets, destroy))
+    await Promise.all(Array.from(servers, stopServer))
+    assert.equal(sockets.size, 0, "target sockets remain after fixture disposal")
+    assert.ok(Array.from(servers).every((server) => !server.listening))
+    for (const result of results) if (result.status === "rejected") throw result.reason
     console.log(
       JSON.stringify({
         cleanup: "network-relay",
@@ -84,25 +84,25 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
         listeners: 0,
         received,
       }),
-    );
+    )
   }
   async function start(
     origin: string,
     webtransport: boolean,
     signal?: AbortSignal,
   ): Promise<RelayBrowserConfig> {
-    signal?.throwIfAborted();
-    const launcher = options.launcher?.() ?? binaryLauncher(relayServerBinary());
-    const echoPort = await listen(echo);
-    signal?.throwIfAborted();
-    const sslPort = await listen(ssl);
-    signal?.throwIfAborted();
+    signal?.throwIfAborted()
+    const launcher = options.launcher?.() ?? binaryLauncher(relayServerBinary())
+    const echoPort = await listen(echo)
+    signal?.throwIfAborted()
+    const sslPort = await listen(ssl)
+    signal?.throwIfAborted()
     const targets = {
       echo: { host: "echo.waffle.test", port: 9000 },
       ssl: { host: "ssl.waffle.test", port: 5432 },
       refused: { host: "refused.waffle.test", port: 9001 },
       denied: { host: "denied.waffle.test", port: 9002 },
-    };
+    }
     relay = await launchWith(
       {
         origins: [origin],
@@ -114,22 +114,22 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
         ],
       },
       launcher,
-    );
-    signal?.throwIfAborted();
+    )
+    signal?.throwIfAborted()
     const token = await mintRelayToken(relay.secret, {
       exp: Math.floor(Date.now() / 1000) + 600,
       sub: "n5-browser",
       dst: [targets.echo, targets.ssl, targets.refused],
-    });
-    signal?.throwIfAborted();
-    config = { endpoint: relay.endpoint, token, targets, webtransport };
-    return config;
+    })
+    signal?.throwIfAborted()
+    config = { endpoint: relay.endpoint, token, targets, webtransport }
+    return config
   }
   return {
     close,
     start(origin: string, webtransport: boolean, signal?: AbortSignal) {
-      if (closing || starting) throw new Error("Relay fixture already started or closed");
-      return (starting = start(origin, webtransport, signal));
+      if (closing || starting) throw new Error("Relay fixture already started or closed")
+      return (starting = start(origin, webtransport, signal))
     },
     async idle(signal?: AbortSignal): Promise<Response> {
       // The relay writes its log lines from a separate queue, so idle diagnostics do not mean its
@@ -142,49 +142,49 @@ export function createRelayBrowserFixture(options: RelayBrowserFixtureOptions = 
           logged(relay?.logs ?? [], exchanges, received),
         "relay and target disposal",
         signal,
-      );
-      return Response.json({ sockets: 0, active: 0 });
+      )
+      return Response.json({ sockets: 0, active: 0 })
     },
     /** The relay's log events so far. */
     logs(): readonly LogEvent[] {
-      return relay?.logs ?? [];
+      return relay?.logs ?? []
     },
     verify(carriers: readonly RelayModeResult["carrier"][]): void {
-      assert.ok(config && relay);
-      const { logs } = relay;
-      const { targets } = config;
-      const opens = logs.filter((entry) => entry.event === "open");
+      assert.ok(config && relay)
+      const { logs } = relay
+      const { targets } = config
+      const opens = logs.filter((entry) => entry.event === "open")
       for (const carrier of carriers) {
-        const selected = opens.filter((entry) => entry.carrier === carrier);
+        const selected = opens.filter((entry) => entry.carrier === carrier)
         assert.ok(
           selected.some((entry) => entry.destination?.host === targets.echo.host),
           `No actual ${carrier} echo admission`,
-        );
+        )
         assert.ok(
           selected.some((entry) => entry.destination?.host === targets.ssl.host),
           `No actual ${carrier} SSLRequest admission`,
-        );
+        )
       }
       assert.ok(
         logs.some(
           (entry) => entry.event === "close" && entry.sentBytes > 0 && entry.receivedBytes > 0,
         ),
         "No bidirectional payload accounting",
-      );
+      )
       assert.ok(
         !opens.some((entry) => entry.destination?.host === targets.denied.host),
         "Denied destination was admitted",
-      );
-      assert.ok(received.echo > 0 && received.ssl >= 8, "Real TCP targets saw no payload");
+      )
+      assert.ok(received.echo > 0 && received.ssl >= 8, "Real TCP targets saw no payload")
       console.log(
         JSON.stringify({
           relay: "actual-carriers",
           opens: opens.map(({ carrier, destination }) => ({ carrier, destination })),
           received,
         }),
-      );
+      )
     },
-  };
+  }
 }
 
 /**
@@ -197,12 +197,10 @@ function logged(
   exchanges: { echo: number; ssl: number },
   received: { echo: number; ssl: number },
 ): boolean {
-  const opens = new Set(
-    logs.flatMap((entry) => (entry.event === "open" ? [String(entry.id)] : [])),
-  );
-  const closes = logs.flatMap((entry) => (entry.event === "close" ? [entry] : []));
-  const closed = new Set(closes.map((entry) => String(entry.id)));
-  for (const id of opens) if (!closed.has(id)) return false;
+  const opens = new Set(logs.flatMap((entry) => (entry.event === "open" ? [String(entry.id)] : [])))
+  const closes = logs.flatMap((entry) => (entry.event === "close" ? [entry] : []))
+  const closed = new Set(closes.map((entry) => String(entry.id)))
+  for (const id of opens) if (!closed.has(id)) return false
   for (const [host, key] of [
     ["echo.waffle.test", "echo"],
     ["ssl.waffle.test", "ssl"],
@@ -210,64 +208,64 @@ function logged(
     const matched = closes.filter(
       (entry) =>
         entry.destination?.host === host && entry.receivedBytes > 0 && opens.has(String(entry.id)),
-    );
-    const bytes = matched.reduce((sum, entry) => sum + entry.receivedBytes, 0);
-    if (matched.length < exchanges[key] || bytes < received[key]) return false;
+    )
+    const bytes = matched.reduce((sum, entry) => sum + entry.receivedBytes, 0)
+    if (matched.length < exchanges[key] || bytes < received[key]) return false
   }
-  return true;
+  return true
 }
 
 async function listen(server: Server): Promise<number> {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return address.port;
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const address = server.address()
+  assert.ok(address && typeof address !== "string")
+  return address.port
 }
 async function stopServer(server: Server): Promise<void> {
-  if (!server.listening) return;
+  if (!server.listening) return
   await new Promise<void>((resolve, reject) =>
     server.close((error) => (error ? reject(error) : resolve())),
-  );
+  )
 }
 async function destroy(socket: Socket): Promise<void> {
-  const closed = once(socket, "close").catch(() => {});
-  socket.destroy();
-  await closed;
+  const closed = once(socket, "close").catch(() => {})
+  socket.destroy()
+  await closed
 }
 async function waitFor(
   ready: () => Promise<boolean>,
   label: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  signal?.throwIfAborted();
-  const deadline = Date.now() + 15000;
+  signal?.throwIfAborted()
+  const deadline = Date.now() + 15000
   while (!(await ready())) {
-    signal?.throwIfAborted();
-    if (Date.now() >= deadline) throw new Error(`${label} timed out`);
-    await Bun.sleep(10);
+    signal?.throwIfAborted()
+    if (Date.now() >= deadline) throw new Error(`${label} timed out`)
+    await Bun.sleep(10)
   }
 }
 
 function echoBytes(socket: Socket, received: (count: number) => void): void {
-  let prefix: Buffer | undefined = Buffer.alloc(0);
+  let prefix: Buffer | undefined = Buffer.alloc(0)
   socket.on("data", (chunk: Buffer) => {
-    received(chunk.length);
+    received(chunk.length)
     if (!prefix) {
-      socket.write(chunk);
-      return;
+      socket.write(chunk)
+      return
     }
-    prefix = Buffer.concat([prefix, chunk]);
-    if (prefix.length < 6) return;
+    prefix = Buffer.concat([prefix, chunk])
+    if (prefix.length < 6) return
     if (prefix.subarray(0, 6).toString() === "RESET\n") {
-      socket.resetAndDestroy();
-      return;
+      socket.resetAndDestroy()
+      return
     }
-    socket.write(prefix);
-    prefix = undefined;
-  });
+    socket.write(prefix)
+    prefix = undefined
+  })
   socket.on("end", () => {
-    if (prefix) socket.end(prefix);
-    else socket.end();
-  });
+    if (prefix) socket.end(prefix)
+    else socket.end()
+  })
 }

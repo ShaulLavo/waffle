@@ -1,20 +1,20 @@
-import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import ts from "typescript-api";
-import { packageRoot, productionFiles } from "../tooling/owners/map.ts";
+import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import ts from "typescript-api"
+import { packageRoot, productionFiles } from "../tooling/owners/map.ts"
 
 type SignalCallerCategory =
   | "primitive"
   | "owner-worker"
   | "direct-SIGKILL"
-  | "self-delivery-or-fallback";
+  | "self-delivery-or-fallback"
 
 interface ExpectedCaller {
-  readonly file: string;
-  readonly callee: "requestSignal" | "publishSignal" | "requestSignalIfPresent";
-  readonly enclosure: string;
-  readonly category: SignalCallerCategory;
+  readonly file: string
+  readonly callee: "requestSignal" | "publishSignal" | "requestSignalIfPresent"
+  readonly enclosure: string
+  readonly category: SignalCallerCategory
 }
 
 /**
@@ -185,35 +185,35 @@ const EXPECTED_CALLERS: readonly ExpectedCaller[] = [
     enclosure: "createRaiseSigpipe",
     category: "self-delivery-or-fallback",
   },
-];
+]
 
-const MONITORED = new Set(["requestSignal", "publishSignal", "requestSignalIfPresent"]);
+const MONITORED = new Set(["requestSignal", "publishSignal", "requestSignalIfPresent"])
 
 interface ObservedCall {
-  readonly file: string;
-  readonly callee: string;
-  readonly enclosure: string;
-  readonly signalArgText: string;
+  readonly file: string
+  readonly callee: string
+  readonly enclosure: string
+  readonly signalArgText: string
 }
 
 function enclosingName(node: ts.Node): string {
-  let current: ts.Node | undefined = node.parent;
+  let current: ts.Node | undefined = node.parent
   while (current) {
     if (
       (ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current)) &&
       current.name &&
       ts.isIdentifier(current.name)
     )
-      return current.name.text;
-    current = current.parent;
+      return current.name.text
+    current = current.parent
   }
-  return "<top-level>";
+  return "<top-level>"
 }
 
 function callTargetName(expression: ts.LeftHandSideExpression): string | undefined {
-  if (ts.isIdentifier(expression)) return expression.text;
-  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
-  return undefined;
+  if (ts.isIdentifier(expression)) return expression.text
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text
+  return undefined
 }
 
 function recordObservedCall(
@@ -222,78 +222,78 @@ function recordObservedCall(
   node: ts.Node,
   found: ObservedCall[],
 ): void {
-  if (!ts.isCallExpression(node)) return;
-  const callee = callTargetName(node.expression);
-  if (!callee || !MONITORED.has(callee)) return;
-  const arg = node.arguments[1];
+  if (!ts.isCallExpression(node)) return
+  const callee = callTargetName(node.expression)
+  if (!callee || !MONITORED.has(callee)) return
+  const arg = node.arguments[1]
   found.push({
     file,
     callee,
     enclosure: enclosingName(node),
     signalArgText: arg ? arg.getText(source) : "",
-  });
+  })
 }
 
 function walkCalls(file: string, source: ts.SourceFile, found: ObservedCall[]): void {
   const visit = (node: ts.Node) => {
-    recordObservedCall(file, source, node, found);
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
+    recordObservedCall(file, source, node, found)
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
 }
 
 function exportedNames(relPath: string): string[] {
-  const text = readFileSync(resolve(packageRoot, relPath), "utf8");
-  const source = ts.createSourceFile(relPath, text, ts.ScriptTarget.ESNext, true);
-  const names: string[] = [];
+  const text = readFileSync(resolve(packageRoot, relPath), "utf8")
+  const source = ts.createSourceFile(relPath, text, ts.ScriptTarget.ESNext, true)
+  const names: string[] = []
   for (const stmt of source.statements) {
-    if (!ts.isExportDeclaration(stmt) || !stmt.exportClause) continue;
-    if (!ts.isNamedExports(stmt.exportClause)) continue;
-    for (const element of stmt.exportClause.elements) names.push(element.name.text);
+    if (!ts.isExportDeclaration(stmt) || !stmt.exportClause) continue
+    if (!ts.isNamedExports(stmt.exportClause)) continue
+    for (const element of stmt.exportClause.elements) names.push(element.name.text)
   }
-  return names;
+  return names
 }
 
 test("every production signal publisher in packages/waffle is audited and classified", () => {
-  const observed: ObservedCall[] = [];
+  const observed: ObservedCall[] = []
   for (const relPath of productionFiles()) {
-    const text = readFileSync(resolve(packageRoot, relPath), "utf8");
+    const text = readFileSync(resolve(packageRoot, relPath), "utf8")
     if (!text.includes("requestSignal") && !text.includes("publishSignal") && !text.includes("\\u"))
-      continue;
-    const source = ts.createSourceFile(relPath, text, ts.ScriptTarget.ESNext, true);
-    walkCalls(relPath, source, observed);
+      continue
+    const source = ts.createSourceFile(relPath, text, ts.ScriptTarget.ESNext, true)
+    walkCalls(relPath, source, observed)
   }
 
   const key = (entry: { file: string; callee: string; enclosure: string }) =>
-    `${entry.file}::${entry.enclosure}::${entry.callee}`;
+    `${entry.file}::${entry.enclosure}::${entry.callee}`
 
-  const actualKeys = observed.map(key).toSorted();
-  const expectedKeys = EXPECTED_CALLERS.map(key).toSorted();
-  expect(actualKeys).toEqual(expectedKeys);
+  const actualKeys = observed.map(key).toSorted()
+  const expectedKeys = EXPECTED_CALLERS.map(key).toSorted()
+  expect(actualKeys).toEqual(expectedKeys)
 
   // Terminal state never publishes signals directly; SIGWINCH routes through the owner.
-  expect(observed.some((call) => call.file.startsWith("browser/terminal/"))).toBe(false);
+  expect(observed.some((call) => call.file.startsWith("browser/terminal/"))).toBe(false)
 
   // Every direct-SIGKILL site passes literal 9, Signal.SIGKILL, or the SIGKILL-typed helper parameter.
   const directKillFiles = new Set(
     EXPECTED_CALLERS.filter((entry) => entry.category === "direct-SIGKILL").map(key),
-  );
+  )
   for (const call of observed) {
-    if (!directKillFiles.has(key(call))) continue;
+    if (!directKillFiles.has(key(call))) continue
     const allowedArg =
       call.signalArgText === "9" ||
       call.signalArgText === "Signal.SIGKILL" ||
       (call.file === "browser/process-broker/signal-dispatch.ts" &&
         call.enclosure === "requestSignalIfPresent" &&
-        call.signalArgText === "signal");
-    expect(allowedArg, `${key(call)} passed ${call.signalArgText}`).toBe(true);
+        call.signalArgText === "signal")
+    expect(allowedArg, `${key(call)} passed ${call.signalArgText}`).toBe(true)
   }
-}, 60_000);
+}, 60_000)
 
 test("proc/index.ts and adapter/host.ts do not export raw publishSignal or requestSignal", () => {
   for (const entry of ["proc/index.ts", "adapter/host.ts"]) {
-    const exports = exportedNames(entry);
-    expect(exports).not.toContain("publishSignal");
-    expect(exports).not.toContain("requestSignal");
+    const exports = exportedNames(entry)
+    expect(exports).not.toContain("publishSignal")
+    expect(exports).not.toContain("requestSignal")
   }
-});
+})

@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 export const findutils = defineProgramPackage({
   name: "findutils",
@@ -14,4 +14,4 @@ export const findutils = defineProgramPackage({
       wasm: new URL("../dist/xargs.wasm", import.meta.url),
     },
   ],
-});
+})

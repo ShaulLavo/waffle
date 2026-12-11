@@ -1,20 +1,20 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { describe, expect, setDefaultTimeout, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
-const PACKAGE_ROOT = resolve(import.meta.dir, "..");
-const TYPES_PATH = resolve(PACKAGE_ROOT, "vfs/public/types.ts");
+const PACKAGE_ROOT = resolve(import.meta.dir, "..")
+const TYPES_PATH = resolve(PACKAGE_ROOT, "vfs/public/types.ts")
 
 describe("VFS Public API TypeScript declaration acceptance (strict + exactOptionalPropertyTypes)", () => {
   test("verifies Publication<D> inference, EntryCondition mutual exclusion, and exactOptionalPropertyTypes", () => {
-    const dir = mkdtempSync(join(tmpdir(), "waffle-vfs-types-"));
+    const dir = mkdtempSync(join(tmpdir(), "waffle-vfs-types-"))
     try {
-      const fixturePath = join(dir, "acceptance.ts");
-      const tsconfigPath = join(dir, "tsconfig.json");
+      const fixturePath = join(dir, "acceptance.ts")
+      const tsconfigPath = join(dir, "tsconfig.json")
 
       writeFileSync(
         fixturePath,
@@ -164,7 +164,7 @@ async function acceptPublicTypes(
 
 void acceptPublicTypes;
 `,
-      );
+      )
 
       writeFileSync(
         tsconfigPath,
@@ -181,22 +181,22 @@ void acceptPublicTypes;
           },
           files: [fixturePath],
         }),
-      );
+      )
 
-      const tscBin = resolve(PACKAGE_ROOT, "../../node_modules/.bin/tsc");
+      const tscBin = resolve(PACKAGE_ROOT, "../../node_modules/.bin/tsc")
       const proc = Bun.spawnSync([tscBin, "-p", tsconfigPath], {
         cwd: PACKAGE_ROOT,
         stdout: "pipe",
         stderr: "pipe",
-      });
+      })
       if (proc.exitCode !== 0) {
-        const out = new TextDecoder().decode(proc.stdout);
-        const err = new TextDecoder().decode(proc.stderr);
-        throw new Error(`Type acceptance fixture failed:\n${out}\n${err}`);
+        const out = new TextDecoder().decode(proc.stdout)
+        const err = new TextDecoder().decode(proc.stderr)
+        throw new Error(`Type acceptance fixture failed:\n${out}\n${err}`)
       }
-      expect(proc.exitCode).toBe(0);
+      expect(proc.exitCode).toBe(0)
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true })
     }
-  });
-});
+  })
+})

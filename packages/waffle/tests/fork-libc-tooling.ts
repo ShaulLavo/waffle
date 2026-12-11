@@ -1,25 +1,25 @@
-import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import assert from "node:assert/strict"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import {
   verifyWasiGuest,
   wasiSjljCompileFlags,
   wasiSjljLinkFlags,
-} from "../../../tools/program-build-tools.ts";
-import { optimizeProgram } from "../../../tools/program-optimize.ts";
-import { rewriteInterrupts } from "../interrupt/rewriter.ts";
-import type { OwnedResult } from "../scripts/owned-command.ts";
+} from "../../../tools/program-build-tools.ts"
+import { optimizeProgram } from "../../../tools/program-optimize.ts"
+import { rewriteInterrupts } from "../interrupt/rewriter.ts"
+import type { OwnedResult } from "../scripts/owned-command.ts"
 
 export interface ForkToolRunner {
-  readonly repo: string;
-  readonly root: string;
-  readonly fixtures: string;
-  readonly sdk: string;
-  readonly wasmOptExecutable: string;
-  readonly run: (command: string[], env?: NodeJS.ProcessEnv) => Promise<void>;
-  readonly capture: (command: string[], cwd?: string, timeoutMs?: number) => Promise<OwnedResult>;
-  readonly optimizeFork: (source: string, destination: string) => Promise<void>;
-  readonly verifyForkArtifacts: () => Promise<void>;
+  readonly repo: string
+  readonly root: string
+  readonly fixtures: string
+  readonly sdk: string
+  readonly wasmOptExecutable: string
+  readonly run: (command: string[], env?: NodeJS.ProcessEnv) => Promise<void>
+  readonly capture: (command: string[], cwd?: string, timeoutMs?: number) => Promise<OwnedResult>
+  readonly optimizeFork: (source: string, destination: string) => Promise<void>
+  readonly verifyForkArtifacts: () => Promise<void>
 }
 
 const forkVerifiedArtifacts: readonly string[] = [
@@ -35,7 +35,7 @@ const forkVerifiedArtifacts: readonly string[] = [
   "s2b-sigpipe.wasm",
   "libc-fork-udp.wasm",
   "libc-egress.wasm",
-];
+]
 
 export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
   "libc-fork-wrapper-O2.wasm",
@@ -44,7 +44,7 @@ export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
   "libc-fork-bad-join.wasm",
   "libc-fork-bad-helper-boundary.wasm",
   "libc-fork-bad-eh-alloca.wasm",
-]);
+])
 
 export function optimizeForkArtifact(
   source: string,
@@ -60,44 +60,44 @@ export function optimizeForkArtifact(
         verifyWasiGuest(path, { sdk, commandCwd: "shared", forkProfile: "required" }),
     },
     { executable },
-  );
+  )
 }
 
 export function verifyForkArtifactSet(root: string, sdk: string): void {
-  const forkContract = { sdk, commandCwd: "shared", forkProfile: "required" } as const;
+  const forkContract = { sdk, commandCwd: "shared", forkProfile: "required" } as const
   for (const file of forkVerifiedArtifacts) {
-    verifyWasiGuest(join(root, file), forkContract);
+    verifyWasiGuest(join(root, file), forkContract)
   }
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-wrapper-O2.wasm"), forkContract),
     /allocates a post-snapshot stack frame|disconnected from any standard EH try_table caller/,
-  );
+  )
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-wrapper-Oz-lto-opt.wasm"), forkContract),
     /allocates a post-snapshot stack frame|disconnected from any standard EH try_table caller/,
-  );
+  )
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-legacy.wasm"), forkContract),
     /forbids legacy EH opcodes/,
-  );
+  )
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-bad-join.wasm"), forkContract),
     /reads linear memory after fork_restore/,
-  );
+  )
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-bad-helper-boundary.wasm"), forkContract),
     /reads linear memory after fork_restore/,
-  );
+  )
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-bad-eh-alloca.wasm"), forkContract),
     /writes non-pre-snapshot value to __stack_pointer before fork_restore|reads linear memory through a post-snapshot stack address|reads an unnormalized __stack_pointer/,
-  );
+  )
   assert.throws(
     () => verifyWasiGuest(join(root, "libc-fork-start-command.wasm"), { sdk, forkProfile: "none" }),
     /non-fork guest must not import runtime_proc\.fork_begin/,
-  );
-  verifyWasiGuest(join(root, "libc-cloexec-stock.wasm"), { sdk, forkProfile: "none" });
-  verifyWasiGuest(join(root, "libc-posix-spawn-exec.wasm"), { sdk, forkProfile: "none" });
+  )
+  verifyWasiGuest(join(root, "libc-cloexec-stock.wasm"), { sdk, forkProfile: "none" })
+  verifyWasiGuest(join(root, "libc-posix-spawn-exec.wasm"), { sdk, forkProfile: "none" })
 }
 
 /**
@@ -109,12 +109,12 @@ export async function buildForkFixtures(
   sysroot: string,
   commandCwdObject: string,
 ): Promise<void> {
-  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
-  const locksObject = join(sysroot, "lib/wasm32-wasip1/waffle-locks.o");
-  const forkObject = join(sysroot, "lib/wasm32-wasip1/waffle-fork.o");
-  assert.ok(existsSync(forkObject), `Missing fork profile object: ${forkObject}`);
-  const clang = join(ctx.sdk, "bin/clang");
-  const target = ["--target=wasm32-wasip1", `--sysroot=${sysroot}`];
+  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o")
+  const locksObject = join(sysroot, "lib/wasm32-wasip1/waffle-locks.o")
+  const forkObject = join(sysroot, "lib/wasm32-wasip1/waffle-fork.o")
+  assert.ok(existsSync(forkObject), `Missing fork profile object: ${forkObject}`)
+  const clang = join(ctx.sdk, "bin/clang")
+  const target = ["--target=wasm32-wasip1", `--sysroot=${sysroot}`]
   const strictFork = [
     "-D_WAFFLE_FORK_PROFILE",
     "-std=gnu11",
@@ -122,14 +122,14 @@ export async function buildForkFixtures(
     "-Wextra",
     "-Wpedantic",
     "-Werror",
-  ];
-  const s2qSource = join(ctx.repo, "tests/fixtures/libc-fork-s2q.c");
-  const s2qObjects = [commandCwdObject, processObject, forkObject];
-  const linkMem = ["-Wl,--max-memory=268435456"];
+  ]
+  const s2qSource = join(ctx.repo, "tests/fixtures/libc-fork-s2q.c")
+  const s2qObjects = [commandCwdObject, processObject, forkObject]
+  const linkMem = ["-Wl,--max-memory=268435456"]
 
   const buildS2qVariant = async (name: string, optFlags: readonly string[]) => {
-    const out = join(ctx.root, `libc-fork-s2q-${name}.wasm`);
-    const optOut = join(ctx.root, `libc-fork-s2q-${name}-opt.wasm`);
+    const out = join(ctx.root, `libc-fork-s2q-${name}.wasm`)
+    const optOut = join(ctx.root, `libc-fork-s2q-${name}-opt.wasm`)
     await ctx.run(
       [clang].concat(
         target,
@@ -142,13 +142,13 @@ export async function buildForkFixtures(
         linkMem,
         ["-o", out],
       ),
-    );
-    await ctx.optimizeFork(out, optOut);
-  };
+    )
+    await ctx.optimizeFork(out, optOut)
+  }
 
-  await buildS2qVariant("O0", ["-O0"]);
-  await buildS2qVariant("O2", ["-O2"]);
-  await buildS2qVariant("Oz-lto", ["-Oz", "-flto"]);
+  await buildS2qVariant("O0", ["-O0"])
+  await buildS2qVariant("O2", ["-O2"])
+  await buildS2qVariant("Oz-lto", ["-Oz", "-flto"])
 
   await ctx.run(
     [clang].concat(
@@ -161,11 +161,11 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-start-command.wasm")],
     ),
-  );
+  )
 
   // Strict ISO C11 single-site fork probe: proves -std=c11 -Wpedantic -Werror cleanliness
   // and exercises Layer 3 verification when wasm-opt inlines __waffle_fork into a single caller.
-  const singleSource = join(ctx.root, "fork-single.c");
+  const singleSource = join(ctx.root, "fork-single.c")
   writeFileSync(
     singleSource,
     [
@@ -177,8 +177,8 @@ export async function buildForkFixtures(
       "}",
       "",
     ].join("\n"),
-  );
-  const singleWasm = join(ctx.root, "libc-fork-single.wasm");
+  )
+  const singleWasm = join(ctx.root, "libc-fork-single.wasm")
   await ctx.run(
     [clang].concat(
       target,
@@ -189,11 +189,11 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", singleWasm],
     ),
-  );
-  await ctx.optimizeFork(singleWasm, join(ctx.root, "libc-fork-single-opt.wasm"));
+  )
+  await ctx.optimizeFork(singleWasm, join(ctx.root, "libc-fork-single-opt.wasm"))
 
-  const forkSendmsgSource = join(ctx.repo, "tests/fixtures/s1b-fork-sendmsg.c");
-  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o");
+  const forkSendmsgSource = join(ctx.repo, "tests/fixtures/s1b-fork-sendmsg.c")
+  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o")
   await ctx.run(
     [clang].concat(
       target,
@@ -206,7 +206,7 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "s1b-fork-sendmsg.wasm")],
     ),
-  );
+  )
 
   await ctx.run(
     [clang].concat(
@@ -220,7 +220,7 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-udp.wasm")],
     ),
-  );
+  )
 
   await ctx.run(
     [clang].concat(
@@ -234,9 +234,9 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-egress.wasm")],
     ),
-  );
+  )
 
-  const s2bSigpipeSource = join(ctx.repo, "tests/fixtures/s2b-sigpipe.c");
+  const s2bSigpipeSource = join(ctx.repo, "tests/fixtures/s2b-sigpipe.c")
   await ctx.run(
     [clang].concat(
       target,
@@ -249,11 +249,11 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "s2b-sigpipe.wasm")],
     ),
-  );
+  )
 
   // Escaped-wrapper negative control (O2 and Oz -flto + wasm-opt): rejected statically by Layer 3
   // and also executed at runtime to prove uncaught-exception defense in depth.
-  const wrapperSource = join(ctx.repo, "tests/fixtures/libc-fork-wrapper.c");
+  const wrapperSource = join(ctx.repo, "tests/fixtures/libc-fork-wrapper.c")
   await ctx.run(
     [clang].concat(
       target,
@@ -265,8 +265,8 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-wrapper-O2.wasm")],
     ),
-  );
-  const wrapperLto = join(ctx.root, "libc-fork-wrapper-Oz-lto.wasm");
+  )
+  const wrapperLto = join(ctx.root, "libc-fork-wrapper-Oz-lto.wasm")
   await ctx.run(
     [clang].concat(
       target,
@@ -278,7 +278,7 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", wrapperLto],
     ),
-  );
+  )
   optimizeProgram(
     {
       source: wrapperLto,
@@ -286,7 +286,7 @@ export async function buildForkFixtures(
       verify: (path) => verifyWasiGuest(path, { sdk: ctx.sdk, commandCwd: "shared" }),
     },
     { executable: ctx.wasmOptExecutable },
-  );
+  )
 
   // Layer 3 negative control: compiled with legacy EH (omitting -wasm-use-legacy-eh=false).
   await ctx.run(
@@ -298,11 +298,11 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-legacy.wasm")],
     ),
-  );
+  )
 
   // Layer 3 real-binary negative controls: frame-free helpers reloading linear memory at a branch
   // join and across a helper boundary, plus an EH caller allocating a child-arm dynamic alloca.
-  const badJoinSource = join(ctx.root, "fork-bad-join.c");
+  const badJoinSource = join(ctx.root, "fork-bad-join.c")
   writeFileSync(
     badJoinSource,
     [
@@ -326,7 +326,7 @@ export async function buildForkFixtures(
       "}",
       "",
     ].join("\n"),
-  );
+  )
   await ctx.run(
     [clang].concat(
       target,
@@ -337,9 +337,9 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-bad-join.wasm")],
     ),
-  );
+  )
 
-  const badHelperSource = join(ctx.root, "fork-bad-helper-boundary.c");
+  const badHelperSource = join(ctx.root, "fork-bad-helper-boundary.c")
   writeFileSync(
     badHelperSource,
     [
@@ -367,7 +367,7 @@ export async function buildForkFixtures(
       "}",
       "",
     ].join("\n"),
-  );
+  )
   await ctx.run(
     [clang].concat(
       target,
@@ -378,9 +378,9 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-bad-helper-boundary.wasm")],
     ),
-  );
+  )
 
-  const badEhAllocaSource = join(ctx.root, "fork-bad-eh-alloca.c");
+  const badEhAllocaSource = join(ctx.root, "fork-bad-eh-alloca.c")
   writeFileSync(
     badEhAllocaSource,
     [
@@ -400,7 +400,7 @@ export async function buildForkFixtures(
       "}",
       "",
     ].join("\n"),
-  );
+  )
   await ctx.run(
     [clang].concat(
       target,
@@ -411,7 +411,7 @@ export async function buildForkFixtures(
       linkMem,
       ["-o", join(ctx.root, "libc-fork-bad-eh-alloca.wasm")],
     ),
-  );
+  )
 
   await verifyForkCompileAndLinkGuards(
     ctx,
@@ -421,7 +421,7 @@ export async function buildForkFixtures(
     commandCwdObject,
     processObject,
     forkObject,
-  );
+  )
 }
 
 /** Proves Layer 1 (header guard) and Layer 2 (link guard) refuse builds without exnref SjLj + waffle-fork.o. */
@@ -444,9 +444,9 @@ async function verifyForkCompileAndLinkGuards(
       "-o",
       join(ctx.root, "l1a.o"),
     ]),
-  );
-  assert.notEqual(noSjlj.exitCode, 0, "Layer 1 must refuse compile without SjLj flags");
-  assert.match(noSjlj.stderr, /Waffle fork profile requires/);
+  )
+  assert.notEqual(noSjlj.exitCode, 0, "Layer 1 must refuse compile without SjLj flags")
+  assert.match(noSjlj.stderr, /Waffle fork profile requires/)
 
   // Layer 1b: -mexception-handling without -wasm-enable-sjlj fails in <unistd.h>.
   const ehOnly = await ctx.capture(
@@ -459,9 +459,9 @@ async function verifyForkCompileAndLinkGuards(
       "-o",
       join(ctx.root, "l1b.o"),
     ]),
-  );
-  assert.notEqual(ehOnly.exitCode, 0, "Layer 1 must refuse -mexception-handling without SjLj");
-  assert.match(ehOnly.stderr, /Waffle fork profile requires/);
+  )
+  assert.notEqual(ehOnly.exitCode, 0, "Layer 1 must refuse -mexception-handling without SjLj")
+  assert.match(ehOnly.stderr, /Waffle fork profile requires/)
 
   // Layer 2a: valid SjLj object linked without waffle-fork.o fails with undefined __waffle_fork.
   const noForkObj = await ctx.capture(
@@ -473,9 +473,9 @@ async function verifyForkCompileAndLinkGuards(
       wasiSjljLinkFlags,
       ["-o", join(ctx.root, "l2a.wasm")],
     ),
-  );
-  assert.notEqual(noForkObj.exitCode, 0, "Layer 2 must refuse link without waffle-fork.o");
-  assert.match(noForkObj.stderr, /__waffle_fork/);
+  )
+  assert.notEqual(noForkObj.exitCode, 0, "Layer 2 must refuse link without waffle-fork.o")
+  assert.match(noForkObj.stderr, /__waffle_fork/)
 
   // Layer 2b: linked with waffle-fork.o but without -lsetjmp fails with undefined __wasm_setjmp/__wasm_longjmp.
   const noSetjmpLib = await ctx.capture(
@@ -486,9 +486,9 @@ async function verifyForkCompileAndLinkGuards(
       [source, commandCwdObject, processObject, forkObject],
       ["-o", join(ctx.root, "l2b.wasm")],
     ),
-  );
-  assert.notEqual(noSetjmpLib.exitCode, 0, "Layer 2 must refuse link without -lsetjmp");
-  assert.match(noSetjmpLib.stderr, /__wasm_(?:setjmp|longjmp)/);
+  )
+  assert.notEqual(noSetjmpLib.exitCode, 0, "Layer 2 must refuse link without -lsetjmp")
+  assert.match(noSetjmpLib.stderr, /__wasm_(?:setjmp|longjmp)/)
 
   // Layer 2c: -fwasm-exceptions without -mllvm -wasm-enable-sjlj fails link (unlowered setjmp).
   const fwasmNoSjlj = await ctx.capture(
@@ -498,19 +498,19 @@ async function verifyForkCompileAndLinkGuards(
       [source, commandCwdObject, processObject, forkObject, "-lsetjmp"],
       ["-o", join(ctx.root, "l2c.wasm")],
     ),
-  );
-  assert.notEqual(fwasmNoSjlj.exitCode, 0, "Layer 2 must refuse -fwasm-exceptions without SjLj");
-  assert.match(fwasmNoSjlj.stderr, /undefined symbol: setjmp/);
+  )
+  assert.notEqual(fwasmNoSjlj.exitCode, 0, "Layer 2 must refuse -fwasm-exceptions without SjLj")
+  assert.match(fwasmNoSjlj.stderr, /undefined symbol: setjmp/)
 
   // Layer 2d: -flto object linked without -Wl,-mllvm,-wasm-enable-sjlj fails link (unlowered setjmp).
-  const ltoObj = join(ctx.root, "l2d-lto.o");
+  const ltoObj = join(ctx.root, "l2d-lto.o")
   await ctx.run(
     [clang].concat(target, ["-D_WAFFLE_FORK_PROFILE", "-Oz", "-flto", "-c"], wasiSjljCompileFlags, [
       source,
       "-o",
       ltoObj,
     ]),
-  );
+  )
   const ltoNoLinkSjlj = await ctx.capture(
     [clang].concat(target, [
       "-Oz",
@@ -523,23 +523,23 @@ async function verifyForkCompileAndLinkGuards(
       "-o",
       join(ctx.root, "l2d.wasm"),
     ]),
-  );
+  )
   assert.notEqual(
     ltoNoLinkSjlj.exitCode,
     0,
     "Layer 2 must refuse -flto link without -Wl,-mllvm,-wasm-enable-sjlj",
-  );
-  assert.match(ltoNoLinkSjlj.stderr, /undefined symbol: setjmp/);
+  )
+  assert.match(ltoNoLinkSjlj.stderr, /undefined symbol: setjmp/)
 }
 
 /** Layer 3 verification on both cold builds and warm fixture cache hits. */
 export async function verifyForkFixtures(ctx: ForkToolRunner): Promise<void> {
-  await ctx.verifyForkArtifacts();
+  await ctx.verifyForkArtifacts()
   for (const file of forkVerifiedArtifacts) {
-    rewriteInterrupts(readFileSync(join(ctx.fixtures, file)));
+    rewriteInterrupts(readFileSync(join(ctx.fixtures, file)))
   }
   assert.throws(
     () => rewriteInterrupts(readFileSync(join(ctx.fixtures, "libc-fork-legacy.wasm"))),
     /legacy EH/,
-  );
+  )
 }

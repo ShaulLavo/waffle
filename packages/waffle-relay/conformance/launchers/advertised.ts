@@ -5,18 +5,18 @@ export async function advertisedEndpoint(
   serving: (signal: AbortSignal) => Promise<unknown>,
   ms: number,
 ): Promise<string> {
-  const signal = AbortSignal.timeout(ms);
+  const signal = AbortSignal.timeout(ms)
   try {
     for (;;) {
       // Listen before asking: a rotation can finish between the answer and the wait.
-      const next = serving(signal);
-      void next.catch(() => {});
-      const url = await discover(signal);
-      if (url) return url;
-      await next;
+      const next = serving(signal)
+      void next.catch(() => {})
+      const url = await discover(signal)
+      if (url) return url
+      await next
     }
   } catch (error) {
-    if (!signal.aborted) throw error;
-    throw new Error(`no WebTransport endpoint advertised within ${ms} ms`, { cause: error });
+    if (!signal.aborted) throw error
+    throw new Error(`no WebTransport endpoint advertised within ${ms} ms`, { cause: error })
   }
 }

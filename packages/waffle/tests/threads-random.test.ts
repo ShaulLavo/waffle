@@ -1,8 +1,8 @@
-import { fileURLToPath } from "node:url";
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { fileURLToPath } from "node:url"
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("thread random_get copies bounded native random bytes into ordinary and shared guest memory", async () => {
   const child = Bun.spawn(
@@ -11,17 +11,17 @@ test("thread random_get copies bounded native random bytes into ordinary and sha
       stdout: "pipe",
       stderr: "pipe",
     },
-  );
+  )
   try {
-    const output = await new Response(child.stdout).text();
-    const errors = await new Response(child.stderr).text();
-    expect(await child.exited, errors).toBe(0);
+    const output = await new Response(child.stdout).text()
+    const errors = await new Response(child.stderr).text()
+    expect(await child.exited, errors).toBe(0)
     expect(JSON.parse(output)).toEqual({
       cases: ["shared", "ordinary"],
       calls: [65536, 65536, 1, 64, 64, 65536, 65536, 1, 64, 64],
-    });
+    })
   } finally {
-    child.kill();
-    await child.exited;
+    child.kill()
+    await child.exited
   }
-});
+})

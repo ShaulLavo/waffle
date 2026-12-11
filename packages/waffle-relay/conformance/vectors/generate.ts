@@ -2,10 +2,10 @@
 // reads the JSON files; `vectors.test.ts` fails when the TypeScript code and the files disagree.
 //   bun conformance/vectors/generate.ts          rewrite the files
 //   bun conformance/vectors/generate.ts --check  exit 1 on any difference
-import { readFileSync, writeFileSync } from "node:fs";
-import { mintRelayToken } from "../../src/token.ts";
-import { canonicalDestination } from "../../src/tcp-destination.ts";
-import { createHmac } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs"
+import { mintRelayToken } from "../../src/token.ts"
+import { canonicalDestination } from "../../src/tcp-destination.ts"
+import { createHmac } from "node:crypto"
 import {
   connectError,
   encodeOpenHeader,
@@ -13,12 +13,12 @@ import {
   frameData,
   parseOpen,
   type TcpErrorCode,
-} from "../../src/tcp-protocol.ts";
-import { encodeStreamFrame } from "../../src/tcp-frame-stream.ts";
+} from "../../src/tcp-protocol.ts"
+import { encodeStreamFrame } from "../../src/tcp-frame-stream.ts"
 
-const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
-const NOW = 1_900_000_000;
-const SECRET = "conformance-vector-secret-0123456789abcdef";
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
+const NOW = 1_900_000_000
+const SECRET = "conformance-vector-secret-0123456789abcdef"
 
 async function tokens() {
   const valid = [
@@ -37,15 +37,15 @@ async function tokens() {
     { exp: NOW + 600, sub: "u", dst: [], udp: [{ host: "DNS.Example.", port: 53 }] },
     // A UDP scope with the TCP scope absent: the relay's TCP allowlist plus this UDP key.
     { exp: NOW + 600, udp: [{ host: "8.8.8.8", port: 53 }] },
-  ];
-  const minted = [];
+  ]
+  const minted = []
   for (const claims of valid) {
-    const token = await mintRelayToken(SECRET, claims, NOW);
-    const verified: unknown = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString());
-    minted.push({ claims, token, verified });
+    const token = await mintRelayToken(SECRET, claims, NOW)
+    const verified: unknown = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString())
+    minted.push({ claims, token, verified })
   }
-  const good = minted[1]!.token;
-  const [, payload, mac] = good.split(".");
+  const good = minted[1]!.token
+  const [, payload, mac] = good.split(".")
   const invalid: { label: string; token: string }[] = [
     { label: "wrong-version", token: `v2.${payload}.${mac}` },
     { label: "missing-part", token: `v1.${payload}` },
@@ -59,22 +59,22 @@ async function tokens() {
     { label: "bad-dst", token: sign({ exp: NOW + 60, dst: [{ host: "a@b", port: 1 }] }) },
     { label: "bad-udp", token: sign({ exp: NOW + 60, udp: [{ host: "a@b", port: 1 }] }) },
     { label: "null-udp", token: sign({ exp: NOW + 60, udp: null }) },
-  ];
+  ]
   return {
     secret: SECRET,
     now: NOW,
     valid: minted,
     invalid: invalid.map((entry) => ({ ...entry, result: "relay-auth" })),
-  };
+  }
 }
 
 /** Signs arbitrary claims as the spec describes, bypassing the minting validation. */
 function sign(claims: unknown): string {
-  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url")
   const signature = createHmac("sha256", SECRET)
     .update(`waffle-relay-tcp-v1.${payload}`)
-    .digest("base64url");
-  return `v1.${payload}.${signature}`;
+    .digest("base64url")
+  return `v1.${payload}.${signature}`
 }
 
 function destinations() {
@@ -108,18 +108,18 @@ function destinations() {
     ["db.example", 65536],
     ["db.example", 80.5],
     ["x".repeat(64) + ".example", 80],
-  ];
+  ]
   return inputs.map(([host, port]) => {
     try {
-      return { input: { host, port }, canonical: canonicalDestination({ host, port }) };
+      return { input: { host, port }, canonical: canonicalDestination({ host, port }) }
     } catch {
-      return { input: { host, port }, result: "destination-denied" };
+      return { input: { host, port }, result: "destination-denied" }
     }
-  });
+  })
 }
 
 function frames() {
-  const data = Uint8Array.of(1, 2, 3);
+  const data = Uint8Array.of(1, 2, 3)
   const valid = {
     websocket: { data: hex(frameData(data)), fin: "01", credit: hex(frameCredit(65536)) },
     webtransport: {
@@ -128,9 +128,9 @@ function frames() {
       credit: hex(encodeStreamFrame({ kind: "credit", bytes: 65536 })),
     },
     payload: hex(data),
-  };
+  }
   // Rejected by the decoder or by the stream state (zero credit); the wire rows assert each one.
-  const invalidWebSocket = ["", "03", "00", "0102", "0201", "0200000000", "020000000100", "09"];
+  const invalidWebSocket = ["", "03", "00", "0102", "0201", "0200000000", "020000000100", "09"]
   return {
     valid,
     invalid: {
@@ -140,15 +140,15 @@ function frames() {
         result: "protocol error, application code 3",
       })),
     },
-  };
+  }
 }
 
 function open() {
-  const request = { v: 1, token: "t", host: "bücher.example", port: 80, window: 262144 } as const;
-  const encoded = encodeOpenHeader(request);
-  const pinned = { ...request, host: "93.184.216.34", names: ["a.example", "b.example"] };
+  const request = { v: 1, token: "t", host: "bücher.example", port: 80, window: 262144 } as const
+  const encoded = encodeOpenHeader(request)
+  const pinned = { ...request, host: "93.184.216.34", names: ["a.example", "b.example"] }
   if (JSON.stringify(parseOpen(JSON.stringify(pinned))) !== JSON.stringify(pinned))
-    throw new Error("pinned open did not round-trip");
+    throw new Error("pinned open did not round-trip")
   const invalid: [string, string][] = [
     ["names-not-array", JSON.stringify({ ...pinned, names: "a.example" })],
     ["names-null", JSON.stringify({ ...pinned, names: null })],
@@ -162,15 +162,15 @@ function open() {
     ["version-2", JSON.stringify({ ...request, v: 2 })],
     ["not-json", "{not json"],
     ["array", "[]"],
-  ];
+  ]
   for (const [label, text] of invalid) {
-    let parsed = true;
+    let parsed = true
     try {
-      parseOpen(text);
+      parseOpen(text)
     } catch {
-      parsed = false;
+      parsed = false
     }
-    if (parsed) throw new Error(`invalid open ${label} parsed`);
+    if (parsed) throw new Error(`invalid open ${label} parsed`)
   }
   return {
     request,
@@ -178,7 +178,7 @@ function open() {
     webtransportEncoding: hex(encoded),
     maxOpenBytes: 8192,
     invalid: invalid.map(([label, text]) => ({ label, text, result: "protocol" })),
-  };
+  }
 }
 
 function codes() {
@@ -192,7 +192,7 @@ function codes() {
     "target-timeout",
     "target-unreachable",
     "protocol",
-  ];
+  ]
   return {
     openErrors: Object.fromEntries(open.map((code) => [code, connectError(code).code])),
     resets: {
@@ -204,7 +204,7 @@ function codes() {
       protocol: { websocket: 1008, webtransport: 3, errno: "ECONNRESET" },
       graceful: { websocket: 1000, webtransport: null, errno: null },
     },
-  };
+  }
 }
 
 export async function vectors(): Promise<Record<string, unknown>> {
@@ -214,20 +214,20 @@ export async function vectors(): Promise<Record<string, unknown>> {
     "frames.json": frames(),
     "open.json": open(),
     "codes.json": codes(),
-  };
+  }
 }
 
 if (import.meta.main) {
-  const check = process.argv.includes("--check");
-  let stale = 0;
+  const check = process.argv.includes("--check")
+  let stale = 0
   for (const [name, value] of Object.entries(await vectors())) {
-    const file = new URL(name, import.meta.url);
-    const text = JSON.stringify(value, null, 2) + "\n";
-    if (!check) writeFileSync(file, text);
+    const file = new URL(name, import.meta.url)
+    const text = JSON.stringify(value, null, 2) + "\n"
+    if (!check) writeFileSync(file, text)
     else if (readFileSync(file, "utf8") !== text) {
-      stale++;
-      process.stderr.write(`${name} is stale; run bun conformance/vectors/generate.ts\n`);
+      stale++
+      process.stderr.write(`${name} is stale; run bun conformance/vectors/generate.ts\n`)
     }
   }
-  process.exitCode = stale ? 1 : 0;
+  process.exitCode = stale ? 1 : 0
 }

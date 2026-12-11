@@ -1,49 +1,49 @@
-const enc = new TextEncoder();
-export const I32 = 0x7f;
+const enc = new TextEncoder()
+export const I32 = 0x7f
 
 export function uleb(value: number): number[] {
-  const out: number[] = [];
+  const out: number[] = []
   do {
-    const byte = value & 0x7f;
-    value >>>= 7;
-    out.push(value ? byte | 0x80 : byte);
-  } while (value);
-  return out;
+    const byte = value & 0x7f
+    value >>>= 7
+    out.push(value ? byte | 0x80 : byte)
+  } while (value)
+  return out
 }
 
 function sleb(value: number): number[] {
-  const out: number[] = [];
+  const out: number[] = []
   for (;;) {
-    const byte = value & 0x7f;
-    value >>= 7;
-    const done = (value === 0 && !(byte & 0x40)) || (value === -1 && (byte & 0x40) !== 0);
-    out.push(done ? byte : byte | 0x80);
-    if (done) return out;
+    const byte = value & 0x7f
+    value >>= 7
+    const done = (value === 0 && !(byte & 0x40)) || (value === -1 && (byte & 0x40) !== 0)
+    out.push(done ? byte : byte | 0x80)
+    if (done) return out
   }
 }
 
 export function wasmName(text: string): number[] {
-  const raw = Array.from(enc.encode(text));
-  return uleb(raw.length).concat(raw);
+  const raw = Array.from(enc.encode(text))
+  return uleb(raw.length).concat(raw)
 }
 
 function wasmVec(items: readonly (readonly number[])[]): number[] {
-  return uleb(items.length).concat(...items);
+  return uleb(items.length).concat(...items)
 }
 
 function wasmSection(id: number, payload: readonly number[]): number[] {
-  return [id].concat(uleb(payload.length), payload);
+  return [id].concat(uleb(payload.length), payload)
 }
 
-export const i32Const = (n: number) => [0x41].concat(sleb(n));
+export const i32Const = (n: number) => [0x41].concat(sleb(n))
 
 export function assembleWasmModule(spec: {
-  readonly types: readonly (readonly number[])[];
-  readonly imports: readonly (readonly number[])[];
-  readonly startTypeIndex: number;
-  readonly startFuncIndex: number;
-  readonly body: readonly number[];
-  readonly dataSegments?: readonly (readonly number[])[];
+  readonly types: readonly (readonly number[])[]
+  readonly imports: readonly (readonly number[])[]
+  readonly startTypeIndex: number
+  readonly startFuncIndex: number
+  readonly body: readonly number[]
+  readonly dataSegments?: readonly (readonly number[])[]
 }): Uint8Array<ArrayBuffer> {
   const sections = [
     wasmSection(1, wasmVec(spec.types)),
@@ -58,9 +58,9 @@ export function assembleWasmModule(spec: {
       ]),
     ),
     wasmSection(10, wasmVec([uleb(spec.body.length).concat(spec.body)])),
-  ];
-  if (spec.dataSegments?.length) sections.push(wasmSection(11, wasmVec(spec.dataSegments)));
-  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00].concat(...sections));
+  ]
+  if (spec.dataSegments?.length) sections.push(wasmSection(11, wasmVec(spec.dataSegments)))
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00].concat(...sections))
 }
 
 /**
@@ -72,12 +72,12 @@ export function buildWasiEchoZeroNetWasm(): Uint8Array<ArrayBuffer> {
     [0x60, 4, I32, I32, I32, I32, 1, I32],
     [0x60, 1, I32, 0],
     [0x60, 0, 0],
-  ];
+  ]
   const imports = [
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_read"), [0x00, 0]),
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_write"), [0x00, 0]),
     wasmName("wasi_snapshot_preview1").concat(wasmName("proc_exit"), [0x00, 1]),
-  ];
+  ]
   const body = [
     0x01,
     0x01,
@@ -148,14 +148,14 @@ export function buildWasiEchoZeroNetWasm(): Uint8Array<ArrayBuffer> {
     0x10,
     2,
     0x0b,
-  ];
+  ]
   return assembleWasmModule({
     types,
     imports,
     startTypeIndex: 2,
     startFuncIndex: 3,
     body,
-  });
+  })
 }
 
 /**
@@ -177,9 +177,9 @@ export function buildNetParentSpawnEchoWasm(
       { child: 2, parent: 2 },
     ],
     job: 0,
-  });
-  const spawnBytes = enc.encode(spawnJson);
-  const payloadBytes = enc.encode(payload);
+  })
+  const spawnBytes = enc.encode(spawnJson)
+  const payloadBytes = enc.encode(payload)
 
   const types = [
     [0x60, 4, I32, I32, I32, I32, 1, I32],
@@ -189,7 +189,7 @@ export function buildNetParentSpawnEchoWasm(
     [0x60, 1, I32, 1, I32],
     [0x60, 1, I32, 0],
     [0x60, 0, 0],
-  ];
+  ]
   const imports = [
     wasmName("runtime_net").concat(wasmName("socketpair"), [0x00, 0]),
     wasmName("runtime_net").concat(wasmName("send"), [0x00, 1]),
@@ -201,8 +201,8 @@ export function buildNetParentSpawnEchoWasm(
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_close"), [0x00, 4]),
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_write"), [0x00, 0]),
     wasmName("wasi_snapshot_preview1").concat(wasmName("proc_exit"), [0x00, 5]),
-  ];
-  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 9, 0x0b];
+  ]
+  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 9, 0x0b]
   const body = [
     0x01,
     0x04,
@@ -330,11 +330,11 @@ export function buildNetParentSpawnEchoWasm(
     0x10,
     9,
     0x0b,
-  ];
+  ]
   const dataSegments = [
     [0x00, ...i32Const(1024), 0x0b, ...uleb(spawnBytes.byteLength), ...Array.from(spawnBytes)],
     [0x00, ...i32Const(2048), 0x0b, ...uleb(payloadBytes.byteLength), ...Array.from(payloadBytes)],
-  ];
+  ]
   return assembleWasmModule({
     types,
     imports,
@@ -342,7 +342,7 @@ export function buildNetParentSpawnEchoWasm(
     startFuncIndex: 10,
     body,
     dataSegments,
-  });
+  })
 }
 
 /**
@@ -352,8 +352,8 @@ export function buildNetParentSpawnEchoWasm(
  */
 export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array<ArrayBuffer> {
   // Wire sockaddr for 127.0.0.1:0: [domain=1, portHi=0, portLo=0, 127, 0, 0, 1] (7 bytes)
-  const bindAddr = [1, 0, 0, 127, 0, 0, 1];
-  const payloadBytes = enc.encode(payload);
+  const bindAddr = [1, 0, 0, 127, 0, 0, 1]
+  const payloadBytes = enc.encode(payload)
 
   const types = [
     [0x60, 4, I32, I32, I32, I32, 1, I32], // 0: socket, fd_write
@@ -363,7 +363,7 @@ export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array
     [0x60, 1, I32, 1, I32], // 4: fd_close
     [0x60, 1, I32, 0], // 5: proc_exit
     [0x60, 0, 0], // 6: _start
-  ];
+  ]
   // 0: socket, 1: bind, 2: listen, 3: getsockname, 4: connect, 5: accept4, 6: send, 7: recv, 8: fd_close, 9: fd_write, 10: proc_exit
   const imports = [
     wasmName("runtime_net").concat(wasmName("socket"), [0x00, 0]),
@@ -377,8 +377,8 @@ export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_close"), [0x00, 4]),
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_write"), [0x00, 0]),
     wasmName("wasi_snapshot_preview1").concat(wasmName("proc_exit"), [0x00, 5]),
-  ];
-  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 10, 0x0b];
+  ]
+  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 10, 0x0b]
   // Memory:
   // 0: outFd, 16: addrLen, 32: boundAddr[32], 64: outLen, 80: wiovec, 96: nwritten
   // 1024: bindAddr[7], 2048: payload, 4096: recvBuf
@@ -535,11 +535,11 @@ export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array
     0x10,
     10,
     0x0b,
-  ];
+  ]
   const dataSegments = [
     [0x00, ...i32Const(1024), 0x0b, ...uleb(bindAddr.length), ...bindAddr],
     [0x00, ...i32Const(2048), 0x0b, ...uleb(payloadBytes.byteLength), ...Array.from(payloadBytes)],
-  ];
+  ]
   return assembleWasmModule({
     types,
     imports,
@@ -547,7 +547,7 @@ export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array
     startFuncIndex: 11,
     body,
     dataSegments,
-  });
+  })
 }
 
 /**
@@ -558,7 +558,7 @@ export function buildNetTcpLoopbackWasm(payload = "tcp-loopback-ok"): Uint8Array
 export function buildNetForkChildSigpipeWasm(
   mode: "default" | "ignore" | "post-landing-trap",
 ): Uint8Array<ArrayBuffer> {
-  const boomBytes = enc.encode("boom");
+  const boomBytes = enc.encode("boom")
   const types = [
     [0x60, 4, I32, I32, I32, I32, 1, I32], // 0: socketpair, fd_write
     [0x60, 5, I32, I32, I32, I32, I32, 1, I32], // 1: send
@@ -567,7 +567,7 @@ export function buildNetForkChildSigpipeWasm(
     [0x60, 1, I32, 1, I32], // 4: fork_exit, fd_close
     [0x60, 1, I32, 0], // 5: proc_exit
     [0x60, 0, 0], // 6: _start
-  ];
+  ]
   const imports = [
     wasmName("runtime_net").concat(wasmName("socketpair"), [0x00, 0]), // 0
     wasmName("runtime_net").concat(wasmName("send"), [0x00, 1]), // 1
@@ -580,20 +580,20 @@ export function buildNetForkChildSigpipeWasm(
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_close"), [0x00, 4]), // 8
     wasmName("wasi_snapshot_preview1").concat(wasmName("fd_write"), [0x00, 0]), // 9
     wasmName("wasi_snapshot_preview1").concat(wasmName("proc_exit"), [0x00, 5]), // 10
-  ];
-  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 10, 0x0b];
+  ]
+  const failIfNonZero = (code: number) => [0x04, 0x40, ...i32Const(code), 0x10, 10, 0x0b]
   const ignoreSetup =
-    mode === "ignore" ? [...i32Const(13), ...i32Const(1), 0x10, 7, ...failIfNonZero(11)] : [];
-  let afterSendInChild: number[];
+    mode === "ignore" ? [...i32Const(13), ...i32Const(1), 0x10, 7, ...failIfNonZero(11)] : []
+  let afterSendInChild: number[]
   if (mode === "ignore") {
     // Child survived SIGPIPE: exit child cleanly with send's errno (64 = EPIPE), then restore parent.
-    afterSendInChild = [0x20, 3, 0x10, 4, 0x1a];
+    afterSendInChild = [0x20, 3, 0x10, 4, 0x1a]
   } else if (mode === "post-landing-trap") {
     // Child already landed on SIGPIPE: calling runtime_net.shutdown before fork_restore MUST trap!
-    afterSendInChild = [0x20, 0, ...i32Const(2), 0x10, 2, 0x1a];
+    afterSendInChild = [0x20, 0, ...i32Const(2), 0x10, 2, 0x1a]
   } else {
     // Default SIGPIPE already committed signaled exit + pendingLanding: restore parent immediately.
-    afterSendInChild = [];
+    afterSendInChild = []
   }
   const body = [
     0x01,
@@ -686,10 +686,10 @@ export function buildNetForkChildSigpipeWasm(
     0x10,
     10,
     0x0b,
-  ];
+  ]
   const dataSegments = [
     [0x00, ...i32Const(128), 0x0b, ...uleb(boomBytes.byteLength), ...Array.from(boomBytes)],
-  ];
+  ]
   return assembleWasmModule({
     types,
     imports,
@@ -697,5 +697,5 @@ export function buildNetForkChildSigpipeWasm(
     startFuncIndex: 11,
     body,
     dataSegments,
-  });
+  })
 }

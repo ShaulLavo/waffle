@@ -1,15 +1,15 @@
 export interface NlCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly input: string | readonly number[];
-  readonly files?: Readonly<Record<string, string>>;
-  readonly status: number;
-  readonly kind?: "unsupported" | "metadata";
+  readonly name: string
+  readonly args: readonly string[]
+  readonly input: string | readonly number[]
+  readonly files?: Readonly<Record<string, string>>
+  readonly status: number
+  readonly kind?: "unsupported" | "metadata"
 }
 
-const document = "alpha\n\nbeta\n \n\t\ngamma\n";
-const breDocument = "a\naa\naaa\na+\n(a)\na|b\nb\nab\nabab\nx^y\nx$y\n123\n\n";
-const pages = "\\:\\:\\:\nheading\n\\:\\:\nbody\n\n\\:\nfooter\n\\:\\:\\:\nnext\n\\:\\:\nlast\n";
+const document = "alpha\n\nbeta\n \n\t\ngamma\n"
+const breDocument = "a\naa\naaa\na+\n(a)\na|b\nb\nab\nabab\nx^y\nx$y\n123\n\n"
+const pages = "\\:\\:\\:\nheading\n\\:\\:\nbody\n\n\\:\nfooter\n\\:\\:\\:\nnext\n\\:\\:\nlast\n"
 
 export const nlCases: readonly NlCase[] = [
   { name: "default stdin", args: [], input: document, status: 0 },
@@ -189,4 +189,4 @@ export const nlCases: readonly NlCase[] = [
   },
   { name: "help", args: ["--help"], input: "", status: 0, kind: "metadata" },
   { name: "version", args: ["--version"], input: "", status: 0, kind: "metadata" },
-];
+]

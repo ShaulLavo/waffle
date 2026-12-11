@@ -1,12 +1,12 @@
-import { Wasi } from "../../core/wasi.js";
+import { Wasi } from "../../core/wasi.js"
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
   RIGHT_FD_SEEK,
   RIGHT_FD_TELL,
-} from "../../core/rights.js";
-import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
-import { guestModule } from "./publication-wasm.js";
+} from "../../core/rights.js"
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js"
+import { guestModule } from "./publication-wasm.js"
 
 const wasiMod = guestModule("wasi_snapshot_preview1", [
   {
@@ -14,12 +14,12 @@ const wasiMod = guestModule("wasi_snapshot_preview1", [
     parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
   },
   { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
-]);
+])
 
 self.onmessage = ({ data }: MessageEvent<{ connection: VfsConnection }>) => {
-  const client = new VfsRuntimeClient(data.connection);
+  const client = new VfsRuntimeClient(data.connection)
   try {
-    const memory = new WebAssembly.Memory({ initial: 4 });
+    const memory = new WebAssembly.Memory({ initial: 4 })
     const wasi = new Wasi({
       args: ["worker"],
       env: {},
@@ -29,34 +29,34 @@ self.onmessage = ({ data }: MessageEvent<{ connection: VfsConnection }>) => {
       stdout() {},
       stderr() {},
       sleep() {},
-    });
-    const imports = wasi.imports(wasiMod);
-    const instance = new WebAssembly.Instance(wasiMod, imports);
-    wasi.start(instance);
+    })
+    const imports = wasi.imports(wasiMod)
+    const instance = new WebAssembly.Instance(wasiMod, imports)
+    wasi.start(instance)
     const exports = imports.wasi_snapshot_preview1 as Record<
       string,
       (...args: (number | bigint)[]) => number
-    >;
-    const bytes = new Uint8Array(memory.buffer);
-    const view = new DataView(memory.buffer);
-    const encoded = new TextEncoder().encode("etc/machine-id");
-    bytes.set(encoded, 1024);
-    const rights = RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL | RIGHT_FD_FILESTAT_GET;
-    const errno = exports.path_open!(3, 1, 1024, encoded.length, 0, rights, 0n, 0, 2048);
+    >
+    const bytes = new Uint8Array(memory.buffer)
+    const view = new DataView(memory.buffer)
+    const encoded = new TextEncoder().encode("etc/machine-id")
+    bytes.set(encoded, 1024)
+    const rights = RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL | RIGHT_FD_FILESTAT_GET
+    const errno = exports.path_open!(3, 1, 1024, encoded.length, 0, rights, 0n, 0, 2048)
     if (errno !== 0) {
-      self.postMessage({ machineId: client.machineId, errno, text: "" });
-      return;
+      self.postMessage({ machineId: client.machineId, errno, text: "" })
+      return
     }
-    const fd = view.getUint32(2048, true);
-    view.setUint32(4096, 4200, true);
-    view.setUint32(4100, 64, true);
-    const readErrno = exports.fd_read!(fd, 4096, 1, 4120);
-    const count = view.getUint32(4120, true);
-    const text = new TextDecoder().decode(bytes.subarray(4200, 4200 + count));
-    self.postMessage({ machineId: client.machineId, errno: readErrno, text });
+    const fd = view.getUint32(2048, true)
+    view.setUint32(4096, 4200, true)
+    view.setUint32(4100, 64, true)
+    const readErrno = exports.fd_read!(fd, 4096, 1, 4120)
+    const count = view.getUint32(4120, true)
+    const text = new TextDecoder().decode(bytes.subarray(4200, 4200 + count))
+    self.postMessage({ machineId: client.machineId, errno: readErrno, text })
   } catch (error) {
-    self.postMessage({ error: error instanceof Error ? error.message : String(error) });
+    self.postMessage({ error: error instanceof Error ? error.message : String(error) })
   } finally {
-    client.dispose();
+    client.dispose()
   }
-};
+}

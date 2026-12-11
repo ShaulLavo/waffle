@@ -2,29 +2,29 @@ import {
   INTERRUPT_INTERVAL,
   INTERRUPT_POLICY,
   INTERRUPT_REWRITER_REVISION,
-} from "./rewriter-internal.js";
-import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js";
+} from "./rewriter-internal.js"
+import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
 
-export { INTERRUPT_INTERVAL, INTERRUPT_POLICY };
-export const ADMITTED_CACHE_PREFIX = "waffle-admitted:";
-export const ADMITTED_DIGEST_HEADER = "x-waffle-admitted-sha256";
+export { INTERRUPT_INTERVAL, INTERRUPT_POLICY }
+export const ADMITTED_CACHE_PREFIX = "waffle-admitted:"
+export const ADMITTED_DIGEST_HEADER = "x-waffle-admitted-sha256"
 export const ADMITTED_STORE_LIMITS = Object.freeze({
   maxEntries: 32,
   maxEntryBytes: 48 * 1024 * 1024,
   maxTotalBytes: 192 * 1024 * 1024,
-});
-type StoreLimits = { readonly [Key in keyof typeof ADMITTED_STORE_LIMITS]: number };
+})
+type StoreLimits = { readonly [Key in keyof typeof ADMITTED_STORE_LIMITS]: number }
 
 export function interruptTransformId(
   limits: StoreLimits = ADMITTED_STORE_LIMITS,
   profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
 ): string {
-  return `interrupt-r${INTERRUPT_REWRITER_REVISION}-${INTERRUPT_POLICY}-${INTERRUPT_INTERVAL}-${profile}-e${limits.maxEntries}-b${limits.maxEntryBytes}-t${limits.maxTotalBytes}`;
+  return `interrupt-r${INTERRUPT_REWRITER_REVISION}-${INTERRUPT_POLICY}-${INTERRUPT_INTERVAL}-${profile}-e${limits.maxEntries}-b${limits.maxEntryBytes}-t${limits.maxTotalBytes}`
 }
 
 export interface AdmittedEntry {
-  readonly response: Response;
-  readonly admittedSha256: string;
+  readonly response: Response
+  readonly admittedSha256: string
 }
 
 /** Trusted app cache only. Body hashes detect corruption, not a same-origin forger who can
@@ -33,20 +33,20 @@ export interface AdmittedEntry {
  * No guest or process authority belongs in this store.
  */
 export interface AdmittedModuleStore {
-  open(sourceSha256: string, profile?: InterruptRewriteProfile): Promise<AdmittedEntry | undefined>;
+  open(sourceSha256: string, profile?: InterruptRewriteProfile): Promise<AdmittedEntry | undefined>
   put(
     sourceSha256: string,
     admitted: Uint8Array<ArrayBuffer>,
     profile?: InterruptRewriteProfile,
-  ): Promise<void>;
-  evict(sourceSha256: string, profile?: InterruptRewriteProfile): Promise<void>;
+  ): Promise<void>
+  evict(sourceSha256: string, profile?: InterruptRewriteProfile): Promise<void>
 }
 
 export function programTime(): number | undefined {
   try {
-    return performance.now();
+    return performance.now()
   } catch {
-    return undefined;
+    return undefined
   }
 }
 
@@ -56,11 +56,11 @@ export function programStage(
   detail: object,
   end?: number,
 ): void {
-  if (start === undefined) return;
+  if (start === undefined) return
   try {
-    const finished = end ?? programTime();
-    if (finished === undefined) return;
-    performance.measure(`waffle:program:${stage}`, { start, end: finished, detail });
+    const finished = end ?? programTime()
+    if (finished === undefined) return
+    performance.measure(`waffle:program:${stage}`, { start, end: finished, detail })
   } catch {
     // Diagnostics must never replace a loader result or failure.
   }
@@ -72,12 +72,12 @@ export function storeError(
   error: unknown,
   bytes = 0,
 ): void {
-  programStage("store-error", start, { bytes, operation, error: typeof error });
+  programStage("store-error", start, { bytes, operation, error: typeof error })
 }
 
 export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
 export function admittedKey(
@@ -86,33 +86,33 @@ export function admittedKey(
   limits: StoreLimits = ADMITTED_STORE_LIMITS,
   profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
 ): string {
-  return `${origin}/__waffle/admitted/${interruptTransformId(limits, profile)}/${sourceSha256}.wasm`;
+  return `${origin}/__waffle/admitted/${interruptTransformId(limits, profile)}/${sourceSha256}.wasm`
 }
 
 function entrySize(response: Response, limits: StoreLimits): number | undefined {
-  const text = response.headers.get("content-length");
-  if (!text || !/^[1-9][0-9]*$/.test(text)) return undefined;
-  const size = Number(text);
-  return Number.isSafeInteger(size) && size <= limits.maxEntryBytes ? size : undefined;
+  const text = response.headers.get("content-length")
+  if (!text || !/^[1-9][0-9]*$/.test(text)) return undefined
+  const size = Number(text)
+  return Number.isSafeInteger(size) && size <= limits.maxEntryBytes ? size : undefined
 }
 
 function admittedEntry(response: Response, limits: StoreLimits): AdmittedEntry | undefined {
-  const digest = response.headers.get(ADMITTED_DIGEST_HEADER);
-  if (!digest || !/^[a-f0-9]{64}$/.test(digest)) return undefined;
-  if (entrySize(response, limits) === undefined) return undefined;
-  if (response.headers.get("content-type") !== "application/wasm") return undefined;
-  if (response.headers.has("content-encoding")) return undefined;
-  return { response, admittedSha256: digest };
+  const digest = response.headers.get(ADMITTED_DIGEST_HEADER)
+  if (!digest || !/^[a-f0-9]{64}$/.test(digest)) return undefined
+  if (entrySize(response, limits) === undefined) return undefined
+  if (response.headers.get("content-type") !== "application/wasm") return undefined
+  if (response.headers.has("content-encoding")) return undefined
+  return { response, admittedSha256: digest }
 }
 
 /** Serializes this realm's mutations, not loads or cross-tab writes. Other tabs can trim
  * concurrently; a missing entry is always a normal admission miss.
  */
 export class CacheStorageAdmittedStore implements AdmittedModuleStore {
-  private maintenance: Promise<void> = Promise.resolve();
-  private initialized: Promise<void> | undefined;
+  private maintenance: Promise<void> = Promise.resolve()
+  private initialized: Promise<void> | undefined
   private name(profile: InterruptRewriteProfile): string {
-    return ADMITTED_CACHE_PREFIX + interruptTransformId(this.limits, profile);
+    return ADMITTED_CACHE_PREFIX + interruptTransformId(this.limits, profile)
   }
 
   constructor(
@@ -122,18 +122,18 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
   ) {}
 
   private initialize(): Promise<void> {
-    return (this.initialized ??= this.removeObsolete());
+    return (this.initialized ??= this.removeObsolete())
   }
 
   private async removeObsolete(): Promise<void> {
-    const names = await this.storage.keys();
+    const names = await this.storage.keys()
     for (const name of names) {
       if (
         name.startsWith(ADMITTED_CACHE_PREFIX) &&
         name !== this.name(InterruptProfile.Ordinary) &&
         name !== this.name(InterruptProfile.Supervised)
       )
-        await this.storage.delete(name);
+        await this.storage.delete(name)
     }
   }
 
@@ -141,19 +141,19 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     hash: string,
     profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   ): Promise<AdmittedEntry | undefined> {
-    const start = programTime();
+    const start = programTime()
     try {
-      await this.initialize();
-      const cache = await this.storage.open(this.name(profile));
-      const response = await cache.match(admittedKey(this.origin, hash, this.limits, profile));
-      if (!response) return undefined;
-      const entry = admittedEntry(response, this.limits);
-      if (!entry) await this.evict(hash, profile);
-      return entry;
+      await this.initialize()
+      const cache = await this.storage.open(this.name(profile))
+      const response = await cache.match(admittedKey(this.origin, hash, this.limits, profile))
+      if (!response) return undefined
+      const entry = admittedEntry(response, this.limits)
+      if (!entry) await this.evict(hash, profile)
+      return entry
     } catch (error) {
-      this.initialized = undefined;
-      storeError("open", start, error);
-      return undefined;
+      this.initialized = undefined
+      storeError("open", start, error)
+      return undefined
     }
   }
 
@@ -162,10 +162,10 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     admitted: Uint8Array<ArrayBuffer>,
     profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   ): Promise<void> {
-    if (admitted.byteLength > this.limits.maxEntryBytes) return Promise.resolve();
-    const pending = this.maintenance.then(() => this.write(hash, admitted, profile));
-    this.maintenance = pending;
-    return pending;
+    if (admitted.byteLength > this.limits.maxEntryBytes) return Promise.resolve()
+    const pending = this.maintenance.then(() => this.write(hash, admitted, profile))
+    this.maintenance = pending
+    return pending
   }
 
   private async write(
@@ -173,12 +173,12 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     admitted: Uint8Array<ArrayBuffer>,
     profile: InterruptRewriteProfile,
   ): Promise<void> {
-    const start = programTime();
+    const start = programTime()
     try {
-      await this.initialize();
-      const digest = await sha256Hex(admitted);
-      const cache = await this.storage.open(this.name(profile));
-      const key = admittedKey(this.origin, hash, this.limits, profile);
+      await this.initialize()
+      const digest = await sha256Hex(admitted)
+      const cache = await this.storage.open(this.name(profile))
+      const key = admittedKey(this.origin, hash, this.limits, profile)
       await cache.put(
         key,
         new Response(admitted, {
@@ -188,62 +188,62 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
             [ADMITTED_DIGEST_HEADER]: digest,
           },
         }),
-      );
-      await this.trim(cache);
-      programStage("store-put", start, { bytes: admitted.byteLength });
+      )
+      await this.trim(cache)
+      programStage("store-put", start, { bytes: admitted.byteLength })
     } catch (error) {
-      this.initialized = undefined;
-      storeError("put", start, error, admitted.byteLength);
+      this.initialized = undefined
+      storeError("put", start, error, admitted.byteLength)
     }
   }
 
   private async trim(cache: Cache): Promise<void> {
-    const entries: { key: Request; size: number }[] = [];
-    let total = 0;
+    const entries: { key: Request; size: number }[] = []
+    let total = 0
     for (const key of await cache.keys()) {
-      const response = await cache.match(key);
-      const size = response && entrySize(response, this.limits);
+      const response = await cache.match(key)
+      const size = response && entrySize(response, this.limits)
       if (size === undefined) {
-        await cache.delete(key);
-        continue;
+        await cache.delete(key)
+        continue
       }
-      entries.push({ key, size });
-      total += size;
+      entries.push({ key, size })
+      total += size
     }
-    let remaining = entries.length;
+    let remaining = entries.length
     for (const entry of entries) {
-      if (remaining <= this.limits.maxEntries && total <= this.limits.maxTotalBytes) break;
-      await cache.delete(entry.key);
-      total -= entry.size;
-      remaining--;
+      if (remaining <= this.limits.maxEntries && total <= this.limits.maxTotalBytes) break
+      await cache.delete(entry.key)
+      total -= entry.size
+      remaining--
     }
   }
 
   evict(hash: string, profile: InterruptRewriteProfile = InterruptProfile.Ordinary): Promise<void> {
-    const pending = this.maintenance.then(() => this.remove(hash, profile));
-    this.maintenance = pending;
-    return pending;
+    const pending = this.maintenance.then(() => this.remove(hash, profile))
+    this.maintenance = pending
+    return pending
   }
 
   private async remove(hash: string, profile: InterruptRewriteProfile): Promise<void> {
-    const start = programTime();
+    const start = programTime()
     try {
-      const cache = await this.storage.open(this.name(profile));
-      await cache.delete(admittedKey(this.origin, hash, this.limits, profile));
+      const cache = await this.storage.open(this.name(profile))
+      await cache.delete(admittedKey(this.origin, hash, this.limits, profile))
     } catch (error) {
-      storeError("evict", start, error);
+      storeError("evict", start, error)
     }
   }
 }
 
 export function cacheStorageAdmittedStore(): AdmittedModuleStore | null {
-  const start = programTime();
+  const start = programTime()
   try {
-    if (!globalThis.caches || typeof WebAssembly.compileStreaming !== "function") return null;
-    if (typeof location === "undefined" || !/^https?:\/\//.test(location.origin)) return null;
-    return new CacheStorageAdmittedStore(globalThis.caches, location.origin);
+    if (!globalThis.caches || typeof WebAssembly.compileStreaming !== "function") return null
+    if (typeof location === "undefined" || !/^https?:\/\//.test(location.origin)) return null
+    return new CacheStorageAdmittedStore(globalThis.caches, location.origin)
   } catch (error) {
-    storeError("capability", start, error);
-    return null;
+    storeError("capability", start, error)
+    return null
   }
 }

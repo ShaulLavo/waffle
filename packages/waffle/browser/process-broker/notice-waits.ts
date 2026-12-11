@@ -1,17 +1,17 @@
 /** A kernel request waiting for a notice, bound to its installer's root when known. */
 interface Waiter {
-  readonly rootPid: number | undefined;
-  readonly wake: () => void;
+  readonly rootPid: number | undefined
+  readonly wake: () => void
 }
 
 export interface NoticeWaitsHost {
   /** The root of the live process with fs context `context`; `undefined` once it is gone. */
-  rootOf(context: number): number | undefined;
+  rootOf(context: number): number | undefined
   /**
    * Every live image of root `rootPid` (of every root, when `undefined`) has had each notice it
    * counted dispatched. An image whose join released before then lost the rest with it.
    */
-  noticesArrived(rootPid: number | undefined): boolean;
+  noticesArrived(rootPid: number | undefined): boolean
 }
 
 /**
@@ -26,7 +26,7 @@ export interface NoticeWaitsHost {
  * the notice was delivered. When the installer's process is gone, every root's images are checked.
  */
 export class NoticeWaits {
-  readonly #waiting = new Map<string, Waiter[]>();
+  readonly #waiting = new Map<string, Waiter[]>()
 
   constructor(private readonly host: NoticeWaitsHost) {}
 
@@ -35,21 +35,21 @@ export class NoticeWaits {
    * counted notice in flight. The caller then looks `id` up again.
    */
   until(id: string, rootPid: number | undefined): Promise<void> {
-    if (this.host.noticesArrived(rootPid)) return Promise.resolve();
+    if (this.host.noticesArrived(rootPid)) return Promise.resolve()
     return new Promise((wake) => {
-      const waiter = { rootPid, wake };
-      const waiting = this.#waiting.get(id);
-      if (waiting) waiting.push(waiter);
-      else this.#waiting.set(id, [waiter]);
-    });
+      const waiter = { rootPid, wake }
+      const waiting = this.#waiting.get(id)
+      if (waiting) waiting.push(waiter)
+      else this.#waiting.set(id, [waiter])
+    })
   }
 
   /** `id`'s notice arrived, or `id` was settled otherwise: its requests look it up again. */
   arrived(id: string): void {
-    const waiting = this.#waiting.get(id);
-    if (!waiting) return;
-    this.#waiting.delete(id);
-    for (const waiter of waiting) waiter.wake();
+    const waiting = this.#waiting.get(id)
+    if (!waiting) return
+    this.#waiting.delete(id)
+    for (const waiter of waiting) waiter.wake()
   }
 
   /**
@@ -58,18 +58,18 @@ export class NoticeWaits {
    */
   noticed(rootPid: number): void {
     for (const [id, waiting] of this.#waiting) {
-      const kept = waiting.filter((waiter) => !this.#lost(waiter, rootPid));
-      if (kept.length === waiting.length) continue;
-      if (kept.length) this.#waiting.set(id, kept);
-      else this.#waiting.delete(id);
+      const kept = waiting.filter((waiter) => !this.#lost(waiter, rootPid))
+      if (kept.length === waiting.length) continue
+      if (kept.length) this.#waiting.set(id, kept)
+      else this.#waiting.delete(id)
     }
   }
 
   /** Wakes `waiter` when its notice can no longer arrive. */
   #lost(waiter: Waiter, rootPid: number): boolean {
-    if (waiter.rootPid !== undefined && waiter.rootPid !== rootPid) return false;
-    if (!this.host.noticesArrived(waiter.rootPid)) return false;
-    waiter.wake();
-    return true;
+    if (waiter.rootPid !== undefined && waiter.rootPid !== rootPid) return false
+    if (!this.host.noticesArrived(waiter.rootPid)) return false
+    waiter.wake()
+    return true
   }
 }

@@ -1,12 +1,12 @@
-import { createRequire } from "node:module";
-import { format } from "node:util";
+import { createRequire } from "node:module"
+import { format } from "node:util"
 
-type DebugLog = (this: { namespace?: string } | undefined, ...args: unknown[]) => void;
+type DebugLog = (this: { namespace?: string } | undefined, ...args: unknown[]) => void
 type PlaywrightDebug = {
-  enable(namespaces: string): void;
-  namespaces: string;
-  log: DebugLog;
-};
+  enable(namespaces: string): void
+  namespaces: string
+  log: DebugLog
+}
 
 /**
  * The debug instance the installed Playwright logs through. It lives in playwright-core, which
@@ -15,13 +15,13 @@ type PlaywrightDebug = {
  */
 function playwrightDebug(): PlaywrightDebug | undefined {
   try {
-    const fromPlaywright = createRequire(import.meta.resolve("playwright"));
+    const fromPlaywright = createRequire(import.meta.resolve("playwright"))
     const { debug } = fromPlaywright("playwright-core/lib/utilsBundle") as {
-      debug?: PlaywrightDebug;
-    };
-    return typeof debug?.enable === "function" ? debug : undefined;
+      debug?: PlaywrightDebug
+    }
+    return typeof debug?.enable === "function" ? debug : undefined
   } catch {
-    return undefined;
+    return undefined
   }
 }
 
@@ -31,19 +31,19 @@ function playwrightDebug(): PlaywrightDebug | undefined {
  * native stdout and stderr (`[pid=N][out]`, `[pid=N][err]`), and how it exited.
  */
 export function forwardBrowserLog(sink: (line: string) => void): () => void {
-  const debug = playwrightDebug();
-  if (!debug) return () => {};
-  const { namespaces, log } = debug;
-  debug.enable(namespaces ? `${namespaces},pw:browser` : "pw:browser");
+  const debug = playwrightDebug()
+  if (!debug) return () => {}
+  const { namespaces, log } = debug
+  debug.enable(namespaces ? `${namespaces},pw:browser` : "pw:browser")
   debug.log = function (...args) {
     if (this?.namespace !== "pw:browser") {
-      log.apply(this, args);
-      return;
+      log.apply(this, args)
+      return
     }
-    sink(format(...args));
-  };
+    sink(format(...args))
+  }
   return () => {
-    debug.log = log;
-    debug.enable(namespaces ?? "");
-  };
+    debug.log = log
+    debug.enable(namespaces ?? "")
+  }
 }

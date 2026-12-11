@@ -1,6 +1,6 @@
-import { describeFailure, failStart } from "../owner-record.ts";
-import type { OwnerControlMessage } from "../../proc/owner/service.ts";
-import type { OwnerWatchSetup } from "../owner-watch.ts";
+import { describeFailure, failStart } from "../owner-record.ts"
+import type { OwnerControlMessage } from "../../proc/owner/service.ts"
+import type { OwnerWatchSetup } from "../owner-watch.ts"
 
 /**
  * The bootstrap of the harness's owner thread, for tests whose guest client spawns with the
@@ -13,35 +13,35 @@ import type { OwnerWatchSetup } from "../owner-watch.ts";
  * An `echo` returns after every launch the owner already posted, because each spawn without a
  * kernel call finishes within the turn that claimed it.
  */
-declare const self: Worker;
-type HarnessMessage = OwnerControlMessage | OwnerWatchSetup | { type: "echo"; id: number };
+declare const self: Worker
+type HarnessMessage = OwnerControlMessage | OwnerWatchSetup | { type: "echo"; id: number }
 
-let handle: ((message: OwnerControlMessage) => void) | undefined;
-const waiting: HarnessMessage[] = [];
+let handle: ((message: OwnerControlMessage) => void) | undefined
+const waiting: HarnessMessage[] = []
 self.onmessage = (event: MessageEvent) => {
-  const message = event.data as HarnessMessage;
+  const message = event.data as HarnessMessage
   if (message.type === "watch") {
-    void start(message);
-    return;
+    void start(message)
+    return
   }
-  if (handle) dispatch(handle, message);
-  else waiting.push(message);
-};
+  if (handle) dispatch(handle, message)
+  else waiting.push(message)
+}
 
 async function start(setup: OwnerWatchSetup): Promise<void> {
-  let serve: (message: OwnerControlMessage) => void;
+  let serve: (message: OwnerControlMessage) => void
   try {
-    const module = (await import(setup.module)) as typeof import("./owner-harness-service.ts");
-    serve = module.serveOwner(setup);
+    const module = (await import(setup.module)) as typeof import("./owner-harness-service.ts")
+    serve = module.serveOwner(setup)
   } catch (error) {
-    failStart(setup.ready, setup.diagnostic, describeFailure(error));
-    return;
+    failStart(setup.ready, setup.diagnostic, describeFailure(error))
+    return
   }
-  handle = serve;
-  for (const message of waiting.splice(0)) dispatch(serve, message);
+  handle = serve
+  for (const message of waiting.splice(0)) dispatch(serve, message)
 }
 
 function dispatch(serve: (message: OwnerControlMessage) => void, message: HarnessMessage): void {
-  if (message.type === "echo") self.postMessage(message);
-  else if (message.type !== "watch") serve(message);
+  if (message.type === "echo") self.postMessage(message)
+  else if (message.type !== "watch") serve(message)
 }

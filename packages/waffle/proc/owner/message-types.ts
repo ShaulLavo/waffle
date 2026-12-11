@@ -1,4 +1,4 @@
-import { objectFreeze } from "../intrinsics/core.ts";
+import { objectFreeze } from "../intrinsics/core.ts"
 
 /** The `type` of each page-to-owner message on the owner Worker's own channel. */
 export const OwnerControlType = objectFreeze({
@@ -34,7 +34,7 @@ export const OwnerControlType = objectFreeze({
   CONFIRM_PROCESS: "confirm-process",
   FORK_CONTEXT_FENCED: "fork-context-fenced",
   FORK_CONTEXT_RESUMED: "fork-context-resumed",
-});
+})
 
 /** The `type` of each owner-to-page message. */
 export const OwnerPageType = objectFreeze({
@@ -56,4 +56,4 @@ export const OwnerPageType = objectFreeze({
   HOST_TTY_READ_REPLY: "host-tty-read-reply",
   FENCE_FORK_CONTEXT: "fence-fork-context",
   RESUME_FORK_CONTEXT: "resume-fork-context",
-});
+})

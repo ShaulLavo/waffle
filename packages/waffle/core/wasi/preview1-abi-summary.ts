@@ -6,20 +6,20 @@
 
 export type DefaultLauncherAbiSummary =
   | { readonly valid: true }
-  | { readonly valid: false; readonly reason: string };
+  | { readonly valid: false; readonly reason: string }
 
-const defaultLauncherSummaries = new WeakMap<WebAssembly.Module, DefaultLauncherAbiSummary>();
+const defaultLauncherSummaries = new WeakMap<WebAssembly.Module, DefaultLauncherAbiSummary>()
 
 /** Record the inspector's verdict for `module`; only `recordDefaultLauncherAbi` calls this. */
 export function rememberDefaultLauncherAbi(
   module: WebAssembly.Module,
   summary: DefaultLauncherAbiSummary,
 ): void {
-  defaultLauncherSummaries.set(module, summary);
+  defaultLauncherSummaries.set(module, summary)
 }
 
 export function defaultLauncherAbiSummary(
   module: WebAssembly.Module,
 ): DefaultLauncherAbiSummary | undefined {
-  return defaultLauncherSummaries.get(module);
+  return defaultLauncherSummaries.get(module)
 }

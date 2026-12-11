@@ -1,8 +1,8 @@
 export interface DfCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly status: number;
-  readonly metadata?: "help" | "version";
+  readonly name: string
+  readonly args: readonly string[]
+  readonly status: number
+  readonly metadata?: "help" | "version"
 }
 
 // File is the only selected output field. Never record owner filesystem usage or mounts.
@@ -23,11 +23,11 @@ export const dfCases: readonly DfCase[] = [
   { name: "unknown option", args: ["--not-a-df-option", "input"], status: 1 },
   { name: "help", args: ["--help"], status: 0, metadata: "help" },
   { name: "version", args: ["--version"], status: 0, metadata: "version" },
-];
+]
 
 export const unsupportedDfCases = [
   "Guest filesystem capacity, free and available blocks, block units, and inode capacity",
   "Guest mount enumeration, identity, filesystem type, local and remote filtering",
   "Guest execution, lazy loading, removal, and archive qualification until the ABI exists",
   "Host-wide no-operand df, --all, --sync, mount fields, and capacity output in this oracle",
-] as const;
+] as const

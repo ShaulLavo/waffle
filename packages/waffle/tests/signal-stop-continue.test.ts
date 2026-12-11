@@ -1,12 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { controlLoad, controlStore } from "../proc/control.js";
+import { afterEach, describe, expect, test } from "bun:test"
+import { controlLoad, controlStore } from "../proc/control.js"
 import {
   collectDirectoryProcess,
   confirmDirectoryProcess,
   directoryState,
   findDirectoryProcess,
   reserveDirectoryProcess,
-} from "../proc/directory.js";
+} from "../proc/directory.js"
 import {
   claimOutcome,
   claimWaitEvent,
@@ -17,12 +17,12 @@ import {
   publishWaitContEvent,
   publishWaitStopEvent,
   readOutcome,
-} from "../proc/outcome.js";
+} from "../proc/outcome.js"
 import {
   allocateOwnerRequestArea,
   OwnerRequestLane,
   type OwnerRequestArea,
-} from "../proc/owner/lane.js";
+} from "../proc/owner/lane.js"
 import {
   encodeOwnerKillGroup,
   encodeOwnerKillPid,
@@ -34,8 +34,8 @@ import {
   encodeOwnerTtyOpenPeer,
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
-} from "../proc/owner/request-codec.js";
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
+} from "../proc/owner/request-codec.js"
+import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js"
 import {
   addLogicalMember,
   createLogicalStopStore,
@@ -45,8 +45,8 @@ import {
   reconcilePendingLogicalStops,
   removeLogicalMember,
   requestLogicalStop,
-} from "../proc/owner/stop.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
+} from "../proc/owner/stop.js"
+import { PipePublicationRegistry } from "../proc/pipes.js"
 import {
   JOB_STOP_ACK_FUTEX,
   jobStopSignal,
@@ -55,11 +55,11 @@ import {
   SignalDisposition,
   SignalMaskHow,
   SignalClaim,
-} from "../proc/signals.js";
-import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js";
-import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js";
-import { ExecutableRegistry } from "../proc/registry.js";
-import { ProcessSupervisor } from "../proc/supervisor.js";
+} from "../proc/signals.js"
+import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js"
+import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js"
+import { ExecutableRegistry } from "../proc/registry.js"
+import { ProcessSupervisor } from "../proc/supervisor.js"
 import {
   checkedWaitFlags,
   ProcessErrno,
@@ -67,33 +67,33 @@ import {
   Signal,
   WaitFlag,
   type SpawnRequest,
-} from "../proc/types.js";
+} from "../proc/types.js"
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   type WorkerProcessOwner,
   type WorkerProcessTransport,
-} from "../proc/worker-client.js";
-import { DescriptorTable } from "../core/descriptors.js";
-import type { OwnerRoot } from "../proc/owner/spawn.js";
-import { RunState } from "../proc/directory/admission.js";
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+} from "../proc/worker-client.js"
+import { DescriptorTable } from "../core/descriptors.js"
+import type { OwnerRoot } from "../proc/owner/spawn.js"
+import { RunState } from "../proc/directory/admission.js"
+import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
-const cleanup: (() => void | Promise<void>)[] = [];
+const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step();
-});
+  for (const step of cleanup.splice(0).reverse()) await step()
+})
 
 const testCodec = {
   export() {
-    return { kind: "filesystem", resource: "file", kernelFd: 5 };
+    return { kind: "filesystem", resource: "file", kernelFd: 5 }
   },
   import(): never {
-    throw new Error("unused");
+    throw new Error("unused")
   },
   discard() {},
-};
+}
 
 const spawnReq = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   executable: "fixture",
@@ -103,38 +103,38 @@ const spawnReq = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   job: -1,
   fds: [],
   ...overrides,
-});
+})
 
 /** The filesystem context the direct owner's root runs in. */
-const ROOT_CONTEXT = 77;
+const ROOT_CONTEXT = 77
 
 function setupDirectOwner() {
-  const launches = new Map<number, WorkerProcessTransport>();
-  const notices: Extract<OwnerPageMessage, { type: "signal-notice" }>[] = [];
-  const errors: unknown[] = [];
-  const doorbell = new SharedArrayBuffer(8);
-  const fault = new SharedArrayBuffer(4);
-  const root = createWorkerProcessTransport({ capacity: 32 });
-  const registry = new PipePublicationRegistry({ processCapacity: 32, cellsPerProcess: 4 });
-  const ttyTable = allocateTtyTable();
-  const vfsAllocator = new SharedArrayBuffer(8);
-  Atomics.store(new Int32Array(vfsAllocator), 1, 1000);
-  const ports: MessagePort[] = [];
-  let nextKey = 1;
+  const launches = new Map<number, WorkerProcessTransport>()
+  const notices: Extract<OwnerPageMessage, { type: "signal-notice" }>[] = []
+  const errors: unknown[] = []
+  const doorbell = new SharedArrayBuffer(8)
+  const fault = new SharedArrayBuffer(4)
+  const root = createWorkerProcessTransport({ capacity: 32 })
+  const registry = new PipePublicationRegistry({ processCapacity: 32, cellsPerProcess: 4 })
+  const ttyTable = allocateTtyTable()
+  const vfsAllocator = new SharedArrayBuffer(8)
+  Atomics.store(new Int32Array(vfsAllocator), 1, 1000)
+  const ports: MessagePort[] = []
+  let nextKey = 1
 
   const service = new ProcessOwnerService({
     postMessage(message: OwnerPageMessage) {
-      if (message.type === "fault") errors.push(new Error(message.message));
+      if (message.type === "fault") errors.push(new Error(message.message))
       if (message.type === "launch" && message.payload.kind === "spawn") {
         launches.set(
           message.payload.transport.pid,
           message.payload.transport as WorkerProcessTransport,
-        );
+        )
       }
-      if (message.type === "signal-notice") notices.push(message);
+      if (message.type === "signal-notice") notices.push(message)
     },
-  });
-  service.handle({ type: "doorbell", doorbell });
+  })
+  service.handle({ type: "doorbell", doorbell })
   service.handle({
     type: "root",
     key: 1,
@@ -146,19 +146,19 @@ function setupDirectOwner() {
     pipeRegistry: registry.handle(),
     ttyTable,
     vfsAllocator,
-  });
+  })
 
   function registerImage(transport: WorkerProcessTransport): {
-    readonly key: number;
-    readonly owner: WorkerProcessOwner;
-    readonly area: OwnerRequestArea;
-    readonly lane: OwnerRequestLane;
-    readonly client: WorkerProcessClient;
+    readonly key: number
+    readonly owner: WorkerProcessOwner
+    readonly area: OwnerRequestArea
+    readonly lane: OwnerRequestLane
+    readonly client: WorkerProcessClient
   } {
-    const key = nextKey++;
-    const area = allocateOwnerRequestArea();
-    const channel = new MessageChannel();
-    ports.push(channel.port1, channel.port2);
+    const key = nextKey++
+    const area = allocateOwnerRequestArea()
+    const channel = new MessageChannel()
+    ports.push(channel.port1, channel.port2)
     service.handle({
       type: "image",
       key,
@@ -171,16 +171,16 @@ function setupDirectOwner() {
       caller: { contextKey: 100 + key, uid: 1000, gid: 1000, umask: 0o022 },
       lane: area.lane,
       body: area.body,
-    });
+    })
     const owner: WorkerProcessOwner = {
       lane: area.lane,
       body: area.body,
       doorbell,
       fault,
       attachments: channel.port2,
-    };
-    const descriptors = new DescriptorTable();
-    cleanup.push(() => descriptors.dispose());
+    }
+    const descriptors = new DescriptorTable()
+    cleanup.push(() => descriptors.dispose())
     const client = new WorkerProcessClient({
       signalClaim: SignalClaim.MAIN,
       transport,
@@ -188,40 +188,40 @@ function setupDirectOwner() {
       codec: testCodec,
       postMessage() {},
       processOwner: owner,
-    });
-    return { key, owner, area, lane: new OwnerRequestLane(area, doorbell), client };
+    })
+    return { key, owner, area, lane: new OwnerRequestLane(area, doorbell), client }
   }
 
   function wakeOwner(): void {
-    const fn = Reflect.get(service, "onDoorbellWake") as () => void;
-    fn.call(service);
+    const fn = Reflect.get(service, "onDoorbellWake") as () => void
+    fn.call(service)
   }
 
   async function runLane(lane: OwnerRequestLane, body: Uint8Array): Promise<number> {
-    const id = lane.publish(body);
-    wakeOwner();
-    const deadline = performance.now() + 2000;
+    const id = lane.publish(body)
+    wakeOwner()
+    const deadline = performance.now() + 2000
     while (lane.result(id) === undefined && performance.now() < deadline) {
-      await Bun.sleep(1);
-      wakeOwner();
+      await Bun.sleep(1)
+      wakeOwner()
     }
-    const res = lane.result(id);
-    if (res === undefined) throw new Error("expected owner reply");
-    return res;
+    const res = lane.result(id)
+    if (res === undefined) throw new Error("expected owner reply")
+    return res
   }
 
   function ownerRoot(): OwnerRoot {
-    const roots = Reflect.get(service, "roots") as Map<number, OwnerRoot>;
-    return roots.get(1)!;
+    const roots = Reflect.get(service, "roots") as Map<number, OwnerRoot>
+    return roots.get(1)!
   }
 
   cleanup.push(() => {
-    service.handle({ type: "release-root", key: 1 });
-    service.stop();
-    for (const p of ports) p.close();
-  });
+    service.handle({ type: "release-root", key: 1 })
+    service.stop()
+    for (const p of ports) p.close()
+  })
 
-  const rootImg = registerImage(root);
+  const rootImg = registerImage(root)
   return {
     root,
     rootImg,
@@ -233,7 +233,7 @@ function setupDirectOwner() {
     runLane,
     wakeOwner,
     ownerRoot,
-  };
+  }
 }
 
 async function spawnChild(
@@ -241,257 +241,257 @@ async function spawnChild(
   parent: ReturnType<ReturnType<typeof setupDirectOwner>["registerImage"]>,
   overrides: Partial<SpawnRequest> = {},
 ): Promise<{
-  readonly pid: number;
-  readonly transport: WorkerProcessTransport;
-  readonly img: ReturnType<ReturnType<typeof setupDirectOwner>["registerImage"]>;
+  readonly pid: number
+  readonly transport: WorkerProcessTransport
+  readonly img: ReturnType<ReturnType<typeof setupDirectOwner>["registerImage"]>
 }> {
-  const pending = publishHostSpawn(parent.client, parent.client.pid, spawnReq(overrides));
-  setup.wakeOwner();
+  const pending = publishHostSpawn(parent.client, parent.client.pid, spawnReq(overrides))
+  setup.wakeOwner()
   // Drain microtask turns for async spawn pipeline.
   for (let i = 0; i < 10; i++) {
-    await Promise.resolve();
-    setup.wakeOwner();
+    await Promise.resolve()
+    setup.wakeOwner()
   }
-  const pid = await pending;
-  const transport = setup.launches.get(pid);
-  if (!transport) throw new Error(`missing launch transport for pid ${pid}`);
-  const img = setup.registerImage(transport);
-  return { pid, transport, img };
+  const pid = await pending
+  const transport = setup.launches.get(pid)
+  if (!transport) throw new Error(`missing launch transport for pid ${pid}`)
+  const img = setup.registerImage(transport)
+  return { pid, transport, img }
 }
 
 describe("OutcomeCell live stop/continue single-CAS linearization", () => {
   test("WUNTRACED/WCONTINUED consume-once, clearWaitStopEvent preserves WCONTINUED, and terminal claimOutcome wins", () => {
-    const word = outcomeWord();
-    expect(hasWaitStopEvent(word)).toBe(false);
-    expect(hasWaitContEvent(word)).toBe(false);
-    expect(claimWaitEvent(word, WaitFlag.UNTRACED | WaitFlag.CONTINUED)).toBeNull();
+    const word = outcomeWord()
+    expect(hasWaitStopEvent(word)).toBe(false)
+    expect(hasWaitContEvent(word)).toBe(false)
+    expect(claimWaitEvent(word, WaitFlag.UNTRACED | WaitFlag.CONTINUED)).toBeNull()
 
     // Publish stop -> readable by UNTRACED only, consumed once.
-    expect(publishWaitStopEvent(word, Signal.SIGTSTP)).toBe(true);
-    expect(hasWaitStopEvent(word)).toBe(true);
-    expect(hasWaitContEvent(word)).toBe(false);
-    expect(readOutcome(word)).toBeNull();
-    expect(claimWaitEvent(word, WaitFlag.CONTINUED)).toBeNull();
+    expect(publishWaitStopEvent(word, Signal.SIGTSTP)).toBe(true)
+    expect(hasWaitStopEvent(word)).toBe(true)
+    expect(hasWaitContEvent(word)).toBe(false)
+    expect(readOutcome(word)).toBeNull()
+    expect(claimWaitEvent(word, WaitFlag.CONTINUED)).toBeNull()
     expect(claimWaitEvent(word, WaitFlag.UNTRACED)).toEqual({
       kind: "stopped",
       code: Signal.SIGTSTP,
-    });
-    expect(hasWaitStopEvent(word)).toBe(false);
-    expect(claimWaitEvent(word, WaitFlag.UNTRACED)).toBeNull();
+    })
+    expect(hasWaitStopEvent(word)).toBe(false)
+    expect(claimWaitEvent(word, WaitFlag.UNTRACED)).toBeNull()
 
     // Publish stop then continue -> continue replaces unreported stop; consumed once by WCONTINUED.
-    expect(publishWaitStopEvent(word, Signal.SIGSTOP)).toBe(true);
-    expect(publishWaitContEvent(word)).toBe(true);
-    expect(hasWaitStopEvent(word)).toBe(false);
-    expect(hasWaitContEvent(word)).toBe(true);
-    expect(claimWaitEvent(word, WaitFlag.UNTRACED)).toBeNull();
+    expect(publishWaitStopEvent(word, Signal.SIGSTOP)).toBe(true)
+    expect(publishWaitContEvent(word)).toBe(true)
+    expect(hasWaitStopEvent(word)).toBe(false)
+    expect(hasWaitContEvent(word)).toBe(true)
+    expect(claimWaitEvent(word, WaitFlag.UNTRACED)).toBeNull()
     expect(claimWaitEvent(word, WaitFlag.CONTINUED)).toEqual({
       kind: "continued",
       code: Signal.SIGCONT,
-    });
-    expect(hasWaitContEvent(word)).toBe(false);
+    })
+    expect(hasWaitContEvent(word)).toBe(false)
 
     // clearWaitStopEvent preserves an unconsumed WCONTINUED event.
-    expect(publishWaitContEvent(word)).toBe(true);
-    expect(clearWaitStopEvent(word)).toBe(true);
-    expect(hasWaitContEvent(word)).toBe(true);
+    expect(publishWaitContEvent(word)).toBe(true)
+    expect(clearWaitStopEvent(word)).toBe(true)
+    expect(hasWaitContEvent(word)).toBe(true)
 
     // Terminal outcome clears live wait bits and rejects subsequent stop/continue publications.
-    const exit = claimOutcome(word, { kind: "exited", code: 255 });
-    expect(exit).toEqual({ kind: "exited", code: 255, status: 255 });
-    expect(hasWaitStopEvent(word)).toBe(false);
-    expect(hasWaitContEvent(word)).toBe(false);
-    expect(claimWaitEvent(word, WaitFlag.UNTRACED | WaitFlag.CONTINUED)).toBeNull();
-    expect(publishWaitStopEvent(word, Signal.SIGSTOP)).toBe(false);
-    expect(publishWaitContEvent(word)).toBe(false);
-    expect(readOutcome(word)).toEqual({ kind: "exited", code: 255, status: 255 });
-  });
+    const exit = claimOutcome(word, { kind: "exited", code: 255 })
+    expect(exit).toEqual({ kind: "exited", code: 255, status: 255 })
+    expect(hasWaitStopEvent(word)).toBe(false)
+    expect(hasWaitContEvent(word)).toBe(false)
+    expect(claimWaitEvent(word, WaitFlag.UNTRACED | WaitFlag.CONTINUED)).toBeNull()
+    expect(publishWaitStopEvent(word, Signal.SIGSTOP)).toBe(false)
+    expect(publishWaitContEvent(word)).toBe(false)
+    expect(readOutcome(word)).toEqual({ kind: "exited", code: 255, status: 255 })
+  })
 
   test("terminal exit-code extremes and start-failed errnos survive prior stop/continue cycles", () => {
     for (const code of [0, 1, 126, 127, 255]) {
-      const w = outcomeWord();
-      publishWaitStopEvent(w, Signal.SIGTTIN);
-      publishWaitContEvent(w);
+      const w = outcomeWord()
+      publishWaitStopEvent(w, Signal.SIGTTIN)
+      publishWaitContEvent(w)
       expect(claimOutcome(w, { kind: "exited", code })).toEqual({
         kind: "exited",
         code,
         status: code,
-      });
-      expect(readOutcome(w)).toEqual({ kind: "exited", code, status: code });
+      })
+      expect(readOutcome(w)).toEqual({ kind: "exited", code, status: code })
     }
     for (const sig of [1, 9, 15, 34, 64]) {
-      const w = outcomeWord();
-      publishWaitStopEvent(w, Signal.SIGSTOP);
+      const w = outcomeWord()
+      publishWaitStopEvent(w, Signal.SIGSTOP)
       expect(claimOutcome(w, { kind: "signaled", code: sig })).toEqual({
         kind: "signaled",
         code: sig,
         status: 128 + sig,
-      });
+      })
     }
-    const errWord = outcomeWord();
-    publishWaitStopEvent(errWord, Signal.SIGTTOU);
+    const errWord = outcomeWord()
+    publishWaitStopEvent(errWord, Signal.SIGTTOU)
     expect(claimOutcome(errWord, { kind: "start-failed", code: 2 })).toMatchObject({
       kind: "start-failed",
       code: 2,
       error: "ENOENT",
-    });
-  });
+    })
+  })
 
   test("checkedWaitFlags validates UNTRACED and CONTINUED bits strictly", () => {
-    expect(checkedWaitFlags(0)).toBe(0);
-    expect(checkedWaitFlags(WaitFlag.UNTRACED)).toBe(2);
-    expect(checkedWaitFlags(WaitFlag.CONTINUED)).toBe(8);
-    expect(checkedWaitFlags(WaitFlag.UNTRACED | WaitFlag.CONTINUED)).toBe(10);
+    expect(checkedWaitFlags(0)).toBe(0)
+    expect(checkedWaitFlags(WaitFlag.UNTRACED)).toBe(2)
+    expect(checkedWaitFlags(WaitFlag.CONTINUED)).toBe(8)
+    expect(checkedWaitFlags(WaitFlag.UNTRACED | WaitFlag.CONTINUED)).toBe(10)
     for (const bad of [-1, 1, 4, 16, 0x100, 1.5]) {
-      expect(() => checkedWaitFlags(bad)).toThrow(ProcessError);
+      expect(() => checkedWaitFlags(bad)).toThrow(ProcessError)
     }
-  });
-});
+  })
+})
 
 describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff, and orphan lifecycle", () => {
   test("SIGSTOP requires member jobStopAck before WUNTRACED; SIGCONT clears pending stops and cancels incomplete stop preserving older WCONTINUED", async () => {
-    const setup = setupDirectOwner();
-    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
-    const childRow = findDirectoryProcess(setup.root, childPid)!;
+    const setup = setupDirectOwner()
+    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 })
+    const childRow = findDirectoryProcess(setup.root, childPid)!
 
     // Issue SIGSTOP -> jobStop becomes non-zero, but stop is NOT complete until member acks!
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGSTOP)),
-    ).toBe(0);
-    const stopWord = controlLoad(childRow.signals.jobStop!, 0);
-    expect(stopWord).not.toBe(0);
-    expect(jobStopSignal(stopWord)).toBe(Signal.SIGSTOP);
-    const token = jobStopToken(stopWord);
-    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(false);
-    expect(setup.rootImg.client.wait(setup.root.pid, childPid, WaitFlag.UNTRACED)).toBeNull();
+    ).toBe(0)
+    const stopWord = controlLoad(childRow.signals.jobStop!, 0)
+    expect(stopWord).not.toBe(0)
+    expect(jobStopSignal(stopWord)).toBe(Signal.SIGSTOP)
+    const token = jobStopToken(stopWord)
+    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(false)
+    expect(setup.rootImg.client.wait(setup.root.pid, childPid, WaitFlag.UNTRACED)).toBeNull()
 
     // Member parks and writes jobStopAck = token, then notifies owner doorbell.
-    controlStore(childRow.signals.jobStopAck!, 0, token);
-    setup.wakeOwner();
-    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(true);
+    controlStore(childRow.signals.jobStopAck!, 0, token)
+    setup.wakeOwner()
+    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(true)
     expect(setup.rootImg.client.wait(setup.root.pid, childPid, WaitFlag.UNTRACED)).toEqual({
       kind: "stopped",
       code: Signal.SIGSTOP,
-    });
-    expect(setup.rootImg.client.wait(setup.root.pid, childPid, WaitFlag.UNTRACED)).toBeNull();
+    })
+    expect(setup.rootImg.client.wait(setup.root.pid, childPid, WaitFlag.UNTRACED)).toBeNull()
 
     // SIGCONT clears jobStop and publishes WCONTINUED (leave it unconsumed for the next check!).
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGCONT)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0);
-    expect(hasWaitContEvent(childRow.signals.outcome)).toBe(true);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0)
+    expect(hasWaitContEvent(childRow.signals.outcome)).toBe(true)
 
     // Start a second stop (incomplete: member does NOT ack!), then cancel it with SIGCONT ->
     // older unconsumed WCONTINUED MUST be preserved!
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGTSTP)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).not.toBe(0);
-    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(false);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).not.toBe(0)
+    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(false)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGCONT)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0);
-    expect(hasWaitContEvent(childRow.signals.outcome)).toBe(true);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0)
+    expect(hasWaitContEvent(childRow.signals.outcome)).toBe(true)
     expect(setup.rootImg.client.wait(setup.root.pid, childPid, WaitFlag.CONTINUED)).toEqual({
       kind: "continued",
       code: Signal.SIGCONT,
-    });
-    expect(setup.errors).toEqual([]);
-  });
+    })
+    expect(setup.errors).toEqual([])
+  })
 
   test("the run-state word reads sleeping while a stop waits on its members, stopped once they ack, and running after SIGCONT", async () => {
-    const setup = setupDirectOwner();
-    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
-    const childRow = findDirectoryProcess(setup.root, childPid)!;
-    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING);
+    const setup = setupDirectOwner()
+    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 })
+    const childRow = findDirectoryProcess(setup.root, childPid)!
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING)
 
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGSTOP)),
-    ).toBe(0);
-    expect(controlLoad(childRow.runState, 0)).toBe(RunState.SLEEPING);
+    ).toBe(0)
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.SLEEPING)
 
     controlStore(
       childRow.signals.jobStopAck!,
       0,
       jobStopToken(controlLoad(childRow.signals.jobStop!, 0)),
-    );
-    setup.wakeOwner();
-    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(true);
-    expect(controlLoad(childRow.runState, 0)).toBe(RunState.STOPPED);
+    )
+    setup.wakeOwner()
+    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(true)
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.STOPPED)
 
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGCONT)),
-    ).toBe(0);
-    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING);
+    ).toBe(0)
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING)
 
     // A stop SIGCONT cancels before every member acks never reads as stopped.
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGTSTP)),
-    ).toBe(0);
-    expect(controlLoad(childRow.runState, 0)).toBe(RunState.SLEEPING);
+    ).toBe(0)
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.SLEEPING)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGCONT)),
-    ).toBe(0);
-    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING);
-    expect(setup.errors).toEqual([]);
-  });
+    ).toBe(0)
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING)
+    expect(setup.errors).toEqual([])
+  })
 
   test("the spawn turn binds the child's row to its filesystem context, and the root keeps its own", async () => {
-    const setup = setupDirectOwner();
-    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
-    const childRow = findDirectoryProcess(setup.root, childPid)!;
-    const rootRow = findDirectoryProcess(setup.root, setup.root.pid)!;
+    const setup = setupDirectOwner()
+    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 })
+    const childRow = findDirectoryProcess(setup.root, childPid)!
+    const rootRow = findDirectoryProcess(setup.root, setup.root.pid)!
     // The fixture's allocator hands out context keys from 1000.
-    expect(controlLoad(childRow.context, 0)).toBeGreaterThanOrEqual(1000);
-    expect(controlLoad(rootRow.context, 0)).toBe(ROOT_CONTEXT);
-    expect(setup.errors).toEqual([]);
-  });
+    expect(controlLoad(childRow.context, 0)).toBeGreaterThanOrEqual(1000)
+    expect(controlLoad(rootRow.context, 0)).toBe(ROOT_CONTEXT)
+    expect(setup.errors).toEqual([])
+  })
 
   test("pending blocked SIGTSTP stops when unblocked via SIGNAL_MASK or restored to default via SIGNAL_DISPOSITION; SIGCONT clears pending stops", async () => {
-    const setup = setupDirectOwner();
-    const child = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
-    const childRow = findDirectoryProcess(setup.root, child.pid)!;
+    const setup = setupDirectOwner()
+    const child = await spawnChild(setup, setup.rootImg, { pgroup: 0 })
+    const childRow = findDirectoryProcess(setup.root, child.pid)!
 
     // Block SIGTSTP -> send SIGTSTP -> stays pending, does NOT stop!
-    const tstpBit = 1n << BigInt(Signal.SIGTSTP - 1);
+    const tstpBit = 1n << BigInt(Signal.SIGTSTP - 1)
     expect(
       await setup.runLane(child.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, tstpBit)),
-    ).toBe(0);
+    ).toBe(0)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(child.pid, Signal.SIGTSTP)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0)
     expect(controlLoad(childRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
+    )
 
     // SIGCONT clears pending blocked SIGTSTP so subsequent unblock does NOT stop!
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(child.pid, Signal.SIGCONT)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING).toBe(0);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING).toBe(0)
     expect(
       await setup.runLane(child.img.lane, encodeOwnerSignalMask(SignalMaskHow.UNBLOCK, tstpBit)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0)
 
     // Block SIGTSTP again, send it, then unblock -> NOW triggers logical stop!
     expect(
       await setup.runLane(child.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, tstpBit)),
-    ).toBe(0);
+    ).toBe(0)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(child.pid, Signal.SIGTSTP)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0)
     expect(
       await setup.runLane(child.img.lane, encodeOwnerSignalMask(SignalMaskHow.UNBLOCK, tstpBit)),
-    ).toBe(0);
-    expect(jobStopSignal(controlLoad(childRow.signals.jobStop!, 0))).toBe(Signal.SIGTSTP);
+    ).toBe(0)
+    expect(jobStopSignal(controlLoad(childRow.signals.jobStop!, 0))).toBe(Signal.SIGTSTP)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(child.pid, Signal.SIGCONT)),
-    ).toBe(0);
+    ).toBe(0)
 
     // Catch SIGTSTP, deliver it (pending), then restore SIG_DFL via SIGNAL_DISPOSITION -> triggers stop!
     expect(
@@ -499,121 +499,121 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
         child.img.lane,
         encodeOwnerSignalDisposition(Signal.SIGTSTP, SignalDisposition.HANDLE),
       ),
-    ).toBe(0);
+    ).toBe(0)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(child.pid, Signal.SIGTSTP)),
-    ).toBe(0);
-    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0);
+    ).toBe(0)
+    expect(controlLoad(childRow.signals.jobStop!, 0)).toBe(0)
     expect(controlLoad(childRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
+    )
     expect(
       await setup.runLane(
         child.img.lane,
         encodeOwnerSignalDisposition(Signal.SIGTSTP, SignalDisposition.DEFAULT),
       ),
-    ).toBe(0);
-    expect(jobStopSignal(controlLoad(childRow.signals.jobStop!, 0))).toBe(Signal.SIGTSTP);
-  });
+    ).toBe(0)
+    expect(jobStopSignal(controlLoad(childRow.signals.jobStop!, 0))).toBe(Signal.SIGTSTP)
+  })
 
   test("multi-member logical process & exec handoff: requires all members quiescent, ignores stale generation image-stopped, and survives leader exit/reap", async () => {
-    const setup = setupDirectOwner();
-    const leader = await spawnChild(setup, setup.rootImg);
-    const thread = await spawnChild(setup, leader.img, { processKind: "thread" });
-    const leaderRow = findDirectoryProcess(setup.root, leader.pid)!;
-    const threadRow = findDirectoryProcess(setup.root, thread.pid)!;
+    const setup = setupDirectOwner()
+    const leader = await spawnChild(setup, setup.rootImg)
+    const thread = await spawnChild(setup, leader.img, { processKind: "thread" })
+    const leaderRow = findDirectoryProcess(setup.root, leader.pid)!
+    const threadRow = findDirectoryProcess(setup.root, thread.pid)!
 
     // Request SIGSTOP on logical process -> both rows get the same stop token.
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(leader.pid, Signal.SIGSTOP)),
-    ).toBe(0);
-    const lWord = controlLoad(leaderRow.signals.jobStop!, 0);
-    const tWord = controlLoad(threadRow.signals.jobStop!, 0);
-    expect(lWord).toBe(tWord);
-    const token = jobStopToken(lWord);
+    ).toBe(0)
+    const lWord = controlLoad(leaderRow.signals.jobStop!, 0)
+    const tWord = controlLoad(threadRow.signals.jobStop!, 0)
+    expect(lWord).toBe(tWord)
+    const token = jobStopToken(lWord)
 
     // Leader acks alone -> NOT complete yet (thread still running!).
-    controlStore(leaderRow.signals.jobStopAck!, 0, token);
-    setup.wakeOwner();
-    expect(hasWaitStopEvent(leaderRow.signals.outcome)).toBe(false);
+    controlStore(leaderRow.signals.jobStopAck!, 0, token)
+    setup.wakeOwner()
+    expect(hasWaitStopEvent(leaderRow.signals.outcome)).toBe(false)
 
     // Thread parks in native futex (JOB_STOP_ACK_FUTEX = -1) -> NOW complete!
-    controlStore(threadRow.signals.jobStopAck!, 0, JOB_STOP_ACK_FUTEX);
-    setup.wakeOwner();
-    expect(hasWaitStopEvent(leaderRow.signals.outcome)).toBe(true);
+    controlStore(threadRow.signals.jobStopAck!, 0, JOB_STOP_ACK_FUTEX)
+    setup.wakeOwner()
+    expect(hasWaitStopEvent(leaderRow.signals.outcome)).toBe(true)
     expect(setup.rootImg.client.wait(setup.root.pid, leader.pid, WaitFlag.UNTRACED)).toEqual({
       kind: "stopped",
       code: Signal.SIGSTOP,
-    });
+    })
 
     // Resume via SIGCONT.
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(leader.pid, Signal.SIGCONT)),
-    ).toBe(0);
-    controlStore(leaderRow.signals.jobStopAck!, 0, 0);
-    controlStore(threadRow.signals.jobStopAck!, 0, 0);
+    ).toBe(0)
+    controlStore(leaderRow.signals.jobStopAck!, 0, 0)
+    controlStore(threadRow.signals.jobStopAck!, 0, 0)
     expect(setup.rootImg.client.wait(setup.root.pid, leader.pid, WaitFlag.CONTINUED)).toEqual({
       kind: "continued",
       code: Signal.SIGCONT,
-    });
+    })
 
     // Verify stale generation (pid, 1) image-stopped does NOT discharge successor (pid, 2) during exec handoff!
-    const fakeRoot = setup.ownerRoot();
-    const execChild = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
-    const execRow = findDirectoryProcess(setup.root, execChild.pid)!;
-    controlStore(execRow.imageAdmission, 0, 2);
-    addLogicalMember(fakeRoot, execChild.pid, execRow.slot, execChild.pid, 2, execRow);
-    requestLogicalStop(fakeRoot, execChild.pid, Signal.SIGSTOP, [execRow]);
-    removeLogicalMember(fakeRoot, execChild.pid, execChild.pid, 1);
-    reconcilePendingLogicalStops(fakeRoot);
-    expect(hasCompletedLogicalStop(fakeRoot, execChild.pid)).toBe(false);
-    expect(hasWaitStopEvent(execRow.signals.outcome)).toBe(false);
+    const fakeRoot = setup.ownerRoot()
+    const execChild = await spawnChild(setup, setup.rootImg, { pgroup: 0 })
+    const execRow = findDirectoryProcess(setup.root, execChild.pid)!
+    controlStore(execRow.imageAdmission, 0, 2)
+    addLogicalMember(fakeRoot, execChild.pid, execRow.slot, execChild.pid, 2, execRow)
+    requestLogicalStop(fakeRoot, execChild.pid, Signal.SIGSTOP, [execRow])
+    removeLogicalMember(fakeRoot, execChild.pid, execChild.pid, 1)
+    reconcilePendingLogicalStops(fakeRoot)
+    expect(hasCompletedLogicalStop(fakeRoot, execChild.pid)).toBe(false)
+    expect(hasWaitStopEvent(execRow.signals.outcome)).toBe(false)
     controlStore(
       execRow.signals.jobStopAck!,
       0,
       jobStopToken(controlLoad(execRow.signals.jobStop!, 0)),
-    );
-    reconcilePendingLogicalStops(fakeRoot);
-    expect(hasCompletedLogicalStop(fakeRoot, execChild.pid)).toBe(true);
-    expect(hasWaitStopEvent(execRow.signals.outcome)).toBe(true);
+    )
+    reconcilePendingLogicalStops(fakeRoot)
+    expect(hasCompletedLogicalStop(fakeRoot, execChild.pid)).toBe(true)
+    expect(hasWaitStopEvent(execRow.signals.outcome)).toBe(true)
 
     // Leader exits and is collected while surviving typed thread keeps stopping and resuming!
-    claimOutcome(leaderRow.signals.outcome, { kind: "exited", code: 0 });
-    confirmDirectoryProcess(leader.transport);
+    claimOutcome(leaderRow.signals.outcome, { kind: "exited", code: 0 })
+    confirmDirectoryProcess(leader.transport)
     setup.service.handle({
       type: "image-stopped",
       root: 1,
       logicalPid: leader.pid,
       pid: leader.pid,
       generation: 1,
-    });
-    collectDirectoryProcess(leader.transport);
-    expect(findDirectoryProcess(setup.root, leader.pid)).toBeUndefined();
+    })
+    collectDirectoryProcess(leader.transport)
+    expect(findDirectoryProcess(setup.root, leader.pid)).toBeUndefined()
     const stopRes = deliverLogicalJobControlSignal(
       fakeRoot,
       leader.pid,
       [threadRow],
       Signal.SIGSTOP,
-    );
-    expect(stopRes.stopped).toBe(true);
-    expect(isLogicalProcessStopped(fakeRoot, leader.pid)).toBe(true);
+    )
+    expect(stopRes.stopped).toBe(true)
+    expect(isLogicalProcessStopped(fakeRoot, leader.pid)).toBe(true)
     controlStore(
       threadRow.signals.jobStopAck!,
       0,
       jobStopToken(controlLoad(threadRow.signals.jobStop!, 0)),
-    );
-    reconcilePendingLogicalStops(fakeRoot);
-    expect(hasCompletedLogicalStop(fakeRoot, leader.pid)).toBe(true);
-    deliverLogicalJobControlSignal(fakeRoot, leader.pid, [threadRow], Signal.SIGCONT);
-    expect(isLogicalProcessStopped(fakeRoot, leader.pid)).toBe(false);
-  });
+    )
+    reconcilePendingLogicalStops(fakeRoot)
+    expect(hasCompletedLogicalStop(fakeRoot, leader.pid)).toBe(true)
+    deliverLogicalJobControlSignal(fakeRoot, leader.pid, [threadRow], Signal.SIGCONT)
+    expect(isLogicalProcessStopped(fakeRoot, leader.pid)).toBe(false)
+  })
 
   test("orphaned process group lifecycle: single SIGHUP+SIGCONT on orphan edge, catchable stop suppressed while SIGSTOP still stops", async () => {
-    const setup = setupDirectOwner();
-    const s = await spawnChild(setup, setup.rootImg, { setsid: true });
-    const p = await spawnChild(setup, s.img);
-    const c = await spawnChild(setup, p.img, { pgroup: 0 });
-    const cRow = findDirectoryProcess(setup.root, c.pid)!;
+    const setup = setupDirectOwner()
+    const s = await spawnChild(setup, setup.rootImg, { setsid: true })
+    const p = await spawnChild(setup, s.img)
+    const c = await spawnChild(setup, p.img, { pgroup: 0 })
+    const cRow = findDirectoryProcess(setup.root, c.pid)!
 
     // Catch SIGHUP on child C so SIGHUP sets SIGNAL_PENDING without killing C!
     expect(
@@ -621,143 +621,139 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
         c.img.lane,
         encodeOwnerSignalDisposition(Signal.SIGHUP, SignalDisposition.HANDLE),
       ),
-    ).toBe(0);
+    ).toBe(0)
 
     // Stop child C via SIGTSTP and ack it so group C has a completed stopped member.
-    expect(await setup.runLane(p.img.lane, encodeOwnerKillGroup(c.pid, Signal.SIGTSTP))).toBe(0);
-    const tok = jobStopToken(controlLoad(cRow.signals.jobStop!, 0));
-    expect(tok).toBeGreaterThan(0);
-    controlStore(cRow.signals.jobStopAck!, 0, tok);
-    setup.wakeOwner();
-    expect(hasWaitStopEvent(cRow.signals.outcome)).toBe(true);
+    expect(await setup.runLane(p.img.lane, encodeOwnerKillGroup(c.pid, Signal.SIGTSTP))).toBe(0)
+    const tok = jobStopToken(controlLoad(cRow.signals.jobStop!, 0))
+    expect(tok).toBeGreaterThan(0)
+    controlStore(cRow.signals.jobStopAck!, 0, tok)
+    setup.wakeOwner()
+    expect(hasWaitStopEvent(cRow.signals.outcome)).toBe(true)
 
     // Parent P exits -> group C becomes newly orphaned -> owner delivers SIGHUP + SIGCONT once!
     claimOutcome(findDirectoryProcess(setup.root, p.pid)!.signals.outcome, {
       kind: "exited",
       code: 0,
-    });
-    confirmDirectoryProcess(p.transport);
-    setup.service.handle({ type: "tty-process-exit", root: 1, logicalPid: p.pid });
+    })
+    confirmDirectoryProcess(p.transport)
+    setup.service.handle({ type: "tty-process-exit", root: 1, logicalPid: p.pid })
     expect(controlLoad(cRow.signals.signalState, Signal.SIGHUP) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
-    expect(controlLoad(cRow.signals.jobStop!, 0)).toBe(0);
-    expect(hasWaitContEvent(cRow.signals.outcome)).toBe(true);
+    )
+    expect(controlLoad(cRow.signals.jobStop!, 0)).toBe(0)
+    expect(hasWaitContEvent(cRow.signals.outcome)).toBe(true)
 
     // In the now-orphaned group C, catchable SIGTSTP is suppressed, while SIGSTOP STILL stops!
-    const fakeRoot = setup.ownerRoot();
+    const fakeRoot = setup.ownerRoot()
     const suppressed = deliverLogicalJobControlSignal(fakeRoot, c.pid, [cRow], Signal.SIGTSTP, {
       isOrphaned: true,
-    });
-    expect(suppressed.stopped).toBe(false);
-    expect(controlLoad(cRow.signals.jobStop!, 0)).toBe(0);
+    })
+    expect(suppressed.stopped).toBe(false)
+    expect(controlLoad(cRow.signals.jobStop!, 0)).toBe(0)
 
     expect(await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(c.pid, Signal.SIGSTOP))).toBe(
       0,
-    );
-    expect(jobStopSignal(controlLoad(cRow.signals.jobStop!, 0))).toBe(Signal.SIGSTOP);
+    )
+    expect(jobStopSignal(controlLoad(cRow.signals.jobStop!, 0))).toBe(Signal.SIGSTOP)
     expect(await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(c.pid, Signal.SIGCONT))).toBe(
       0,
-    );
+    )
 
     // Verify orphan transition via setsid (parent leaves session s -> c2's group becomes newly orphaned!).
-    const p2 = await spawnChild(setup, s.img);
-    const c2 = await spawnChild(setup, p2.img, { pgroup: 0 });
-    const c2Row = findDirectoryProcess(setup.root, c2.pid)!;
+    const p2 = await spawnChild(setup, s.img)
+    const c2 = await spawnChild(setup, p2.img, { pgroup: 0 })
+    const c2Row = findDirectoryProcess(setup.root, c2.pid)!
     expect(
       await setup.runLane(
         c2.img.lane,
         encodeOwnerSignalDisposition(Signal.SIGHUP, SignalDisposition.HANDLE),
       ),
-    ).toBe(0);
-    expect(await setup.runLane(p2.img.lane, encodeOwnerKillPid(c2.pid, Signal.SIGSTOP))).toBe(0);
-    controlStore(
-      c2Row.signals.jobStopAck!,
-      0,
-      jobStopToken(controlLoad(c2Row.signals.jobStop!, 0)),
-    );
-    setup.wakeOwner();
-    expect(await setup.runLane(p2.img.lane, encodeOwnerSetsid())).toBe(p2.pid);
+    ).toBe(0)
+    expect(await setup.runLane(p2.img.lane, encodeOwnerKillPid(c2.pid, Signal.SIGSTOP))).toBe(0)
+    controlStore(c2Row.signals.jobStopAck!, 0, jobStopToken(controlLoad(c2Row.signals.jobStop!, 0)))
+    setup.wakeOwner()
+    expect(await setup.runLane(p2.img.lane, encodeOwnerSetsid())).toBe(p2.pid)
     expect(controlLoad(c2Row.signals.signalState, Signal.SIGHUP) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
-    expect(controlLoad(c2Row.signals.jobStop!, 0)).toBe(0);
+    )
+    expect(controlLoad(c2Row.signals.jobStop!, 0)).toBe(0)
 
-    expect(createLogicalStopStore().logicalStops.size).toBe(0);
-    expect(encodeOwnerSetpgid(0, 0).byteLength).toBeGreaterThan(0);
-  });
+    expect(createLogicalStopStore().logicalStops.size).toBe(0)
+    expect(encodeOwnerSetpgid(0, 0).byteLength).toBeGreaterThan(0)
+  })
 
   test("unclaimed TTY request stays visible under cancelParked and opposite SIGCONT masks apply per caller", async () => {
-    const setup = setupDirectOwner();
+    const setup = setupDirectOwner()
     // Session leader S opens a PTY and acquires it as controlling TTY.
-    const s = await spawnChild(setup, setup.rootImg, { setsid: true });
-    const openRes = await setup.runLane(s.img.lane, encodeOwnerTtyOpenpt(0));
-    expect(openRes).toBe(0);
-    const masterId = decodeTtyEndpointReply(s.img.lane.reply(1)).endpointId;
+    const s = await spawnChild(setup, setup.rootImg, { setsid: true })
+    const openRes = await setup.runLane(s.img.lane, encodeOwnerTtyOpenpt(0))
+    expect(openRes).toBe(0)
+    const masterId = decodeTtyEndpointReply(s.img.lane.reply(1)).endpointId
     expect(
       await setup.runLane(
         s.img.lane,
         encodeOwnerTtyIoctl(masterId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0)),
       ),
-    ).toBe(0);
-    expect(await setup.runLane(s.img.lane, encodeOwnerTtyOpenPeer(masterId, 0))).toBe(0);
-    const slaveId = decodeTtyEndpointReply(s.img.lane.reply(3)).endpointId;
+    ).toBe(0)
+    expect(await setup.runLane(s.img.lane, encodeOwnerTtyOpenPeer(masterId, 0))).toBe(0)
+    const slaveId = decodeTtyEndpointReply(s.img.lane.reply(3)).endpointId
 
     // 1. Unclaimed PENDING TTY request refuses cancelParked (stays visible to owner to claim!).
-    const pendingId = s.img.lane.publish(encodeOwnerTtyRead(slaveId, 16, true));
-    expect(s.img.lane.cancelParked(pendingId)).toBe(false);
+    const pendingId = s.img.lane.publish(encodeOwnerTtyRead(slaveId, 16, true))
+    expect(s.img.lane.cancelParked(pendingId)).toBe(false)
     // Regular cancel still works on PENDING, or owner claims it cleanly.
-    setup.wakeOwner();
-    const deadline = performance.now() + 2000;
+    setup.wakeOwner()
+    const deadline = performance.now() + 2000
     while (s.img.lane.result(pendingId) === undefined && performance.now() < deadline) {
-      await Bun.sleep(1);
-      setup.wakeOwner();
+      await Bun.sleep(1)
+      setup.wakeOwner()
     }
-    expect(s.img.lane.result(pendingId)).toBe(-6); // -EAGAIN (nonblocking read)
+    expect(s.img.lane.result(pendingId)).toBe(-6) // -EAGAIN (nonblocking read)
 
     // 2. Two callers in the same logical process with opposite SIGCONT masks using the public
     //    guest contract: typed-thread signal_mask returns -ENOSYS (-52), while leader blocks
     //    SIGCONT and typed thread keeps its spawned unblocked mask!
-    const worker = await spawnChild(setup, s.img, { pgroup: 0 });
-    const thread = await spawnChild(setup, worker.img, { processKind: "thread" });
-    const workerRow = findDirectoryProcess(setup.root, worker.pid)!;
-    const threadRow = findDirectoryProcess(setup.root, thread.pid)!;
+    const worker = await spawnChild(setup, s.img, { pgroup: 0 })
+    const thread = await spawnChild(setup, worker.img, { processKind: "thread" })
+    const workerRow = findDirectoryProcess(setup.root, worker.pid)!
+    const threadRow = findDirectoryProcess(setup.root, thread.pid)!
     // Catch SIGCONT on logical process (mirrors disposition to both members).
     expect(
       await setup.runLane(
         worker.img.lane,
         encodeOwnerSignalDisposition(Signal.SIGCONT, SignalDisposition.HANDLE),
       ),
-    ).toBe(0);
-    const contBit = 1n << BigInt(Signal.SIGCONT - 1);
+    ).toBe(0)
+    const contBit = 1n << BigInt(Signal.SIGCONT - 1)
     // Typed-thread signal_mask returns -ENOSYS (-52) per docs/host-abi.md.
     expect(
       await setup.runLane(thread.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, contBit)),
-    ).toBe(-52);
+    ).toBe(-52)
     // Block SIGCONT on the leader row only (supported public guest contract); thread stays unblocked.
     expect(
       await setup.runLane(worker.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, contBit)),
-    ).toBe(0);
+    ).toBe(0)
     // Mark both callers in stoppedTtyWaiters so SIGCONT evaluates EACH caller's own mask!
-    const fakeRoot = setup.ownerRoot();
+    const fakeRoot = setup.ownerRoot()
     const recordStopped = Reflect.get(fakeRoot.ttys, "recordStoppedTtyWaiter") as (
       logicalPid: number,
       imageKey: number,
-    ) => void;
-    recordStopped.call(fakeRoot.ttys, worker.pid, worker.img.key);
-    recordStopped.call(fakeRoot.ttys, worker.pid, thread.img.key);
+    ) => void
+    recordStopped.call(fakeRoot.ttys, worker.pid, worker.img.key)
+    recordStopped.call(fakeRoot.ttys, worker.pid, thread.img.key)
     // Deliver SIGCONT -> thread (unblocked) gets interrupt wake; leader (blocked) stays pending without wake!
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(worker.pid, Signal.SIGCONT)),
-    ).toBe(0);
+    ).toBe(0)
     expect(controlLoad(threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
-    expect(controlLoad(threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT);
+    )
+    expect(controlLoad(threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT)
     expect(controlLoad(workerRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
-    expect(controlLoad(workerRow.signals.interrupt, 0)).toBe(0);
+    )
+    expect(controlLoad(workerRow.signals.interrupt, 0)).toBe(0)
 
     // 3. Single-snapshot session leader exit with controlling TTY delivers SIGHUP+SIGCONT once!
     expect(
@@ -765,15 +761,15 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
         worker.img.lane,
         encodeOwnerSignalDisposition(Signal.SIGHUP, SignalDisposition.HANDLE),
       ),
-    ).toBe(0);
+    ).toBe(0)
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(worker.pid, Signal.SIGSTOP)),
-    ).toBe(0);
-    const stopTok = jobStopToken(controlLoad(workerRow.signals.jobStop!, 0));
-    controlStore(workerRow.signals.jobStopAck!, 0, stopTok);
-    controlStore(threadRow.signals.jobStopAck!, 0, stopTok);
-    setup.wakeOwner();
-    expect(hasWaitStopEvent(workerRow.signals.outcome)).toBe(true);
+    ).toBe(0)
+    const stopTok = jobStopToken(controlLoad(workerRow.signals.jobStop!, 0))
+    controlStore(workerRow.signals.jobStopAck!, 0, stopTok)
+    controlStore(threadRow.signals.jobStopAck!, 0, stopTok)
+    setup.wakeOwner()
+    expect(hasWaitStopEvent(workerRow.signals.outcome)).toBe(true)
 
     // Move worker into foreground of s's controlling TTY, then exit session leader s.
     expect(
@@ -781,27 +777,27 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
         s.img.lane,
         encodeOwnerTtyIoctl(slaveId, TtyIoctl.TIOCSPGRP, worker.pid, new Uint8Array(0)),
       ),
-    ).toBe(0);
-    const noticesBefore = setup.notices.length;
+    ).toBe(0)
+    const noticesBefore = setup.notices.length
     claimOutcome(findDirectoryProcess(setup.root, s.pid)!.signals.outcome, {
       kind: "exited",
       code: 0,
-    });
-    confirmDirectoryProcess(s.transport);
-    setup.service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: s.pid });
+    })
+    confirmDirectoryProcess(s.transport)
+    setup.service.handle({ type: "tty-session-leader-exit", root: 1, sessionId: s.pid })
     // Worker received SIGHUP (pending, caught) and SIGCONT (resumed), with no duplicate SIGHUP!
     expect(controlLoad(workerRow.signals.signalState, Signal.SIGHUP) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
-    );
-    expect(controlLoad(workerRow.signals.jobStop!, 0)).toBe(0);
-    expect(hasWaitContEvent(workerRow.signals.outcome)).toBe(true);
+    )
+    expect(controlLoad(workerRow.signals.jobStop!, 0)).toBe(0)
+    expect(hasWaitContEvent(workerRow.signals.outcome)).toBe(true)
     const hupNotices = setup.notices
       .slice(noticesBefore)
-      .filter((n) => n.signal === Signal.SIGHUP && n.pids.includes(worker.pid));
-    expect(hupNotices.length).toBeLessThanOrEqual(1);
-    expect(TTY_JOB_CONTROL_RETRY).toBe(-1024);
-  });
-});
+      .filter((n) => n.signal === Signal.SIGHUP && n.pids.includes(worker.pid))
+    expect(hupNotices.length).toBeLessThanOrEqual(1)
+    expect(TTY_JOB_CONTROL_RETRY).toBe(-1024)
+  })
+})
 
 describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED, poll kinds 8/9, and SIGKILL", () => {
   test("parent spawns real Wasm child, stops/continues via SIGSTOP/SIGCONT with poll(8/9) & wait_pid, and kills stopped child with SIGKILL", async () => {
@@ -822,7 +818,7 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
     const spawnJson = JSON.stringify({
       executable: "/bin/child",
       argv: ["/bin/child"],
@@ -833,11 +829,11 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
         { parent: 10, child: 0 },
         { parent: 13, child: 1 },
       ],
-    });
+    })
     const escapedJson = Array.from(
       new TextEncoder().encode(spawnJson),
       (b) => "\\" + b.toString(16).padStart(2, "0"),
-    ).join("");
+    ).join("")
     const parentWat = `
       (module
         (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
@@ -943,35 +939,35 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
 
     const [childBytes, parentBytes] = await Promise.all([
       compileWat("child.wat", childWat),
       compileWat("parent.wat", parentWat),
-    ]);
+    ])
 
-    const runtime = createStopRuntime();
-    cleanup.push(() => runtime.dispose());
+    const runtime = createStopRuntime()
+    cleanup.push(() => runtime.dispose())
 
-    await runtime.filesystem.writeFile("/bin/child", childBytes, { mode: 0o755 });
-    await runtime.filesystem.writeFile("/bin/parent", parentBytes, { mode: 0o755 });
-    runtime.registerProgram("/bin/child", { adapter: "preview1", source: childBytes });
-    runtime.registerProgram("/bin/parent", { adapter: "preview1", source: parentBytes });
+    await runtime.filesystem.writeFile("/bin/child", childBytes, { mode: 0o755 })
+    await runtime.filesystem.writeFile("/bin/parent", parentBytes, { mode: 0o755 })
+    runtime.registerProgram("/bin/child", { adapter: "preview1", source: childBytes })
+    runtime.registerProgram("/bin/parent", { adapter: "preview1", source: parentBytes })
 
-    const res = await runtime.run("/bin/parent", [], { deadlineMs: 30_000 });
-    expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 });
-  }, 30_000);
+    const res = await runtime.run("/bin/parent", [], { deadlineMs: 30_000 })
+    expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 })
+  }, 30_000)
 
   const createDirectorySupervisorFixture = () => {
-    const rootTransport = createWorkerProcessTransport({ capacity: 8, pid: 1, job: 1 });
-    const rootState = directoryState(rootTransport);
-    const errors: unknown[] = [];
+    const rootTransport = createWorkerProcessTransport({ capacity: 8, pid: 1, job: 1 })
+    const rootState = directoryState(rootTransport)
+    const errors: unknown[] = []
     const supervisor = new ProcessSupervisor({
       registry: new ExecutableRegistry(),
       stopImage: async () => {},
       launch: () => ({ terminate() {} }),
       onError: (error) => errors.push(error),
-    });
+    })
     const rootPid = supervisor.createRoot({
       pid: rootTransport.pid,
       job: rootState.job,
@@ -982,7 +978,7 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
       jobStop: rootState.signals.jobStop,
       jobStopAck: rootState.signals.jobStopAck,
       outcome: rootState.signals.outcome,
-    });
+    })
     const reserveChild = (pid: number) => {
       const handle = reserveDirectoryProcess(
         rootTransport,
@@ -993,8 +989,8 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
         undefined,
         false,
         "independent",
-      );
-      const state = directoryState(handle);
+      )
+      const state = directoryState(handle)
       const reserved = supervisor.reserveSpawn(
         rootPid,
         { executable: "/bin/child", argv: ["/bin/child"], env: {}, cwd: "/", job: -1, fds: [] },
@@ -1009,107 +1005,107 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
           jobStopAck: state.signals.jobStopAck,
           outcome: state.signals.outcome,
         },
-      );
-      return { pid: reserved, handle, state };
-    };
-    return { supervisor, rootPid, reserveChild, errors };
-  };
+      )
+      return { pid: reserved, handle, state }
+    }
+    return { supervisor, rootPid, reserveChild, errors }
+  }
 
   test("late defaultSignal/observeSignal/kill after shared row collection during async quiescent confirmation do not throw", async () => {
-    const { supervisor, rootPid, reserveChild } = createDirectorySupervisorFixture();
-    const collectedChild = reserveChild(2);
-    const uncollectedChild = reserveChild(3);
-    const releaseCollected = Promise.withResolvers<void>();
-    const releaseUncollected = Promise.withResolvers<void>();
-    const collectedReady = Promise.withResolvers<void>();
-    const uncollectedReady = Promise.withResolvers<void>();
+    const { supervisor, rootPid, reserveChild } = createDirectorySupervisorFixture()
+    const collectedChild = reserveChild(2)
+    const uncollectedChild = reserveChild(3)
+    const releaseCollected = Promise.withResolvers<void>()
+    const releaseUncollected = Promise.withResolvers<void>()
+    const collectedReady = Promise.withResolvers<void>()
+    const uncollectedReady = Promise.withResolvers<void>()
 
     supervisor.onProcessQuiescent((event) => {
       if (event.pid === collectedChild.pid) {
-        confirmDirectoryProcess(collectedChild.handle);
-        collectDirectoryProcess(collectedChild.handle);
-        collectedReady.resolve();
-        return releaseCollected.promise;
+        confirmDirectoryProcess(collectedChild.handle)
+        collectDirectoryProcess(collectedChild.handle)
+        collectedReady.resolve()
+        return releaseCollected.promise
       }
       if (event.pid === uncollectedChild.pid) {
-        uncollectedReady.resolve();
-        return releaseUncollected.promise;
+        uncollectedReady.resolve()
+        return releaseUncollected.promise
       }
-      return undefined;
-    });
+      return undefined
+    })
 
-    supervisor.kill(collectedChild.pid, Signal.SIGKILL);
-    supervisor.kill(uncollectedChild.pid, Signal.SIGKILL);
-    await Promise.all([collectedReady.promise, uncollectedReady.promise]);
+    supervisor.kill(collectedChild.pid, Signal.SIGKILL)
+    supervisor.kill(uncollectedChild.pid, Signal.SIGKILL)
+    await Promise.all([collectedReady.promise, uncollectedReady.promise])
 
-    expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true);
-    expect(supervisor.get(collectedChild.pid)?.result).toBeNull();
-    expect(supervisor.get(uncollectedChild.pid)?.revoked).toBe(true);
-    expect(supervisor.get(uncollectedChild.pid)?.result).toBeNull();
+    expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true)
+    expect(supervisor.get(collectedChild.pid)?.result).toBeNull()
+    expect(supervisor.get(uncollectedChild.pid)?.revoked).toBe(true)
+    expect(supervisor.get(uncollectedChild.pid)?.result).toBeNull()
 
     // Late worker default-signal exit and observeSignal during async confirmation must not throw on a collected row.
-    expect(() => supervisor.defaultSignal(collectedChild.pid, Signal.SIGKILL)).not.toThrow();
-    expect(() => supervisor.observeSignal(collectedChild.pid, Signal.SIGKILL)).not.toThrow();
+    expect(() => supervisor.defaultSignal(collectedChild.pid, Signal.SIGKILL)).not.toThrow()
+    expect(() => supervisor.observeSignal(collectedChild.pid, Signal.SIGKILL)).not.toThrow()
 
     // kill() on a revoked+collected row reports ESRCH; on a revoked+uncollected row succeeds without touching outcome.
-    let collectedKillErr: unknown;
+    let collectedKillErr: unknown
     try {
-      supervisor.kill(collectedChild.pid, Signal.SIGTERM);
+      supervisor.kill(collectedChild.pid, Signal.SIGTERM)
     } catch (error) {
-      collectedKillErr = error;
+      collectedKillErr = error
     }
-    expect(collectedKillErr).toBeInstanceOf(ProcessError);
-    expect((collectedKillErr as ProcessError).errno).toBe(ProcessErrno.SRCH);
-    expect(() => supervisor.kill(uncollectedChild.pid, Signal.SIGTERM)).not.toThrow();
+    expect(collectedKillErr).toBeInstanceOf(ProcessError)
+    expect((collectedKillErr as ProcessError).errno).toBe(ProcessErrno.SRCH)
+    expect(() => supervisor.kill(uncollectedChild.pid, Signal.SIGTERM)).not.toThrow()
 
-    releaseCollected.resolve();
-    releaseUncollected.resolve();
+    releaseCollected.resolve()
+    releaseUncollected.resolve()
     expect(await supervisor.waitForExit(rootPid, collectedChild.pid)).toEqual({
       kind: "signaled",
       code: Signal.SIGKILL,
       status: 137,
-    });
+    })
     expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual({
       kind: "signaled",
       code: Signal.SIGKILL,
       status: 137,
-    });
-  });
+    })
+  })
 
   test("dispose while a collected child is held open in async quiescent confirmation completes teardown for remaining records", async () => {
-    const { supervisor, rootPid, reserveChild, errors } = createDirectorySupervisorFixture();
-    const collectedChild = reserveChild(2);
-    const liveSibling = reserveChild(3);
-    const releaseCollected = Promise.withResolvers<void>();
-    const collectedReady = Promise.withResolvers<void>();
+    const { supervisor, rootPid, reserveChild, errors } = createDirectorySupervisorFixture()
+    const collectedChild = reserveChild(2)
+    const liveSibling = reserveChild(3)
+    const releaseCollected = Promise.withResolvers<void>()
+    const collectedReady = Promise.withResolvers<void>()
 
     supervisor.onProcessQuiescent((event) => {
-      if (event.pid !== collectedChild.pid) return undefined;
-      confirmDirectoryProcess(collectedChild.handle);
-      collectDirectoryProcess(collectedChild.handle);
-      collectedReady.resolve();
-      return releaseCollected.promise;
-    });
+      if (event.pid !== collectedChild.pid) return undefined
+      confirmDirectoryProcess(collectedChild.handle)
+      collectDirectoryProcess(collectedChild.handle)
+      collectedReady.resolve()
+      return releaseCollected.promise
+    })
 
-    supervisor.kill(collectedChild.pid, Signal.SIGKILL);
-    await collectedReady.promise;
-    expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true);
-    expect(supervisor.get(collectedChild.pid)?.result).toBeNull();
+    supervisor.kill(collectedChild.pid, Signal.SIGKILL)
+    await collectedReady.promise
+    expect(supervisor.get(collectedChild.pid)?.revoked).toBe(true)
+    expect(supervisor.get(collectedChild.pid)?.result).toBeNull()
 
     // Dispose while collectedChild's row is already collected and its confirmation gate is still open.
-    expect(() => supervisor.dispose()).not.toThrow();
-    expect(supervisor.get(collectedChild.pid)).toBeUndefined();
-    expect(supervisor.get(liveSibling.pid)).toBeUndefined();
-    expect(supervisor.get(rootPid)).toBeUndefined();
+    expect(() => supervisor.dispose()).not.toThrow()
+    expect(supervisor.get(collectedChild.pid)).toBeUndefined()
+    expect(supervisor.get(liveSibling.pid)).toBeUndefined()
+    expect(supervisor.get(rootPid)).toBeUndefined()
     expect(readOutcome(liveSibling.state.signals.outcome)).toEqual({
       kind: "signaled",
       code: Signal.SIGKILL,
       status: 137,
-    });
+    })
 
-    releaseCollected.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(errors).toEqual([]);
-  });
-});
+    releaseCollected.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(errors).toEqual([])
+  })
+})

@@ -1,13 +1,21 @@
-import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
-import * as isomorphic from "#isomorphic-git";
-import { runGit } from "../src/git-command.ts";
-import { nodeGitFilesystem } from "../src/node-filesystem.ts";
-import { captureGit } from "./helpers/git-output.ts";
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
+import {
+  appendFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import * as isomorphic from "#isomorphic-git"
+import { runGit } from "../src/git-command.ts"
+import { nodeGitFilesystem } from "../src/node-filesystem.ts"
+import { captureGit } from "./helpers/git-output.ts"
 
 const environment = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -22,20 +30,20 @@ const environment = {
   GIT_COMMITTER_EMAIL: "config@example.invalid",
   GIT_AUTHOR_DATE: "1700000000 +0000",
   GIT_COMMITTER_DATE: "1700000000 +0000",
-};
+}
 
 function git(dir: string, ...args: string[]) {
-  return execFileSync("git", ["-C", dir].concat(args), { env: environment, encoding: "utf8" });
+  return execFileSync("git", ["-C", dir].concat(args), { env: environment, encoding: "utf8" })
 }
 
 /** `main` with one commit, branch `x`, and a remote whose `side` branch a checkout can guess. */
 function fixture(dir: string) {
-  git(dir, "init", "-q", "-b", "main");
-  git(dir, "commit", "-q", "--allow-empty", "-m", "base");
-  git(dir, "branch", "x");
-  git(dir, "config", "remote.origin.url", "https://example.invalid/repo.git");
-  git(dir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
-  git(dir, "update-ref", "refs/remotes/origin/side", "main");
+  git(dir, "init", "-q", "-b", "main")
+  git(dir, "commit", "-q", "--allow-empty", "-m", "base")
+  git(dir, "branch", "x")
+  git(dir, "config", "remote.origin.url", "https://example.invalid/repo.git")
+  git(dir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+  git(dir, "update-ref", "refs/remotes/origin/side", "main")
 }
 
 /**
@@ -44,15 +52,15 @@ function fixture(dir: string) {
  * native's `Switched to a new branch` yet.
  */
 async function compare(argv: readonly string[], setup: (dir: string) => void, warnings = false) {
-  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-config-write-"));
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-config-write-"))
   try {
-    const source = join(scratch, "source");
-    mkdirSync(source);
-    fixture(source);
-    setup(source);
+    const source = join(scratch, "source")
+    mkdirSync(source)
+    fixture(source)
+    setup(source)
     const run = async (engine: "native" | "waffle") => {
-      const dir = join(scratch, engine);
-      cpSync(source, dir, { recursive: true });
+      const dir = join(scratch, engine)
+      cpSync(source, dir, { recursive: true })
       const result =
         engine === "native"
           ? spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" })
@@ -60,14 +68,14 @@ async function compare(argv: readonly string[], setup: (dir: string) => void, wa
               argv,
               cwd: dir,
               env: environment,
-            });
-      const config = readFileSync(join(dir, ".git/config"), "utf8");
-      const lines = result.stderr.split("\n").filter((line) => line.startsWith("warning: "));
-      return { status: result.status, config, warnings: warnings ? lines : [] };
-    };
-    assert.deepEqual(await run("waffle"), await run("native"));
+            })
+      const config = readFileSync(join(dir, ".git/config"), "utf8")
+      const lines = result.stderr.split("\n").filter((line) => line.startsWith("warning: "))
+      return { status: result.status, config, warnings: warnings ? lines : [] }
+    }
+    assert.deepEqual(await run("waffle"), await run("native"))
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true })
   }
 }
 
@@ -77,64 +85,64 @@ async function compareLibrary(
   call: (dir: string) => Promise<unknown>,
   setup: (dir: string) => void,
 ) {
-  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-config-library-"));
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-config-library-"))
   try {
-    const source = join(scratch, "source");
-    mkdirSync(source);
-    fixture(source);
-    setup(source);
-    const [native, library] = ["native", "library"].map((name) => join(scratch, name));
-    cpSync(source, native!, { recursive: true });
-    cpSync(source, library!, { recursive: true });
-    spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" });
-    await call(library!);
-    const config = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
-    assert.equal(config(library!), config(native!));
+    const source = join(scratch, "source")
+    mkdirSync(source)
+    fixture(source)
+    setup(source)
+    const [native, library] = ["native", "library"].map((name) => join(scratch, name))
+    cpSync(source, native!, { recursive: true })
+    cpSync(source, library!, { recursive: true })
+    spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" })
+    await call(library!)
+    const config = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8")
+    assert.equal(config(library!), config(native!))
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true })
   }
 }
 
 /** A config ending in a value that continues past its last line. */
 function continued(dir: string) {
-  appendFileSync(join(dir, ".git/config"), "[foo]\n\tname = End\\\n");
+  appendFileSync(join(dir, ".git/config"), "[foo]\n\tname = End\\\n")
 }
 
 function track(dir: string) {
-  git(dir, "config", "branch.x.remote", ".");
-  git(dir, "config", "branch.x.merge", "refs/heads/main");
+  git(dir, "config", "branch.x.remote", ".")
+  git(dir, "config", "branch.x.merge", "refs/heads/main")
 }
 
 test("branch -D of the branch whose section ends the config keeps the final newline", () =>
-  compare(["branch", "-D", "x"], track));
+  compare(["branch", "-D", "x"], track))
 
 test("branch -D of the branch whose section is not last leaves the rest as native Git does", () =>
   compare(["branch", "-D", "x"], (dir) => {
-    track(dir);
-    git(dir, "config", "user.name", "After");
-  }));
+    track(dir)
+    git(dir, "config", "user.name", "After")
+  }))
 
 test("branch -D removes a section's trailing comment and blank line, as native Git does", () =>
   compare(["branch", "-D", "x"], (dir) => {
-    track(dir);
-    appendFileSync(join(dir, ".git/config"), "# about x\n\n");
-  }));
+    track(dir)
+    appendFileSync(join(dir, ".git/config"), "# about x\n\n")
+  }))
 
 test("checkout that guesses a tracking branch appends its section as native Git does", () =>
-  compare(["checkout", "side"], () => undefined));
+  compare(["checkout", "side"], () => undefined))
 
 test("checkout that guesses a tracking branch ends a config without a final newline", () =>
   compare(["checkout", "side"], (dir) => {
-    const path = join(dir, ".git/config");
-    writeFileSync(path, readFileSync(path, "utf8").replace(/\n$/, ""));
-  }));
+    const path = join(dir, ".git/config")
+    writeFileSync(path, readFileSync(path, "utf8").replace(/\n$/, ""))
+  }))
 
 /** A config whose last line, `line`, has no final newline, after branch `x`'s section. */
 function unterminated(line: string) {
   return (dir: string) => {
-    track(dir);
-    appendFileSync(join(dir, ".git/config"), line);
-  };
+    track(dir)
+    appendFileSync(join(dir, ".git/config"), line)
+  }
 }
 
 /** Native rewrites only the lines it changes, so an unchanged last line keeps its bytes. */
@@ -144,20 +152,20 @@ for (const [label, line] of [
   ["a comment", "[user]\n\tname = Old\n# end"],
 ] as const)
   test(`branch -D keeps ${label} that ends the config without a newline`, () =>
-    compare(["branch", "-D", "x"], unterminated(line)));
+    compare(["branch", "-D", "x"], unterminated(line)))
 
 /** A changed last line, or one a new section follows, ends with LF as native writes it. */
 test("config replacing a last line without a newline ends it with one", () =>
-  compare(["config", "user.name", "New"], unterminated("[user]\n\tname = Old")));
+  compare(["config", "user.name", "New"], unterminated("[user]\n\tname = Old")))
 
 test("config adding a section after a last line without a newline ends that line", () =>
-  compare(["config", "user.name", "New"], unterminated("[core]\n\tbare = false")));
+  compare(["config", "user.name", "New"], unterminated("[core]\n\tbare = false")))
 
 /** A config ending in a value continued past the last line, which the next header continues. */
 test("guessed checkout after a final continued value matches native Git", () =>
   compare(["checkout", "side"], (dir) => {
-    appendFileSync(join(dir, ".git/config"), "[foo]\n\tname = End\\\n");
-  }));
+    appendFileSync(join(dir, ".git/config"), "[foo]\n\tname = End\\\n")
+  }))
 
 /** Native adds a variable after the last header or variable of its section's last occurrence. */
 for (const [label, layout] of [
@@ -170,7 +178,7 @@ for (const [label, layout] of [
   test(`config adds a variable to a section with ${label} as native Git does`, () =>
     compare(["config", "user.email", "new@example.invalid"], (dir) =>
       appendFileSync(join(dir, ".git/config"), layout),
-    ));
+    ))
 
 /** A CRLF config keeps each kept line's CR, and an unchanged last line without LF its bytes. */
 for (const [label, tail] of [
@@ -180,17 +188,17 @@ for (const [label, tail] of [
 ] as const)
   test(`branch -D in a CRLF config that ${label} matches native Git`, () =>
     compare(["branch", "-D", "x"], (dir) => {
-      track(dir);
-      const path = join(dir, ".git/config");
-      writeFileSync(path, readFileSync(path, "utf8").replace(/\n/g, "\r\n") + tail);
-    }));
+      track(dir)
+      const path = join(dir, ".git/config")
+      writeFileSync(path, readFileSync(path, "utf8").replace(/\n/g, "\r\n") + tail)
+    }))
 
 /** Native removes an old `merge` and adds the new one after `remote`. */
 test("guessed checkout replaces an existing merge after remote, as native Git does", () =>
   compare(["checkout", "side"], (dir) => {
-    const branch = '[branch "side"]\n\tmerge = refs/heads/old\n\tdescription = d\n';
-    appendFileSync(join(dir, ".git/config"), branch);
-  }));
+    const branch = '[branch "side"]\n\tmerge = refs/heads/old\n\tdescription = d\n'
+    appendFileSync(join(dir, ".git/config"), branch)
+  }))
 
 /** Each queued change is a pass of its own, so the second key keeps a header after `End\`. */
 test("library addRemote after a final continued value matches native remote add", () =>
@@ -204,27 +212,27 @@ test("library addRemote after a final continued value matches native remote add"
         url: "https://example.invalid/other.git",
       }),
     continued,
-  ));
+  ))
 
 test("library checkout of a remote branch after a final continued value matches native", () =>
   compareLibrary(
     ["checkout", "-q", "side"],
     (dir) => isomorphic.checkout({ fs: nodeGitFilesystem, dir, ref: "side", remote: "origin" }),
     continued,
-  ));
+  ))
 
-const oldMerge = '[branch "side"]\n\tmerge = refs/heads/old\n';
+const oldMerge = '[branch "side"]\n\tmerge = refs/heads/old\n'
 
 test("library checkout of a remote branch replaces an existing merge as native Git does", () =>
   compareLibrary(
     ["checkout", "-q", "side"],
     (dir) => isomorphic.checkout({ fs: nodeGitFilesystem, dir, ref: "side", remote: "origin" }),
     (dir) => appendFileSync(join(dir, ".git/config"), oldMerge),
-  ));
+  ))
 
 /** Branch `side`'s section, appended to the fixture's config. */
 function sideSection(text: string) {
-  return (dir: string) => appendFileSync(join(dir, ".git/config"), text);
+  return (dir: string) => appendFileSync(join(dir, ".git/config"), text)
 }
 
 /**
@@ -236,27 +244,27 @@ for (const [label, text] of [
   ["two remotes", '[branch "side"]\n\tremote = one\n\tremote = two\n'],
 ] as const) {
   test(`guessed checkout keeps ${label} with native's warning`, () =>
-    compare(["checkout", "side"], sideSection(text), true));
+    compare(["checkout", "side"], sideSection(text), true))
   test(`library checkout of a remote branch keeps ${label} as native Git does`, () =>
     compareLibrary(
       ["checkout", "-q", "side"],
       (dir) => isomorphic.checkout({ fs: nodeGitFilesystem, dir, ref: "side", remote: "origin" }),
       sideSection(text),
-    ));
+    ))
 }
 
 /** Native drops the stanza whose only variable, `merge`, goes, and keeps the other. */
-const split = '[branch "side"]\n\tremote = origin\n[branch "side"]\n\tmerge = refs/heads/old\n';
+const split = '[branch "side"]\n\tremote = origin\n[branch "side"]\n\tmerge = refs/heads/old\n'
 
 test("guessed checkout removes a stanza its merge leaves empty, as native Git does", () =>
-  compare(["checkout", "side"], sideSection(split)));
+  compare(["checkout", "side"], sideSection(split)))
 
 test("library checkout of a remote branch removes a stanza its merge leaves empty", () =>
   compareLibrary(
     ["checkout", "-q", "side"],
     (dir) => isomorphic.checkout({ fs: nodeGitFilesystem, dir, ref: "side", remote: "origin" }),
     sideSection(split),
-  ));
+  ))
 
 /** `git config --unset s.m` against `setConfig` without a value: native maybe_remove_section. */
 for (const [label, text] of [
@@ -274,7 +282,7 @@ for (const [label, text] of [
       ["config", "--unset", "s.m"],
       (dir) => isomorphic.setConfig({ fs: nodeGitFilesystem, dir, path: "s.m", value: undefined }),
       sideSection(text),
-    ));
+    ))
 
 /** A section removed from the top keeps the byte order mark before it, and its newline. */
 for (const [label, text] of [
@@ -289,7 +297,7 @@ for (const [label, text] of [
       ["config", "--unset", "s.m"],
       (dir) => isomorphic.setConfig({ fs: nodeGitFilesystem, dir, path: "s.m", value: undefined }),
       (dir) => writeFileSync(join(dir, ".git/config"), `\uFEFF${text}`),
-    ));
+    ))
 
 /** `git config --add` against `setConfig` with `append`: below the section's last line. */
 for (const [label, text] of [
@@ -302,4 +310,4 @@ for (const [label, text] of [
       (dir) =>
         isomorphic.setConfig({ fs: nodeGitFilesystem, dir, path: "s.m", value: "3", append: true }),
       sideSection(text),
-    ));
+    ))

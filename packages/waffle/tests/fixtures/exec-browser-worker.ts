@@ -1,5 +1,5 @@
-import { runExecWorker } from "./exec-worker.js";
+import { runExecWorker } from "./exec-worker.js"
 
 self.onmessage = ({ data }) => {
-  void runExecWorker(data);
-};
+  void runExecWorker(data)
+}

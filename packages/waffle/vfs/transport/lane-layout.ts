@@ -4,15 +4,15 @@ import {
   atomicsNotify,
   atomicsStore,
   objectFreeze,
-} from "../../proc/intrinsics/core.js";
-import { OpenAccess } from "../../core/open-access.js";
-import type { OpenOptions } from "../types.js";
+} from "../../proc/intrinsics/core.js"
+import { OpenAccess } from "../../core/open-access.js"
+import type { OpenOptions } from "../types.js"
 import {
   atomicsWaitAsync,
   atomicsWaitAsyncFor,
   postCoalescedPortKick,
   type WaitAsyncResult,
-} from "../../proc/intrinsics/host.js";
+} from "../../proc/intrinsics/host.js"
 
 /**
  * Fixed 68 KiB (4 KiB control + 64 KiB payload) SAB lane layout (Spec Section 10.1).
@@ -21,70 +21,70 @@ import {
  * and zero mutable shared filesystem pages.
  */
 
-export const LANE_CONTROL_BYTES = 4096;
-export const LANE_PAYLOAD_BYTES = 65_536;
-export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES; // 69,632 B (68 KiB)
-export const MAX_ADMITTED_LANES = 30; // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
+export const LANE_CONTROL_BYTES = 4096
+export const LANE_PAYLOAD_BYTES = 65_536
+export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES // 69,632 B (68 KiB)
+export const MAX_ADMITTED_LANES = 30 // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
 /** Default transport admission ceiling for single-syscall fused readFile & staged framed writes. */
-export const MAX_FUSED_READ_BYTES = 4 * 1024 * 1024; // 4 MiB
-export const MAX_FRAMED_WRITE_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_FUSED_READ_BYTES = 4 * 1024 * 1024 // 4 MiB
+export const MAX_FRAMED_WRITE_BYTES = 4 * 1024 * 1024 // 4 MiB
 
 /**
  * 31-bit positive epoch ceiling. Upon reaching this ceiling the kernel transitions
  * WORD_NAMESPACE_EPOCH to sentinel 0 across all active lanes, permanently disabling
  * guest stat caching for the remainder of that owner epoch so wrap-around can never alias.
  */
-export const NAMESPACE_EPOCH_WRAP_LIMIT = 0x7fff_ffff;
-export const NAMESPACE_EPOCH_DISABLED = 0;
+export const NAMESPACE_EPOCH_WRAP_LIMIT = 0x7fff_ffff
+export const NAMESPACE_EPOCH_DISABLED = 0
 
 /** Int32 control header word indices (all accessed strictly via Atomics). */
-export const WORD_STATE = 0;
-export const WORD_WAIT_SEQ = 1;
-export const WORD_REQUEST_INCARNATION = 2;
-export const WORD_OWNER_EPOCH = 3;
-export const WORD_OPCODE = 4;
-export const WORD_FLAGS = 5;
-export const WORD_CANCEL = 6;
-export const WORD_ERRNO = 7;
-export const WORD_FRAME_SEQ = 8;
-export const WORD_FRAME_LEN = 9;
-export const WORD_FRAME_EOF = 10;
-export const WORD_ARG0_LO = 11;
-export const WORD_ARG0_HI = 12;
-export const WORD_ARG1_LO = 13;
-export const WORD_ARG1_HI = 14;
-export const WORD_ARG2_LO = 15;
-export const WORD_ARG2_HI = 16;
-export const WORD_RES_LO = 17;
-export const WORD_RES_HI = 18;
-export const WORD_AUX_LEN = 19;
-export const WORD_DOORBELL_STATE = 20;
-export const WORD_NAMESPACE_EPOCH = 21;
-export const WORD_REPLY_EPOCH = 22;
-export const WORD_REPLY_FLAGS = 23;
+export const WORD_STATE = 0
+export const WORD_WAIT_SEQ = 1
+export const WORD_REQUEST_INCARNATION = 2
+export const WORD_OWNER_EPOCH = 3
+export const WORD_OPCODE = 4
+export const WORD_FLAGS = 5
+export const WORD_CANCEL = 6
+export const WORD_ERRNO = 7
+export const WORD_FRAME_SEQ = 8
+export const WORD_FRAME_LEN = 9
+export const WORD_FRAME_EOF = 10
+export const WORD_ARG0_LO = 11
+export const WORD_ARG0_HI = 12
+export const WORD_ARG1_LO = 13
+export const WORD_ARG1_HI = 14
+export const WORD_ARG2_LO = 15
+export const WORD_ARG2_HI = 16
+export const WORD_RES_LO = 17
+export const WORD_RES_HI = 18
+export const WORD_AUX_LEN = 19
+export const WORD_DOORBELL_STATE = 20
+export const WORD_NAMESPACE_EPOCH = 21
+export const WORD_REPLY_EPOCH = 22
+export const WORD_REPLY_FLAGS = 23
 /** Kernel-published request incarnation echoed on every continuation frame and terminal reply. */
-export const WORD_REPLY_INCARNATION = 24;
+export const WORD_REPLY_INCARNATION = 24
 /** Guest-published frame sequence echoed on every continuation ACK / input frame. */
-export const WORD_GUEST_FRAME_SEQ = 25;
+export const WORD_GUEST_FRAME_SEQ = 25
 /** Kernel-acknowledged attachment generation; a guest waits until this matches its connection. */
-export const WORD_ATTACH_GENERATION = 26;
+export const WORD_ATTACH_GENERATION = 26
 /** Page-assigned latest attachment generation for this lane (non-zero signed Int32; 0 means unset). */
-export const WORD_TARGET_GENERATION = 27;
+export const WORD_TARGET_GENERATION = 27
 /** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
-export const WORD_WATCH_CELLS_BASE = 28;
+export const WORD_WATCH_CELLS_BASE = 28
 /** Offset of the committed-watch-record counter inside the watch-cell slice. */
-export const WATCH_CELL_SEQ = 3;
-const WORD_WATCH_SEQ = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ;
+export const WATCH_CELL_SEQ = 3
+const WORD_WATCH_SEQ = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
 /** Guest-published hazard-pointer pin word holding the active direct-plane `slotDescId` (`0` = unpinned). */
-export const WORD_PIN_DESC_ID = 32;
+export const WORD_PIN_DESC_ID = 32
 /** Monotonic guest/authority publish sequence bumped on every request, cancel, and frame. */
-export const WORD_DOORBELL_SEQ = 33;
+export const WORD_DOORBELL_SEQ = 33
 /** Kernel-armed kick flag (`0` = draining/idle, `1` = armed `waitAsync` wants a coalesced port kick). */
-export const WORD_KICK_ARMED = 34;
+export const WORD_KICK_ARMED = 34
 /** Async client reply kick flag (`0` = active, `1` = async waiter wants a coalesced port reply kick). */
-export const WORD_REPLY_KICK_ARMED = 35;
+export const WORD_REPLY_KICK_ARMED = 35
 /** Mixed-poll VFS watch kick flag (`1` = guest wants a coalesced Page `watch-wake` -> `directory.wake`). */
-export const WORD_WATCH_KICK_ARMED = 36;
+export const WORD_WATCH_KICK_ARMED = 36
 /**
  * The WASI rights a request runs under: up to `GRANT_REQUIREMENT_SLOTS` requirements from
  * `WORD_GRANT_REQUIREMENTS`, `GrantRequirementWord.STRIDE` words each. A requirement names a
@@ -92,19 +92,19 @@ export const WORD_WATCH_KICK_ARMED = 36;
  * (`GRANT_RIGHT_NONE`: unused). The kernel checks every requirement when it starts serving the
  * request. With `GRANT_RIGHT_ANY_OF` set, any one of the named rights suffices.
  */
-export const WORD_GRANT_REQUIREMENTS = 37;
+export const WORD_GRANT_REQUIREMENTS = 37
 export const GrantRequirementWord = objectFreeze({
   FD: 0,
   INCARNATION: 1,
   RIGHT_LO: 2,
   RIGHT_HI: 3,
   STRIDE: 4,
-} as const);
-export const GRANT_REQUIREMENT_SLOTS = 2;
+} as const)
+export const GRANT_REQUIREMENT_SLOTS = 2
 /** The rights word of an unused requirement. */
-export const GRANT_RIGHT_NONE = 0n;
+export const GRANT_RIGHT_NONE = 0n
 /** Rights-word flag: any one of the named rights authorizes the request (rights use bits 0-33). */
-export const GRANT_RIGHT_ANY_OF = 1n << 63n;
+export const GRANT_RIGHT_ANY_OF = 1n << 63n
 
 export const LaneState = objectFreeze({
   IDLE: 0,
@@ -114,13 +114,13 @@ export const LaneState = objectFreeze({
   FRAME_FROM_GUEST: 4,
   DONE: 5,
   OWNER_LOST: 6,
-} as const);
+} as const)
 
 /** Cancel-request word: set by the guest, cleared when a request is published or a lane attaches. */
 export const LaneCancel = objectFreeze({
   NONE: 0,
   REQUESTED: 1,
-} as const);
+} as const)
 
 /**
  * Words of the identity allocator SAB shared by one `SharedFilesystem`: lane ids, and the context
@@ -129,33 +129,33 @@ export const LaneCancel = objectFreeze({
 export const IdentityCounter = objectFreeze({
   NEXT_LANE_ID: 0,
   NEXT_CONTEXT: 1,
-} as const);
+} as const)
 
 /** `WORD_FRAME_EOF`: whether the published frame is the last of its reply. */
 export const FrameEof = objectFreeze({
   MORE: 0,
   END: 1,
-} as const);
+} as const)
 /** `WORD_ERRNO` of a successful reply. */
-export const ERRNO_NONE = 0;
+export const ERRNO_NONE = 0
 /** `WORD_FRAME_LEN` of a reply or continuation request that carries no payload. */
-export const FRAME_LEN_NONE = 0;
+export const FRAME_LEN_NONE = 0
 /** `WORD_PIN_DESC_ID` when no direct-plane descriptor is pinned. */
-export const PIN_DESC_NONE = 0;
+export const PIN_DESC_NONE = 0
 /** `WORD_ATTACH_GENERATION` / `WORD_TARGET_GENERATION` before any attach. */
-export const ATTACH_GENERATION_UNSET = 0;
+export const ATTACH_GENERATION_UNSET = 0
 /** `WORD_OWNER_EPOCH` once the lane is owner-lost. */
-export const OWNER_EPOCH_NONE = 0;
+export const OWNER_EPOCH_NONE = 0
 /** `WORD_AUX_LEN` of a request that carries no auxiliary payload. */
-export const AUX_LEN_NONE = 0;
+export const AUX_LEN_NONE = 0
 /** `WORD_GUEST_FRAME_SEQ` at the start of a request. */
-export const GUEST_FRAME_SEQ_START = 0;
+export const GUEST_FRAME_SEQ_START = 0
 
 export const DoorbellState = objectFreeze({
   IDLE: 0,
   SCHEDULED: 1,
   DRAINING: 2,
-} as const);
+} as const)
 
 export const VfsOpcode = {
   // 1 (STAT) and 3 (OPEN) were retired in favor of STAT_AT and OPENAT with dirFd = -1.
@@ -310,9 +310,9 @@ export const VfsOpcode = {
    * permission bits `arg1`, under the caller's umask. `ROOTED` resolves it as `MKDIR_AT` does.
    */
   MKFIFO_AT: 80,
-} as const;
+} as const
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
-objectFreeze(VfsOpcode);
+objectFreeze(VfsOpcode)
 
 /**
  * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
@@ -353,9 +353,9 @@ export const AuthorityOpcode = {
    * `slotTableSab` and rebinding `parentLaneId` iff still bound to `childContextKey`.
    */
   FORK_EXIT_CHILD: 0x105,
-} as const;
+} as const
 // Frozen in place for the same reason as VfsOpcode.
-objectFreeze(AuthorityOpcode);
+objectFreeze(AuthorityOpcode)
 
 export const StageContextFlagBit = objectFreeze({
   SAME_TASK: 1 << 0,
@@ -374,7 +374,7 @@ export const StageContextFlagBit = objectFreeze({
   HELD_FDS: 1 << 8,
   /** The payload ends with the child's image frame (`vfs/kernel/image-record.ts`). */
   WITH_IMAGE: 1 << 9,
-} as const);
+} as const)
 
 export const SpawnFdsFlagBit = objectFreeze({
   WITH_INCARNATIONS: 1 << 0,
@@ -382,13 +382,13 @@ export const SpawnFdsFlagBit = objectFreeze({
   WITH_TARGETS: 1 << 1,
   /** The frame opens with the child's image frame, padded to a word, before the fd words. */
   WITH_IMAGE: 1 << 2,
-} as const);
+} as const)
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */
-export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff;
+export const AUTHORITY_INCARNATION_MAX = 0x7fff_ffff
 
 /** Most VFS descriptions one SPAWN_FDS may clone: 4 KiB each way inside the 64 KiB payload. */
-export const MAX_SPAWN_FDS = 1024;
+export const MAX_SPAWN_FDS = 1024
 
 export const OpenFlagBit = objectFreeze({
   READ: 1 << 0,
@@ -422,7 +422,7 @@ export const OpenFlagBit = objectFreeze({
    * fd: the in-realm runtime's own cached directories, which no guest number may alias.
    */
   RUNTIME: 1 << 16,
-} as const);
+} as const)
 
 /** `INSTALL_ENDPOINT` and `INSTALL_PIPE` flag bits. */
 export const EndpointInstallFlag = objectFreeze({
@@ -441,7 +441,7 @@ export const EndpointInstallFlag = objectFreeze({
   HELD: 0x80,
   /** A terminal opened through `/dev/tty`: the slot's description keeps that identity. */
   VIA_CTTY: 0x100,
-} as const);
+} as const)
 
 /**
  * `CLOSE` flag bits. A lane that holds the ring of the pipe end it closes says so with `HELD`; when
@@ -451,14 +451,14 @@ export const EndpointInstallFlag = objectFreeze({
  */
 export const CloseFlag = objectFreeze({
   HELD: 1,
-} as const);
+} as const)
 
 /**
  * A `CLOSE_MANY` entry's fd word with this bit set names a slot whose pipe-end ring the lane
  * holds, as `CloseFlag.HELD` does for `CLOSE`. Each entry's verdict is one reply payload byte,
  * `ReplyFlagBit.RELEASE_HERE` or `0`.
  */
-export const CLOSE_ENTRY_HELD = 0x8000_0000;
+export const CLOSE_ENTRY_HELD = 0x8000_0000
 
 /**
  * `ENDPOINT_IO` operations. On a pipe end `READ`, `WRITE` and `POLL` move bytes or report the
@@ -473,18 +473,18 @@ export const EndpointIoOp = objectFreeze({
   POLL: 2,
   SEEK: 3,
   TELL: 4,
-} as const);
-export type EndpointIoOp = (typeof EndpointIoOp)[keyof typeof EndpointIoOp];
+} as const)
+export type EndpointIoOp = (typeof EndpointIoOp)[keyof typeof EndpointIoOp]
 
 /** `ENDPOINT_IO` `POLL` reply bits. */
 export const EndpointReadiness = objectFreeze({
   READABLE: 1,
   WRITABLE: 2,
   HANGUP: 4,
-} as const);
+} as const)
 
 /** `ENDPOINT_IO` `POLL` packs the readable byte count above the readiness bits. */
-export const ENDPOINT_POLL_NBYTES_SHIFT = 8n;
+export const ENDPOINT_POLL_NBYTES_SHIFT = 8n
 
 /** `DUP2` flag bits, beside `OpenFlagBit.CLOEXEC`. */
 export const Dup2Flag = objectFreeze({
@@ -502,19 +502,19 @@ export const Dup2Flag = objectFreeze({
    * `CLOSE`; the reply's `ReplyFlagBit.RELEASE_HERE` covers the replaced end.
    */
   REPLACED_HELD: 8,
-} as const);
+} as const)
 
 export const NarrowGrantFlag = objectFreeze({
   /** Also narrow the slot's kernel rights to the projection of the new base (`fd_fdstat_set_rights`). */
   KERNEL_RIGHTS: 1,
-} as const);
+} as const)
 
 /** The access bits an open request carries; a search open carries neither read nor write. */
 export function openAccessFlags(access: OpenOptions["access"]): number {
-  if (access === OpenAccess.SEARCH) return OpenFlagBit.SEARCH;
-  if (access === OpenAccess.WRITE) return OpenFlagBit.WRITE;
-  if (access === OpenAccess.READWRITE) return OpenFlagBit.READ | OpenFlagBit.WRITE;
-  return OpenFlagBit.READ;
+  if (access === OpenAccess.SEARCH) return OpenFlagBit.SEARCH
+  if (access === OpenAccess.WRITE) return OpenFlagBit.WRITE
+  if (access === OpenAccess.READWRITE) return OpenFlagBit.READ | OpenFlagBit.WRITE
+  return OpenFlagBit.READ
 }
 
 /** The bits of an open request that name its access and creation behavior, from named fields only. */
@@ -524,15 +524,15 @@ export function openOptionFlags(
     "access" | "create" | "exclusive" | "truncate" | "append" | "noFollow" | "sync" | "directory"
   >,
 ): number {
-  let flags = openAccessFlags(options.access);
-  if (options.create) flags |= OpenFlagBit.CREATE;
-  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE;
-  if (options.truncate) flags |= OpenFlagBit.TRUNCATE;
-  if (options.append) flags |= OpenFlagBit.APPEND;
-  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
-  if (options.sync) flags |= OpenFlagBit.SYNC;
-  if (options.directory) flags |= OpenFlagBit.DIRECTORY;
-  return flags;
+  let flags = openAccessFlags(options.access)
+  if (options.create) flags |= OpenFlagBit.CREATE
+  if (options.exclusive) flags |= OpenFlagBit.EXCLUSIVE
+  if (options.truncate) flags |= OpenFlagBit.TRUNCATE
+  if (options.append) flags |= OpenFlagBit.APPEND
+  if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW
+  if (options.sync) flags |= OpenFlagBit.SYNC
+  if (options.directory) flags |= OpenFlagBit.DIRECTORY
+  return flags
 }
 
 export const FcntlFdCmd = objectFreeze({
@@ -542,7 +542,7 @@ export const FcntlFdCmd = objectFreeze({
   F_GETFL: 3,
   F_SETFL: 4,
   F_DUPFD_CLOEXEC: 5,
-} as const);
+} as const)
 
 export const FcntlLockCmd = objectFreeze({
   POSIX_SETLK: 0,
@@ -551,20 +551,20 @@ export const FcntlLockCmd = objectFreeze({
   OFD_SETLK: 3,
   OFD_SETLKW: 4,
   OFD_GETLK: 5,
-} as const);
+} as const)
 
 export const StatFlagBit = objectFreeze({
   FOLLOW: 1 << 0,
   /** Resolve relative to directory FD with POSIX root-namespace semantics (crosses mounts, `..` to `/`). */
   ROOTED: 1 << 1,
-} as const);
+} as const)
 
 export const RenameFlagBit = objectFreeze({
   NOREPLACE: 1 << 0,
   EXCHANGE: 1 << 1,
   /** Resolve relative to directory FDs with POSIX root-namespace semantics. */
   ROOTED: 1 << 2,
-} as const);
+} as const)
 
 export const FtruncateFlagBit = objectFreeze({
   /** Only grow the file to the requested size; never shrink it. */
@@ -574,7 +574,7 @@ export const FtruncateFlagBit = objectFreeze({
   /** `TRUNCATE_AT` with an empty path: truncate the inode descriptor `arg0` refers to, with the
    * permission a path to it would need, as `truncate("/proc/self/fd/N")` does. */
   EMPTY_PATH: 1 << 2,
-} as const);
+} as const)
 
 export const ReplyFlagBit = objectFreeze({
   CACHEABLE: 1 << 0,
@@ -590,7 +590,7 @@ export const ReplyFlagBit = objectFreeze({
    * verdict byte does, and the verdicts count only while the lane's claim succeeded.
    */
   RELEASE_HERE: 1 << 2,
-} as const);
+} as const)
 
 export const ProbeFlagBit = objectFreeze({
   /** Resolve relative to directory FD with POSIX root-namespace semantics. */
@@ -599,7 +599,7 @@ export const ProbeFlagBit = objectFreeze({
   DIRECTORY: 1 << 1,
   /** The caller's root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
   HAS_MACHINE_ID: 1 << 2,
-} as const);
+} as const)
 
 export const ProbeStatus = objectFreeze({
   ENOENT: 0,
@@ -607,81 +607,81 @@ export const ProbeStatus = objectFreeze({
   DIRECTORY: 2,
   OTHER: 3,
   ERROR: 4,
-} as const);
+} as const)
 
-export const ERRNO_OWNER_LOST = -1;
+export const ERRNO_OWNER_LOST = -1
 
 export class VfsOwnerLostError extends Error {
-  readonly code = "OWNER_LOST" as const;
+  readonly code = "OWNER_LOST" as const
 
   constructor(message = "Filesystem owner was terminated or replaced") {
-    super(message);
+    super(message)
   }
 }
 
 export interface LaneView {
-  readonly laneId: number;
-  readonly sab: SharedArrayBuffer;
-  readonly ctrl: Int32Array;
-  readonly payload: Uint8Array;
+  readonly laneId: number
+  readonly sab: SharedArrayBuffer
+  readonly ctrl: Int32Array
+  readonly payload: Uint8Array
 }
 
 export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView {
   if (sab.byteLength !== LANE_TOTAL_BYTES) {
-    throw new Error(`Invalid VFS lane size: expected ${LANE_TOTAL_BYTES}, got ${sab.byteLength}`);
+    throw new Error(`Invalid VFS lane size: expected ${LANE_TOTAL_BYTES}, got ${sab.byteLength}`)
   }
   return {
     laneId,
     sab,
     ctrl: new Int32Array(sab, 0, LANE_CONTROL_BYTES / 4),
     payload: new Uint8Array(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES),
-  };
+  }
 }
 
 export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {
-  const lo = Number(BigInt.asIntN(32, value & 0xffff_ffffn));
-  const hi = Number(BigInt.asIntN(32, (value >> 32n) & 0xffff_ffffn));
-  atomicsStore(ctrl, loWord, lo);
-  atomicsStore(ctrl, hiWord, hi);
+  const lo = Number(BigInt.asIntN(32, value & 0xffff_ffffn))
+  const hi = Number(BigInt.asIntN(32, (value >> 32n) & 0xffff_ffffn))
+  atomicsStore(ctrl, loWord, lo)
+  atomicsStore(ctrl, hiWord, hi)
 }
 
 export function loadI64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
-  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0);
-  const hi = BigInt(atomicsLoad(ctrl, hiWord));
-  return (hi << 32n) | lo;
+  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0)
+  const hi = BigInt(atomicsLoad(ctrl, hiWord))
+  return (hi << 32n) | lo
 }
 
 export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigint {
-  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0);
-  const hi = BigInt(atomicsLoad(ctrl, hiWord) >>> 0);
-  return (hi << 32n) | lo;
+  const lo = BigInt(atomicsLoad(ctrl, loWord) >>> 0)
+  const hi = BigInt(atomicsLoad(ctrl, hiWord) >>> 0)
+  return (hi << 32n) | lo
 }
 
 /** Notify waiters on a lane after publishing all reply words and payload bytes. */
 export function wakeLaneWaiters(ctrl: Int32Array, park?: Int32Array, port?: MessagePort): void {
-  atomicsAdd(ctrl, WORD_WAIT_SEQ, 1);
-  atomicsNotify(ctrl, WORD_WAIT_SEQ);
+  atomicsAdd(ctrl, WORD_WAIT_SEQ, 1)
+  atomicsNotify(ctrl, WORD_WAIT_SEQ)
   if (park) {
-    atomicsAdd(park, 0, 1);
-    atomicsNotify(park, 0);
+    atomicsAdd(park, 0, 1)
+    atomicsNotify(park, 0)
   }
-  postCoalescedPortKick(ctrl, WORD_REPLY_KICK_ARMED, port);
+  postCoalescedPortKick(ctrl, WORD_REPLY_KICK_ARMED, port)
 }
 
 /** Notify watch/notification waiters observing the lane's watch cell sequence word. */
 export function wakeWatchWaiters(ctrl: Int32Array, park?: Int32Array): void {
-  atomicsAdd(ctrl, WORD_WATCH_SEQ, 1);
-  atomicsNotify(ctrl, WORD_WATCH_SEQ);
+  atomicsAdd(ctrl, WORD_WATCH_SEQ, 1)
+  atomicsNotify(ctrl, WORD_WATCH_SEQ)
   if (park) {
-    atomicsAdd(park, 0, 1);
-    atomicsNotify(park, 0);
+    atomicsAdd(park, 0, 1)
+    atomicsNotify(park, 0)
   }
 }
 
 /** Advance a non-zero signed Int32 attachment generation, wrapping past reserved 0. */
 export function nextAttachGeneration(prev: number): number {
-  const next = ((prev | 0) + 1) | 0;
-  return next === 0 ? 1 : next;
+  const next = ((prev | 0) + 1) | 0
+  return next === 0 ? 1 : next
 }
 
 /**
@@ -689,30 +689,30 @@ export function nextAttachGeneration(prev: number): number {
  * Zero is reserved for "unacknowledged / no handoff" and always orders before any non-zero value.
  */
 export function compareAttachGeneration(a: number, b: number): number {
-  const ai = a | 0;
-  const bi = b | 0;
-  if (ai === bi) return 0;
-  if (ai === 0) return -1;
-  if (bi === 0) return 1;
-  return (ai - bi) | 0;
+  const ai = a | 0
+  const bi = b | 0
+  if (ai === bi) return 0
+  if (ai === 0) return -1
+  if (bi === 0) return 1
+  return (ai - bi) | 0
 }
 
 /** Return the newer of two signed Int32 attachment generations. */
 export function maxAttachGeneration(a: number, b: number): number {
-  return compareAttachGeneration(a, b) >= 0 ? a | 0 : b | 0;
+  return compareAttachGeneration(a, b) >= 0 ? a | 0 : b | 0
 }
 
 /**
  * Arms one async waiter for `ctrl[index]` to leave `value`. Lane owners resolve it once at
  * construction; the default is {@link nativeLaneWordWait}.
  */
-export type LaneWordWait = (ctrl: Int32Array, index: number, value: number) => WaitAsyncResult;
+export type LaneWordWait = (ctrl: Int32Array, index: number, value: number) => WaitAsyncResult
 
 /**
  * Native `Atomics.waitAsync`, with a recheck after `recheckMs` should a wake be lost, or none when
  * `recheckMs` is null. Call it only where `Atomics.waitAsync` exists.
  */
 export function nativeLaneWordWait(recheckMs: number | null): LaneWordWait {
-  if (recheckMs === null) return atomicsWaitAsync;
-  return (ctrl, index, value) => atomicsWaitAsyncFor(ctrl, index, value, recheckMs);
+  if (recheckMs === null) return atomicsWaitAsync
+  return (ctrl, index, value) => atomicsWaitAsyncFor(ctrl, index, value, recheckMs)
 }
