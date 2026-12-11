@@ -115,7 +115,9 @@ for (const cwd of ["", "relative", "/bad\0path", "/bad\ud800", "/bad\udc00", nul
     const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
     cleanups.push(() => owned.dispose())
     await expect(owned.publish(request(cwd))).rejects.toThrow()
-    expect(Array.from(owned.supervisor.table.records.keys())).toEqual([owned.root])
+    expect(Array.from(owned.supervisor.table.values(), (record) => record.pid)).toEqual([
+      owned.root,
+    ])
   })
 test("root cwd defaults explicitly to /", () => {
   const f = fixture()
