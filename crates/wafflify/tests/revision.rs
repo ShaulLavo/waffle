@@ -90,6 +90,58 @@ fn wide_frame() -> String {
     )
 }
 
+/// Each region can exit to any of 30 blocks. Every exit returns the whole frame.
+fn branching_frame() -> String {
+    use std::fmt::Write;
+
+    const BLOCKS: usize = 30;
+    const STATEMENTS: u32 = 60_000;
+    let labels: String = (0..BLOCKS).map(|block| format!(" $b{block}")).collect();
+    let switch = format!(
+        "(if (i32.lt_s (local.get $acc) (i32.const -100)) (then (br_table{labels} (local.get $acc))))"
+    );
+    let mut body: String = (0..BLOCKS)
+        .map(|block| format!("(block $b{block} "))
+        .collect();
+    for n in 0..STATEMENTS {
+        if n % 50 == 0 {
+            body.push_str(&switch);
+        }
+        if n == STATEMENTS / 2 {
+            body.push_str("(local.set $acc (i32.add (local.get $acc) (call $fork)))");
+        }
+        write!(
+            body,
+            "(local.set $acc (i32.add (local.get $acc) (i32.const {n})))"
+        )
+        .unwrap();
+    }
+    let declared = "(local i32) ".repeat(978);
+    let end = ")".repeat(BLOCKS);
+    format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {declared}
+              {body}{end} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    )
+}
+
+#[test]
+fn failed_outlines_do_not_multiply_cutoff_breaches() {
+    let input = common::module(&branching_frame());
+    let processed = process(&input, &ProcessOptions::default()).unwrap();
+    let fork = processed.fork.unwrap();
+    assert_eq!(processed.cutoff_breaches, 1, "only the resume body");
+    assert_eq!(fork.input_bodies_over_cutoff, 1);
+    assert_eq!(fork.normal_bodies_over_cutoff, 1);
+    assert_eq!(fork.rewind_bodies_over_cutoff, 1);
+    assert_eq!(processed.functions_over_target, 1);
+}
+
 /// FNV-1a, 64 bits: a stable digest, not a security check.
 fn fnv(digest: &mut u64, bytes: &[u8]) {
     for byte in bytes {
