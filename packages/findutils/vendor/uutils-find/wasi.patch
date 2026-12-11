@@ -31,7 +31,7 @@
  faccess = "0.2.4"
  nix = { version = "0.31", features = ["fs", "user"] }
  onig = { version = "6.5", default-features = false }
-@@ -31,104 +23,7 @@
+@@ -31,104 +23,8 @@
  itertools = "0.15.0"
  thiserror = "2.0.12"
  
@@ -39,7 +39,9 @@
 -# `uucore::fs` unable to build for WASI. Turn it on through feature
 -# unification until uucore does it itself.
  [target.'cfg(target_os = "wasi")'.dependencies]
- rustix = { version = "1.1.4", default-features = false, features = ["std"] }
+-rustix = { version = "1.1.4", default-features = false, features = ["std"] }
++libc = "0.2"
++rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
  
 -[dev-dependencies]
 -criterion = { version = "4.7.0", package = "codspeed-criterion-compat" }
@@ -288,3 +290,68 @@
              Predicate::Print => Some(
                  Printer::new(PrintDelimiter::Newline, None)
                      .with_stdout_errors(config.stdout_errors.clone())
+--- a/src/find/matchers/entry.rs
++++ b/src/find/matchers/entry.rs
+@@ -82,6 +82,28 @@
+     }
+ }
+ 
++/// The type of a file that is not a regular file, directory or symbolic link. WASI Preview 1 has
++/// no FIFO filetype, so `std` cannot tell a FIFO, socket or device from an unknown file. libc's
++/// `stat` reads the type from the host and reports it in `st_mode`. rustix has no FIFO or socket
++/// `FileType` on WASI, so the mode is classified with libc's constants.
++#[cfg(target_os = "wasi")]
++pub fn special_file_type(path: &Path, follow: bool) -> FileType {
++    use libc::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
++
++    let stat = if follow {
++        rustix::fs::stat(path)
++    } else {
++        rustix::fs::lstat(path)
++    };
++    match stat.map(|stat| stat.st_mode & S_IFMT) {
++        Ok(S_IFIFO) => FileType::Fifo,
++        Ok(S_IFSOCK) => FileType::Socket,
++        Ok(S_IFCHR) => FileType::CharDevice,
++        Ok(S_IFBLK) => FileType::BlockDevice,
++        _ => FileType::Unknown,
++    }
++}
++
+ /// An error encountered while walking a file system.
+ #[derive(Clone, Debug)]
+ pub struct WalkError {
+@@ -314,12 +336,17 @@
+ 
+     /// Get the file type of this entry.
+     pub fn file_type(&self) -> FileType {
+-        match &self.inner {
++        let file_type = match &self.inner {
+             Entry::Explicit(_, _) => self
+                 .metadata()
+                 .map_or(FileType::Unknown, |m| m.file_type().into()),
+             Entry::WalkDir(ent) => ent.file_type().into(),
++        };
++        #[cfg(target_os = "wasi")]
++        if file_type == FileType::Unknown {
++            return special_file_type(self.path(), self.follow());
+         }
++        file_type
+     }
+ 
+     /// Check whether this entry is a symbolic link, regardless of whether links
+--- a/src/find/matchers/type_matcher.rs
++++ b/src/find/matchers/type_matcher.rs
+@@ -96,6 +96,12 @@
+                 }
+             })
+             .unwrap_or(FileType::Unknown);
++        #[cfg(target_os = "wasi")]
++        let file_type = if file_type == FileType::Unknown {
++            super::entry::special_file_type(file_info.path(), follow == Follow::Always)
++        } else {
++            file_type
++        };
+ 
+         self.file_type.contains(&file_type)
+     }

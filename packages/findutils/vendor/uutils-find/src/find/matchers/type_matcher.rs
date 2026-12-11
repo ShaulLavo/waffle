@@ -96,6 +96,12 @@ impl Matcher for XtypeMatcher {
                 }
             })
             .unwrap_or(FileType::Unknown);
+        #[cfg(target_os = "wasi")]
+        let file_type = if file_type == FileType::Unknown {
+            super::entry::special_file_type(file_info.path(), follow == Follow::Always)
+        } else {
+            file_type
+        };
 
         self.file_type.contains(&file_type)
     }
