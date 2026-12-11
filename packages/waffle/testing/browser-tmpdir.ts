@@ -19,11 +19,24 @@ export const RUNNER_TMPDIR_LAYOUT = `/${RUNNER_TMP_PREFIX}${MKDTEMP_SUFFIX}`
 export const SHORT_TEMPORARY_DIRECTORY = "/tmp"
 
 /**
- * The longest real path a scratch root may have when a browser TMPDIR is made under it with
- * `mkdtemp(<root>/<prefix>)`, which adds a separator, the prefix and six random characters.
+ * The deepest path a suite makes below its scratch root down to a browser TMPDIR: a control's own
+ * one-letter directory holding a runner's `w-XXXXXX`, as the GPU async controls' `g` and `f` do. A
+ * host that hands a suite its scratch root, as the browser supervisor does, budgets for it.
  */
-export function scratchRootMaxBytes(prefix: string): number {
-  return BROWSER_TMPDIR_MAX_BYTES - Buffer.byteLength(`/${prefix}${MKDTEMP_SUFFIX}`, "utf8")
+export const SUITE_TMPDIR_LAYOUT = `/x${RUNNER_TMPDIR_LAYOUT}`
+
+/**
+ * The longest real path a scratch root may have when a directory is made under it with
+ * `mkdtemp(<root>/<prefix>)`, which adds a separator, the prefix and six random characters, and
+ * the browser TMPDIR is that directory, or sits `layout` below it.
+ */
+export function scratchRootMaxBytes(prefix: string, layout = ""): number {
+  return scratchParentMaxBytes(`/${prefix}${MKDTEMP_SUFFIX}${layout}`)
+}
+
+/** The longest real path a parent may have when the browser TMPDIR sits `layout` below it. */
+function scratchParentMaxBytes(layout: string): number {
+  return BROWSER_TMPDIR_MAX_BYTES - Buffer.byteLength(layout, "utf8")
 }
 
 /** Where the default scratch root reads its environment; tests inject each part. */
@@ -53,16 +66,26 @@ export interface ScratchTemplateOptions {
 }
 
 /**
- * The `mkdtemp` template for a directory that a browser TMPDIR is, or is made under at `layout`.
- * The parent is `root` when given, else the default scratch root with room for the whole layout,
- * so a test directory handed to a runner as its scratch root takes `RUNNER_TMPDIR_LAYOUT`.
+ * The parent for paths that reach a browser TMPDIR at `layout` below it: `root` when given, else
+ * the default scratch root with room for the whole layout.
+ */
+export function scratchParent(
+  layout: string,
+  { root, sources = {} }: Omit<ScratchTemplateOptions, "layout"> = {},
+): string {
+  return root ?? defaultRootWithin(scratchParentMaxBytes(layout), sources)
+}
+
+/**
+ * The `mkdtemp` template for a directory that a browser TMPDIR is, or is made under at `layout`,
+ * under `scratchParent`. A test directory handed to a runner as its scratch root takes
+ * `RUNNER_TMPDIR_LAYOUT`.
  */
 export function scratchTemplate(
   prefix: string,
-  { layout = "", root, sources = {} }: ScratchTemplateOptions = {},
+  { layout = "", ...parent }: ScratchTemplateOptions = {},
 ): string {
-  const below = Buffer.byteLength(`/${prefix}${MKDTEMP_SUFFIX}${layout}`, "utf8")
-  return join(root ?? defaultRootWithin(BROWSER_TMPDIR_MAX_BYTES - below, sources), prefix)
+  return join(scratchParent(`/${prefix}${MKDTEMP_SUFFIX}${layout}`, parent), prefix)
 }
 
 function defaultRootWithin(
@@ -84,23 +107,26 @@ function fitsWithin(root: string, maxBytes: number, realpath: (path: string) => 
 }
 
 /**
- * Rejects when `scratch`, a browser TMPDIR made under `root` with `prefix`, is over the limit. The
- * message names `STORAGE_SCRATCH_ROOT` when the caller passed no root, else the caller's root.
+ * Rejects when `scratch`, made under `root` with `prefix`, leaves a browser TMPDIR over the limit:
+ * the TMPDIR is `scratch` itself, or sits `layout` below it. The message names
+ * `STORAGE_SCRATCH_ROOT` when the caller passed no root, else the caller's root.
  */
 export async function checkBrowserTmpdir(
   scratch: string,
   root: string | undefined,
   prefix: string,
+  layout = "",
 ): Promise<void> {
   const real = await realpath(scratch)
-  const bytes = Buffer.byteLength(real, "utf8")
+  const bytes = Buffer.byteLength(`${real}${layout}`, "utf8")
   if (bytes <= BROWSER_TMPDIR_MAX_BYTES) return
-  const budget = scratchRootMaxBytes(prefix)
+  const budget = scratchRootMaxBytes(prefix, layout)
   const remedy =
     root === undefined
       ? `set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${budget} bytes`
       : `the scratch root ${root} is too long; its real path may have at most ${budget} bytes`
+  const below = layout ? ` with ${layout} below it` : ""
   throw new Error(
-    `Browser scratch ${real} is ${bytes} bytes, over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: ${remedy}`,
+    `Browser scratch ${real}${below} is ${bytes} bytes, over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: ${remedy}`,
   )
 }

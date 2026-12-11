@@ -4,8 +4,8 @@ import { dirname } from "node:path"
 import {
   BROWSER_TMPDIR_MAX_BYTES,
   checkBrowserTmpdir,
-  RUNNER_TMPDIR_LAYOUT,
   scratchTemplate,
+  SUITE_TMPDIR_LAYOUT,
 } from "../testing/browser-tmpdir.ts"
 import { ProcessHandle } from "../testing/pidfd.ts"
 
@@ -129,8 +129,8 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
   process.on("SIGINT", stop)
   const parent = Number(process.env.WAFFLE_BROWSER_PARENT ?? process.ppid)
   const root = process.env.STORAGE_SCRATCH_ROOT ?? process.env.PROCESS_SCRATCH_ROOT
-  // The suite's runners make their own browser TMPDIRs under our scratch.
-  const template = scratchTemplate(SUPERVISOR_TMP_PREFIX, { layout: RUNNER_TMPDIR_LAYOUT, root })
+  // The suite's runners make their own browser TMPDIRs under our scratch, as deep as this layout.
+  const template = scratchTemplate(SUPERVISOR_TMP_PREFIX, { layout: SUITE_TMPDIR_LAYOUT, root })
   mkdirSync(dirname(template), { recursive: true })
   let scratch: string | undefined
   let shm: string | undefined
@@ -146,7 +146,8 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
       Buffer.byteLength(realpathSync(process.env.TMPDIR), "utf8") <= BROWSER_TMPDIR_MAX_BYTES
         ? process.env.TMPDIR
         : undefined
-    if (!dispatcherTmp) await checkBrowserTmpdir(scratch, root, SUPERVISOR_TMP_PREFIX)
+    if (!dispatcherTmp)
+      await checkBrowserTmpdir(scratch, root, SUPERVISOR_TMP_PREFIX, SUITE_TMPDIR_LAYOUT)
     const child = Bun.spawn(command, {
       env: {
         ...process.env,

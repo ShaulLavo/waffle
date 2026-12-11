@@ -768,7 +768,7 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
       : 'writeFileSync(disposeMarkerPath, "disposed");'
   const script = [
     'import { writeFileSync } from "node:fs";',
-    'import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";',
+    'import { mkdir, mkdtemp, rm } from "node:fs/promises";',
     'import { join } from "node:path";',
     `import { runIsolatedPages } from ${JSON.stringify(runnerModule)};`,
     `const scratchRoot = ${JSON.stringify(scratchRoot)};`,

@@ -13,7 +13,11 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { runBrowserSuite } from "../scripts/browser-command.ts"
 import { readPidFile, waitForPidFile } from "./pid-file.ts"
-import { SHORT_TEMPORARY_DIRECTORY } from "../testing/browser-tmpdir.ts"
+import {
+  scratchRootMaxBytes,
+  SHORT_TEMPORARY_DIRECTORY,
+  SUITE_TMPDIR_LAYOUT,
+} from "../testing/browser-tmpdir.ts"
 
 const linuxTest = process.platform === "linux" ? test : test.skip
 const repo = resolve(import.meta.dir, "..")
@@ -303,6 +307,64 @@ try {
       for (const directory of owned) expect(existsSync(directory)).toBe(false)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
+
+/** Runs a marker suite under the browser supervisor with `scratchRoot` as its scratch root. */
+async function superviseUnder(scratchRoot: string, probe: string) {
+  const suite = join(probe, "suite.ts")
+  writeFileSync(
+    suite,
+    `import { writeFileSync } from "node:fs"\nwriteFileSync(${JSON.stringify(join(probe, "ran"))}, "")\n`,
+  )
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      resolve(repo, "scripts/browser-supervisor.ts"),
+      "5000",
+      process.execPath,
+      suite,
+    ],
+    {
+      env: {
+        ...process.env,
+        STORAGE_SCRATCH_ROOT: scratchRoot,
+        PROCESS_SCRATCH_ROOT: scratchRoot,
+        SCRATCH: "",
+        WAFFLE_BROWSER_PARENT: String(process.pid),
+      },
+      stdout: "ignore",
+      stderr: "pipe",
+      timeout: 10_000,
+    },
+  )
+  const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+  return { exit, stderr, ran: existsSync(join(probe, "ran")), left: readdirSync(scratchRoot) }
+}
+
+linuxTest(
+  "the browser supervisor takes only a root its suites' deepest TMPDIR fits under",
+  async () => {
+    // `<root>/wb-XXXXXX` plus a control's `/x/w-XXXXXX` must fit the 48-byte browser limit.
+    const budget = scratchRootMaxBytes("wb-", SUITE_TMPDIR_LAYOUT)
+    expect(budget).toBe(27)
+    const probe = mkdtempSync(join(realpathSync(SHORT_TEMPORARY_DIRECTORY), "wc-budget-"))
+    const rootOf = (bytes: number) => {
+      const root = join(probe, String(bytes).padEnd(bytes - probe.length - 1, "r"))
+      mkdirSync(root)
+      return root
+    }
+    try {
+      const over = await superviseUnder(rootOf(budget + 1), probe)
+      expect(over.exit).not.toBe(0)
+      expect(over.stderr).toContain(`its real path may have at most ${budget} bytes`)
+      expect(over.ran).toBe(false)
+      expect(over.left).toEqual([])
+      const fits = await superviseUnder(rootOf(budget), probe)
+      expect(fits).toMatchObject({ exit: 0, ran: true, left: [] })
+    } finally {
+      rmSync(probe, { recursive: true, force: true })
     }
   },
 )

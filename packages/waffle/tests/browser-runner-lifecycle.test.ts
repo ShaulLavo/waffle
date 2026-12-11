@@ -10,8 +10,10 @@ import {
   BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,
   RUNNER_TMPDIR_LAYOUT,
+  scratchParent,
   scratchTemplate,
   SHORT_TEMPORARY_DIRECTORY,
+  SUITE_TMPDIR_LAYOUT,
 } from "../testing/browser-tmpdir.ts"
 import {
   engines,
@@ -316,6 +318,12 @@ test("a scratch template budgets its parent for the whole layout down to the bro
   expect(scratchTemplate("fx-", { ...runner, root: over, sources: at(fits) })).toBe(`${over}/fx-`)
   const chosen = { ...at(fits), env: { STORAGE_SCRATCH_ROOT: over } }
   expect(scratchTemplate("fx-", { ...runner, sources: chosen })).toBe(`${over}/fx-`)
+  // A parent holding the suite layout `/x/w-XXXXXX` (11 bytes) directly may have 37 bytes.
+  const suiteFits = `/${"s".repeat(36)}`
+  expect(scratchParent(SUITE_TMPDIR_LAYOUT, { sources: at(suiteFits) })).toBe(suiteFits)
+  expect(scratchParent(SUITE_TMPDIR_LAYOUT, { sources: at(`${suiteFits}s`) })).toBe(
+    SHORT_TEMPORARY_DIRECTORY,
+  )
 })
 
 /**

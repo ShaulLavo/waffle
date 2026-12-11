@@ -39,7 +39,8 @@ process.once("SIGINT", stop)
 const deadline = setTimeout(stop, 60000)
 try {
   scratch = await mkdtemp(scratchTemplate(RUNNER_TMP_PREFIX))
-  await checkBrowserTmpdir(scratch, process.env.STORAGE_SCRATCH_ROOT, RUNNER_TMP_PREFIX)
+  // No caller root: like the isolated runner, a failure names STORAGE_SCRATCH_ROOT.
+  await checkBrowserTmpdir(scratch, undefined, RUNNER_TMP_PREFIX)
   console.log(
     JSON.stringify({
       resources: "notification-browser",
