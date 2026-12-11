@@ -1,8 +1,3 @@
-export {
-  installNodeWasiDescriptors,
-  nodeWasiDescriptor,
-  type NodeWasiImports,
-} from "../proc/node-wasi.js"
 export { Wasi, type WasiOptions } from "../core/wasi.js"
 export { ProcessABI, ProcessSignalExit } from "../proc/abi.js"
 export {
@@ -67,7 +62,6 @@ export {
   controlWait,
 } from "../proc/control.js"
 export type { ProcessExit } from "../proc/types.js"
-export type { NodeWasiGuard } from "../proc/node-wasi.js"
 export {
   TaggedCells,
   reviveTaggedCells,

@@ -1175,12 +1175,14 @@ export class Wasi {
           return typeof requestedTimes(atim, mtim, flags) === "number" ? EINVAL : SUCCESS
         },
       ),
+      // Linux's order (docs/host-abi.md): a negative offset is EINVAL before the descriptor's
+      // kind decides. Past the largest file offset a read finds the end and a write is EFBIG.
       fd_pread: this.descriptorCall(
         RIGHT_FD_READ | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nreadPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-            if (offset < 0n) return EINVAL
             return wasiWriteResult(
               this.state,
               readVirtualFileBytes(
@@ -1192,7 +1194,7 @@ export class Wasi {
             )
           }
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return wasiWriteResult(this.state, 0, nreadPtr)
           return this.runInterruptibleIo(
             () => this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
             nreadPtr,
@@ -1202,10 +1204,11 @@ export class Wasi {
       fd_pwrite: this.descriptorCall(
         RIGHT_FD_WRITE | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nwrittenPtr: number) => {
+          if (offset < 0n) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
+          if (!isSupportedFileSize(offset)) return EFBIG
           return this.runInterruptibleIo(
             () => this.writeOut(resource, iovs, count, Number(offset)),
             nwrittenPtr,
