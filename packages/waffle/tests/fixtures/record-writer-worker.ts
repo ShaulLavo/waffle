@@ -32,20 +32,20 @@ self.onmessage = (event: MessageEvent) => {
 function write({ records, arrivals, won, text }: Writer): void {
   const arrived = new Int32Array(arrivals)
   const results = new Int32Array(won)
-  records.forEach((record, index) => {
+  for (const [index, record] of records.entries()) {
     Atomics.add(arrived, index, 1)
     while (Atomics.load(arrived, index) < 3);
     if (publishOnce(record, text)) results[index] = 1
-  })
+  }
 }
 
 function read({ records, arrivals, texts, glimpses }: Reader): void {
   const arrived = new Int32Array(arrivals)
   const seen = new Int32Array(glimpses)
-  records.forEach((record, index) => {
+  for (const [index, record] of records.entries()) {
     Atomics.add(arrived, index, 1)
     let text = readRecord(record)
     while (text === undefined) text = readRecord(record)
     seen[index] = texts.includes(text) ? 1 : 2
-  })
+  }
 }

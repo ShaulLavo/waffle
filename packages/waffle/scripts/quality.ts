@@ -274,8 +274,14 @@ function readExact(fd: number, target: Uint8Array): number {
   return offset
 }
 
+/** `TMPDIR` when it names a directory; unset or blank falls back to the platform default. */
+function tempRoot(env: Readonly<Record<string, string | undefined>>): string {
+  const configured = env.TMPDIR?.trim()
+  return configured === undefined || configured === "" ? tmpdir() : configured
+}
+
 function isTerminalStream(target: WritableLike): boolean {
-  return Boolean(target.destroyed || target.writableEnded || target.errored)
+  return Boolean(target.destroyed) || Boolean(target.writableEnded) || Boolean(target.errored)
 }
 
 function isBrokenPipeError(error: unknown): boolean {
@@ -654,8 +660,7 @@ async function recordCustomStep(
   try {
     const excerpt = exitCode !== 0 ? capture.excerpt() : ""
     if (excerpt.length > 0) {
-      const tempRoot = options.env.TMPDIR?.trim() || tmpdir()
-      excerptDir = mkdtempSync(join(tempRoot, "waffle-quality-excerpt-"))
+      excerptDir = mkdtempSync(join(tempRoot(options.env), "waffle-quality-excerpt-"))
       const excerptPath = join(excerptDir, "excerpt.txt")
       writeFileSync(excerptPath, excerpt, "utf8")
       args.push("--excerpt-file", excerptPath)
@@ -791,8 +796,8 @@ async function runPhase(
   signal: AbortSignal,
 ): Promise<number> {
   const limit = Math.min(options.concurrency, steps.length)
-  const tempRoot = options.env.TMPDIR?.trim() || tmpdir()
-  const spoolDir = limit > 1 ? mkdtempSync(join(tempRoot, "waffle-quality-output-")) : undefined
+  const spoolDir =
+    limit > 1 ? mkdtempSync(join(tempRoot(options.env), "waffle-quality-output-")) : undefined
   const spools: (SpoolOutput | undefined)[] = Array.from({ length: steps.length })
   const outcomes: (StepOutcome | undefined)[] = Array.from({ length: steps.length })
   let nextIndex = 0

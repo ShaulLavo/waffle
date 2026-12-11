@@ -512,7 +512,7 @@ export function revokeProcessTargets(
     try {
       revokeProcess(siblings[index]!, source)
     } catch (error) {
-      if (!first) first = { error }
+      first ??= { error }
     }
   }
   return first

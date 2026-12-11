@@ -4,6 +4,7 @@ import { Collector } from "../../testing/page-runner/collector.js"
 import { dispatchReports } from "../../testing/page-runner/collector-fetch.js"
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js"
 import type { Body } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 type Mode =
   | "live"
@@ -350,7 +351,7 @@ test("the heartbeat after a failed one tells the host why the page stopped repor
   const bodies: unknown[] = []
   const second = Promise.withResolvers<void>()
   const post = async (_url: string, init: RequestInit): Promise<Response> => {
-    bodies.push(JSON.parse(String(init.body)))
+    bodies.push(JSON.parse(bodyText(init)))
     if (bodies.length === 1) throw new DOMException("signal timed out", "TimeoutError")
     second.resolve()
     return Response.json({ kind: "cancelled" })

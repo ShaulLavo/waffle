@@ -97,7 +97,8 @@ export function parsePreparedReceipt(value: unknown): PreparedReceipt {
         `revision ${WAFFLIFY_REVISION}. Rebuild the program package for this runtime.`,
     )
   }
-  if (fork !== null && fork !== FORK_PROFILE) refuse(`unknown fork profile ${String(fork)}`)
+  if (fork !== null && fork !== FORK_PROFILE)
+    refuse(`unknown fork profile ${typeof fork === "string" ? fork : typeof fork}`)
   return Object.freeze({
     revision: WAFFLIFY_REVISION,
     source: identity(source, "source"),

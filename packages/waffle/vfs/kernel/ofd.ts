@@ -11,7 +11,7 @@ import {
   wasiRightsToKernelMask,
   type SlotGrant,
 } from "./grant.js"
-import { PollEvent } from "./readiness.js"
+import { PollEvent } from "../../core/wasi/poll-event.js"
 import {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -789,9 +789,9 @@ export class ProcessFdTable {
 
   /** Guest-visible entries in fd order; runtime-band slots stay out of every listing. */
   listEntries(): readonly ProcessFdEntry[] {
-    return Array.from(this.entries.values())
-      .filter((entry) => !isRuntimeFd(entry.fd))
-      .sort((a, b) => a.fd - b.fd)
+    const entries = Array.from(this.entries.values()).filter((entry) => !isRuntimeFd(entry.fd))
+    entries.sort((a, b) => a.fd - b.fd)
+    return entries
   }
 
   /** Reserve one free descriptor slot >= `minFd` synchronously before dequeueing/creating resources. */
@@ -1622,7 +1622,8 @@ export class ProcessFdTable {
         throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached")
       }
     }
-    entries.forEach((entry, index) => {
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!
       entry.ofd.retain()
       entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef, child.onLastFdClosed)
       const fd = targets ? targets[index]! : entry.fd
@@ -1639,7 +1640,7 @@ export class ProcessFdTable {
       child.entries.set(fd, cloned)
       entry.ofd.bindSlotTable(child)
       child.syncSlot(cloned)
-    })
+    }
     return child
   }
 

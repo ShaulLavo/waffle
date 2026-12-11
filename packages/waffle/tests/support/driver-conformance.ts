@@ -175,7 +175,13 @@ async function race(
 async function readIndexOnce(root: Root, valid: ReadonlySet<string>): Promise<readonly string[]> {
   await root.stat("index")
   const fd = await root.open("index", { access: "read" })
-  const text = dec.decode(await readAllBytes(fd).finally(() => fd.close()))
+  let read: Uint8Array
+  try {
+    read = await readAllBytes(fd)
+  } finally {
+    await fd.close()
+  }
+  const text = dec.decode(read)
   const { bytes } = await root.readFile("index")
   const fdFailure = valid.has(text) ? [] : [`fd read saw ${text.slice(0, 24)}`]
   const fileFailure = valid.has(dec.decode(bytes)) ? [] : ["readFile saw a partial payload"]
@@ -334,7 +340,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         const r1 = new Uint8Array(1)
         const r2 = new Uint8Array(1)
         await Promise.all([dupA.read(r1), dupB.read(r2)])
-        expect([dec.decode(r1), dec.decode(r2)].sort()).toEqual(["A", "B"])
+        expect([dec.decode(r1), dec.decode(r2)].toSorted()).toEqual(["A", "B"])
         expect((await dupA.stat()).size).toBe(2n)
         await dupA.close()
         await dupB.close()
@@ -604,7 +610,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         const modBatch = batches[2]
         expect(modBatch?.kind).toBe("changes")
         if (modBatch?.kind === "changes") {
-          const paths = modBatch.changes.map((c) => dec.decode(c.path)).sort()
+          const paths = modBatch.changes.map((c) => dec.decode(c.path)).toSorted()
           expect(paths).toEqual(["alias.txt", "sub/orig.txt"])
         }
         const renBatch = batches[3]

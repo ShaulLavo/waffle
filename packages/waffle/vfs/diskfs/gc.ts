@@ -400,7 +400,8 @@ export async function runBoundedTracingGc(
  * the extent record from the committed `EXTENT` tree.
  */
 export async function resumeReclaimingExtents(host: DiskfsGcHost): Promise<number> {
-  const reclaiming = Array.from(host.allocator.getReclaimingExtents()).sort((a, b) => a - b)
+  const reclaiming = Array.from(host.allocator.getReclaimingExtents())
+  reclaiming.sort((a, b) => a - b)
   if (reclaiming.length === 0) return 0
   await host.rotateFallbackSlot()
   let completed = 0

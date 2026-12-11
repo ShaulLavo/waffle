@@ -71,6 +71,19 @@ function publish(open: GraphicsOpen, bytes: Uint8Array): void {
   }
 }
 
+/** Run the service's turns until disposal settles, then drop whatever turns remain. */
+async function runUntilDisposed(
+  tasks: ReturnType<typeof controlledTasks>,
+  disposed: Promise<void> | undefined,
+  settled: () => boolean,
+): Promise<void> {
+  try {
+    if (disposed) await tasks.until(settled)
+  } finally {
+    tasks.clear()
+  }
+}
+
 test("payload terminal observation joins real native settlement with the service turn", async () => {
   const tasks = controlledTasks(),
     open = openRecord()
@@ -214,15 +227,22 @@ test("payload terminal observation joins real native settlement with the service
       expect(payloadTerminalReady(other)).toBe(false)
     }
   } finally {
+    // Disposal finishes on the service's own turns, which this harness runs by hand.
+    let disposed: Promise<void> | undefined
+    let settled = false
     try {
-      service.dispose()
+      disposed = service.dispose()
+      disposed.then(
+        () => (settled = true),
+        () => (settled = true),
+      )
     } finally {
       restoreFill()
       disposeReader.mockRestore()
       lost.resolve({ reason: "destroyed" })
-      await settle()
-      tasks.clear()
+      await runUntilDisposed(tasks, disposed, () => settled)
     }
+    await disposed
   }
 })
 

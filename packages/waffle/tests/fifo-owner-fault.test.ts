@@ -22,7 +22,7 @@ const HANG_CAP_MS = 10_000
 const TIMEOUT = 30_000
 const cleanup: (() => Promise<void> | void)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 const encoder = new TextEncoder()

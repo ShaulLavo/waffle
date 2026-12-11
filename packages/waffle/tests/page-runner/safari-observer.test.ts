@@ -10,6 +10,7 @@ import {
 } from "../../testing/page-runner/inspector-stream.js"
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js"
 import { record } from "../../testing/page-runner/protocol.js"
+import { describeValue } from "../support/describe-value.js"
 
 const bootstrapURL = "https://owned.test/_waffle_observation_bootstrap?token=unique"
 
@@ -253,7 +254,7 @@ function fixture(
   const transport: InspectorTransport = {
     async send(selector, args) {
       if (selector === "_rpc_reportIdentifier:") {
-        connection = String(args.WIRConnectionIdentifierKey)
+        connection = describeValue(args.WIRConnectionIdentifierKey)
         feed({
           __selector: "_rpc_reportConnectedApplicationList:",
           __argument: { WIRApplicationDictionaryKey: { app: {} } },
@@ -266,7 +267,7 @@ function fixture(
         connection = saved
       }
       if (selector === "_rpc_forwardSocketSetup:") {
-        sender = String(args.WIRSenderKey)
+        sender = describeValue(args.WIRSenderKey)
         envelope({
           method: "Target.targetCreated",
           params: {

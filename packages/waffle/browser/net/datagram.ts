@@ -455,8 +455,10 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   readiness(): KernelSocketReadiness {
     const error = this.endpoint.peekSoError() !== 0
     const queued = this.binding?.head() !== undefined
+    // Linux's datagram_poll: readable for a queued datagram or shut receives, not for a pending
+    // error, which reports ERR alone.
     return {
-      readable: queued || error || this.endpoint.shutRd || this.down,
+      readable: queued || this.endpoint.shutRd || this.down,
       writable: this.link?.room ?? true,
       hangup: this.endpoint.shutRd && this.endpoint.shutWr,
       error,

@@ -20,6 +20,15 @@ export function checkStopped(): void {
   if (stopped.signal.aborted) throw new Error("Quality probes interrupted")
 }
 
+/** The child's exit code, once its detached command group is retired, whether it exited or not. */
+async function exitRetiringGroup(child: Bun.Subprocess): Promise<number> {
+  try {
+    return await child.exited
+  } finally {
+    await retireCommandGroup(child.pid)
+  }
+}
+
 async function runGate(
   args: string[],
   env: Record<string, string> = {},
@@ -38,7 +47,7 @@ async function runGate(
   const [stdout, stderr, exit] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
-    child.exited.finally(() => retireCommandGroup(child.pid)),
+    exitRetiringGroup(child),
   ])
   checkStopped()
   return { exit, output: stdout + stderr }

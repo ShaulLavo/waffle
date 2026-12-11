@@ -206,7 +206,13 @@ test("connect filters by exact peer, reports refusals and AF_UNSPEC dissolves it
 
     table.onLastRef(server.id)
     expect(sendTo(client, enc.encode("lost"), undefined, undefined)).toBe(0)
-    expect(client.readiness()).toMatchObject({ readable: true, error: true })
+    // Linux's datagram_poll: a pending error reports ERR, not a readable socket.
+    expect(client.readiness()).toEqual({
+      readable: false,
+      writable: true,
+      hangup: false,
+      error: true,
+    })
     expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED)
     expect(client.readiness().error).toBe(false)
 

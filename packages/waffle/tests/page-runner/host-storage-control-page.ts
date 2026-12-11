@@ -1,6 +1,7 @@
 import { createRuntime, type Runtime } from "@waffle-os/runtime"
 import { cleanupStorage, startPage } from "@waffle-os/runtime/testing/page-runner/page"
 import { record } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 declare const HOST_STORAGE_CONTROL: string
 type Request = { mode: string }
@@ -144,7 +145,7 @@ async function exercise(name: string): Promise<void> {
 }
 const post = globalThis.fetch.bind(globalThis)
 Reflect.set(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-  const body = String(init?.body)
+  const body = bodyText(init)
   const taskEnd = body.includes('"kind":"task-end"')
   if (taskEnd) taskEnds++
   const response = await post(input, init)

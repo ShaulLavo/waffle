@@ -264,12 +264,22 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   while the slave's output waits, `OUT` while its input has room, with or without a slave, and
   `HUP` once the last slave closed. A slave whose master closed is `IN | OUT | ERR | HUP`, as
   `hung_up_tty_poll` reports it. The terminal table sets this state in `Readiness.poll`.
+- A stream socket, kernel or Preview 1 host, reports its whole state as Linux's `tcp_poll` and
+  `unix_poll` compute it. It is `IN` while bytes wait or once its receives are shut, by the peer's
+  FIN, a reset or `SHUT_RD`; `OUT` while it can send; `HUP` once both directions are shut; and
+  `ERR` while an error waits for `SO_ERROR` or a read. A TCP socket is also `OUT` once its sends
+  are shut, by `SHUT_WR` or a reset, where a Unix stream socket stays `OUT` only while its send
+  buffer has room. A Unix stream peer's close shuts both directions, and resets the survivor with
+  `ECONNRESET` when the closing end left bytes unread. A fresh or unconnected socket, neither
+  connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect. A
+  connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
+  A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
+  can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
+  make it `IN`, as `datagram_poll` reports.
 - Any other stream reports the subscribed direction only: `IN` when readable for a read
   subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
-  `OUT`. A socket is hung up once both directions are shut, and its hangup reports only to a read
-  subscription. A socket differs from Linux's `tcp_poll` in three states: an error reports `ERR`
-  alone, where Linux adds `IN | OUT | HUP`; a socket that shut its own writes stops reporting `OUT`,
-  where Linux keeps it; and a hung-up socket reports no `OUT`.
+  `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
+  `EPIPE` and `ERR` for any other error.
 
 Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
 `docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's

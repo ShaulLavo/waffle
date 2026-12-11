@@ -27,7 +27,7 @@ const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [], contextKey: RO
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 /** A kernel whose `/proc` shows one child, named as Linux's sample is, started at `STARTED_MS`. */
@@ -186,8 +186,11 @@ test("a process starts once: a fork child and a spawned task take the clock, an 
   expect(table.getProcess(5)?.started).toBe(200)
   now = 300
   // Without a task, the staged record is the source's exec successor: the same process.
-  table.spawnProcess(1, 3, [], 1)
+  // Staging is synchronous; each spawn's settlement is awaited after its record is checked.
+  const successor = table.spawnProcess(1, 3, [], 1)
   expect(table.getProcess(3)?.started).toBe(100)
-  table.spawnProcess(1, 4, [], 1, { taskPid: 4 })
+  await successor
+  const task = table.spawnProcess(1, 4, [], 1, { taskPid: 4 })
   expect(table.getProcess(4)?.started).toBe(300)
+  await task
 })

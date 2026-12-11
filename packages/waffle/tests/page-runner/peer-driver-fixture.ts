@@ -1,6 +1,7 @@
 import { record, type Body } from "../../testing/page-runner/protocol.js"
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js"
 import { FakeDriver } from "./fake-driver.js"
+import { bodyText } from "./request-body.js"
 
 export type PeerFault =
   | "none"
@@ -55,14 +56,11 @@ class PeerDocument {
     const origin = new URL(url).origin
     this.reporter = new OrderedReporter(String(config.run), async (path, init) => {
       const response = await fetch(origin + path, init)
-      if (
-        driver.holdPeerReadyAcknowledgement &&
-        String(init.body).includes('"kind":"peer-ready"')
-      ) {
+      if (driver.holdPeerReadyAcknowledgement && bodyText(init).includes('"kind":"peer-ready"')) {
         driver.peerReadyReceived.resolve()
         await driver.peerReadyRelease.promise
       }
-      if (String(init.body).includes('"kind":"transition-ready"')) {
+      if (bodyText(init).includes('"kind":"transition-ready"')) {
         driver.prepared.resolve()
         if (driver.holdAcknowledgement) await driver.release.promise
       }

@@ -74,7 +74,9 @@ class HintSet {
     prune(names, now)
     if (names.size === 0) return undefined
     this.#addresses.set(key, names)
-    return Object.freeze(Array.from(names.keys()).reverse())
+    const recent = Array.from(names.keys())
+    recent.reverse()
+    return Object.freeze(recent)
   }
 
   get size(): number {

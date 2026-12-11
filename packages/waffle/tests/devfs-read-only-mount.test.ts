@@ -18,7 +18,7 @@ import type { CallerContext, OpenOptions } from "../vfs/types.js"
 const user: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 }
 const roots: VfsRootedFilesystem[] = []
 afterEach(async () => {
-  for (const root of roots.splice(0).reverse()) await root.close()
+  for (const root of roots.splice(0).toReversed()) await root.close()
 })
 
 async function readOnlyDevfs() {
@@ -51,7 +51,7 @@ async function refusal(promise: Promise<unknown>): Promise<VfsErrnoError> {
 
 async function names(root: VfsRootedFilesystem): Promise<string[]> {
   const page = await root.readdirPage("/")
-  return Array.from(page.entries, (entry) => new TextDecoder().decode(entry.name)).sort()
+  return Array.from(page.entries, (entry) => new TextDecoder().decode(entry.name)).toSorted()
 }
 
 test("a read-only mount lets a device open for writing, truncating or O_CREAT, and creates nothing", async () => {

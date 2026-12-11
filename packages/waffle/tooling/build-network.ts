@@ -28,7 +28,7 @@ export async function networkInputHash(root: string): Promise<string> {
     "tooling/network-translator/bun.lock",
     "tooling/network-growth.ts",
   ]
-  for (const entry of (await readdir(join(root, "network/src"))).sort())
+  for (const entry of (await readdir(join(root, "network/src"))).toSorted())
     inputs.push(`network/src/${entry}`)
   for (const path of inputs) {
     hash.update(path)

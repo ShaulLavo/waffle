@@ -16,7 +16,7 @@ import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.j
 const HANG_CAP_MS = 10_000
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 const decoder = new TextDecoder()

@@ -346,6 +346,6 @@ test("below-EOF allocate rejects read-only mounts and unknown ftruncate flags", 
     )
     expect(badTruncAt.errno).toBe(Errno.EINVAL)
   } finally {
-    for (const stop of stops.reverse()) await stop()
+    for (const stop of stops.toReversed()) await stop()
   }
 })

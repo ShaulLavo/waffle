@@ -27,7 +27,7 @@ const instrumented: (() => void)[] = []
 
 afterEach(async () => {
   for (const restore of instrumented.splice(0)) restore()
-  for (const step of cleanups.splice(0).reverse()) await step()
+  for (const step of cleanups.splice(0).toReversed()) await step()
   expect(Promise.prototype.then).toBe(nativeThen)
 })
 

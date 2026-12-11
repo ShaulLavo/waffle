@@ -72,9 +72,9 @@ onmessage = async ({ data }: MessageEvent<FutexFixtureRequest>) => {
       : new BigInt64Array(data.request.memory.buffer)
   const expected = data.width === 4 ? 0 : 0n
   const invoke = (value: number | bigint, ns: bigint) =>
-    data.width === 4
-      ? member.imports.futex_wait32!(data.addr, value, ns)
-      : member.imports.futex_wait64!(data.addr, value, ns)
+    typeof value === "number"
+      ? member.imports.futex_wait32(data.addr, value, ns)
+      : member.imports.futex_wait64(data.addr, value, ns)
   try {
     if (data.mode === "statuses") {
       postMessage({
