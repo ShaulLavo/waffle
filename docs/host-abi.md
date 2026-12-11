@@ -283,8 +283,12 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   once the reset to its SYN arrives: a nonblocking connect, loopback or not, returns `EINPROGRESS`
   and leaves the socket `IN | OUT | HUP` with `ECONNREFUSED` pending, so the first send, read or
   `SO_ERROR` read reports it and reads then end at end of file. The next connect reports the
-  failure, or `ECONNABORTED` once it was read, and leaves the socket unconnected again. A blocking
-  connect returns the error and leaves the socket unconnected at once.
+  failure, or `ECONNABORTED` once it was read, and leaves the socket unconnected again, unless a
+  shutdown came first: that fails `ENOTCONN`, keeps the error pending, and makes every later
+  connect fail `EINVAL`, as `inet_shutdown` leaves the socket disconnecting. A blocking connect
+  returns the error and leaves the socket unconnected at once. A loopback connect to port zero is
+  refused this way too. A loopback listener whose backlog is full refuses at once, with no error
+  left pending, so a retry connects as soon as it has room.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not

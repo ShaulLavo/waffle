@@ -23,3 +23,14 @@ blocking-so-error 0
 blocking-poll OUT|HUP
 blocking-recv -1 ENOTCONN
 blocking-connect-again -1 ECONNREFUSED
+shut-connect -1 EINPROGRESS
+shut-poll OUT|ERR|HUP
+shut-shutdown -1 ENOTCONN
+shut-connect-again -1 EINVAL
+shut-so-error ECONNREFUSED
+shut-poll-after IN|OUT|HUP
+shut-recv 0
+shut-connect-third -1 EINVAL
+zero-connect -1 EINPROGRESS
+zero-poll-out OUT|ERR|HUP
+zero-so-error ECONNREFUSED

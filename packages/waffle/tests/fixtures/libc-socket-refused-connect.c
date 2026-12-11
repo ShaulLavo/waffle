@@ -34,6 +34,8 @@ static const char *errno_name(int error) {
     return "ECONNABORTED";
   case ENOTCONN:
     return "ENOTCONN";
+  case EINVAL:
+    return "EINVAL";
   default:
     return strerror(error);
   }
@@ -138,6 +140,32 @@ static void blocking_rows(const struct sockaddr_in *address) {
   close(fd);
 }
 
+// A shutdown after the refusal fails ENOTCONN, but inet_shutdown moves the connecting socket to
+// SS_DISCONNECTING: every later connect fails EINVAL, and the refusal stays in SO_ERROR.
+static void shutdown_rows(const struct sockaddr_in *address) {
+  int fd = tcp_socket(SOCK_NONBLOCK);
+  connect_line("shut-connect", fd, address);
+  poll_line("shut-poll", fd, POLLOUT, HANG_MS);
+  result_line("shut-shutdown", shutdown(fd, SHUT_RDWR));
+  connect_line("shut-connect-again", fd, address);
+  so_error_line("shut-so-error", fd);
+  poll_line("shut-poll-after", fd, POLLIN | POLLOUT, 0);
+  recv_line("shut-recv", fd);
+  connect_line("shut-connect-third", fd, address);
+  close(fd);
+}
+
+// Nothing listens on port zero, so a connect to it is refused the same way.
+static void port_zero_rows(void) {
+  struct sockaddr_in address = {.sin_family = AF_INET};
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int fd = tcp_socket(SOCK_NONBLOCK);
+  connect_line("zero-connect", fd, &address);
+  poll_line("zero-poll-out", fd, POLLOUT, HANG_MS);
+  so_error_line("zero-so-error", fd);
+  close(fd);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   struct sockaddr_in address = closed_port();
@@ -145,5 +173,7 @@ int main(void) {
   nonblocking_recv_rows(&address);
   nonblocking_reconnect_rows(&address);
   blocking_rows(&address);
+  shutdown_rows(&address);
+  port_zero_rows();
   return 0;
 }

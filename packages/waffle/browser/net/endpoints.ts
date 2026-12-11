@@ -373,6 +373,11 @@ export class KernelSocketEndpoint {
    * reports it, as Linux's connect leaves a socket whose SYN drew a reset.
    */
   connectFailed = false
+  /**
+   * A shutdown after a failed connect, as Linux's `inet_shutdown` moves a connecting socket to
+   * `SS_DISCONNECTING`: every later connect fails `EINVAL`, and the failure stays in `SO_ERROR`.
+   */
+  connectShut = false
   peerReset = false
   /**
    * The peer closed its socket. A Unix stream peer's close shuts both directions here; a TCP
@@ -1029,6 +1034,7 @@ export class KernelSocketEndpoint {
     if (how !== NetShutdownHow.RD && how !== NetShutdownHow.WR && how !== NetShutdownHow.RDWR) {
       return EINVAL
     }
+    if (this.connectFailed) this.connectShut = true
     if (this.state !== SocketState.Connected) return ENOTCONN
     if (how === NetShutdownHow.RD || how === NetShutdownHow.RDWR) {
       this.shutRd = true
@@ -1346,7 +1352,7 @@ export class KernelSocketTable {
       return { kind: SocketCallResult.Error, errno: EISCONN }
     if (endpoint.state === SocketState.Connecting)
       return { kind: SocketCallResult.Error, errno: EALREADY }
-    if (endpoint.state === SocketState.Listening)
+    if (endpoint.state === SocketState.Listening || endpoint.connectShut)
       return { kind: SocketCallResult.Error, errno: EINVAL }
     // Linux's __inet_stream_connect: a connect after a failed attempt reports that failure, or
     // ECONNABORTED once SO_ERROR took it, and leaves the socket unconnected for the next connect.
@@ -1356,7 +1362,7 @@ export class KernelSocketTable {
         errno: endpoint.disconnectFailedConnect() || ECONNABORTED,
       }
     }
-    if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) {
+    if (!Number.isInteger(addr.port) || addr.port < 0 || addr.port > 65535) {
       return { kind: SocketCallResult.Error, errno: ECONNREFUSED }
     }
     if (
@@ -1384,10 +1390,11 @@ export class KernelSocketTable {
         sourceLocal,
         egress,
       )
+      // A closed port's reset, port zero's included, comes after connect returns. A full backlog
+      // refuses at once, so a retry connects as soon as the listener has room.
+      if (connected === TCP_REFUSED) return endpoint.refuseConnect(ECONNREFUSED)
       if (typeof connected === "number") {
-        const errno = mapTcpConnectStatus(connected)
-        if (errno === ECONNREFUSED) return endpoint.refuseConnect(errno)
-        return { kind: SocketCallResult.Error, errno }
+        return { kind: SocketCallResult.Error, errno: mapTcpConnectStatus(connected) }
       }
       endpoint.setTransport({ kind: "loopback", socket: connected.socket })
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local)
@@ -1396,6 +1403,7 @@ export class KernelSocketTable {
       endpoint.notifyChange()
       return { kind: SocketState.Connected }
     }
+    if (addr.port === 0) return { kind: SocketCallResult.Error, errno: ECONNREFUSED }
     const outboundConnect = egress?.connect
     if (!outboundConnect) return { kind: SocketCallResult.Error, errno: ENETUNREACH }
     // External NetConnect has no source-bind contract; refuse bound outbound connects honestly

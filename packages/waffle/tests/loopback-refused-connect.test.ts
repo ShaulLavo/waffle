@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import {
+  encodeWireSockAddr,
   NET_DOMAIN_INET4,
   NET_PROTO_TCP,
+  NET_SHUT_RDWR,
   NET_SOCK_NONBLOCK,
   NET_SOL_SOCKET,
   NET_SO_ERROR,
@@ -11,6 +13,7 @@ import {
   ECONNABORTED,
   ECONNREFUSED,
   EINPROGRESS,
+  EINVAL,
   ENOTCONN,
   SUCCESS,
 } from "../core/control/errno.js"
@@ -101,6 +104,55 @@ test("a blocking connect to a closed loopback port takes the refusal back", asyn
     expect(await soError(worker, fd)).toBe(SUCCESS)
     expect((await recv(worker, fd)).errno).toBe(ENOTCONN)
     expect(await connect(worker, fd, addr)).toBe(ECONNREFUSED)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)
+
+test("a shutdown after a refused connect keeps the refusal and fails every later connect", async () => {
+  const h = await createNetHarness()
+  try {
+    const worker = await h.spawnWorker()
+    const addr = await closedPort(worker)
+    const fd = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+    expect(await connect(worker, fd, addr)).toBe(EINPROGRESS)
+    const shut = await worker.call<Reply>({ op: "shutdown", fd, how: NET_SHUT_RDWR })
+    expect(shut.errno).toBe(ENOTCONN)
+    expect(await connect(worker, fd, addr)).toBe(EINVAL)
+    expect(await soError(worker, fd)).toBe(ECONNREFUSED)
+    expect(await connect(worker, fd, addr)).toBe(EINVAL)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)
+
+test("a full loopback backlog refuses at once, and a retry connects once the listener has room", async () => {
+  const h = await createNetHarness()
+  try {
+    const worker = await h.spawnWorker()
+    const listener = await startLoopbackListener(worker, 1)
+    const queued = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+    expect(await connect(worker, queued, listener.addr)).toBe(SUCCESS)
+    const overflow = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+    expect(await connect(worker, overflow, listener.addr)).toBe(ECONNREFUSED)
+    expect(await soError(worker, overflow)).toBe(SUCCESS)
+    const accepted = await worker.call<Reply>({ op: "accept4", fd: listener.fd, flags: 0 })
+    expect(accepted.errno).toBe(SUCCESS)
+    expect(await connect(worker, overflow, listener.addr)).toBe(SUCCESS)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)
+
+test("a nonblocking connect to loopback port zero is refused as a closed port is", async () => {
+  const h = await createNetHarness()
+  try {
+    const worker = await h.spawnWorker()
+    const addr = encodeWireSockAddr({ domain: NET_DOMAIN_INET4, address: "127.0.0.1", port: 0 })
+    if (!addr) throw new Error("no wire address")
+    const fd = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+    expect(await connect(worker, fd, addr)).toBe(EINPROGRESS)
+    expect(await soError(worker, fd)).toBe(ECONNREFUSED)
   } finally {
     await h.dispose()
   }
