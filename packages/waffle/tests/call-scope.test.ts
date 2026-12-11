@@ -94,14 +94,16 @@ test("a call made inside an open one runs once, as part of it", () => {
   const scope = replacedScope()
   let inner = 0
   let outer = 0
+  // The inner call's first request is refused; only the outer call runs again.
+  const seek = () => {
+    inner++
+    scope.withGrantRights(requirement(RIGHT_FD_SEEK), () =>
+      scope.note(VfsOpcode.SEEK, 0, outer === 1 ? Errno.EBADF : ERRNO_NONE),
+    )
+  }
   scope.run(() => {
     outer++
-    scope.run(() => {
-      inner++
-      scope.withGrantRights(requirement(RIGHT_FD_SEEK), () =>
-        scope.note(VfsOpcode.SEEK, 0, outer === 1 ? Errno.EBADF : ERRNO_NONE),
-      )
-    }, [])
+    scope.run(seek, [])
     return DONE
   }, [])
   expect({ outer, inner }).toEqual({ outer: 2, inner: 2 })
