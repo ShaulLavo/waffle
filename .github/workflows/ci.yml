@@ -3414,7 +3414,7 @@ jobs:
         env:
           GITHUB_TOKEN: ""
           STANDARDS_VERSION: "0.2.15"
-          STANDARDS_INTEGRITY: "sha512-EbQZcvNbIQK9PQnGPUh4KKfxzz/vk/+okZCQE+lTNf9jtjitkDWm5vSUEZNIynQqitT3xQMnAlm1/F4rWg/Cxg=="
+          STANDARDS_INTEGRITY: "sha512-BkINaRZFMByqkTK/0CJufceQ4Zn78z4rWT6zGb15+sEgAt3uR5jgbCzvk5AfknXnaeXcYEyK05WckT8F4TKvmw=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"
