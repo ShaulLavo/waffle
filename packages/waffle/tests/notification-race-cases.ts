@@ -1,6 +1,11 @@
 import { VfsRuntimeClient, reapVfsIdentity, revokeVfsIdentity } from "../vfs/runtime-bridge.js"
 import { createTestVfsPair } from "./vfs-test-fs.js"
 import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js"
+import { NotificationCell, NotificationRelayType } from "../browser/notification-layout.js"
+import type { NotificationRelayNotice } from "../browser/notification-relay.js"
+
+/** How long a wait for an expected publication may hang before the case fails. */
+const HANG_CAP_MS = 10_000
 
 const yieldChannel = new MessageChannel()
 /** One task turn, without the timer clamp a setTimeout loop would add. */
@@ -122,6 +127,17 @@ async function relayConnection(
     state,
     parker: (values: () => number[]) =>
       notificationParker(state, (request) => channel.port2.postMessage(request), values),
+    /** The guest disposes its connection. The relay handles requests in order and publishes
+     * nothing once it reports the disposal, so the sequence is final when this resolves. */
+    dispose(): Promise<void> {
+      return new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }: MessageEvent<NotificationRelayNotice>) => {
+          if (data.type === "disposed") resolve()
+          else reject(Error(`the relay reported ${data.type} instead of the disposal`))
+        }
+        channel.port2.postMessage({ type: NotificationRelayType.Dispose })
+      })
+    },
     close() {
       Atomics.store(state, 1, 1)
       channel.port2.close()
@@ -130,10 +146,33 @@ async function relayConnection(
   }
 }
 
-/** Resolves true when state[0] moves past `sequence` within `ms`. */
-async function published(state: Int32Array, sequence: number, ms: number): Promise<boolean> {
-  const waiting = Atomics.waitAsync(state, 0, sequence, ms)
-  return (waiting.async ? await waiting.value : waiting.value) !== "timed-out"
+/**
+ * Resolves true once `done` holds, rechecking after each change of the sequence, or false at
+ * the hang cap. A wake alone proves nothing: the relay bumps the sequence before it notifies,
+ * so a publication already seen can still deliver its notify to a later wait.
+ */
+async function sequenceSettles(state: Int32Array, done: () => boolean): Promise<boolean> {
+  const deadline = performance.now() + HANG_CAP_MS
+  for (;;) {
+    // Load the sequence before checking: a change after the check then fails this wait.
+    const sequence = Atomics.load(state, NotificationCell.Sequence)
+    if (done()) return true
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) return false
+    const waiting = Atomics.waitAsync(state, NotificationCell.Sequence, sequence, remaining)
+    if (waiting.async) await waiting.value
+  }
+}
+
+/** Resolves true once the relay published past `sequence`. */
+function published(state: Int32Array, sequence: number): Promise<boolean> {
+  return sequenceSettles(state, () => Atomics.load(state, NotificationCell.Sequence) !== sequence)
+}
+
+/** Resolves true once the relay claimed `park`. A claim clears the active park before the
+ * relay bumps the sequence. */
+function claimed(state: Int32Array, park: number): Promise<boolean> {
+  return sequenceSettles(state, () => Atomics.load(state, NotificationCell.ActivePark) !== park)
 }
 
 /**
@@ -158,7 +197,7 @@ export async function notificationRevokeParkCase(helperUrl: string) {
       const sequence = Atomics.load(relay.state, 0)
       revoke(pair.client)
       relay.parker(() => [observed]).park()
-      if (!(await published(relay.state, sequence, 1000)))
+      if (!(await published(relay.state, sequence)))
         throw Error(`${name} between readiness and registration never woke the parked guest`)
       outcomes.push(name)
     } finally {
@@ -174,30 +213,46 @@ export async function notificationRevokeParkCase(helperUrl: string) {
 /**
  * A guest's wait returns (timeout or another wake) and it runs on: its park must not publish
  * on later traffic, and a fresh park must still be woken.
+ *
+ * The relay handles parks in order and drops a park when the next one arrives, so once the
+ * fresh park is claimed the relay is done with the retired one: every round must then show
+ * exactly one publication, the fresh park's.
  * Loaded dynamically by the browser runner's served bundle.
  */
 export async function notificationRetiredParkCase(helperUrl: string, rounds = 50) {
   const word = new Int32Array(new SharedArrayBuffer(4))
   const relay = await relayConnection(helperUrl, [{ cells: word, index: 0 }])
   const parker = relay.parker(() => [Atomics.load(word, 0)])
+  const advance = () => {
+    Atomics.add(word, 0, 1)
+    Atomics.notify(word, 0)
+  }
   try {
     for (let round = 0; round < rounds; round++) {
+      const sequence = Atomics.load(relay.state, NotificationCell.Sequence)
       parker.park()
       await nextTask()
       await nextTask()
-      // The blocking call returned without a publication: the guest retires its park.
+      // The blocking call returned without a publication: the guest retires its park and runs
+      // on while the source moves.
       parker.retire()
-      const sequence = Atomics.load(relay.state, 0)
-      Atomics.add(word, 0, 1)
-      Atomics.notify(word, 0)
-      if (await published(relay.state, sequence, 30))
-        throw Error(`round ${round}: a retired park published while the guest ran`)
-      parker.park()
-      Atomics.add(word, 0, 1)
-      Atomics.notify(word, 0)
-      if (!(await published(relay.state, sequence, 1000)))
+      advance()
+      // Odd rounds let the relay see that move with no park active; even ones race the next park.
+      if (round % 2) await timerTurn()
+      const fresh = parker.park()
+      advance()
+      if (!(await claimed(relay.state, fresh)) || !(await published(relay.state, sequence)))
         throw Error(`round ${round}: a fresh park after a retired one was not woken`)
+      const publications = Atomics.load(relay.state, NotificationCell.Sequence) - sequence
+      if (publications !== 1)
+        throw Error(`round ${round}: ${publications} publications; a retired park published`)
     }
+    // A retired park's publication can hide behind a fresh park's bump that had not landed by
+    // the round's check; the exact final count still shows it.
+    await relay.dispose()
+    const publications = Atomics.load(relay.state, NotificationCell.Sequence)
+    if (publications !== rounds)
+      throw Error(`${publications} publications for ${rounds} fresh parks`)
     return { rounds }
   } finally {
     relay.close()
