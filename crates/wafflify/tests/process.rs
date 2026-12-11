@@ -422,6 +422,74 @@ fn hinted_functions(module: &[u8]) -> Vec<u32> {
     functions
 }
 
+/// Instrumentation adds a checkpoint at every loop header, so a body the transform sized under
+/// its limits can cross the cutoff afterwards. `edge_work`'s normal body and whole rewind copy
+/// are under the default limits and over the cutoff once instrumented: `process` leaves room for
+/// the checkpoints, so it splits the copy and outlines the normal body, and nothing crosses.
+#[test]
+fn process_sizes_bodies_for_their_checkpoints() {
+    let cutoff = wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize;
+    let input = edge_work();
+    let options = ProcessOptions::default();
+    let sized_without_room = wafflify::transform(&input, &options.transform).unwrap();
+    assert_eq!(sized_without_room.stats.split_copies, 0);
+    assert_eq!(sized_without_room.stats.normal_outlined_functions, 0);
+    let instrumented = interrupt::instrument(
+        &sized_without_room.bytes,
+        &options.interrupt,
+        &sized_without_room.hints,
+    )
+    .unwrap();
+    let crossing = oracle::body_sizes(&instrumented.bytes)
+        .into_iter()
+        .filter(|(_, bytes)| *bytes > cutoff)
+        .count();
+    assert_eq!(crossing, 2, "the fixture's normal body and copy both cross");
+    let processed = process(&input, &options).unwrap();
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    assert_eq!(fork.split_copies, 1, "{fork:?}");
+    assert!(fork.normal_outlined_functions > 0, "{fork:?}");
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert!(
+        processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+        "largest body {} bytes",
+        processed.largest_body_bytes
+    );
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    oracle::compare(&engines, &input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+}
+
+/// A fork program whose `$work` body, EDGE_STATEMENTS statements with every EDGE_LOOP_EVERY-th in
+/// a `loop` and two forks, has a normal body and a rewind copy a little under the default limits.
+fn edge_work() -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..EDGE_STATEMENTS {
+        let add = format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))");
+        if statement % (EDGE_STATEMENTS / 2) == 100 {
+            body.push_str("(drop (call $fork))\n");
+        } else if statement % EDGE_LOOP_EVERY == 0 {
+            body.push_str(&format!("(loop {add})\n"));
+        } else {
+            body.push_str(&add);
+            body.push('\n');
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+const EDGE_STATEMENTS: u32 = 11_000;
+const EDGE_LOOP_EVERY: u32 = 25;
+
 /// A fork program whose `$work` body, about 110 KB of statements with a fork every 1,500, is
 /// over the outline threshold.
 fn outlined_work() -> Vec<u8> {

@@ -68,7 +68,8 @@ pub struct TransformOptions {
     pub levers: Levers,
     /// Split every rewind copy whose emitted body is over this many bytes into a restore
     /// prologue, in the copy's slot, and a resume body that takes the frame's locals as
-    /// parameters. Zero splits every copy.
+    /// parameters. Zero splits every copy. Like every limit here, it holds for the body after a
+    /// later pass grows it ([`crate::fork_transform`]).
     pub split_copies_above: u32,
     /// Outline runs of a normal body or a split copy's resume body into functions of their own
     /// while it is over this many bytes, and split a restore prologue over it into restore
@@ -926,9 +927,12 @@ struct Limits<'g> {
 }
 
 impl Limits<'_> {
-    /// The thresholds of the defined function at `position`. Its compact limit leaves room for
-    /// what the later pass adds, and is `None` when the input body is already over it: a normal
-    /// body is never smaller than its input body.
+    /// The thresholds of the defined function at `position`, each lowered by what the later
+    /// pass adds to the function's input body. Every body emitted for the function (its normal
+    /// body, rewind copy, resume body and outlined runs) walks the input once, so the pass adds
+    /// at most that much to any of them, and each limit holds for the final body. The compact
+    /// limit is `None` when the input body is already over it: a normal body is never smaller
+    /// than its input body.
     fn of(&self, position: usize, input_bytes: usize) -> emit::Thresholds {
         let growth = self.growth.get(position).copied().unwrap_or(0);
         let compact_up_to = self
@@ -936,8 +940,8 @@ impl Limits<'_> {
             .checked_sub(growth)
             .filter(|limit| input_bytes <= *limit as usize);
         emit::Thresholds {
-            split_above: self.split_copies_above,
-            outline_above: self.outline_above,
+            split_above: self.split_copies_above.saturating_sub(growth),
+            outline_above: self.outline_above.saturating_sub(growth),
             compact_up_to,
         }
     }
@@ -949,8 +953,8 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
 }
 
 /// Transforms one module that a later pass will grow: `growth[i]` is what that pass adds to the
-/// body of the input's defined function `i`, so the compact form's limit holds for the body the
-/// engine finally sees. [`crate::fork_transform`] measures it with the interrupt pass.
+/// body of the input's defined function `i`, so the split, outline and compact limits hold for
+/// the bodies the engine finally sees. [`crate::fork_transform`] measures it with the interrupt pass.
 pub(crate) fn transform_before(
     bytes: &[u8],
     options: &TransformOptions,
