@@ -501,7 +501,7 @@ function stageKernelContext(
       ? { parentContextKey: forkChild.childContextKey }
       : { parentContext: image.contextKey }),
     childContext: prepared.contextKey,
-    ...(forkChild ? {} : { task: spawnTask(image, prepared) }),
+    ...(forkChild ? {} : { task: spawnTask(prepared) }),
     sameTask: forkChild !== undefined,
     dropCloexec: true,
     actions,
@@ -526,16 +526,16 @@ function cloneKernelFds(
     image.contextKey,
     prepared.contextKey,
     prepared.kernelFds,
-    spawnTask(image, prepared),
+    spawnTask(prepared),
     prepared.kernelIncarnations,
     slotTargets(prepared.bindings, prepared.kernelResources),
     requestedImage(prepared.request.executable, prepared.request.argv),
   )
 }
 
-/** The task a spawned child's filesystem context runs for: its own pid, under its parent's. */
-function spawnTask(image: OwnerImage, prepared: PreparedSpawn): TaskBinding {
-  return { taskPid: prepared.pid, parentTaskPid: image.handle.pid }
+/** The task a spawned child's filesystem context runs for: its own pid. */
+function spawnTask(prepared: PreparedSpawn): TaskBinding {
+  return { taskPid: prepared.pid }
 }
 
 /**
@@ -1388,6 +1388,7 @@ function commit(
       prepared.processKind,
       membership,
       {
+        contextKey: prepared.contextKey,
         armWitness: true,
         onArmed,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),

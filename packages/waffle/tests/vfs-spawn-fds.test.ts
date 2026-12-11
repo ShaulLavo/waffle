@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
 import { encodeBytePath } from "../vfs/bytes.js"
-import type { VfsEngine } from "../vfs/engine.js"
 import { Errno } from "../vfs/errno.js"
 import type { VfsOpenFile } from "../vfs/ofd.js"
 import {
@@ -9,7 +8,6 @@ import {
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
 } from "../vfs/kernel/ofd.js"
-import type { FsContextTable } from "../vfs/kernel/process-table.js"
 import { LaneKernel } from "../proc/owner/kernel-lane.js"
 import { CMDLINE_RECORD_BYTES, COMM_BYTES, requestedImage } from "../vfs/kernel/image-record.js"
 import { ProcessErrno } from "../core/control/errors.js"
@@ -24,14 +22,9 @@ import {
   WORD_STATE,
 } from "../vfs/transport/lane-layout.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
-import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
-import type { Entry, KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js"
-
-type Body = KernelWorkerRequest extends infer R
-  ? R extends { readonly id: number }
-    ? Omit<R, "id">
-    : never
-  : never
+import { procRows } from "./fixtures/proc-rows.js"
+import type { Entry, KernelWorkerResponse } from "../vfs/worker/protocol.js"
+import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js"
 
 const PARENT = 10
 const CHILD = 11
@@ -49,24 +42,16 @@ afterEach(async () => {
 })
 
 async function kernel() {
-  const host = new VfsKernelWorkerHost()
-  let next = 1
-  const call = async (body: Body): Promise<KernelWorkerResponse> =>
-    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response
-  const init = await call({
-    type: "init",
-    config: {
-      mounts: [
-        { at: "/", type: "tmpfs", rootMode: 0o755 },
-        { at: "/proc", type: "procfs", createMountPoint: true },
-      ],
-    },
-  })
-  expect(init.ok).toBe(true)
-  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }))
-  const table = Reflect.get(host, "processTable") as FsContextTable
-  const engine = Reflect.get(host, "engine") as VfsEngine
+  const { host, call, table, engine } = await procfsKernelHost(cleanup)
   table.createProcess({ context: PARENT, caller: CALLER })
+  // `/proc` lists the processes the owner's rows hold; the parent's row is the root's.
+  const rows = procRows(PARENT, PARENT)
+  const mapped = await call({
+    type: "setProcessDirectory",
+    root: PARENT,
+    directory: rows.directory,
+  })
+  expect(mapped.ok).toBe(true)
   const open = async (path: string, rights?: bigint): Promise<number> => {
     const file = await engine.openPath(
       encodeBytePath(path),
@@ -76,7 +61,7 @@ async function kernel() {
     const ofd = new CanonicalOfd({ kind: "vfs", file }, { label: path })
     return table.requireProcess(PARENT).fds.install(ofd, rights === undefined ? {} : { rights })
   }
-  return { host, table, engine, call, open }
+  return { host, table, engine, call, open, rows }
 }
 
 function errno(response: KernelWorkerResponse): number | undefined {
@@ -94,7 +79,9 @@ function laneReleased(sab: SharedArrayBuffer): boolean {
   return Atomics.load(new Int32Array(sab, 0, 64), WORD_STATE) === LaneState.OWNER_LOST
 }
 
-async function procNames(call: (body: Body) => Promise<KernelWorkerResponse>): Promise<string[]> {
+async function procNames(
+  call: (body: KernelRequestBody) => Promise<KernelWorkerResponse>,
+): Promise<string[]> {
   const listed = await call({ type: "lookup", path: "/proc" })
   if (!listed.ok) throw new Error(listed.message)
   const directory = listed.result as Entry | undefined
@@ -122,7 +109,6 @@ test("spawnFds clones listed fds in order into a staged record pending under the
   expect(child.pendingPort).toBe(0)
   // A page-port clone is an exec successor: it keeps its source's task, here none.
   expect(child.taskPid).toBe(parent.taskPid)
-  expect(child.parentTaskPid).toBe(parent.parentTaskPid)
   expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD })
   expect(child.caller.groups).not.toBe(parent.caller.groups)
 })
@@ -137,7 +123,7 @@ test("spawnFds copies the kernel entry's rights and ignores any rights the reque
     fds: [fd],
     rights: [-1n],
   }
-  expect((await k.call(widened as Body)).ok).toBe(true)
+  expect((await k.call(widened as KernelRequestBody)).ok).toBe(true)
   expect(k.table.requireProcess(CHILD).fds.require(0).rights).toBe(FD_RIGHT_READ | FD_RIGHT_STAT)
 })
 
@@ -332,7 +318,7 @@ test("a pid retired before any record existed refuses a late create attach and a
   expect(Reflect.get(k.host, "supervisor").lanes.size).toBe(0)
 })
 
-test("procfs hides a staged record from listing, lookup and exe until it is published", async () => {
+test("procfs lists a spawned child only once the owner publishes its row", async () => {
   const k = await kernel()
   const fd = await k.open("/f")
   const pid = String(CHILD)
@@ -342,7 +328,7 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
     expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT)
   }
   // `/proc` names a context by its task; the clone runs for task `CHILD`.
-  const task = { taskPid: CHILD, parentTaskPid: PARENT }
+  const task = { taskPid: CHILD }
   const image = requestedImage("/bin/child", ["child", "-x"])
   // A spawn names its child's task over the owner's authority lane.
   const auth = await authorityLane(k)
@@ -358,6 +344,9 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
   })
   await hidden()
   expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true)
+  await hidden()
+  // The owner's commit turn publishes the child's row, bound to its context.
+  k.rows.add(CHILD, CHILD)
   expect(await procNames(k.call)).toContain(pid)
   expect((await k.call({ type: "stat", path: `/proc/${pid}` })).ok).toBe(true)
   // Until the page resolves the image there is no file to name.
@@ -373,7 +362,7 @@ test("/proc shows a spawn's requested image until the page publishes the resolve
   // A name longer than `comm` holds and an argv longer than the cmdline record.
   const executable = "/usr/bin/a-program-with-a-long-name"
   const argv = ["a-program-with-a-long-name", "x".repeat(CMDLINE_RECORD_BYTES)]
-  const task = { taskPid: CHILD, parentTaskPid: PARENT }
+  const task = { taskPid: CHILD }
   const image = requestedImage(executable, argv)
   // A spawn names its child's task over the owner's authority lane.
   const auth = await authorityLane(k)
@@ -387,6 +376,7 @@ test("/proc shows a spawn's requested image until the page publishes the resolve
     parentCaller: CALLER,
   })
   await k.call({ type: "publishProcess", context: CHILD })
+  k.rows.add(CHILD, CHILD)
   const read = async (name: string) => {
     const response = await k.call({ type: "readFile", path: `/proc/${pid}/${name}` })
     if (!response.ok) throw new Error(response.message)
@@ -413,7 +403,7 @@ test("a reader racing the resolved image's publish sees one image, never a mix",
   const pid = String(CHILD)
   const requested = ["a-raced-program"]
   const resolved = ["/bin/interpreter", "/bin/a-raced-program"]
-  const task = { taskPid: CHILD, parentTaskPid: PARENT }
+  const task = { taskPid: CHILD }
   const image = requestedImage("/bin/a-raced-program", requested)
   // A spawn names its child's task over the owner's authority lane.
   const auth = await authorityLane(k)
@@ -427,6 +417,7 @@ test("a reader racing the resolved image's publish sees one image, never a mix",
     parentCaller: CALLER,
   })
   await k.call({ type: "publishProcess", context: CHILD })
+  k.rows.add(CHILD, CHILD)
   const cmdline = (argv: readonly string[]) => `${argv.join("\0")}\0`
   // Each reader reads `exe`, then `cmdline`: once a reader sees `exe`, its argv is the resolved one.
   const reader = async () => {
@@ -501,9 +492,7 @@ test("an authority lane tags its pending records and its fence reaps only them",
   const k = await kernel()
   const fd = await k.open("/f")
   const lane = await authorityLane(k)
-  expect(
-    await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).toEqual([fd])
+  expect(await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })).toEqual([fd])
   expect(k.table.requireProcess(CHILD).pendingPort).toBe(lane.tag)
   // The page's own pending record is not the lane's to reap.
   await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] })
@@ -522,9 +511,7 @@ test("an authority lane may only spawn and exit, and serves nothing after its fe
   expect(await rawRequest(lane.owner, VfsOpcode.STAT_AT)).toMatchObject({ errno: Errno.EBADF })
   await k.call({ type: "fenceSpawnLane", laneId: lane.tag })
   // The fence released the lane: the owner sees the loss before it publishes.
-  await expect(
-    lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).rejects.toMatchObject({
+  await expect(lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })).rejects.toMatchObject({
     errno: 29,
     published: false,
   })
@@ -561,9 +548,7 @@ test("an authority lane refuses more than 1,024 descriptions before it changes a
   expect(k.table.getProcess(CHILD)).toBeUndefined()
   expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
   // The lane still serves a clone within the bound.
-  expect(
-    await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).toEqual([fd])
+  expect(await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })).toEqual([fd])
 })
 
 test("a spawnFds in flight when the fence arrives lands wholly and is reaped by it", async () => {
@@ -571,7 +556,7 @@ test("a spawnFds in flight when the fence arrives lands wholly and is reaped by 
   const fd = await k.open("/f")
   const lane = await authorityLane(k)
   const clone = lane.owner
-    .spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 })
+    .spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })
     .catch((error: unknown) => error)
   // The fence waits for the dispatcher's request on the lane, whichever side wins.
   const fence = k.call({ type: "fenceSpawnLane", laneId: lane.tag })
@@ -620,7 +605,7 @@ async function parkedClose(k: Awaited<ReturnType<typeof kernel>>) {
   const parent = k.table.requireProcess(PARENT)
   const fd = parent.fds.install(new CanonicalOfd({ kind: "vfs", file: slow }))
   const lane = await authorityLane(k)
-  await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 })
+  await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })
   await parent.fds.close(fd)
   return { lane, entered: entered.promise, release: closing.resolve, closed: () => closed }
 }
@@ -765,7 +750,7 @@ test("an authority lane's SPAWN_FDS and STAGE_CONTEXT carry the child's requeste
   const k = await kernel()
   const fd = await k.open("/image-frame")
   const auth = await authorityLane(k)
-  const task = { taskPid: CHILD, parentTaskPid: 0 }
+  const task = { taskPid: CHILD }
   const spawned = requestedImage("/bin/spawned", ["spawned", "one"])
   // The words follow the frame at a word boundary: a 3-byte name leaves the frame unaligned.
   const odd = requestedImage("/bin/abc", ["abc"])
@@ -776,7 +761,7 @@ test("an authority lane's SPAWN_FDS and STAGE_CONTEXT carry the child's requeste
   await auth.owner.exitProcess(CHILD)
   // A context number is never reused, so each child takes its own.
   const bare = CHILD + 2
-  const bareTask = { taskPid: bare, parentTaskPid: 0 }
+  const bareTask = { taskPid: bare }
   expect(
     await auth.owner.spawnFds(PARENT, bare, [], bareTask, undefined, undefined, spawned),
   ).toEqual([])
@@ -786,7 +771,7 @@ test("an authority lane's SPAWN_FDS and STAGE_CONTEXT carry the child's requeste
   await auth.owner.stageContext({
     parentContext: PARENT,
     childContext: CHILD + 1,
-    task: { taskPid: CHILD + 1, parentTaskPid: 0 },
+    task: { taskPid: CHILD + 1 },
     image: staged,
   })
   expect(k.table.requireProcess(CHILD + 1).image).toEqual(staged)
@@ -796,7 +781,7 @@ test("an authority lane's SPAWN_FDS and STAGE_CONTEXT carry the child's requeste
 test("an image frame that overruns its limits or names a NUL is refused before any record", async () => {
   const k = await kernel()
   const auth = await authorityLane(k)
-  const task = { taskPid: CHILD, parentTaskPid: 0 }
+  const task = { taskPid: CHILD }
   const malformed = [
     { comm: new Uint8Array(COMM_BYTES + 1).fill(0x61), cmdline: new Uint8Array(0) },
     { comm: new Uint8Array([0x61, 0, 0x62]), cmdline: new Uint8Array(0) },
@@ -828,7 +813,7 @@ test("an image frame that overruns its limits or names a NUL is refused before a
 
 test("a page attach that would create a record with a malformed image is refused, its lane released", async () => {
   const k = await kernel()
-  const task = { taskPid: CHILD, parentTaskPid: 0 }
+  const task = { taskPid: CHILD }
   const attach = (image: { comm: Uint8Array; cmdline: Uint8Array }) =>
     k.call({
       type: "attachSpawnedLane",
@@ -875,15 +860,11 @@ test("an authority lane admits and clones fds even when all guest lane slots are
   ).toBe(Errno.ENOMEM)
   // Authority admission does not compete with guest slots and clones fds both while full and after freeing.
   const auth = await authorityLane(k)
-  expect(
-    await auth.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
-  ).toEqual([fd])
+  expect(await auth.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })).toEqual([fd])
   await auth.owner.exitProcess(CHILD)
   for (const id of guestIds) {
     expect((await k.call({ type: "detachLane", laneId: id })).ok).toBe(true)
   }
-  expect(
-    await auth.owner.spawnFds(PARENT, CHILD + 1, [fd], { taskPid: CHILD + 1, parentTaskPid: 0 }),
-  ).toEqual([fd])
+  expect(await auth.owner.spawnFds(PARENT, CHILD + 1, [fd], { taskPid: CHILD + 1 })).toEqual([fd])
   await auth.owner.exitProcess(CHILD + 1)
 })

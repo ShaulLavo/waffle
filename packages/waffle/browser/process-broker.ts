@@ -281,6 +281,8 @@ export class BrowserProcessBroker {
       signalNotice: (directoryId, pids, fatalPids, signal) =>
         this.signals.handleOwnerNotice(directoryId, pids, fatalPids, signal),
       transportFor: (pid) => this.transport.get(pid),
+      execSuccessorFor: (pid) => this.transport.execSuccessor(pid),
+      kernelMapsDirectory: (transport) => this.images.kernelMapsDirectory(transport),
       revokeFatal: (pid, directoryId) => this.signals.revokeAndWake(pid, directoryId),
       socketLanes: () => this.images.socketLanes,
       report: (error) => this.report(error),

@@ -637,6 +637,7 @@ function commitForkExec(
       initializeSignals: (signalCells) => initializeForkExecSignals(signalCells, signals),
     },
     {
+      contextKey: prepared.contextKey,
       armWitness: false,
       checkParent: (liveParent) => checkLiveParent(image, liveParent, false, true),
     },

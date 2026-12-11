@@ -110,10 +110,10 @@ test("a fork child of an adopted root shows the root's name and argv", async () 
 
   // The owner publishes the child at its commit turn.
   await env.spawns.handle({ id: 0, type: KernelRequestType.PUBLISH_PROCESS, context: CHILD }, 0)
-  const procfs = env.processTable.createProcfsHooks()
-  const child = procfs.getProcess(CHILD_TASK)!
-  expect(decoder.decode(child.comm)).toBe("sh")
-  expect(decoder.decode(child.cmdline)).toBe("sh\0-i\0")
+  const child = env.processTable.requireProcess(CHILD)
+  expect(child.taskPid).toBe(CHILD_TASK)
+  expect(decoder.decode(child.image!.comm)).toBe("sh")
+  expect(decoder.decode(child.image!.cmdline)).toBe("sh\0-i\0")
 })
 
 test("adopting a record that already runs an image keeps that image", async () => {

@@ -42,6 +42,8 @@ export const ProcessRow = objectFreeze({
   NATIVE_RETURN: 78,
   DIAGNOSTIC: 79,
 } as const)
+/** Low bits of an outcome word: 0 while the process runs, its exit kind once it has exited. */
+export const OUTCOME_TAG_MASK = 3n
 /** Word indexes of a job row. Word 0 is the row token. */
 export const JobRow = objectFreeze({
   OWNER: 1,
@@ -80,6 +82,8 @@ export const ObservationState = objectFreeze({ ACTIVE: 1, TERMINATED: 2 } as con
 export const PROCESS_ID = ProcessRow.DIAGNOSTIC + START_DIAGNOSTIC_WORDS
 export const PROCESS_PARENT = PROCESS_ID + 1
 export const PROCESS_KIND = PROCESS_ID + 2
+/** Values of the `PROCESS_KIND` word. */
+export const ProcessKindWord = objectFreeze({ LEADER: 0, THREAD: 1 } as const)
 export const IMAGE_ADMISSION = PROCESS_ID + 3
 // POSIX membership: logical pids of the process group and session leaders.
 // Only proc/owner/ writes them; guests only read them for getpgid and getsid.
@@ -101,7 +105,31 @@ export const PROCESS_SIGCHLD_INFO = PROCESS_ID + 11
 export const NO_SIGCHLD_INFO = 0n
 /** The process arbiter (`proc/directory/arbiter.ts`): `RUNNING`, `EXECING(tid)` or `EXITING`. Zeroed on row reuse. */
 export const PROCESS_ARBITER = PROCESS_ID + 12
-export const PROCESS_WORDS = PROCESS_ID + 13
+/**
+ * The logical process's run state, a `RunState` value. Only `publishRunState` in
+ * `proc/owner/stop.ts` writes it, on the anchor row. Zeroed (`RUNNING`) on row reuse.
+ */
+export const PROCESS_RUN_STATE = PROCESS_ID + 13
+/**
+ * The filesystem context key the image on this row runs in, written by the owner turn that binds
+ * it: spawn and fork commit, exec commit, root registration. `NO_CONTEXT` until then, and for a
+ * fork child that exits without exec. A change of this word marks a new image for `/proc`
+ * readers. Zeroed on row reuse.
+ */
+export const PROCESS_CONTEXT = PROCESS_ID + 14
+/** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
+export const NO_CONTEXT = 0
+export const PROCESS_WORDS = PROCESS_ID + 15
+
+/** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
+export const RunState = objectFreeze({
+  RUNNING: 0,
+  /** A job-control stop that not every image has acknowledged yet. */
+  SLEEPING: 1,
+  /** A completed job stop. */
+  STOPPED: 2,
+} as const)
+export type RunState = (typeof RunState)[keyof typeof RunState]
 export const JOB_WORDS = 10
 
 export const SigchldFlags = objectFreeze({
