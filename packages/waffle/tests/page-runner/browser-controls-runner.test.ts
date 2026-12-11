@@ -1,9 +1,9 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { testCap } from "../subprocess-caps.ts"
 import { type StallSession, stalledTest } from "./browser-controls-stall.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 const runner = join(import.meta.dir, "browser-controls-runner.ts")
 
@@ -90,7 +90,9 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
 }
 
 async function temporary(run: (root: string) => Promise<void>) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "w-bc-test-"))
+  const root = await mkdtemp(
+    scratchTemplate("w-bc-test-", { layout: `/scratch${RUNNER_TMPDIR_LAYOUT}` }),
+  )
   try {
     await run(root)
   } finally {

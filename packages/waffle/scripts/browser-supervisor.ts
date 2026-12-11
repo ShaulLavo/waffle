@@ -1,10 +1,16 @@
 import { dlopen, FFIType } from "bun:ffi"
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { BROWSER_TMPDIR_MAX_BYTES } from "../testing/browser-tmpdir.ts"
+import { dirname } from "node:path"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  checkBrowserTmpdir,
+  RUNNER_TMPDIR_LAYOUT,
+  scratchTemplate,
+} from "../testing/browser-tmpdir.ts"
 import { ProcessHandle } from "../testing/pidfd.ts"
 
+/** The prefix of the scratch this supervisor owns, which is also its suite's default TMPDIR. */
+const SUPERVISOR_TMP_PREFIX = "wb-"
 const PR_SET_CHILD_SUBREAPER = 36
 const WNOHANG = 1
 const libc = dlopen("libc.so.6", {
@@ -122,14 +128,16 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
   process.on("SIGTERM", stop)
   process.on("SIGINT", stop)
   const parent = Number(process.env.WAFFLE_BROWSER_PARENT ?? process.ppid)
-  const root = process.env.STORAGE_SCRATCH_ROOT ?? process.env.PROCESS_SCRATCH_ROOT ?? tmpdir()
-  mkdirSync(root, { recursive: true })
+  const root = process.env.STORAGE_SCRATCH_ROOT ?? process.env.PROCESS_SCRATCH_ROOT
+  // The suite's runners make their own browser TMPDIRs under our scratch.
+  const template = scratchTemplate(SUPERVISOR_TMP_PREFIX, { layout: RUNNER_TMPDIR_LAYOUT, root })
+  mkdirSync(dirname(template), { recursive: true })
   let scratch: string | undefined
   let shm: string | undefined
   let retired = true
   let poll: ReturnType<typeof setInterval> | undefined
   try {
-    scratch = mkdtempSync(join(root, "wb-"))
+    scratch = mkdtempSync(template)
     shm = mkdtempSync("/dev/shm/wb-")
     // Keep the dispatcher's short browser TMPDIR separate from our owned scratch.
     const dispatcherTmp =
@@ -138,6 +146,7 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
       Buffer.byteLength(realpathSync(process.env.TMPDIR), "utf8") <= BROWSER_TMPDIR_MAX_BYTES
         ? process.env.TMPDIR
         : undefined
+    if (!dispatcherTmp) await checkBrowserTmpdir(scratch, root, SUPERVISOR_TMP_PREFIX)
     const child = Bun.spawn(command, {
       env: {
         ...process.env,

@@ -1,12 +1,19 @@
 import { realpathSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 /** The longest real path a browser's TMPDIR may have: longer ones break its socket paths. */
 export const BROWSER_TMPDIR_MAX_BYTES = 48
 
 /** The prefix `BrowserRunnerLifecycle` gives the browser TMPDIR it makes under its root. */
 export const RUNNER_TMP_PREFIX = "w-"
+
+/** The random suffix `mkdtemp` adds, as the byte budgets count it. */
+const MKDTEMP_SUFFIX = "XXXXXX"
+
+/** The path a runner adds below its scratch root for the browser TMPDIR it makes there. */
+export const RUNNER_TMPDIR_LAYOUT = `/${RUNNER_TMP_PREFIX}${MKDTEMP_SUFFIX}`
 
 /** The short POSIX temporary directory. On macOS it is a link to `/private/tmp`. */
 export const SHORT_TEMPORARY_DIRECTORY = "/tmp"
@@ -16,7 +23,7 @@ export const SHORT_TEMPORARY_DIRECTORY = "/tmp"
  * `mkdtemp(<root>/<prefix>)`, which adds a separator, the prefix and six random characters.
  */
 export function scratchRootMaxBytes(prefix: string): number {
-  return BROWSER_TMPDIR_MAX_BYTES - Buffer.byteLength(`/${prefix}XXXXXX`, "utf8")
+  return BROWSER_TMPDIR_MAX_BYTES - Buffer.byteLength(`/${prefix}${MKDTEMP_SUFFIX}`, "utf8")
 }
 
 /** Where the default scratch root reads its environment; tests inject each part. */
@@ -32,19 +39,45 @@ export interface ScratchRootSources {
  * leaves room for the TMPDIR, else the short POSIX one. macOS's per-user temporary directory
  * is too long, so it gets `/tmp`.
  */
-export function defaultScratchRoot(
+export function defaultScratchRoot(prefix: string, sources: ScratchRootSources = {}): string {
+  return defaultRootWithin(scratchRootMaxBytes(prefix), sources)
+}
+
+/** Options for {@link scratchTemplate}. */
+export interface ScratchTemplateOptions {
+  /** The path from the new directory to the browser TMPDIR; empty when it is the TMPDIR. */
+  readonly layout?: string
+  /** The parent to use instead of the default. */
+  readonly root?: string | undefined
+  readonly sources?: ScratchRootSources
+}
+
+/**
+ * The `mkdtemp` template for a directory that a browser TMPDIR is, or is made under at `layout`.
+ * The parent is `root` when given, else the default scratch root with room for the whole layout,
+ * so a test directory handed to a runner as its scratch root takes `RUNNER_TMPDIR_LAYOUT`.
+ */
+export function scratchTemplate(
   prefix: string,
-  { env = process.env, temporary = tmpdir, realpath = realpathSync }: ScratchRootSources = {},
+  { layout = "", root, sources = {} }: ScratchTemplateOptions = {},
+): string {
+  const below = Buffer.byteLength(`/${prefix}${MKDTEMP_SUFFIX}${layout}`, "utf8")
+  return join(root ?? defaultRootWithin(BROWSER_TMPDIR_MAX_BYTES - below, sources), prefix)
+}
+
+function defaultRootWithin(
+  maxBytes: number,
+  { env = process.env, temporary = tmpdir, realpath = realpathSync }: ScratchRootSources,
 ): string {
   const chosen = env.STORAGE_SCRATCH_ROOT
   if (chosen !== undefined) return chosen
   const system = temporary()
-  return fitsUnder(system, prefix, realpath) ? system : SHORT_TEMPORARY_DIRECTORY
+  return fitsWithin(system, maxBytes, realpath) ? system : SHORT_TEMPORARY_DIRECTORY
 }
 
-function fitsUnder(root: string, prefix: string, realpath: (path: string) => string): boolean {
+function fitsWithin(root: string, maxBytes: number, realpath: (path: string) => string): boolean {
   try {
-    return Buffer.byteLength(realpath(root), "utf8") <= scratchRootMaxBytes(prefix)
+    return Buffer.byteLength(realpath(root), "utf8") <= maxBytes
   } catch {
     return false
   }

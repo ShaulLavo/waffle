@@ -9,6 +9,8 @@ import { NO_SESSION_BUS } from "../testing/browser-session-bus.ts"
 import {
   BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,
+  RUNNER_TMPDIR_LAYOUT,
+  scratchTemplate,
   SHORT_TEMPORARY_DIRECTORY,
 } from "../testing/browser-tmpdir.ts"
 import {
@@ -292,6 +294,28 @@ test("the default scratch root never replaces STORAGE_SCRATCH_ROOT", () => {
     realpath: (path: string) => path,
   }
   expect(defaultScratchRoot("w-", sources)).toBe(chosen)
+})
+
+test("a scratch template budgets its parent for the whole layout down to the browser TMPDIR", () => {
+  // `/fx-XXXXXX/w-XXXXXX` is 19 bytes, which leaves 29 for the parent.
+  const fits = `/${"f".repeat(28)}`
+  const over = `/${"o".repeat(29)}`
+  const at = (root: string) => ({
+    env: {},
+    temporary: () => root,
+    realpath: (path: string) => path,
+  })
+  const runner = { layout: RUNNER_TMPDIR_LAYOUT }
+  expect(scratchTemplate("fx-", { ...runner, sources: at(fits) })).toBe(`${fits}/fx-`)
+  expect(scratchTemplate("fx-", { ...runner, sources: at(over) })).toBe(
+    `${SHORT_TEMPORARY_DIRECTORY}/fx-`,
+  )
+  // Without a layout the directory is the TMPDIR itself, so the same parent fits.
+  expect(scratchTemplate("fx-", { sources: at(over) })).toBe(`${over}/fx-`)
+  // A caller's own root and STORAGE_SCRATCH_ROOT are used as given.
+  expect(scratchTemplate("fx-", { ...runner, root: over, sources: at(fits) })).toBe(`${over}/fx-`)
+  const chosen = { ...at(fits), env: { STORAGE_SCRATCH_ROOT: over } }
+  expect(scratchTemplate("fx-", { ...runner, sources: chosen })).toBe(`${over}/fx-`)
 })
 
 /**

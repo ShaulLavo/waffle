@@ -3,9 +3,8 @@ import { navigateTestPage } from "../testing/browser-navigation.js"
 import { chromium } from "playwright"
 import { launchTracked } from "../testing/browser-processes.js"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { checkBrowserTmpdir, scratchTemplate } from "../testing/browser-tmpdir.js"
 import {
   closeBrowserResources,
   type BrowserResourceOwner,
@@ -15,6 +14,8 @@ if (process.argv[2] === "ios-safari") {
   const { notificationNative } = await import("./page-runner/notification-native.js")
   process.exit(await notificationNative(process.argv.slice(3)))
 }
+/** The prefix of the browser TMPDIR this runner makes under its scratch root. */
+const NOTIFY_TMP_PREFIX = "wnotify-"
 const browsers = new Set<BrowserResourceOwner>()
 const contexts = new Set<BrowserResourceOwner>()
 let server: ReturnType<typeof Bun.serve> | undefined
@@ -35,7 +36,8 @@ process.once("SIGTERM", stop)
 process.once("SIGINT", stop)
 const deadline = setTimeout(stop, 60000)
 try {
-  scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wnotify-"))
+  scratch = await mkdtemp(scratchTemplate(NOTIFY_TMP_PREFIX))
+  await checkBrowserTmpdir(scratch, process.env.STORAGE_SCRATCH_ROOT, NOTIFY_TMP_PREFIX)
   console.log(
     JSON.stringify({
       resources: "notification-browser",
