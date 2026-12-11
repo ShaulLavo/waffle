@@ -87,11 +87,14 @@ export const settle = `(drop (memory.atomic.wait32 (i32.const ${NEVER}) (i32.con
 export function threaded(
   main: string,
   thread: string,
-  extra: { imports?: string; declarations?: string } = {},
+  imports = "",
+  declarations = "",
 ): Promise<Uint8Array<ArrayBuffer>> {
   return compileWat(
     "thread-siblings",
     `(module
+      ${imports}
+      (import "runtime_proc" "waitid" (func $waitid (param i32 i32 i32 i32) (result i32)))
       (import "wasi" "thread-spawn" (func $thread_spawn (param i32) (result i32)))
       (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
       (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -120,9 +123,8 @@ export function threaded(
       (import "runtime_proc" "signal_pending" (func $signal_pending (param i32) (result i32)))
       (import "runtime_proc" "claim_signal" (func $claim_signal (param i32) (result i32)))
       (import "runtime_proc" "sigsuspend" (func $sigsuspend (param i32 i32) (result i32)))
-      ${extra.imports ?? ""}
       (import "env" "memory" (memory 2 512 shared))
-      ${extra.declarations ?? ""}
+      ${declarations}
       (func $set (param $address i32)
         (i32.atomic.store (local.get $address) (i32.const 1))
         (drop (memory.atomic.notify (local.get $address) (i32.const 8))))

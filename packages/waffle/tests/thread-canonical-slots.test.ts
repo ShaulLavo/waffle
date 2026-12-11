@@ -57,9 +57,7 @@ const replace = (source: number, target: number) =>
   `(call $dup ${loaded(source)} ${loaded(target)} (i32.const ${DUP_EXACT}))`
 
 async function run(main: string[], sibling: string[], imports = "") {
-  const command = await guests.start(
-    await threaded(main.join("\n"), sibling.join("\n"), { imports }),
-  )
+  const command = await guests.start(await threaded(main.join("\n"), sibling.join("\n"), imports))
   expect((await guests.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
 }
 
@@ -306,9 +304,7 @@ test("T-I1 and I2: a sibling's spawn remaps a narrowed directory and a read-only
     awaitWord(GO),
     keep(3, `(call $spawn (i32.const ${REQUEST}) (i32.const ${request.length}))`),
   ]
-  const parent = await threaded(main.join("\n"), sibling.join("\n"), {
-    imports: '(import "runtime_proc" "waitid" (func $waitid (param i32 i32 i32 i32) (result i32)))',
-  })
+  const parent = await threaded(main.join("\n"), sibling.join("\n"))
   const command = await guests.start(parent, [{ path: CHILD, source: async () => source }])
   expect((await guests.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
   expect(word(MAIN_FD)).toBe(ROOT_FD + 1)

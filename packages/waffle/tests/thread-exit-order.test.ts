@@ -79,9 +79,7 @@ for (const op of [change.CLOSE, change.DUP]) {
           exit,
         ].join("\n"),
         awaitWord(WORD64),
-        {
-          imports: '(import "runtime_proc" "fd_dup" (func $dup (param i32 i32 i32) (result i32)))',
-        },
+        '(import "runtime_proc" "fd_dup" (func $dup (param i32 i32 i32) (result i32)))',
       )
       const command = await launch.start(source)
       await eventually(() => word(READY), 1)
@@ -154,10 +152,7 @@ test.each([
         set(MAIN_READY),
       ].join("\n"),
       [awaitWord(GO), keep(4, lock(F_OFD_GETLK)), set(READY), awaitWord(NEVER), exit].join("\n"),
-      {
-        imports:
-          '(import "runtime_fs" "fd_lock" (func $lock (param i32 i32 i32 i32 i64 i64 i32) (result i32)))',
-      },
+      '(import "runtime_fs" "fd_lock" (func $lock (param i32 i32 i32 i32 i64 i64 i32) (result i32)))',
     )
     const command = await launch.start(source)
     await eventually(() => launch.pipes.length, 1)

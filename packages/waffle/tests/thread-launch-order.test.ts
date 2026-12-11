@@ -48,9 +48,12 @@ const word = (address: number) => launch.images.word(address)
 const started = () => word(STARTED)
 const didEnter = () => word(ENTERED)
 const startSection = (body: string) =>
-  threaded([set(MAIN_READY), spawnThread(), awaitWord(DONE)].join("\n"), set(ENTERED), {
-    declarations: `(func $init (if ${loaded(MAIN_READY)} (then ${set(STARTED)} ${body} ${set(FINISHED)}))) (start $init)`,
-  })
+  threaded(
+    [set(MAIN_READY), spawnThread(), awaitWord(DONE)].join("\n"),
+    set(ENTERED),
+    "",
+    `(func $init (if ${loaded(MAIN_READY)} (then ${set(STARTED)} ${body} ${set(FINISHED)}))) (start $init)`,
+  )
 
 test(
   "a job stop before admission keeps the start section behind the permit until continue",

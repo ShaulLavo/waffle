@@ -1036,6 +1036,7 @@ export class ProcessImages {
       reservations: this.options.reservations,
       threadParks: this.threadParks,
       socketLanes: this.socketLanes,
+      egress: this.egress,
       filesystem: this.options.filesystem,
       workers: this.owners.workers,
       pipes: this.owners.pipes,
@@ -1109,8 +1110,12 @@ export class ProcessImages {
   }
   /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
   settleOwnerPorts(key: number): void {
-    for (const child of this.children.values())
+    for (const child of this.children.values()) {
       if (child.ownerImage === key) this.settlePorts(child)
+      if (!child.sharedGuest) continue
+      for (const thread of child.sharedGuest.threads.values())
+        if (thread.ownerImage === key) thread.workerImage.retireUnstarted()
+    }
   }
   /**
    * The image's own owner port: closed to new claims once the image is revoked. Its settlement
@@ -1295,8 +1300,18 @@ export class ProcessImages {
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
     if (child.acknowledged && !child.replacementAcknowledged) return
     if (child.quiescence) return child.quiescence
-    if (!this.settlePorts(child))
-      return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
+    if (!this.settlePorts(child)) {
+      const threads = child.sharedGuest?.threads
+      if (!threads?.size)
+        return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
+      // The identity is already revoked. Quiescing it also detaches every sibling's port.
+      const settled = Array.from(threads.values(), ({ workerImage }) =>
+        workerImage.settleBootstrap(),
+      )
+      return (child.quiescence = Promise.all(settled).then(() =>
+        this.options.filesystem.quiesce(child.filesystem),
+      ))
+    }
     // A guest stopped before it started has no section to join: release it like an exit.
     child.reaped = this.options.filesystem.reap(child.filesystem)
     return (child.quiescence = Promise.resolve(child.reaped).catch(() => {}))
@@ -1304,7 +1319,8 @@ export class ProcessImages {
   /**
    * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
    * lane, notification relay registration, network and graphics. A guest that has not reported
-   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether it was.
+   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether main's was.
+   * Only filesystem quiescence releases other images' ports too (see quiesceChild).
    */
   private settlePorts(child: RuntimeChild): boolean {
     return child.workerImage?.retireUnstarted() ?? false
@@ -1373,24 +1389,25 @@ export class ProcessImages {
     )
   }
   canExec(transport: WorkerProcessTransport): boolean {
-    const child = this.children.get(transport.pid)
-    return (
-      child?.workerImage?.acquired === true &&
-      this.options.table.get(transport.pid)?.processKind === "process" &&
-      this.currentChild(child) &&
-      // Exec from a threaded process would first end its other threads; it is refused.
-      !child.sharedGuest &&
-      !child.stopped &&
-      !child.stopping &&
-      !child.failed &&
-      !this.owners.rootDirectories.transportFor(transport.pid) &&
-      !this.owners.rootDirectories.reserved(transport.pid) &&
-      !this.owners.rootDirectories.hasAllocation(transport.pid) &&
-      this.options.table.get(transport.pid)?.image.phase === ImagePhase.CURRENT &&
-      child.generation === transport.generation &&
-      !this.options.table.get(transport.pid)?.image.request?.worker &&
-      workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
+    const pid = transport.pid
+    const child = this.children.get(pid)
+    if (child?.workerImage?.acquired !== true) return false
+    const record = this.options.table.get(pid)
+    if (record?.processKind !== "process" || !this.currentChild(child)) return false
+    // Exec from a threaded process would first have to end its other threads.
+    if (child.sharedGuest || child.stopped || child.stopping || child.failed) return false
+    const directories = this.owners.rootDirectories
+    if (
+      directories.transportFor(pid) ||
+      directories.reserved(pid) ||
+      directories.hasAllocation(pid)
     )
+      return false
+    const image = record.image
+    if (image.phase !== ImagePhase.CURRENT || child.generation !== transport.generation)
+      return false
+    if (image.request?.worker) return false
+    return workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
   }
   commitReplacement(
     pid: number,

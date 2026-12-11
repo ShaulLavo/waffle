@@ -48,6 +48,10 @@ export interface SharedGuestStopReceipt {
 }
 
 export type SharedGuestFence =
+  /**
+   * The rollback of a launch no Worker ran: seals admission, then passes once every alias was
+   * aborted or stopped without ever leaving the page.
+   */
   | Readonly<{ kind: "no-agent" }>
   /**
    * Every alias is an image. Passes once `revoked`, the joined settlement of every image's
