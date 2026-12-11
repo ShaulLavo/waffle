@@ -263,12 +263,25 @@ directory holds only `status`, which keeps its name and ids until its parent rea
 `cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
-across `exec`. A file opened before the process is reaped answers later reads with `ESRCH`, and
-looking up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`.
-Across an `exec`, `/proc` keeps showing the old program until the new image binds its context.
-Each read captures the row, renders it and checks that the row did not change meanwhile; if it
-did, the read renders once more from a fresh capture, so one read never mixes two states of the
-process.
+across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
+up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
+`exec`, `/proc` keeps showing the old program until the new image binds its context. A render
+captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
+renders once more from a fresh capture, so a render never mixes two states of the process.
+
+An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
+whole file, and every later read of that open file, ranged or not, serves the same bytes until the
+next read at offset 0. A shell reading `status` a byte at a time therefore sees one state of the
+process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
+the open file and its render. To see the process again, seek back to 0 or open the file again.
+Once the process is reaped, the open file still finishes the render it holds; a new render fails
+with `ESRCH`.
+
+Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
+an offset other than where the last read stopped; Waffle serves the kept render for every offset
+but 0. Sequential readers, including `pread` at increasing offsets, see the same bytes either way.
+The single rule keeps every non-zero offset of one open file consistent with the others and needs
+no read position beside the file offset.
 
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its

@@ -541,6 +541,16 @@ export interface FilesystemDriver {
     readonly truncated: boolean
   }>
 
+  /**
+   * The whole content of a file the driver generates as it is read, such as a `/proc` file. An
+   * open file description renders it on a read at offset 0 or when it holds no copy, and serves
+   * every other read from that copy until its last close; a reader that seeks back to 0 sees a new
+   * render. Unlike Linux's `seq_file`, a seek or `pread` to another offset does not render again,
+   * so every non-zero offset of one open file reads the same render. One framed read serves all
+   * its chunks from one render. A driver without it serves each read from `readRange`.
+   */
+  renderFile?(context: CallerContext, inode: InodeId): Promise<Uint8Array>
+
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>
 
