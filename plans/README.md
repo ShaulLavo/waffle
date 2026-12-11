@@ -25,7 +25,7 @@ Approved, scheduled later: [Right-size shared-memory defaults](reservation-defau
 
 Approved (2026-12-05): [Git stash follow-ups](git-stash.md), one fix PR each, compared with native Git.
 
-Approved (2026-12-10): [FIFO file type in Rust std programs](rust-std-fifo-filetype.md), so `ls -l`, `ls -F` and `find -type p` see FIFOs.
+Approved (2026-12-10, revised 2026-12-11): [FIFO and socket file types in uutils programs](uutils-fifo-filetype.md), so `ls -l`, `ls -F`, `find -type p` and `find -type s` see FIFOs and sockets.
 
 Approved (2026-12-10): [FIFO ends across processes](fifo-ends-across-processes.md), so exec, spawn and fork carry a FIFO end; until then only the opening process can use one.
 
