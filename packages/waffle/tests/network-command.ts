@@ -49,7 +49,7 @@ export async function networkScratch(): Promise<string> {
   const budget = scratchRootMaxBytes(RUNNER_TMP_PREFIX)
   if (bytes > budget)
     throw new Error(
-      `The network scratch root ${root} is ${bytes} bytes; its real path may have at most ${budget} bytes, so each browser TMPDIR fits`,
+      `The network scratch root ${root} is ${bytes} bytes: set NETWORK_SCRATCH_ROOT to a directory whose real path has at most ${budget} bytes, so each browser TMPDIR fits`,
     )
   return root
 }
