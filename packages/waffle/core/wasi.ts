@@ -1103,7 +1103,7 @@ export class Wasi {
           const target = resolvePathDir(this.state, fd)
           if (typeof target === "number") return target
           const view = this.view()
-          view.setUint8(ptr, FT_DIR)
+          view.setUint8(ptr + Fdstat.Filetype, FT_DIR)
           view.setUint16(ptr + Fdstat.Flags, 0, true)
           view.setBigUint64(ptr + Fdstat.RightsBase, target.entry.rightsBase, true)
           view.setBigUint64(ptr + Fdstat.RightsInheriting, target.entry.rightsInheriting, true)
@@ -1134,7 +1134,7 @@ export class Wasi {
         } else if (resource.kind !== NodeKinds.DIRECTORY) {
           fdflags = resource.fdflags ?? 0
         }
-        view.setUint8(ptr, filetype)
+        view.setUint8(ptr + Fdstat.Filetype, filetype)
         view.setUint16(ptr + Fdstat.Flags, fdflags, true)
         view.setBigUint64(ptr + Fdstat.RightsBase, entry.rightsBase, true)
         view.setBigUint64(ptr + Fdstat.RightsInheriting, entry.rightsInheriting, true)
