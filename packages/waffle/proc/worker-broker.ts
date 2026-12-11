@@ -1580,7 +1580,8 @@ export class WorkerProcessBroker {
       return
     }
     rejected.resourcesReleased = true
-    if (rejected.fenced) this.finishRejectedProcess(transport, pid, rejected.job, rejected)
+    // The finalizer observes its own `done`, which is all this returns.
+    if (rejected.fenced) void this.finishRejectedProcess(transport, pid, rejected.job, rejected)
   }
   private trace(
     transport: WorkerProcessTransport,

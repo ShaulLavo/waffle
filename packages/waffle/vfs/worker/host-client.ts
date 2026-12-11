@@ -522,10 +522,12 @@ export class VfsWorkerHostClient {
    * delivered after all, the kernel drops the second by its id.
    */
   private answer(request: number, value: unknown): void {
-    const post = (answer: unknown) =>
+    const post = (answer: unknown): void => {
+      // Only a synchronous throw needs the fallback; a failed delivery has no one else to tell.
       this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value: answer }).catch(
         () => {},
       )
+    }
     try {
       post(value)
     } catch {
