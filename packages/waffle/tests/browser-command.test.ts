@@ -102,13 +102,21 @@ const SUITE_BUDGET_MS = 5000
 const FIRST_DEADLINE_MS = 100
 const LAST_DEADLINE_MS = 6400
 /**
+ * How long past its budget a supervisor may take to stop the suite and retire its children. Each
+ * run's hang cap is its budget plus this, so a longer last deadline never fails a correct one.
+ */
+const RETIRE_MARGIN_MS = 5000
+/**
  * Runs one contained suite. The deadline mode retires children only if the deadline passes while
  * the suite runs, and the supervisor's clock starts before the suite's runtime does: under load,
  * startup can outlast a short deadline. A run the deadline cut short before the suite was ready
  * proves nothing, so it repeats with the deadline doubled.
  */
 async function containedFixture(mode: ContainedMode): Promise<void> {
-  if (mode !== "deadline") return void (await containedRun(mode, SUITE_BUDGET_MS))
+  if (mode !== "deadline") {
+    await containedRun(mode, SUITE_BUDGET_MS)
+    return
+  }
   for (let budget = FIRST_DEADLINE_MS; budget <= LAST_DEADLINE_MS; budget *= 2)
     if (await containedRun(mode, budget)) return
   throw Error(`the suite never started within a ${LAST_DEADLINE_MS} ms deadline`)
@@ -121,6 +129,21 @@ async function suiteReady(path: string, exited: () => boolean): Promise<number |
     if (exited()) return readPidFile(path)
     await Bun.sleep(10)
   }
+}
+/**
+ * Waits for the supervisor to retire the suite's child and remove its scratch. A suite stopped
+ * before it wrote a file has nothing of it to check.
+ */
+async function expectRetired(root: string, browser: number | undefined): Promise<void> {
+  const scratchFile = join(root, "scratch")
+  const scratch = existsSync(scratchFile) ? readFileSync(scratchFile, "utf8").split("\n") : []
+  const end = Date.now() + RETIRE_MARGIN_MS
+  while ((browser !== undefined && alive(browser)) || scratch.some(existsSync)) {
+    if (Date.now() >= end) throw Error("orphan supervisor did not finish cleanup")
+    await Bun.sleep(10)
+  }
+  if (browser !== undefined) expect(alive(browser)).toBe(false)
+  for (const directory of scratch) expect(existsSync(directory)).toBe(false)
 }
 /** Returns false when the deadline stopped the suite before it was ready. */
 async function containedRun(mode: ContainedMode, budget: number): Promise<boolean> {
@@ -171,29 +194,22 @@ await supervisor.exited;
   try {
     const owner = await suiteReady(join(root, "ready"), () => exited)
     if (owner === undefined) {
-      if (mode === "deadline") return false
-      throw Error(`the ${mode} suite exited before it was ready`)
+      if (mode !== "deadline") throw Error(`the ${mode} suite exited before it was ready`)
+      // A suite stopped after it spawned its child still had that child retired.
+      await expectRetired(root, readPidFile(join(root, "browser")))
+      return false
     }
     if (mode === "killed-owner") kill(owner, "SIGKILL")
     if (mode === "hung-owner") child.kill("SIGTERM")
     if (mode === "killed-launcher") child.kill("SIGKILL")
     const exit = await Promise.race([
       child.exited,
-      Bun.sleep(5000).then(() => {
+      Bun.sleep(budget + RETIRE_MARGIN_MS).then(() => {
         throw Error("supervisor did not retire child")
       }),
     ])
     expect(exit === 0).toBe(mode === "normal" || mode === "fast-exit")
-    const browser = await waitForPidFile(join(root, "browser"), 0)
-    const scratch = readFileSync(join(root, "scratch"), "utf8").split("\n")
-    const end = Date.now() + 5000
-    while (alive(browser) || scratch.some(existsSync)) {
-      if (Date.now() >= end) throw Error("orphan supervisor did not finish cleanup")
-      await Bun.sleep(10)
-    }
-    expect(alive(browser)).toBe(false)
-    for (const directory of readFileSync(join(root, "scratch"), "utf8").split("\n"))
-      expect(existsSync(directory)).toBe(false)
+    await expectRetired(root, await waitForPidFile(join(root, "browser"), 0))
     const stops = (await stderr).match(
       /Browser supervisor sent SIGTERM after \d+ ms because [^:]+/g,
     )
