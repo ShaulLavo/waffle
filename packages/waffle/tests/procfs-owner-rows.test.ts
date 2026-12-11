@@ -1,40 +1,40 @@
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { directoryProcesses } from "../proc/directory.js";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { directoryProcesses } from "../proc/directory.js"
 import {
   guestRequest,
   ownerVfsFixture,
   type OwnerVfsFixture,
   type OwnerVfsImage,
-} from "./owner-spawn-vfs-fixture.js";
-import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
-import { Errno } from "../vfs/errno.js";
-import { VfsGuestClient } from "../vfs/transport/guest-client.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+} from "./owner-spawn-vfs-fixture.js"
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
+import { Errno } from "../vfs/errno.js"
+import { VfsGuestClient } from "../vfs/transport/guest-client.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 // /proc, and `ps`, which reads it, must describe the same processes as the process owner's rows.
 // The filesystem kernel names a context by its context key, never a pid; `/proc` lists the owner
 // task id each context runs for, so a child's `/proc/<owner pid>/status` matches the owner's row.
-setDefaultTimeout(30_000);
-useGlobalWorkerRestore(afterEach);
+setDefaultTimeout(30_000)
+useGlobalWorkerRestore(afterEach)
 
-const decoder = new TextDecoder();
-const fixtures: OwnerVfsFixture[] = [];
+const decoder = new TextDecoder()
+const fixtures: OwnerVfsFixture[] = []
 afterEach(async () => {
-  for (const f of fixtures.splice(0)) await f.dispose();
-});
+  for (const f of fixtures.splice(0)) await f.dispose()
+})
 
 /** `Pid` and `PPid` from `/proc/<pid>/status`, read through a guest lane. */
 async function procStatus(image: OwnerVfsImage, pid: number) {
-  const { bytes } = await image.lane.readFile(`/proc/${pid}/status`);
+  const { bytes } = await image.lane.readFile(`/proc/${pid}/status`)
   const field = (name: string) =>
-    Number(new RegExp(`^${name}:\\t(\\d+)$`, "m").exec(decoder.decode(bytes))?.[1]);
-  return { pid: field("Pid"), parent: field("PPid") };
+    Number(new RegExp(`^${name}:\\t(\\d+)$`, "m").exec(decoder.decode(bytes))?.[1])
+  return { pid: field("Pid"), parent: field("PPid") }
 }
 
 /** The numeric names `/proc` lists. */
 async function procPids(lane: VfsGuestClient): Promise<string[]> {
-  const entries = await lane.readdir("/proc");
-  return entries.map((entry) => decoder.decode(entry.name)).filter((name) => /^\d+$/.test(name));
+  const entries = await lane.readdir("/proc")
+  return entries.map((entry) => decoder.decode(entry.name)).filter((name) => /^\d+$/.test(name))
 }
 
 /** The owner's logical pid and parent for every live process row. */
@@ -42,123 +42,121 @@ function ownerRows(f: OwnerVfsFixture) {
   return Array.from(directoryProcesses(f.root.directory), (row) => ({
     pid: row.processIdentity.pid,
     parent: row.processIdentity.parentPid,
-  }));
+  }))
 }
 
 test("/proc and the process owner agree on a child after its parent exits", async () => {
-  const f = await ownerVfsFixture();
-  fixtures.push(f);
-  const parent = await f.source();
-  const observer = await f.source();
-  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, guestRequest({})));
-  await f.retire(parent);
-  const owner = ownerRows(f).find((row) => row.pid === child.client.processIdentity.pid);
-  expect(owner).toBeDefined();
-  expect(await procStatus(observer, owner!.pid)).toEqual(owner!);
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
+  const observer = await f.source()
+  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, guestRequest({})))
+  await f.retire(parent)
+  const owner = ownerRows(f).find((row) => row.pid === child.client.processIdentity.pid)
+  expect(owner).toBeDefined()
+  expect(await procStatus(observer, owner!.pid)).toEqual(owner!)
   // The context key is not a pid: no /proc entry answers to it.
-  expect(child.identity.contextKey).not.toBe(owner!.pid);
+  expect(child.identity.contextKey).not.toBe(owner!.pid)
   await expect(
     observer.lane.readFile(`/proc/${child.identity.contextKey}/status`),
-  ).rejects.toThrow();
-});
+  ).rejects.toThrow()
+})
 
 /** `path` under `/proc`, read through `lane`. */
 async function procText(lane: VfsGuestClient, path: string): Promise<string> {
-  return decoder.decode((await lane.readFile(path)).bytes);
+  return decoder.decode((await lane.readFile(path)).bytes)
 }
 
 test("between registration and resolution /proc shows the requested image and no exe", async () => {
-  const f = await ownerVfsFixture();
-  fixtures.push(f);
-  const parent = await f.source();
-  const observer = await f.source();
-  const ready = Promise.withResolvers<void>();
-  const executable = "a-window-program-name";
-  f.registerGuest(executable, ready.promise);
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
+  const observer = await f.source()
+  const ready = Promise.withResolvers<void>()
+  const executable = "a-window-program-name"
+  f.registerGuest(executable, ready.promise)
   const pid = await parent.client.spawnAsync(
     parent.pid,
     guestRequest({ executable, argv: [executable, "--x"] }),
-  );
+  )
   // Registration lists the child while its admission still waits on the program.
-  const deadline = performance.now() + 10_000;
-  let listed = await procPids(observer.lane);
+  const deadline = performance.now() + 10_000
+  let listed = await procPids(observer.lane)
   while (!listed.includes(String(pid)) && performance.now() < deadline)
-    listed = await procPids(observer.lane);
-  expect(listed).toContain(String(pid));
+    listed = await procPids(observer.lane)
+  expect(listed).toContain(String(pid))
   await expect(observer.lane.readlink(`/proc/${pid}/exe`)).rejects.toMatchObject({
     errno: Errno.ENOENT,
-  });
-  expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--x\0`);
-  expect(await procText(observer.lane, `/proc/${pid}/status`)).toContain(
-    "Name:\ta-window-progra\n",
-  );
-  ready.resolve();
-  const child = await f.image(pid);
-  expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--x\0`);
-});
+  })
+  expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--x\0`)
+  expect(await procText(observer.lane, `/proc/${pid}/status`)).toContain("Name:\ta-window-progra\n")
+  ready.resolve()
+  const child = await f.image(pid)
+  expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--x\0`)
+})
 
 /** The approved floor for `/proc/<pid>/cmdline`: the record never holds less of argv than this. */
-const CMDLINE_FLOOR = 4096;
+const CMDLINE_FLOOR = 4096
 
 test("a child receives its whole argv while /proc keeps only the cmdline record's bytes", async () => {
-  const f = await ownerVfsFixture();
-  fixtures.push(f);
-  const parent = await f.source();
-  const argv = ["guest", "a".repeat(100_000)];
-  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({ argv })));
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
+  const argv = ["guest", "a".repeat(100_000)]
+  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({ argv })))
   // The child gets every argv byte; only `/proc`'s copy is cut.
-  expect((child.worker.request as { args?: readonly string[] }).args).toEqual(argv);
-  const cmdline = (await child.lane.readFile("/proc/self/cmdline")).bytes;
-  expect(cmdline.byteLength).toBe(CMDLINE_FLOOR);
-  expect(decoder.decode(cmdline.subarray(0, 6))).toBe("guest\0");
-});
+  expect((child.worker.request as { args?: readonly string[] }).args).toEqual(argv)
+  const cmdline = (await child.lane.readFile("/proc/self/cmdline")).bytes
+  expect(cmdline.byteLength).toBe(CMDLINE_FLOOR)
+  expect(decoder.decode(cmdline.subarray(0, 6))).toBe("guest\0")
+})
 
 test("a guest cannot rewrite its own or another process's /proc image", async () => {
-  const f = await ownerVfsFixture();
-  fixtures.push(f);
-  const parent = await f.source();
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
   const child = await f.image(
     await parent.client.spawnAsync(parent.pid, guestRequest({ argv: ["guest", "--a"] })),
-  );
+  )
   const targets = [
     "/proc/self/cmdline",
     "/proc/self/status",
     `/proc/${parent.pid}/cmdline`,
     `/proc/${parent.pid}/status`,
-  ];
+  ]
   for (const path of targets) {
     for (const access of ["write", "readwrite"] as const) {
       await expect(child.lane.open(path, { access })).rejects.toMatchObject({
         errno: Errno.EROFS,
-      });
+      })
     }
   }
-  await expect(child.lane.symlink("/bin/other", "/proc/self/exe")).rejects.toThrow();
-  await expect(child.lane.unlink("/proc/self/exe")).rejects.toThrow();
-  expect(await procText(child.lane, "/proc/self/cmdline")).toBe("guest\0--a\0");
-});
+  await expect(child.lane.symlink("/bin/other", "/proc/self/exe")).rejects.toThrow()
+  await expect(child.lane.unlink("/proc/self/exe")).rejects.toThrow()
+  expect(await procText(child.lane, "/proc/self/cmdline")).toBe("guest\0--a\0")
+})
 
 test("/proc/self names the caller's owner task, and an embedder identity has none", async () => {
-  const f = await ownerVfsFixture();
-  fixtures.push(f);
-  const parent = await f.source();
-  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, guestRequest({})));
-  expect(decoder.decode(await child.lane.readlink("/proc/self"))).toBe(String(child.pid));
-  expect(decoder.decode(await parent.lane.readlink("/proc/self"))).toBe(String(parent.pid));
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
+  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, guestRequest({})))
+  expect(decoder.decode(await child.lane.readlink("/proc/self"))).toBe(String(child.pid))
+  expect(decoder.decode(await parent.lane.readlink("/proc/self"))).toBe(String(parent.pid))
   // `filesystem.createIdentity()` makes a real context and lane that run for no owner task.
-  const connection = f.fs.connect(f.fs.createIdentity());
+  const connection = f.fs.connect(f.fs.createIdentity())
   const embedder = new VfsGuestClient({
     laneId: connection.laneId,
     sab: connection.sab,
     doorbellPort: connection.port,
     ownerEpoch: connection.ownerEpoch,
     caller: connection.caller,
-  });
+  })
   try {
-    expect(await embedder.readdir("/")).toBeDefined();
-    await expect(embedder.readlink("/proc/self")).rejects.toMatchObject({ errno: Errno.ENOENT });
-    expect(await procPids(embedder)).not.toContain(String(connection.contextKey));
+    expect(await embedder.readdir("/")).toBeDefined()
+    await expect(embedder.readlink("/proc/self")).rejects.toMatchObject({ errno: Errno.ENOENT })
+    expect(await procPids(embedder)).not.toContain(String(connection.contextKey))
   } finally {
-    embedder.close();
+    embedder.close()
   }
-});
+})

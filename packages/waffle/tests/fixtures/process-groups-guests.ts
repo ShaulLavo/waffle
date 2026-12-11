@@ -1,25 +1,25 @@
-import wabt from "wabt";
+import wabt from "wabt"
 
-import type { ProcessGroupGuests } from "./process-groups-e2e.js";
-import { PG } from "./process-groups-paths.js";
+import type { ProcessGroupGuests } from "./process-groups-e2e.js"
+import { PG } from "./process-groups-paths.js"
 
 /** WAT sources for the programs in ./process-groups-paths.ts, compiled on the host. */
-const SIGTERM = 15;
-const SIGKILL = 9;
-const OUT = 32768;
-const JSON_BASE = 1024;
-const SPAWN_BUFFER = 8192;
+const SIGTERM = 15
+const SIGKILL = 9
+const OUT = 32768
+const JSON_BASE = 1024
+const SPAWN_BUFFER = 8192
 
 function data(value: string): string {
   return Array.from(
     new TextEncoder().encode(value),
     (byte) => "\\" + byte.toString(16).padStart(2, "0"),
-  ).join("");
+  ).join("")
 }
 
 /** Exec requests carry no job: the process keeps its own. */
 function execRequest(executable: string): string {
-  return JSON.stringify({ executable, argv: [executable], env: {}, cwd: "/", fds: [] });
+  return JSON.stringify({ executable, argv: [executable], env: {}, cwd: "/", fds: [] })
 }
 
 function request(executable: string, extra: Record<string, unknown> = {}, stdio = false): string {
@@ -28,29 +28,29 @@ function request(executable: string, extra: Record<string, unknown> = {}, stdio 
         { parent: 1, child: 1 },
         { parent: 2, child: 2 },
       ]
-    : [];
+    : []
   return JSON.stringify(
     Object.assign({ executable, argv: [executable], env: {}, cwd: "/", job: -1, fds }, extra),
-  );
+  )
 }
 
 /** String constants placed at fixed addresses; `ref(name)` gives `ptr len` operands. */
 class Strings {
-  private next = JSON_BASE;
-  readonly segments: string[] = [];
-  private readonly at = new Map<string, { ptr: number; length: number }>();
+  private next = JSON_BASE
+  readonly segments: string[] = []
+  private readonly at = new Map<string, { ptr: number; length: number }>()
   add(name: string, value: string): this {
-    const length = new TextEncoder().encode(value).byteLength;
-    this.at.set(name, { ptr: this.next, length });
-    this.segments.push(`(data (i32.const ${this.next}) "${data(value)}")`);
-    this.next += length + 8;
-    if (this.next >= SPAWN_BUFFER) throw new RangeError("guest strings overflow");
-    return this;
+    const length = new TextEncoder().encode(value).byteLength
+    this.at.set(name, { ptr: this.next, length })
+    this.segments.push(`(data (i32.const ${this.next}) "${data(value)}")`)
+    this.next += length + 8
+    if (this.next >= SPAWN_BUFFER) throw new RangeError("guest strings overflow")
+    return this
   }
   ref(name: string): string {
-    const found = this.at.get(name);
-    if (!found) throw new Error(`unknown guest string ${name}`);
-    return `(i32.const ${found.ptr}) (i32.const ${found.length})`;
+    const found = this.at.get(name)
+    if (!found) throw new Error(`unknown guest string ${name}`)
+    return `(i32.const ${found.ptr}) (i32.const ${found.length})`
   }
 }
 
@@ -70,7 +70,7 @@ const imports = `
   (import "runtime_proc" "setsid" (func $setsid (result i32)))
   (import "runtime_proc" "getpgid" (func $getpgid (param i32) (result i32)))
   (import "runtime_proc" "getsid" (func $getsid (param i32) (result i32)))
-  (import "runtime_proc" "kill_group" (func $kill_group (param i32 i32) (result i32)))`;
+  (import "runtime_proc" "kill_group" (func $kill_group (param i32 i32) (result i32)))`
 
 /** Shared helpers: record, emit, marker, pipe read/write, wait-for-status and spawn-into-group. */
 const helpers = `
@@ -145,7 +145,7 @@ const helpers = `
     (local.set $end (call $digits (local.get $end) (local.get $pgid)))
     (i32.store8 (local.get $end) (i32.const 125))
     (call $spawn (i32.const ${SPAWN_BUFFER})
-      (i32.sub (i32.add (local.get $end) (i32.const 1)) (i32.const ${SPAWN_BUFFER}))))`;
+      (i32.sub (i32.add (local.get $end) (i32.const 1)) (i32.const ${SPAWN_BUFFER}))))`
 
 function program(strings: Strings, body: string, locals = ""): string {
   return `(module${imports}
@@ -153,37 +153,37 @@ function program(strings: Strings, body: string, locals = ""): string {
   ${strings.segments.join("\n  ")}
   ${helpers}
   (func (export "_start") ${locals}
-    ${body}))`;
+    ${body}))`
 }
 
-const spinPrefix = (json: string) => json.slice(0, -1) + ',"pgroup":';
+const spinPrefix = (json: string) => json.slice(0, -1) + ',"pgroup":'
 
 const children: Record<string, string> = {
   [PG.spin]: `(module (memory (export "memory") 1 1) (func (export "_start") (loop $spin (br $spin))))`,
   [PG.gatedSpin]: `(module (memory (export "memory") 1 1) (func (export "_start") (loop $spin (br $spin))))`,
   [PG.gatedTrue]: `(module (memory (export "memory") 1 1) (func (export "_start")))`,
-};
+}
 
 function scenarios(): Record<string, string> {
-  const execOk = new Strings().add("target", execRequest(PG.gatedSpin));
+  const execOk = new Strings().add("target", execRequest(PG.gatedSpin))
   const execBad = new Strings()
     .add("missing", execRequest("/bin/pg-missing"))
     .add("thread", request(PG.spin, { processKind: "thread" }))
-    .add("valid", execRequest(PG.gatedSpin));
-  const host = new Strings();
+    .add("valid", execRequest(PG.gatedSpin))
+  const host = new Strings()
   const attrs = new Strings()
     .add("leader", request(PG.spin, { pgroup: 0 }))
     .add("into", spinPrefix(request(PG.spin)))
     .add("session", request(PG.spin, { setsid: true }))
-    .add("both", request(PG.spin, { pgroup: 0, setsid: true }));
+    .add("both", request(PG.spin, { pgroup: 0, setsid: true }))
   const reserved = new Strings()
     .add("leader", request(PG.spin, { pgroup: 0 }))
     .add("into", spinPrefix(request(PG.gatedTrue)))
-    .add("gated", request(PG.gatedSpin, { pgroup: 0 }));
+    .add("gated", request(PG.gatedSpin, { pgroup: 0 }))
   const execRace = new Strings().add(
     "child",
     request(PG.execOk, { fds: [{ parent: 4, child: 0 }] }),
-  );
+  )
   const execFail = new Strings().add(
     "child",
     request(PG.execBad, {
@@ -192,11 +192,11 @@ function scenarios(): Record<string, string> {
         { parent: 7, child: 1 },
       ],
     }),
-  );
-  const mover = new Strings().add("gated", request(PG.gatedSpin));
-  const move = new Strings().add("mover", request(PG.mover, {}, true));
-  const threads = new Strings().add("member", request(PG.thread, { processKind: "thread" }, true));
-  const thread = new Strings();
+  )
+  const mover = new Strings().add("gated", request(PG.gatedSpin))
+  const move = new Strings().add("mover", request(PG.mover, {}, true))
+  const threads = new Strings().add("member", request(PG.thread, { processKind: "thread" }, true))
+  const thread = new Strings()
   return {
     // Waits on fd 0 (pipe from parent) before calling exec so the parent deterministically
     // completes its pre-commit setpgid before exec-commit can run.
@@ -396,19 +396,19 @@ function scenarios(): Record<string, string> {
     (call $emit)`,
       "(local $a i32)",
     ),
-  };
+  }
 }
 
 export async function compileProcessGroupGuests(): Promise<ProcessGroupGuests> {
-  const compiler = await wabt();
-  const guests: ProcessGroupGuests = {};
+  const compiler = await wabt()
+  const guests: ProcessGroupGuests = {}
   for (const [path, wat] of Object.entries(Object.assign({}, children, scenarios()))) {
-    const module = compiler.parseWat(path, wat);
+    const module = compiler.parseWat(path, wat)
     try {
-      guests[path] = new Uint8Array(module.toBinary({}).buffer);
+      guests[path] = new Uint8Array(module.toBinary({}).buffer)
     } finally {
-      module.destroy();
+      module.destroy()
     }
   }
-  return guests;
+  return guests
 }

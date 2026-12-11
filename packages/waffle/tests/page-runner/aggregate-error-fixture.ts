@@ -1,4 +1,4 @@
-import { withStorageCleanup } from "../../testing/storage-allocation.js";
+import { withStorageCleanup } from "../../testing/storage-allocation.js"
 /** @browserEntry */
 export function storageTests() {
   return [
@@ -10,9 +10,9 @@ export function storageTests() {
           () => Promise.reject(new Error("CLEANUP_FAILURE")),
         ),
     },
-  ];
+  ]
 }
 /** @browserEntry */
 export function opfsStorageTests() {
-  return [];
+  return []
 }

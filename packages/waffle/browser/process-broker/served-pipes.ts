@@ -1,6 +1,6 @@
-import type { PipeSharedHandle } from "../../proc/pipes.js";
-import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import { NoticeWaits, type NoticeWaitsHost } from "./notice-waits.js";
+import type { PipeSharedHandle } from "../../proc/pipes.js"
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js"
+import { NoticeWaits, type NoticeWaitsHost } from "./notice-waits.js"
 
 /**
  * The page's pipes, served to the fs kernel by id. A Worker-created pipe reaches the page as a
@@ -10,13 +10,13 @@ import { NoticeWaits, type NoticeWaitsHost } from "./notice-waits.js";
  * reference closed, is answered `undefined`.
  */
 export class ServedPipes {
-  readonly #notices: NoticeWaits;
+  readonly #notices: NoticeWaits
 
   constructor(
     private readonly pipes: Pick<WorkerPipeBroker, "sharedHandle" | "rootOf">,
     private readonly host: NoticeWaitsHost,
   ) {
-    this.#notices = new NoticeWaits(host);
+    this.#notices = new NoticeWaits(host)
   }
 
   /**
@@ -25,10 +25,10 @@ export class ServedPipes {
    * pipe was attached for another root than the installer's.
    */
   async sharedHandle(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined> {
-    const rootPid = this.host.rootOf(installer);
-    if (!this.pipes.sharedHandle(pipeId)) await this.#notices.until(pipeId, rootPid);
-    if (this.#foreign(pipeId, rootPid)) return undefined;
-    return this.pipes.sharedHandle(pipeId);
+    const rootPid = this.host.rootOf(installer)
+    if (!this.pipes.sharedHandle(pipeId)) await this.#notices.until(pipeId, rootPid)
+    if (this.#foreign(pipeId, rootPid)) return undefined
+    return this.pipes.sharedHandle(pipeId)
   }
 
   /**
@@ -38,22 +38,22 @@ export class ServedPipes {
    * attached, belongs to none, and a gone installer's root is unknown.
    */
   #foreign(pipeId: string, rootPid: number | undefined): boolean {
-    const attached = this.pipes.rootOf(pipeId);
-    return rootPid !== undefined && attached !== undefined && attached !== rootPid;
+    const attached = this.pipes.rootOf(pipeId)
+    return rootPid !== undefined && attached !== undefined && attached !== rootPid
   }
 
   /** The root pipe `pipeId` was attached for, if any. */
   rootOf(pipeId: string): number | undefined {
-    return this.pipes.rootOf(pipeId);
+    return this.pipes.rootOf(pipeId)
   }
 
   /** Pipe `pipeId`'s notice was attached. */
   attached(pipeId: string): void {
-    this.#notices.arrived(pipeId);
+    this.#notices.arrived(pipeId)
   }
 
   /** An image of root `rootPid` had a notice dispatched or its join released. */
   noticed(rootPid: number): void {
-    this.#notices.noticed(rootPid);
+    this.#notices.noticed(rootPid)
   }
 }

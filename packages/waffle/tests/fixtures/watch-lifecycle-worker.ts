@@ -1,2 +1,2 @@
-self.postMessage("ready");
-Bun.sleepSync(250);
+self.postMessage("ready")
+Bun.sleepSync(250)

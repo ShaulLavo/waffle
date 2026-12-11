@@ -15,53 +15,53 @@ export const registry = {
   /** Immutable, write-once program releases: `<releasePrefix><release-id>/<file>`. */
   releasePrefix: "/v1/program-releases/",
   minTls: "1.2",
-} as const;
+} as const
 
-export const registryOrigin = `https://${registry.host}`;
-export const programReleaseOrigin = `${registryOrigin}${registry.releasePrefix.replace(/\/$/, "")}`;
+export const registryOrigin = `https://${registry.host}`
+export const programReleaseOrigin = `${registryOrigin}${registry.releasePrefix.replace(/\/$/, "")}`
 
 /** Consumers read the catalog with this bound before parsing; publication refuses larger ones. */
-export const catalogByteLimit = 16 * 1024 * 1024;
+export const catalogByteLimit = 16 * 1024 * 1024
 
-export const immutableCacheControl = "public, max-age=31536000, immutable";
-export const errorCacheControl = "no-store";
+export const immutableCacheControl = "public, max-age=31536000, immutable"
+export const errorCacheControl = "no-store"
 
 /** Media types by object role. Archives keep their gzip bytes and never get a Content-Encoding. */
 export const mediaType = {
   archive: "application/gzip",
   json: "application/json",
   text: "text/plain; charset=utf-8",
-} as const;
+} as const
 
 export const releaseFiles = {
   manifest: "program-release.json",
   catalog: "catalog.json",
   sums: "SHA256SUMS",
   sourceSums: "SOURCE-SHA256SUMS",
-} as const;
+} as const
 
 export function mediaTypeFor(filename: string): string {
-  if (filename.endsWith(".tgz") || filename.endsWith(".tar.gz")) return mediaType.archive;
-  if (filename.endsWith(".json")) return mediaType.json;
-  if (filename === releaseFiles.sums || filename === releaseFiles.sourceSums) return mediaType.text;
-  throw new Error(`No registry media type for ${filename}`);
+  if (filename.endsWith(".tgz") || filename.endsWith(".tar.gz")) return mediaType.archive
+  if (filename.endsWith(".json")) return mediaType.json
+  if (filename === releaseFiles.sums || filename === releaseFiles.sourceSums) return mediaType.text
+  throw new Error(`No registry media type for ${filename}`)
 }
 
 export function releaseKey(releaseId: string, filename: string): string {
-  assertReleaseId(releaseId);
-  assertFilename(filename);
-  return `${registry.releasePrefix.slice(1)}${releaseId}/${filename}`;
+  assertReleaseId(releaseId)
+  assertFilename(filename)
+  return `${registry.releasePrefix.slice(1)}${releaseId}/${filename}`
 }
 
 export function assertReleaseId(releaseId: string): void {
   if (!/^[A-Za-z0-9][\w.-]*$/.test(releaseId) || releaseId.includes("..")) {
-    throw new Error(`Not a registry release id: ${releaseId}`);
+    throw new Error(`Not a registry release id: ${releaseId}`)
   }
 }
 
 function assertFilename(filename: string): void {
   if (!/^[A-Za-z0-9][\w.@+-]*$/.test(filename) || filename.includes("..")) {
-    throw new Error(`Not a registry object name: ${filename}`);
+    throw new Error(`Not a registry object name: ${filename}`)
   }
 }
 
@@ -73,30 +73,30 @@ export const bucketCors = [
     exposeHeaders: ["ETag", "CF-Cache-Status", "Retry-After", "Content-Length"],
     maxAgeSeconds: 86_400,
   },
-] as const;
+] as const
 
 export const rulePhase = {
   cache: "http_request_cache_settings",
   responseHeaders: "http_response_headers_transform",
-} as const;
+} as const
 
-export type RulePhase = (typeof rulePhase)[keyof typeof rulePhase];
+export type RulePhase = (typeof rulePhase)[keyof typeof rulePhase]
 
 /** Rules this deployment owns carry this `ref` prefix; apply never touches any other rule. */
-export const ruleRefPrefix = "waffle_registry_";
+export const ruleRefPrefix = "waffle_registry_"
 
 export interface ZoneRule {
-  readonly ref: string;
-  readonly description: string;
-  readonly expression: string;
-  readonly action: string;
-  readonly action_parameters: Record<string, unknown>;
-  readonly enabled: true;
+  readonly ref: string
+  readonly description: string
+  readonly expression: string
+  readonly action: string
+  readonly action_parameters: Record<string, unknown>
+  readonly enabled: true
 }
 
-const onHost = `http.host eq "${registry.host}"`;
-const inPublic = `starts_with(http.request.uri.path, "${registry.publicPrefix}")`;
-const inReleases = `starts_with(http.request.uri.path, "${registry.releasePrefix}")`;
+const onHost = `http.host eq "${registry.host}"`
+const inPublic = `starts_with(http.request.uri.path, "${registry.publicPrefix}")`
+const inReleases = `starts_with(http.request.uri.path, "${registry.releasePrefix}")`
 
 /**
  * Appended after the zone's other rules, so they win for the registry host. Release paths are
@@ -155,4 +155,4 @@ export const zoneRules: Readonly<Record<RulePhase, readonly ZoneRule[]>> = {
       enabled: true,
     },
   ],
-};
+}

@@ -1,13 +1,13 @@
-import { Wasi } from "../../core/wasi.js";
-import type { FileSystem } from "../../core/filesystem.js";
+import { Wasi } from "../../core/wasi.js"
+import type { FileSystem } from "../../core/filesystem.js"
 
 function text(value: string): number[] {
-  const bytes = Array.from(new TextEncoder().encode(value));
-  return [bytes.length].concat(bytes);
+  const bytes = Array.from(new TextEncoder().encode(value))
+  return [bytes.length].concat(bytes)
 }
 function section(id: number, payload: number[]): number[] {
-  if (payload.length >= 128) throw new Error("fixture section must fit one-byte LEB");
-  return [id, payload.length].concat(payload);
+  if (payload.length >= 128) throw new Error("fixture section must fit one-byte LEB")
+  return [id, payload.length].concat(payload)
 }
 export function permissionsHost(fs: FileSystem, shared = false) {
   const module = new WebAssembly.Module(
@@ -27,7 +27,7 @@ export function permissionsHost(fs: FileSystem, shared = false) {
         ),
       ),
     ),
-  );
+  )
   const wasi = new Wasi({
     args: [],
     env: {},
@@ -36,20 +36,20 @@ export function permissionsHost(fs: FileSystem, shared = false) {
     stdout() {},
     stderr() {},
     sleep() {},
-  });
-  const instance = new WebAssembly.Instance(module, wasi.imports(module));
-  const { memory, query } = instance.exports;
+  })
+  const instance = new WebAssembly.Instance(module, wasi.imports(module))
+  const { memory, query } = instance.exports
   if (!(memory instanceof WebAssembly.Memory) || typeof query !== "function")
-    throw new Error("invalid permissions guest");
-  wasi.start(instance);
+    throw new Error("invalid permissions guest")
+  wasi.start(instance)
   const call = (path: string, flags = 0, fd = 3, out = 512) => {
-    const encoded = new TextEncoder().encode(path);
-    new Uint8Array(memory.buffer, 256, encoded.length).set(encoded);
-    return Number(query(fd, 256, encoded.length, flags, out));
-  };
+    const encoded = new TextEncoder().encode(path)
+    new Uint8Array(memory.buffer, 256, encoded.length).set(encoded)
+    return Number(query(fd, 256, encoded.length, flags, out))
+  }
   const words = () => {
-    const view = new DataView(memory.buffer);
-    return Array.from({ length: 4 }, (_, index) => view.getUint32(512 + index * 4, true));
-  };
-  return { wasi, memory, query, call, words };
+    const view = new DataView(memory.buffer)
+    return Array.from({ length: 4 }, (_, index) => view.getUint32(512 + index * 4, true))
+  }
+  return { wasi, memory, query, call, words }
 }

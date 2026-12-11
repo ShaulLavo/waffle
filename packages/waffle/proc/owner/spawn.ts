@@ -1,6 +1,6 @@
-import { slotTargets } from "../../core/fd-numbering.js";
-import { EIO } from "../../core/control/errno.ts";
-import type { CallerContext } from "../../vfs/types.js";
+import { slotTargets } from "../../core/fd-numbering.js"
+import { EIO } from "../../core/control/errno.ts"
+import type { CallerContext } from "../../vfs/types.js"
 import type {
   StageContextResult,
   StageExpectedGrant,
@@ -8,10 +8,10 @@ import type {
   StageGuestFdSpec,
   StagePreopenSpec,
   StageVfsEntry,
-} from "../../vfs/kernel/process-table.js";
-import { requestedImage } from "../../vfs/kernel/image-record.js";
-import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js";
-import { controlLoad } from "../control.js";
+} from "../../vfs/kernel/process-table.js"
+import { requestedImage } from "../../vfs/kernel/image-record.js"
+import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js"
+import { controlLoad } from "../control.js"
 import {
   checkDirectoryJobAdmission,
   directoryState,
@@ -23,17 +23,17 @@ import {
   stampDirectoryAdmission,
   type DirectoryHandle,
   type DirectoryStampUnit,
-} from "../directory.js";
-import type { ProcessIdentityAllocator } from "../identity.js";
-import { readOutcome } from "../outcome.js";
+} from "../directory.js"
+import type { ProcessIdentityAllocator } from "../identity.js"
+import { readOutcome } from "../outcome.js"
 import type {
   PipePublicationRegistry,
   PipePublicationRegistryHandle,
   PipeReservation,
   SharedPipe,
-} from "../pipes.js";
-import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js";
-import { spawnError } from "../start-failure.js";
+} from "../pipes.js"
+import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js"
+import { spawnError } from "../start-failure.js"
 import {
   FIRST_IMAGE_GENERATION,
   CommandPrograms,
@@ -49,239 +49,239 @@ import {
   type ProcessExit,
   type ProcessKind,
   type SpawnRequest,
-} from "../types.js";
-import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
-import { IdentityCounter, MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
-import { resolveSpawnMembership } from "./groups.js";
-import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js";
-import type { OwnerLaneView } from "./lane.js";
+} from "../types.js"
+import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js"
+import { IdentityCounter, MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js"
+import { resolveSpawnMembership } from "./groups.js"
+import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js"
+import type { OwnerLaneView } from "./lane.js"
 import {
   requestNeedsAttachment,
   type CommittedResource,
   type WirePipe,
   type WireResource,
-} from "./attachment.js";
+} from "./attachment.js"
 import {
   finalizeExactStage,
   kernelRightsToWasiMask,
   planExactStage,
   type ExactStagePlan,
   type ExactStageResource,
-} from "./exact-stage.js";
-import type { OwnerPipeDirectory } from "./pipe-directory.js";
-import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js";
-import type { TtyController } from "../tty/controller.js";
-import { TtyRole } from "../tty/table.js";
-import { addLogicalMember, isOrphanedProcessGroupLive, type LogicalStopStore } from "./stop.js";
+} from "./exact-stage.js"
+import type { OwnerPipeDirectory } from "./pipe-directory.js"
+import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js"
+import type { TtyController } from "../tty/controller.js"
+import { TtyRole } from "../tty/table.js"
+import { addLogicalMember, isOrphanedProcessGroupLive, type LogicalStopStore } from "./stop.js"
 import {
   MAX_UNRELEASED_START_RECEIPTS,
   releaseSpawnStartReceipt,
   reserveSpawnStartReceipt,
   type SpawnStartReceiptStore,
-} from "./sigchld.js";
-import type { OwnerTimerStore } from "./timers.js";
-import type { OwnerThreads } from "./threads.js";
-import { checkedRequest } from "./spawn-validate.js";
-import { NodeKinds } from "../../core/node-kinds.js";
-import { syntheticFileText } from "../../core/synthetic-files.js";
-import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
-import type { TaskBinding } from "../../vfs/kernel/task-binding.js";
-import { ResourceKind } from "./resource-kind.js";
-export { checkedRequest };
+} from "./sigchld.js"
+import type { OwnerTimerStore } from "./timers.js"
+import type { OwnerThreads } from "./threads.js"
+import { checkedRequest } from "./spawn-validate.js"
+import { NodeKinds } from "../../core/node-kinds.js"
+import { syntheticFileText } from "../../core/synthetic-files.js"
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
+import type { TaskBinding } from "../../vfs/kernel/task-binding.js"
+import { ResourceKind } from "./resource-kind.js"
+export { checkedRequest }
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
-  readonly key: number;
-  readonly directory: SharedArrayBuffer;
-  readonly identity: SharedArrayBuffer;
-  readonly identities: ProcessIdentityAllocator;
-  readonly pipes: PipePublicationRegistry;
-  readonly pipeRegistry: PipePublicationRegistryHandle;
+  readonly key: number
+  readonly directory: SharedArrayBuffer
+  readonly identity: SharedArrayBuffer
+  readonly identities: ProcessIdentityAllocator
+  readonly pipes: PipePublicationRegistry
+  readonly pipeRegistry: PipePublicationRegistryHandle
   /** The root's pipes as the page registered them; spawns name pipe ends by id in it. */
-  readonly pipeDirectory: OwnerPipeDirectory;
+  readonly pipeDirectory: OwnerPipeDirectory
   /** Shared readiness/generation table for this root's PTYs. */
-  readonly ttyTable: SharedArrayBuffer;
+  readonly ttyTable: SharedArrayBuffer
   /** Single owner of this root's PTY state, queues, holds, and controlling terminals. */
-  readonly ttys: TtyController;
+  readonly ttys: TtyController
   /** Owner-local job-control state (logical stop records, execution members, orphan edge set). */
-  readonly jobControl: LogicalStopStore;
+  readonly jobControl: LogicalStopStore
   /** The filesystem's shared lane and context counter; the owner draws each child's context key. */
-  readonly vfsAllocator: SharedArrayBuffer;
+  readonly vfsAllocator: SharedArrayBuffer
   /** The root's machine ID, which `/etc/machine-id` serves (core/synthetic-files.ts). */
-  readonly machineId?: string;
+  readonly machineId?: string
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
-  readonly acknowledgeSignals?: boolean;
+  readonly acknowledgeSignals?: boolean
   /** Whether Phase 1 fork transitions fence the page socket lane before rewriting the slot table. */
-  readonly fenceForkContexts?: boolean;
+  readonly fenceForkContexts?: boolean
   /** Per-pid non-recycled park words (e.g. `NET_WORD_PARK`) registered by active images. */
-  readonly imageParks?: Map<number, Set<Int32Array>>;
+  readonly imageParks?: Map<number, Set<Int32Array>>
   /** Admission-reserved startup receipts for `observeStart: true` spawns (`parentPid -> childPid -> entry`). */
-  readonly spawnStartReceipts: SpawnStartReceiptStore;
+  readonly spawnStartReceipts: SpawnStartReceiptStore
   /** Owner-serialized `ITIMER_REAL` and POSIX `timer_create` state for this root. */
-  readonly timers?: OwnerTimerStore;
+  readonly timers?: OwnerTimerStore
   /** Thread membership, start permits and the main image of each process (`threads.ts`). */
-  readonly threads?: OwnerThreads;
+  readonly threads?: OwnerThreads
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */
 export interface OwnerActiveChildContext {
-  readonly parentLaneId: number;
-  readonly childContextKey: bigint;
+  readonly parentLaneId: number
+  readonly childContextKey: bigint
 }
 
 /** Reserved Phase 1 fork child identity, hidden phase-2 row, and terminal credit. */
 export interface OwnerForkReservation {
-  readonly pid: number;
-  readonly slot: number;
-  state: "reserved" | "committing";
-  readonly childContextKey: bigint;
+  readonly pid: number
+  readonly slot: number
+  state: "reserved" | "committing"
+  readonly childContextKey: bigint
   /** Child-opened TTY holds acquired during this fork reservation (`endpointId -> refCount`). */
-  readonly childTtyHolds: Map<number, number>;
+  readonly childTtyHolds: Map<number, number>
 }
 
 /** One registered process image: a guest Worker image, or a page-hosted command root. */
 export interface OwnerImage {
-  readonly key: number;
-  readonly root: OwnerRoot;
-  readonly handle: DirectoryHandle;
-  readonly generation: number;
-  readonly contextKey: number;
+  readonly key: number
+  readonly root: OwnerRoot
+  readonly handle: DirectoryHandle
+  readonly generation: number
+  readonly contextKey: number
   /**
    * The process epoch whose TTY holds the image uses: the epoch's main image key. A main image is
    * its own holder; a thread admitted into the epoch takes its main image's.
    */
-  readonly holder: number;
+  readonly holder: number
   /** The parent image's authenticated VFS guest lane id, used by `FORK_ENTER_CHILD`. */
-  readonly vfsLaneId?: number;
-  readonly caller: CallerContext;
-  readonly cgroup?: string;
-  readonly hostPrograms?: CommandPrograms;
-  readonly commandTransfer?: SharedArrayBuffer;
-  readonly hostCommand?: boolean;
-  readonly lane: OwnerLaneView;
+  readonly vfsLaneId?: number
+  readonly caller: CallerContext
+  readonly cgroup?: string
+  readonly hostPrograms?: CommandPrograms
+  readonly commandTransfer?: SharedArrayBuffer
+  readonly hostCommand?: boolean
+  readonly lane: OwnerLaneView
   /** Per-lane park word woken on owner signal delivery and image retirement, cleared before `image-settled`. */
-  park?: Int32Array;
-  retired: boolean;
-  forkReservation?: OwnerForkReservation;
-  activeChildContext?: OwnerActiveChildContext;
+  park?: Int32Array
+  retired: boolean
+  forkReservation?: OwnerForkReservation
+  activeChildContext?: OwnerActiveChildContext
 }
 
 /** The spawn as the requester describes it. Nothing in it holds a reference. */
-export type OwnerSpawnRequest = OwnerRequestBody;
+export type OwnerSpawnRequest = OwnerRequestBody
 
 /** Owner-built transport without a page-ticketed `lifetime` SAB (zero owner SAB allocation). */
-export type OwnerLaunchTransport = Omit<WorkerProcessTransport, "lifetime">;
+export type OwnerLaunchTransport = Omit<WorkerProcessTransport, "lifetime">
 
 /** Everything the page needs to register or reject a spawned child. It owns the stamp unit. */
 export interface OwnerSpawnLaunchPayload {
-  readonly kind: "spawn";
-  readonly sourceImage: number;
-  readonly root: number;
+  readonly kind: "spawn"
+  readonly sourceImage: number
+  readonly root: number
   /**
    * The child's transport (without `lifetime`; page SpawnReceipts tickets it). Its resources
    * are the committed list: reservations and cloned kernel fds, which the page joins with the
    * request's attachment and binds at receipt.
    */
-  readonly transport: OwnerLaunchTransport;
+  readonly transport: OwnerLaunchTransport
   /** The image request id this payload commits, for the page's attachment join. */
-  readonly id: number;
+  readonly id: number
   /** Whether the request's launch attachment is on the image's attachment port. */
-  readonly attachment: boolean;
-  readonly request: SpawnRequest;
-  readonly contextKey: number;
+  readonly attachment: boolean
+  readonly request: SpawnRequest
+  readonly contextKey: number
   /** Whether SPAWN_FDS or STAGE_CONTEXT created the child's kernel record, so the page adopts it. */
-  readonly cloned: boolean;
-  readonly parentContextKey: number;
-  readonly parentCaller: CallerContext;
-  readonly stamp: DirectoryStampUnit;
+  readonly cloned: boolean
+  readonly parentContextKey: number
+  readonly parentCaller: CallerContext
+  readonly stamp: DirectoryStampUnit
   /** Optional Phase 1 fork child context key to retire idempotently at page receipt. */
-  readonly retiresChildContextKey?: bigint;
+  readonly retiresChildContextKey?: bigint
   /** True when this launch payload commits a Phase 1 `FORK_EXEC` (never falls back to registry). */
-  readonly forkExec?: true;
+  readonly forkExec?: true
   /** True when `stageActions` already set the child's kernel working directory (`chdir`/`fchdir`). */
-  readonly cwdStaged?: boolean;
+  readonly cwdStaged?: boolean
 }
 
 /** A fork child that already settled inside the parent Worker (FORK_EXIT) and launches no Worker. */
 export interface OwnerPresetOutcomePayload {
-  readonly kind: "preset-outcome";
-  readonly sourceImage: number;
-  readonly root: number;
-  readonly id: number;
-  readonly handle: DirectoryHandle;
-  readonly outcome: ProcessExit;
-  readonly stamp: DirectoryStampUnit;
+  readonly kind: "preset-outcome"
+  readonly sourceImage: number
+  readonly root: number
+  readonly id: number
+  readonly handle: DirectoryHandle
+  readonly outcome: ProcessExit
+  readonly stamp: DirectoryStampUnit
 }
 
 /** Owner-committed launch or preset-outcome handoff to the page. */
-export type OwnerLaunchPayload = OwnerSpawnLaunchPayload | OwnerPresetOutcomePayload;
+export type OwnerLaunchPayload = OwnerSpawnLaunchPayload | OwnerPresetOutcomePayload
 
 export interface OwnerSpawnHost {
   /** The owner's kernel lane; a runtime without a VFS kernel spawns without kernel fds. */
-  readonly kernel?: LaneKernel;
+  readonly kernel?: LaneKernel
   /** Posts the payload to the page. A throw is a process-owner fault. */
-  launch(payload: OwnerLaunchPayload): void;
-  report(error: unknown): void;
+  launch(payload: OwnerLaunchPayload): void
+  report(error: unknown): void
   /** Test barriers between the owner's steps; production passes none. */
-  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void
 }
 
-export type OwnerSpawnStep = "prepared" | "cloned" | "committed";
+export type OwnerSpawnStep = "prepared" | "cloned" | "committed"
 
 /** Which request a payload commits: the id its image published on its lane. */
 export interface OwnerRequestSource {
-  readonly id: number;
+  readonly id: number
 }
 
 /** Child-side pipe reservation held by a prepared spawn until commit or rollback. */
 interface HeldPipeReservation {
-  readonly pipe: SharedPipe;
-  readonly reservation: PipeReservation;
+  readonly pipe: SharedPipe
+  readonly reservation: PipeReservation
 }
 
 export interface PreparedSpawn {
-  readonly pipes: PipePublicationRegistry;
-  readonly ttys: TtyController;
-  readonly request: SpawnRequest;
-  readonly processKind: ProcessKind;
-  readonly pid: number;
-  readonly job: number;
-  readonly jobLifetime: JobLifetime;
-  readonly cwd: string;
-  readonly cgroup: string | undefined;
-  readonly hostPrograms: CommandPrograms | undefined;
-  readonly contextKey: number;
-  readonly bindings: OwnerWireBinding[];
-  readonly resources: readonly ExactStageResource[];
+  readonly pipes: PipePublicationRegistry
+  readonly ttys: TtyController
+  readonly request: SpawnRequest
+  readonly processKind: ProcessKind
+  readonly pid: number
+  readonly job: number
+  readonly jobLifetime: JobLifetime
+  readonly cwd: string
+  readonly cgroup: string | undefined
+  readonly hostPrograms: CommandPrograms | undefined
+  readonly contextKey: number
+  readonly bindings: OwnerWireBinding[]
+  readonly resources: readonly ExactStageResource[]
   /** Child-side ring reservations this spawn holds until the page owns the child. */
-  readonly reservations: HeldPipeReservation[];
+  readonly reservations: HeldPipeReservation[]
   /** Child-side TTY transfer holds this spawn holds until the child image adopts them. */
-  readonly ttyTransfers: number[];
+  readonly ttyTransfers: number[]
   /** Parent kernel fds to clone, with captured incarnations and the resource index each clone replaces. */
-  readonly kernelFds: number[];
-  readonly kernelIncarnations: number[];
-  readonly kernelResources: number[];
-  readonly needsAttachment: boolean;
-  readonly hostTerminalCtty?: { readonly slot: number; readonly generation: number };
-  readonly exactDescriptors?: boolean;
-  readonly observeStart?: boolean;
-  readonly signalMask?: bigint;
-  readonly signalDefault?: bigint;
-  readonly stageActions?: readonly StageFileAction[];
-  readonly stagePreopens?: readonly StagePreopenSpec[];
+  readonly kernelFds: number[]
+  readonly kernelIncarnations: number[]
+  readonly kernelResources: number[]
+  readonly needsAttachment: boolean
+  readonly hostTerminalCtty?: { readonly slot: number; readonly generation: number }
+  readonly exactDescriptors?: boolean
+  readonly observeStart?: boolean
+  readonly signalMask?: bigint
+  readonly signalDefault?: bigint
+  readonly stageActions?: readonly StageFileAction[]
+  readonly stagePreopens?: readonly StagePreopenSpec[]
 }
 
-const fail = (errno: number, message: string) => new ProcessError(errno, message);
+const fail = (errno: number, message: string) => new ProcessError(errno, message)
 
 export interface PreparedStage {
-  cloned?: number[];
-  staged?: StageContextResult;
-  exactPlan?: ExactStagePlan;
+  cloned?: number[]
+  staged?: StageContextResult
+  exactPlan?: ExactStagePlan
 }
 
 interface ArmedRowRollback {
-  readonly stamp: DirectoryStampUnit;
-  releaseRow(): void;
+  readonly stamp: DirectoryStampUnit
+  releaseRow(): void
 }
 
 function hasStageActionCwd(actions: readonly StageFileAction[] | undefined): boolean {
@@ -289,7 +289,7 @@ function hasStageActionCwd(actions: readonly StageFileAction[] | undefined): boo
     actions?.some(
       (action) => action.kind === StageActionKind.CHDIR || action.kind === StageActionKind.FCHDIR,
     ) ?? false
-  );
+  )
 }
 
 /** True when `STAGE_CONTEXT` owns the child's kernel working directory (`chdir`/`fchdir`/exact/fork). */
@@ -301,7 +301,7 @@ export function isCwdStaged(
     forkChild !== undefined ||
     prepared.exactDescriptors === true ||
     hasStageActionCwd(prepared.stageActions)
-  );
+  )
 }
 
 function usesLegacyStageContext(
@@ -312,7 +312,7 @@ function usesLegacyStageContext(
     forkChild !== undefined ||
     (prepared.stageActions !== undefined && prepared.stageActions.length > 0) ||
     (prepared.stagePreopens !== undefined && prepared.stagePreopens.length > 0)
-  );
+  )
 }
 
 export async function runStagePhase(
@@ -323,10 +323,10 @@ export async function runStagePhase(
   host: OwnerSpawnHost,
   out: PreparedStage,
 ): Promise<void> {
-  await host.barrier?.("prepared");
+  await host.barrier?.("prepared")
   if (prepared.exactDescriptors) {
-    const exactPlan = planExactStage(prepared.bindings, prepared.resources, prepared.stageActions);
-    out.exactPlan = exactPlan;
+    const exactPlan = planExactStage(prepared.bindings, prepared.resources, prepared.stageActions)
+    out.exactPlan = exactPlan
     if (forkChild !== undefined || exactPlan.needsKernelStage || host.kernel !== undefined) {
       out.staged = await stageKernelContext(
         image,
@@ -337,9 +337,9 @@ export async function runStagePhase(
         exactPlan.kernelActions,
         exactPlan.sourceKernelFds,
         exactPlan.initialGuestFds,
-      );
+      )
     }
-    if (exactPlan.deferredError) throw exactPlan.deferredError;
+    if (exactPlan.deferredError) throw exactPlan.deferredError
   } else if (usesLegacyStageContext(prepared, forkChild)) {
     out.staged = await stageKernelContext(
       image,
@@ -352,13 +352,13 @@ export async function runStagePhase(
       undefined,
       // A fork child keeps every descriptor; a spawn only the ones it names.
       forkChild === undefined ? stageHeldFds(prepared) : undefined,
-    );
+    )
   } else if (prepared.kernelFds.length > 0) {
     // A child with no kernel fds to clone costs the spawn no kernel trip: the page creates its
     // record, with its image, when it attaches the child's lane.
-    out.cloned = await cloneKernelFds(image, prepared, host.kernel);
+    out.cloned = await cloneKernelFds(image, prepared, host.kernel)
   }
-  await host.barrier?.("cloned");
+  await host.barrier?.("cloned")
 }
 
 /**
@@ -373,26 +373,26 @@ export async function serveSpawn(
   host: OwnerSpawnHost,
   source: OwnerRequestSource,
 ): Promise<number> {
-  const directory = image.root.directory;
+  const directory = image.root.directory
   try {
-    stampDirectoryAdmission(directory);
+    stampDirectoryAdmission(directory)
   } catch (error) {
-    return failure(error);
+    return failure(error)
   }
-  let prepared: PreparedSpawn;
+  let prepared: PreparedSpawn
   try {
-    prepared = prepare(image, raw);
+    prepared = prepare(image, raw)
   } catch (error) {
-    releaseUnarmedDirectoryActive(directory);
-    return failure(error);
+    releaseUnarmedDirectoryActive(directory)
+    return failure(error)
   }
-  const cwdStaged = isCwdStaged(prepared, undefined);
-  const stage: PreparedStage = {};
+  const cwdStaged = isCwdStaged(prepared, undefined)
+  const stage: PreparedStage = {}
   try {
-    await runStagePhase(image, prepared, undefined, cwdStaged, host, stage);
+    await runStagePhase(image, prepared, undefined, cwdStaged, host, stage)
   } catch (error) {
     const mayHold =
-      stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error);
+      stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error)
     await rollback(
       prepared,
       directory,
@@ -401,21 +401,21 @@ export async function serveSpawn(
       false,
       undefined,
       host,
-    );
-    return failure(error);
+    )
+    return failure(error)
   }
-  const { cloned, staged } = stage;
-  let armedRollback: ArmedRowRollback | undefined;
-  let effectiveCwd = prepared.cwd;
-  let publishedRequest = prepared.request;
-  let committed: { readonly transport: OwnerLaunchTransport; readonly stamp: DirectoryStampUnit };
+  const { cloned, staged } = stage
+  let armedRollback: ArmedRowRollback | undefined
+  let effectiveCwd = prepared.cwd
+  let publishedRequest = prepared.request
+  let committed: { readonly transport: OwnerLaunchTransport; readonly stamp: DirectoryStampUnit }
   try {
-    const resolved = resolveStagedCwd(prepared, staged, cwdStaged);
-    effectiveCwd = resolved.effectiveCwd;
-    publishedRequest = resolved.publishedRequest;
+    const resolved = resolveStagedCwd(prepared, staged, cwdStaged)
+    effectiveCwd = resolved.effectiveCwd
+    publishedRequest = resolved.publishedRequest
     committed = commit(image, prepared, effectiveCwd, stage, (armed) => {
-      armedRollback = armed;
-    });
+      armedRollback = armed
+    })
   } catch (error) {
     await rollback(
       prepared,
@@ -425,8 +425,8 @@ export async function serveSpawn(
       false,
       armedRollback,
       host,
-    );
-    return failure(error);
+    )
+    return failure(error)
   }
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
@@ -443,9 +443,9 @@ export async function serveSpawn(
     parentCaller: image.caller,
     stamp: committed.stamp,
     ...(cwdStaged ? { cwdStaged: true } : {}),
-  });
-  await host.barrier?.("committed");
-  return committed.transport.pid;
+  })
+  await host.barrier?.("committed")
+  return committed.transport.pid
 }
 
 /**
@@ -453,27 +453,27 @@ export async function serveSpawn(
  * fd its file actions name. The rest of the parent's table never reaches the child.
  */
 function stageHeldFds(prepared: PreparedSpawn): number[] {
-  const held = new Set<number>(prepared.kernelFds);
+  const held = new Set<number>(prepared.kernelFds)
   for (const action of prepared.stageActions ?? []) {
-    for (const fd of stageActionFds(action)) held.add(fd);
+    for (const fd of stageActionFds(action)) held.add(fd)
   }
-  return Array.from(held);
+  return Array.from(held)
 }
 
 /** The parent fds one staged file action reads. */
 function stageActionFds(action: StageFileAction): readonly number[] {
   switch (action.kind) {
     case StageActionKind.CLOSE:
-      return [action.fd];
+      return [action.fd]
     case StageActionKind.DUP2:
-      return [action.oldFd];
+      return [action.oldFd]
     case StageActionKind.FCHDIR:
-      return action.rootFd === undefined ? [action.fd] : [action.fd, action.rootFd];
+      return action.rootFd === undefined ? [action.fd] : [action.fd, action.rootFd]
     case StageActionKind.OPEN:
     case StageActionKind.CHDIR:
-      return action.rootFd === undefined ? [] : [action.rootFd];
+      return action.rootFd === undefined ? [] : [action.rootFd]
     default:
-      return [];
+      return []
   }
 }
 
@@ -488,12 +488,12 @@ function stageKernelContext(
   guestFds?: readonly StageGuestFdSpec[],
   heldFds?: readonly number[],
 ): Promise<StageContextResult> {
-  if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
-  const expectedGrants: StageExpectedGrant[] = [];
+  if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel")
+  const expectedGrants: StageExpectedGrant[] = []
   for (let i = 0; i < prepared.kernelFds.length; i++) {
-    const slotIncarnation = prepared.kernelIncarnations[i] ?? 0;
+    const slotIncarnation = prepared.kernelIncarnations[i] ?? 0
     if (slotIncarnation !== 0) {
-      expectedGrants.push({ fd: prepared.kernelFds[i]!, slotIncarnation });
+      expectedGrants.push({ fd: prepared.kernelFds[i]!, slotIncarnation })
     }
   }
   return kernel.stageContext({
@@ -513,7 +513,7 @@ function stageKernelContext(
     includeCwd,
     ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
     image: requestedImage(prepared.request.executable, prepared.request.argv),
-  });
+  })
 }
 
 function cloneKernelFds(
@@ -521,7 +521,7 @@ function cloneKernelFds(
   prepared: PreparedSpawn,
   kernel: LaneKernel | undefined,
 ): Promise<number[]> {
-  if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
+  if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel")
   return kernel.spawnFds(
     image.contextKey,
     prepared.contextKey,
@@ -530,12 +530,12 @@ function cloneKernelFds(
     prepared.kernelIncarnations,
     slotTargets(prepared.bindings, prepared.kernelResources),
     requestedImage(prepared.request.executable, prepared.request.argv),
-  );
+  )
 }
 
 /** The task a spawned child's filesystem context runs for: its own pid, under its parent's. */
 function spawnTask(image: OwnerImage, prepared: PreparedSpawn): TaskBinding {
-  return { taskPid: prepared.pid, parentTaskPid: image.handle.pid };
+  return { taskPid: prepared.pid, parentTaskPid: image.handle.pid }
 }
 
 /**
@@ -543,11 +543,11 @@ function spawnTask(image: OwnerImage, prepared: PreparedSpawn): TaskBinding {
  * descriptions; its rollback exit holds the stamp until the kernel stop proves them gone.
  */
 export function kernelMayHoldClone(error: unknown): boolean {
-  return error instanceof KernelLaneLost && error.published;
+  return error instanceof KernelLaneLost && error.published
 }
 
 function failure(error: unknown): number {
-  return -spawnError(error).errno;
+  return -spawnError(error).errno
 }
 
 /** Release pipe reservations, TTY transfers, pipe enrollment, and optional staged kernel context. */
@@ -558,23 +558,23 @@ export async function releasePreparedResources(
   sameTask: boolean,
   host: OwnerSpawnHost,
 ): Promise<void> {
-  for (const held of prepared.reservations) releaseQuietly(held, host);
+  for (const held of prepared.reservations) releaseQuietly(held, host)
   for (const transferId of prepared.ttyTransfers) {
-    releaseTtyTransferQuietly(prepared.ttys, transferId, host);
+    releaseTtyTransferQuietly(prepared.ttys, transferId, host)
   }
   if (prepared.hostTerminalCtty) {
     prepared.ttys.releaseHostSessionAttach(
       prepared.hostTerminalCtty.slot,
       prepared.hostTerminalCtty.generation,
-    );
+    )
   }
   try {
     // The prepare turn registered the pid, so collection releases exactly its enrollment.
-    prepared.pipes.collectProcess(prepared.pid);
+    prepared.pipes.collectProcess(prepared.pid)
   } catch (error) {
-    host.report(error);
+    host.report(error)
   }
-  if (cloned) await unwindKernelContext(prepared, stagedContextKey, sameTask, host);
+  if (cloned) await unwindKernelContext(prepared, stagedContextKey, sameTask, host)
 }
 
 /** Undo the prepare turn, then the kernel record, and release the active unit last. */
@@ -588,14 +588,14 @@ async function rollback(
   host: OwnerSpawnHost,
 ): Promise<void> {
   try {
-    await releasePreparedResources(prepared, cloned, stagedContextKey, sameTask, host);
+    await releasePreparedResources(prepared, cloned, stagedContextKey, sameTask, host)
   } finally {
     if (armed) {
       // Post-arming failure: settle STAMP_WITNESS strictly before freeing the phase-2 row.
-      releaseDirectoryStampUnit(armed.stamp);
-      armed.releaseRow();
+      releaseDirectoryStampUnit(armed.stamp)
+      armed.releaseRow()
     } else {
-      releaseUnarmedDirectoryActive(directory);
+      releaseUnarmedDirectoryActive(directory)
     }
   }
 }
@@ -607,14 +607,14 @@ async function unwindKernelContext(
   host: OwnerSpawnHost,
 ): Promise<void> {
   if (!sameTask) {
-    await host.kernel!.exitProcess(prepared.contextKey).catch((error) => host.report(error));
-    return;
+    await host.kernel!.exitProcess(prepared.contextKey).catch((error) => host.report(error))
+    return
   }
   const target =
     stagedContextKey !== undefined
       ? { contextKey: stagedContextKey }
-      : { context: prepared.contextKey };
-  await host.kernel!.retireContext(target).catch((error) => host.report(error));
+      : { context: prepared.contextKey }
+  await host.kernel!.retireContext(target).catch((error) => host.report(error))
 }
 
 function releaseTtyTransferQuietly(
@@ -623,26 +623,26 @@ function releaseTtyTransferQuietly(
   host: OwnerSpawnHost,
 ): void {
   try {
-    ttys.releaseTransfer(transferId);
+    ttys.releaseTransfer(transferId)
   } catch (error) {
-    host.report(error);
+    host.report(error)
   }
 }
 
 function releaseQuietly(held: HeldPipeReservation, host: OwnerSpawnHost): void {
   try {
-    held.pipe.release(held.reservation);
+    held.pipe.release(held.reservation)
   } catch (error) {
-    host.report(error);
+    host.report(error)
   }
 }
 
 /** The requester, its image and its job destination may all have changed since the last turn. */
 export function checkSource(image: OwnerImage): ReturnType<typeof directoryState> {
-  if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired");
-  const state = directoryState(image.handle);
-  checkLiveParent(image, state);
-  return state;
+  if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired")
+  const state = directoryState(image.handle)
+  checkLiveParent(image, state)
+  return state
 }
 
 export function checkLiveParent(
@@ -651,28 +651,28 @@ export function checkLiveParent(
   settleLifetimes = true,
   checkCommandTransfer = true,
 ): void {
-  if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired");
+  if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired")
   if (controlLoad(state.imageAdmission) !== image.generation)
-    throw fail(ProcessErrno.SRCH, "spawning image is no longer current");
+    throw fail(ProcessErrno.SRCH, "spawning image is no longer current")
   // Close caller-fatal jobs, including one a paused sweep closed and never signalled.
-  if (settleLifetimes) settleDirectoryJobLifetimes(image.root.directory);
-  if (readOutcome(state.signals.outcome)) throw fail(ProcessErrno.SRCH, "process has exited");
+  if (settleLifetimes) settleDirectoryJobLifetimes(image.root.directory)
+  if (readOutcome(state.signals.outcome)) throw fail(ProcessErrno.SRCH, "process has exited")
   if (checkCommandTransfer && commandTransferFailed(image.commandTransfer))
-    throw fail(ProcessErrno.SRCH, "command transfer cleanup failed");
+    throw fail(ProcessErrno.SRCH, "command transfer cleanup failed")
 }
 
 export function joinedJob(image: OwnerImage, selector: number) {
-  if (selector <= 0) return undefined;
-  const existing = findDirectoryJob(image.root.directory, selector);
+  if (selector <= 0) return undefined
+  const existing = findDirectoryJob(image.root.directory, selector)
   if (!existing)
     throw fail(
       image.root.identities.hasJob(selector) ? ProcessErrno.CHILD : ProcessErrno.SRCH,
       "unknown or collected job",
-    );
-  checkDirectoryJobAdmission(image.root.directory, existing);
+    )
+  checkDirectoryJobAdmission(image.root.directory, existing)
   if (controlLoad(existing.pending) <= 0)
-    throw fail(ProcessErrno.CHILD, "job has completed or been collected");
-  return existing;
+    throw fail(ProcessErrno.CHILD, "job has completed or been collected")
+  return existing
 }
 
 /** Retain pipe, TTY, and kernel-fd resources for a spawn or fork-exec target `pid`. */
@@ -686,16 +686,16 @@ export function prepareSpawnResources(
   cgroup: string | undefined,
   request: OwnerSpawnRequest,
 ): PreparedSpawn {
-  const root = image.root;
-  const hostPrograms = resolveHostPrograms(image, request);
-  const snapshot = snapshotRequest(request, processKind, cwd, cgroup, hostPrograms);
+  const root = image.root
+  const hostPrograms = resolveHostPrograms(image, request)
+  const snapshot = snapshotRequest(request, processKind, cwd, cgroup, hostPrograms)
   if (
     request.observeStart &&
     (root.spawnStartReceipts.get(image.handle.pid)?.size ?? 0) >= MAX_UNRELEASED_START_RECEIPTS
   ) {
-    throw fail(ProcessErrno.AGAIN, "too many unreleased spawn start receipts");
+    throw fail(ProcessErrno.AGAIN, "too many unreleased spawn start receipts")
   }
-  root.pipes.registerProcess(pid);
+  root.pipes.registerProcess(pid)
   const retained: Retained = {
     reservations: [],
     ttyTransfers: [],
@@ -703,37 +703,33 @@ export function prepareSpawnResources(
     kernelIncarnations: [],
     kernelResources: [],
     resources: [],
-  };
+  }
   try {
-    retainResources(image, pid, request, retained);
+    retainResources(image, pid, request, retained)
     const usesStageContext =
       request.exactDescriptors === true ||
       image.activeChildContext !== undefined ||
       (request.stageActions !== undefined && request.stageActions.length > 0) ||
-      (request.stagePreopens !== undefined && request.stagePreopens.length > 0);
+      (request.stagePreopens !== undefined && request.stagePreopens.length > 0)
     // One SPAWN_FDS carries at most this many: refused before anything reaches the kernel.
     if (!usesStageContext && retained.kernelFds.length > MAX_SPAWN_FDS)
-      throw fail(ProcessErrno.TOOBIG, "too many filesystem descriptions to inherit");
+      throw fail(ProcessErrno.TOOBIG, "too many filesystem descriptions to inherit")
     if (request.stagePreopens && request.stagePreopens.length > MAX_SPAWN_FDS)
-      throw fail(ProcessErrno.TOOBIG, "too many staged preopens");
+      throw fail(ProcessErrno.TOOBIG, "too many staged preopens")
   } catch (error) {
-    for (const held of retained.reservations) held.pipe.release(held.reservation);
-    for (const transferId of retained.ttyTransfers) root.ttys.releaseTransfer(transferId);
+    for (const held of retained.reservations) held.pipe.release(held.reservation)
+    for (const transferId of retained.ttyTransfers) root.ttys.releaseTransfer(transferId)
     if (retained.hostTerminalCtty) {
       root.ttys.releaseHostSessionAttach(
         retained.hostTerminalCtty.slot,
         retained.hostTerminalCtty.generation,
-      );
+      )
     }
-    root.pipes.collectProcess(pid);
-    throw error;
+    root.pipes.collectProcess(pid)
+    throw error
   }
   // The child's filesystem context key, never a pid: staging binds the task `pid` to it.
-  const contextKey = Atomics.add(
-    new Int32Array(root.vfsAllocator),
-    IdentityCounter.NEXT_CONTEXT,
-    1,
-  );
+  const contextKey = Atomics.add(new Int32Array(root.vfsAllocator), IdentityCounter.NEXT_CONTEXT, 1)
   return {
     pipes: root.pipes,
     ttys: root.ttys,
@@ -755,40 +751,40 @@ export function prepareSpawnResources(
     ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
     ...(request.stageActions ? { stageActions: request.stageActions } : {}),
     ...(request.stagePreopens ? { stagePreopens: request.stagePreopens } : {}),
-  };
+  }
 }
 
 /** Turn P. Nothing it takes is visible to process, job or group lookups. */
 function prepare(image: OwnerImage, raw: unknown): PreparedSpawn {
-  const parent = checkSource(image);
+  const parent = checkSource(image)
   // Copy and check the whole request before enrolling anything, so no later read can throw.
-  const request = checkedRequest(raw);
-  const processKind = checkedProcessKind(request.processKind);
-  const selector = request.job;
+  const request = checkedRequest(raw)
+  const processKind = checkedProcessKind(request.processKind)
+  const selector = request.job
   if (!Number.isInteger(selector) || selector < -1)
-    throw fail(ProcessErrno.INVAL, "invalid job selection");
-  const jobLifetime = checkedJobLifetime(selector, request.jobLifetime);
-  const cwd = checkedProcessCwd(request.cwd);
-  const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, processKind);
-  resolveSpawnMembership(image.root.directory, parent, 1, processKind, request);
-  joinedJob(image, selector);
-  const root = image.root;
-  const job = selector > 0 ? selector : root.identities.job();
-  const pid = root.identities.pid();
-  return prepareSpawnResources(image, pid, job, jobLifetime, processKind, cwd, cgroup, request);
+    throw fail(ProcessErrno.INVAL, "invalid job selection")
+  const jobLifetime = checkedJobLifetime(selector, request.jobLifetime)
+  const cwd = checkedProcessCwd(request.cwd)
+  const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, processKind)
+  resolveSpawnMembership(image.root.directory, parent, 1, processKind, request)
+  joinedJob(image, selector)
+  const root = image.root
+  const job = selector > 0 ? selector : root.identities.job()
+  const pid = root.identities.pid()
+  return prepareSpawnResources(image, pid, job, jobLifetime, processKind, cwd, cgroup, request)
 }
 
 /** The largest fd a SPAWN_FDS frame can carry. */
-const MAX_WIRE_FD = 0x7fff_ffff;
+const MAX_WIRE_FD = 0x7fff_ffff
 
 interface Retained {
-  readonly reservations: HeldPipeReservation[];
-  readonly ttyTransfers: number[];
-  readonly kernelFds: number[];
-  readonly kernelIncarnations: number[];
-  readonly kernelResources: number[];
-  readonly resources: ExactStageResource[];
-  hostTerminalCtty?: { readonly slot: number; readonly generation: number };
+  readonly reservations: HeldPipeReservation[]
+  readonly ttyTransfers: number[]
+  readonly kernelFds: number[]
+  readonly kernelIncarnations: number[]
+  readonly kernelResources: number[]
+  readonly resources: ExactStageResource[]
+  hostTerminalCtty?: { readonly slot: number; readonly generation: number }
 }
 
 function retainResource(
@@ -803,41 +799,41 @@ function retainResource(
   if (resource.kind === ResourceKind.VFS || resource.kind === NodeKinds.SOCKET) {
     // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
     if (resource.kernelFd > MAX_WIRE_FD)
-      throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
-    const inc = resource.slotIncarnation ?? 0;
+      throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range")
+    const inc = resource.slotIncarnation ?? 0
     if (!Number.isInteger(inc) || inc < 0 || inc > 0xffff_ffff)
-      throw fail(ProcessErrno.INVAL, "invalid descriptor slot incarnation");
-    into.kernelFds.push(resource.kernelFd);
-    into.kernelIncarnations.push(inc);
-    into.kernelResources.push(index);
+      throw fail(ProcessErrno.INVAL, "invalid descriptor slot incarnation")
+    into.kernelFds.push(resource.kernelFd)
+    into.kernelIncarnations.push(inc)
+    into.kernelResources.push(index)
     into.resources.push(
       resource.kind === NodeKinds.SOCKET
         ? { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
         : { kind: ResourceKind.VFS, resource: resource.resource, kernelFd: resource.kernelFd },
-    );
-    return;
+    )
+    return
   }
   if (resource.kind === NodeKinds.PIPE) {
     if (deferExact) {
-      validatePipeHold(image, resource);
-      into.resources.push({ kind: "deferred-pipe", end: resource });
-      return;
+      validatePipeHold(image, resource)
+      into.resources.push({ kind: "deferred-pipe", end: resource })
+      return
     }
     into.resources.push({
       kind: NodeKinds.PIPE,
       reservation: reserveChildEnd(image, pid, resource, into),
-    });
-    return;
+    })
+    return
   }
   if (resource.kind === ResourceKind.TTY) {
-    retainTtyResource(image, resource, deferExact, into, request);
-    return;
+    retainTtyResource(image, resource, deferExact, into, request)
+    return
   }
   if (resource.kind === ResourceKind.SYNTHETIC_FILE) {
-    into.resources.push(syntheticFileResource(image, resource));
-    return;
+    into.resources.push(syntheticFileResource(image, resource))
+    return
   }
-  into.resources.push(resource);
+  into.resources.push(resource)
 }
 
 /** The child's description of an inherited synthetic `/etc` file, with the root's text for it. */
@@ -845,15 +841,14 @@ function syntheticFileResource(
   image: OwnerImage,
   resource: Extract<WireResource, { readonly kind: typeof ResourceKind.SYNTHETIC_FILE }>,
 ): CommittedResource {
-  const text = syntheticFileText(resource.file, image.root.machineId);
-  if (text === undefined)
-    throw fail(ProcessErrno.INVAL, `the root serves no /etc/${resource.file}`);
+  const text = syntheticFileText(resource.file, image.root.machineId)
+  if (text === undefined) throw fail(ProcessErrno.INVAL, `the root serves no /etc/${resource.file}`)
   return {
     kind: ResourceKind.SYNTHETIC_FILE,
     file: resource.file,
     text,
     fdflags: resource.fdflags,
-  };
+  }
 }
 
 function resolveHostPrograms(
@@ -862,11 +857,11 @@ function resolveHostPrograms(
 ): CommandPrograms | undefined {
   if (request.hostPrograms !== undefined) {
     if (!image.hostCommand) {
-      throw fail(ProcessErrno.PERM, "only host command spawns may set command programs");
+      throw fail(ProcessErrno.PERM, "only host command spawns may set command programs")
     }
-    return request.hostPrograms;
+    return request.hostPrograms
   }
-  return image.hostPrograms;
+  return image.hostPrograms
 }
 
 /** Take each child-side description, filling `into` so the caller can release a partial run. */
@@ -876,18 +871,18 @@ function retainResources(
   request: OwnerSpawnRequest,
   into: Retained,
 ): void {
-  const deferExact = request.exactDescriptors === true;
+  const deferExact = request.exactDescriptors === true
   if (request.hostTerminalMaster !== undefined) {
     if (!image.hostCommand) {
-      throw fail(ProcessErrno.PERM, "only host command spawns may attach a host terminal");
+      throw fail(ProcessErrno.PERM, "only host command spawns may attach a host terminal")
     }
     if (!request.setsid || deferExact) {
-      throw fail(ProcessErrno.INVAL, "host terminal spawn requires setsid without exact staging");
+      throw fail(ProcessErrno.INVAL, "host terminal spawn requires setsid without exact staging")
     }
-    into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(request.hostTerminalMaster);
+    into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(request.hostTerminalMaster)
   }
   for (let index = 0; index < request.resources.length; index++) {
-    retainResource(image, pid, index, request.resources[index]!, deferExact, into, request);
+    retainResource(image, pid, index, request.resources[index]!, deferExact, into, request)
   }
 }
 
@@ -900,54 +895,54 @@ function retainTtyResource(
 ): void {
   if (resource.hostTerminalSlave) {
     if (!image.hostCommand) {
-      throw fail(ProcessErrno.PERM, "only host command spawns may attach a host terminal");
+      throw fail(ProcessErrno.PERM, "only host command spawns may attach a host terminal")
     }
     if (deferExact) {
       throw fail(
         ProcessErrno.INVAL,
         "host terminal spawn does not support exact descriptor staging",
-      );
+      )
     }
     if (
       request.hostTerminalMaster !== undefined &&
       request.hostTerminalMaster !== resource.endpointId
     ) {
-      throw fail(ProcessErrno.INVAL, "host terminal slave does not match hostTerminalMaster");
+      throw fail(ProcessErrno.INVAL, "host terminal slave does not match hostTerminalMaster")
     }
     if (!into.hostTerminalCtty) {
-      into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(resource.endpointId);
+      into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(resource.endpointId)
     }
-    const transfer = image.root.ttys.retainHostSlaveTransfer(resource.endpointId);
-    into.ttyTransfers.push(transfer.transferId);
-    into.resources.push({ kind: ResourceKind.TTY, ...transfer });
-    return;
+    const transfer = image.root.ttys.retainHostSlaveTransfer(resource.endpointId)
+    into.ttyTransfers.push(transfer.transferId)
+    into.resources.push({ kind: ResourceKind.TTY, ...transfer })
+    return
   }
   if (deferExact) {
-    image.root.ttys.checkTransfer(image.holder, resource.endpointId);
+    image.root.ttys.checkTransfer(image.holder, resource.endpointId)
     into.resources.push({
       kind: "deferred-tty",
       endpointId: resource.endpointId,
       ...(resource.viaCtty && resource.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
-    });
-    return;
+    })
+    return
   }
-  const transfer = image.root.ttys.retainTransfer(image.holder, resource.endpointId);
-  into.ttyTransfers.push(transfer.transferId);
+  const transfer = image.root.ttys.retainTransfer(image.holder, resource.endpointId)
+  into.ttyTransfers.push(transfer.transferId)
   into.resources.push({
     kind: ResourceKind.TTY,
     ...transfer,
     ...(resource.viaCtty && transfer.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
-  });
+  })
 }
 
 function validatePipeHold(image: OwnerImage, end: WirePipe): SharedPipe {
-  const pipe = image.root.pipeDirectory.lookup(end.pipeId);
-  if (!pipe) throw fail(ProcessErrno.BADF, "pipe is not registered under this root");
+  const pipe = image.root.pipeDirectory.lookup(end.pipeId)
+  if (!pipe) throw fail(ProcessErrno.BADF, "pipe is not registered under this root")
   if (end.slot >= pipe.ringCount(end.mode))
-    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding");
+    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding")
   if (!pipe.holds(image.handle.pid, end.mode, end.slot, end.incarnation))
-    throw fail(ProcessErrno.BADF, "spawning process does not hold that pipe end");
-  return pipe;
+    throw fail(ProcessErrno.BADF, "spawning process does not hold that pipe end")
+  return pipe
 }
 /**
  * The parent's process-level hold of the named end authorizes one more reference for the
@@ -961,19 +956,19 @@ function reserveChildEnd(
   end: WirePipe,
   into: { readonly reservations: HeldPipeReservation[] },
 ): PipeReservation {
-  const pipe = validatePipeHold(image, end);
-  let reservation: PipeReservation;
+  const pipe = validatePipeHold(image, end)
+  let reservation: PipeReservation
   try {
-    reservation = pipe.reserve(pid, end.mode);
+    reservation = pipe.reserve(pid, end.mode)
   } catch (error) {
-    throw error instanceof ProcessError ? error : fail(ProcessErrno.BADF, String(error));
+    throw error instanceof ProcessError ? error : fail(ProcessErrno.BADF, String(error))
   }
   if (!pipe.holds(image.handle.pid, end.mode, end.slot, end.incarnation)) {
-    pipe.release(reservation);
-    throw fail(ProcessErrno.BADF, "spawning process closed that pipe end");
+    pipe.release(reservation)
+    throw fail(ProcessErrno.BADF, "spawning process closed that pipe end")
   }
-  into.reservations.push({ pipe, reservation });
-  return reservation;
+  into.reservations.push({ pipe, reservation })
+  return reservation
 }
 
 /** Allocate child pipe slots and TTY transfer holds only for descriptors that survived staging. */
@@ -982,41 +977,41 @@ function commitExactResources(
   prepared: PreparedSpawn,
   resources: readonly ExactStageResource[],
 ): CommittedResource[] {
-  const committed: CommittedResource[] = [];
+  const committed: CommittedResource[] = []
   for (let index = 0; index < resources.length; index++) {
-    const resource = resources[index]!;
+    const resource = resources[index]!
     if (resource.kind === "deferred-pipe") {
       committed.push({
         kind: NodeKinds.PIPE,
         reservation: reserveChildEnd(image, prepared.pid, resource.end, prepared),
-      });
-      continue;
+      })
+      continue
     }
     if (resource.kind === "deferred-tty") {
-      const transfer = image.root.ttys.retainTransfer(image.holder, resource.endpointId);
-      prepared.ttyTransfers.push(transfer.transferId);
+      const transfer = image.root.ttys.retainTransfer(image.holder, resource.endpointId)
+      prepared.ttyTransfers.push(transfer.transferId)
       committed.push({
         kind: ResourceKind.TTY,
         ...transfer,
         ...(resource.viaCtty && transfer.role === TtyRole.SLAVE ? { viaCtty: true } : {}),
-      });
-      continue;
+      })
+      continue
     }
-    committed.push(resource);
+    committed.push(resource)
   }
-  return committed;
+  return committed
 }
 
 interface InheritedWasiRights {
-  readonly base: bigint;
-  readonly inheriting: bigint;
+  readonly base: bigint
+  readonly inheriting: bigint
 }
 
 interface StagedBindingState {
-  readonly existing?: WorkerDescriptorBinding;
-  readonly kernelFd?: number;
-  readonly inheritedRights?: InheritedWasiRights;
-  readonly needsStagedResource: boolean;
+  readonly existing?: WorkerDescriptorBinding
+  readonly kernelFd?: number
+  readonly inheritedRights?: InheritedWasiRights
+  readonly needsStagedResource: boolean
 }
 
 function applyStageActionToTable(
@@ -1026,93 +1021,93 @@ function applyStageActionToTable(
   replacedKernelFds: Set<number>,
 ): void {
   if (action.kind === StageActionKind.OPEN) {
-    replacedKernelFds.add(action.targetFd);
-    kernelVfsRights.delete(action.targetFd);
-    table.set(action.targetFd, { kernelFd: action.targetFd, needsStagedResource: true });
-    return;
+    replacedKernelFds.add(action.targetFd)
+    kernelVfsRights.delete(action.targetFd)
+    table.set(action.targetFd, { kernelFd: action.targetFd, needsStagedResource: true })
+    return
   }
   if (action.kind === StageActionKind.CLOSE) {
-    replacedKernelFds.add(action.fd);
-    kernelVfsRights.delete(action.fd);
-    table.delete(action.fd);
-    return;
+    replacedKernelFds.add(action.fd)
+    kernelVfsRights.delete(action.fd)
+    table.delete(action.fd)
+    return
   }
   if (action.kind === StageActionKind.CLOSEFROM) {
     for (const kernelFd of Array.from(kernelVfsRights.keys())) {
-      if (kernelFd >= action.lowFd) kernelVfsRights.delete(kernelFd);
+      if (kernelFd >= action.lowFd) kernelVfsRights.delete(kernelFd)
     }
     for (const [fd, state] of Array.from(table.entries())) {
       if (state.kernelFd !== undefined && state.kernelFd >= action.lowFd) {
-        replacedKernelFds.add(state.kernelFd);
+        replacedKernelFds.add(state.kernelFd)
       }
-      if (fd >= action.lowFd) table.delete(fd);
+      if (fd >= action.lowFd) table.delete(fd)
     }
-    return;
+    return
   }
-  if (action.kind !== StageActionKind.DUP2) return;
+  if (action.kind !== StageActionKind.DUP2) return
   if (action.oldFd === action.newFd) {
     if (!table.has(action.oldFd)) {
-      const inheritedRights = kernelVfsRights.get(action.oldFd);
+      const inheritedRights = kernelVfsRights.get(action.oldFd)
       table.set(action.oldFd, {
         kernelFd: action.oldFd,
         ...(inheritedRights ? { inheritedRights } : {}),
         needsStagedResource: true,
-      });
+      })
     }
-    return;
+    return
   }
-  replacedKernelFds.add(action.newFd);
-  const source = table.get(action.oldFd);
+  replacedKernelFds.add(action.newFd)
+  const source = table.get(action.oldFd)
   if (source && source.kernelFd === undefined && source.existing) {
-    kernelVfsRights.delete(action.newFd);
+    kernelVfsRights.delete(action.newFd)
     table.set(action.newFd, {
       existing: { ...source.existing, fd: action.newFd },
       needsStagedResource: false,
-    });
-    return;
+    })
+    return
   }
-  const inheritedRights = kernelVfsRights.get(action.oldFd);
-  if (inheritedRights) kernelVfsRights.set(action.newFd, inheritedRights);
-  else kernelVfsRights.delete(action.newFd);
+  const inheritedRights = kernelVfsRights.get(action.oldFd)
+  if (inheritedRights) kernelVfsRights.set(action.newFd, inheritedRights)
+  else kernelVfsRights.delete(action.newFd)
   table.set(action.newFd, {
     kernelFd: action.newFd,
     ...(inheritedRights ? { inheritedRights } : {}),
     needsStagedResource: true,
-  });
+  })
 }
 
 function seedStagedBindingTable(
   prepared: PreparedSpawn,
   originalResources: readonly CommittedResource[],
 ): {
-  readonly table: Map<number, StagedBindingState>;
-  readonly kernelVfsRights: Map<number, InheritedWasiRights>;
+  readonly table: Map<number, StagedBindingState>
+  readonly kernelVfsRights: Map<number, InheritedWasiRights>
 } {
-  const table = new Map<number, StagedBindingState>();
-  const kernelVfsRights = new Map<number, InheritedWasiRights>();
+  const table = new Map<number, StagedBindingState>()
+  const kernelVfsRights = new Map<number, InheritedWasiRights>()
   for (let index = 0; index < prepared.bindings.length; index++) {
-    const binding = prepared.bindings[index]!;
-    const resource = originalResources[binding.reference];
+    const binding = prepared.bindings[index]!
+    const resource = originalResources[binding.reference]
     if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
-      const prev = kernelVfsRights.get(resource.kernelFd);
+      const prev = kernelVfsRights.get(resource.kernelFd)
       const rights: InheritedWasiRights = prev
         ? {
             base: prev.base & binding.rightsBase,
             inheriting: prev.inheriting & binding.rightsInheriting,
           }
-        : { base: binding.rightsBase, inheriting: binding.rightsInheriting };
-      kernelVfsRights.set(resource.kernelFd, rights);
+        : { base: binding.rightsBase, inheriting: binding.rightsInheriting }
+      kernelVfsRights.set(resource.kernelFd, rights)
       table.set(binding.fd, {
         existing: binding,
         kernelFd: resource.kernelFd,
         inheritedRights: { base: binding.rightsBase, inheriting: binding.rightsInheriting },
         needsStagedResource: false,
-      });
-      continue;
+      })
+      continue
     }
-    table.set(binding.fd, { existing: binding, needsStagedResource: false });
+    table.set(binding.fd, { existing: binding, needsStagedResource: false })
   }
-  return { table, kernelVfsRights };
+  return { table, kernelVfsRights }
 }
 
 function finalizeBindingEntry(
@@ -1123,59 +1118,59 @@ function finalizeBindingEntry(
   preopenKernelFds: ReadonlySet<number>,
   resources: unknown[],
 ): WorkerDescriptorBinding | undefined {
-  if (state.kernelFd === undefined) return state.existing;
+  if (state.kernelFd === undefined) return state.existing
   // Every preopen fd was allocated from free slots after FD_CLOEXEC drop, so no prior entry can own it.
-  if (preopenKernelFds.has(state.kernelFd)) return undefined;
-  const live = vfsByFd.get(state.kernelFd);
+  if (preopenKernelFds.has(state.kernelFd)) return undefined
+  const live = vfsByFd.get(state.kernelFd)
   if (
     !live ||
     (live.resource !== NodeKinds.FILE &&
       live.resource !== NodeKinds.DIRECTORY &&
       live.resource !== NodeKinds.SOCKET)
   )
-    return undefined;
-  const mask = kernelRightsToWasiMask(live.rights, live.resource);
+    return undefined
+  const mask = kernelRightsToWasiMask(live.rights, live.resource)
   if (!state.needsStagedResource && state.existing) {
-    if (replacedKernelFds.has(state.kernelFd)) return undefined;
+    if (replacedKernelFds.has(state.kernelFd)) return undefined
     return {
       ...state.existing,
       rightsBase: state.existing.rightsBase & mask,
       rightsInheriting:
         live.resource === NodeKinds.DIRECTORY ? state.existing.rightsInheriting & mask : 0n,
-    };
+    }
   }
-  const reference = resources.length;
-  resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd });
-  const baseCap = state.inheritedRights ? state.inheritedRights.base : mask;
-  const inheritCap = state.inheritedRights ? state.inheritedRights.inheriting : mask;
+  const reference = resources.length
+  resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd })
+  const baseCap = state.inheritedRights ? state.inheritedRights.base : mask
+  const inheritCap = state.inheritedRights ? state.inheritedRights.inheriting : mask
   return {
     fd,
     reference,
     rightsBase: baseCap & mask,
     rightsInheriting: live.resource === NodeKinds.DIRECTORY ? inheritCap & mask : 0n,
-  };
+  }
 }
 
 function buildStagedBindingsAndResources(
   prepared: PreparedSpawn,
   staged: StageContextResult,
 ): { readonly bindings: WorkerDescriptorBinding[]; readonly resources: unknown[] } {
-  const originalResources = prepared.resources as CommittedResource[];
-  const resources: unknown[] = prepared.resources.slice();
-  const { table, kernelVfsRights } = seedStagedBindingTable(prepared, originalResources);
-  const replacedKernelFds = new Set<number>();
-  const actions = prepared.stageActions ?? [];
+  const originalResources = prepared.resources as CommittedResource[]
+  const resources: unknown[] = prepared.resources.slice()
+  const { table, kernelVfsRights } = seedStagedBindingTable(prepared, originalResources)
+  const replacedKernelFds = new Set<number>()
+  const actions = prepared.stageActions ?? []
   for (let index = 0; index < actions.length; index++) {
-    applyStageActionToTable(actions[index]!, table, kernelVfsRights, replacedKernelFds);
+    applyStageActionToTable(actions[index]!, table, kernelVfsRights, replacedKernelFds)
   }
-  const preopenKernelFds = new Set<number>(staged.preopenFds);
-  const vfsByFd = new Map<number, StageVfsEntry>();
+  const preopenKernelFds = new Set<number>(staged.preopenFds)
+  const vfsByFd = new Map<number, StageVfsEntry>()
   for (let index = 0; index < staged.vfsEntries.length; index++) {
-    const entry = staged.vfsEntries[index]!;
-    vfsByFd.set(entry.fd, entry);
+    const entry = staged.vfsEntries[index]!
+    vfsByFd.set(entry.fd, entry)
   }
 
-  const finalByFd = new Map<number, WorkerDescriptorBinding>();
+  const finalByFd = new Map<number, WorkerDescriptorBinding>()
   for (const [fd, state] of table.entries()) {
     const finalized = finalizeBindingEntry(
       fd,
@@ -1184,35 +1179,35 @@ function buildStagedBindingsAndResources(
       replacedKernelFds,
       preopenKernelFds,
       resources,
-    );
-    if (finalized) finalByFd.set(fd, finalized);
+    )
+    if (finalized) finalByFd.set(fd, finalized)
   }
 
-  const stagePreopens = prepared.stagePreopens ?? [];
+  const stagePreopens = prepared.stagePreopens ?? []
   for (let index = 0; index < stagePreopens.length; index++) {
-    const spec = stagePreopens[index]!;
-    const preopenKernelFd = staged.preopenFds[index]!;
-    const live = vfsByFd.get(preopenKernelFd);
+    const spec = stagePreopens[index]!
+    const preopenKernelFd = staged.preopenFds[index]!
+    const live = vfsByFd.get(preopenKernelFd)
     if (!live || (live.resource !== NodeKinds.FILE && live.resource !== NodeKinds.DIRECTORY))
-      continue;
-    let guestFd = preopenKernelFd;
-    while (finalByFd.has(guestFd)) guestFd++;
-    if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full");
-    const reference = resources.length;
-    const mask = kernelRightsToWasiMask(live.rights, live.resource);
-    resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd });
+      continue
+    let guestFd = preopenKernelFd
+    while (finalByFd.has(guestFd)) guestFd++
+    if (guestFd > MAX_WIRE_FD) throw fail(ProcessErrno.TOOBIG, "descriptor table is full")
+    const reference = resources.length
+    const mask = kernelRightsToWasiMask(live.rights, live.resource)
+    resources.push({ kind: ResourceKind.VFS_STAGED, resource: live.resource, kernelFd: live.fd })
     finalByFd.set(guestFd, {
       fd: guestFd,
       reference,
       rightsBase: mask,
       rightsInheriting: live.resource === NodeKinds.DIRECTORY ? mask : 0n,
       preopen: spec.path,
-    });
+    })
   }
 
-  const bindings = Array.from(finalByFd.values());
-  bindings.sort((a, b) => a.fd - b.fd);
-  return { bindings, resources };
+  const bindings = Array.from(finalByFd.values())
+  bindings.sort((a, b) => a.fd - b.fd)
+  return { bindings, resources }
 }
 
 function spawnSignalInit(prepared: PreparedSpawn): SpawnSignalInit | undefined {
@@ -1221,13 +1216,13 @@ function spawnSignalInit(prepared: PreparedSpawn): SpawnSignalInit | undefined {
     prepared.signalMask === undefined &&
     prepared.signalDefault === undefined
   ) {
-    return undefined;
+    return undefined
   }
   return {
     inheritIgnored: prepared.exactDescriptors === true,
     ...(prepared.signalMask === undefined ? {} : { signalMask: prepared.signalMask }),
     ...(prepared.signalDefault === undefined ? {} : { signalDefault: prepared.signalDefault }),
-  };
+  }
 }
 
 /** Compute the child's effective cwd and published launch request from staged kernel state. */
@@ -1236,13 +1231,13 @@ export function resolveStagedCwd(
   staged: StageContextResult | undefined,
   cwdStaged: boolean,
 ): { readonly effectiveCwd: string; readonly publishedRequest: SpawnRequest } {
-  const unresolvedCwd = cwdStaged && staged !== undefined && staged.stagedCwd === undefined;
+  const unresolvedCwd = cwdStaged && staged !== undefined && staged.stagedCwd === undefined
   const cwdContext =
-    cwdStaged && staged !== undefined ? ({ context: prepared.contextKey } as const) : undefined;
+    cwdStaged && staged !== undefined ? ({ context: prepared.contextKey } as const) : undefined
   const effectiveCwd =
     cwdStaged && staged?.stagedCwd !== undefined
       ? checkedProcessCwd(staged.stagedCwd)
-      : prepared.cwd;
+      : prepared.cwd
   const publishedRequest =
     effectiveCwd === prepared.request.cwd && !unresolvedCwd && cwdContext === undefined
       ? prepared.request
@@ -1251,8 +1246,8 @@ export function resolveStagedCwd(
           cwd: effectiveCwd,
           ...(unresolvedCwd ? { unresolvedCwd: true } : {}),
           ...(cwdContext ? { cwdContext } : {}),
-        };
-  return { effectiveCwd, publishedRequest };
+        }
+  return { effectiveCwd, publishedRequest }
 }
 
 /** Finalize exact-table, legacy staged, or cloned descriptor bindings and commit surviving holds. */
@@ -1261,10 +1256,10 @@ export function materializeStagedBindings(
   prepared: PreparedSpawn,
   stage: PreparedStage,
 ): { readonly bindings: WorkerDescriptorBinding[]; readonly resources: unknown[] } {
-  const { cloned, staged, exactPlan } = stage;
-  const stagePreopens = prepared.stagePreopens;
+  const { cloned, staged, exactPlan } = stage
+  const stagePreopens = prepared.stagePreopens
   if (staged && stagePreopens?.length && staged.preopenFds.length !== stagePreopens.length) {
-    throw fail(ProcessErrno.INVAL, "staged preopen count mismatch");
+    throw fail(ProcessErrno.INVAL, "staged preopen count mismatch")
   }
   if (exactPlan) {
     const finalized = finalizeExactStage(
@@ -1272,35 +1267,35 @@ export function materializeStagedBindings(
       prepared.resources,
       staged,
       image.root.machineId,
-    );
+    )
     return {
       bindings: finalized.bindings,
       resources: commitExactResources(image, prepared, finalized.resources),
-    };
+    }
   }
-  if (staged) return buildStagedBindingsAndResources(prepared, staged);
-  const resources: unknown[] = prepared.resources.slice();
+  if (staged) return buildStagedBindingsAndResources(prepared, staged)
+  const resources: unknown[] = prepared.resources.slice()
   if (cloned) {
     for (let index = 0; index < prepared.kernelResources.length; index++) {
-      const at = prepared.kernelResources[index]!;
+      const at = prepared.kernelResources[index]!
       const file = prepared.resources[at] as Extract<
         CommittedResource,
         { kind: typeof ResourceKind.VFS | typeof ResourceKind.SOCKET }
-      >;
-      resources[at] = { ...file, kernelFd: cloned[index]! };
+      >
+      resources[at] = { ...file, kernelFd: cloned[index]! }
     }
   }
-  return { bindings: prepared.bindings, resources };
+  return { bindings: prepared.bindings, resources }
 }
 
 /** Construct and initialize a committed launch transport for both `spawn` and `FORK_EXEC`. */
 export function buildOwnerLaunchTransport(
   image: OwnerImage,
   published: {
-    readonly kind: OwnerLaunchTransport["kind"];
-    readonly directory: SharedArrayBuffer;
-    readonly slot: number;
-    readonly pid: number;
+    readonly kind: OwnerLaunchTransport["kind"]
+    readonly directory: SharedArrayBuffer
+    readonly slot: number
+    readonly pid: number
   },
   prepared: PreparedSpawn,
   effectiveCwd: string,
@@ -1322,9 +1317,9 @@ export function buildOwnerLaunchTransport(
     ...(prepared.hostPrograms === undefined ? {} : { hostPrograms: prepared.hostPrograms }),
     ...(image.commandTransfer ? { commandTransfer: image.commandTransfer } : {}),
     data: { pipeRegistry: image.root.pipeRegistry, ttyTable: { buffer: image.root.ttyTable } },
-  };
-  initializeCommandExec(transport);
-  return transport;
+  }
+  initializeCommandExec(transport)
+  return transport
 }
 
 /** Turn C: recheck, claim row & arm STAMP_WITNESS, then publish. Zero owner SABs allocated. */
@@ -1333,12 +1328,12 @@ function registerSpawnProcessTty(
   parent: ReturnType<typeof directoryState>,
   prepared: PreparedSpawn,
 ): void {
-  if (prepared.processKind !== "process") return;
+  if (prepared.processKind !== "process") return
   image.root.ttys.onSpawnProcess(
     parent.processIdentity.pid,
     prepared.pid,
     Boolean(prepared.request.setsid),
-  );
+  )
   if (
     prepared.request.setsid &&
     prepared.hostTerminalCtty &&
@@ -1348,7 +1343,7 @@ function registerSpawnProcessTty(
       prepared.pid,
     )
   ) {
-    throw fail(EIO, "host terminal attachment failed");
+    throw fail(EIO, "host terminal attachment failed")
   }
 }
 
@@ -1359,16 +1354,16 @@ function commit(
   stage: PreparedStage,
   onArmed: (rollback: ArmedRowRollback) => void,
 ): { readonly transport: OwnerLaunchTransport; readonly stamp: DirectoryStampUnit } {
-  const parent = checkSource(image);
-  const existing = joinedJob(image, prepared.request.job);
+  const parent = checkSource(image)
+  const existing = joinedJob(image, prepared.request.job)
   const membership = resolveSpawnMembership(
     image.root.directory,
     parent,
     prepared.pid,
     prepared.processKind,
     prepared.request,
-  );
-  const { bindings, resources } = materializeStagedBindings(image, prepared, stage);
+  )
+  const { bindings, resources } = materializeStagedBindings(image, prepared, stage)
   if (
     prepared.hostTerminalCtty &&
     !image.root.ttys.isHostSessionAttachReady(
@@ -1376,10 +1371,10 @@ function commit(
       prepared.hostTerminalCtty.generation,
     )
   ) {
-    throw fail(EIO, "host terminal is closed");
+    throw fail(EIO, "host terminal is closed")
   }
   if (prepared.observeStart) {
-    reserveSpawnStartReceipt(image.root, image.handle.pid, prepared.pid);
+    reserveSpawnStartReceipt(image.root, image.handle.pid, prepared.pid)
   }
   try {
     const reserved = reserveDirectorySpawn(
@@ -1398,8 +1393,8 @@ function commit(
         checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),
         signalInit: spawnSignalInit(prepared),
       },
-    );
-    registerSpawnProcessTty(image, parent, prepared);
+    )
+    registerSpawnProcessTty(image, parent, prepared)
     const transport = buildOwnerLaunchTransport(
       image,
       reserved,
@@ -1407,27 +1402,26 @@ function commit(
       effectiveCwd,
       bindings,
       resources,
-    );
+    )
     const childRow = directoryState({
       directory: reserved.directory,
       slot: reserved.slot,
       pid: reserved.pid,
-    });
+    })
     if (prepared.processKind === "thread") {
-      copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState);
+      copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState)
     }
-    const logicalPid =
-      prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid;
-    addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow);
+    const logicalPid = prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid
+    addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow)
     if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
-      image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`);
+      image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`)
     }
-    return { transport, stamp: reserved.stamp };
+    return { transport, stamp: reserved.stamp }
   } catch (error) {
     if (prepared.observeStart) {
-      releaseSpawnStartReceipt(image.root, image.handle.pid, prepared.pid);
+      releaseSpawnStartReceipt(image.root, image.handle.pid, prepared.pid)
     }
-    throw error;
+    throw error
   }
 }
 
@@ -1457,5 +1451,5 @@ function snapshotRequest(
     ...(hostPrograms === undefined ? {} : { hostPrograms }),
     ...(request.pgroup === undefined ? {} : { pgroup: request.pgroup }),
     ...(request.setsid ? { setsid: true } : {}),
-  };
+  }
 }

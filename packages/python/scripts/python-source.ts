@@ -1,15 +1,8 @@
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
-import { resolve } from "node:path";
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
 
 export const pythonSource = Object.freeze({
   version: "3.15.2",
@@ -20,79 +13,79 @@ export const pythonSource = Object.freeze({
   archiveSha256: "8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de",
   archiveBytes: 27960396,
   argv0: "/cross-build/wasm32-wasip1/python.wasm",
-});
+})
 
 export interface PythonPayloadFile {
-  readonly path: string;
-  readonly url: string;
-  readonly bytes: number;
-  readonly sha256: string;
+  readonly path: string
+  readonly url: string
+  readonly bytes: number
+  readonly sha256: string
 }
 
 export interface PythonPayloadManifest {
-  readonly format: 1;
-  readonly cpython: typeof pythonSource.revision;
-  readonly argv0: typeof pythonSource.argv0;
-  readonly files: readonly PythonPayloadFile[];
+  readonly format: 1
+  readonly cpython: typeof pythonSource.revision
+  readonly argv0: typeof pythonSource.argv0
+  readonly files: readonly PythonPayloadFile[]
 }
 
 export function sha256(bytes: Uint8Array | string) {
-  return createHash("sha256").update(bytes).digest("hex");
+  return createHash("sha256").update(bytes).digest("hex")
 }
 
 export function regularFiles(directory: string, prefix = ""): string[] {
   return readdirSync(resolve(directory, prefix), { withFileTypes: true })
     .flatMap((entry) => {
-      const name = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) return regularFiles(directory, name);
-      assert.ok(entry.isFile(), `Not a regular file: ${name}`);
-      return [name];
+      const name = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) return regularFiles(directory, name)
+      assert.ok(entry.isFile(), `Not a regular file: ${name}`)
+      return [name]
     })
-    .sort();
+    .sort()
 }
 
 export function verifyPythonSource(root: string, source: string) {
   const receipt: unknown = JSON.parse(
     readFileSync(resolve(root, "third-party/cpython/provenance.json"), "utf8"),
-  );
-  assert.ok(receipt && typeof receipt === "object" && "sourceCorrespondence" in receipt);
+  )
+  assert.ok(receipt && typeof receipt === "object" && "sourceCorrespondence" in receipt)
   assert.deepEqual(
     receipt && typeof receipt === "object" && "appliedPatches" in receipt
       ? receipt.appliedPatches
       : undefined,
     [],
     "Unmodified upstream CPython must not record private source patches",
-  );
-  assert.ok(receipt.sourceCorrespondence && typeof receipt.sourceCorrespondence === "object");
+  )
+  assert.ok(receipt.sourceCorrespondence && typeof receipt.sourceCorrespondence === "object")
   for (const [path, hash] of Object.entries(receipt.sourceCorrespondence)) {
-    assert.equal(sha256(readFileSync(resolve(source, path))), hash, path);
+    assert.equal(sha256(readFileSync(resolve(source, path))), hash, path)
   }
   assert.match(
     readFileSync(resolve(source, "Include/patchlevel.h"), "utf8"),
     /#define PY_VERSION\s+"3\.15\.2"/,
-  );
+  )
 }
 
 export async function preparePythonSource(root: string, work: string) {
-  const archive = resolve(work, "source.tar.xz");
-  mkdirSync(work, { recursive: true });
+  const archive = resolve(work, "source.tar.xz")
+  mkdirSync(work, { recursive: true })
   if (!existsSync(archive)) {
-    const response = await fetch(pythonSource.archiveUrl);
-    assert.ok(response.ok, `CPython download failed: ${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    assert.equal(bytes.byteLength, pythonSource.archiveBytes);
-    assert.equal(sha256(bytes), pythonSource.archiveSha256);
-    writeFileSync(archive, bytes, { flag: "wx" });
+    const response = await fetch(pythonSource.archiveUrl)
+    assert.ok(response.ok, `CPython download failed: ${response.status}`)
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    assert.equal(bytes.byteLength, pythonSource.archiveBytes)
+    assert.equal(sha256(bytes), pythonSource.archiveSha256)
+    writeFileSync(archive, bytes, { flag: "wx" })
   }
-  assert.equal(sha256(readFileSync(archive)), pythonSource.archiveSha256);
-  const source = resolve(work, "source");
-  assert.ok(!existsSync(source), `Use a fresh Python work directory: ${source}`);
-  mkdirSync(source);
-  execFileSync("tar", ["-xJf", archive, "--strip-components=1", "-C", source]);
-  verifyPythonSource(root, source);
-  const initialLib = resolve(work, "initial-Lib");
-  cpSync(resolve(source, "Lib"), initialLib, { recursive: true, errorOnExist: true, force: false });
-  return { source, initialLib };
+  assert.equal(sha256(readFileSync(archive)), pythonSource.archiveSha256)
+  const source = resolve(work, "source")
+  assert.ok(!existsSync(source), `Use a fresh Python work directory: ${source}`)
+  mkdirSync(source)
+  execFileSync("tar", ["-xJf", archive, "--strip-components=1", "-C", source])
+  verifyPythonSource(root, source)
+  const initialLib = resolve(work, "initial-Lib")
+  cpSync(resolve(source, "Lib"), initialLib, { recursive: true, errorOnExist: true, force: false })
+  return { source, initialLib }
 }
 
 export function pythonNotices(source: string, output: string) {
@@ -133,5 +126,5 @@ output.mkdir(parents=True,exist_ok=True)
       output,
     ],
     { stdio: "inherit" },
-  );
+  )
 }

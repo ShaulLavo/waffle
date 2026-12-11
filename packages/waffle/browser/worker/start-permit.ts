@@ -1,14 +1,14 @@
-import { awaitStartPermit } from "../../core/control/park-lane.js";
-import type { ControlCells } from "../../proc/control.js";
-import { epochAdmits } from "../../proc/directory/arbiter.js";
+import { awaitStartPermit } from "../../core/control/park-lane.js"
+import type { ControlCells } from "../../proc/control.js"
+import { epochAdmits } from "../../proc/directory/arbiter.js"
 
 /** An image's epoch: its process row's arbiter and image admission, and its own generation. */
 export interface ImageEpoch {
   readonly row: {
-    readonly signals: { readonly arbiter: ControlCells };
-    readonly imageAdmission: ControlCells;
-  };
-  readonly generation: number;
+    readonly signals: { readonly arbiter: ControlCells }
+    readonly imageAdmission: ControlCells
+  }
+  readonly generation: number
 }
 
 /**
@@ -22,6 +22,6 @@ export function awaitImageStart(
   stopped: () => boolean,
 ): boolean {
   const admits = () =>
-    !epoch || epochAdmits(epoch.row.signals.arbiter, epoch.row.imageAdmission, epoch.generation);
-  return awaitStartPermit(lane, stopped, admits);
+    !epoch || epochAdmits(epoch.row.signals.arbiter, epoch.row.imageAdmission, epoch.generation)
+  return awaitStartPermit(lane, stopped, admits)
 }

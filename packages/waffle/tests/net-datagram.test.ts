@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "bun:test"
 import {
   EADDRINUSE,
   EADDRNOTAVAIL,
@@ -12,8 +12,8 @@ import {
   ENOTCONN,
   ENOTSUP,
   EPROTONOSUPPORT,
-} from "../core/control/errno.js";
-import { DATAGRAM_BUFFER } from "../browser/net/datagram.js";
+} from "../core/control/errno.js"
+import { DATAGRAM_BUFFER } from "../browser/net/datagram.js"
 import {
   KernelSocketTable,
   NetDomain,
@@ -21,234 +21,232 @@ import {
   NetType,
   type KernelSocketAddr,
   type KernelSocketEndpoint,
-} from "../browser/net/endpoints.js";
-import { NetworkOwnerFailure } from "../browser/net/buffer-module.js";
-import { NetNamespace } from "../browser/net/namespace.js";
-import { sendTo, udp, v4, v6, withTable } from "./datagram-table.js";
-import { receiveDatagram } from "../browser/net/socket-router-datagram.js";
-import { SocketState } from "../browser/net/net-constants.js";
+} from "../browser/net/endpoints.js"
+import { NetworkOwnerFailure } from "../browser/net/buffer-module.js"
+import { NetNamespace } from "../browser/net/namespace.js"
+import { sendTo, udp, v4, v6, withTable } from "./datagram-table.js"
+import { receiveDatagram } from "../browser/net/socket-router-datagram.js"
+import { SocketState } from "../browser/net/net-constants.js"
 import {
   NET_SOL_SOCKET,
   NET_SO_BROADCAST,
   NET_SO_ERROR,
   NET_SO_RCVBUF,
   NET_SO_TYPE,
-} from "../browser/net/socket-lane-layout.js";
+} from "../browser/net/socket-lane-layout.js"
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
+const enc = new TextEncoder()
+const dec = new TextDecoder()
 
 function port(ep: KernelSocketEndpoint): number {
-  const local = ep.localAddr;
-  if (!local || local.domain === 3) throw new Error("unbound");
-  return local.port;
+  const local = ep.localAddr
+  if (!local || local.domain === 3) throw new Error("unbound")
+  return local.port
 }
 
 function bound(table: KernelSocketTable, addr: KernelSocketAddr): KernelSocketEndpoint {
-  const ep = udp(table, addr.domain === 1 ? NetDomain.INET4 : NetDomain.INET6);
-  expect(ep.datagram!.bind(addr)).toBe(0);
-  return ep;
+  const ep = udp(table, addr.domain === 1 ? NetDomain.INET4 : NetDomain.INET6)
+  expect(ep.datagram!.bind(addr)).toBe(0)
+  return ep
 }
 
 function receive(ep: KernelSocketEndpoint, cap = 65_536, peek = false) {
-  const got = ep.datagram!.receive(cap, peek);
-  if (!got) return undefined;
-  return { text: dec.decode(got.bytes), length: got.length, source: got.source };
+  const got = ep.datagram!.receive(cap, peek)
+  if (!got) return undefined
+  return { text: dec.decode(got.bytes), length: got.length, source: got.source }
 }
 
 function optionInt(ep: KernelSocketEndpoint, optname: number): number {
-  const bytes = ep.getOption(NET_SOL_SOCKET, optname)!;
-  return new DataView(bytes.buffer, bytes.byteOffset, 4).getInt32(0, true);
+  const bytes = ep.getOption(NET_SOL_SOCKET, optname)!
+  return new DataView(bytes.buffer, bytes.byteOffset, 4).getInt32(0, true)
 }
 
 function int32(value: number): Uint8Array {
-  const out = new Uint8Array(4);
-  new DataView(out.buffer).setInt32(0, value, true);
-  return out;
+  const out = new Uint8Array(4)
+  new DataView(out.buffer).setInt32(0, value, true)
+  return out
 }
 
 test("datagram sockets: creation rules, options and listener-only ops", async () => {
   await withTable((table) => {
-    const unix = table.createSocket(NetDomain.UNIX, NetType.DGRAM, NetProtocol.DEFAULT);
-    expect(unix).toEqual({ error: ENOTSUP });
-    const tcpProto = table.createSocket(NetDomain.INET4, NetType.DGRAM, NetProtocol.TCP);
-    expect(tcpProto).toEqual({ error: EPROTONOSUPPORT });
-    const udpStream = table.createSocket(NetDomain.INET4, NetType.STREAM, NetProtocol.UDP);
-    expect(udpStream).toEqual({ error: EPROTONOSUPPORT });
-    const ep = udp(table);
-    expect(ep.protocol).toBe(NetProtocol.UDP);
-    expect(optionInt(ep, NET_SO_TYPE)).toBe(NetType.DGRAM);
-    expect(optionInt(ep, NET_SO_RCVBUF)).toBe(DATAGRAM_BUFFER);
-    expect(optionInt(ep, NET_SO_BROADCAST)).toBe(0);
-    expect(ep.setOption(NET_SOL_SOCKET, NET_SO_BROADCAST, int32(1))).toBe(ENOTSUP);
-    expect(ep.setOption(NET_SOL_SOCKET, NET_SO_BROADCAST, int32(0))).toBe(0);
-    expect(table.listen(ep, 4)).toBe(ENOTSUP);
-    expect(ep.shutdown(1)).toBe(ENOTCONN);
+    const unix = table.createSocket(NetDomain.UNIX, NetType.DGRAM, NetProtocol.DEFAULT)
+    expect(unix).toEqual({ error: ENOTSUP })
+    const tcpProto = table.createSocket(NetDomain.INET4, NetType.DGRAM, NetProtocol.TCP)
+    expect(tcpProto).toEqual({ error: EPROTONOSUPPORT })
+    const udpStream = table.createSocket(NetDomain.INET4, NetType.STREAM, NetProtocol.UDP)
+    expect(udpStream).toEqual({ error: EPROTONOSUPPORT })
+    const ep = udp(table)
+    expect(ep.protocol).toBe(NetProtocol.UDP)
+    expect(optionInt(ep, NET_SO_TYPE)).toBe(NetType.DGRAM)
+    expect(optionInt(ep, NET_SO_RCVBUF)).toBe(DATAGRAM_BUFFER)
+    expect(optionInt(ep, NET_SO_BROADCAST)).toBe(0)
+    expect(ep.setOption(NET_SOL_SOCKET, NET_SO_BROADCAST, int32(1))).toBe(ENOTSUP)
+    expect(ep.setOption(NET_SOL_SOCKET, NET_SO_BROADCAST, int32(0))).toBe(0)
+    expect(table.listen(ep, 4)).toBe(ENOTSUP)
+    expect(ep.shutdown(1)).toBe(ENOTCONN)
     expect(ep.readiness()).toEqual({
       readable: false,
       writable: true,
       hangup: false,
       error: false,
-    });
-  });
-});
+    })
+  })
+})
 
 test("datagram echo keeps record boundaries, zero-length records, peek and truncation", async () => {
   await withTable((table) => {
-    const server = bound(table, v4("127.0.0.1", 0));
-    const client = udp(table);
-    const serverPort = port(server);
-    let wakes = 0;
-    server.onStateChange(() => wakes++);
+    const server = bound(table, v4("127.0.0.1", 0))
+    const client = udp(table)
+    const serverPort = port(server)
+    let wakes = 0
+    server.onStateChange(() => wakes++)
     // An unbound send binds the wildcard to an ephemeral port first.
-    expect(sendTo(client, enc.encode("hello"), v4("127.0.0.1", serverPort), undefined)).toBe(0);
-    expect(client.localAddr).toEqual(v4("0.0.0.0", port(client)));
-    expect(sendTo(client, new Uint8Array(0), v4("127.0.0.1", serverPort), undefined)).toBe(0);
-    expect(sendTo(client, enc.encode("world!"), v4("127.0.0.1", serverPort), undefined)).toBe(0);
-    expect(wakes).toBe(1);
-    expect(server.readiness().readable).toBe(true);
+    expect(sendTo(client, enc.encode("hello"), v4("127.0.0.1", serverPort), undefined)).toBe(0)
+    expect(client.localAddr).toEqual(v4("0.0.0.0", port(client)))
+    expect(sendTo(client, new Uint8Array(0), v4("127.0.0.1", serverPort), undefined)).toBe(0)
+    expect(sendTo(client, enc.encode("world!"), v4("127.0.0.1", serverPort), undefined)).toBe(0)
+    expect(wakes).toBe(1)
+    expect(server.readiness().readable).toBe(true)
     expect(receive(server, 3, true)).toEqual({
       text: "hel",
       length: 5,
       source: v4("127.0.0.1", port(client)),
-    });
-    expect(receive(server)?.text).toBe("hello");
-    expect(receive(server)).toEqual({ text: "", length: 0, source: v4("127.0.0.1", port(client)) });
-    expect(receive(server, 2)).toMatchObject({ text: "wo", length: 6 });
-    expect(receive(server)).toBeUndefined();
-    expect(server.readiness().readable).toBe(false);
+    })
+    expect(receive(server)?.text).toBe("hello")
+    expect(receive(server)).toEqual({ text: "", length: 0, source: v4("127.0.0.1", port(client)) })
+    expect(receive(server, 2)).toMatchObject({ text: "wo", length: 6 })
+    expect(receive(server)).toBeUndefined()
+    expect(server.readiness().readable).toBe(false)
     // The reply goes back to the source the server saw.
-    expect(sendTo(server, enc.encode("pong"), v4("127.0.0.1", port(client)), undefined)).toBe(0);
+    expect(sendTo(server, enc.encode("pong"), v4("127.0.0.1", port(client)), undefined)).toBe(0)
     expect(receive(client)).toEqual({
       text: "pong",
       length: 4,
       source: v4("127.0.0.1", serverPort),
-    });
-  });
-});
+    })
+  })
+})
 
 test("datagram ports are strict across aliases, wildcards, families and IPV6_V6ONLY", async () => {
   await withTable((table) => {
-    const first = bound(table, v4("127.0.0.1", 0));
-    const p = port(first);
+    const first = bound(table, v4("127.0.0.1", 0))
+    const p = port(first)
     for (const addr of [v4("0.0.0.0", p), v4("127.0.0.2", p), v6("::1", p), v6("::", p)]) {
-      const ep = udp(table, addr.domain === 1 ? NetDomain.INET4 : NetDomain.INET6);
-      expect(ep.datagram!.bind(addr)).toBe(EADDRINUSE);
+      const ep = udp(table, addr.domain === 1 ? NetDomain.INET4 : NetDomain.INET6)
+      expect(ep.datagram!.bind(addr)).toBe(EADDRINUSE)
     }
-    const only = udp(table, NetDomain.INET6);
-    expect(only.setV6Only(true)).toBe(0);
-    expect(only.datagram!.bind(v6("::", p))).toBe(EADDRINUSE);
-    expect(udp(table).datagram!.bind(v4("10.0.0.1", 0))).toBe(EADDRNOTAVAIL);
+    const only = udp(table, NetDomain.INET6)
+    expect(only.setV6Only(true)).toBe(0)
+    expect(only.datagram!.bind(v6("::", p))).toBe(EADDRINUSE)
+    expect(udp(table).datagram!.bind(v4("10.0.0.1", 0))).toBe(EADDRNOTAVAIL)
     expect(udp(table, NetDomain.INET6).datagram!.bind(v6("::ffff:127.0.0.1", 0))).toBe(
       EADDRNOTAVAIL,
-    );
+    )
     // A UDP port does not hold the TCP port of the same number.
-    const tcp = table.createSocket(NetDomain.INET4, NetType.STREAM, NetProtocol.DEFAULT);
-    if ("error" in tcp) throw new Error("tcp socket");
-    expect(table.bindTcp(tcp, v4("127.0.0.1", p))).toBe(0);
+    const tcp = table.createSocket(NetDomain.INET4, NetType.STREAM, NetProtocol.DEFAULT)
+    if ("error" in tcp) throw new Error("tcp socket")
+    expect(table.bindTcp(tcp, v4("127.0.0.1", p))).toBe(0)
     // Closing frees the port at once.
-    table.onLastRef(first.id);
-    expect(bound(table, v4("127.0.0.1", p)).localAddr).toEqual(v4("127.0.0.1", p));
-  });
-});
+    table.onLastRef(first.id)
+    expect(bound(table, v4("127.0.0.1", p)).localAddr).toEqual(v4("127.0.0.1", p))
+  })
+})
 
 test("dual-stack sources, IPV6_V6ONLY delivery and v4-mapped destinations", async () => {
   await withTable((table) => {
-    const dual = bound(table, v6("::", 0));
-    const v4client = udp(table);
-    expect(sendTo(v4client, enc.encode("a"), v4("127.0.0.1", port(dual)), undefined)).toBe(0);
-    expect(receive(dual)?.source).toEqual(v6("::ffff:127.0.0.1", port(v4client)));
+    const dual = bound(table, v6("::", 0))
+    const v4client = udp(table)
+    expect(sendTo(v4client, enc.encode("a"), v4("127.0.0.1", port(dual)), undefined)).toBe(0)
+    expect(receive(dual)?.source).toEqual(v6("::ffff:127.0.0.1", port(v4client)))
     // A dual-stack socket replies to the v4-mapped source it saw.
-    expect(sendTo(dual, enc.encode("b"), v6("::ffff:127.0.0.1", port(v4client)), undefined)).toBe(
-      0,
-    );
-    expect(receive(v4client)?.source).toEqual(v4("127.0.0.1", port(dual)));
+    expect(sendTo(dual, enc.encode("b"), v6("::ffff:127.0.0.1", port(v4client)), undefined)).toBe(0)
+    expect(receive(v4client)?.source).toEqual(v4("127.0.0.1", port(dual)))
 
-    const only = udp(table, NetDomain.INET6);
-    expect(only.setV6Only(true)).toBe(0);
-    expect(only.datagram!.bind(v6("::", 0))).toBe(0);
-    expect(sendTo(v4client, enc.encode("c"), v4("127.0.0.1", port(only)), undefined)).toBe(0);
-    expect(receive(only)).toBeUndefined();
+    const only = udp(table, NetDomain.INET6)
+    expect(only.setV6Only(true)).toBe(0)
+    expect(only.datagram!.bind(v6("::", 0))).toBe(0)
+    expect(sendTo(v4client, enc.encode("c"), v4("127.0.0.1", port(only)), undefined)).toBe(0)
+    expect(receive(only)).toBeUndefined()
     expect(sendTo(only, enc.encode("d"), v6("::ffff:127.0.0.1", port(v4client)), undefined)).toBe(
       ENETUNREACH,
-    );
-    const v6client = bound(table, v6("::1", 0));
-    expect(sendTo(v6client, enc.encode("e"), v6("::1", port(only)), undefined)).toBe(0);
-    expect(receive(only)?.source).toEqual(v6("::1", port(v6client)));
+    )
+    const v6client = bound(table, v6("::1", 0))
+    expect(sendTo(v6client, enc.encode("e"), v6("::1", port(only)), undefined)).toBe(0)
+    expect(receive(only)?.source).toEqual(v6("::1", port(v6client)))
     expect(sendTo(v6client, enc.encode("f"), v6("::ffff:127.0.0.1", port(dual)), undefined)).toBe(
       EADDRNOTAVAIL,
-    );
+    )
     // A v4-only receiver never sees IPv6 traffic.
-    const v4server = bound(table, v4("0.0.0.0", 0));
-    expect(sendTo(v6client, enc.encode("g"), v6("::1", port(v4server)), undefined)).toBe(0);
-    expect(receive(v4server)).toBeUndefined();
-  });
-});
+    const v4server = bound(table, v4("0.0.0.0", 0))
+    expect(sendTo(v6client, enc.encode("g"), v6("::1", port(v4server)), undefined)).toBe(0)
+    expect(receive(v4server)).toBeUndefined()
+  })
+})
 
 test("connect filters by exact peer, reports refusals and AF_UNSPEC dissolves it", async () => {
   await withTable((table) => {
-    const server = bound(table, v4("127.0.0.1", 0));
-    const other = bound(table, v4("127.0.0.1", 0));
-    const client = udp(table);
-    expect(sendTo(client, enc.encode("x"), undefined, undefined)).toBe(EDESTADDRREQ);
-    expect(client.datagram!.connect(v4("127.0.0.1", port(server)), undefined)).toBe(0);
-    expect(client.state).toBe(SocketState.Connected);
-    expect(client.localAddr).toEqual(v4("127.0.0.1", port(client)));
-    expect(client.peerAddr).toEqual(v4("127.0.0.1", port(server)));
+    const server = bound(table, v4("127.0.0.1", 0))
+    const other = bound(table, v4("127.0.0.1", 0))
+    const client = udp(table)
+    expect(sendTo(client, enc.encode("x"), undefined, undefined)).toBe(EDESTADDRREQ)
+    expect(client.datagram!.connect(v4("127.0.0.1", port(server)), undefined)).toBe(0)
+    expect(client.state).toBe(SocketState.Connected)
+    expect(client.localAddr).toEqual(v4("127.0.0.1", port(client)))
+    expect(client.peerAddr).toEqual(v4("127.0.0.1", port(server)))
     expect(
       sendTo(server, enc.encode("from server"), v4("127.0.0.1", port(client)), undefined),
-    ).toBe(0);
+    ).toBe(0)
     expect(sendTo(other, enc.encode("from other"), v4("127.0.0.1", port(client)), undefined)).toBe(
       0,
-    );
-    expect(receive(client)?.text).toBe("from server");
-    expect(receive(client)).toBeUndefined();
-    expect(sendTo(client, enc.encode("to server"), undefined, undefined)).toBe(0);
-    expect(receive(server)?.text).toBe("to server");
+    )
+    expect(receive(client)?.text).toBe("from server")
+    expect(receive(client)).toBeUndefined()
+    expect(sendTo(client, enc.encode("to server"), undefined, undefined)).toBe(0)
+    expect(receive(server)?.text).toBe("to server")
 
-    table.onLastRef(server.id);
-    expect(sendTo(client, enc.encode("lost"), undefined, undefined)).toBe(0);
-    expect(client.readiness()).toMatchObject({ readable: true, error: true });
-    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
-    expect(client.readiness().error).toBe(false);
+    table.onLastRef(server.id)
+    expect(sendTo(client, enc.encode("lost"), undefined, undefined)).toBe(0)
+    expect(client.readiness()).toMatchObject({ readable: true, error: true })
+    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED)
+    expect(client.readiness().error).toBe(false)
 
-    expect(client.datagram!.disconnect()).toBe(0);
-    expect(client.state).toBe(SocketState.Bound);
-    expect(client.peerAddr).toBeUndefined();
-    expect(client.localAddr).toEqual(v4("0.0.0.0", port(client)));
-    expect(sendTo(other, enc.encode("now open"), v4("127.0.0.1", port(client)), undefined)).toBe(0);
-    expect(receive(client)?.text).toBe("now open");
-    expect(client.datagram!.connect(v6("::1", 1), undefined)).toBe(EAFNOSUPPORT);
-    expect(client.datagram!.connect(v4("192.0.2.1", 9), undefined)).toBe(ENETUNREACH);
-  });
-});
+    expect(client.datagram!.disconnect()).toBe(0)
+    expect(client.state).toBe(SocketState.Bound)
+    expect(client.peerAddr).toBeUndefined()
+    expect(client.localAddr).toEqual(v4("0.0.0.0", port(client)))
+    expect(sendTo(other, enc.encode("now open"), v4("127.0.0.1", port(client)), undefined)).toBe(0)
+    expect(receive(client)?.text).toBe("now open")
+    expect(client.datagram!.connect(v6("::1", 1), undefined)).toBe(EAFNOSUPPORT)
+    expect(client.datagram!.connect(v4("192.0.2.1", 9), undefined)).toBe(ENETUNREACH)
+  })
+})
 
 test("an explicit sendto reports refusal only for the connected peer", async () => {
   await withTable((table) => {
-    const server = bound(table, v4("127.0.0.1", 0));
-    const closed = bound(table, v4("127.0.0.1", 0));
-    const client = udp(table);
-    expect(client.datagram!.connect(v4("127.0.0.1", port(server)), undefined)).toBe(0);
-    const closedPort = port(closed);
-    table.onLastRef(closed.id);
-    expect(sendTo(client, enc.encode("elsewhere"), v4("127.0.0.1", closedPort), undefined)).toBe(0);
-    expect(client.readiness().error).toBe(false);
-    expect(optionInt(client, NET_SO_ERROR)).toBe(0);
+    const server = bound(table, v4("127.0.0.1", 0))
+    const closed = bound(table, v4("127.0.0.1", 0))
+    const client = udp(table)
+    expect(client.datagram!.connect(v4("127.0.0.1", port(server)), undefined)).toBe(0)
+    const closedPort = port(closed)
+    table.onLastRef(closed.id)
+    expect(sendTo(client, enc.encode("elsewhere"), v4("127.0.0.1", closedPort), undefined)).toBe(0)
+    expect(client.readiness().error).toBe(false)
+    expect(optionInt(client, NET_SO_ERROR)).toBe(0)
 
-    const serverPort = port(server);
-    table.onLastRef(server.id);
+    const serverPort = port(server)
+    table.onLastRef(server.id)
     // A different address spelling of the same peer is the same destination.
-    expect(sendTo(client, enc.encode("peer"), v4("127.0.0.1", serverPort), undefined)).toBe(0);
-    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
-    expect(sendTo(client, enc.encode("peer"), v4("127.0.0.9", serverPort), undefined)).toBe(0);
-    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
-  });
-});
+    expect(sendTo(client, enc.encode("peer"), v4("127.0.0.1", serverPort), undefined)).toBe(0)
+    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED)
+    expect(sendTo(client, enc.encode("peer"), v4("127.0.0.9", serverPort), undefined)).toBe(0)
+    expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED)
+  })
+})
 
 /** Fail the namespace's module the way a trapped module call does. */
 function retire(table: KernelSocketTable): void {
-  const ns = table.namespace as unknown as { retire(failure: NetworkOwnerFailure): void };
-  ns.retire(new NetworkOwnerFailure(Error("injected module failure")));
+  const ns = table.namespace as unknown as { retire(failure: NetworkOwnerFailure): void }
+  ns.retire(new NetworkOwnerFailure(Error("injected module failure")))
 }
 
 const parked = {
@@ -256,83 +254,83 @@ const parked = {
   timedOut: () => false,
   interrupted: () => undefined,
   wait: () => Promise.reject(Error("a receive on a retired namespace parked")),
-};
+}
 
 test("namespace retirement makes bound and unbound receivers terminal", async () => {
-  const ns = await NetNamespace.create();
-  const table = new KernelSocketTable(ns);
+  const ns = await NetNamespace.create()
+  const table = new KernelSocketTable(ns)
   try {
-    const bound4 = bound(table, v4("127.0.0.1", 0));
-    const unbound = udp(table);
-    let wakes = 0;
-    unbound.onStateChange(() => wakes++);
-    retire(table);
-    expect(wakes).toBeGreaterThan(0);
-    expect(optionInt(bound4, NET_SO_ERROR)).toBe(ENETDOWN);
-    expect(optionInt(unbound, NET_SO_ERROR)).toBe(ENETDOWN);
+    const bound4 = bound(table, v4("127.0.0.1", 0))
+    const unbound = udp(table)
+    let wakes = 0
+    unbound.onStateChange(() => wakes++)
+    retire(table)
+    expect(wakes).toBeGreaterThan(0)
+    expect(optionInt(bound4, NET_SO_ERROR)).toBe(ENETDOWN)
+    expect(optionInt(unbound, NET_SO_ERROR)).toBe(ENETDOWN)
     for (const ep of [bound4, unbound]) {
       // SO_ERROR is consumed; the socket stays readable and receives fail instead of parking.
-      expect(ep.readiness().readable).toBe(true);
-      const reply = await receiveDatagram(ep, ep.datagram!, 16, 0, parked);
-      expect(reply.errno).toBe(ENETDOWN);
+      expect(ep.readiness().readable).toBe(true)
+      const reply = await receiveDatagram(ep, ep.datagram!, 16, 0, parked)
+      expect(reply.errno).toBe(ENETDOWN)
     }
-    const late = udp(table);
-    expect(late.readiness().readable).toBe(true);
-    expect((await receiveDatagram(late, late.datagram!, 16, 0, parked)).errno).toBe(ENETDOWN);
+    const late = udp(table)
+    expect(late.readiness().readable).toBe(true)
+    expect((await receiveDatagram(late, late.datagram!, 16, 0, parked)).errno).toBe(ENETDOWN)
   } finally {
-    table.dispose();
-    ns.dispose();
+    table.dispose()
+    ns.dispose()
   }
-});
+})
 
 test("payload limits, receive budget and whole-record drops", async () => {
   await withTable((table) => {
-    const server = bound(table, v4("127.0.0.1", 0));
-    const server6 = bound(table, v6("::1", 0));
-    const client = udp(table);
-    const client6 = udp(table, NetDomain.INET6);
-    const to = v4("127.0.0.1", port(server));
-    expect(sendTo(client, new Uint8Array(65_508), to, undefined)).toBe(EMSGSIZE);
-    expect(sendTo(client, new Uint8Array(65_507), to, undefined)).toBe(0);
+    const server = bound(table, v4("127.0.0.1", 0))
+    const server6 = bound(table, v6("::1", 0))
+    const client = udp(table)
+    const client6 = udp(table, NetDomain.INET6)
+    const to = v4("127.0.0.1", port(server))
+    expect(sendTo(client, new Uint8Array(65_508), to, undefined)).toBe(EMSGSIZE)
+    expect(sendTo(client, new Uint8Array(65_507), to, undefined)).toBe(0)
     expect(sendTo(client6, new Uint8Array(65_528), v6("::1", port(server6)), undefined)).toBe(
       EMSGSIZE,
-    );
-    expect(sendTo(client6, new Uint8Array(65_527), v6("::1", port(server6)), undefined)).toBe(0);
-    expect(receive(server)?.length).toBe(65_507);
-    expect(receive(server6)?.length).toBe(65_527);
+    )
+    expect(sendTo(client6, new Uint8Array(65_527), v6("::1", port(server6)), undefined)).toBe(0)
+    expect(receive(server)?.length).toBe(65_507)
+    expect(receive(server6)?.length).toBe(65_527)
 
     // 4,096 bytes of receive buffer: 2,000-byte records charge 2,024 each, so two fit.
-    expect(server.setOption(NET_SOL_SOCKET, NET_SO_RCVBUF, int32(4096))).toBe(0);
+    expect(server.setOption(NET_SOL_SOCKET, NET_SO_RCVBUF, int32(4096))).toBe(0)
     for (let i = 0; i < 3; i++) {
-      expect(sendTo(client, new Uint8Array(2000).fill(i + 1), to, undefined)).toBe(0);
+      expect(sendTo(client, new Uint8Array(2000).fill(i + 1), to, undefined)).toBe(0)
     }
-    expect(receive(server)?.length).toBe(2000);
-    expect(receive(server)?.length).toBe(2000);
-    expect(receive(server)).toBeUndefined();
+    expect(receive(server)?.length).toBe(2000)
+    expect(receive(server)?.length).toBe(2000)
+    expect(receive(server)).toBeUndefined()
     // Record count: 256 records whatever their size; the 257th is dropped whole.
-    expect(server.setOption(NET_SOL_SOCKET, NET_SO_RCVBUF, int32(1 << 20))).toBe(0);
+    expect(server.setOption(NET_SOL_SOCKET, NET_SO_RCVBUF, int32(1 << 20))).toBe(0)
     for (let i = 0; i < 257; i++) {
-      expect(sendTo(client, enc.encode(String(i)), to, undefined)).toBe(0);
+      expect(sendTo(client, enc.encode(String(i)), to, undefined)).toBe(0)
     }
-    let count = 0;
-    while (receive(server)) count++;
-    expect(count).toBe(256);
-  });
-});
+    let count = 0
+    while (receive(server)) count++
+    expect(count).toBe(256)
+  })
+})
 
 test("datagram sockets share the namespace's endpoint records with TCP", async () => {
   await withTable((table) => {
-    const sockets: KernelSocketEndpoint[] = [];
-    let errno = 0;
+    const sockets: KernelSocketEndpoint[] = []
+    let errno = 0
     while (errno === 0 && sockets.length < 600) {
-      const ep = udp(table);
-      errno = ep.datagram!.bind(v4("127.0.0.1", 0));
-      sockets.push(ep);
+      const ep = udp(table)
+      errno = ep.datagram!.bind(v4("127.0.0.1", 0))
+      sockets.push(ep)
     }
-    expect(errno).toBe(ENOBUFS);
+    expect(errno).toBe(ENOBUFS)
     // 512 records; the namespace's reserved DNS port holds one.
-    expect(sockets.length).toBe(512);
-    table.onLastRef(sockets[0]!.id);
-    expect(udp(table).datagram!.bind(v4("127.0.0.1", 0))).toBe(0);
-  });
-});
+    expect(sockets.length).toBe(512)
+    table.onLastRef(sockets[0]!.id)
+    expect(udp(table).datagram!.bind(v4("127.0.0.1", 0))).toBe(0)
+  })
+})

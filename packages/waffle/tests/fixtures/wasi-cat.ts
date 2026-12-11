@@ -2,40 +2,40 @@
 // with path_open, following a final symbolic link as libc's open does, then copies it to fd 1 with
 // fd_read/fd_write. Later arguments are ignored, so a `#!` line's argument can name FILE ahead of
 // the script path. Exit 2 on usage, 1 on I/O errors.
-import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.ts";
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.ts"
 
 function uleb(value: number): number[] {
-  const bytes: number[] = [];
+  const bytes: number[] = []
   do {
-    const byte = value & 0x7f;
-    value >>>= 7;
-    bytes.push(value ? byte | 0x80 : byte);
-  } while (value);
-  return bytes;
+    const byte = value & 0x7f
+    value >>>= 7
+    bytes.push(value ? byte | 0x80 : byte)
+  } while (value)
+  return bytes
 }
 function sleb(value: number): number[] {
-  const bytes: number[] = [];
+  const bytes: number[] = []
   for (;;) {
-    const byte = value & 0x7f;
-    value >>= 7;
-    const done = (value === 0 && !(byte & 0x40)) || (value === -1 && byte & 0x40);
-    bytes.push(done ? byte : byte | 0x80);
-    if (done) return bytes;
+    const byte = value & 0x7f
+    value >>= 7
+    const done = (value === 0 && !(byte & 0x40)) || (value === -1 && byte & 0x40)
+    bytes.push(done ? byte : byte | 0x80)
+    if (done) return bytes
   }
 }
 function name(text: string): number[] {
-  const bytes = Array.from(new TextEncoder().encode(text));
-  return uleb(bytes.length).concat(bytes);
+  const bytes = Array.from(new TextEncoder().encode(text))
+  return uleb(bytes.length).concat(bytes)
 }
 function vector(items: number[][]): number[] {
-  return uleb(items.length).concat(items.flat());
+  return uleb(items.length).concat(items.flat())
 }
 function section(id: number, payload: number[]): number[] {
-  return [id].concat(uleb(payload.length), payload);
+  return [id].concat(uleb(payload.length), payload)
 }
 
 const i32 = 0x7f,
-  i64 = 0x7e;
+  i64 = 0x7e
 const op = {
   block: [0x02, 0x40],
   loop: [0x03, 0x40],
@@ -59,12 +59,12 @@ const op = {
   ltU: [0x49],
   add: [0x6a],
   sub: [0x6b],
-};
-const [argsSizes, argsGet, pathOpen, fdRead, fdWrite, procExit] = [0, 1, 2, 3, 4, 5];
-const [path, length, fd] = [0, 1, 2];
-const exitWith = (code: number) => op.if.concat(op.i32(code), op.call(procExit), op.end);
-const load = (address: number) => op.i32(address).concat(op.load);
-const store = (address: number, value: number[]) => op.i32(address).concat(value, op.store);
+}
+const [argsSizes, argsGet, pathOpen, fdRead, fdWrite, procExit] = [0, 1, 2, 3, 4, 5]
+const [path, length, fd] = [0, 1, 2]
+const exitWith = (code: number) => op.if.concat(op.i32(code), op.call(procExit), op.end)
+const load = (address: number) => op.i32(address).concat(op.load)
+const store = (address: number, value: number[]) => op.i32(address).concat(value, op.store)
 
 // Memory: argc@0, argv buffer size@4, opened fd@8, argv pointers@16, argv strings@1024,
 // read iovec@32, byte count@40, write iovec@48, data@4096.
@@ -154,7 +154,7 @@ const body = [
   op.end,
   op.end,
   op.end,
-].flat();
+].flat()
 
 const types = [
   [0x60, 2, i32, i32, 1, i32],
@@ -162,7 +162,7 @@ const types = [
   [0x60, 4, i32, i32, i32, i32, 1, i32],
   [0x60, 1, i32, 0],
   [0x60, 0, 0],
-];
+]
 const imports = (
   [
     ["args_sizes_get", 0],
@@ -172,8 +172,8 @@ const imports = (
     ["fd_write", 2],
     ["proc_exit", 3],
   ] as const
-).map(([field, type]) => name("wasi_snapshot_preview1").concat(name(field), [0, type]));
-const code = [1, 3, i32].concat(body);
+).map(([field, type]) => name("wasi_snapshot_preview1").concat(name(field), [0, type]))
+const code = [1, 3, i32].concat(body)
 
 /** Encoded once per call so each caller owns its bytes. */
 export function wasiCat(): Uint8Array<ArrayBuffer> {
@@ -186,5 +186,5 @@ export function wasiCat(): Uint8Array<ArrayBuffer> {
       section(7, vector([name("memory").concat([2, 0]), name("_start").concat([0, 6])])),
       section(10, vector([uleb(code.length).concat(code)])),
     ),
-  );
+  )
 }

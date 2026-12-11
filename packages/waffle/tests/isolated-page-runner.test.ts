@@ -1,39 +1,39 @@
-import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Browser, BrowserContext, Page } from "playwright";
+import { expect, test } from "bun:test"
+import { existsSync, readFileSync } from "node:fs"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { Browser, BrowserContext, Page } from "playwright"
 import {
   runIsolatedPages,
   type Engine,
   type IsolatedPageLifecycle,
-} from "./isolated-page-runner.ts";
-import { runBoundedCases } from "./running-member-reuse-browser-runner.ts";
+} from "./isolated-page-runner.ts"
+import { runBoundedCases } from "./running-member-reuse-browser-runner.ts"
 
 interface FakeBrowserRecord {
-  readonly engine: Engine;
-  closed: boolean;
-  contextsClosed: number;
-  contextsCreated: number;
-  readonly closeError?: Error;
+  readonly engine: Engine
+  closed: boolean
+  contextsClosed: number
+  contextsCreated: number
+  readonly closeError?: Error
 }
 
 interface FakeLifecycleOptions {
-  holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
-  holdContextClose?: Partial<Record<Engine, PromiseWithResolvers<void>>>;
-  holdSharedClose?: PromiseWithResolvers<void>;
-  onContextCloseStart?: (engine: Engine) => void;
-  onSharedCloseStart?: () => void;
-  failGoto?: Partial<Record<Engine, Error>>;
-  failClose?: Partial<Record<Engine, Error>>;
+  holdLaunch?: Partial<Record<Engine, PromiseWithResolvers<void>>>
+  holdContextClose?: Partial<Record<Engine, PromiseWithResolvers<void>>>
+  holdSharedClose?: PromiseWithResolvers<void>
+  onContextCloseStart?: (engine: Engine) => void
+  onSharedCloseStart?: () => void
+  failGoto?: Partial<Record<Engine, Error>>
+  failClose?: Partial<Record<Engine, Error>>
 }
 
 interface FakeLifecycleState {
-  readonly options: FakeLifecycleOptions;
-  readonly activeBrowsers: Set<FakeBrowserRecord>;
-  readonly activeContexts: Set<FakeBrowserRecord>;
-  readonly contextMap: WeakMap<BrowserContext, FakeBrowserRecord>;
+  readonly options: FakeLifecycleOptions
+  readonly activeBrowsers: Set<FakeBrowserRecord>
+  readonly activeContexts: Set<FakeBrowserRecord>
+  readonly contextMap: WeakMap<BrowserContext, FakeBrowserRecord>
 }
 
 function createFakePage(record: FakeBrowserRecord, options: FakeLifecycleOptions): Page {
@@ -41,15 +41,15 @@ function createFakePage(record: FakeBrowserRecord, options: FakeLifecycleOptions
     on: () => {},
     off: () => {},
     goto: async () => {
-      const gotoError = options.failGoto?.[record.engine];
-      if (gotoError) throw gotoError;
-      return { ok: () => true, status: () => 200 };
+      const gotoError = options.failGoto?.[record.engine]
+      if (gotoError) throw gotoError
+      return { ok: () => true, status: () => 200 }
     },
     url: () => "http://127.0.0.1/",
     context: () => ({
       browser: () => ({ browserType: () => ({ name: () => record.engine }) }),
     }),
-  } as unknown as Page;
+  } as unknown as Page
 }
 
 function createFakeContext(
@@ -57,52 +57,52 @@ function createFakeContext(
   record: FakeBrowserRecord,
   state: FakeLifecycleState,
 ): BrowserContext {
-  record.contextsCreated++;
-  state.activeContexts.add(record);
+  record.contextsCreated++
+  state.activeContexts.add(record)
   const ctx = {
     browser: () => browser,
     newPage: async () => createFakePage(record, state.options),
     close: async () => {
-      state.options.onContextCloseStart?.(record.engine);
-      const closeGate = state.options.holdContextClose?.[record.engine];
-      if (closeGate) await closeGate.promise;
-      record.contextsClosed++;
-      state.activeContexts.delete(record);
+      state.options.onContextCloseStart?.(record.engine)
+      const closeGate = state.options.holdContextClose?.[record.engine]
+      if (closeGate) await closeGate.promise
+      record.contextsClosed++
+      state.activeContexts.delete(record)
     },
-  } as unknown as BrowserContext;
-  state.contextMap.set(ctx, record);
-  return ctx;
+  } as unknown as BrowserContext
+  state.contextMap.set(ctx, record)
+  return ctx
 }
 
 function createFakeBrowser(record: FakeBrowserRecord, state: FakeLifecycleState): Browser {
   const browser = {
     newContext: async () => createFakeContext(browser, record, state),
     close: async () => {
-      if (record.closeError) throw record.closeError;
-      record.closed = true;
-      state.activeBrowsers.delete(record);
+      if (record.closeError) throw record.closeError
+      record.closed = true
+      state.activeBrowsers.delete(record)
     },
-  } as unknown as Browser;
-  return browser;
+  } as unknown as Browser
+  return browser
 }
 
 function createFakeLifecycle(options: FakeLifecycleOptions = {}): {
-  lifecycle: IsolatedPageLifecycle;
-  records: FakeBrowserRecord[];
-  createdScratch: () => string | undefined;
-  admissionStopped: () => boolean;
-  sharedCloseStarted: () => boolean;
+  lifecycle: IsolatedPageLifecycle
+  records: FakeBrowserRecord[]
+  createdScratch: () => string | undefined
+  admissionStopped: () => boolean
+  sharedCloseStarted: () => boolean
 } {
-  const records: FakeBrowserRecord[] = [];
-  const activeBrowsers = new Set<FakeBrowserRecord>();
-  const activeContexts = new Set<FakeBrowserRecord>();
-  const browserMap = new WeakMap<Browser, FakeBrowserRecord>();
-  const contextMap = new WeakMap<BrowserContext, FakeBrowserRecord>();
-  const directories = new Set<string>();
-  const state: FakeLifecycleState = { options, activeBrowsers, activeContexts, contextMap };
-  let createdDir: string | undefined;
-  let stopped = false;
-  let sharedCloseBegan = false;
+  const records: FakeBrowserRecord[] = []
+  const activeBrowsers = new Set<FakeBrowserRecord>()
+  const activeContexts = new Set<FakeBrowserRecord>()
+  const browserMap = new WeakMap<Browser, FakeBrowserRecord>()
+  const contextMap = new WeakMap<BrowserContext, FakeBrowserRecord>()
+  const directories = new Set<string>()
+  const state: FakeLifecycleState = { options, activeBrowsers, activeContexts, contextMap }
+  let createdDir: string | undefined
+  let stopped = false
+  let sharedCloseBegan = false
 
   const lifecycle: IsolatedPageLifecycle = {
     scratch: "",
@@ -111,77 +111,77 @@ function createFakeLifecycle(options: FakeLifecycleOptions = {}): {
         browsers: activeBrowsers.size,
         contexts: activeContexts.size,
         directories: directories.size,
-      };
+      }
     },
     async directory(root, prefix) {
-      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
-      await mkdir(root, { recursive: true });
-      const dir = await mkdtemp(join(root, prefix));
-      createdDir = dir;
-      directories.add(dir);
-      return dir;
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission")
+      await mkdir(root, { recursive: true })
+      const dir = await mkdtemp(join(root, prefix))
+      createdDir = dir
+      directories.add(dir)
+      return dir
     },
     async launch(engine) {
-      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission")
       const record: FakeBrowserRecord = {
         engine,
         closed: false,
         contextsClosed: 0,
         contextsCreated: 0,
         closeError: options.failClose?.[engine],
-      };
-      records.push(record);
-      activeBrowsers.add(record);
-      const gate = options.holdLaunch?.[engine];
-      if (gate) await gate.promise;
-      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
-      const browser = createFakeBrowser(record, state);
-      browserMap.set(browser, record);
-      return browser;
+      }
+      records.push(record)
+      activeBrowsers.add(record)
+      const gate = options.holdLaunch?.[engine]
+      if (gate) await gate.promise
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission")
+      const browser = createFakeBrowser(record, state)
+      browserMap.set(browser, record)
+      return browser
     },
     async newContext(browser) {
-      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
-      const ctx = await browser.newContext();
-      if (stopped) throw new Error("Browser runner is shutting down; no further admission");
-      return ctx;
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission")
+      const ctx = await browser.newContext()
+      if (stopped) throw new Error("Browser runner is shutting down; no further admission")
+      return ctx
     },
     async closeContext(context) {
-      const record = contextMap.get(context);
-      if (!record) return;
-      await context.close();
+      const record = contextMap.get(context)
+      if (!record) return
+      await context.close()
     },
     async closeBrowser(browser) {
-      const record = browserMap.get(browser);
-      if (!record || record.closed) return;
-      await browser.close();
+      const record = browserMap.get(browser)
+      if (!record || record.closed) return
+      await browser.close()
     },
     stopAdmission() {
-      stopped = true;
+      stopped = true
     },
     async close() {
-      stopped = true;
-      sharedCloseBegan = true;
-      options.onSharedCloseStart?.();
-      if (options.holdSharedClose) await options.holdSharedClose.promise;
-      const errors: Error[] = [];
+      stopped = true
+      sharedCloseBegan = true
+      options.onSharedCloseStart?.()
+      if (options.holdSharedClose) await options.holdSharedClose.promise
+      const errors: Error[] = []
       for (const record of Array.from(activeBrowsers)) {
         if (record.closeError) {
-          errors.push(record.closeError);
-          continue;
+          errors.push(record.closeError)
+          continue
         }
-        record.closed = true;
-        activeBrowsers.delete(record);
-        activeContexts.delete(record);
+        record.closed = true
+        activeBrowsers.delete(record)
+        activeContexts.delete(record)
       }
       if (activeBrowsers.size === 0 && activeContexts.size === 0) {
         for (const dir of Array.from(directories)) {
-          await rm(dir, { recursive: true, force: true });
-          directories.delete(dir);
+          await rm(dir, { recursive: true, force: true })
+          directories.delete(dir)
         }
       }
-      if (errors.length) throw new AggregateError(errors, "close failed");
+      if (errors.length) throw new AggregateError(errors, "close failed")
     },
-  };
+  }
 
   return {
     lifecycle,
@@ -189,16 +189,16 @@ function createFakeLifecycle(options: FakeLifecycleOptions = {}): {
     createdScratch: () => createdDir,
     admissionStopped: () => stopped,
     sharedCloseStarted: () => sharedCloseBegan,
-  };
+  }
 }
 
 test("external abort during pending launch stops admission and retires pending browser", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-abort-"));
-  const holdChromium = Promise.withResolvers<void>();
-  const controller = new AbortController();
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-abort-"))
+  const holdChromium = Promise.withResolvers<void>()
+  const controller = new AbortController()
   const { lifecycle, records, createdScratch, admissionStopped } = createFakeLifecycle({
     holdLaunch: { chromium: holdChromium },
-  });
+  })
 
   try {
     const running = runIsolatedPages({
@@ -211,38 +211,38 @@ test("external abort during pending launch stops admission and retires pending b
       signal: controller.signal,
       lifecycle,
       async evaluate() {
-        return "unreachable";
+        return "unreachable"
       },
-    });
-    const deadline = Date.now() + 2000;
-    while (records.length === 0 && Date.now() < deadline) await Bun.sleep(5);
-    expect(records).toHaveLength(1);
-    controller.abort(new Error("simulated SIGINT"));
-    expect(admissionStopped()).toBe(true);
-    holdChromium.resolve();
+    })
+    const deadline = Date.now() + 2000
+    while (records.length === 0 && Date.now() < deadline) await Bun.sleep(5)
+    expect(records).toHaveLength(1)
+    controller.abort(new Error("simulated SIGINT"))
+    expect(admissionStopped()).toBe(true)
+    holdChromium.resolve()
 
-    let caught: unknown;
+    let caught: unknown
     try {
-      await running;
+      await running
     } catch (error) {
-      caught = error;
+      caught = error
     }
-    expect(caught).toBeInstanceOf(Error);
-    expect(records[0]?.contextsCreated).toBe(0);
-    expect(records[0]?.closed).toBe(true);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(caught).toBeInstanceOf(Error)
+    expect(records[0]?.contextsCreated).toBe(0)
+    expect(records[0]?.closed).toBe(true)
+    expect(existsSync(createdScratch()!)).toBe(false)
   } finally {
-    holdChromium.resolve();
-    await rm(scratchRoot, { recursive: true, force: true });
+    holdChromium.resolve()
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("first concurrent engine finishing closes itself while sibling stays open until released", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-sibling-"));
-  const firefoxEntered = Promise.withResolvers<void>();
-  const releaseFirefox = Promise.withResolvers<void>();
-  const { lifecycle, records, createdScratch } = createFakeLifecycle();
-  let siblingOpenWhenChromiumClosed = false;
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-sibling-"))
+  const firefoxEntered = Promise.withResolvers<void>()
+  const releaseFirefox = Promise.withResolvers<void>()
+  const { lifecycle, records, createdScratch } = createFakeLifecycle()
+  let siblingOpenWhenChromiumClosed = false
 
   try {
     const running = runIsolatedPages({
@@ -256,47 +256,47 @@ test("first concurrent engine finishing closes itself while sibling stays open u
       lifecycle,
       async evaluate(_page, context) {
         if (context.engine === "chromium") {
-          await firefoxEntered.promise;
-          return "chromium-done";
+          await firefoxEntered.promise
+          return "chromium-done"
         }
-        firefoxEntered.resolve();
-        await releaseFirefox.promise;
-        return "firefox-done";
+        firefoxEntered.resolve()
+        await releaseFirefox.promise
+        return "firefox-done"
       },
-    });
-    await firefoxEntered.promise;
-    const deadline = Date.now() + 2000;
+    })
+    await firefoxEntered.promise
+    const deadline = Date.now() + 2000
     while (!records.find((entry) => entry.engine === "chromium")?.closed && Date.now() < deadline) {
-      await Bun.sleep(5);
+      await Bun.sleep(5)
     }
-    const chromiumRecord = records.find((entry) => entry.engine === "chromium");
-    const firefoxRecord = records.find((entry) => entry.engine === "firefox");
-    siblingOpenWhenChromiumClosed = Boolean(chromiumRecord?.closed) && !firefoxRecord?.closed;
-    releaseFirefox.resolve();
-    await running;
+    const chromiumRecord = records.find((entry) => entry.engine === "chromium")
+    const firefoxRecord = records.find((entry) => entry.engine === "firefox")
+    siblingOpenWhenChromiumClosed = Boolean(chromiumRecord?.closed) && !firefoxRecord?.closed
+    releaseFirefox.resolve()
+    await running
 
-    expect(siblingOpenWhenChromiumClosed).toBe(true);
-    expect(firefoxRecord?.closed).toBe(true);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(siblingOpenWhenChromiumClosed).toBe(true)
+    expect(firefoxRecord?.closed).toBe(true)
+    expect(existsSync(createdScratch()!)).toBe(false)
   } finally {
-    firefoxEntered.resolve();
-    releaseFirefox.resolve();
-    await rm(scratchRoot, { recursive: true, force: true });
+    firefoxEntered.resolve()
+    releaseFirefox.resolve()
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("sibling failure stops admission before awaiting failing engine teardown so a pending launch opens zero contexts", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-pending-"));
-  const holdFirefox = Promise.withResolvers<void>();
-  const holdChromiumClose = Promise.withResolvers<void>();
-  const chromiumCloseStarted = Promise.withResolvers<void>();
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-pending-"))
+  const holdFirefox = Promise.withResolvers<void>()
+  const holdChromiumClose = Promise.withResolvers<void>()
+  const chromiumCloseStarted = Promise.withResolvers<void>()
   const { lifecycle, records, createdScratch, admissionStopped } = createFakeLifecycle({
     holdLaunch: { firefox: holdFirefox },
     holdContextClose: { chromium: holdChromiumClose },
     onContextCloseStart: (engine) => {
-      if (engine === "chromium") chromiumCloseStarted.resolve();
+      if (engine === "chromium") chromiumCloseStarted.resolve()
     },
-  });
+  })
 
   try {
     const running = runIsolatedPages({
@@ -309,51 +309,51 @@ test("sibling failure stops admission before awaiting failing engine teardown so
       parallelEngines: true,
       lifecycle,
       async evaluate(_page, context) {
-        if (context.engine === "chromium") throw new Error("chromium evaluation boom");
-        return "unreachable";
+        if (context.engine === "chromium") throw new Error("chromium evaluation boom")
+        return "unreachable"
       },
-    });
+    })
     // Wait until Chromium is blocked inside its context close, then resolve Firefox's launch.
-    await chromiumCloseStarted.promise;
-    expect(admissionStopped()).toBe(true);
-    holdFirefox.resolve();
-    await Bun.sleep(20);
-    const firefoxDuringClose = records.find((entry) => entry.engine === "firefox");
-    expect(firefoxDuringClose?.contextsCreated).toBe(0);
-    holdChromiumClose.resolve();
+    await chromiumCloseStarted.promise
+    expect(admissionStopped()).toBe(true)
+    holdFirefox.resolve()
+    await Bun.sleep(20)
+    const firefoxDuringClose = records.find((entry) => entry.engine === "firefox")
+    expect(firefoxDuringClose?.contextsCreated).toBe(0)
+    holdChromiumClose.resolve()
 
-    let caught: unknown;
+    let caught: unknown
     try {
-      await running;
+      await running
     } catch (error) {
-      caught = error;
+      caught = error
     }
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toContain("chromium evaluation boom");
-    const firefoxRecord = records.find((entry) => entry.engine === "firefox");
-    expect(firefoxRecord).toBeDefined();
-    expect(firefoxRecord?.contextsCreated).toBe(0);
-    expect(firefoxRecord?.closed).toBe(true);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toContain("chromium evaluation boom")
+    const firefoxRecord = records.find((entry) => entry.engine === "firefox")
+    expect(firefoxRecord).toBeDefined()
+    expect(firefoxRecord?.contextsCreated).toBe(0)
+    expect(firefoxRecord?.closed).toBe(true)
+    expect(existsSync(createdScratch()!)).toBe(false)
   } finally {
-    holdFirefox.resolve();
-    holdChromiumClose.resolve();
-    await rm(scratchRoot, { recursive: true, force: true });
+    holdFirefox.resolve()
+    holdChromiumClose.resolve()
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("sibling failure starts shared cleanup before local close finishes even when another engine is stuck in evaluation", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-active-sibling-"));
-  const firefoxEntered = Promise.withResolvers<void>();
-  const holdChromiumClose = Promise.withResolvers<void>();
-  const chromiumCloseStarted = Promise.withResolvers<void>();
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-active-sibling-"))
+  const firefoxEntered = Promise.withResolvers<void>()
+  const holdChromiumClose = Promise.withResolvers<void>()
+  const chromiumCloseStarted = Promise.withResolvers<void>()
   const { lifecycle, records, createdScratch, sharedCloseStarted } = createFakeLifecycle({
     holdContextClose: { chromium: holdChromiumClose },
     onContextCloseStart: (engine) => {
-      if (engine === "chromium") chromiumCloseStarted.resolve();
+      if (engine === "chromium") chromiumCloseStarted.resolve()
     },
-  });
-  let caught: unknown;
+  })
+  let caught: unknown
 
   try {
     const running = runIsolatedPages({
@@ -367,49 +367,49 @@ test("sibling failure starts shared cleanup before local close finishes even whe
       lifecycle,
       async evaluate(_page, context) {
         if (context.engine === "firefox") {
-          firefoxEntered.resolve();
+          firefoxEntered.resolve()
           // Simulate a stalled evaluation that never resolves on its own.
-          return await new Promise(() => {});
+          return await new Promise(() => {})
         }
-        await firefoxEntered.promise;
-        throw new Error("chromium active sibling boom");
+        await firefoxEntered.promise
+        throw new Error("chromium active sibling boom")
       },
-    });
-    await chromiumCloseStarted.promise;
+    })
+    await chromiumCloseStarted.promise
     // Shared cleanup must already have started BEFORE Chromium's local context close finishes.
-    expect(sharedCloseStarted()).toBe(true);
-    holdChromiumClose.resolve();
+    expect(sharedCloseStarted()).toBe(true)
+    holdChromiumClose.resolve()
     try {
-      await running;
+      await running
     } catch (error) {
-      caught = error;
+      caught = error
     }
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toContain("chromium active sibling boom");
-    expect(records.every((entry) => entry.closed)).toBe(true);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toContain("chromium active sibling boom")
+    expect(records.every((entry) => entry.closed)).toBe(true)
+    expect(existsSync(createdScratch()!)).toBe(false)
   } finally {
-    firefoxEntered.resolve();
-    holdChromiumClose.resolve();
-    await rm(scratchRoot, { recursive: true, force: true });
+    firefoxEntered.resolve()
+    holdChromiumClose.resolve()
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("page setup failure stops admission and starts shared cleanup before awaiting local teardown", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-setup-fail-"));
-  const holdFirefox = Promise.withResolvers<void>();
-  const holdChromiumClose = Promise.withResolvers<void>();
-  const chromiumCloseStarted = Promise.withResolvers<void>();
-  const gotoError = new Error("chromium navigation failed");
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-setup-fail-"))
+  const holdFirefox = Promise.withResolvers<void>()
+  const holdChromiumClose = Promise.withResolvers<void>()
+  const chromiumCloseStarted = Promise.withResolvers<void>()
+  const gotoError = new Error("chromium navigation failed")
   const { lifecycle, records, createdScratch, admissionStopped, sharedCloseStarted } =
     createFakeLifecycle({
       holdLaunch: { firefox: holdFirefox },
       holdContextClose: { chromium: holdChromiumClose },
       failGoto: { chromium: gotoError },
       onContextCloseStart: (engine) => {
-        if (engine === "chromium") chromiumCloseStarted.resolve();
+        if (engine === "chromium") chromiumCloseStarted.resolve()
       },
-    });
+    })
 
   try {
     const running = runIsolatedPages({
@@ -422,32 +422,32 @@ test("page setup failure stops admission and starts shared cleanup before awaiti
       parallelEngines: true,
       lifecycle,
       async evaluate() {
-        return "unreachable";
+        return "unreachable"
       },
-    });
-    await chromiumCloseStarted.promise;
-    expect(admissionStopped()).toBe(true);
-    expect(sharedCloseStarted()).toBe(true);
-    holdFirefox.resolve();
-    await Bun.sleep(20);
-    expect(records.find((entry) => entry.engine === "firefox")?.contextsCreated).toBe(0);
-    holdChromiumClose.resolve();
+    })
+    await chromiumCloseStarted.promise
+    expect(admissionStopped()).toBe(true)
+    expect(sharedCloseStarted()).toBe(true)
+    holdFirefox.resolve()
+    await Bun.sleep(20)
+    expect(records.find((entry) => entry.engine === "firefox")?.contextsCreated).toBe(0)
+    holdChromiumClose.resolve()
 
-    let caught: unknown;
+    let caught: unknown
     try {
-      await running;
+      await running
     } catch (error) {
-      caught = error;
+      caught = error
     }
-    expect(caught).toBe(gotoError);
-    expect(records.every((entry) => entry.closed)).toBe(true);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(caught).toBe(gotoError)
+    expect(records.every((entry) => entry.closed)).toBe(true)
+    expect(existsSync(createdScratch()!)).toBe(false)
   } finally {
-    holdFirefox.resolve();
-    holdChromiumClose.resolve();
-    await rm(scratchRoot, { recursive: true, force: true });
+    holdFirefox.resolve()
+    holdChromiumClose.resolve()
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 function createNestedFailureCases(
   inFreshBrowser: <T>(callback: (fresh: Page) => Promise<T>) => Promise<T>,
@@ -455,36 +455,36 @@ function createNestedFailureCases(
   caseFailure: Error,
 ): (() => Promise<string[]>)[] {
   const stallForever = async (): Promise<void> => {
-    stalledEntered.resolve();
-    await new Promise(() => {});
-  };
+    stalledEntered.resolve()
+    await new Promise(() => {})
+  }
   const throwFailure = async (): Promise<void> => {
-    throw caseFailure;
-  };
+    throw caseFailure
+  }
   return [
     async () => {
-      await inFreshBrowser(stallForever);
-      return [];
+      await inFreshBrowser(stallForever)
+      return []
     },
     async () => {
-      await stalledEntered.promise;
-      await inFreshBrowser(throwFailure);
-      return [];
+      await stalledEntered.promise
+      await inFreshBrowser(throwFailure)
+      return []
     },
-  ];
+  ]
 }
 
 test("inFreshBrowser callback failure starts shared cleanup before local close and survives a late abort", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-bounded-cases-"));
-  const stalledEntered = Promise.withResolvers<void>();
-  const holdNestedClose = Promise.withResolvers<void>();
-  const nestedCloseStarted = Promise.withResolvers<void>();
-  const lateAbort = new AbortController();
-  const caseFailure = new Error("nested inFreshBrowser callback boom");
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-bounded-cases-"))
+  const stalledEntered = Promise.withResolvers<void>()
+  const holdNestedClose = Promise.withResolvers<void>()
+  const nestedCloseStarted = Promise.withResolvers<void>()
+  const lateAbort = new AbortController()
+  const caseFailure = new Error("nested inFreshBrowser callback boom")
   const { lifecycle, records, createdScratch, sharedCloseStarted } = createFakeLifecycle({
     holdContextClose: { chromium: holdNestedClose },
     onContextCloseStart: () => nestedCloseStarted.resolve(),
-  });
+  })
 
   const runPromise = runIsolatedPages({
     label: "isolated-bounded-cases",
@@ -496,50 +496,50 @@ test("inFreshBrowser callback failure starts shared cleanup before local close a
     signal: lateAbort.signal,
     lifecycle,
     async evaluate(_page, context) {
-      const cases = createNestedFailureCases(context.inFreshBrowser, stalledEntered, caseFailure);
-      await runBoundedCases(cases, 2, context.signal);
-      return "unreachable";
+      const cases = createNestedFailureCases(context.inFreshBrowser, stalledEntered, caseFailure)
+      await runBoundedCases(cases, 2, context.signal)
+      return "unreachable"
     },
-  });
+  })
 
   try {
-    await nestedCloseStarted.promise;
+    await nestedCloseStarted.promise
     // Shared cleanup must already be running while the failing nested browser's close is held.
-    expect(sharedCloseStarted()).toBe(true);
+    expect(sharedCloseStarted()).toBe(true)
     // A late external abort during nested teardown must not replace the original callback error.
-    lateAbort.abort(new Error("late abort during nested browser close"));
-    holdNestedClose.resolve();
+    lateAbort.abort(new Error("late abort during nested browser close"))
+    holdNestedClose.resolve()
 
     const caught = await runPromise.then(
       () => undefined,
       (error: unknown) => error,
-    );
-    expect(caught).toBe(caseFailure);
+    )
+    expect(caught).toBe(caseFailure)
     // Outer browser + both nested browsers (stalled + failing) must be retired cleanly.
-    expect(records.length).toBe(3);
-    expect(records.every((entry) => entry.closed)).toBe(true);
-    expect(existsSync(createdScratch()!)).toBe(false);
+    expect(records.length).toBe(3)
+    expect(records.every((entry) => entry.closed)).toBe(true)
+    expect(existsSync(createdScratch()!)).toBe(false)
   } finally {
-    stalledEntered.resolve();
-    holdNestedClose.resolve();
-    await rm(scratchRoot, { recursive: true, force: true });
+    stalledEntered.resolve()
+    holdNestedClose.resolve()
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("external abort settles a blocked host evaluation promptly, and abort during dispose still rejects", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-final-abort-"));
-  const logged: string[] = [];
-  const originalLog = console.log;
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-final-abort-"))
+  const logged: string[] = []
+  const originalLog = console.log
   console.log = (...args: unknown[]) => {
-    logged.push(args.map(String).join(" "));
-  };
+    logged.push(args.map(String).join(" "))
+  }
 
   try {
     // Case 1: Blocked host-side evaluation promise never resolves; external abort retires and rejects.
-    const blockedAbort = new AbortController();
-    const blockedReason = new Error("external abort during blocked eval");
-    const blockedFake = createFakeLifecycle();
-    const enteredEval = Promise.withResolvers<void>();
+    const blockedAbort = new AbortController()
+    const blockedReason = new Error("external abort during blocked eval")
+    const blockedFake = createFakeLifecycle()
+    const enteredEval = Promise.withResolvers<void>()
     const blockedRun = runIsolatedPages({
       label: "isolated-blocked-abort",
       scratchRoot,
@@ -550,27 +550,27 @@ test("external abort settles a blocked host evaluation promptly, and abort durin
       signal: blockedAbort.signal,
       lifecycle: blockedFake.lifecycle,
       async evaluate() {
-        enteredEval.resolve();
-        return await new Promise(() => {});
+        enteredEval.resolve()
+        return await new Promise(() => {})
       },
-    });
-    await enteredEval.promise;
-    blockedAbort.abort(blockedReason);
-    let caughtBlocked: unknown;
+    })
+    await enteredEval.promise
+    blockedAbort.abort(blockedReason)
+    let caughtBlocked: unknown
     try {
-      await blockedRun;
+      await blockedRun
     } catch (error) {
-      caughtBlocked = error;
+      caughtBlocked = error
     }
-    expect(caughtBlocked).toBe(blockedReason);
-    expect(blockedFake.records[0]?.closed).toBe(true);
-    expect(existsSync(blockedFake.createdScratch()!)).toBe(false);
+    expect(caughtBlocked).toBe(blockedReason)
+    expect(blockedFake.records[0]?.closed).toBe(true)
+    expect(existsSync(blockedFake.createdScratch()!)).toBe(false)
 
     // Case 2: External abort fires during dispose() after evaluation returned.
-    const disposeAbort = new AbortController();
-    const disposeReason = new Error("external abort during dispose");
-    const disposeFake = createFakeLifecycle();
-    let caughtDispose: unknown;
+    const disposeAbort = new AbortController()
+    const disposeReason = new Error("external abort during dispose")
+    const disposeFake = createFakeLifecycle()
+    let caughtDispose: unknown
     try {
       await runIsolatedPages({
         label: "isolated-dispose-abort",
@@ -582,31 +582,31 @@ test("external abort settles a blocked host evaluation promptly, and abort durin
         signal: disposeAbort.signal,
         lifecycle: disposeFake.lifecycle,
         async evaluate() {
-          return "ok";
+          return "ok"
         },
         async dispose() {
-          disposeAbort.abort(disposeReason);
+          disposeAbort.abort(disposeReason)
         },
-      });
+      })
     } catch (error) {
-      caughtDispose = error;
+      caughtDispose = error
     }
-    expect(caughtDispose).toBe(disposeReason);
-    expect(disposeFake.records[0]?.closed).toBe(true);
-    expect(existsSync(disposeFake.createdScratch()!)).toBe(false);
+    expect(caughtDispose).toBe(disposeReason)
+    expect(disposeFake.records[0]?.closed).toBe(true)
+    expect(existsSync(disposeFake.createdScratch()!)).toBe(false)
   } finally {
-    console.log = originalLog;
-    await rm(scratchRoot, { recursive: true, force: true });
+    console.log = originalLog
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("primary evaluation error and abort reason are preserved when cleanup also rejects", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-primary-and-cleanup-"));
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-primary-and-cleanup-"))
   try {
-    const evalError = new Error("primary eval failure");
-    const disposeError = new Error("dispose exploded");
-    const fake1 = createFakeLifecycle();
-    let caught1: unknown;
+    const evalError = new Error("primary eval failure")
+    const disposeError = new Error("dispose exploded")
+    const fake1 = createFakeLifecycle()
+    let caught1: unknown
     try {
       await runIsolatedPages({
         label: "isolated-primary-plus-dispose",
@@ -617,27 +617,25 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
         names: ["chromium"],
         lifecycle: fake1.lifecycle,
         async evaluate() {
-          throw evalError;
+          throw evalError
         },
         async dispose() {
-          throw disposeError;
+          throw disposeError
         },
-      });
+      })
     } catch (error) {
-      caught1 = error;
+      caught1 = error
     }
-    expect(caught1).toBeInstanceOf(AggregateError);
-    expect((caught1 as AggregateError).cause).toBe(evalError);
-    expect((caught1 as AggregateError).errors[0]).toBe(evalError);
-    expect((caught1 as AggregateError).errors[1]).toBeInstanceOf(AggregateError);
-    expect(((caught1 as AggregateError).errors[1] as AggregateError).errors).toContain(
-      disposeError,
-    );
+    expect(caught1).toBeInstanceOf(AggregateError)
+    expect((caught1 as AggregateError).cause).toBe(evalError)
+    expect((caught1 as AggregateError).errors[0]).toBe(evalError)
+    expect((caught1 as AggregateError).errors[1]).toBeInstanceOf(AggregateError)
+    expect(((caught1 as AggregateError).errors[1] as AggregateError).errors).toContain(disposeError)
 
-    const abortController = new AbortController();
-    const abortReason = new Error("primary external abort");
-    const fake2 = createFakeLifecycle({ failClose: { chromium: new Error("stuck browser") } });
-    let caught2: unknown;
+    const abortController = new AbortController()
+    const abortReason = new Error("primary external abort")
+    const fake2 = createFakeLifecycle({ failClose: { chromium: new Error("stuck browser") } })
+    let caught2: unknown
     try {
       await runIsolatedPages({
         label: "isolated-abort-plus-stuck-close",
@@ -649,29 +647,29 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
         signal: abortController.signal,
         lifecycle: fake2.lifecycle,
         async evaluate() {
-          abortController.abort(abortReason);
-          return await new Promise(() => {});
+          abortController.abort(abortReason)
+          return await new Promise(() => {})
         },
-      });
+      })
     } catch (error) {
-      caught2 = error;
+      caught2 = error
     }
-    expect(caught2).toBeInstanceOf(AggregateError);
-    expect((caught2 as AggregateError).cause).toBe(abortReason);
-    expect((caught2 as AggregateError).errors[0]).toBe(abortReason);
+    expect(caught2).toBeInstanceOf(AggregateError)
+    expect((caught2 as AggregateError).cause).toBe(abortReason)
+    expect((caught2 as AggregateError).errors[0]).toBe(abortReason)
     // Unconfirmed browser close still retains scratch even when a primary abort is preserved.
-    expect(existsSync(fake2.createdScratch()!)).toBe(true);
+    expect(existsSync(fake2.createdScratch()!)).toBe(true)
 
     // Late external abort arriving during retirement must NOT overwrite Chromium's original failure.
-    const lateAbort = new AbortController();
-    const holdClose = Promise.withResolvers<void>();
-    const closeStarted = Promise.withResolvers<void>();
-    const primaryFailure = new Error("chromium failed before late abort");
-    const lateDisposeFailure = new Error("late dispose failed");
+    const lateAbort = new AbortController()
+    const holdClose = Promise.withResolvers<void>()
+    const closeStarted = Promise.withResolvers<void>()
+    const primaryFailure = new Error("chromium failed before late abort")
+    const lateDisposeFailure = new Error("late dispose failed")
     const fake3 = createFakeLifecycle({
       holdSharedClose: holdClose,
       onSharedCloseStart: () => closeStarted.resolve(),
-    });
+    })
     const lateRun = runIsolatedPages({
       label: "isolated-late-abort-keeps-primary",
       scratchRoot,
@@ -682,40 +680,40 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
       signal: lateAbort.signal,
       lifecycle: fake3.lifecycle,
       async evaluate() {
-        throw primaryFailure;
+        throw primaryFailure
       },
       async dispose() {
-        throw lateDisposeFailure;
+        throw lateDisposeFailure
       },
-    });
-    await closeStarted.promise;
-    lateAbort.abort(new Error("late external abort during retirement"));
-    holdClose.resolve();
-    let caught3: unknown;
+    })
+    await closeStarted.promise
+    lateAbort.abort(new Error("late external abort during retirement"))
+    holdClose.resolve()
+    let caught3: unknown
     try {
-      await lateRun;
+      await lateRun
     } catch (error) {
-      caught3 = error;
+      caught3 = error
     }
-    expect(caught3).toBeInstanceOf(AggregateError);
-    expect((caught3 as AggregateError).cause).toBe(primaryFailure);
-    expect((caught3 as AggregateError).errors[0]).toBe(primaryFailure);
+    expect(caught3).toBeInstanceOf(AggregateError)
+    expect((caught3 as AggregateError).cause).toBe(primaryFailure)
+    expect((caught3 as AggregateError).errors[0]).toBe(primaryFailure)
     expect(((caught3 as AggregateError).errors[1] as AggregateError).errors).toContain(
       lateDisposeFailure,
-    );
+    )
   } finally {
-    await rm(scratchRoot, { recursive: true, force: true });
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 test("unconfirmed browser retirement retains scratch directory", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-retain-"));
+  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-retain-"))
   const { lifecycle, createdScratch } = createFakeLifecycle({
     failClose: { chromium: new Error("stuck browser close") },
-  });
+  })
 
   try {
-    let caught: unknown;
+    let caught: unknown
     try {
       await runIsolatedPages({
         label: "isolated-retain-scratch",
@@ -726,54 +724,54 @@ test("unconfirmed browser retirement retains scratch directory", async () => {
         names: ["chromium"],
         lifecycle,
         async evaluate() {
-          return "ok";
+          return "ok"
         },
-      });
+      })
     } catch (error) {
-      caught = error;
+      caught = error
     }
-    expect(caught).toBeInstanceOf(Error);
-    expect(createdScratch()).toBeDefined();
-    expect(existsSync(createdScratch()!)).toBe(true);
+    expect(caught).toBeInstanceOf(Error)
+    expect(createdScratch()).toBeDefined()
+    expect(existsSync(createdScratch()!)).toBe(true)
   } finally {
-    await rm(scratchRoot, { recursive: true, force: true });
+    await rm(scratchRoot, { recursive: true, force: true })
   }
-});
+})
 
 async function waitForOutputLine(
   stream: ReadableStream<Uint8Array>,
   substring: string,
 ): Promise<string> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
   try {
     for (;;) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error(`Stream ended before ${substring}; output:\n${buffer}`);
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.includes(substring)) return buffer;
+      const { value, done } = await reader.read()
+      if (done) throw new Error(`Stream ended before ${substring}; output:\n${buffer}`)
+      buffer += decoder.decode(value, { stream: true })
+      if (buffer.includes(substring)) return buffer
     }
   } finally {
-    reader.releaseLock();
+    reader.releaseLock()
   }
 }
 
 async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void> {
-  const scratchRoot = await mkdtemp(join(tmpdir(), `waffle-isolated-sighup-${phase}-`));
-  const markerPath = join(scratchRoot, "cleanup.marker");
-  const disposeMarkerPath = join(scratchRoot, "dispose.marker");
-  const scratchPathFile = join(scratchRoot, "scratch.path");
-  const runnerModule = join(import.meta.dir, "isolated-page-runner.ts");
-  const readyToken = phase === "evaluate" ? "SIGHUP_EVAL_READY" : "SIGHUP_DISPOSE_READY";
+  const scratchRoot = await mkdtemp(join(tmpdir(), `waffle-isolated-sighup-${phase}-`))
+  const markerPath = join(scratchRoot, "cleanup.marker")
+  const disposeMarkerPath = join(scratchRoot, "dispose.marker")
+  const scratchPathFile = join(scratchRoot, "scratch.path")
+  const runnerModule = join(import.meta.dir, "isolated-page-runner.ts")
+  const readyToken = phase === "evaluate" ? "SIGHUP_EVAL_READY" : "SIGHUP_DISPOSE_READY"
   const evalBody =
     phase === "evaluate"
       ? `console.log(${JSON.stringify(readyToken)}); return await new Promise(() => {});`
-      : 'return "done";';
+      : 'return "done";'
   const disposeBody =
     phase === "dispose"
       ? `console.log(${JSON.stringify(readyToken)}); await new Response(Bun.stdin.stream()).text(); writeFileSync(disposeMarkerPath, "disposed");`
-      : 'writeFileSync(disposeMarkerPath, "disposed");';
+      : 'writeFileSync(disposeMarkerPath, "disposed");'
   const script = [
     'import { writeFileSync } from "node:fs";',
     'import { mkdir, mkdtemp, rm } from "node:fs/promises";',
@@ -821,39 +819,39 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
     `  async evaluate() { ${evalBody} },`,
     `  async dispose() { ${disposeBody} },`,
     "});",
-  ].join("\n");
+  ].join("\n")
 
   const child = Bun.spawn([process.execPath, "-e", script], {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
-  });
+  })
   try {
-    await waitForOutputLine(child.stdout, readyToken);
-    process.kill(child.pid, "SIGHUP");
+    await waitForOutputLine(child.stdout, readyToken)
+    process.kill(child.pid, "SIGHUP")
     if (phase === "dispose") {
-      await waitForOutputLine(child.stdout, "SIGHUP_RECEIVED");
-      await child.stdin.end();
+      await waitForOutputLine(child.stdout, "SIGHUP_RECEIVED")
+      await child.stdin.end()
     }
-    const exitCode = await child.exited;
-    expect(exitCode).not.toBe(0);
-    expect(existsSync(markerPath)).toBe(true);
-    expect(readFileSync(markerPath, "utf8")).toBe("cleaned");
-    expect(existsSync(disposeMarkerPath)).toBe(true);
-    expect(readFileSync(disposeMarkerPath, "utf8")).toBe("disposed");
-    const createdScratchDir = readFileSync(scratchPathFile, "utf8");
-    expect(existsSync(createdScratchDir)).toBe(false);
+    const exitCode = await child.exited
+    expect(exitCode).not.toBe(0)
+    expect(existsSync(markerPath)).toBe(true)
+    expect(readFileSync(markerPath, "utf8")).toBe("cleaned")
+    expect(existsSync(disposeMarkerPath)).toBe(true)
+    expect(readFileSync(disposeMarkerPath, "utf8")).toBe("disposed")
+    const createdScratchDir = readFileSync(scratchPathFile, "utf8")
+    expect(existsSync(createdScratchDir)).toBe(false)
   } finally {
     try {
-      child.kill("SIGKILL");
+      child.kill("SIGKILL")
     } catch {
       // Child already exited.
     }
-    await rm(scratchRoot, { recursive: true, force: true });
+    await rm(scratchRoot, { recursive: true, force: true })
   }
 }
 
 test("SIGHUP triggers and completes isolated-page runner cleanup during evaluation and dispose", async () => {
-  await verifySighupCleanup("evaluate");
-  await verifySighupCleanup("dispose");
-}, 30_000);
+  await verifySighupCleanup("evaluate")
+  await verifySighupCleanup("dispose")
+}, 30_000)

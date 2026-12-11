@@ -1,3 +1,3 @@
-import { impl } from "./disk-impl.ts";
+import { impl } from "./disk-impl.ts"
 
-export const other = (): string => impl("other");
+export const other = (): string => impl("other")

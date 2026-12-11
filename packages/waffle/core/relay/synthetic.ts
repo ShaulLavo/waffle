@@ -1,19 +1,19 @@
 // A synthetic `/etc` file another lane of the process opened. Its text is the same in every realm
 // (core/synthetic-files.ts), so this realm builds it locally; only the open description's offset
 // is shared, and the kernel serves it from the opener's cell (`ENDPOINT_IO`).
-import { EBADF } from "../control/errno.js";
-import { markUnmappableEndpoint } from "../descriptor-adopt.js";
-import type { DescriptorTable, Stream } from "../descriptors.js";
-import { createSyntheticFile } from "../devices.js";
-import type { AdoptedSlot, FileHandle } from "../filesystem.js";
-import type { EndpointRelay } from "./endpoint.js";
-import { DeviceEndpoint, deviceUnitOf } from "../slot-kind.js";
+import { EBADF } from "../control/errno.js"
+import { markUnmappableEndpoint } from "../descriptor-adopt.js"
+import type { DescriptorTable, Stream } from "../descriptors.js"
+import { createSyntheticFile } from "../devices.js"
+import type { AdoptedSlot, FileHandle } from "../filesystem.js"
+import type { EndpointRelay } from "./endpoint.js"
+import { DeviceEndpoint, deviceUnitOf } from "../slot-kind.js"
 import {
   syntheticFileFromCode,
   syntheticFileText,
   type SyntheticFileName,
-} from "../synthetic-files.js";
-import { VirtualWhence, type VirtualCursor } from "../virtual-cursor.js";
+} from "../synthetic-files.js"
+import { VirtualWhence, type VirtualCursor } from "../virtual-cursor.js"
 
 /** The offset of a description the kernel serves, named by the slot one binding holds. */
 class RelayedCursor implements VirtualCursor {
@@ -23,28 +23,28 @@ class RelayedCursor implements VirtualCursor {
   ) {}
 
   tell(): bigint | number {
-    const slot = this.relay.slotOf(this.handle);
-    return slot ? this.relay.tell(slot) : -EBADF;
+    const slot = this.relay.slotOf(this.handle)
+    return slot ? this.relay.tell(slot) : -EBADF
   }
 
   claim(_length: number, requested: number): number {
-    const slot = this.relay.slotOf(this.handle);
-    return slot ? this.relay.claim(slot, requested) : -EBADF;
+    const slot = this.relay.slotOf(this.handle)
+    return slot ? this.relay.claim(slot, requested) : -EBADF
   }
 
   seek(delta: bigint, whence: number): bigint | number {
-    const slot = this.relay.slotOf(this.handle);
-    if (!slot) return -EBADF;
+    const slot = this.relay.slotOf(this.handle)
+    if (!slot) return -EBADF
     // Reading the offset needs either right, as `fd_seek` by 0 from it does in the opener's lane.
-    if (delta === 0n && whence === VirtualWhence.CUR) return this.relay.tell(slot);
-    return this.relay.seek(slot, delta, whence);
+    if (delta === 0n && whence === VirtualWhence.CUR) return this.relay.tell(slot)
+    return this.relay.seek(slot, delta, whence)
   }
 
   remaining(): number {
-    const slot = this.relay.slotOf(this.handle);
-    if (!slot) return -EBADF;
-    const readiness = this.relay.readiness(slot);
-    return readiness.error === undefined ? (readiness.nbytes ?? 0) : -readiness.error;
+    const slot = this.relay.slotOf(this.handle)
+    if (!slot) return -EBADF
+    const readiness = this.relay.readiness(slot)
+    return readiness.error === undefined ? (readiness.nbytes ?? 0) : -readiness.error
   }
 }
 
@@ -63,8 +63,8 @@ function relayedSyntheticFile(
     ...createSyntheticFile(file, text, 0, new RelayedCursor(handle, relay)),
     kernelHandle: handle,
     withHandle: (next) => relayedSyntheticFile(file, text, next, relay),
-  };
-  return markUnmappableEndpoint(stream);
+  }
+  return markUnmappableEndpoint(stream)
 }
 
 /**
@@ -78,10 +78,10 @@ export function installRelayedSyntheticFiles(
   machineId: string | undefined,
 ): void {
   table.setDeviceMaterializer(DeviceEndpoint.SYNTHETIC_FILE, (slot: AdoptedSlot) => {
-    const file = syntheticFileFromCode(deviceUnitOf(slot.endpointId));
-    if (!slot.relay || file === undefined) return undefined;
-    const text = syntheticFileText(file, machineId);
-    if (text === undefined) return undefined;
-    return relayedSyntheticFile(file, text, slot.binding.handle, relay);
-  });
+    const file = syntheticFileFromCode(deviceUnitOf(slot.endpointId))
+    if (!slot.relay || file === undefined) return undefined
+    const text = syntheticFileText(file, machineId)
+    if (text === undefined) return undefined
+    return relayedSyntheticFile(file, text, slot.binding.handle, relay)
+  })
 }

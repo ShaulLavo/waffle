@@ -1,16 +1,16 @@
-import ast from "typescript-api";
+import ast from "typescript-api"
 
 export function member(node: ast.Node): { receiver: ast.Expression; name: string } | undefined {
   if (ast.isPropertyAccessExpression(node))
-    return { receiver: node.expression, name: node.name.text };
+    return { receiver: node.expression, name: node.name.text }
   if (ast.isElementAccessExpression(node) && node.argumentExpression) {
-    const key = node.argumentExpression;
+    const key = node.argumentExpression
     if (ast.isStringLiteral(key) || ast.isNoSubstitutionTemplateLiteral(key))
-      return { receiver: node.expression, name: key.text };
+      return { receiver: node.expression, name: key.text }
     if (key.getText() === "Symbol.species" || key.getText() === "Symbol.iterator")
-      return { receiver: node.expression, name: key.getText() };
+      return { receiver: node.expression, name: key.getText() }
   }
-  return undefined;
+  return undefined
 }
 
 function wrappedExpression(node: ast.Node): ast.Expression | undefined {
@@ -20,10 +20,10 @@ function wrappedExpression(node: ast.Node): ast.Expression | undefined {
     ast.isParenthesizedExpression(node) ||
     ast.isNonNullExpression(node)
   )
-    return node.expression;
+    return node.expression
 }
 
 export function unwrap(node: ast.Node): ast.Node {
-  const expression = wrappedExpression(node);
-  return expression ? unwrap(expression) : node;
+  const expression = wrappedExpression(node)
+  return expression ? unwrap(expression) : node
 }

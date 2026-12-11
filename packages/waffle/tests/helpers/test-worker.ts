@@ -1,7 +1,7 @@
-import type { afterEach } from "bun:test";
-import { drainGlobalWorkerRestores } from "./global-worker.js";
+import type { afterEach } from "bun:test"
+import { drainGlobalWorkerRestores } from "./global-worker.js"
 
-export { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./global-worker.js";
+export { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./global-worker.js"
 
 /**
  * Registers this test file's `afterEach` restore hook for `globalThis.Worker` and any abandoned
@@ -10,6 +10,6 @@ export { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./global-wo
  */
 export function useGlobalWorkerRestore(register: typeof afterEach): void {
   register(async () => {
-    await drainGlobalWorkerRestores();
-  });
+    await drainGlobalWorkerRestores()
+  })
 }

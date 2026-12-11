@@ -1,7 +1,7 @@
-import { fileURLToPath } from "node:url";
-import { navigateTestPage } from "../testing/browser-navigation.js";
-import { browserBundle } from "../testing/browser-runner-lifecycle.js";
-import { GpuQualificationLifecycle } from "./gpu-browser-qualification.js";
+import { fileURLToPath } from "node:url"
+import { navigateTestPage } from "../testing/browser-navigation.js"
+import { browserBundle } from "../testing/browser-runner-lifecycle.js"
+import { GpuQualificationLifecycle } from "./gpu-browser-qualification.js"
 
 export const copyDrawNativeControls = [
   "frame-copy",
@@ -35,7 +35,7 @@ export const copyDrawNativeControls = [
   "invalid-copy",
   "invalid-scissor",
   "webidl-viewport",
-];
+]
 
 export async function copyDrawNativeRoutes() {
   return {
@@ -43,29 +43,29 @@ export async function copyDrawNativeRoutes() {
     "/copy-draw.js": await browserBundle(
       fileURLToPath(new URL("./fixtures/gpu/copy-draw-native.ts", import.meta.url)),
     ),
-  };
-}
-async function main() {
-  const lifecycle = new GpuQualificationLifecycle(120_000);
-  try {
-    await lifecycle.init(process.env.TMPDIR ?? "/work/tmp");
-    const url = lifecycle.serve(await copyDrawNativeRoutes());
-    console.log(JSON.stringify({ phase: "setup", scratch: lifecycle.scratch, url }));
-    const browser = await lifecycle.launch("chromium");
-    const page = await browser.newPage();
-    await navigateTestPage(page, url);
-    const controls = process.argv.slice(2);
-    for (const control of controls.length ? controls : copyDrawNativeControls) {
-      const result: unknown = await page.evaluate(async (name) => {
-        const path = "/copy-draw.js";
-        const module: typeof import("./fixtures/gpu/copy-draw-native.js") = await import(path);
-        return module.copyDrawNativeControl(name);
-      }, control);
-      console.log(JSON.stringify({ browser: browser.version(), result }));
-    }
-  } finally {
-    await lifecycle.close();
-    console.log(JSON.stringify({ phase: "cleanup", removed: lifecycle.scratch, stopped: true }));
   }
 }
-if (import.meta.main) await main();
+async function main() {
+  const lifecycle = new GpuQualificationLifecycle(120_000)
+  try {
+    await lifecycle.init(process.env.TMPDIR ?? "/work/tmp")
+    const url = lifecycle.serve(await copyDrawNativeRoutes())
+    console.log(JSON.stringify({ phase: "setup", scratch: lifecycle.scratch, url }))
+    const browser = await lifecycle.launch("chromium")
+    const page = await browser.newPage()
+    await navigateTestPage(page, url)
+    const controls = process.argv.slice(2)
+    for (const control of controls.length ? controls : copyDrawNativeControls) {
+      const result: unknown = await page.evaluate(async (name) => {
+        const path = "/copy-draw.js"
+        const module: typeof import("./fixtures/gpu/copy-draw-native.js") = await import(path)
+        return module.copyDrawNativeControl(name)
+      }, control)
+      console.log(JSON.stringify({ browser: browser.version(), result }))
+    }
+  } finally {
+    await lifecycle.close()
+    console.log(JSON.stringify({ phase: "cleanup", removed: lifecycle.scratch, stopped: true }))
+  }
+}
+if (import.meta.main) await main()

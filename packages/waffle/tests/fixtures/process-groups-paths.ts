@@ -19,8 +19,8 @@ export const PG = {
   move: "/bin/pg-move",
   thread: "/bin/pg-thread",
   threads: "/bin/pg-threads",
-} as const;
-export const PG_GATED: readonly string[] = [PG.gatedSpin, PG.gatedTrue];
+} as const
+export const PG_GATED: readonly string[] = [PG.gatedSpin, PG.gatedTrue]
 /** The programs a scenario runs as its root. */
 export const PG_SCENARIOS = [
   PG.host,
@@ -30,4 +30,4 @@ export const PG_SCENARIOS = [
   PG.execFail,
   PG.move,
   PG.threads,
-];
+]

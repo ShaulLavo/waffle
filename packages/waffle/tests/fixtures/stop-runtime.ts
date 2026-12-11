@@ -1,13 +1,13 @@
-import wabt from "wabt";
-import { createRuntime, type Runtime } from "../../runtime.js";
+import wabt from "wabt"
+import { createRuntime, type Runtime } from "../../runtime.js"
 
 export async function compileWat(name: string, wat: string): Promise<Uint8Array<ArrayBuffer>> {
-  const compiler = await wabt();
-  const parsed = compiler.parseWat(name, wat, { threads: true });
+  const compiler = await wabt()
+  const parsed = compiler.parseWat(name, wat, { threads: true })
   try {
-    return new Uint8Array(parsed.toBinary({ log: false }).buffer.slice(0));
+    return new Uint8Array(parsed.toBinary({ log: false }).buffer.slice(0))
   } finally {
-    parsed.destroy();
+    parsed.destroy()
   }
 }
 
@@ -18,7 +18,7 @@ export function createStopRuntime(): Runtime {
       fs: new URL("../../browser/fs-worker.ts", import.meta.url),
       processOwner: new URL("../../browser/process-owner-worker.ts", import.meta.url),
     },
-  });
+  })
   runtime.registerAdapter("preview1", (context, service) =>
     service.launchWorker(context, {
       worker: new URL("../../browser/preview1-worker.ts", import.meta.url).href,
@@ -29,6 +29,6 @@ export function createStopRuntime(): Runtime {
         interruptible: context.interruptible,
       },
     }),
-  );
-  return runtime;
+  )
+  return runtime
 }

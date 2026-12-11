@@ -1,10 +1,10 @@
 export interface AwkCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly stdin?: string;
-  readonly files?: Readonly<Record<string, string>>;
-  readonly outputFiles?: readonly string[];
-  readonly cwd?: string;
+  readonly name: string
+  readonly args: readonly string[]
+  readonly stdin?: string
+  readonly files?: Readonly<Record<string, string>>
+  readonly outputFiles?: readonly string[]
+  readonly cwd?: string
 }
 
 export const awkCases: readonly AwkCase[] = [
@@ -165,7 +165,7 @@ export const awkCases: readonly AwkCase[] = [
   { name: "invalid program", args: ["{ print $1"], stdin: "value\n" },
   { name: "division by zero", args: ["BEGIN { print 1/0 }"] },
   { name: "negative field", args: ["{print $(-1)}"], stdin: "value\n" },
-];
+]
 
 export const unsupportedCases = [
   { name: "system", program: 'BEGIN { system("printf no") }', diagnostic: "system is unavailable" },
@@ -179,4 +179,4 @@ export const unsupportedCases = [
     program: 'BEGIN { print "no" | "cat" }',
     diagnostic: "command pipes are unavailable",
   },
-];
+]

@@ -1,7 +1,7 @@
-export const fileUtilityEnvironment = { PATH: "/usr/bin:/bin", HOME: "/home/user", LC_ALL: "C" };
+export const fileUtilityEnvironment = { PATH: "/usr/bin:/bin", HOME: "/home/user", LC_ALL: "C" }
 
-export const fileUtilityNames = ["touch", "rm", "cp", "mv"] as const;
-export type FileTree = Record<string, number[] | null>;
+export const fileUtilityNames = ["touch", "rm", "cp", "mv"] as const
+export type FileTree = Record<string, number[] | null>
 
 export const initialTree: FileTree = {
   nested: null,
@@ -12,7 +12,7 @@ export const initialTree: FileTree = {
   input: [0, 255, 13, 10, 195, 169],
   existing: [111, 108, 100],
   "-odd": [120],
-};
+}
 
 export const fileUtilityCases = [
   { name: "touch creates empty files in the working directory", script: "touch new nested/new" },
@@ -42,9 +42,9 @@ export const fileUtilityCases = [
   { name: "mv renames directories", script: "mv source renamed" },
   { name: "mv rejects missing sources", script: "mv missing renamed" },
   { name: "mv accepts an option terminator", script: "mv -- -odd renamed" },
-] as const;
+] as const
 
 export const fileUtilityMetadataGap = {
   name: "mv sees synthetic destination permissions as read-only",
   script: "mv input existing",
-};
+}

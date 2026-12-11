@@ -1,12 +1,12 @@
-import { qualificationRecord as record } from "./qualification-contract.js";
-import { desktopObservation } from "./desktop-fairness-observation.js";
-import { fairnessConnectionIds } from "./fairness-validation.js";
-import { assertRetired, assertTrianglePixels } from "../../gpu-browser-shared.js";
-import type { DesktopCaps } from "./desktop-fairness-contract.js";
+import { qualificationRecord as record } from "./qualification-contract.js"
+import { desktopObservation } from "./desktop-fairness-observation.js"
+import { fairnessConnectionIds } from "./fairness-validation.js"
+import { assertRetired, assertTrianglePixels } from "../../gpu-browser-shared.js"
+import type { DesktopCaps } from "./desktop-fairness-contract.js"
 
 export function desktopIdentity(value: unknown, token: string, caps: DesktopCaps) {
   const item = record(record(value).identity),
-    document = record(item.document);
+    document = record(item.document)
   if (
     item.token !== token ||
     item.caps !== caps ||
@@ -19,7 +19,7 @@ export function desktopIdentity(value: unknown, token: string, caps: DesktopCaps
     typeof document.userAgent !== "string" ||
     !document.userAgent
   )
-    throw new Error("Wrong desktop arm identity/document");
+    throw new Error("Wrong desktop arm identity/document")
   return {
     token,
     caps,
@@ -29,26 +29,26 @@ export function desktopIdentity(value: unknown, token: string, caps: DesktopCaps
       isolated: true,
       userAgent: document.userAgent,
     },
-  };
+  }
 }
-type Identity = ReturnType<typeof desktopIdentity>;
+type Identity = ReturnType<typeof desktopIdentity>
 function desktopResult(value: unknown, expected: Identity) {
   const item = record(value),
-    identity = desktopIdentity(value, expected.token, expected.caps);
+    identity = desktopIdentity(value, expected.token, expected.caps)
   if (
     identity.document.url !== expected.document.url ||
     identity.document.timeOrigin !== expected.document.timeOrigin ||
     identity.document.userAgent !== expected.document.userAgent
   )
-    throw new Error("Desktop arm changed document");
-  return item;
+    throw new Error("Desktop arm changed document")
+  return item
 }
 function nonnegative(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
 export function desktopExit(value: unknown) {
   const item = record(value),
-    exit = record(item.exit);
+    exit = record(item.exit)
   if (
     exit.kind !== "exited" ||
     exit.code !== 0 ||
@@ -57,21 +57,21 @@ export function desktopExit(value: unknown) {
     !Array.isArray(item.ownAuthority) ||
     !item.ownAuthority.length
   )
-    throw new Error("Missing desktop guest exit/own authority report");
+    throw new Error("Missing desktop guest exit/own authority report")
   for (const value of item.ownAuthority) {
-    const report = record(value);
+    const report = record(value)
     if (
       !Array.isArray(report.canaries) ||
       report.canaries.length < 10 ||
       !Array.isArray(report.leaks) ||
       report.leaks.length
     )
-      throw new Error("Desktop guest authority control failed");
+      throw new Error("Desktop guest authority control failed")
   }
 }
 export function desktopControl(value: unknown, identity: Identity) {
   const item = desktopResult(value, identity),
-    frame = record(item.frame);
+    frame = record(item.frame)
   if (
     !nonnegative(item.firstCompiledFrameMarkerMs) ||
     !String(record(item.incomplete).observerError).includes("positive coverage") ||
@@ -81,22 +81,22 @@ export function desktopControl(value: unknown, identity: Identity) {
     !Array.isArray(frame.errors) ||
     frame.errors.length
   )
-    throw new Error("Missing desktop positive/negative control");
+    throw new Error("Missing desktop positive/negative control")
 }
 export function desktopPixels(value: unknown, identity: Identity, colour: string) {
-  const pixels = record(desktopResult(value, identity).pixels);
+  const pixels = record(desktopResult(value, identity).pixels)
   const rgba = (value: unknown): value is number[] =>
     Array.isArray(value) &&
     value.length === 4 &&
     value.every(
       (byte: unknown) =>
         typeof byte === "number" && Number.isInteger(byte) && byte >= 0 && byte <= 255,
-    );
-  if (!rgba(pixels.center) || !rgba(pixels.corner)) throw new Error("Malformed desktop pixels");
-  assertTrianglePixels({ center: pixels.center, corner: pixels.corner }, colour);
+    )
+  if (!rgba(pixels.center) || !rgba(pixels.corner)) throw new Error("Malformed desktop pixels")
+  assertTrianglePixels({ center: pixels.center, corner: pixels.corner }, colour)
 }
 function desktopService(value: unknown, caps: DesktopCaps) {
-  const item = record(value);
+  const item = record(value)
   for (const key of [
     "connections",
     "devicesLive",
@@ -105,17 +105,17 @@ function desktopService(value: unknown, caps: DesktopCaps) {
     "presentCanvasesLive",
   ])
     if (!nonnegative(item[key]) || !Number.isSafeInteger(item[key]))
-      throw new Error("Malformed desktop service resources");
-  if (item.desktopCaps !== caps) throw new Error("Wrong desktop service caps");
-  return item;
+      throw new Error("Malformed desktop service resources")
+  if (item.desktopCaps !== caps) throw new Error("Wrong desktop service caps")
+  return item
 }
 export function desktopArmed(value: unknown, identity: Identity) {
-  const item = desktopResult(value, identity);
-  desktopExit(item.controlExit);
-  const armed = desktopService(item.armed, identity.caps);
-  assertRetired(armed);
+  const item = desktopResult(value, identity)
+  desktopExit(item.controlExit)
+  const armed = desktopService(item.armed, identity.caps)
+  assertRetired(armed)
   const state = desktopObservation(armed),
-    coverage = desktopObservation({ fairness: armed.coverage });
+    coverage = desktopObservation({ fairness: armed.coverage })
   if (
     !Number.isSafeInteger(state.epoch) ||
     state.epoch < 1 ||
@@ -134,10 +134,10 @@ export function desktopArmed(value: unknown, identity: Identity) {
       ),
     )
   )
-    throw new Error("Missing desktop native positive coverage/epoch");
+    throw new Error("Missing desktop native positive coverage/epoch")
   const ready = desktopService(item.ready, identity.caps),
-    snapshot = desktopObservation(ready);
-  const connections = fairnessConnectionIds(snapshot);
+    snapshot = desktopObservation(ready)
+  const connections = fairnessConnectionIds(snapshot)
   if (
     snapshot.epoch !== state.epoch ||
     !snapshot.armed ||
@@ -146,26 +146,26 @@ export function desktopArmed(value: unknown, identity: Identity) {
     ready.connections !== 2 ||
     ready.devicesLive !== 2
   )
-    throw new Error("Wrong desktop ready cohort/epoch");
-  return { epoch: state.epoch, connections };
+    throw new Error("Wrong desktop ready cohort/epoch")
+  return { epoch: state.epoch, connections }
 }
 export function desktopFinished(value: unknown, identity: Identity) {
-  const item = desktopResult(value, identity);
-  desktopService(item, identity.caps);
+  const item = desktopResult(value, identity)
+  desktopService(item, identity.caps)
   if (item.connections !== 1 || item.devicesLive !== 1 || item.frameTexturesLive !== 0)
-    throw new Error("Desktop finished resource state differs");
-  return desktopObservation(item);
+    throw new Error("Desktop finished resource state differs")
+  return desktopObservation(item)
 }
 export function desktopRetired(value: unknown, identity: Identity) {
-  const item = desktopResult(value, identity);
+  const item = desktopResult(value, identity)
   if (!Array.isArray(item.exits) || item.exits.length !== 2)
-    throw new Error("Missing desktop exits");
-  for (const exit of item.exits) desktopExit(exit);
-  desktopService(item.service, identity.caps);
-  assertRetired(item.service);
+    throw new Error("Missing desktop exits")
+  for (const exit of item.exits) desktopExit(exit)
+  desktopService(item.service, identity.caps)
+  assertRetired(item.service)
 }
 export function desktopCleanup(value: unknown, identity: Identity) {
-  const item = desktopResult(value, identity);
+  const item = desktopResult(value, identity)
   if (
     !Array.isArray(item.errors) ||
     item.errors.length ||
@@ -176,5 +176,5 @@ export function desktopCleanup(value: unknown, identity: Identity) {
         record(worker).stopped === true && typeof record(worker).url === "string",
     )
   )
-    throw new Error("Incomplete desktop cleanup");
+    throw new Error("Incomplete desktop cleanup")
 }

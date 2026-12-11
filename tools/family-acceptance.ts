@@ -1,4 +1,4 @@
-import type { Runtime } from "@waffle-os/runtime";
+import type { Runtime } from "@waffle-os/runtime"
 import {
   createSharedControlAllocator,
   createWorkerProcessTransport,
@@ -7,7 +7,7 @@ import {
   type ProcessExit,
   type RuntimeSupervisor,
   publishHostSpawn,
-} from "@waffle-os/runtime/adapter/host";
+} from "@waffle-os/runtime/adapter/host"
 import {
   DescriptorTable,
   FilesystemClient,
@@ -18,128 +18,128 @@ import {
   WorkerProcessClient,
   type WorkerProcessMessage,
   SignalClaim,
-} from "@waffle-os/runtime/adapter/worker";
+} from "@waffle-os/runtime/adapter/worker"
 import {
   installPrograms,
   type GuestLauncher,
   type ProgramInstallation,
   type ProgramPackage,
-} from "@waffle-os/runtime/programs";
-import cutTrFixture from "../packages/coreutils/fixtures/cut-tr.json" with { type: "json" };
-import { seedFindTree } from "../packages/findutils/provenance/bash/tests/helpers/find-cases.ts";
-import grepFixture from "../packages/grep/tests/fixtures/grep-usage-cases.json" with { type: "json" };
-import { rgCases } from "../packages/ripgrep/tests/helpers/rg-fixtures.ts";
+} from "@waffle-os/runtime/programs"
+import cutTrFixture from "../packages/coreutils/fixtures/cut-tr.json" with { type: "json" }
+import { seedFindTree } from "../packages/findutils/provenance/bash/tests/helpers/find-cases.ts"
+import grepFixture from "../packages/grep/tests/fixtures/grep-usage-cases.json" with { type: "json" }
+import { rgCases } from "../packages/ripgrep/tests/helpers/rg-fixtures.ts"
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-const PIPE_READ_RIGHTS = (1n << 1n) | (1n << 21n) | (1n << 27n);
-const FILE_READ_RIGHTS = PIPE_READ_RIGHTS | (1n << 2n) | (1n << 5n);
-const DIR_READ_RIGHTS = (1n << 14n) | (1n << 21n);
-const WRITE_RIGHTS = (1n << 6n) | (1n << 21n) | (1n << 27n);
-const PATH = "/usr/bin:/bin";
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+const PIPE_READ_RIGHTS = (1n << 1n) | (1n << 21n) | (1n << 27n)
+const FILE_READ_RIGHTS = PIPE_READ_RIGHTS | (1n << 2n) | (1n << 5n)
+const DIR_READ_RIGHTS = (1n << 14n) | (1n << 21n)
+const WRITE_RIGHTS = (1n << 6n) | (1n << 21n) | (1n << 27n)
+const PATH = "/usr/bin:/bin"
 
 export interface FamilyAcceptanceAssets {
-  readonly coreutils: ProgramPackage;
-  readonly findutils: ProgramPackage;
-  readonly grep: ProgramPackage;
-  readonly sed: ProgramPackage;
-  readonly ripgrep: ProgramPackage;
+  readonly coreutils: ProgramPackage
+  readonly findutils: ProgramPackage
+  readonly grep: ProgramPackage
+  readonly sed: ProgramPackage
+  readonly ripgrep: ProgramPackage
 }
 
 export interface LaunchRequest {
-  readonly executable: string;
-  readonly argv: string[];
-  readonly cwd: string;
-  readonly env: Record<string, string>;
-  readonly fds: DescriptorBinding[];
+  readonly executable: string
+  readonly argv: string[]
+  readonly cwd: string
+  readonly env: Record<string, string>
+  readonly fds: DescriptorBinding[]
 }
 
 interface LaunchRecord extends Omit<LaunchRequest, "fds"> {
-  readonly fds: readonly number[];
+  readonly fds: readonly number[]
 }
 
 export interface Execution {
-  readonly exit: ProcessExit;
-  readonly stdout: Uint8Array;
-  readonly stderr: Uint8Array;
-  readonly launches: readonly LaunchRecord[];
+  readonly exit: ProcessExit
+  readonly stdout: Uint8Array
+  readonly stderr: Uint8Array
+  readonly launches: readonly LaunchRecord[]
 }
 
 export interface RunningProgram {
-  readonly exit: Promise<ProcessExit>;
-  readonly interrupt: () => Promise<void>;
+  readonly exit: Promise<ProcessExit>
+  readonly interrupt: () => Promise<void>
 }
 
 export interface FamilyAcceptanceCase {
-  readonly name: string;
-  readonly family: keyof FamilyAcceptanceAssets;
-  readonly run: (session: FamilyAcceptanceSession) => Promise<void>;
+  readonly name: string
+  readonly family: keyof FamilyAcceptanceAssets
+  readonly run: (session: FamilyAcceptanceSession) => Promise<void>
 }
 
 export interface FamilyAcceptanceSession {
-  readonly runtime: Runtime;
-  readonly filesystem: Runtime["filesystem"];
-  readonly descriptors: DescriptorTable;
-  exec(request: LaunchRequest): Promise<Execution>;
-  spawn(request: LaunchRequest): Promise<RunningProgram>;
-  filledPipe(input: string | Uint8Array): number;
-  pipe(): ReturnType<WorkerPipeHost["createPipe"]>;
-  outputFile(path: string): Promise<number>;
-  inputFile(path: string, offset?: number, rights?: bigint): Promise<number>;
-  directoryFile(path: string, rights?: bigint): Promise<number>;
-  outputBytes(): { stdout: number; stderr: number };
-  resetOutput(): void;
-  waitForOutput(text: string): Promise<void>;
+  readonly runtime: Runtime
+  readonly filesystem: Runtime["filesystem"]
+  readonly descriptors: DescriptorTable
+  exec(request: LaunchRequest): Promise<Execution>
+  spawn(request: LaunchRequest): Promise<RunningProgram>
+  filledPipe(input: string | Uint8Array): number
+  pipe(): ReturnType<WorkerPipeHost["createPipe"]>
+  outputFile(path: string): Promise<number>
+  inputFile(path: string, offset?: number, rights?: bigint): Promise<number>
+  directoryFile(path: string, rights?: bigint): Promise<number>
+  outputBytes(): { stdout: number; stderr: number }
+  resetOutput(): void
+  waitForOutput(text: string): Promise<void>
   /** POSIX `umask` of the session's root process, which each program it spawns inherits. */
-  umask(mask: number): number;
-  dispose(): Promise<void>;
+  umask(mask: number): number
+  dispose(): Promise<void>
 }
 
 export interface FamilyAcceptanceOptions {
-  readonly runtime: Runtime;
-  readonly workerUrl: URL;
-  readonly assets: FamilyAcceptanceAssets;
-  readonly cases?: readonly FamilyAcceptanceCase[];
+  readonly runtime: Runtime
+  readonly workerUrl: URL
+  readonly assets: FamilyAcceptanceAssets
+  readonly cases?: readonly FamilyAcceptanceCase[]
 }
 
 interface InstalledSession {
-  readonly session: FamilyAcceptanceSession;
-  readonly installation: ProgramInstallation;
+  readonly session: FamilyAcceptanceSession
+  readonly installation: ProgramInstallation
 }
 
 interface ProgramAcceptanceOptions {
-  readonly runtime: Runtime;
-  readonly workerUrl: URL;
-  readonly packages: readonly ProgramPackage[];
-  readonly redirectFiles?: boolean;
+  readonly runtime: Runtime
+  readonly workerUrl: URL
+  readonly packages: readonly ProgramPackage[]
+  readonly redirectFiles?: boolean
 }
 
 function assert(value: unknown, message: string): asserts value {
-  if (!value) throw new Error(message);
+  if (!value) throw new Error(message)
 }
 
 function required<T>(value: T | undefined, label: string): T {
-  assert(value !== undefined, `Missing frozen fixture: ${label}`);
-  return value;
+  assert(value !== undefined, `Missing frozen fixture: ${label}`)
+  return value
 }
 
 function concat(chunks: readonly Uint8Array[]): Uint8Array {
-  const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const result = new Uint8Array(length);
-  let offset = 0;
+  const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0)
+  const result = new Uint8Array(length)
+  let offset = 0
   for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.length;
+    result.set(chunk, offset)
+    offset += chunk.length
   }
-  return result;
+  return result
 }
 
 function bytes(value: string | Uint8Array): Uint8Array {
-  return typeof value === "string" ? encoder.encode(value) : value;
+  return typeof value === "string" ? encoder.encode(value) : value
 }
 
 function base64(value: string): Uint8Array {
-  return Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+  return Uint8Array.from(atob(value), (character) => character.charCodeAt(0))
 }
 
 function request(
@@ -148,7 +148,7 @@ function request(
   fds: DescriptorBinding[] = [],
   closed: readonly number[] = [],
 ): LaunchRequest {
-  const program = required(argv[0], "argv[0]");
+  const program = required(argv[0], "argv[0]")
   return {
     executable: `/usr/bin/${program}`,
     argv,
@@ -158,7 +158,7 @@ function request(
       .filter((fd) => !closed.includes(fd) && !fds.some((binding) => binding.child === fd))
       .map((fd) => ({ child: fd, parent: fd }))
       .concat(fds),
-  };
+  }
 }
 
 function stdinRequest(
@@ -166,18 +166,18 @@ function stdinRequest(
   argv: string[],
   input: string | Uint8Array,
 ): LaunchRequest {
-  const parent = session.filledPipe(input);
-  return request(argv, "/", [{ child: 0, parent }]);
+  const parent = session.filledPipe(input)
+  return request(argv, "/", [{ child: 0, parent }])
 }
 
 function expectBytes(actual: Uint8Array, expected: string | Uint8Array, label: string) {
-  const wanted = bytes(expected);
+  const wanted = bytes(expected)
   assert(
     actual.length === wanted.length,
     `${label}: byte length ${actual.length} != ${wanted.length}; actual=${JSON.stringify(decoder.decode(actual))}`,
-  );
+  )
   for (let index = 0; index < actual.length; index++) {
-    assert(actual[index] === wanted[index], `${label}: byte ${index} differs`);
+    assert(actual[index] === wanted[index], `${label}: byte ${index} differs`)
   }
 }
 
@@ -185,25 +185,25 @@ function expectExit(exit: ProcessExit, code: number) {
   assert(
     exit.kind === "exited" && exit.code === code,
     `Unexpected process exit: ${JSON.stringify(exit)}`,
-  );
+  )
 }
 
 function normalizedEnv(env: Record<string, string>) {
-  return JSON.stringify(Object.entries(env).sort(([left], [right]) => left.localeCompare(right)));
+  return JSON.stringify(Object.entries(env).sort(([left], [right]) => left.localeCompare(right)))
 }
 
 function expectLaunch(result: Execution, expected: LaunchRequest) {
-  assert(result.launches.length === 1, `Expected one launch, got ${result.launches.length}`);
-  const actual = required(result.launches[0], "launch record");
-  assert(actual.executable === expected.executable, "Executable changed at launch");
-  assert(JSON.stringify(actual.argv) === JSON.stringify(expected.argv), "argv changed at launch");
-  assert(actual.cwd === expected.cwd, `cwd changed at launch: ${actual.cwd}`);
-  assert(normalizedEnv(actual.env) === normalizedEnv(expected.env), "env changed at launch");
+  assert(result.launches.length === 1, `Expected one launch, got ${result.launches.length}`)
+  const actual = required(result.launches[0], "launch record")
+  assert(actual.executable === expected.executable, "Executable changed at launch")
+  assert(JSON.stringify(actual.argv) === JSON.stringify(expected.argv), "argv changed at launch")
+  assert(actual.cwd === expected.cwd, `cwd changed at launch: ${actual.cwd}`)
+  assert(normalizedEnv(actual.env) === normalizedEnv(expected.env), "env changed at launch")
   assert(
     JSON.stringify(actual.fds) ===
       JSON.stringify(expected.fds.map((binding) => binding.child).sort((a, b) => a - b)),
     `Delivered descriptors changed: ${JSON.stringify(actual.fds)}`,
-  );
+  )
 }
 
 function expectExecution(
@@ -213,19 +213,19 @@ function expectExecution(
   stdout: string | Uint8Array,
   stderr: string | Uint8Array = "",
 ) {
-  expectExit(result.exit, status);
-  expectBytes(result.stdout, stdout, "stdout");
-  expectBytes(result.stderr, stderr, "stderr");
-  expectLaunch(result, launched);
+  expectExit(result.exit, status)
+  expectBytes(result.stdout, stdout, "stdout")
+  expectBytes(result.stderr, stderr, "stderr")
+  expectLaunch(result, launched)
 }
 
 interface Output {
-  readonly stdout: Uint8Array[];
-  readonly stderr: Uint8Array[];
+  readonly stdout: Uint8Array[]
+  readonly stderr: Uint8Array[]
 }
 
 class Session implements FamilyAcceptanceSession {
-  readonly filesystem: Runtime["filesystem"];
+  readonly filesystem: Runtime["filesystem"]
 
   constructor(
     readonly runtime: Runtime,
@@ -242,22 +242,22 @@ class Session implements FamilyAcceptanceSession {
     private readonly files: FilesystemClient,
     private readonly redirectFiles: boolean,
   ) {
-    this.filesystem = runtime.filesystem;
+    this.filesystem = runtime.filesystem
   }
 
   umask(mask: number): number {
-    return this.files.umask(mask);
+    return this.files.umask(mask)
   }
 
   private async flush() {
     for (;;) {
-      const message = this.notices.shift();
-      if (!message) return;
-      await this.service.runtimeMessage(message, this.pid);
+      const message = this.notices.shift()
+      if (!message) return
+      await this.service.runtimeMessage(message, this.pid)
     }
   }
 
-  private readonly children = new Set<number>();
+  private readonly children = new Set<number>()
 
   async spawn(launched: LaunchRequest): Promise<RunningProgram> {
     const child = await publishHostSpawn(this.client, this.pid, {
@@ -267,60 +267,60 @@ class Session implements FamilyAcceptanceSession {
       cwd: launched.cwd,
       job: -1,
       fds: launched.fds,
-    });
-    this.children.add(child);
-    await this.flush();
-    await this.service.admitted(child);
+    })
+    this.children.add(child)
+    await this.flush()
+    await this.service.admitted(child)
     return {
       interrupt: () => this.service.kill(child, 2),
       exit: this.supervisor
         .waitForExit(this.pid, child)
         .then(async (exit) => {
-          this.client.wait(this.pid, child);
-          await this.flush();
-          return exit;
+          this.client.wait(this.pid, child)
+          await this.flush()
+          return exit
         })
         .finally(() => {
-          this.children.delete(child);
+          this.children.delete(child)
         }),
-    };
+    }
   }
 
   async exec(launched: LaunchRequest): Promise<Execution> {
-    const stdout = this.output.stdout.length;
-    const stderr = this.output.stderr.length;
-    const launches = this.launches.length;
-    const running = await this.spawn(launched);
+    const stdout = this.output.stdout.length
+    const stderr = this.output.stderr.length
+    const launches = this.launches.length
+    const running = await this.spawn(launched)
     return {
       exit: await running.exit,
       stdout: concat(this.output.stdout.slice(stdout)),
       stderr: concat(this.output.stderr.slice(stderr)),
       launches: this.launches.slice(launches),
-    };
+    }
   }
 
   filledPipe(input: string | Uint8Array): number {
-    const [reader, writer] = this.pipes.createPipe();
-    const payload = bytes(input);
-    assert(writer.write([payload]) === payload.length, "Short acceptance pipe write");
-    writer.close?.();
-    return this.descriptors.open(reader, PIPE_READ_RIGHTS, 0n);
+    const [reader, writer] = this.pipes.createPipe()
+    const payload = bytes(input)
+    assert(writer.write([payload]) === payload.length, "Short acceptance pipe write")
+    writer.close?.()
+    return this.descriptors.open(reader, PIPE_READ_RIGHTS, 0n)
   }
 
   pipe() {
-    return this.pipes.createPipe();
+    return this.pipes.createPipe()
   }
 
   async outputFile(path: string) {
-    return this.openPathDescriptor(path, "file", WRITE_RIGHTS, 0);
+    return this.openPathDescriptor(path, "file", WRITE_RIGHTS, 0)
   }
 
   async inputFile(path: string, offset = 0, rights = FILE_READ_RIGHTS) {
-    return this.openPathDescriptor(path, "file", rights, offset);
+    return this.openPathDescriptor(path, "file", rights, offset)
   }
 
   async directoryFile(path: string, rights = DIR_READ_RIGHTS) {
-    return this.openPathDescriptor(path, "directory", rights, 0);
+    return this.openPathDescriptor(path, "directory", rights, 0)
   }
 
   private async openPathDescriptor(
@@ -329,30 +329,30 @@ class Session implements FamilyAcceptanceSession {
     rights: bigint,
     offset: number,
   ) {
-    assert(this.redirectFiles, "Expected a session with redirected files");
-    const files = this.files;
-    const slash = path.lastIndexOf("/");
-    assert(slash >= 0 && slash < path.length - 1, "Expected a non-root path");
-    const directory = files.preopen(path.slice(0, slash) || "/");
-    files.retain(directory);
+    assert(this.redirectFiles, "Expected a session with redirected files")
+    const files = this.files
+    const slash = path.lastIndexOf("/")
+    assert(slash >= 0 && slash < path.length - 1, "Expected a non-root path")
+    const directory = files.preopen(path.slice(0, slash) || "/")
+    files.retain(directory)
     try {
-      const resolved = files.resolve(directory, path.slice(slash + 1));
-      assert(typeof resolved === "object" && resolved.node !== undefined, `Cannot open ${path}`);
-      const handle = resolved.node;
-      files.retain(handle);
+      const resolved = files.resolve(directory, path.slice(slash + 1))
+      assert(typeof resolved === "object" && resolved.node !== undefined, `Cannot open ${path}`)
+      const handle = resolved.node
+      files.retain(handle)
       try {
-        if (kind === "file" && offset !== 0) files.seek(handle, BigInt(offset), "set");
+        if (kind === "file" && offset !== 0) files.seek(handle, BigInt(offset), "set")
         const resource =
           kind === "file"
             ? ({ kind: "file", handle, append: false } as const)
-            : ({ kind: "directory", handle } as const);
-        return this.descriptors.open(resource, rights, 0n, () => files.release(handle));
+            : ({ kind: "directory", handle } as const)
+        return this.descriptors.open(resource, rights, 0n, () => files.release(handle))
       } catch (error) {
-        files.release(handle);
-        throw error;
+        files.release(handle)
+        throw error
       }
     } finally {
-      files.release(directory);
+      files.release(directory)
     }
   }
 
@@ -360,37 +360,37 @@ class Session implements FamilyAcceptanceSession {
     return {
       stdout: this.output.stdout.reduce((sum, bytes) => sum + bytes.length, 0),
       stderr: this.output.stderr.reduce((sum, bytes) => sum + bytes.length, 0),
-    };
+    }
   }
 
   resetOutput() {
-    this.output.stdout.length = 0;
-    this.output.stderr.length = 0;
-    this.launches.length = 0;
+    this.output.stdout.length = 0
+    this.output.stderr.length = 0
+    this.launches.length = 0
   }
 
   async waitForOutput(text: string) {
-    const deadline = performance.now() + 10_000;
+    const deadline = performance.now() + 10_000
     while (!decoder.decode(concat(this.output.stdout)).includes(text)) {
-      assert(performance.now() < deadline, `Timed out waiting for output: ${text}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert(performance.now() < deadline, `Timed out waiting for output: ${text}`)
+      await new Promise((resolve) => setTimeout(resolve, 5))
     }
   }
 
   async dispose() {
     try {
-      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, 9)));
-      this.children.clear();
+      await Promise.all(Array.from(this.children, (child) => this.service.kill(child, 9)))
+      this.children.clear()
     } finally {
-      this.descriptors.dispose();
-      this.files.dispose();
+      this.descriptors.dispose()
+      this.files.dispose()
     }
   }
 }
 
 function recordOutput(output: Output, fd: number, payload: Uint8Array) {
-  if (fd === 1) output.stdout.push(Uint8Array.from(payload));
-  else if (fd === 2) output.stderr.push(Uint8Array.from(payload));
+  if (fd === 1) output.stdout.push(Uint8Array.from(payload))
+  else if (fd === 2) output.stderr.push(Uint8Array.from(payload))
 }
 
 async function createSession(
@@ -398,24 +398,24 @@ async function createSession(
   launches: LaunchRecord[],
   redirectFiles: boolean,
 ): Promise<Session> {
-  const service = await runtime.processes();
+  const service = await runtime.processes()
   const transport = createWorkerProcessTransport({
     pid: runtime.identities.pid(),
     job: runtime.identities.job(),
     identity: runtime.identities.buffer,
-  });
-  const rootFilesystem = runtime.filesystem.createIdentity();
-  transport.data = { filesystem: rootFilesystem };
-  const output: Output = { stdout: [], stderr: [] };
+  })
+  const rootFilesystem = runtime.filesystem.createIdentity()
+  transport.data = { filesystem: rootFilesystem }
+  const output: Output = { stdout: [], stderr: [] }
   await service.adoptRuntimeRoot(transport, {
     memory: [],
     output: (fd, payload) => recordOutput(output, fd, payload),
-  });
-  const notices: WorkerProcessMessage[] = [];
-  const descriptors = new DescriptorTable();
+  })
+  const notices: WorkerProcessMessage[] = []
+  const descriptors = new DescriptorTable()
   // One client per root lane: reconnecting the same identity would restart its request numbering.
   // Redirected files are the root's own descriptors: SPAWN_FDS clones them from its VFS pid.
-  const files = new FilesystemClient(runtime.filesystem.connect(rootFilesystem));
+  const files = new FilesystemClient(runtime.filesystem.connect(rootFilesystem))
   try {
     const pipes = new WorkerPipeHost({
       allocateShared: createSharedControlAllocator(
@@ -426,7 +426,7 @@ async function createSession(
       registry: workerProcessPipeRegistry(transport),
       // The root's pipes reach the owner on its image's attachment port, as a guest's would.
       notice: (handle) => ownerAttachmentPort(service.processOwner(transport.pid)).postPipe(handle),
-    });
+    })
     for (const fd of [0, 1, 2]) {
       descriptors.openAt(
         fd,
@@ -438,9 +438,9 @@ async function createSession(
         },
         fd === 0 ? PIPE_READ_RIGHTS : WRITE_RIGHTS,
         0n,
-      );
+      )
     }
-    const terminalCodec = createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() });
+    const terminalCodec = createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() })
     const client = new WorkerProcessClient({
       transport,
       descriptors,
@@ -459,8 +459,8 @@ async function createSession(
           }
         : {}),
       postMessage: (message) => notices.push(message),
-    });
-    const supervisor = await service.ready();
+    })
+    const supervisor = await service.ready()
     return new Session(
       runtime,
       service,
@@ -474,19 +474,19 @@ async function createSession(
       output,
       files,
       redirectFiles,
-    );
+    )
   } catch (error) {
-    descriptors.dispose();
-    files.dispose();
-    throw error;
+    descriptors.dispose()
+    files.dispose()
+    throw error
   }
 }
 
 async function createInstalledSession(
   options: ProgramAcceptanceOptions,
 ): Promise<InstalledSession> {
-  const { runtime, packages, workerUrl, redirectFiles = false } = options;
-  const launches: LaunchRecord[] = [];
+  const { runtime, packages, workerUrl, redirectFiles = false } = options
+  const launches: LaunchRecord[] = []
   const launcher: GuestLauncher = (context, service) => {
     launches.push({
       executable: context.request.executable,
@@ -495,7 +495,7 @@ async function createInstalledSession(
       env: { ...context.request.env },
       // The broker consumes request bindings; the installed descriptor table is authoritative.
       fds: context.descriptors.inheritable(),
-    });
+    })
     return service.launchWorker(context, {
       worker: workerUrl.href,
       request: {
@@ -504,57 +504,57 @@ async function createInstalledSession(
         env: context.request.env,
         interruptible: context.interruptible,
       },
-    });
-  };
-  const installation = await installPrograms(runtime, packages, { launcher });
+    })
+  }
+  const installation = await installPrograms(runtime, packages, { launcher })
   try {
-    return { session: await createSession(runtime, launches, redirectFiles), installation };
+    return { session: await createSession(runtime, launches, redirectFiles), installation }
   } catch (error) {
-    await installation.dispose();
-    throw error;
+    await installation.dispose()
+    throw error
   }
 }
 
 async function runCases(session: FamilyAcceptanceSession, cases: readonly FamilyAcceptanceCase[]) {
-  const completed: string[] = [];
-  const errors: unknown[] = [];
+  const completed: string[] = []
+  const errors: unknown[] = []
   for (const acceptanceCase of cases) {
-    const error = await runCase(session, acceptanceCase);
-    if (error) errors.push(error);
-    else completed.push(acceptanceCase.name);
+    const error = await runCase(session, acceptanceCase)
+    if (error) errors.push(error)
+    else completed.push(acceptanceCase.name)
   }
   if (errors.length)
     throw new AggregateError(
       errors,
       `Family acceptance failures; completed ${completed.length}/${cases.length}`,
-    );
-  return completed;
+    )
+  return completed
 }
 
 export async function runFamilyAcceptance(options: FamilyAcceptanceOptions): Promise<string[]> {
-  const { assets } = options;
-  const packages = [assets.coreutils, assets.findutils, assets.grep, assets.sed, assets.ripgrep];
+  const { assets } = options
+  const packages = [assets.coreutils, assets.findutils, assets.grep, assets.sed, assets.ripgrep]
   return withProgramAcceptance({ ...options, packages }, (session) =>
     runCases(session, options.cases ?? familyAcceptanceCases),
-  );
+  )
 }
 
 export async function withProgramAcceptance<Result>(
   options: ProgramAcceptanceOptions,
   run: (session: FamilyAcceptanceSession) => Promise<Result>,
 ): Promise<Result> {
-  const { session, installation } = await createInstalledSession(options);
+  const { session, installation } = await createInstalledSession(options)
   try {
-    return await run(session);
+    return await run(session)
   } finally {
     try {
-      await session.dispose();
+      await session.dispose()
       assert(
         session.descriptors.inheritable().length === 0,
         "Acceptance descriptors survived disposal",
-      );
+      )
     } finally {
-      await installation.dispose();
+      await installation.dispose()
     }
   }
 }
@@ -563,50 +563,50 @@ async function coreutils(session: FamilyAcceptanceSession) {
   const fixture = required(
     cutTrFixture.cases.find((entry) => entry.name === "cut relative file cwd"),
     "cut relative file cwd",
-  );
-  await session.filesystem.mkdirp("/work");
-  await session.filesystem.writeFile("/work/cut-input", "a:b:c\n");
-  const launched = request(["cut", "-d:", "-f2", "cut-input"], "/work");
-  const result = await session.exec(launched);
-  expectExecution(result, launched, fixture.status, base64(fixture.stdoutBase64));
+  )
+  await session.filesystem.mkdirp("/work")
+  await session.filesystem.writeFile("/work/cut-input", "a:b:c\n")
+  const launched = request(["cut", "-d:", "-f2", "cut-input"], "/work")
+  const result = await session.exec(launched)
+  expectExecution(result, launched, fixture.status, base64(fixture.stdoutBase64))
 }
 
 async function find(session: FamilyAcceptanceSession) {
-  await seedFindTree(session.runtime);
-  const launched = request(["find", "sub", "-type", "f", "-size", "2c"], "/tree");
-  const result = await session.exec(launched);
-  expectExecution(result, launched, 0, "sub/b.txt\n");
+  await seedFindTree(session.runtime)
+  const launched = request(["find", "sub", "-type", "f", "-size", "2c"], "/tree")
+  const result = await session.exec(launched)
+  expectExecution(result, launched, 0, "sub/b.txt\n")
 }
 
 async function xargs(session: FamilyAcceptanceSession) {
-  const launched = stdinRequest(session, ["xargs"], "one two\nthree\n");
-  expectExecution(await session.exec(launched), launched, 0, "one two three\n");
+  const launched = stdinRequest(session, ["xargs"], "one two\nthree\n")
+  expectExecution(await session.exec(launched), launched, 0, "one two three\n")
 }
 
 async function grep(session: FamilyAcceptanceSession) {
   const fixture = required(
     grepFixture.find((entry) => entry.name === "numbered inverted ignore case"),
     "numbered inverted ignore case",
-  );
-  const launched = stdinRequest(session, ["grep", "-nvi", "hit"], "hit\nMISS\nHIT\n");
-  const result = await session.exec(launched);
-  expectExecution(result, launched, fixture.status, fixture.stdout);
-  assert(!fixture.stderrPresent, "Frozen grep case unexpectedly requires stderr");
+  )
+  const launched = stdinRequest(session, ["grep", "-nvi", "hit"], "hit\nMISS\nHIT\n")
+  const result = await session.exec(launched)
+  expectExecution(result, launched, fixture.status, fixture.stdout)
+  assert(!fixture.stderrPresent, "Frozen grep case unexpectedly requires stderr")
 }
 
 async function sed(session: FamilyAcceptanceSession) {
-  const launched = stdinRequest(session, ["sed", "s/foo/ONE/"], "foo\nbar");
-  expectExecution(await session.exec(launched), launched, 0, "ONE\nbar");
+  const launched = stdinRequest(session, ["sed", "s/foo/ONE/"], "foo\nbar")
+  expectExecution(await session.exec(launched), launched, 0, "ONE\nbar")
 }
 
 async function ripgrep(session: FamilyAcceptanceSession) {
   const fixture = required(
     rgCases.find((entry) => entry.name === "explicit stdin"),
     "ripgrep explicit stdin",
-  );
-  const launched = stdinRequest(session, ["rg", "-n", "needle", "-"], fixture.stdin);
-  const result = await session.exec(launched);
-  expectExecution(result, launched, fixture.status, fixture.stdout, fixture.error);
+  )
+  const launched = stdinRequest(session, ["rg", "-n", "needle", "-"], fixture.stdin)
+  const result = await session.exec(launched)
+  expectExecution(result, launched, fixture.status, fixture.stdout, fixture.error)
 }
 
 export async function checkSearchStreams(
@@ -614,43 +614,43 @@ export async function checkSearchStreams(
   tool: "grep" | "rg",
   flags: readonly string[],
 ) {
-  const cwd = `/${tool}-stream`;
-  const file = "x".repeat(180);
-  const outputPath = `${cwd}/output`;
-  const argv: string[] = [tool];
-  await session.filesystem.mkdirp(cwd);
-  const largeLines = 17 * 1024;
+  const cwd = `/${tool}-stream`
+  const file = "x".repeat(180)
+  const outputPath = `${cwd}/output`
+  const argv: string[] = [tool]
+  await session.filesystem.mkdirp(cwd)
+  const largeLines = 17 * 1024
   await session.filesystem.writeFile(
     `${cwd}/large`,
     `${"x".padEnd(1023, " ")}\n`.repeat(largeLines),
-  );
-  const count = request(argv.concat(flags, "-H", "-c", "x", "large"), cwd);
-  expectExecution(await session.exec(count), count, 0, `large:${largeLines}\n`);
+  )
+  const count = request(argv.concat(flags, "-H", "-c", "x", "large"), cwd)
+  expectExecution(await session.exec(count), count, 0, `large:${largeLines}\n`)
 
-  const outputLines = 200_000;
-  await session.filesystem.writeFile(`${cwd}/${file}`, "x\n".repeat(outputLines));
-  await session.filesystem.writeFile(outputPath, "");
-  const parent = await session.outputFile(outputPath);
+  const outputLines = 200_000
+  await session.filesystem.writeFile(`${cwd}/${file}`, "x\n".repeat(outputLines))
+  await session.filesystem.writeFile(outputPath, "")
+  const parent = await session.outputFile(outputPath)
   try {
-    const search = request(argv.concat(flags, "-H", "x", file), cwd, [{ child: 1, parent }]);
-    expectExecution(await session.exec(search), search, 0, "");
-    const output = await session.filesystem.stat(outputPath);
-    assert(output?.size === outputLines * `${file}:x\n`.length, `Incomplete ${tool} output`);
+    const search = request(argv.concat(flags, "-H", "x", file), cwd, [{ child: 1, parent }])
+    expectExecution(await session.exec(search), search, 0, "")
+    const output = await session.filesystem.stat(outputPath)
+    assert(output?.size === outputLines * `${file}:x\n`.length, `Incomplete ${tool} output`)
   } finally {
-    session.descriptors.close(parent);
+    session.descriptors.close(parent)
   }
 }
 
 async function envDescriptors(session: FamilyAcceptanceSession) {
-  const seven = session.filledPipe("one\ntwo\n");
-  const forwarded = request(["env", "grep", "tw", "/dev/fd/7"], "/", [{ child: 7, parent: seven }]);
-  const forwardedResult = await session.exec(forwarded);
+  const seven = session.filledPipe("one\ntwo\n")
+  const forwarded = request(["env", "grep", "tw", "/dev/fd/7"], "/", [{ child: 7, parent: seven }])
+  const forwardedResult = await session.exec(forwarded)
   expectExecution(
     { ...forwardedResult, launches: forwardedResult.launches.slice(0, 1) },
     forwarded,
     0,
     "two\n",
-  );
+  )
   expectLaunch(
     { ...forwardedResult, launches: forwardedResult.launches.slice(1) },
     {
@@ -660,27 +660,27 @@ async function envDescriptors(session: FamilyAcceptanceSession) {
       env: forwarded.env,
       fds: [0, 1, 2, 7].map((fd) => ({ child: fd, parent: fd })),
     },
-  );
-  const unbound = request(["cat", "/dev/fd/5"]);
-  const missing = await session.exec(unbound);
-  expectExit(missing.exit, 1);
-  expectBytes(missing.stdout, "", "unbound descriptor stdout");
-  expectLaunch(missing, unbound);
+  )
+  const unbound = request(["cat", "/dev/fd/5"])
+  const missing = await session.exec(unbound)
+  expectExit(missing.exit, 1)
+  expectBytes(missing.stdout, "", "unbound descriptor stdout")
+  expectLaunch(missing, unbound)
 }
 
 async function interruption(session: FamilyAcceptanceSession) {
-  session.resetOutput();
-  const [reader, writer] = session.pipe();
+  session.resetOutput()
+  const [reader, writer] = session.pipe()
   try {
-    const first = encoder.encode("first\n");
-    assert(writer.write([first]) === first.length, "Short interruption pipe write");
-    const stdin = session.descriptors.open(reader, PIPE_READ_RIGHTS, 0n);
-    const running = await session.spawn(request(["cat"], "/", [{ child: 0, parent: stdin }]));
-    await session.waitForOutput("first\n");
-    await running.interrupt();
-    expectExit(await running.exit, 130);
+    const first = encoder.encode("first\n")
+    assert(writer.write([first]) === first.length, "Short interruption pipe write")
+    const stdin = session.descriptors.open(reader, PIPE_READ_RIGHTS, 0n)
+    const running = await session.spawn(request(["cat"], "/", [{ child: 0, parent: stdin }]))
+    await session.waitForOutput("first\n")
+    await running.interrupt()
+    expectExit(await running.exit, 130)
   } finally {
-    writer.close?.();
+    writer.close?.()
   }
 }
 
@@ -700,91 +700,91 @@ export const familyAcceptanceCases: readonly FamilyAcceptanceCase[] = [
     run: envDescriptors,
   },
   { name: "cat interrupted on an open pipe", family: "coreutils", run: interruption },
-];
+]
 
 async function ordinaryCooperative(session: FamilyAcceptanceSession) {
-  await session.filesystem.writeFile("/family-lines", "alpha\nbeta\n");
+  await session.filesystem.writeFile("/family-lines", "alpha\nbeta\n")
   for (const executable of ["/usr/bin/cat", "/bin/cat"]) {
-    const launched = { ...request(["cat", "/family-lines"]), executable };
-    expectExecution(await session.exec(launched), launched, 0, "alpha\nbeta\n");
+    const launched = { ...request(["cat", "/family-lines"]), executable }
+    expectExecution(await session.exec(launched), launched, 0, "alpha\nbeta\n")
   }
-  const seq = request(["seq", "3"]);
-  expectExecution(await session.exec(seq), seq, 0, "1\n2\n3\n");
-  const tail = request(["tail", "-n", "1", "/family-lines"]);
-  expectExecution(await session.exec(tail), tail, 0, "beta\n");
-  const mkdir = request(["mkdir", "-p", "/made/by/guest"]);
-  expectExecution(await session.exec(mkdir), mkdir, 0, "");
+  const seq = request(["seq", "3"])
+  expectExecution(await session.exec(seq), seq, 0, "1\n2\n3\n")
+  const tail = request(["tail", "-n", "1", "/family-lines"])
+  expectExecution(await session.exec(tail), tail, 0, "beta\n")
+  const mkdir = request(["mkdir", "-p", "/made/by/guest"])
+  expectExecution(await session.exec(mkdir), mkdir, 0, "")
   assert(
     (await session.filesystem.lookup("/made/by/guest"))?.kind === "dir",
     "mkdir did not create its directory",
-  );
+  )
 }
 
 async function which(session: FamilyAcceptanceSession) {
-  const launched = request(["which", "grep", "env"]);
-  expectExecution(await session.exec(launched), launched, 0, "/usr/bin/grep\n/usr/bin/env\n");
-  await whichThroughSymlink(session);
+  const launched = request(["which", "grep", "env"])
+  expectExecution(await session.exec(launched), launched, 0, "/usr/bin/grep\n/usr/bin/env\n")
+  await whichThroughSymlink(session)
 }
 
 async function seedSymlinks(runtime: Runtime, links: readonly (readonly [string, string])[]) {
   const files = new FilesystemClient(
     runtime.filesystem.connect(runtime.filesystem.createIdentity()),
-  );
+  )
   try {
-    const root = files.preopen("/");
-    files.retain(root);
+    const root = files.preopen("/")
+    files.retain(root)
     for (const [path, target] of links) {
-      const destination = files.resolve(root, path.slice(1));
-      assert(typeof destination === "object", `Cannot resolve symlink path: ${path}`);
-      const status = files.symlink(destination, target);
-      assert(status === 0, `Cannot create symlink: ${path}`);
+      const destination = files.resolve(root, path.slice(1))
+      assert(typeof destination === "object", `Cannot resolve symlink path: ${path}`)
+      const status = files.symlink(destination, target)
+      assert(status === 0, `Cannot create symlink: ${path}`)
     }
   } finally {
-    files.dispose();
+    files.dispose()
   }
 }
 
 async function whichThroughSymlink(session: FamilyAcceptanceSession) {
-  const fixture = "/family-which-symlink";
-  const cwd = `${fixture}/work`;
-  const real = `${fixture}/real`;
+  const fixture = "/family-which-symlink"
+  const cwd = `${fixture}/work`
+  const real = `${fixture}/real`
   try {
-    await session.filesystem.mkdirp(cwd);
-    await session.filesystem.mkdirp(`${real}/bin`);
+    await session.filesystem.mkdirp(cwd)
+    await session.filesystem.mkdirp(`${real}/bin`)
     await seedSymlinks(session.runtime, [
       [`${cwd}/bin-link`, `${real}/bin`],
       [`${real}/seq`, "/usr/bin/seq"],
       [`${cwd}/seq`, "/usr/bin/echo"],
-    ]);
-    const query = request(["which", "seq"], cwd);
-    query.env.PATH = "bin-link/..";
-    const found = await session.exec(query);
-    expectExit(found.exit, 0);
+    ])
+    const query = request(["which", "seq"], cwd)
+    query.env.PATH = "bin-link/.."
+    const found = await session.exec(query)
+    expectExit(found.exit, 0)
     const replay = {
       ...request(["seq", "3"], cwd),
       executable: decoder.decode(found.stdout).trimEnd(),
-    };
-    expectExecution(await session.exec(replay), replay, 0, "1\n2\n3\n");
-    expectExecution(found, query, 0, `${cwd}/bin-link/../seq\n`);
+    }
+    expectExecution(await session.exec(replay), replay, 0, "1\n2\n3\n")
+    expectExecution(found, query, 0, `${cwd}/bin-link/../seq\n`)
   } finally {
-    await session.filesystem.remove(fixture);
+    await session.filesystem.remove(fixture)
   }
 }
 
 async function closedStdout(session: FamilyAcceptanceSession) {
-  const launched = request(["seq", "3"], "/", [], [1]);
-  const result = await session.exec(launched);
-  expectExit(result.exit, 1);
-  expectBytes(result.stdout, "", "closed stdout");
-  expectLaunch(result, launched);
+  const launched = request(["seq", "3"], "/", [], [1])
+  const result = await session.exec(launched)
+  expectExit(result.exit, 1)
+  expectBytes(result.stdout, "", "closed stdout")
+  expectLaunch(result, launched)
 }
 
 async function runCase(session: FamilyAcceptanceSession, acceptanceCase: FamilyAcceptanceCase) {
   try {
-    await acceptanceCase.run(session);
-    console.log(`Passed family acceptance: ${acceptanceCase.name}`);
-    return undefined;
+    await acceptanceCase.run(session)
+    console.log(`Passed family acceptance: ${acceptanceCase.name}`)
+    return undefined
   } catch (error) {
-    return new Error(acceptanceCase.name, { cause: error });
+    return new Error(acceptanceCase.name, { cause: error })
   }
 }

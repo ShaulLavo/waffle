@@ -2,19 +2,19 @@
 // output each mode must print, and what the launch's egress record must have been asked. The
 // caller supplies the worlds behind the record: lab DNS zones for `resolve`, and a UDP echo peer
 // at 198.51.100.7:7000 for `datagram`, over host sockets under Bun or in-page transports.
-import type { Runtime } from "@waffle-os/runtime";
-import type { GuestLauncher } from "@waffle-os/runtime/programs";
-import { installPython } from "@waffle-os/python/install";
-import { PYTHON_PATH } from "@waffle-os/python";
-import type { DnsCall, DnsWorld } from "../../waffle/tests/dns-world.ts";
-import type { UdpEgressWorld } from "../../waffle/tests/udp-egress-world.ts";
-import assert from "../../../tools/test-assert.ts";
+import type { Runtime } from "@waffle-os/runtime"
+import type { GuestLauncher } from "@waffle-os/runtime/programs"
+import { installPython } from "@waffle-os/python/install"
+import { PYTHON_PATH } from "@waffle-os/python"
+import type { DnsCall, DnsWorld } from "../../waffle/tests/dns-world.ts"
+import type { UdpEgressWorld } from "../../waffle/tests/udp-egress-world.ts"
+import assert from "../../../tools/test-assert.ts"
 
-const SCRIPT = "/home/guest/net.py";
-const OUTPUT_LIMIT = 16_384;
-const RUN_DEADLINE_MS = 60_000;
-const CLOSE_WAIT_MS = 30_000;
-const TAG = "python";
+const SCRIPT = "/home/guest/net.py"
+const OUTPUT_LIMIT = 16_384
+const RUN_DEADLINE_MS = 60_000
+const CLOSE_WAIT_MS = 30_000
+const TAG = "python"
 
 /** One file, no third-party code: every row goes through the stock `socket` and `http.client`. */
 const script = String.raw`import http.client, socket, sys
@@ -78,7 +78,7 @@ def loopback():
     udp_loopback(socket.AF_INET6, "::1")
 
 {"resolution": resolution, "udp-echo": udp_echo, "loopback": loopback, "tcp": tcp}[sys.argv[1]]()
-`;
+`
 
 /** Each mode and the exact stdout it prints. */
 export const networkCases = [
@@ -109,22 +109,22 @@ export const networkCases = [
     stdout: ["AF_INET loopback: PING True True", "AF_INET6 loopback: PING True True"],
   },
   { mode: "tcp", stdout: ["request: GET /hello HTTP/1.1", "response: 200 hi from waffle"] },
-] as const;
+] as const
 
 export interface NetworkAssets {
-  readonly workerUrl: URL;
-  readonly wasmUrl: URL;
-  readonly payloadUrl: URL;
+  readonly workerUrl: URL
+  readonly wasmUrl: URL
+  readonly payloadUrl: URL
 }
 
 export interface NetworkCaseResult {
-  readonly mode: string;
-  readonly status: number;
-  readonly stdout: string;
-  readonly stderr: string;
+  readonly mode: string
+  readonly status: number
+  readonly stdout: string
+  readonly stderr: string
 }
 
-const decoder = new TextDecoder();
+const decoder = new TextDecoder()
 
 /**
  * Install Python on `runtime`, run every mode once with a record over `dns` and `udp`, check each
@@ -136,7 +136,7 @@ export async function runNetworkCases(
   dns: DnsWorld,
   udp: UdpEgressWorld,
 ): Promise<{ results: NetworkCaseResult[]; exchanges: readonly DnsCall[] }> {
-  const egress = { ...dns.egress(TAG, "192.0.2.1"), ...udp.egress(TAG) };
+  const egress = { ...dns.egress(TAG, "192.0.2.1"), ...udp.egress(TAG) }
   const launcher: GuestLauncher = (context, service) =>
     service.launchWorker(context, {
       worker: assets.workerUrl.href,
@@ -147,30 +147,30 @@ export async function runNetworkCases(
         env: context.request.env,
         interruptible: context.interruptible,
       },
-    });
-  const installation = await installPython(runtime, { ...assets, launcher });
-  const results: NetworkCaseResult[] = [];
+    })
+  const installation = await installPython(runtime, { ...assets, launcher })
+  const results: NetworkCaseResult[] = []
   try {
-    await runtime.filesystem.mkdirp("/home/guest");
-    await runtime.filesystem.writeFile(SCRIPT, script);
-    for (const { mode, stdout } of networkCases) results.push(await runCase(runtime, mode, stdout));
+    await runtime.filesystem.mkdirp("/home/guest")
+    await runtime.filesystem.writeFile(SCRIPT, script)
+    for (const { mode, stdout } of networkCases) results.push(await runCase(runtime, mode, stdout))
   } finally {
-    await installation.dispose();
+    await installation.dispose()
   }
-  const asked = (name: string) => dns.callsFor(name).length;
+  const asked = (name: string) => dns.callsFor(name).length
   // Hosts and services come from the kernel's /etc; only lab names reach the record.
-  assert.deepEqual([asked("localhost"), asked("192.0.2.1")], [0, 0]);
+  assert.deepEqual([asked("localhost"), asked("192.0.2.1")], [0, 0])
   assert.deepEqual(
     ["a.test", "v4.test", "nx.test"].filter((name) => asked(name) === 0),
     [],
     "lab names the record was never asked",
-  );
+  )
   assert.deepEqual(
     udp.opened.map((entry) => entry.tag),
     [TAG],
-  );
-  assert.equal(await udp.allClosed(CLOSE_WAIT_MS), true, "the UDP association outlived its socket");
-  return { results, exchanges: dns.calls };
+  )
+  assert.equal(await udp.allClosed(CLOSE_WAIT_MS), true, "the UDP association outlived its socket")
+  return { results, exchanges: dns.calls }
 }
 
 async function runCase(
@@ -183,13 +183,13 @@ async function runCase(
     stdout: { limitBytes: OUTPUT_LIMIT },
     stderr: { limitBytes: OUTPUT_LIMIT },
     deadlineMs: RUN_DEADLINE_MS,
-  });
+  })
   const result = {
     mode,
     status: run.exit?.kind === "exited" ? run.exit.code : -1,
     stdout: decoder.decode(run.stdout.bytes),
     stderr: decoder.decode(run.stderr.bytes),
-  };
-  assert.deepEqual(result, { mode, status: 0, stdout: stdout.concat("").join("\n"), stderr: "" });
-  return result;
+  }
+  assert.deepEqual(result, { mode, status: 0, stdout: stdout.concat("").join("\n"), stderr: "" })
+  return result
 }

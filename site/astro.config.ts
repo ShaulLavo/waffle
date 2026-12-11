@@ -1,26 +1,26 @@
-import { writeFile } from "node:fs/promises";
-import { gzipSync } from "node:zlib";
-import { defineConfig } from "astro/config";
+import { writeFile } from "node:fs/promises"
+import { gzipSync } from "node:zlib"
+import { defineConfig } from "astro/config"
 
-const analysisPath = process.env.BUNDLE_ANALYSIS;
+const analysisPath = process.env.BUNDLE_ANALYSIS
 const analysis: {
   chunks: {
-    fileName: string;
-    bytes: number;
-    gzipBytes: number;
-    isEntry: boolean;
-    isDynamicEntry: boolean;
-    imports: string[];
-    dynamicImports: string[];
+    fileName: string
+    bytes: number
+    gzipBytes: number
+    isEntry: boolean
+    isDynamicEntry: boolean
+    imports: string[]
+    dynamicImports: string[]
     modules: {
-      id: string;
-      sourceLength: number | null;
-      renderedLength: number;
-      renderedExports: string[];
-      declarations: string[];
-    }[];
-  }[];
-} = { chunks: [] };
+      id: string
+      sourceLength: number | null
+      renderedLength: number
+      renderedExports: string[]
+      declarations: string[]
+    }[]
+  }[]
+} = { chunks: [] }
 
 export default defineConfig({
   output: "static",
@@ -37,7 +37,7 @@ export default defineConfig({
               order: "post",
               async handler(_options, bundle) {
                 for (const chunk of Object.values(bundle)) {
-                  if (chunk.type !== "chunk") continue;
+                  if (chunk.type !== "chunk") continue
                   analysis.chunks.push({
                     fileName: chunk.fileName,
                     bytes: Buffer.byteLength(chunk.code),
@@ -58,13 +58,13 @@ export default defineConfig({
                         (match) => match[1] ?? match[2],
                       ),
                     })),
-                  });
+                  })
                 }
-                await writeFile(analysisPath, JSON.stringify(analysis, null, 2) + "\n");
+                await writeFile(analysisPath, JSON.stringify(analysis, null, 2) + "\n")
               },
             },
           },
         ]
       : [],
   },
-});
+})

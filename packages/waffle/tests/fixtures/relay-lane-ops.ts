@@ -1,9 +1,9 @@
-import { ProcessError } from "../../core/control/errors.js";
-import type { DescriptorTable } from "../../core/descriptors.js";
-import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js";
-import { runTtyIoctl } from "../../proc/abi/tty.js";
-import { ttyIoctlOutputLength } from "../../proc/tty/table.js";
-import { guestModule } from "./publication-wasm.js";
+import { ProcessError } from "../../core/control/errors.js"
+import type { DescriptorTable } from "../../core/descriptors.js"
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js"
+import { runTtyIoctl } from "../../proc/abi/tty.js"
+import { ttyIoctlOutputLength } from "../../proc/tty/table.js"
+import { guestModule } from "./publication-wasm.js"
 
 /** What a relay test asks the lane on the other thread to do. */
 export const RelayLaneOp = {
@@ -37,8 +37,8 @@ export const RelayLaneOp = {
   IOCTL: "ioctl",
   /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
   OPEN: "open",
-} as const;
-export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];
+} as const
+export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp]
 
 /** The relay client operation a `RelayLaneOp.RELAY` request makes. */
 export const RelayIo = {
@@ -48,8 +48,8 @@ export const RelayIo = {
   /** Seek by `offset` from `whence`. */
   SEEK: "seek",
   TELL: "tell",
-} as const;
-export type RelayIoName = (typeof RelayIo)[keyof typeof RelayIo];
+} as const
+export type RelayIoName = (typeof RelayIo)[keyof typeof RelayIo]
 
 /** The relay lane's wait cells, one Int32 each in the control buffer the test shares with it. */
 export const RelayControl = {
@@ -57,84 +57,84 @@ export const RelayControl = {
   INTERRUPT: 0,
   /** Non-zero: the job is stopped, so a transfer parks until it clears. */
   STOP: 1,
-} as const;
-export const RELAY_CONTROL_BYTES = 8;
+} as const
+export const RELAY_CONTROL_BYTES = 8
 
 export interface RelaySlotRef {
-  readonly fd: number;
-  readonly incarnation: number;
+  readonly fd: number
+  readonly incarnation: number
 }
 
 export interface RelayLaneRequest {
-  readonly type: "op";
-  readonly op: RelayLaneOpName;
-  readonly fd: number;
-  readonly count?: number;
-  readonly text?: string;
-  readonly io?: RelayIoName;
-  readonly slot?: RelaySlotRef;
-  readonly offset?: bigint;
-  readonly whence?: number;
-  readonly oflags?: number;
-  readonly rights?: bigint;
-  readonly fdflags?: number;
+  readonly type: "op"
+  readonly op: RelayLaneOpName
+  readonly fd: number
+  readonly count?: number
+  readonly text?: string
+  readonly io?: RelayIoName
+  readonly slot?: RelaySlotRef
+  readonly offset?: bigint
+  readonly whence?: number
+  readonly oflags?: number
+  readonly rights?: bigint
+  readonly fdflags?: number
   /** An `IOCTL`'s request number. */
-  readonly request?: number;
+  readonly request?: number
   /** An `IOCTL`'s input bytes. */
-  readonly payload?: Uint8Array;
+  readonly payload?: Uint8Array
 }
 
 /** What an `IOCTL` returned: the result, and the request's output bytes when it has any. */
 export interface IoctlResult {
-  readonly result: number;
-  readonly output: Uint8Array;
+  readonly result: number
+  readonly output: Uint8Array
 }
 
 /** What an `FDSTAT` returned. */
 export interface FdstatResult {
-  readonly errno: number;
-  readonly filetype: number;
+  readonly errno: number
+  readonly filetype: number
 }
 
 /** What an `OPEN` returned. */
 export interface OpenResult {
-  readonly errno: number;
-  readonly fd: number;
+  readonly errno: number
+  readonly fd: number
 }
 
 /** What a `SEEK` or `TELL` returned. */
 export interface OffsetResult {
-  readonly errno: number;
-  readonly offset: bigint;
+  readonly errno: number
+  readonly offset: bigint
 }
 
 /** What a `FILESTAT` returned. */
 export interface FilestatResult {
-  readonly errno: number;
-  readonly ino: bigint;
-  readonly filetype: number;
-  readonly size: bigint;
+  readonly errno: number
+  readonly ino: bigint
+  readonly filetype: number
+  readonly size: bigint
 }
 
 /** What a `RelayLaneOp.RELAY` transfer returned: bytes or a negative errno, or readiness. */
 export interface RelayIoResult {
-  readonly result?: number;
+  readonly result?: number
   /** A `SEEK` or `TELL`'s offset. */
-  readonly offset?: bigint;
-  readonly text?: string;
-  readonly error?: number;
+  readonly offset?: bigint
+  readonly text?: string
+  readonly error?: number
 }
 
 /** What a `RelayLaneOp.POLL` returned: its errno, and each event's type. */
 export interface PollResult {
-  readonly errno: number;
-  readonly events: readonly number[];
+  readonly errno: number
+  readonly events: readonly number[]
 }
 
 /** A spawn or exec attempt: the process errno it was refused with, or `0`. */
 export interface ProcessAttempt {
-  readonly errno: number;
-  readonly posted: number;
+  readonly errno: number
+  readonly posted: number
 }
 
 /** The Preview 1 calls both relay test lanes make. */
@@ -153,27 +153,27 @@ export function relayLanePreview1(): WebAssembly.Module {
       name: "path_open",
       parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
     },
-  ]);
+  ])
 }
 
 /** Scratch the offset and filestat calls write into, past the read and poll buffers. */
-const OFFSET_OUT = 1536;
-const FILESTAT_OUT = 1600;
-const FILESTAT_INO = 8;
-const FILESTAT_FILETYPE = 16;
-const FILESTAT_SIZE = 32;
-const FDSTAT_OUT = 1664;
-const OPEN_OUT = 1784;
-const OPEN_PATH = 1792;
+const OFFSET_OUT = 1536
+const FILESTAT_OUT = 1600
+const FILESTAT_INO = 8
+const FILESTAT_FILETYPE = 16
+const FILESTAT_SIZE = 32
+const FDSTAT_OUT = 1664
+const OPEN_OUT = 1784
+const OPEN_PATH = 1792
 /** The `/` preopen every relay test lane opens names under. */
-const ROOT_FD = 3;
+const ROOT_FD = 3
 /** Where an ioctl's argument is staged, past the other scratch. */
-const IOCTL_ARG = 2048;
+const IOCTL_ARG = 2048
 
 /** The lane calls a relay test makes on either thread. */
 interface CallingLane {
-  readonly memory: WebAssembly.Memory;
-  call(name: string, ...args: (number | bigint)[]): number;
+  readonly memory: WebAssembly.Memory
+  call(name: string, ...args: (number | bigint)[]): number
 }
 
 /** `fd_seek` on `lane`. */
@@ -183,35 +183,35 @@ export function seekLane(
   offset: bigint,
   whence: number,
 ): OffsetResult {
-  const errno = lane.call("fd_seek", fd, offset, whence, OFFSET_OUT);
-  const offsetOut = new DataView(lane.memory.buffer).getBigUint64(OFFSET_OUT, true);
-  return { errno, offset: errno === 0 ? offsetOut : 0n };
+  const errno = lane.call("fd_seek", fd, offset, whence, OFFSET_OUT)
+  const offsetOut = new DataView(lane.memory.buffer).getBigUint64(OFFSET_OUT, true)
+  return { errno, offset: errno === 0 ? offsetOut : 0n }
 }
 
 /** `fd_tell` on `lane`. */
 export function tellLane(lane: CallingLane, fd: number): OffsetResult {
-  const errno = lane.call("fd_tell", fd, OFFSET_OUT);
-  const offsetOut = new DataView(lane.memory.buffer).getBigUint64(OFFSET_OUT, true);
-  return { errno, offset: errno === 0 ? offsetOut : 0n };
+  const errno = lane.call("fd_tell", fd, OFFSET_OUT)
+  const offsetOut = new DataView(lane.memory.buffer).getBigUint64(OFFSET_OUT, true)
+  return { errno, offset: errno === 0 ? offsetOut : 0n }
 }
 
 /** `fd_filestat_get` on `lane`. */
 export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
-  const errno = lane.call("fd_filestat_get", fd, FILESTAT_OUT);
-  const view = new DataView(lane.memory.buffer);
+  const errno = lane.call("fd_filestat_get", fd, FILESTAT_OUT)
+  const view = new DataView(lane.memory.buffer)
   return {
     errno,
     ino: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_INO, true) : 0n,
     filetype: errno === 0 ? view.getUint8(FILESTAT_OUT + FILESTAT_FILETYPE) : 0,
     size: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_SIZE, true) : 0n,
-  };
+  }
 }
 
 /** `fd_fdstat_get` on `lane`. */
 export function fdstatLane(lane: CallingLane, fd: number): FdstatResult {
-  const errno = lane.call("fd_fdstat_get", fd, FDSTAT_OUT);
-  const filetype = errno === 0 ? new DataView(lane.memory.buffer).getUint8(FDSTAT_OUT) : 0;
-  return { errno, filetype };
+  const errno = lane.call("fd_fdstat_get", fd, FDSTAT_OUT)
+  const filetype = errno === 0 ? new DataView(lane.memory.buffer).getUint8(FDSTAT_OUT) : 0
+  return { errno, filetype }
 }
 
 /** A terminal ioctl on `lane`'s descriptor `fd`, through the guest ABI's own dispatch. */
@@ -222,9 +222,9 @@ export function ioctlLane(
   request: number,
   payload: Uint8Array = new Uint8Array(0),
 ): IoctlResult {
-  const span = (ptr: number, length: number) => new Uint8Array(lane.memory.buffer, ptr, length);
-  span(IOCTL_ARG, payload.byteLength).set(payload);
-  let result: number;
+  const span = (ptr: number, length: number) => new Uint8Array(lane.memory.buffer, ptr, length)
+  span(IOCTL_ARG, payload.byteLength).set(payload)
+  let result: number
   try {
     result = runTtyIoctl(
       {
@@ -236,14 +236,14 @@ export function ioctlLane(
       fd,
       request,
       IOCTL_ARG,
-    );
+    )
   } catch (error) {
     // The guest ABI answers a refused ioctl with its errno.
-    if (!(error instanceof ProcessError)) throw error;
-    result = -error.errno;
+    if (!(error instanceof ProcessError)) throw error
+    result = -error.errno
   }
-  const outLength = result === 0 ? ttyIoctlOutputLength(request) : 0;
-  return { result, output: span(IOCTL_ARG, outLength).slice() };
+  const outLength = result === 0 ? ttyIoctlOutputLength(request) : 0
+  return { result, output: span(IOCTL_ARG, outLength).slice() }
 }
 
 /** `path_open` of `path` under `/` on `lane`. */
@@ -251,13 +251,13 @@ export function openLane(
   lane: CallingLane,
   path: string,
   options: {
-    readonly oflags?: number;
-    readonly rights?: bigint;
-    readonly fdflags?: number;
+    readonly oflags?: number
+    readonly rights?: bigint
+    readonly fdflags?: number
   } = {},
 ): OpenResult {
-  const encoded = new TextEncoder().encode(path);
-  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH);
+  const encoded = new TextEncoder().encode(path)
+  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH)
   const errno = lane.call(
     "path_open",
     ROOT_FD,
@@ -269,7 +269,7 @@ export function openLane(
     0n,
     options.fdflags ?? 0,
     OPEN_OUT,
-  );
-  const fd = errno === 0 ? new DataView(lane.memory.buffer).getUint32(OPEN_OUT, true) : -1;
-  return { errno, fd };
+  )
+  const fd = errno === 0 ? new DataView(lane.memory.buffer).getUint32(OPEN_OUT, true) : -1
+  return { errno, fd }
 }

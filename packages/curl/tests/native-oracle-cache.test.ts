@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test"
 import {
   cpSync,
   mkdirSync,
@@ -9,112 +9,112 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
-import { identity, provision, sha256, verify } from "../scripts/native-oracle.ts";
+} from "node:fs"
+import { dirname, join } from "node:path"
+import { identity, provision, sha256, verify } from "../scripts/native-oracle.ts"
 
-const roots: string[] = [];
-const signal = () => AbortSignal.timeout(5000);
-const pinned = requiredEnvironment("NATIVE_CURL");
-const directory = dirname(pinned);
-const scratchRoot = requiredEnvironment("CURL_NATIVE_SCRATCH_ROOT");
+const roots: string[] = []
+const signal = () => AbortSignal.timeout(5000)
+const pinned = requiredEnvironment("NATIVE_CURL")
+const directory = dirname(pinned)
+const scratchRoot = requiredEnvironment("CURL_NATIVE_SCRATCH_ROOT")
 function requiredEnvironment(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`${name} is required`);
-  return value;
+  const value = process.env[name]
+  if (!value) throw new Error(`${name} is required`)
+  return value
 }
-const expected = await identity(signal());
+const expected = await identity(signal())
 function scratch() {
-  mkdirSync(scratchRoot, { recursive: true });
-  const root = mkdtempSync(join(scratchRoot, "control-"));
-  roots.push(root);
-  return root;
+  mkdirSync(scratchRoot, { recursive: true })
+  const root = mkdtempSync(join(scratchRoot, "control-"))
+  roots.push(root)
+  return root
 }
 function copiedCache() {
-  const root = scratch();
-  const cache = join(root, "oracle");
-  cpSync(directory, cache, { recursive: true });
-  return { root, cache };
+  const root = scratch()
+  const cache = join(root, "oracle")
+  cpSync(directory, cache, { recursive: true })
+  return { root, cache }
 }
 function receipt(cache: string): Record<string, unknown> {
-  const value: unknown = JSON.parse(readFileSync(join(cache, "receipt.json"), "utf8"));
+  const value: unknown = JSON.parse(readFileSync(join(cache, "receipt.json"), "utf8"))
   if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("Invalid test receipt");
-  return Object.fromEntries(Object.entries(value));
+    throw new Error("Invalid test receipt")
+  return Object.fromEntries(Object.entries(value))
 }
 afterEach(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
-  roots.length = 0;
-});
+  for (const root of roots) rmSync(root, { recursive: true, force: true })
+  roots.length = 0
+})
 
 test("validated cache returns the actual pinned HTTP-only binary", async () => {
-  const result = await verify(directory, expected, signal());
-  expect(result.path).toBe(pinned);
-  expect(result.binarySha256).toBe(sha256(readFileSync(pinned)));
-  expect(result.version).toContain("Protocols: http\n");
-  expect(result.version).not.toContain("SSL");
-});
+  const result = await verify(directory, expected, signal())
+  expect(result.path).toBe(pinned)
+  expect(result.binarySha256).toBe(sha256(readFileSync(pinned)))
+  expect(result.version).toContain("Protocols: http\n")
+  expect(result.version).not.toContain("SSL")
+})
 
 test("corrupt executable cache is rejected before it can create a marker", async () => {
-  const { root, cache } = copiedCache();
-  const marker = join(root, "executed");
-  writeFileSync(join(cache, "curl"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+  const { root, cache } = copiedCache()
+  const marker = join(root, "executed")
+  writeFileSync(join(cache, "curl"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 })
   await expect(verify(cache, expected, signal())).rejects.toThrow(
     "binary digest mismatch before execution",
-  );
-  expect(existsSync(marker)).toBe(false);
-});
+  )
+  expect(existsSync(marker)).toBe(false)
+})
 
 test("changed source/compiler identity is rejected before payload execution", async () => {
-  const { root, cache } = copiedCache();
-  const value = receipt(cache);
-  value.inputs = { compiler: "different", source: "different" };
-  writeFileSync(join(cache, "receipt.json"), JSON.stringify(value));
-  const marker = join(root, "executed");
-  writeFileSync(join(cache, "curl"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
-  await expect(verify(cache, expected, signal())).rejects.toThrow("cache identity mismatch");
-  expect(existsSync(marker)).toBe(false);
-});
+  const { root, cache } = copiedCache()
+  const value = receipt(cache)
+  value.inputs = { compiler: "different", source: "different" }
+  writeFileSync(join(cache, "receipt.json"), JSON.stringify(value))
+  const marker = join(root, "executed")
+  writeFileSync(join(cache, "curl"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 })
+  await expect(verify(cache, expected, signal())).rejects.toThrow("cache identity mismatch")
+  expect(existsSync(marker)).toBe(false)
+})
 
 test("wrong recorded version and protocols fail closed", async () => {
-  const { cache } = copiedCache();
-  const value = receipt(cache);
-  value.version = "curl 8.22.0 (x86_64-pc-linux-gnu) libcurl/8.22.0\nProtocols: http\n";
-  writeFileSync(join(cache, "receipt.json"), JSON.stringify(value));
-  await expect(verify(cache, expected, signal())).rejects.toThrow("Unexpected oracle version");
-  value.version = "curl 8.23.0 (x86_64-pc-linux-gnu) libcurl/8.23.0\nProtocols: http https\n";
-  writeFileSync(join(cache, "receipt.json"), JSON.stringify(value));
-  await expect(verify(cache, expected, signal())).rejects.toThrow("HTTP only");
-});
+  const { cache } = copiedCache()
+  const value = receipt(cache)
+  value.version = "curl 8.22.0 (x86_64-pc-linux-gnu) libcurl/8.22.0\nProtocols: http\n"
+  writeFileSync(join(cache, "receipt.json"), JSON.stringify(value))
+  await expect(verify(cache, expected, signal())).rejects.toThrow("Unexpected oracle version")
+  value.version = "curl 8.23.0 (x86_64-pc-linux-gnu) libcurl/8.23.0\nProtocols: http https\n"
+  writeFileSync(join(cache, "receipt.json"), JSON.stringify(value))
+  await expect(verify(cache, expected, signal())).rejects.toThrow("HTTP only")
+})
 
 test("missing receipt and symlink payload are not executable cache hits", async () => {
-  const { root, cache } = copiedCache();
-  rmSync(join(cache, "receipt.json"));
-  await expect(verify(cache, expected, signal())).rejects.toThrow();
-  cpSync(join(directory, "receipt.json"), join(cache, "receipt.json"));
-  rmSync(join(cache, "curl"));
-  symlinkSync(pinned, join(cache, "curl"));
-  await expect(verify(cache, expected, signal())).rejects.toThrow("regular file");
-  symlinkSync(directory, join(root, "symlink-cache"));
+  const { root, cache } = copiedCache()
+  rmSync(join(cache, "receipt.json"))
+  await expect(verify(cache, expected, signal())).rejects.toThrow()
+  cpSync(join(directory, "receipt.json"), join(cache, "receipt.json"))
+  rmSync(join(cache, "curl"))
+  symlinkSync(pinned, join(cache, "curl"))
+  await expect(verify(cache, expected, signal())).rejects.toThrow("regular file")
+  symlinkSync(directory, join(root, "symlink-cache"))
   await expect(verify(join(root, "symlink-cache"), expected, signal())).rejects.toThrow(
     "directory is not regular",
-  );
-});
+  )
+})
 
 test("bad source checksum rejects before extraction/build and removes scratch", async () => {
-  const root = scratch();
-  const archive = join(root, "wrong.tar.xz");
-  writeFileSync(archive, "not the pinned source");
-  const previous = process.env.CURL_NATIVE_SOURCE_ARCHIVE;
-  process.env.CURL_NATIVE_SOURCE_ARCHIVE = archive;
+  const root = scratch()
+  const archive = join(root, "wrong.tar.xz")
+  writeFileSync(archive, "not the pinned source")
+  const previous = process.env.CURL_NATIVE_SOURCE_ARCHIVE
+  process.env.CURL_NATIVE_SOURCE_ARCHIVE = archive
   try {
     await expect(
       provision(join(root, "cache"), join(root, "builds"), expected, signal()),
-    ).rejects.toThrow("checksum mismatch before extraction");
-    expect(readdirSync(join(root, "builds"))).toEqual([]);
-    expect(readdirSync(join(root, "cache"))).toEqual([]);
+    ).rejects.toThrow("checksum mismatch before extraction")
+    expect(readdirSync(join(root, "builds"))).toEqual([])
+    expect(readdirSync(join(root, "cache"))).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.CURL_NATIVE_SOURCE_ARCHIVE;
-    else process.env.CURL_NATIVE_SOURCE_ARCHIVE = previous;
+    if (previous === undefined) delete process.env.CURL_NATIVE_SOURCE_ARCHIVE
+    else process.env.CURL_NATIVE_SOURCE_ARCHIVE = previous
   }
-});
+})

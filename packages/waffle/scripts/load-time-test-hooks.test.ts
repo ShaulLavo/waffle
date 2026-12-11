@@ -1,19 +1,17 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { loadTimeTestHooks } from "./load-time-test-hooks.ts";
+import { expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { loadTimeTestHooks } from "./load-time-test-hooks.ts"
 
-const dir = "packages/waffle/tests/virtual-hooks";
+const dir = "packages/waffle/tests/virtual-hooks"
 
 /** Findings for virtual modules under `dir`, keyed by file name. */
 function findings(files: Record<string, string>): string[] {
-  const sources = new Map(
-    Object.entries(files).map(([name, source]) => [`${dir}/${name}`, source]),
-  );
+  const sources = new Map(Object.entries(files).map(([name, source]) => [`${dir}/${name}`, source]))
   return loadTimeTestHooks({ sources })
     .map((finding) => finding.replace(`${dir}/`, ""))
-    .toSorted();
+    .toSorted()
 }
 
 test("rejects runtime lifecycle hook imports, aliases, namespaces, re-exports and dynamic loads in helpers", () => {
@@ -58,8 +56,8 @@ export const ref = bt;`,
     "reexport-ns.ts:1",
     "reexport-star.ts:1",
     "req.ts:1",
-  ]);
-});
+  ])
+})
 
 test("allows non-lifecycle bun:test imports and type-only hook imports in helpers", () => {
   expect(
@@ -82,28 +80,28 @@ export function install(register: typeof afterEach) {
   saved.forEach((fn) => register(fn));
 }`,
     }),
-  ).toEqual([]);
-});
+  ).toEqual([])
+})
 
 test("allows test files, direct test entries and the test-stall preload", () => {
   const hookSource = `import { afterEach, beforeEach } from "bun:test";
 afterEach(() => {});
-beforeEach(() => {});`;
+beforeEach(() => {});`
   const sources = new Map([
     ["packages/waffle/tests/example.test.ts", hookSource],
     ["packages/waffle/tests/example.spec.ts", hookSource],
     ["packages/gh/tests/program-runtime.ts", hookSource],
     ["packages/waffle/tooling/test-stall/progress-preload.ts", hookSource],
-  ]);
-  expect(loadTimeTestHooks({ sources })).toEqual([]);
-});
+  ])
+  expect(loadTimeTestHooks({ sources })).toEqual([])
+})
 
 test("passing afterEach from each test file runs shared fixture cleanup in every test file", () => {
-  const scratch = mkdtempSync(join(tmpdir(), "waffle-hook-boundary-"));
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-hook-boundary-"))
   try {
-    const helper = join(scratch, "fixture.ts");
-    const first = join(scratch, "first.test.ts");
-    const second = join(scratch, "second.test.ts");
+    const helper = join(scratch, "fixture.ts")
+    const first = join(scratch, "first.test.ts")
+    const second = join(scratch, "second.test.ts")
     writeFileSync(
       helper,
       `import type { afterEach } from "bun:test";
@@ -117,7 +115,7 @@ export function useFixture(register: typeof afterEach) {
   });
 }
 `,
-    );
+    )
     const body = `import { afterAll, afterEach, expect, test } from "bun:test";
 import { countCleanups, useFixture } from "./fixture.ts";
 const before = countCleanups();
@@ -128,16 +126,16 @@ test("runs once", () => {
 afterAll(() => {
   expect(countCleanups()).toBe(before + 1);
 });
-`;
-    writeFileSync(first, body);
-    writeFileSync(second, body);
+`
+    writeFileSync(first, body)
+    writeFileSync(second, body)
     const result = Bun.spawnSync([process.execPath, "test", first, second], {
       cwd: scratch,
       stdout: "pipe",
       stderr: "pipe",
-    });
-    expect(result.exitCode).toBe(0);
+    })
+    expect(result.exitCode).toBe(0)
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true })
   }
-});
+})

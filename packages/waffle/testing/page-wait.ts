@@ -1,7 +1,7 @@
-import type { Page } from "playwright";
+import type { Page } from "playwright"
 
-type WaitTarget = Pick<Page, "waitForFunction">;
-type WaitOptions = { timeout?: number; polling?: number | "raf" };
+type WaitTarget = Pick<Page, "waitForFunction">
+type WaitOptions = { timeout?: number; polling?: number | "raf" }
 
 /**
  * The only direct `waitForFunction` caller. Playwright polls the predicate in the page until it
@@ -14,33 +14,33 @@ export function waitForPageCondition(
   predicate: () => boolean,
   arg?: undefined,
   options?: WaitOptions,
-): Promise<void>;
+): Promise<void>
 export function waitForPageCondition<Arg>(
   page: WaitTarget,
   predicate: (arg: Arg) => boolean,
   arg: Arg,
   options?: WaitOptions,
-): Promise<void>;
+): Promise<void>
 export async function waitForPageCondition(
   page: WaitTarget,
   predicate: (arg: unknown) => boolean,
   arg?: unknown,
   options?: WaitOptions,
 ): Promise<void> {
-  await page.waitForFunction(predicate, arg, options);
+  await page.waitForFunction(predicate, arg, options)
 }
 
 class Expired extends Error {}
 
 function withinDeadline<T>(sample: Promise<T>, remainingMs: number): Promise<T> {
   // Page teardown settles an abandoned sample; its late result or rejection is not observed.
-  void sample.catch(() => {});
-  if (remainingMs <= 0) return Promise.reject(new Expired());
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  void sample.catch(() => {})
+  if (remainingMs <= 0) return Promise.reject(new Expired())
+  let timer: ReturnType<typeof setTimeout> | undefined
   const expiry = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Expired()), remainingMs);
-  });
-  return Promise.race([sample, expiry]).finally(() => clearTimeout(timer));
+    timer = setTimeout(() => reject(new Expired()), remainingMs)
+  })
+  return Promise.race([sample, expiry]).finally(() => clearTimeout(timer))
 }
 
 /**
@@ -54,18 +54,16 @@ export async function untilObserved(
   capMs = 30_000,
   now: () => number = () => performance.now(),
 ): Promise<void> {
-  const deadline = now() + capMs;
-  const expired = () => new Error(`${label} not observed within ${capMs} ms`);
+  const deadline = now() + capMs
+  const expired = () => new Error(`${label} not observed within ${capMs} ms`)
   for (;;) {
-    if (now() >= deadline) throw expired();
-    const sample = check();
+    if (now() >= deadline) throw expired()
+    const sample = check()
     const observed = await withinDeadline(sample, deadline - now()).catch((error: unknown) => {
-      throw error instanceof Expired ? expired() : error;
-    });
-    if (now() >= deadline) throw expired();
-    if (observed) return;
-    await new Promise((resolve) =>
-      setTimeout(resolve, Math.max(0, Math.min(16, deadline - now()))),
-    );
+      throw error instanceof Expired ? expired() : error
+    })
+    if (now() >= deadline) throw expired()
+    if (observed) return
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(16, deadline - now()))))
   }
 }

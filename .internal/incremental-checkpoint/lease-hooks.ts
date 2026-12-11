@@ -77,4 +77,4 @@ async function verifyCheckpointLease(
     usedBytesAfterRelease: retired.usedBytes, sameFileId: true, verifiedBothVersions: true,
   };
 }
-`;
+`
