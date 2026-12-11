@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { bounded } from "./driver.js"
-import { HostConsumers } from "./owned-consumers.js"
+import type { HostConsumers } from "./owned-consumers.js"
 import { record } from "./protocol.js"
 import type { CommandFailure, TransportEvents } from "./framework-types.js"
 

@@ -1,4 +1,4 @@
-import { ensureTtyTableBootTime, MAX_PTYS, TtyTableView } from "../proc/tty/table.js"
+import { type TtyTableView, ensureTtyTableBootTime, MAX_PTYS } from "../proc/tty/table.js"
 import { RetainedDirCursorTable, bytesEqual } from "./bytes.js"
 import { Errno, VfsErrnoError } from "./errno.js"
 import {

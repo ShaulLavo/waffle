@@ -4,7 +4,7 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
 import type { VfsEngine } from "../engine.js"
 
 import {
-  CanonicalOfd,
+  type CanonicalOfd,
   FD_RIGHT_LOCK,
   FD_RIGHT_READ,
   FD_RIGHT_SEEK,

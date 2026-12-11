@@ -161,7 +161,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
 
   pending(): boolean {
     if (this.#fs.revoked)
-      return !!this.#fs.remote && !this.#revocationNotified && this.#activeCount > 0
+      return this.#fs.remote === true && !this.#revocationNotified && this.#activeCount > 0
     return (
       this.#activeCount > 0 &&
       (mapSize(this.#buffered) > 0 ||

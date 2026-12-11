@@ -1,5 +1,5 @@
 import {
-  TaggedCells,
+  type TaggedCells,
   packedControl,
   controlCas,
   controlCasCommitted,

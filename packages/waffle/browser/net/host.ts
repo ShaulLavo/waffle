@@ -415,9 +415,9 @@ export class NetHost {
     const h = this.handles.get(handle)
     if (h?.kind === "listener")
       return {
-        readable: h.pending.length > 0 || !!h.error,
+        readable: h.pending.length > 0 || h.error !== null,
         writable: false,
-        hangup: !!h.error,
+        hangup: h.error !== null,
         nbytes: 0,
         error: h.error?.code,
       }
@@ -425,10 +425,13 @@ export class NetHost {
       return { readable: true, writable: true, hangup: true, nbytes: 0, error: "EBADF" }
     const nbytes = h.chunks.reduce((size, chunk) => size + chunk.length, 0)
     return {
-      readable: nbytes > 0 || h.ended || !!h.readEnded || !!h.error,
-      writable: !!h.error || !!h.writeEnded || (!h.connecting && this.socketWritable(handle, h)),
+      readable: nbytes > 0 || h.ended || h.readEnded === true || h.error !== null,
+      writable:
+        h.error !== null ||
+        h.writeEnded === true ||
+        (!h.connecting && this.socketWritable(handle, h)),
       // Linux's tcp_poll: hung up once both directions are shut, not at the peer's FIN alone.
-      hangup: ((h.ended || !!h.readEnded) && !!h.writeEnded) || !!h.error,
+      hangup: ((h.ended || h.readEnded === true) && h.writeEnded === true) || h.error !== null,
       nbytes,
       error: h.error?.code,
     }

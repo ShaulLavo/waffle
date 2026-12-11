@@ -311,7 +311,7 @@ export async function runThreadsRuntime(
   let failure: unknown
 
   async function exerciseFence(pid: number, exited: () => boolean, terminate: () => Promise<void>) {
-    await until(() => !!heldSections, "real filesystem section was entered")
+    await until(() => Boolean(heldSections), "real filesystem section was entered")
     const before = runtime.sharedMemory.snapshot().sharedGuests
     check(
       before.length === 1 && before[0]?.chargedBytes === 33554432,
@@ -344,7 +344,7 @@ export async function runThreadsRuntime(
     inputWriter: PipeEndpoint,
   ) {
     if (descriptor) {
-      await until(() => !!backingMemory, "descriptor process backing")
+      await until(() => Boolean(backingMemory), "descriptor process backing")
       check(backingMemory, "descriptor process backing")
       return descriptor.run({
         runtime,

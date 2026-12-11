@@ -9,7 +9,7 @@ import {
   type GuestLauncher,
   type ProgramPackage,
 } from "../programs/index.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js"
 import { DiskfsDriver } from "../vfs/diskfs/engine.js"
 import { VfsEngine } from "../vfs/engine.js"

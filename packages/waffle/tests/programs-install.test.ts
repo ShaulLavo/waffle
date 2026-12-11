@@ -7,7 +7,7 @@ import {
   type ProgramPackage,
 } from "../programs/index.js"
 import { getProgramFsOwner, programFsOwners } from "../programs/fs-owner.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { preview1CommandBytes } from "./fixtures/preview1-command.js"

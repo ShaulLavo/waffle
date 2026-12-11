@@ -1,5 +1,11 @@
 import assert from "node:assert/strict"
-import { MessageChannel, MessagePort, Worker, isMainThread, workerData } from "node:worker_threads"
+import {
+  type MessagePort,
+  MessageChannel,
+  Worker,
+  isMainThread,
+  workerData,
+} from "node:worker_threads"
 import {
   captureNativeReturn,
   DescriptorTable,
