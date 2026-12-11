@@ -381,8 +381,10 @@ for (const kind of ["thread", "process"] as const)
       const { memoryObservation, processOwner } = f.worker.request
       const lane = new OwnerLaneView(processOwner!)
       const observed = new BigInt64Array(memoryObservation!)
-      const samples: [number, bigint][] = []
-      const sample = () => samples.push([lane.published(), Atomics.load(observed, 0)])
+      const samples: [number, bigint, number | undefined][] = []
+      const { directory } = f.worker.request.runtimeProcess!
+      const sample = () =>
+        samples.push([lane.published(), Atomics.load(observed, 0), captureProcRow(directory, f.pid)?.memoryPages])
       const request = lane.published()
       let memory: WebAssembly.Memory
       const ping = () => {
@@ -401,10 +403,9 @@ for (const kind of ["thread", "process"] as const)
           return 0
         },
       })
-      const reports = kind === "thread" ? 0 : 1
       expect(samples).toEqual([
-        [request + reports, 65536n],
-        [request + 2 * reports, 196608n],
+        [request, 65536n, kind === "thread" ? undefined : 1],
+        [request, 196608n, kind === "thread" ? undefined : 3],
       ])
     } finally {
       await f.dispose()

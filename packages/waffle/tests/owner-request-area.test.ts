@@ -29,7 +29,6 @@ import {
   decodeOwnerRequestFrame,
   encodeOwnerKillJob,
   encodeOwnerKillPid,
-  encodeOwnerMemoryPages,
   encodeOwnerRequest,
   KNOWN_RIGHTS,
   OwnerRequestKind,
@@ -303,7 +302,6 @@ describe("owner request codec", () => {
       "DEFAULT_STOP",
       "START_STATUS",
       "RELEASE_START_STATUS",
-      "MEMORY_PAGES",
       "ITIMER_GET",
       "ITIMER_SET",
       "TIMER_CREATE",
@@ -355,18 +353,6 @@ describe("owner request codec", () => {
     const trailing = new Uint8Array(killJobBytes.byteLength + 1)
     trailing.set(killJobBytes)
     expect(errno(() => decodeOwnerRequestFrame(trailing))).toBe(ProcessErrno.INVAL)
-  })
-
-  test("memory reports carry one bounded wasm32 page count", () => {
-    const frame = encodeOwnerMemoryPages(65536)
-    expect(decodeOwnerRequestFrame(frame)).toEqual({
-      kind: OwnerRequestKind.MEMORY_PAGES,
-      pages: 65536,
-    })
-    expect(errno(() => decodeOwnerRequestFrame(frame.slice(0, -1)))).toBe(ProcessErrno.INVAL)
-    expect(errno(() => decodeOwnerRequestFrame(encodeOwnerMemoryPages(65537)))).toBe(
-      ProcessErrno.INVAL,
-    )
   })
 
   test("malformed counts, truncation and trailing bytes are EINVAL", () => {

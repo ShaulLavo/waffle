@@ -1225,10 +1225,6 @@ export class ProcessOwnerService {
             serveGuestSetpgid(image, frame.pid, frame.pgid),
           )
           break
-        case OwnerRequestKind.MEMORY_PAGES:
-          emitRefused = false
-          result = this.recordMemoryPages(image, frame.pages)
-          break
         case OwnerRequestKind.SETSID:
           emitRefused = false
           result = await this.claimedGroupChange(image, () => serveGuestSetsid(image))
@@ -1349,14 +1345,6 @@ export class ProcessOwnerService {
     lane.complete(id, result, isTtyOp ? (replyPayload ?? EMPTY_TTY_REPLY) : replyPayload)
     wakeDirectory(image.handle.directory)
     if (image.park) wakeParkWord(image.park)
-  }
-
-  private recordMemoryPages(image: OwnerImage, pages: number): number {
-    if (!this.isImageCurrent(image)) return -ProcessErrno.SRCH
-    const state = directoryState(image.handle)
-    const cell = state.memoryPages
-    if (pages > controlLoad(cell)) controlStore(cell, 0, pages)
-    return 0
   }
 
   private isImageCurrent(image: OwnerImage): boolean {

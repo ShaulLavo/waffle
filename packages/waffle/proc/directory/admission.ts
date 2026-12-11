@@ -132,7 +132,7 @@ export const PROCESS_RUN_STATE = PROCESS_ID + 13
 export const PROCESS_CONTEXT = PROCESS_ID + 14
 /** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
 export const NO_CONTEXT = 0
-/** Current linear memory in Wasm pages. Reset to zero before publishing an exec successor. */
+/** PID, image field and linear pages. The first image starts at zero on row publication. */
 export const PROCESS_MEMORY_PAGES = PROCESS_ID + 15
 export const PROCESS_WORDS = PROCESS_MEMORY_PAGES + 1
 

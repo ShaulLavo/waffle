@@ -16,7 +16,6 @@ import {
   PROCESS_ARBITER,
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
-  PROCESS_MEMORY_PAGES,
   PROCESS_JOB_STOP_ACK,
   PROCESS_SIGCHLD_FLAGS,
   PROCESS_SIGCHLD_INFO,
@@ -312,9 +311,6 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     /** The filesystem context key of the image on this row; `NO_CONTEXT` names none. */
     get context() {
       return liveCells(raw, pid, PROCESS_CONTEXT)
-    },
-    get memoryPages() {
-      return liveCells(raw, pid, PROCESS_MEMORY_PAGES)
     },
     /** Owner-owned SIGCHLD flags (`SA_NOCLDSTOP | SA_NOCLDWAIT`); zeroed on exec and reuse. */
     get sigchldFlags() {
