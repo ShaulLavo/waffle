@@ -587,15 +587,17 @@ export interface DescriptorControl {
   ): KernelBinding | number
   /**
    * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged
-   * the lane's attach; before that, the read first waits for the acknowledgement.
+   * the lane's attach; before that, the read first waits for the acknowledgement. That wait is
+   * kernel-internal and killable only: `wait`'s fatal signal unwinds it and its job stop parks it
+   * until continue. Any other signal stays pending, so no lookup fails with `EINTR`.
    */
-  slotOccupied(fd: number): boolean
+  slotOccupied(fd: number, wait?: LockWaitControl): boolean
   /**
    * The guest-numbered fds the kernel may hold a slot at, ascending, read without a kernel call
-   * once the kernel has acknowledged the lane's attach. A superset: confirm each with
-   * `slotOccupied` or `adoptSlot`.
+   * once the kernel has acknowledged the lane's attach, waiting for it as `slotOccupied` does. A
+   * superset: confirm each with `slotOccupied` or `adoptSlot`.
    */
-  listSlots(): readonly number[]
+  listSlots(wait?: LockWaitControl): readonly number[]
   /**
    * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
    * table never bound. Negative = -WASI errno.

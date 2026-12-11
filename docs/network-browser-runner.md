@@ -7,7 +7,7 @@ The normal command runs every loopback case for all selected engines before any 
 Install the frozen dependencies, prepare the normal network artifact, and install Playwright's browsers as described in [Development](development.md). Then run:
 
 ```sh
-NETWORK_SCRATCH_ROOT=/work/tmp \
+NETWORK_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
 ```
 
@@ -47,7 +47,7 @@ Reachable loopback, the native relay binary, the prepared network artifact, the 
 The normal browser CI matrix also runs this bounded control batch:
 
 ```sh
-NETWORK_SCRATCH_ROOT=/work/tmp \
+NETWORK_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/network-browser-runner.ts --page-controls chromium
 ```
 

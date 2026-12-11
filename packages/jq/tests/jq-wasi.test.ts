@@ -313,7 +313,6 @@ test("optional jq catalog loads lazily and runs through the prepared runtime", a
 
 function scratchRoot(): string {
   if (process.env.JQ_SCRATCH_ROOT) return process.env.JQ_SCRATCH_ROOT
-  if (existsSync("/work/tmp")) return "/work/tmp"
   return tmpdir()
 }
 

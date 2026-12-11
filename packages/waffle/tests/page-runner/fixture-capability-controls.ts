@@ -7,7 +7,7 @@ import {
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright"
 import { browserBundle } from "../../testing/browser-runner-lifecycle.js"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
+import { defaultScratchRoot, RUNNER_TMP_PREFIX } from "../../testing/browser-tmpdir.js"
 import { rm, stat } from "node:fs/promises"
 export const fixtureControlModes = [
   "socket-idle",
@@ -135,7 +135,7 @@ export async function fixtureCapabilityControl(
     budgets: () => ({ hello: 5000, heartbeat: 5000, case: 10_000, group: 15_000, run: 25_000 }),
   }
   const running = runPageSuite(a, (scratch) => new PlaywrightDriver(engine, scratch), {
-    scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
+    scratchRoot: defaultScratchRoot(RUNNER_TMP_PREFIX),
     resultPath: join(root, `fixture-${engine}-${mode}.json`),
     signal: controller.signal,
     port: "ephemeral",

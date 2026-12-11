@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import type { Page } from "playwright"
 import { engines, runIsolatedPages, type IsolatedPageContext } from "./isolated-page-runner.js"
@@ -187,7 +188,7 @@ const attacks: readonly Attack[] = [
 if (import.meta.main) {
   await runIsolatedPages({
     label: "running-member-reuse-browser",
-    scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+    scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
     scratchPrefix: "wrunning-member-",
     port: 0,
     sources: {

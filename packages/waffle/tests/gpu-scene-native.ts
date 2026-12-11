@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { resolve } from "node:path"
 import { GpuQualificationLifecycle } from "./gpu-browser-qualification.js"
@@ -14,7 +15,7 @@ export async function sceneNativeRoutes() {
 export async function runSceneNative() {
   const runner = new GpuQualificationLifecycle(60_000)
   try {
-    await runner.init(process.env.TMPDIR ?? "/work/tmp")
+    await runner.init(tmpdir())
     const url = runner.serve(await sceneNativeRoutes())
     console.log(JSON.stringify({ stage: "setup", scratch: runner.scratch, url }))
     const browser = await runner.launch("chromium")

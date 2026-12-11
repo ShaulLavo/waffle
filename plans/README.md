@@ -38,6 +38,9 @@ Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared st
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
 flag, a cheaper lane round trip and broker-registered pipe ids.
 
+Approved, scheduled later (2026-12-11): [Toolchain path defaults](toolchain-path-defaults.md), replacing
+the fixed wasi-sdk, wasmtime, wasm-opt and sccache paths with resolvers that name their variable.
+
 Approved: [Thread fixture cutover](thread-fixture-cutover.md), deleting the legacy thread route's
 bundled-libc Rust fixture and C control when the thread route runs Waffle-sysroot threads.
 

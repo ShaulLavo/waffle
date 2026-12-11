@@ -35,7 +35,11 @@ export interface ThreadImage {
   ack?: Int32Array
 }
 
-/** A thread id the owner admitted before the page bound an image to it. */
+/**
+ * A thread id the owner admitted before the page bound an image to it. The owner matches it by
+ * identity, so a bind or drop must pass this very object back, never a copy rebuilt from its
+ * fields: an exec's successor reuses the same `(pid, tid)`.
+ */
 export interface ThreadReservation {
   readonly pid: number
   readonly tid: number
@@ -45,7 +49,7 @@ export interface ThreadReservation {
 interface ProcessThreadSet {
   readonly handle: DirectoryHandle
   readonly logicalPid: number
-  epoch: number
+  readonly epoch: number
   mainImage?: number
   nextTid: number
   /** Every registered image of the row, across an exec overlap, keyed by owner image key. */

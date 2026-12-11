@@ -87,7 +87,7 @@ bun packages/waffle/testing/storage-browser-runner.ts chromium
 bun run test:browser
 ```
 
-Browser runners keep their profiles under `STORAGE_SCRATCH_ROOT`. Each runner makes its browser temporary directory, `<root>/w-XXXXXX`, under that root, and the browser needs that path within 48 bytes, so the root's real path can have at most 39 bytes. The reporter controls make `<root>/wt-XXXXXX`, which leaves 38 bytes. When `STORAGE_SCRATCH_ROOT` is unset, runners use the system temporary directory if it fits, else `/tmp`, as on macOS, whose per-user temporary directory is too long. A `STORAGE_SCRATCH_ROOT` that is too long fails with its budget. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
+Browser runners keep their profiles under `STORAGE_SCRATCH_ROOT`. Each runner makes its browser temporary directory, `<root>/w-XXXXXX`, under that root, and the browser needs that path within 48 bytes, so the root's real path can have at most 39 bytes. The reporter controls make `<root>/wt-XXXXXX`, which leaves 38 bytes. When `STORAGE_SCRATCH_ROOT` is unset, runners use the system temporary directory if it fits, else `/tmp`, as on macOS, whose per-user temporary directory is too long. A `STORAGE_SCRATCH_ROOT` that is too long fails with its budget. Where `/tmp` lives in RAM, set the scratch variables (`STORAGE_SCRATCH_ROOT`, `PROGRAM_CONSUMER_SCRATCH`, `WASI_LIBC_SCRATCH_ROOT` and the like) to a disk directory before large builds and packed runs. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
 
 [Run storage tests on iOS Safari](storage-browser-runner.md) covers the native command and local reporter failure controls. [Run process recycling tests on iOS Safari](process-recycling-browser-runner.md) covers the complete process command and its failure controls.
 
@@ -123,7 +123,7 @@ It verifies receipt freshness and artifact bytes against this checkout before co
 It never builds or repairs a fixture. Desktop Chromium retains the designated SwiftShader flags.
 
 ```sh
-GPU_FIXTURE_DIR=/absolute/path/to/fixture GPU_SCRATCH_ROOT=/work/tmp \
+GPU_FIXTURE_DIR=/absolute/path/to/fixture GPU_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/gpu-async-browser-runner.ts chromium
 GPU_FIXTURE_DIR=/absolute/path/to/fixture STORAGE_SCRATCH_ROOT=/absolute/scratch/root \
   IOS_UDID=<exact-simulator-uuid> \
@@ -147,7 +147,7 @@ Playwright's Chromium and Firefox. Its page server takes a free loopback port; s
 `THREAD_BROWSER_PORT` to pin one:
 
 ```sh
-THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/work/tmp \
+THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/threads-browser-runner.ts chromium firefox
 ```
 
@@ -163,7 +163,7 @@ Prepare the same proof for actual desktop Safari without copying a checkout or i
 
 ```sh
 THREAD_FIXTURE_DIR=/absolute/path/to/fixture \
-  bun packages/waffle/tests/threads-browser-runner.ts --prepare /work/tmp/threads-safari
+  bun packages/waffle/tests/threads-browser-runner.ts --prepare /absolute/scratch/root/threads-safari
 # Transfer that directory to a reserved Mac and start a task-owned safaridriver on port 19438.
 bun /path/to/threads-safari/runner.mjs /path/to/threads-safari http://127.0.0.1:19438 0
 ```
@@ -185,7 +185,7 @@ It checks a worker's Bun-shaped `NetHost` calls and the shipped Preview 1 worker
 `createPreview1Network` bindings. The SSLRequest exchange is transport coverage, not a Postgres query.
 
 ```sh
-NETWORK_SCRATCH_ROOT=/work/tmp bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
+NETWORK_SCRATCH_ROOT=/absolute/scratch/root bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
 ```
 
 [Run the complete network command](network-browser-runner.md) describes owned phase evidence, interruption, the native entry, and its explicit per-target carrier policy.

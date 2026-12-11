@@ -4,6 +4,7 @@ import { chromium, firefox, webkit, type Browser, type BrowserContext } from "pl
 import {
   BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,
+  RUNNER_TMP_PREFIX,
   scratchRootMaxBytes,
 } from "./browser-tmpdir.js"
 import { SerializableAggregateError } from "./error-serialization.js"
@@ -92,9 +93,8 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
     if (allocated === resource) await stopBrowserResource(owners, owner, undefined, orphans)
   }
 }
-const SCRATCH_PREFIX = "w-"
 /** The longest real path a scratch root may have and still leave a short enough browser TMPDIR. */
-export const SCRATCH_ROOT_MAX_BYTES = scratchRootMaxBytes(SCRATCH_PREFIX)
+export const SCRATCH_ROOT_MAX_BYTES = scratchRootMaxBytes(RUNNER_TMP_PREFIX)
 
 /** Names the remedy: the variable when the root was the default, else the caller's own root. */
 function scratchTooLong(scratch: string, bytes: number, root: string | undefined): string {
@@ -196,7 +196,10 @@ export class BrowserRunnerLifecycle {
     this.ownedTmp = false
   }
   async init(root?: string): Promise<void> {
-    this.scratch = await this.directory(root ?? defaultScratchRoot(SCRATCH_PREFIX), SCRATCH_PREFIX)
+    this.scratch = await this.directory(
+      root ?? defaultScratchRoot(RUNNER_TMP_PREFIX),
+      RUNNER_TMP_PREFIX,
+    )
     // The remote dispatcher or an embedding caller already owns a physically short
     // TMPDIR. Do not add another profile component or mutate process-global TMPDIR.
     const keepExistingTmp =

@@ -3,6 +3,7 @@ import { OpenAccess } from "../../core/open-access.js"
 import { encodeBytePath } from "../bytes.js"
 import { DiskfsDriver } from "../diskfs/engine.js"
 import type { VfsEngine } from "../engine.js"
+import type { VfsOpenFile } from "../ofd.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
 import { TmpfsDriver } from "../tmpfs.js"
 import {
@@ -55,6 +56,8 @@ export async function readWholeFile(
     if (st.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EISDIR, `Cannot read directory: ${path}`)
     }
+    // A generated file, such as one under `/proc`, reports size 0 until it is rendered.
+    if (engine.getDriverForMount(file.mountId)?.renderFile) return await readToEnd(file, maxBytes)
     if (Number(st.size) > maxBytes) {
       throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
     }
@@ -69,6 +72,41 @@ export async function readWholeFile(
   } finally {
     await file.close()
   }
+}
+
+/** The first buffer of a read to end of file. */
+const READ_TO_END_CHUNK_BYTES = 4096
+
+/**
+ * Every byte of a generated `file`, read until `read` returns 0, as Linux readers of `/proc` do.
+ * Fails `ERANGE` past `maxBytes`.
+ */
+async function readToEnd(file: VfsOpenFile, maxBytes: number): Promise<Uint8Array> {
+  let out = new Uint8Array(Math.min(READ_TO_END_CHUNK_BYTES, maxBytes))
+  let off = 0
+  for (;;) {
+    if (off === out.byteLength) {
+      if (!(await readsPast(file, off))) return out
+      if (off >= maxBytes)
+        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
+      out = grown(out, Math.min(Math.max(off * 2, READ_TO_END_CHUNK_BYTES), maxBytes))
+    }
+    const n = await file.read(out.subarray(off), { offset: BigInt(off) })
+    // The reply is copied whole, so a short read returns only its bytes.
+    if (n <= 0) return out.slice(0, off)
+    off += n
+  }
+}
+
+/** Whether `file` holds a byte at `offset`. */
+async function readsPast(file: VfsOpenFile, offset: number): Promise<boolean> {
+  return (await file.read(new Uint8Array(1), { offset: BigInt(offset) })) > 0
+}
+
+function grown(bytes: Uint8Array, length: number): Uint8Array<ArrayBuffer> {
+  const next = new Uint8Array(length)
+  next.set(bytes)
+  return next
 }
 
 /**
