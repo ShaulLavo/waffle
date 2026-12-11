@@ -459,7 +459,8 @@ export function unlistenAbort(signal: AbortSignal, listener: () => void): void {
 
 const promiseThenMethod = Promise.prototype.then
 export function observeRejectedPromise(promise: Promise<unknown>): void {
-  apply(promiseThenMethod, promise, [() => {}, () => {}])
+  // Both reactions are empty, so the derived promise always fulfills.
+  void apply(promiseThenMethod, promise, [() => {}, () => {}])
 }
 
 export const atomicsWaitAsyncBigInt = (
@@ -566,5 +567,6 @@ export function raceNativePromises<T>(a: Promise<T>, b: Promise<T>): Promise<T> 
 const settledPromise = Promise.resolve()
 /** Run a private callback in a later microtask without a guest-replaceable scheduler. */
 export function afterMicrotask(callback: () => void): void {
-  apply(promiseThenMethod, settledPromise, [callback])
+  // A throwing callback surfaces as an unhandled rejection, as queueMicrotask would report it.
+  void apply(promiseThenMethod, settledPromise, [callback])
 }
