@@ -58,7 +58,7 @@ function recipeGuests(family: string): string[] {
 }
 const baseGuestCount = baseFamilies.flatMap(recipeGuests).length
 const tag = "programs-v0.0.92"
-const assetBase = `https://github.com/ShaulLavo/waffle/releases/download/${tag}`
+const assetBase = `https://github.com/waffle-computer/kernel/releases/download/${tag}`
 const staticOrigin = "https://packages.waffleos.dev/v1/program-releases"
 
 let scratch = ""
@@ -810,7 +810,7 @@ describe("review r621 refusals", () => {
   })
 
   test("family URLs use release tags and runtime inputs use the exact npm tarball", async () => {
-    expect(releaseAssetBase("ShaulLavo/waffle", tag)).toBe(assetBase)
+    expect(releaseAssetBase("waffle-computer/kernel", tag)).toBe(assetBase)
     expect(runtimeReleaseUrl("0.0.91")).toBe(
       "https://registry.npmjs.org/@waffle-os/runtime/-/runtime-0.0.91.tgz",
     )
@@ -835,7 +835,7 @@ describe("review r621 refusals", () => {
     const options = await fixtureOptions(root, "urls")
     const withRuntime = (url: string) => ({ ...options, runtime: { ...options.runtime, url } })
     for (const invalid of [
-      "https://github.com/ShaulLavo/waffle/releases/download/waffle-v0.0.91/waffle-os-runtime-0.0.91.tgz",
+      "https://github.com/waffle-computer/kernel/releases/download/waffle-v0.0.91/waffle-os-runtime-0.0.91.tgz",
       "https://example.invalid/@waffle-os/runtime/-/runtime-0.0.91.tgz",
       "http://registry.npmjs.org/@waffle-os/runtime/-/runtime-0.0.91.tgz",
       "https://registry.npmjs.org/@waffle-os/relay/-/relay-0.0.91.tgz",
@@ -853,7 +853,7 @@ describe("review r621 refusals", () => {
       buildRelease({ ...options, repository: "example.invalid/latest/x" }),
     ).rejects.toThrow(/owner\/name/)
     await expect(
-      buildRelease({ ...options, repository: "ShaulLavo/waffle", assetOrigin: staticOrigin }),
+      buildRelease({ ...options, repository: "waffle-computer/kernel", assetOrigin: staticOrigin }),
     ).rejects.toThrow(/Choose --repository or --asset-origin/)
     expect(leftoverWork(options.out)).toEqual([])
   }, 60_000)

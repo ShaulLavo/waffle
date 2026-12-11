@@ -5,7 +5,7 @@
   "description": "Optional Waffle process commands with pure snapshot planning.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/procps"
   },
   "files": [
