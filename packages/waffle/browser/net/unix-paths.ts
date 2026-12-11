@@ -259,22 +259,30 @@ function replyObject(value: unknown, operation: string): object {
   return value
 }
 
-function replyError(value: object): number | undefined {
-  return "error" in value && typeof value.error === "number" ? value.error : undefined
+/** Handles, inodes, mount keys and statuses: whole numbers no lower than zero. */
+function isWhole(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
+/** A reply's errno: absent, or a real (positive) errno. Anything else is malformed. */
+function replyError(value: object, operation: string): number | undefined {
+  if (!("error" in value)) return undefined
+  if (isWhole(value.error) && value.error > 0) return value.error
+  throw malformedReply(operation)
 }
 
 /** A reply's optional `mountKey`: absent, or the number it must be. */
 function replyMountKey(value: object): { readonly mountKey?: number } | undefined {
   if (!("mountKey" in value) || value.mountKey === undefined) return {}
-  return typeof value.mountKey === "number" ? { mountKey: value.mountKey } : undefined
+  return isWhole(value.mountKey) ? { mountKey: value.mountKey } : undefined
 }
 
 function socketBinding(value: unknown): SocketBinding | undefined {
   if (typeof value !== "object" || value === null) return undefined
-  if (!("node" in value) || typeof value.node !== "number") return undefined
-  if (!("parent" in value) || typeof value.parent !== "number") return undefined
-  if (!("ino" in value) || typeof value.ino !== "number") return undefined
-  if (!("parentIno" in value) || typeof value.parentIno !== "number") return undefined
+  if (!("node" in value) || !isWhole(value.node)) return undefined
+  if (!("parent" in value) || !isWhole(value.parent)) return undefined
+  if (!("ino" in value) || !isWhole(value.ino)) return undefined
+  if (!("parentIno" in value) || !isWhole(value.parentIno)) return undefined
   const mountKey = replyMountKey(value)
   if (!mountKey) return undefined
   return {
@@ -288,7 +296,7 @@ function socketBinding(value: unknown): SocketBinding | undefined {
 
 function bindReply(value: unknown): { binding: SocketBinding; name: string } | number {
   const reply = replyObject(value, "bind")
-  const error = replyError(reply)
+  const error = replyError(reply, "bind")
   if (error !== undefined) return error
   const binding = "binding" in reply ? socketBinding(reply.binding) : undefined
   if (!binding || !("name" in reply) || typeof reply.name !== "string") throw malformedReply("bind")
@@ -297,15 +305,14 @@ function bindReply(value: unknown): { binding: SocketBinding; name: string } | n
 
 function connectReply(value: unknown): { mountKey?: number; ino: number } | number {
   const reply = replyObject(value, "connect")
-  const error = replyError(reply)
+  const error = replyError(reply, "connect")
   if (error !== undefined) return error
   const mountKey = replyMountKey(reply)
-  if (!("ino" in reply) || typeof reply.ino !== "number" || !mountKey)
-    throw malformedReply("connect")
+  if (!("ino" in reply) || !isWhole(reply.ino) || !mountKey) throw malformedReply("connect")
   return { ino: reply.ino, ...mountKey }
 }
 
 function statusReply(value: unknown): number {
-  if (typeof value !== "number") throw malformedReply("unbind")
+  if (!isWhole(value)) throw malformedReply("unbind")
   return value
 }
