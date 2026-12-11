@@ -1244,8 +1244,7 @@ export class BrowserProcessBroker {
       this.controllers.pids(),
       this.images.pids(),
     )
-    // Each fence is kept in `fences` or its image's, and both are awaited next.
-    for (const pid of pids) void this.quiesceProcess(pid)
+    for (const pid of pids) this.quiesceProcess(pid)
     await Promise.all(Array.from(this.fences.values()).concat(this.images.fences()))
   }
   /** Number of memory groups that have not yet ended (excludes already-ended draining groups). */

@@ -59,6 +59,7 @@ export function admitAfterExitLock(
   return (event: MessageEvent) => {
     const message = event.data as KernelWorkerRequest | KernelExitLockMessage | HoldWorkerLifetime
     if (message.type === WorkerLifetimeType.HOLD) {
+      // The reply is plain strings posted to this worker's own scope, which cannot throw.
       void reportWorkerLifetime(message, send)
       return
     }
