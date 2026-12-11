@@ -46,6 +46,8 @@ export interface ProcRow {
   readonly words: readonly bigint[]
 }
 
+/** Token and outcome precede the PID-tagged fields. */
+const CAPTURE_HEADER_WORDS = 2
 const CAPTURED_WORDS = [
   0,
   ProcessRow.OUTCOME,
@@ -87,7 +89,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
   const [token, outcome] = words
   if (token !== phaseToken(pid, RowPhase.LIVE) || outcome === undefined) return undefined
   const fields: number[] = []
-  for (let i = 2; i < words.length; i++) {
+  for (let i = CAPTURE_HEADER_WORDS; i < words.length; i++) {
     const value = tagged(words[i]!, pid)
     if (value === undefined) return undefined
     fields.push(value)

@@ -901,7 +901,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (observation && outcome) validateObservationOutcome(observation, outcome)
     if (req.memoryObservation) {
       memorySampler = createWorkerMemorySampler(req.memoryObservation, (pages) => {
-        if (!done && req.processOwner) runtimeProcess?.reportMemoryPages(pages)
+        // A typed thread can have private memory. Keep its diagnostic sample local to it.
+        if (!done && !isThreadMember && req.processOwner) runtimeProcess?.reportMemoryPages(pages)
       })
     }
   }

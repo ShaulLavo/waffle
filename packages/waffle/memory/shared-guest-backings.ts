@@ -4,7 +4,8 @@
 // ledger charges the backing as one holder; this module decides when that charge may retire.
 
 import type { ProcessExit } from "../proc/types.js"
-import { PAGE_BYTES, type Holder } from "./charges.js"
+import type { Holder } from "./charges.js"
+import { PAGE_BYTES } from "./wasm-pages.js"
 import { pages } from "./platform.js"
 import { AliasAdmission, AliasPhase, ContinuationPhase } from "./shared-guest-phases.js"
 import {

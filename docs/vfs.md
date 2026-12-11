@@ -300,8 +300,10 @@ Linux's does once the image is gone.
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. The Preview 1 worker samples linear memory at startup
-and at host calls. `stat` gives its size in bytes as `vsize`. Waffle uses this size in 64 KiB pages
+or fork, and an `exec` keeps it. The process leader's Preview 1 worker reports its linear
+memory on bind and observes growth at the next host call boundary. A typed thread may have its
+own memory, so its diagnostic samples do not change the leader's size. The dedicated WASI
+threads launcher has no memory sampler and reports zero pages. `stat` gives its size in bytes as `vsize`. Waffle uses this size in 64 KiB pages
 as an estimate of `rss`, since browsers do not report physical residency. `statm` reports the same
 page count for size and resident. Its other five fields are zero, as in
 [gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).

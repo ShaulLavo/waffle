@@ -31,7 +31,11 @@ host tasks when asked to measure usage themselves.
 1. Publish linear pages on bind and observed growth. Raw Wasm `memory.grow` bypasses the
    process owner. The existing sampler observes it at import boundaries. Send a size only
    when it changes, excluding fork snapshot bytes. Clear the size before the successor
-   context appears. A zombie has no address space. Replace the zero size and resident fields.
+   context appears. A zombie has no address space. Typed members can have private memories.
+   Their diagnostic samples stay separate. The dedicated WASI threads launcher has no sampler.
+   With the shared Preview 1 launcher in #1390, both main and secondary images have samples
+   and use the same leader transport for the same shared memory. Verify growth from a secondary
+   image at that cutover.
 2. Publish the controlling slot on assignment and detach, and the foreground group in the
    charged terminal table. Resolve the target's table through devfs's mapping. Exercise
    inherited and detached terminals and procps selection.

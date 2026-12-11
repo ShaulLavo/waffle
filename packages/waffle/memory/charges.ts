@@ -8,7 +8,6 @@ import type { ChargeState, SharedGuestMemoryShape } from "./shared-guest.js"
 // whole `maxByteLength` and a shared memory's whole maximum, so a shape counts at its declared
 // maximum, never at its current length or initial pages.
 
-export { PAGE_BYTES }
 export type BufferShape =
   | { readonly kind: "fixed-buffer"; readonly length: ReservedBytes }
   | { readonly kind: "growable-buffer"; readonly initial: number; readonly maximum: ReservedBytes }
