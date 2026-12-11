@@ -1,7 +1,7 @@
 import { initializeCommandExec } from "./command-transfer.js"
 import { refuseUnmappableEndpoint } from "../core/descriptor-adopt.js"
 import {
-  DescriptorTable,
+  type DescriptorTable,
   MAX_DESCRIPTOR,
   isKernelSocket,
   type Descriptor,
@@ -512,7 +512,7 @@ export function revokeProcessTargets(
     try {
       revokeProcess(siblings[index]!, source)
     } catch (error) {
-      if (!first) first = { error }
+      first ??= { error }
     }
   }
   return first

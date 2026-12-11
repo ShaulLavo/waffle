@@ -4,6 +4,7 @@ import {
   type HostPageRun,
 } from "@waffle-os/runtime/testing/page-runner/page"
 import { record } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 declare const HOST_CONTROL: string
 type Request = { mode: string }
@@ -33,7 +34,7 @@ let lostTaskAck = false
 if (["retry", "admission-ack", "teardown-report", "final-ack"].includes(HOST_CONTROL)) {
   Reflect.set(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const response = await originalFetch(input, init)
-    const body = String(init?.body)
+    const body = bodyText(init)
     if (HOST_CONTROL === "final-ack" && body.includes('"kind":"retire-ready"'))
       throw new Error("Lost final ACK")
     if (HOST_CONTROL === "teardown-report" && body.includes('"kind":"case-teardown"'))
@@ -44,11 +45,7 @@ if (["retry", "admission-ack", "teardown-report", "final-ack"].includes(HOST_CON
       await new Promise((resolve) => setTimeout(resolve, 300))
       throw new Error("Lost admission ACK")
     }
-    if (
-      HOST_CONTROL === "retry" &&
-      !lostTaskAck &&
-      String(init?.body).includes('"kind":"task-end"')
-    ) {
+    if (HOST_CONTROL === "retry" && !lostTaskAck && bodyText(init).includes('"kind":"task-end"')) {
       lostTaskAck = true
       throw new Error("Synthetic lost task acknowledgement")
     }

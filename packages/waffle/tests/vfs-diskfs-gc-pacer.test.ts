@@ -325,7 +325,7 @@ async function expectHuge(root: Root): Promise<void> {
 
 function joinPages(pages: readonly Uint8Array[]): Uint8Array {
   const out = new Uint8Array(pages.length * BLOCK_SIZE)
-  pages.forEach((page, index) => out.set(page, index * BLOCK_SIZE))
+  for (const [index, page] of pages.entries()) out.set(page, index * BLOCK_SIZE)
   return out
 }
 

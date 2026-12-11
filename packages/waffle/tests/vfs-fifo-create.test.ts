@@ -11,7 +11,7 @@ const enc = new TextEncoder()
 const user: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 }
 const roots: VfsRootedFilesystem[] = []
 afterEach(async () => {
-  for (const root of roots.splice(0).reverse()) await root.close()
+  for (const root of roots.splice(0).toReversed()) await root.close()
 })
 
 async function tmpfsEngine() {

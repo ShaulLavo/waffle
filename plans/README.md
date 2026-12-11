@@ -50,4 +50,6 @@ Approved, scheduled later (owner, 2026-12-03): [Library adoption](library-adopti
 
 Idea: [UDP over WebTransport datagrams](udp-over-webtransport.md), deferred until a real-time UDP program needs it.
 
+Approved, scheduled later (2026-12-11): [Poll state follow-ups](poll-state-followups.md), taking a stdio pipe stream's ends from the stream rather than its rights.
+
 Idea: [One return path per outlined region](wafflify-region-returns.md), so an exit costs a branch instead of returning every frame value again.

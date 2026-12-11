@@ -55,7 +55,7 @@ async function buildConsumer(): Promise<string> {
       },
     ],
   })
-  assert.ok(result.success, String(result.logs))
+  assert.ok(result.success, result.logs.map((log) => log.message).join("\n"))
   assert.ok(result.outputs.some((output) => output.kind === "chunk"))
   return join(scratch, "site")
 }

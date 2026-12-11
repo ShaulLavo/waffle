@@ -2,6 +2,7 @@
   "files": [
     "dist/awk.wasm",
     "dist/awk-program.json",
+    "dist/awk-prepared.ts",
     "dist/awk.wasm.gz",
     "dist/awk.wasm.br",
     "dist/awk.sizes.json",

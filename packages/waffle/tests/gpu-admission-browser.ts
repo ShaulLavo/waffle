@@ -600,17 +600,17 @@ function validateStops(
   accounting(refusal.snapshot, 9, 2)
   const selected = entries(result.selected)
   requireProof(selected.length === 2, "wrong selected holder retirement count")
-  selected.forEach((stop, index) => {
+  for (const [index, stop] of selected.entries()) {
     normalStop(stop, cohort[index + 1]!.guest)
     accounting(stop.snapshot, 8 - index, 3 + index)
-  })
+  }
   const endings = entries(result.endings),
     remaining = cohort.slice(3).concat([recovery])
   requireProof(endings.length === remaining.length, "missing final cohort stops")
-  endings.forEach((stop, index) => {
+  for (const [index, stop] of endings.entries()) {
     normalStop(stop, remaining[index]!.guest)
     accounting(stop.snapshot, 7 - index, 5 + index)
-  })
+  }
   const peerExit = normalStop(result.peerExit, cohort[0]!.guest)
   accounting(peerExit.snapshot, 1, 11)
 }

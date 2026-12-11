@@ -76,12 +76,12 @@ export function createNetworkSlot({
                 (guest, directory) => filesystem.attachSocketScope(guest, directory),
                 {
                   fs: socketBridge,
-                  allocatePinTable: (length) =>
+                  allocateControl: (length) =>
                     reservations.buffer("control", {
                       kind: "fixed-buffer",
                       length: bytes(length),
                     }),
-                  releasePinTable: (buffer) => reservations.release("control", buffer),
+                  releaseControl: (buffer) => reservations.release("control", buffer),
                   readHosts: (signal) => rootHosts(filesystem, signal),
                 },
               ),
@@ -92,20 +92,7 @@ export function createNetworkSlot({
             void owner.dispose().catch(() => {})
             return undefined
           }
-          const unsubClosed = socketBridge.onSocketLastFdClosed((endpointId) => {
-            if (!isDisposed()) owner.sockets.onLastFdClosed(endpointId)
-          })
-          const unsubRef = socketBridge.onSocketLastRefDrop((endpointId) => {
-            if (!isDisposed()) owner.sockets.onLastRef(endpointId)
-          })
-          return {
-            ...owner,
-            async dispose(): Promise<void> {
-              unsubClosed()
-              unsubRef()
-              await owner.dispose()
-            },
-          }
+          return owner
         })
         .catch((error: unknown) => {
           if (error !== canceled) throw error

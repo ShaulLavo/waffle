@@ -194,7 +194,7 @@ export class FairnessObserver {
     }
     if (record.kind === "boundary") {
       cursor.nested = undefined
-      if (trace.largeBlob?.end === null) trace.largeBlob.end = end
+      if (trace.largeBlob) trace.largeBlob.end ??= end
       cursor.top += new DataView(
         cursor.bytes.buffer,
         cursor.bytes.byteOffset + cursor.top,

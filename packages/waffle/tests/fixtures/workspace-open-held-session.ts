@@ -15,7 +15,9 @@ const loadStarted = Promise.withResolvers<void>()
 const releaseLoad = Promise.withResolvers<void>()
 let sessionsOpened = 0
 // Bun evaluates this factory when the chunk is first imported, which only `open()` does.
-mock.module(sessionURL, async () => {
+// The module is not loaded yet, so registering returns nothing to wait for; Bun runs the
+// factory on first import.
+void mock.module(sessionURL, async () => {
   loadStarted.resolve()
   await releaseLoad.promise
   return {

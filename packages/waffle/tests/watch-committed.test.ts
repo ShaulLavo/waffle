@@ -26,7 +26,7 @@ import { TestVfs } from "./vfs-test-fs.js"
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse()) await stop()
+  for (const stop of cleanup.splice(0).toReversed()) await stop()
 })
 
 function track<T extends { close(): void | Promise<void> }>(value: T): T {
@@ -243,13 +243,13 @@ test("recursive watches follow hard links and renamed subtrees; a file watch fol
   w.read(watch)
   expect(fs.write(old, [new Uint8Array([1])], 0)).toBe(1)
   settleWatches(w)
-  expect(names(w.read(watch)).sort()).toEqual(["sub/a", "sub/b"])
+  expect(names(w.read(watch)).toSorted()).toEqual(["sub/a", "sub/b"])
   expect(fs.rename(fs.resolveAbsolute("/tree/sub"), fs.resolveAbsolute("/tree/moved"))).toBe(0)
   settleWatches(w)
   w.read(watch)
   fs.write(old, [new Uint8Array([2])], 0)
   settleWatches(w)
-  expect(names(w.read(watch)).sort()).toEqual(["moved/a", "moved/b"])
+  expect(names(w.read(watch)).toSorted()).toEqual(["moved/a", "moved/b"])
   expect(fs.remove("/tree/moved/a")).toBe(true)
   expect(fs.remove("/tree/moved/b")).toBe(true)
   fs.writeFile("/tree/moved/a", new Uint8Array(16))

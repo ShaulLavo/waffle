@@ -8,7 +8,7 @@ import {
   WasmWaitImport,
 } from "./wasm-format.ts"
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts"
-import { pages, type WasmPages } from "./reservations.js"
+import { pages, type WasmPages } from "./platform.js"
 import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js"
 
 export { decodeWasmLimits, type WasmLimits }
@@ -24,9 +24,14 @@ export type MemoryDeclaration =
       readonly maximumPages: WasmPages
       readonly origin: "defined" | "imported"
     }
+// Explicit fields, not parameter properties: repository tools load this module under Node's
+// type stripping (tools/runtime-source.ts).
 class Reader {
   position = 0
-  constructor(readonly data: Uint8Array) {}
+  readonly data: Uint8Array
+  constructor(data: Uint8Array) {
+    this.data = data
+  }
   byte(): number {
     const value = this.data[this.position++]
     if (value === undefined) throw new WebAssembly.CompileError("Truncated memory declaration")
@@ -207,7 +212,7 @@ function matchesSignature(
   results: readonly number[],
 ): boolean {
   return (
-    !!value &&
+    value !== undefined &&
     value.parameters.length === parameters.length &&
     value.results.length === results.length &&
     value.parameters.every((item, index) => item === parameters[index]) &&
@@ -247,15 +252,16 @@ function threadImports(data: Uint8Array | undefined) {
 }
 /** A threaded source imports a function the supervised thread route does not serve. */
 export class UnsupportedThreadImportError extends WebAssembly.CompileError {
-  constructor(
-    readonly module: string,
-    readonly field: string,
-  ) {
+  readonly module: string
+  readonly field: string
+  constructor(module: string, field: string) {
     super(
       `Threaded programs cannot import ${module}.${field}: the thread route serves only ` +
         "wasi.thread-spawn and its listed Preview 1 functions",
     )
     this.name = "UnsupportedThreadImportError"
+    this.module = module
+    this.field = field
   }
 }
 function threadImportParameters(value: ThreadFunctionImport): readonly number[] {

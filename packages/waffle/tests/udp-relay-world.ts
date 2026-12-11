@@ -49,7 +49,7 @@ export async function startUdpRelayWorld(origin: string): Promise<UdpRelayWorld>
   if (!address) throw new Error("set WAFFLE_PUBLIC_LOOPBACK to a public loopback address")
   const stops: (() => Promise<unknown>)[] = []
   const stop = async () => {
-    for (const step of stops.splice(0).reverse()) await step()
+    for (const step of stops.splice(0).toReversed()) await step()
   }
   try {
     const echoed: Uint8Array[] = []

@@ -69,7 +69,7 @@ function entrySpans(started: readonly bigint[], log: Uint8Array) {
   const view = new DataView(log.buffer, log.byteOffset, log.byteLength)
   const entries = Array.from({ length: log.byteLength / 8 }, (_, index) =>
     view.getBigUint64(index * 8, true),
-  ).sort((a, b) => (a < b ? -1 : Number(a > b)))
+  ).toSorted((a, b) => (a < b ? -1 : Number(a > b)))
   const first: number[] = []
   const last: number[] = []
   let at = 0

@@ -5,9 +5,9 @@ import { CompletionOwner } from "./completions.js"
 import { GpuReplay, type ReplayTarget } from "./replay.js"
 import { RingResultKind, type RecordRing } from "./ring.js"
 import {
+  type ServiceCredit,
   GPU_CONNECTION_LIMIT,
   GPU_TERMINAL,
-  ServiceCredit,
   type ConnectionState,
 } from "./protocol.js"
 import { LogicalReader } from "./transport.js"

@@ -283,9 +283,8 @@ test("concurrent writer limit leaves all occupied words unchanged", () => {
     return [Atomics.load(state.owner, 0), Atomics.load(state.refs, 0), Atomics.load(state.epoch, 0)]
   })
   expect(() => pipe.retain(18, "write")).toThrow("16 slots")
-  live.forEach((endpoint, index) =>
-    fence(endpoint.handle(), before[index]![0]!, before[index]![1]!, before[index]![2]!),
-  )
+  for (const [index, endpoint] of live.entries())
+    fence(endpoint.handle(), before[index]![0]!, before[index]![1]!, before[index]![2]!)
 })
 
 test("50 sequential closed writers append before a delayed reader drains", () => {

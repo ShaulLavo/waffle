@@ -67,11 +67,11 @@ for (const flags of [0, 1]) {
     const { calls, memory } = host()
     const view = new DataView(memory.buffer)
     const ids = [0, 1, 2, 3, 4, 0xffffffff]
-    ids.forEach((id, index) => {
+    for (const [index, id] of ids.entries()) {
       view.setBigUint64(index * 48, BigInt(index), true)
       view.setUint32(index * 48 + 16, id, true)
       view.setUint16(index * 48 + 40, flags, true)
-    })
+    }
     expect(calls.poll_oneoff(0, 1024, ids.length, 2048)).toBe(0)
     expect(view.getUint32(2048, true)).toBe(ids.length)
     const errors = new Map<bigint, number>()

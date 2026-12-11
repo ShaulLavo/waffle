@@ -214,6 +214,11 @@ export class TtyDiscipline {
     this.canonLine.length = 0
   }
 
+  /** Drop the hung-up slave's unread input once its parked readers settled, as tty_vhangup does. */
+  discardSlaveInput(): void {
+    this.clearReadable()
+  }
+
   clearAll(): void {
     this.masterIngress.clear()
     this.outputQueue.clear()
@@ -299,12 +304,25 @@ export class TtyDiscipline {
 
   /**
    * Slave read implementing canonical record/EOF ordering and all 4 raw VMIN/VTIME modes.
-   * Zero-length reads return 0 strictly before inspecting or popping any queued EOF record.
+   * Zero-length reads return 0 strictly before inspecting or popping any queued EOF record. A
+   * hung-up slave, whose master closed, reads end-of-file, as Linux's hung_up_tty_read does.
    */
   readSlave(maxBytes: number, timerExpired = false, nonBlock = false): TtyReadOutcome {
-    if (maxBytes === 0) return { kind: "data", bytes: EMPTY_BYTES, signals: [] }
+    if (maxBytes === 0 || !this.masterOpen) return { kind: "data", bytes: EMPTY_BYTES, signals: [] }
     if (this.isCanonical) return this.readSlaveCanonical(maxBytes)
     return this.readSlaveRaw(maxBytes, timerExpired, nonBlock)
+  }
+
+  /**
+   * A slave read parked when the master closed returns the bytes it was waiting on more of, or
+   * EIO with none, as Linux's n_tty_read does once the other side closes.
+   */
+  readHungUpSlave(maxBytes: number): TtyReadOutcome {
+    if (this.isCanonical) {
+      return this.readableCount > 0 ? this.readSlaveCanonical(maxBytes) : { kind: "eio" }
+    }
+    if (this.readableBytes === 0) return { kind: "eio" }
+    return { kind: "data", bytes: this.popRawBytes(maxBytes), signals: [] }
   }
 
   /** Strict ingress-order discipline drain. Stops at the first byte that cannot commit. */
@@ -325,9 +343,7 @@ export class TtyDiscipline {
   }
 
   private readSlaveCanonical(maxBytes: number): TtyReadOutcome {
-    if (this.readableCount === 0) {
-      return this.masterOpen ? { kind: "would-block" } : { kind: "eio" }
-    }
+    if (this.readableCount === 0) return { kind: "would-block" }
     const head = this.records[this.recordHead]!
     if (head.kind === "eof") {
       this.popRecord()
@@ -350,7 +366,6 @@ export class TtyDiscipline {
     const target = Math.min(maxBytes, vmin)
 
     if (this.readableBytes === 0) {
-      if (!this.masterOpen) return { kind: "eio" }
       if (nonBlock) return { kind: "would-block" }
       if ((vmin === 0 && vtime === 0) || (vmin === 0 && timerExpired)) {
         return { kind: "data", bytes: EMPTY_BYTES, signals: [] }
@@ -358,8 +373,7 @@ export class TtyDiscipline {
       return { kind: "would-block" }
     }
 
-    const satisfied =
-      !this.masterOpen || nonBlock || timerExpired || vmin === 0 || this.readableBytes >= target
+    const satisfied = nonBlock || timerExpired || vmin === 0 || this.readableBytes >= target
     if (!satisfied) return { kind: "would-block" }
 
     const bytes = this.popRawBytes(maxBytes)

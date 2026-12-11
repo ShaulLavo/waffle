@@ -7,7 +7,7 @@ import {
   type ProgramPackage,
 } from "../programs/index.js"
 import { getProgramFsOwner, programFsOwners } from "../programs/fs-owner.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { preview1CommandBytes } from "./fixtures/preview1-command.js"
@@ -238,7 +238,7 @@ test("dispose never deletes a marker replaced while it runs", async () => {
   })
   const installation = await installPrograms(gated, [textutils], options)
   await installation.dispose()
-  expect(Array.from(replaced).sort()).toEqual(["/bin/cat", "/usr/bin/cat"])
+  expect(Array.from(replaced).toSorted()).toEqual(["/bin/cat", "/usr/bin/cat"])
   for (const path of replaced)
     expect(decode(await runtime.filesystem.readFile(path))).toBe(`replacement ${path}\n`)
 })

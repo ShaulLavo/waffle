@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { createRuntime, DurableWriteError, Errno, type Runtime } from "../index.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import {
   createEngineExecutableRegistry,
   createMockVfsExecutableRegistry,
@@ -35,7 +35,7 @@ function sleb(value: number): number[] {
   for (;;) {
     const part = value & 127
     value >>= 7
-    const done = (value === 0 && !(part & 64)) || (value === -1 && !!(part & 64))
+    const done = (value === 0 && !(part & 64)) || (value === -1 && Boolean(part & 64))
     bytes.push(part | (done ? 0 : 128))
     if (done) return bytes
   }
@@ -86,7 +86,7 @@ function execExitCodeGuest(target: string): Uint8Array {
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 async function caught(pending: Promise<unknown>): Promise<unknown> {

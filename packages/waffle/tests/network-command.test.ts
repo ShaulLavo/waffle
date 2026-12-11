@@ -194,7 +194,7 @@ test("normal producers build one shared graph with every original worker and WAT
   expect(
     Object.keys(network)
       .filter((path) => !path.includes("foreign") && !path.includes("sentinel"))
-      .sort(),
+      .toSorted(),
   ).toEqual([
     "/listener-preview1-worker.js",
     "/network-fs.js",
@@ -210,7 +210,7 @@ test("normal producers build one shared graph with every original worker and WAT
   expect(
     Object.keys(relay)
       .filter((path) => !path.includes("foreign") && !path.includes("sentinel"))
-      .sort(),
+      .toSorted(),
   ).toEqual([
     "/network.wasm",
     "/page.js",

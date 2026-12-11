@@ -19,6 +19,8 @@ import {
   type PackageArchive,
 } from "./program-release.ts"
 import { githubReleaseMissing } from "./publish-runtime.ts"
+import runtimeManifest from "../packages/waffle/package.json" with { type: "json" }
+import { WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
 
 const provided = parseHostInterface(1, "fixture")
 const manifest = {
@@ -49,6 +51,16 @@ test("a versioned release retry distinguishes a missing release from an existing
     }
     expect(await result).toBe(status === 404)
   }
+})
+
+// Release and rebind read a runtime's wafflify revision from its host interface, which carries no
+// field of its own: a new wafflify revision changes what the runtime loads, so it bumps the host
+// interface with it, and this pair moves together.
+test("the host interface pins the wafflify revision", () => {
+  expect({
+    waffleHostInterface: runtimeManifest.waffleHostInterface,
+    wafflifyRevision: WAFFLIFY_REVISION,
+  }).toEqual({ waffleHostInterface: 8, wafflifyRevision: 4 })
 })
 
 function ownedFixture(run: (root: string) => void) {

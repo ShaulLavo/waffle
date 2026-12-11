@@ -9,7 +9,7 @@ const caller: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: []
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 function table() {

@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { test } from "bun:test"
 import { createRuntime } from "@waffle-os/runtime"
@@ -10,7 +10,7 @@ import {
   withProgramAcceptance,
   type FamilyAcceptanceSession,
 } from "../../../tools/family-acceptance.ts"
-import { packProgramPackage } from "../../../tools/program-package.ts"
+import { packProgramPackage, readPackedProgram } from "../../../tools/program-package.ts"
 import { rgCases, rgFiles } from "./helpers/rg-fixtures.ts"
 
 const root = resolve(import.meta.dirname, "../../..")
@@ -24,12 +24,19 @@ function scratchBase(): string {
   return base
 }
 
-function loadPackedRipgrep(archive: string, extractDir: string): ProgramPackage {
+async function loadPackedRipgrep(archive: string, extractDir: string): Promise<ProgramPackage> {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const rgBytes = readFileSync(resolve(extractDir, "package/dist/rg.wasm"))
+  const rg = await readPackedProgram(extractDir, "rg")
   return {
     name: "ripgrep-packed",
-    programs: [{ path: "/usr/bin/rg", aliases: ["/bin/rg"], source: async () => rgBytes }],
+    programs: [
+      {
+        path: "/usr/bin/rg",
+        aliases: ["/bin/rg"],
+        prepared: rg.prepared,
+        source: async () => rg.bytes,
+      },
+    ],
   }
 }
 
@@ -103,7 +110,7 @@ test("packed ripgrep performs relative worker searches with absent and forged PW
       },
     })
     try {
-      const packed = loadPackedRipgrep(archive, scratch)
+      const packed = await loadPackedRipgrep(archive, scratch)
       await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedRgCases)
     } finally {
       await runtime.dispose()

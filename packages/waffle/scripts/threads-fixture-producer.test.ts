@@ -69,7 +69,9 @@ test("real stock Rust producer emits deterministic guest and receipt without bui
   success([], second)
   expect(readFileSync(join(second, THREAD_FIXTURE_WASM))).toEqual(wasm)
   expect(readFileSync(join(second, THREAD_FIXTURE_RECEIPT))).toEqual(receipt)
-  expect(readdirSync(outdir).sort()).toEqual([THREAD_FIXTURE_RECEIPT, THREAD_FIXTURE_WASM].sort())
+  expect(readdirSync(outdir).toSorted()).toEqual(
+    [THREAD_FIXTURE_RECEIPT, THREAD_FIXTURE_WASM].toSorted(),
+  )
   success(["--verify"])
   success(["--verify-toolchain"])
   const exported = process.env.THREAD_FIXTURE_EXPORT_DIR

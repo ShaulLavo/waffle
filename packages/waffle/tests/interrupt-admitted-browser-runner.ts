@@ -67,9 +67,7 @@ function cleanup() {
     },
     {
       name: "listenerStopped",
-      run: () => {
-        server?.stop(true)
-      },
+      run: () => server?.stop(true),
     },
     {
       name: "scratchRemoved",
@@ -271,7 +269,7 @@ try {
     target: "browser",
     naming: "[name].js",
   })
-  check(build.success, build.logs.join("\n"))
+  check(build.success, build.logs.map((log) => log.message).join("\n"))
   const bundles: Record<string, string> = {
     "/main.js": "interrupt-admitted-browser.js",
     "/interrupt-browser-worker.js": "interrupt-browser-worker.js",

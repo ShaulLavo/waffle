@@ -28,7 +28,8 @@ function mappedCells(handle: Handle): number[] {
     const mapping = new Int32Array(handle.buffer, offset + 24, 2)
     for (const word of mapping) if (word > 0) cells.push((word - 1) & 0xffff)
   }
-  return cells.sort((a, b) => a - b)
+  cells.sort((a, b) => a - b)
+  return cells
 }
 function smallPipe(pipes: Pipes, registry: Registry): Controller {
   return new pipes.PipeController({

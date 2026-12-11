@@ -98,13 +98,13 @@ export class PreparedLinkPlan {
     const validated = members.map((member, index) => validateMember(member, index !== 0))
     const coreInput = validated[0]!
     if (coreInput.profile.pie)
-      validated.forEach((member) => {
+      for (const member of validated) {
         if (!growthFree(member.source.source, member.source.id))
           invalid(
             member.source.id,
             "a memory group image cannot use memory.grow; grow through group_grow",
           )
-      })
+      }
     requireSignature(coreInput.profile, coreInput.source.id, "_start", [], [])
     requireSignature(coreInput.profile, coreInput.source.id, owned.reserve, [0x7f, 0x7f], [0x7f])
     // Every rejection is observed as compilation starts. All byte reads end before this await.
@@ -115,14 +115,14 @@ export class PreparedLinkPlan {
     })
     const core = compiled[0]!
     if (core.profile.pie)
-      compiled.forEach((member) => {
+      for (const member of compiled) {
         if (
           WebAssembly.Module.exports(member.module).some(
             (entry) => entry.kind === WasmJsKind.Memory,
           )
         )
           invalid(member.id, "a memory group image cannot export the shared memory")
-      })
+      }
     const coreExports = new Set(
       Array.from(WebAssembly.Module.exports(core.module), (entry) => entry.name),
     )

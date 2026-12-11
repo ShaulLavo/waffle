@@ -14,6 +14,7 @@ import {
   programOptimizationPolicy,
   programOptimizer,
 } from "../../../tools/program-optimize.ts"
+import { preparedFixture } from "../../../tools/program-derivation-fixture.ts"
 
 test("checksum readback refuses a caller-owned directory before reads or removal", () => {
   const root = mkdtempSync(resolve(tmpdir(), "checksum-readback-"))
@@ -47,7 +48,9 @@ function strippedProgramFixture(
     )
     const raw = Buffer.concat([final, Buffer.from([0, 5, 4, 110, 97, 109, 101])])
     const original = programBytesIdentity(raw)
-    const output = programBytesIdentity(final)
+    const stripped = programBytesIdentity(final)
+    const prepared = preparedFixture(final)
+    const output = programBytesIdentity(prepared.bytes)
     const derivationBytes = Buffer.from(
       JSON.stringify({
         operation: "optimize-and-strip-program",
@@ -68,13 +71,14 @@ function strippedProgramFixture(
               environment: programOptimizationEnvironment,
             },
           },
-          { operation: "strip-wasm-name-sections", input: original, output },
+          { operation: "strip-wasm-name-sections", input: original, output: stripped },
+          prepared.operation,
         ],
         output,
       }),
     )
     const stagedPath = resolve(root, "sha256sum.wasm")
-    writeFileSync(stagedPath, final)
+    writeFileSync(stagedPath, prepared.bytes)
     run({ raw, stagedPath, derivationBytes })
   } finally {
     rmSync(root, { recursive: true, force: true })

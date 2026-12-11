@@ -189,7 +189,7 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
     expect(result.relocatedDataBlocks).toBe(KEEP_BLOCKS)
     const pages = await driver.readPages(revision, 0n, KEEP_BLOCKS)
     const read = new Uint8Array(KEEP_BLOCKS * BLOCK_SIZE)
-    pages.forEach((page, index) => read.set(page, index * BLOCK_SIZE))
+    for (const [index, page] of pages.entries()) read.set(page, index * BLOCK_SIZE)
     expect(read).toEqual(keepBytes())
 
     // Once the revision is released, the old copy is garbage and the extent is reclaimed.

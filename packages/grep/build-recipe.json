@@ -16,6 +16,7 @@
   "generatedOutputs": [
     "grep.wasm",
     "grep-program.json",
+    "grep-prepared.ts",
     "grep.wasm.gz",
     "grep.wasm.br",
     "grep.sizes.json",
@@ -32,6 +33,6 @@
     "path": "patches/freebsd-grep-wasi.patch",
     "sha256": "aac37e71324ceb7512b820d244d3e87ac8eb39dcaa693372f49742af77b97745"
   },
-  "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest, strips names, and stages derivation and compression receipts.",
+  "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest, strips names, prepares the program with the native wafflify CLI, and stages derivation, prepared-receipt and compression outputs.",
   "optimizationPolicy": "waffle-program-size-v2"
 }

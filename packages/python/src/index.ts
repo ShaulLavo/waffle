@@ -4,15 +4,26 @@ import {
   type PythonPayloadOptions,
   type PythonPayloadRuntime,
 } from "./python-payload.ts"
-import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs"
+import {
+  defineProgramPackage,
+  type PreparedReceipt,
+  type ProgramCatalog,
+} from "@waffle-os/runtime/programs"
+import { prepared as packagedPrepared } from "#prepared/python"
 
 export const PYTHON_PATH = "/usr/bin/python"
 export { PYTHON_ARGV0 }
+/** The packaged interpreter's receipt, for a caller that serves `assets/python.wasm` from its own
+ * `wasmUrl`. */
+export const PYTHON_PREPARED: PreparedReceipt = packagedPrepared
 export * from "./python-payload.ts"
 
 export type PythonSource = Uint8Array | (() => Uint8Array | Promise<Uint8Array>)
-export type PythonOptions = PythonPayloadOptions &
-  (
+export type PythonOptions = PythonPayloadOptions & {
+  /** The receipt of prepared interpreter bytes. The packaged interpreter's receipt applies by
+   * default, and only when neither `wasmUrl` nor `source` replaces it. */
+  readonly prepared?: PreparedReceipt
+} & (
     | { readonly wasmUrl?: string | URL; readonly source?: never }
     | { readonly source: PythonSource; readonly wasmUrl?: never }
   )
@@ -28,6 +39,7 @@ export interface PythonProgram {
   readonly path: typeof PYTHON_PATH
   readonly argv0: typeof PYTHON_ARGV0
   readonly source: () => Promise<Uint8Array>
+  readonly prepared?: PreparedReceipt
   dispose(): Promise<void>
 }
 
@@ -56,6 +68,12 @@ function cachedLoad(load: () => Promise<Uint8Array>): () => Promise<Uint8Array> 
   }
 }
 
+function preparedFor(options: PythonOptions): { readonly prepared?: PreparedReceipt } {
+  if (options.prepared) return { prepared: options.prepared }
+  if (options.source || options.wasmUrl) return {}
+  return { prepared: packagedPrepared }
+}
+
 /** Create lazy CPython source and stdlib preparation without creating a Runtime. */
 export function createPythonProgram(
   runtime: PythonRuntime,
@@ -67,6 +85,7 @@ export function createPythonProgram(
     path: PYTHON_PATH,
     argv0: PYTHON_ARGV0,
     source: cachedLoad(() => payload.load(() => interpreter(options))),
+    ...preparedFor(options),
     dispose: () => payload.dispose(),
   }
 }
@@ -85,6 +104,7 @@ export function createPythonPackage(
         aliases: ["/usr/bin/python3", "/bin/python3"],
         argv0: program.argv0,
         source: program.source,
+        ...(program.prepared ? { prepared: program.prepared } : {}),
       },
     ],
     dispose: program.dispose,

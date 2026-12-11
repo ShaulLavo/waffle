@@ -5,7 +5,7 @@
 import type { Runtime } from "@waffle-os/runtime"
 import type { GuestLauncher } from "@waffle-os/runtime/programs"
 import { installPython } from "@waffle-os/python/install"
-import { PYTHON_PATH } from "@waffle-os/python"
+import { PYTHON_PATH, PYTHON_PREPARED } from "@waffle-os/python"
 import type { DnsCall, DnsWorld } from "../../waffle/tests/dns-world.ts"
 import type { UdpEgressWorld } from "../../waffle/tests/udp-egress-world.ts"
 import assert from "../../../tools/test-assert.ts"
@@ -148,7 +148,7 @@ export async function runNetworkCases(
         interruptible: context.interruptible,
       },
     })
-  const installation = await installPython(runtime, { ...assets, launcher })
+  const installation = await installPython(runtime, { ...assets, prepared: PYTHON_PREPARED, launcher })
   const results: NetworkCaseResult[] = []
   try {
     await runtime.filesystem.mkdirp("/home/guest")

@@ -155,6 +155,9 @@ export function endpointResource(request: EndpointSlotRequest): CanonicalOfdReso
       }
     case SlotKind.DEVICE:
       return deviceResource(request.endpointId, request.cursor)
+    case SlotKind.EMPTY:
+    case SlotKind.VFS:
+    case SlotKind.SOCKET:
     default:
       throw new VfsErrnoError(Errno.EINVAL, `Slot kind ${request.kind} is not an endpoint`)
   }
