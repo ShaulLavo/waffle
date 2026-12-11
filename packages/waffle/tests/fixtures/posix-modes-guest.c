@@ -642,8 +642,9 @@ static int open_or_fail(const char *path, int flags, const char *what) {
 // came, a hangup once the last writer left, alone once the bytes are read, as
 // Linux's pipe_poll reports it, and none while a later writer is open, when a
 // read would block rather than end. An unlinked FIFO keeps serving its open
-// ends, and a new FIFO at the path is a separate pipe. With SIGPIPE ignored, a
-// write with no reader left fails EPIPE.
+// ends, and a new FIFO at the path is a separate pipe. A writer is writable,
+// and in error too once no reader is left, when a write fails EPIPE with
+// SIGPIPE ignored.
 static void fifo_peers_case(const char *dir) {
   const char *fifo = at(0, dir, "fifo");
   if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
@@ -675,7 +676,9 @@ static void fifo_peers_case(const char *dir) {
   read_line("read-old", reader);
   close(fresh);
   if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) fail("ignore SIGPIPE");
+  poll_line("poll-writer", third, POLLOUT);
   close(reader);
+  poll_line("poll-writer-no-reader", third, POLLOUT);
   errno = 0;
   ssize_t written = write(third, "e", 1);
   printf("write-no-reader %zd %s\n", written, error_name(errno));

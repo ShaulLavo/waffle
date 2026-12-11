@@ -164,6 +164,8 @@ export const portablePosixModeCases = {
     "old-write 1",
     "read-fresh 0",
     "read-old 1 d",
+    "poll-writer OUT",
+    "poll-writer-no-reader OUT|ERR",
     "write-no-reader -1 EPIPE",
   ],
   "poll-hangups": [

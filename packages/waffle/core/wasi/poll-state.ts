@@ -35,10 +35,10 @@ export function pollErrorState(error: number): number {
 }
 
 /**
- * A descriptor's state for a subscription of `type`, as Linux's poll computes it. A stream that
- * knows its state sets `Readiness.poll`; a pipe follows Linux's `pipe_poll` by the ends its rights
- * open; any other stream is readable or writable as its readiness says, with a hangup that ends
- * writability.
+ * A descriptor's poll state for a subscription of `type`. A stream that knows its whole state
+ * sets `Readiness.poll`, and a pipe reports its whole state as Linux's `pipe_poll` does by the ends
+ * its rights open. Any other stream reports the subscribed direction as its readiness says, with
+ * a hangup that ends writability; docs/host-abi.md#poll-state lists where sockets differ.
  */
 export function pollState(
   kind: Resource["kind"],
@@ -60,7 +60,8 @@ export function pollState(
 
 /**
  * Linux's `pipe_poll`: a reading end is readable while bytes are queued and hung up once no
- * writer is left, and a writing end is writable, and in error once no reader is left.
+ * writer is left, and a writing end is writable while the buffer has room, and in error once no
+ * reader is left.
  */
 function pipePollState(rightsBase: bigint, readiness: Readiness): number {
   const reading = (rightsBase & RIGHT_FD_READ) !== 0n
@@ -72,6 +73,6 @@ function pipePollState(rightsBase: bigint, readiness: Readiness): number {
   }
   if ((rightsBase & RIGHT_FD_WRITE) === 0n) return state
   if (readiness.writable) state |= POLLOUT
-  if (!reading && readiness.hangup) state |= POLLOUT | POLLERR
+  if (!reading && readiness.hangup) state |= POLLERR
   return state
 }

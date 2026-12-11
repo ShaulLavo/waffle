@@ -51,12 +51,14 @@ describe("poll_oneoff's poll state", () => {
     expect(state({ hangup: true, nbytes: 0 })).toBe(POLLHUP)
   })
 
-  test("a pipe's writing end is writable, and writable in error once no reader is left", () => {
+  test("a pipe's writing end is writable while it has room, and in error once no reader is left", () => {
     const state = (type: number, fields: Partial<Readiness>) =>
       pollState(NodeKinds.PIPE, WRITE_END, type, ready(fields))
     expect(state(EVENTTYPE_FD_WRITE, { writable: true })).toBe(POLLOUT)
     expect(state(EVENTTYPE_FD_WRITE, {})).toBe(0)
-    expect(state(EVENTTYPE_FD_WRITE, { hangup: true })).toBe(POLLOUT | POLLERR)
+    expect(state(EVENTTYPE_FD_WRITE, { writable: true, hangup: true })).toBe(POLLOUT | POLLERR)
+    // A full pipe whose reader left is in error alone, as pipe_poll reports it.
+    expect(state(EVENTTYPE_FD_WRITE, { hangup: true })).toBe(POLLERR)
     // Polled for reading, the error still reports and the subscription fires.
     const error = state(EVENTTYPE_FD_READ, { hangup: true })
     expect(pollStateReports(EVENTTYPE_FD_READ, error)).toBe(true)

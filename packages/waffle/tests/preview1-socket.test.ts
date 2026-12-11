@@ -160,15 +160,26 @@ test("socket nonblocking WAITALL returns partial bytes, EOF permits writes, and 
     expect(await guest.call("sock_recv", 3, 0, 1, 2, 32, 36)).toBe(0)
     expect(uint(await guest.read(32, 4))).toBe(3)
     stream.end()
-    // A peer hangup: readable at end of file, hung up, and Preview 1's hangup bit.
+    // The peer's FIN, as Linux's tcp_poll reports it: readable at end of file and still
+    // writable, with no hangup while this side can send.
     expect((await poll(guest, 1, 1_000_000_000n))[0]).toMatchObject({
       type: 1,
-      flags: pollEventFlags(true, PollEvent.POLLIN | PollEvent.POLLHUP),
+      flags: pollEventFlags(false, PollEvent.POLLIN),
+    })
+    expect((await poll(guest, 2, 1_000_000_000n))[0]).toMatchObject({
+      type: 2,
+      flags: pollEventFlags(false, PollEvent.POLLOUT),
     })
     expect(await guest.call("sock_recv", 3, 0, 1, 0, 32, 36)).toBe(0)
     expect(uint(await guest.read(32, 4))).toBe(0)
     await iovec(guest, bytes("after FIN"))
     expect(await guest.call("sock_send", 3, 0, 1, 0, 32)).toBe(0)
+    // Shutting this side's writes as well shuts both directions: now the socket is hung up.
+    expect(await guest.call("sock_shutdown", 3, 2)).toBe(0)
+    expect((await poll(guest, 1, 1_000_000_000n))[0]).toMatchObject({
+      type: 1,
+      flags: pollEventFlags(true, PollEvent.POLLIN | PollEvent.POLLHUP),
+    })
   } finally {
     await guest.close()
   }

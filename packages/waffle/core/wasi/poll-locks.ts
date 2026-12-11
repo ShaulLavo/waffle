@@ -73,6 +73,7 @@ import {
   ENOTSUP,
   EVENTTYPE_CLOCK,
   EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_WRITE,
   isSupportedClock,
   nowNs,
   pollHangup,
@@ -698,7 +699,7 @@ export function pollOneoff(
       const timeout = view.getBigUint64(sub + SubscriptionClock.Timeout, true)
       const abs = (view.getUint16(sub + SubscriptionClock.Flags, true) & SUBCLOCK_ABSTIME) !== 0
       arrayAppend(clocks, { userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout })
-    } else if (type === EVENTTYPE_FD_READ || type === 2) {
+    } else if (type === EVENTTYPE_FD_READ || type === EVENTTYPE_FD_WRITE) {
       arrayAppend(subscriptions, {
         userdata,
         type,

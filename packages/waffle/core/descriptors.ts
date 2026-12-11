@@ -72,9 +72,9 @@ export interface Readiness {
   nbytes?: number
   error?: number
   /**
-   * The state as Linux's poll(2) reports it, in `PollEvent` bits, for a stream whose state the
-   * other fields cannot say, such as a pseudoterminal end. Without it `poll_oneoff` derives the
-   * state from them (core/wasi/poll-state.ts).
+   * The stream's whole state as Linux's poll(2) reports it, in `PollEvent` bits, for a stream
+   * whose state the other fields cannot say, such as a pseudoterminal end. Without it
+   * `poll_oneoff` derives the state from them (core/wasi/poll-state.ts).
    */
   poll?: number
 }
