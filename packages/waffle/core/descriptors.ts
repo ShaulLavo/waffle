@@ -30,6 +30,7 @@ import {
   type FileStat,
   type GrantRightCheck,
   type KernelBinding,
+  type LockWaitControl,
   type KernelEndpoint,
   type SlotCacheSnapshot,
   type SlotGrantView,
@@ -246,9 +247,21 @@ export class DescriptorTable {
   readonly #tableId = nextTableId++
   readonly #forkStack: ForkTableSnapshot[] = []
   #control?: DescriptorControl
+  /**
+   * The guest's wait control while it runs, for a descriptor lookup's kernel-internal wait: a fatal
+   * signal unwinds it and a job stop parks it. Host setup and cleanup wait without it.
+   */
+  #wait?: LockWaitControl
   /** Handles a bulk close releases together, in one kernel call, once it finishes. */
   #pendingReleases: FileHandle[] | undefined
   #onClose?: (entry: Descriptor) => void
+  /**
+   * While the guest runs, a lookup's kernel-internal wait ends on `wait`'s fatal signal and parks
+   * for its job stop; `undefined` once it returns. Other signals never interrupt it.
+   */
+  superviseKernelWaits(wait: LockWaitControl | undefined): void {
+    this.#wait = wait
+  }
   /** True while executing inside a Phase 1 fork child descriptor layer. */
   get inForkChild(): boolean {
     return this.#forkStack.length > 0
@@ -497,7 +510,7 @@ export class DescriptorTable {
   #unboundSlotAt(fd: number): boolean {
     const control = this.#control
     if (!control || mapHas(this.#reserved, fd) || isRuntimeFd(fd)) return false
-    return control.slotOccupied(fd)
+    return control.slotOccupied(fd, this.#wait)
   }
   /** Publish a direct-plane hazard-pointer pin for `fd`'s underlying kernel slot, if backed. */
   pinSlot(fd: number, requiredAccess = 0): SlotCacheSnapshot | undefined {
@@ -1058,7 +1071,7 @@ export class DescriptorTable {
   #processDescriptors(): number[] {
     const numbers = new MapConstructor<number, true>()
     mapForEach(this.entries, (_entry, fd) => mapSet(numbers, fd, true))
-    const slots = this.#control?.listSlots() ?? []
+    const slots = this.#control?.listSlots(this.#wait) ?? []
     for (let index = 0; index < slots.length; index++) mapSet(numbers, slots[index]!, true)
     const fds: number[] = []
     mapForEach(numbers, (_present, fd) => arrayAppend(fds, fd))
@@ -1237,7 +1250,7 @@ export class DescriptorTable {
   /** Whether the kernel holds a slot at `fd` other than `binding`'s own. */
   #kernelSlotTaken(fd: number, binding: Binding): boolean {
     const control = this.#control
-    if (!control?.slotOccupied(fd)) return false
+    if (!control?.slotOccupied(fd, this.#wait)) return false
     const handle = bindingHandle(binding)
     return handle === undefined || control.inspectHandle(handle)?.kernelFd !== fd
   }
