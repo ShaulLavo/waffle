@@ -115,11 +115,11 @@ Rows with more than one owner split the concept today:
   transport tables only (page-side supervisor images, realms that cannot block); code that runs a
   guest gives it a kernel-attached table.
 - Current directory: `FsContext.cwdRef` in `vfs/kernel/process-table.ts` owns the live
-  inode-pinned working directory, `ShaulLavo/wasi-libc` (`waffle` branch, pinned by
+  inode-pinned working directory, `waffle-computer/wasi-libc` (`waffle` branch, pinned by
   `scripts/wasi-libc.json`) routes libc `chdir`/`fchdir`/`getcwd` and relative `AT_FDCWD` lookups
   to it, and `proc/worker-client.ts` passes the initial launch path until `fd-reopen-from-kernel`.
 - C sysroot and libc profile: `scripts/build-wasi-libc.sh` and `scripts/wasi-libc.json` pin and
-  install the prebuilt sysroot built from the `waffle` branch of `ShaulLavo/wasi-libc`, which owns
+  install the prebuilt sysroot built from the `waffle` branch of `waffle-computer/wasi-libc`, which owns
   the C libc sources.
 - Lexical path normalization: `core/path.ts` owns lexical path normalization inside
   `packages/waffle` (excluding kernel symlink-aware path resolution in `vfs/`); sibling packages
