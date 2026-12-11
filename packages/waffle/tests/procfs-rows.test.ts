@@ -43,7 +43,7 @@ const encoder = new TextEncoder()
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 /** A kernel whose `/proc` maps one root's rows, with contexts for the root and two images. */

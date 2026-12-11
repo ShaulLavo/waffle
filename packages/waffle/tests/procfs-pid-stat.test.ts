@@ -27,7 +27,7 @@ const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [], contextKey: RO
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 /** A kernel whose `/proc` shows one child, named as Linux's sample is, started at `STARTED_MS`. */

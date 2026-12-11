@@ -980,7 +980,7 @@ async function dropSlots(id: string, keepBlocks: boolean): Promise<void> {
 }
 
 const diskKeys = (id: string): string[] =>
-  Array.from(idb.databases.get(`waffle-diskfs-${id}`)?.stores.get("disk")?.keys() ?? []).sort()
+  Array.from(idb.databases.get(`waffle-diskfs-${id}`)?.stores.get("disk")?.keys() ?? []).toSorted()
 
 const diskControl = (id: string): unknown =>
   idb.databases.get(`waffle-diskfs-${id}`)?.row("disk", ["ctrl", "epoch"])

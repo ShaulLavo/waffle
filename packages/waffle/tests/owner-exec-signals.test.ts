@@ -84,7 +84,7 @@ declareModuleMemory(module, moduleBytes)
 
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 const signalBits = (...signals: number[]) =>

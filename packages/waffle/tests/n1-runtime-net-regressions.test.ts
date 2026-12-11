@@ -1179,7 +1179,7 @@ test("R3 P1: concurrent AF_UNIX connects on aliases of the same socket settle bo
     // Accept the filler -> frees backlog slot -> c1 connects (SUCCESS), c2 wakes with EISCONN (NOT stranded!).
     expect((await lane3.send(NetOp.ACCEPT4, srv, 0)).errno).toBe(SUCCESS)
     const [r1, r2] = await Promise.all([c1, c2])
-    expect([r1.errno, r2.errno].sort((a, b) => a - b)).toEqual([SUCCESS, EISCONN])
+    expect([r1.errno, r2.errno].toSorted((a, b) => a - b)).toEqual([SUCCESS, EISCONN])
   } finally {
     await lane1.close()
     await lane2.close()

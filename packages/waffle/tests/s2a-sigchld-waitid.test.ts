@@ -67,7 +67,7 @@ const SI_USER = 0
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) await fn()
+  for (const fn of cleanups.splice(0).toReversed()) await fn()
 })
 
 function spawnChildRow(

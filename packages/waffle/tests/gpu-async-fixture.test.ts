@@ -55,7 +55,7 @@ describe.skipIf(!wasm)(
         WebAssembly.Module.imports(module)
           .filter((entry) => entry.module !== "wasi_snapshot_preview1")
           .map((entry) => `${entry.module}.${entry.name}`)
-          .sort(),
+          .toSorted(),
       ).toEqual([
         "runtime_gpu.append",
         "runtime_gpu.close",
@@ -180,7 +180,7 @@ describe.skipIf(!wasm)(
       }
       writeFileSync(join(copy, GPU_ASYNC_FIXTURE_WASM), wasm.subarray(0, 16))
       expect(() => verifiedGpuAsyncFixture(copy, sourceRoot)).toThrow("artifact changed")
-      expect(readdirSync(copy).sort()).toEqual(["async.inputs.json", "async.wasm"])
+      expect(readdirSync(copy).toSorted()).toEqual(["async.inputs.json", "async.wasm"])
     })
   },
 )

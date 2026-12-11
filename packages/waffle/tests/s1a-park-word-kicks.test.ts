@@ -103,7 +103,7 @@ const cleanups: (() => void | Promise<void>)[] = []
 const ignoreError = () => {}
 
 afterEach(async () => {
-  for (const step of cleanups.splice(0).reverse()) await step()
+  for (const step of cleanups.splice(0).toReversed()) await step()
 })
 
 async function waitUntil(check: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {

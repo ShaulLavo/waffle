@@ -17,7 +17,7 @@ function at(fs: TestVfs, path: string) {
 }
 const cleanups: (() => void)[] = []
 afterEach(() => {
-  for (const stop of cleanups.splice(0).reverse()) stop()
+  for (const stop of cleanups.splice(0).toReversed()) stop()
 })
 
 function createFs(backend: "tmpfs" | "diskfs" = "tmpfs"): TestVfs {

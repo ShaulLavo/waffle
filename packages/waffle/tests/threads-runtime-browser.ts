@@ -595,7 +595,7 @@ export async function runThreadsRuntime(
       "cleanup retained debt outside consumed controls",
     )
     if (descriptor) {
-      const sizes = controlDebts.map((holder) => holder.declaredBytes).sort((a, b) => a - b)
+      const sizes = controlDebts.map((holder) => holder.declaredBytes).toSorted((a, b) => a - b)
       const debtSizes = sizes.join(",")
       check(
         debtSizes === "88,88" || debtSizes === "4,88,88",

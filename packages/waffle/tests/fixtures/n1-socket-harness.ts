@@ -249,7 +249,7 @@ export async function createNetHarness(opts?: {
     spawnWorker,
     async dispose() {
       // Dispose in reverse spawn order so sibling lanes detach before their owning identity is reaped.
-      for (const w of workers.splice(0).reverse()) await w.dispose()
+      for (const w of workers.splice(0).toReversed()) await w.dispose()
       unsubClosed()
       unsubRef()
       await router.dispose()

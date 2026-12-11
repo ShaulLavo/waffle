@@ -217,7 +217,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
         expect(workers).toEqual([])
         expect(connects).toBe(0)
       } else {
-        expect(Object.keys(requests[0]!.network!).sort()).toEqual(["port", "ring", "sockets"])
+        expect(Object.keys(requests[0]!.network!).toSorted()).toEqual(["port", "ring", "sockets"])
       }
       expect(releases).toBe(1)
       if (failure === "host-call") expect(connects).toBe(0)

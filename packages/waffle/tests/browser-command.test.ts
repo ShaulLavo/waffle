@@ -282,7 +282,7 @@ try {
         expect(failure instanceof Error).toBe(mode !== "success")
         const state: unknown = JSON.parse(readFileSync(join(root, "state.json"), "utf8"))
         expect(state).toMatchObject({ tmp: root, scratch: root })
-        expect(readdirSync(root).sort()).toEqual([
+        expect(readdirSync(root).toSorted()).toEqual([
           "initialized",
           "state.json",
           "suite.ts",

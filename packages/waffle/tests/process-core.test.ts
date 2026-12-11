@@ -204,7 +204,7 @@ test("missing and unrunnable executables retain distinct typed start failures", 
     error: "EIO",
     status: null,
   })
-  expect(events.sort()).toEqual([missing, bad].sort())
+  expect(events.toSorted()).toEqual([missing, bad].toSorted())
   expect(supervisor.wait(root, missing)).toEqual({
     kind: "start-failed",
     code: 2,
@@ -381,7 +381,7 @@ test("revocation exceptions do not strand descriptors, waiters or other job memb
     code: Signal.SIGKILL,
     status: 137,
   })
-  expect(terminated.sort()).toEqual([a, b].sort())
+  expect(terminated.toSorted()).toEqual([a, b].toSorted())
 })
 
 test("handled SIGINT may exit zero and pending requested signal never reclassifies a later trap", async () => {
@@ -774,7 +774,7 @@ test("mixed jobs preclaim every default fatal outcome before reentrant teardown"
   await expectRefused(spawned, ProcessErrno.SRCH)
   for (const pid of [a, b])
     expect(supervisor.wait(root, pid)).toEqual({ kind: "signaled", code: 15, status: 143 })
-  expect(terminated.sort()).toEqual([a, b].sort())
+  expect(terminated.toSorted()).toEqual([a, b].toSorted())
   expect(takeSignal(contexts.get(handled)!.signalState)).toBe(15)
   expect(controlLoad(contexts.get(ignored)!.interrupt, 0)).toBe(0)
   expect(supervisor.wait(root, handled)).toBeNull()

@@ -166,7 +166,7 @@ async function preview1(
   })
   check(owner, "Preview 1 launcher did not allocate its helper")
   check(
-    Object.keys(owner.connection).sort().join(",") === "port,ring,sockets",
+    Object.keys(owner.connection).toSorted().join(",") === "port,ring,sockets",
     "Connector authority crossed the worker boundary",
   )
   const filesystem = runtime.filesystem.fork()

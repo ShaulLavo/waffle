@@ -89,7 +89,7 @@ export async function compactSparseExtents(
     if (isVfsErrnoError(err) && err.errno === Errno.ENOSPC) {
       return {
         status: "pressure",
-        targetExtents: Array.from(targets).sort((a, b) => a - b),
+        targetExtents: sortedExtents(targets),
         relocatedDataBlocks: relocationCommitted ? relocatedDataBlocks : 0,
         relocatedMetadataNodes: relocationCommitted ? relocatedMetadataNodes : 0,
       }
@@ -102,11 +102,17 @@ export async function compactSparseExtents(
   const postGc = await runBoundedTracingGc(host, { reclaimEmptyExtents: true })
   return {
     status: "compacted",
-    targetExtents: Array.from(targets).sort((a, b) => a - b),
+    targetExtents: sortedExtents(targets),
     relocatedDataBlocks,
     relocatedMetadataNodes,
     gc: postGc,
   }
+}
+
+function sortedExtents(targets: ReadonlySet<number>): number[] {
+  const ids = Array.from(targets)
+  ids.sort((a, b) => a - b)
+  return ids
 }
 
 function selectCompactionTargets(

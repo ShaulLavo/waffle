@@ -114,7 +114,7 @@ function stream(packets: readonly Packet[]): { bytes: Buffer; start: number } {
   const start = (syns[0]!.sequence + 1) >>> 0
   const bytes = new Map<number, number>()
   for (const packet of packets) insertSegment(bytes, packet, start)
-  const offsets = Array.from(bytes.keys()).sort((a, b) => a - b)
+  const offsets = Array.from(bytes.keys()).toSorted((a, b) => a - b)
   if (offsets.some((offset, index) => offset !== index)) throw new Error("TCP payload hole")
   return { bytes: Buffer.from(offsets.map((offset) => bytes.get(offset)!)), start }
 }

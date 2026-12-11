@@ -146,7 +146,7 @@ function fairness(serial: number, known: number[], index: number) {
           at: presentTime(id, n),
         })),
       )
-      .sort((a, b) => a.at - b.at),
+      .toSorted((a, b) => a.at - b.at),
     queue: active
       .flatMap((id) =>
         Array.from({ length: counts(id) }, (_, n) => {
@@ -154,7 +154,7 @@ function fairness(serial: number, known: number[], index: number) {
           return { connection: id, start, settlement: { kind: "completed", at: end } }
         }),
       )
-      .sort((a, b) => a.start - b.start),
+      .toSorted((a, b) => a.start - b.start),
     slices: known.map((id) => ({
       connection: id,
       start: id === 4 ? 124 : 0,
