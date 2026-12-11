@@ -8,6 +8,7 @@ import { ProcessSupervisor } from "../proc/supervisor.js";
 
 import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
 import { ProcessError } from "../proc/types.js";
+import { startChild } from "./support/spawn.js";
 
 const filesystems: TestVfs[] = [];
 afterEach(() => {
@@ -75,7 +76,7 @@ for (const [error, code, wasi] of failures) {
       signals: supervisor.get(shell)!,
     });
     try {
-      const pid = supervisor.spawn(shell, {
+      const pid = startChild(supervisor, shell, {
         executable,
         argv: [],
         env: {},
@@ -120,7 +121,7 @@ for (const status of [126, 127])
     });
     const shell = supervisor.createRoot();
     try {
-      const pid = supervisor.spawn(shell, {
+      const pid = startChild(supervisor, shell, {
         executable: "fixture",
         argv: [],
         env: {},
@@ -323,7 +324,7 @@ for (const [errno, name, code] of [
     });
     const shell = supervisor.createRoot();
     try {
-      const pid = supervisor.spawn(shell, {
+      const pid = startChild(supervisor, shell, {
         executable: "fixture",
         argv: [],
         env: {},

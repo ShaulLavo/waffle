@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { ExecutableRegistry, type Executable } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal, type ProcessContext, type SpawnRequest } from "../proc/types.js";
+import { startChild } from "./support/spawn.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request: SpawnRequest = {
@@ -46,7 +47,7 @@ test.each(["synchronous", "asynchronous"])(
       if (failure === "asynchronous") return Promise.reject(unavailable);
       throw unavailable;
     });
-    const first = supervisor.spawn(root, request);
+    const first = startChild(supervisor, root, request);
     await supervisor.start(first);
     expect(supervisor.wait(root, first)).toEqual({
       kind: "start-failed",
@@ -58,10 +59,10 @@ test.each(["synchronous", "asynchronous"])(
     expect(launched).toHaveLength(0);
 
     available = true;
-    const retry = supervisor.spawn(root, request);
+    const retry = startChild(supervisor, root, request);
     await supervisor.start(retry);
     expect(supervisor.wait(root, retry)).toEqual({ kind: "exited", code: 0, status: 0 });
-    const cached = supervisor.spawn(root, request);
+    const cached = startChild(supervisor, root, request);
     await supervisor.start(cached);
     expect(supervisor.wait(root, cached)).toEqual({ kind: "exited", code: 0, status: 0 });
     expect(loads).toBe(2);
@@ -115,12 +116,12 @@ test("cancelling a retrying process preserves its peer's compilation and success
     entered.resolve();
     return compilation.promise;
   });
-  const failed = supervisor.spawn(root, request);
+  const failed = startChild(supervisor, root, request);
   await supervisor.start(failed);
   expect(supervisor.wait(root, failed)?.kind).toBe("start-failed");
 
-  const cancelled = supervisor.spawn(root, request),
-    peer = supervisor.spawn(root, request);
+  const cancelled = startChild(supervisor, root, request),
+    peer = startChild(supervisor, root, request);
   const starts = Promise.all([supervisor.start(cancelled), supervisor.start(peer)]);
   await entered.promise;
   supervisor.kill(cancelled, Signal.SIGKILL);
@@ -128,7 +129,7 @@ test("cancelling a retrying process preserves its peer's compilation and success
   await starts;
   expect(supervisor.wait(root, cancelled)).toEqual({ kind: "signaled", code: 9, status: 137 });
   expect(supervisor.wait(root, peer)).toEqual({ kind: "exited", code: 0, status: 0 });
-  const cached = supervisor.spawn(root, request);
+  const cached = startChild(supervisor, root, request);
   await supervisor.start(cached);
   expect(supervisor.wait(root, cached)).toEqual({ kind: "exited", code: 0, status: 0 });
   expect(loads).toBe(2);
