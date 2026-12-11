@@ -252,7 +252,7 @@ bun scripts/program-rebind.ts \
   --runtime-sha256 "$RUNTIME_SHA256" \
   --runtime-tarball "$RUNTIME_ARCHIVE" --host-interface "$HOST_INTERFACE" \
   --runtime-source-commit "$RUNTIME_SOURCE_COMMIT" \
-  --historical-root /work/worktrees/waffle/checker-3050f69 \
+  --historical-root /absolute/path/checker-3050f69 \
   --acceptance "$PWD/tools/family-packed-app.ts"
 ```
 

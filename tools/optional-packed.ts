@@ -6,7 +6,9 @@ import { resolve } from "node:path"
 import { packProgramPackage } from "./program-package.ts"
 
 const root = resolve(import.meta.dirname, "..")
-const consumer = await mkdtemp(resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? tmpdir(), "waffle-optional-packed-"))
+const consumer = await mkdtemp(
+  resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? tmpdir(), "waffle-optional-packed-"),
+)
 try {
   const runtimeArchive = resolve(consumer, "waffle-runtime-local.tgz")
   execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", runtimeArchive], {

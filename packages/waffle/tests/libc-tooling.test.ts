@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -58,6 +60,24 @@ async function ready(path: string): Promise<void> {
     await Bun.sleep(10)
   }
 }
+/**
+ * Writable directories that may sit on another filesystem than the fixture root: the system
+ * temporary directory, the POSIX ones, and the RAM-backed /dev/shm that Linux mounts separately.
+ */
+const CROSS_DEVICE_CANDIDATES = [tmpdir(), "/tmp", "/var/tmp", "/dev/shm"]
+
+function writableOnOtherDevice(path: string): string | undefined {
+  const device = statSync(path).dev
+  return CROSS_DEVICE_CANDIDATES.find((candidate) => {
+    try {
+      accessSync(candidate, constants.W_OK)
+      return statSync(candidate).dev !== device
+    } catch {
+      return false
+    }
+  })
+}
+
 function fixture() {
   const root = mkdtempSync(
     join(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir(), "waffle-libc-tools-"),
@@ -217,12 +237,17 @@ toolingTest(
   "standalone libc build defaults scratch portably and publishes atomically across filesystems",
   async () => {
     const f = fixture()
-    const altBase =
-      existsSync("/work/tmp") && statSync("/work/tmp").dev !== statSync(tmpdir()).dev
-        ? tmpdir()
-        : f.scratch
-    const crossScratch = mkdtempSync(join(altBase, "waffle-libc-cross-scratch-"))
+    const otherFilesystem = writableOnOtherDevice(f.root)
+    if (otherFilesystem === undefined)
+      console.warn(
+        `No writable directory among ${CROSS_DEVICE_CANDIDATES.join(", ")} is on another filesystem than ${f.root}; this run publishes within one filesystem.`,
+      )
+    const crossScratch = mkdtempSync(
+      join(otherFilesystem ?? f.scratch, "waffle-libc-cross-scratch-"),
+    )
     const crossOutput = join(f.root, "cross-sysroot")
+    if (otherFilesystem !== undefined)
+      expect(statSync(crossScratch).dev).not.toBe(statSync(f.root).dev)
     try {
       const tarEntries = wasiSysrootOutputs()
         .map((rel) => ({
