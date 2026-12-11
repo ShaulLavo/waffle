@@ -1,5 +1,5 @@
 /** How long a kernel's last reply waits for the main thread before going out unordered. */
-const MAIN_THREAD_GRACE_MS = 1_000;
+const MAIN_THREAD_GRACE_MS = 1_000
 
 /**
  * Wait for the page's main thread to answer a request queued after this call. When it answers,
@@ -19,22 +19,22 @@ const MAIN_THREAD_GRACE_MS = 1_000;
  * ordering guarantee, so a stuck lock manager never holds up disposal.
  */
 export async function mainThreadGrace(timeoutMs = MAIN_THREAD_GRACE_MS): Promise<boolean> {
-  const locks = (globalThis as { navigator?: { locks?: Partial<LockManager> } }).navigator?.locks;
-  if (typeof locks?.query !== "function") return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const locks = (globalThis as { navigator?: { locks?: Partial<LockManager> } }).navigator?.locks
+  if (typeof locks?.query !== "function") return false
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const answered = locks.query().then(
       () => true,
       () => false,
-    );
+    )
     const expired = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
-    });
-    return await Promise.race([answered, expired]);
+      timer = setTimeout(() => resolve(false), timeoutMs)
+    })
+    return await Promise.race([answered, expired])
   } catch {
     // A query that throws synchronously falls back like one that rejects.
-    return false;
+    return false
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }

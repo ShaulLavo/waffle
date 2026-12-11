@@ -1,7 +1,7 @@
 export interface DuCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly status: number;
+  readonly name: string
+  readonly args: readonly string[]
+  readonly status: number
 }
 
 // File-only apparent sizes avoid claiming that native directory st_size is portable.
@@ -34,4 +34,4 @@ export const duCases: readonly DuCase[] = [
   { name: "missing operand", args: ["-b", "missing"], status: 1 },
   { name: "invalid depth", args: ["--max-depth=no", "tree"], status: 1 },
   { name: "conflicting depth", args: ["-s", "--max-depth=1", "tree"], status: 1 },
-];
+]

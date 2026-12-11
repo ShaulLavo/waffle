@@ -1,40 +1,40 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test(
   "Node resolves every documented Node package entry to prepared JavaScript",
   () => {
-    const root = resolve(import.meta.dir, "..");
+    const root = resolve(import.meta.dir, "..")
     const metadata = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as {
-      name: string;
-      exports: Record<string, Record<string, string>>;
-    };
-    const entries = Object.entries(metadata.exports);
+      name: string
+      exports: Record<string, Record<string, string>>
+    }
+    const entries = Object.entries(metadata.exports)
     // Worker entries are started in a Worker thread (adapter/node-workers.ts), never imported.
     const workerEntries = entries.filter(
       ([key, target]) => key.startsWith("./workers/") && typeof target.node === "string",
-    );
+    )
     expect(workerEntries.map(([key]) => key)).toEqual([
       "./workers/fs",
       "./workers/preview1",
       "./workers/notification",
       "./workers/process-owner",
-    ]);
+    ])
     for (const [, target] of workerEntries) {
-      expect(target.node).toMatch(/^\.\/dist\/browser\/[a-z0-9-]+-worker\.js$/);
-      expect(existsSync(resolve(root, target.node!))).toBe(true);
+      expect(target.node).toMatch(/^\.\/dist\/browser\/[a-z0-9-]+-worker\.js$/)
+      expect(existsSync(resolve(root, target.node!))).toBe(true)
     }
     const nodeEntries = entries.filter(
       ([key, target]) => typeof target.node === "string" && !key.startsWith("./workers/"),
-    );
+    )
     const browserOnly = entries
       .filter(([, target]) => target.node === undefined)
-      .map(([key]) => key);
+      .map(([key]) => key)
     expect(browserOnly).toEqual([
       "./workers/gpu",
       "./testing/page-runner",
@@ -42,15 +42,15 @@ test(
       "./testing/page-runner/playwright",
       "./testing/interrupt-browser-runner-control",
       "./testing/storage-runner",
-    ]);
+    ])
     for (const key of browserOnly) {
       for (const target of Object.values(metadata.exports[key]!)) {
-        if (target.startsWith("./")) expect(existsSync(resolve(root, target))).toBe(true);
+        if (target.startsWith("./")) expect(existsSync(resolve(root, target))).toBe(true)
       }
     }
     const specifiers = nodeEntries.map(([key]) =>
       key === "." ? metadata.name : `${metadata.name}${key.slice(1)}`,
-    );
+    )
     const script = `
     import assert from "node:assert/strict";
     let allocations=0;
@@ -60,20 +60,20 @@ test(
     WebAssembly.Memory=new Proxy(WebAssembly.Memory,{construct(){allocations++;throw Error("Node import created memory")}});
     for (const specifier of ${JSON.stringify(specifiers)}) await import(specifier);
     assert.equal(allocations,0);
-  `;
+  `
     expect(() =>
       execFileSync("node", ["--input-type=module", "--eval", script], { cwd: root, stdio: "pipe" }),
-    ).not.toThrow();
-    const browserScript = `for (const specifier of ${JSON.stringify(browserOnly.map((key) => (key === "." ? metadata.name : `${metadata.name}${key.slice(1)}`)))}) { try { await import(specifier); throw new Error(\`Node unexpectedly resolved ${"$"}{specifier}\`); } catch (error) { if (error?.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error; } }`;
+    ).not.toThrow()
+    const browserScript = `for (const specifier of ${JSON.stringify(browserOnly.map((key) => (key === "." ? metadata.name : `${metadata.name}${key.slice(1)}`)))}) { try { await import(specifier); throw new Error(\`Node unexpectedly resolved ${"$"}{specifier}\`); } catch (error) { if (error?.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error; } }`
     expect(() =>
       execFileSync("node", ["--input-type=module", "--eval", browserScript], {
         cwd: root,
         stdio: "pipe",
       }),
-    ).not.toThrow();
+    ).not.toThrow()
   },
   testCap(2),
-);
+)
 
 test("Node hosts can use the bounded diagnostic drain through its public entry", () => {
   const script = `
@@ -84,14 +84,14 @@ test("Node hosts can use the bounded diagnostic drain through its public entry",
     const bytes = new TextEncoder().encode("node diagnostic λ");
     assert.equal(drainDiagnostic(bytes, part => { const chunk = part.slice(0, 2); chunks.push(chunk); return chunk.length; }), undefined);
     assert.deepEqual(chunks.reduce((all, chunk) => all.concat(Array.from(chunk)), []), Array.from(bytes));
-  `;
+  `
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
     }),
-  ).not.toThrow();
-});
+  ).not.toThrow()
+})
 
 test("prepared runtime and Worker imports leave operation recorders and the supervisor lazy", () => {
   const script = `
@@ -112,14 +112,14 @@ test("prepared runtime and Worker imports leave operation recorders and the supe
     await assert.rejects(import("@waffle-os/runtime/fs/traversal/resolve-observation"), {
       code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
     });
-  `;
+  `
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
     }),
-  ).not.toThrow();
-});
+  ).not.toThrow()
+})
 
 test("Node adapters can read and write tagged process controls through the public helper entry", () => {
   const script = `
@@ -132,14 +132,14 @@ test("Node adapters can read and write tagged process controls through the publi
     const standalone = new Int32Array(new SharedArrayBuffer(4));
     controlStore(standalone, 0, 9);
     assert.equal(controlLoad(standalone), 9);
-  `;
+  `
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
     }),
-  ).not.toThrow();
-});
+  ).not.toThrow()
+})
 
 test("Node hosts normalize startup failures through the public process entry", () => {
   const script = `
@@ -152,14 +152,14 @@ test("Node hosts normalize startup failures through the public process entry", (
       [Object.assign(new Error("missing"), { code: "ENOENT" }), "ENOENT", 2],
       [new Error("host failed"), "EIO", 5],
     ]) assert.deepEqual(startFailure(error), { kind: "start-failed", code, error: name, status: null });
-  `;
+  `
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
     }),
-  ).not.toThrow();
-});
+  ).not.toThrow()
+})
 
 test("Node process hosts expose fd_kind against their current descriptor bindings", () => {
   const script = `
@@ -186,14 +186,14 @@ test("Node process hosts expose fd_kind against their current descriptor binding
       assert.equal(abi.imports.fd_kind(0x7fffffff), -8);
       assert.equal(abi.imports.fd_kind(-1), -8);
     } finally { descriptors.dispose(); }
-  `;
+  `
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
     }),
-  ).not.toThrow();
-});
+  ).not.toThrow()
+})
 
 for (const [command, entry] of [
   [process.execPath, new URL("../browser/net/module.ts", import.meta.url).href],
@@ -226,15 +226,15 @@ for (const [command, entry] of [
         assert.throws(() => first.call("net_listen", 40, 23457), /disposed/);
         assert.equal(second.call("net_listen", 40, 23457), 23457);
       } finally { first.dispose(); second.dispose(); }
-    `;
+    `
     expect(() =>
       execFileSync(command, ["--input-type=module", "--eval", script], {
         cwd: resolve(import.meta.dir, ".."),
         stdio: "pipe",
         timeout: CHILD_LIMIT_MS,
       }),
-    ).not.toThrow();
-  });
+    ).not.toThrow()
+  })
 }
 
 test("installed workspace entry exports the public workspaces API and error classes", () => {
@@ -244,11 +244,11 @@ test("installed workspace entry exports the public workspaces API and error clas
     assert.equal(typeof createWorkspacesApi, "function");
     assert.equal(typeof UnsupportedFormatError, "function");
     assert.equal(typeof VfsError, "function");
-  `;
+  `
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       stdio: "pipe",
     }),
-  ).not.toThrow();
-});
+  ).not.toThrow()
+})

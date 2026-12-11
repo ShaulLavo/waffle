@@ -1,21 +1,21 @@
 export interface TeeCase {
-  readonly name: string;
-  readonly comparison: "gnu" | "exit-current-slice";
-  readonly args: string[];
-  readonly input: Uint8Array;
-  readonly files: Readonly<Record<string, string>>;
-  readonly denied?: string;
-  readonly closedStdout?: boolean;
-  readonly metadata?: boolean;
+  readonly name: string
+  readonly comparison: "gnu" | "exit-current-slice"
+  readonly args: string[]
+  readonly input: Uint8Array
+  readonly files: Readonly<Record<string, string>>
+  readonly denied?: string
+  readonly closedStdout?: boolean
+  readonly metadata?: boolean
 }
 
-const bytes = (text: string) => new TextEncoder().encode(text);
-const input = Uint8Array.from([0, 1, 10, 13, 127, 128, 255, 65]);
+const bytes = (text: string) => new TextEncoder().encode(text)
+const input = Uint8Array.from([0, 1, 10, 13, 127, 128, 255, 65])
 const plain: Pick<TeeCase, "comparison" | "input" | "files"> = {
   comparison: "gnu",
   input,
   files: {},
-};
+}
 
 export const teeCases: readonly TeeCase[] = [
   { ...plain, name: "stdout binary", args: [] },
@@ -67,7 +67,7 @@ export const teeCases: readonly TeeCase[] = [
   { ...plain, name: "pipe policy", args: ["-p", "out"] },
   { ...plain, name: "help", args: ["--help"], metadata: true },
   { ...plain, name: "version", args: ["--version"], metadata: true },
-];
+]
 
 export function teeOutputNames(fixture: TeeCase): string[] {
   return Array.from(
@@ -76,5 +76,5 @@ export function teeOutputNames(fixture: TeeCase): string[] {
         fixture.args.filter((arg) => ["out", "second", "third", "-", "-a", "denied"].includes(arg)),
       ),
     ),
-  ).filter((name) => name !== "-a" || fixture.args.includes("--"));
+  ).filter((name) => name !== "-a" || fixture.args.includes("--"))
 }

@@ -6,31 +6,31 @@ import {
   raceAbort,
   type ProbeDirectory,
   type ProbeEntry,
-} from "../diskfs/opfs-probe.js";
-import { UnsupportedFormatError } from "./protocol.js";
+} from "../diskfs/opfs-probe.js"
+import { UnsupportedFormatError } from "./protocol.js"
 
-export { abortError, raceAbort, type ProbeDirectory, type ProbeEntry };
+export { abortError, raceAbort, type ProbeDirectory, type ProbeEntry }
 
 /** Object stores of the pre-Phase-5 `packages/waffle/fs/` IndexedDB workspace database. */
-const LEGACY_IDB_STORES = ["metadata", "journal", "data"] as const;
+const LEGACY_IDB_STORES = ["metadata", "journal", "data"] as const
 
 interface ProbeDatabase {
-  readonly objectStoreNames: { contains(name: string): boolean };
-  close(): void;
+  readonly objectStoreNames: { contains(name: string): boolean }
+  close(): void
 }
 
 interface ProbeOpenRequest {
-  readonly result: ProbeDatabase;
-  readonly transaction: { abort(): void } | null;
-  onsuccess: ((event: Event) => void) | null;
-  onerror: ((event: Event) => void) | null;
-  onupgradeneeded: ((event: IDBVersionChangeEvent) => void) | null;
+  readonly result: ProbeDatabase
+  readonly transaction: { abort(): void } | null
+  onsuccess: ((event: Event) => void) | null
+  onerror: ((event: Event) => void) | null
+  onupgradeneeded: ((event: IDBVersionChangeEvent) => void) | null
 }
 
 /** The part of `IDBFactory` the probe uses: listing, and opening at the current version. */
 export interface ProbeDatabaseFactory {
-  databases?(): Promise<readonly { readonly name?: string }[]>;
-  open(name: string): ProbeOpenRequest;
+  databases?(): Promise<readonly { readonly name?: string }[]>
+  open(name: string): ProbeOpenRequest
 }
 
 /**
@@ -38,12 +38,12 @@ export interface ProbeDatabaseFactory {
  * UTF-8 bytes of the JSON-encoded workspace name.
  */
 export function legacyOpfsDirectoryName(workspace: string): string {
-  let binary = "";
+  let binary = ""
   for (const byte of new TextEncoder().encode(JSON.stringify(workspace))) {
-    binary += String.fromCharCode(byte);
+    binary += String.fromCharCode(byte)
   }
-  const encoded = btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-  return `bun-wasm-${encoded}`;
+  const encoded = btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
+  return `bun-wasm-${encoded}`
 }
 
 /**
@@ -56,13 +56,13 @@ export async function rejectLegacyOpfsWorkspace(
   root?: ProbeDirectory,
   signal?: AbortSignal,
 ): Promise<void> {
-  const opfs = root ?? (await defaultOpfsRoot(signal));
-  if (!opfs || (await hasDiskfsOpfsVolume(opfs, workspace, signal))) return;
-  const legacy = await probeOpfsChildDirectory(opfs, legacyOpfsDirectoryName(workspace), signal);
-  if (!legacy || !(await probeOpfsChildDirectory(legacy, "metadata", signal))) return;
+  const opfs = root ?? (await defaultOpfsRoot(signal))
+  if (!opfs || (await hasDiskfsOpfsVolume(opfs, workspace, signal))) return
+  const legacy = await probeOpfsChildDirectory(opfs, legacyOpfsDirectoryName(workspace), signal)
+  if (!legacy || !(await probeOpfsChildDirectory(legacy, "metadata", signal))) return
   throw new UnsupportedFormatError(
     `OPFS workspace "${workspace}" uses the legacy Waffle fs format; expected waffle-diskfs-v1`,
-  );
+  )
 }
 
 function openExistingDatabase(
@@ -70,27 +70,27 @@ function openExistingDatabase(
   name: string,
   signal?: AbortSignal,
 ): Promise<ProbeDatabase | null> {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
+  if (signal?.aborted) return Promise.reject(abortError(signal))
   return new Promise((resolve, reject) => {
-    const request = factory.open(name);
-    let settled = false;
+    const request = factory.open(name)
+    let settled = false
     const finish = (error: Error | undefined, db: ProbeDatabase | null = null) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolve(db);
-    };
-    const onAbort = () => finish(abortError(signal!));
+      if (settled) return
+      settled = true
+      signal?.removeEventListener("abort", onAbort)
+      if (error) reject(error)
+      else resolve(db)
+    }
+    const onAbort = () => finish(abortError(signal!))
     // A database that vanished since listing must not be recreated by this probe.
-    request.onupgradeneeded = () => request.transaction?.abort();
+    request.onupgradeneeded = () => request.transaction?.abort()
     request.onsuccess = () => {
-      if (settled) request.result.close();
-      else finish(undefined, request.result);
-    };
-    request.onerror = () => finish(undefined, null);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+      if (settled) request.result.close()
+      else finish(undefined, request.result)
+    }
+    request.onerror = () => finish(undefined, null)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 /**
@@ -104,23 +104,23 @@ export async function rejectLegacyIndexedDbWorkspace(
   factory: ProbeDatabaseFactory | undefined = globalThis.indexedDB,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (signal?.aborted) throw abortError(signal);
-  if (!factory || typeof factory.databases !== "function") return;
+  if (signal?.aborted) throw abortError(signal)
+  if (!factory || typeof factory.databases !== "function") return
   const listed = await raceAbort(
     factory.databases().catch(() => []),
     signal,
-  );
-  const names = new Set(listed.map((entry) => entry.name));
-  if (names.has(diskfsDatabase) || !names.has(workspace)) return;
-  const db = await openExistingDatabase(factory, workspace, signal);
-  if (!db) return;
+  )
+  const names = new Set(listed.map((entry) => entry.name))
+  if (names.has(diskfsDatabase) || !names.has(workspace)) return
+  const db = await openExistingDatabase(factory, workspace, signal)
+  if (!db) return
   try {
-    const stores = db.objectStoreNames;
-    if (!LEGACY_IDB_STORES.every((store) => stores.contains(store))) return;
+    const stores = db.objectStoreNames
+    if (!LEGACY_IDB_STORES.every((store) => stores.contains(store))) return
   } finally {
-    db.close();
+    db.close()
   }
   throw new UnsupportedFormatError(
     `IndexedDB workspace "${workspace}" uses the legacy Waffle fs format; expected waffle-diskfs-v1`,
-  );
+  )
 }

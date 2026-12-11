@@ -1,8 +1,8 @@
 export interface SleepCase {
-  readonly name: string;
-  readonly args: string[];
-  readonly kind: "duration" | "error" | "metadata";
-  readonly status: number;
+  readonly name: string
+  readonly args: string[]
+  readonly kind: "duration" | "error" | "metadata"
+  readonly status: number
 }
 
 export const sleepCases: readonly SleepCase[] = [
@@ -28,4 +28,4 @@ export const sleepCases: readonly SleepCase[] = [
   { name: "multiple invalid operands", args: ["bad", "worse"], kind: "error", status: 1 },
   { name: "help", args: ["--help"], kind: "metadata", status: 0 },
   { name: "version", args: ["--version"], kind: "metadata", status: 0 },
-];
+]

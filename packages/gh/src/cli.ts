@@ -1,15 +1,15 @@
-import packageInfo from "../package.json" with { type: "json" };
-import { api } from "./api.ts";
-import { loginWithToken } from "./auth.ts";
-import { errorMessage, GhError } from "./errors.ts";
-import { issueCreate, issueList, issueView } from "./issue.ts";
-import { writeText } from "./output.ts";
-import { parseCommand, type Command } from "./parse.ts";
-import { prCreate, prList, prView } from "./pr.ts";
-import { repoView } from "./repo.ts";
-import { runList, runView } from "./run.ts";
-import { withTokenRedaction } from "./redaction.ts";
-import type { Invocation } from "./types.ts";
+import packageInfo from "../package.json" with { type: "json" }
+import { api } from "./api.ts"
+import { loginWithToken } from "./auth.ts"
+import { errorMessage, GhError } from "./errors.ts"
+import { issueCreate, issueList, issueView } from "./issue.ts"
+import { writeText } from "./output.ts"
+import { parseCommand, type Command } from "./parse.ts"
+import { prCreate, prList, prView } from "./pr.ts"
+import { repoView } from "./repo.ts"
+import { runList, runView } from "./run.ts"
+import { withTokenRedaction } from "./redaction.ts"
+import type { Invocation } from "./types.ts"
 
 const HELP = `Work seamlessly with GitHub from the command line.
 
@@ -25,64 +25,64 @@ SUPPORTED COMMANDS
   api
 
 This optional Waffle package implements the common noninteractive gh subset.
-`;
+`
 
 export async function runGh(invocation: Invocation): Promise<number> {
-  const guarded = withTokenRedaction(invocation);
+  const guarded = withTokenRedaction(invocation)
   try {
-    validateHost(guarded);
-    return await dispatch(guarded, parseCommand(guarded.argv));
+    validateHost(guarded)
+    return await dispatch(guarded, parseCommand(guarded.argv))
   } catch (error) {
-    const exit = error instanceof GhError ? error.exit : 1;
-    await writeText(guarded, "stderr", `${errorMessage(error)}\n`);
-    return exit;
+    const exit = error instanceof GhError ? error.exit : 1
+    await writeText(guarded, "stderr", `${errorMessage(error)}\n`)
+    return exit
   }
 }
 
 async function dispatch(invocation: Invocation, command: Command): Promise<number> {
   switch (command.kind) {
     case "help":
-      await writeText(invocation, "stdout", HELP);
-      return 0;
+      await writeText(invocation, "stdout", HELP)
+      return 0
     case "version":
-      await writeText(invocation, "stdout", `${packageInfo.name} ${packageInfo.version}\n`);
-      return 0;
+      await writeText(invocation, "stdout", `${packageInfo.name} ${packageInfo.version}\n`)
+      return 0
     case "auth-login":
-      await loginWithToken(invocation, command.hostname);
-      return 0;
+      await loginWithToken(invocation, command.hostname)
+      return 0
     case "pr-list":
-      await prList(invocation, command);
-      return 0;
+      await prList(invocation, command)
+      return 0
     case "pr-view":
-      await prView(invocation, command);
-      return 0;
+      await prView(invocation, command)
+      return 0
     case "pr-create":
-      await prCreate(invocation, command);
-      return 0;
+      await prCreate(invocation, command)
+      return 0
     case "issue-list":
-      await issueList(invocation, command);
-      return 0;
+      await issueList(invocation, command)
+      return 0
     case "issue-view":
-      await issueView(invocation, command);
-      return 0;
+      await issueView(invocation, command)
+      return 0
     case "issue-create":
-      await issueCreate(invocation, command);
-      return 0;
+      await issueCreate(invocation, command)
+      return 0
     case "run-list":
-      await runList(invocation, command);
-      return 0;
+      await runList(invocation, command)
+      return 0
     case "run-view":
-      return runView(invocation, command);
+      return runView(invocation, command)
     case "repo-view":
-      await repoView(invocation, command);
-      return 0;
+      await repoView(invocation, command)
+      return 0
     case "api":
-      await api(invocation, command);
-      return 0;
+      await api(invocation, command)
+      return 0
   }
 }
 
 function validateHost(invocation: Invocation): void {
-  const host = invocation.env.GH_HOST;
-  if (host && host !== "github.com") throw new GhError("only github.com is supported");
+  const host = invocation.env.GH_HOST
+  if (host && host !== "github.com") throw new GhError("only github.com is supported")
 }

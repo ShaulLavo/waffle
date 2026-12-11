@@ -1,34 +1,34 @@
-import type { FileHandle } from "../../core/filesystem.js";
-import { readOutcome } from "../../proc/outcome.js";
-import type { ProcessContext } from "../../proc/types.js";
-import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
-import type { RuntimeNetworkPathScope } from "../net/runtime.js";
+import type { FileHandle } from "../../core/filesystem.js"
+import { readOutcome } from "../../proc/outcome.js"
+import type { ProcessContext } from "../../proc/types.js"
+import type { WorkerProcessBroker } from "../../proc/worker-broker.js"
+import type { RuntimeNetworkPathScope } from "../net/runtime.js"
 import {
   isVfsIdentityRevoked as isRevoked,
   type VfsIdentity as FilesystemIdentity,
-} from "../../vfs/runtime-bridge.js";
-import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
+} from "../../vfs/runtime-bridge.js"
+import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js"
 import {
   workerProcessState,
   type WorkerDescriptorCodec,
   type WorkerProcessTransport,
-} from "../../proc/worker-client.js";
-import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import { createRuntimeTerminalCodec } from "../runtime-terminals.js";
-import { deliveredTerminalOutput } from "../terminal-output.js";
-import type { BrowserProcessBrokerOptions } from "./contracts.js";
-import type { TerminalOutputs } from "./terminal-outputs.js";
+} from "../../proc/worker-client.js"
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js"
+import { createRuntimeTerminalCodec } from "../runtime-terminals.js"
+import { deliveredTerminalOutput } from "../terminal-output.js"
+import type { BrowserProcessBrokerOptions } from "./contracts.js"
+import type { TerminalOutputs } from "./terminal-outputs.js"
 
 /** The page or the embedder set it: a spawned child's at receipt, a root's at adoption. */
 export function filesystemIdentity(transport: WorkerProcessTransport): FilesystemIdentity {
-  const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem;
-  if (!identity) throw new TypeError("runtime process has no filesystem identity");
-  return identity;
+  const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem
+  if (!identity) throw new TypeError("runtime process has no filesystem identity")
+  return identity
 }
 
 /** Binds admitted filesystem descriptors and discards rejected tokens without trusting metadata. */
 export class DescriptorTransport {
-  private cleanupCodec?: WorkerDescriptorCodec;
+  private cleanupCodec?: WorkerDescriptorCodec
 
   constructor(
     private readonly options: Pick<BrowserProcessBrokerOptions, "filesystem">,
@@ -41,20 +41,20 @@ export class DescriptorTransport {
       createRuntimeTerminalCodec({
         fallback: createFilesystemDescriptorCodec(filesystemIdentity(transport)),
         output: deliveredTerminalOutput((target, data) => {
-          const destination = this.terminalOutputs.forProcess(workerProcessState(transport).pid);
-          return destination ? destination(target, data) : data.length;
+          const destination = this.terminalOutputs.forProcess(workerProcessState(transport).pid)
+          return destination ? destination(target, data) : data.length
         }),
       }),
       // Imports register the pipe under the root of the process they import into.
       workerProcessState(transport).rootPid,
-    );
+    )
   }
   discard() {
     return (this.cleanupCodec ??= this.pipes.codec(
       createRuntimeTerminalCodec({
         fallback: createFilesystemDescriptorCodec(undefined),
       }),
-    ));
+    ))
   }
 }
 
@@ -64,14 +64,14 @@ export function admittedNetworkPath(
   directory: FileHandle,
 ): RuntimeNetworkPathScope {
   if (!Number.isSafeInteger(directory) || directory < 0)
-    throw new TypeError("Network path scope requires a directory handle");
-  const transport = processes.get(context.pid);
-  if (!transport) throw new Error("process has no admitted worker transport");
-  const state = workerProcessState(transport);
+    throw new TypeError("Network path scope requires a directory handle")
+  const transport = processes.get(context.pid)
+  if (!transport) throw new Error("process has no admitted worker transport")
+  const state = workerProcessState(transport)
   if (state.parentPid !== context.parentPid || state.job !== context.job)
-    throw new Error("process context does not match its admitted transport");
-  if (readOutcome(context.outcome)) throw new Error("process has already exited");
-  const filesystem = filesystemIdentity(transport);
-  if (isRevoked(filesystem)) throw new Error("process filesystem is revoked");
-  return Object.freeze({ filesystem, directory });
+    throw new Error("process context does not match its admitted transport")
+  if (readOutcome(context.outcome)) throw new Error("process has already exited")
+  const filesystem = filesystemIdentity(transport)
+  if (isRevoked(filesystem)) throw new Error("process filesystem is revoked")
+  return Object.freeze({ filesystem, directory })
 }

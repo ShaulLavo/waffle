@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 export const sed = defineProgramPackage({
   name: "sed",
@@ -9,4 +9,4 @@ export const sed = defineProgramPackage({
       wasm: new URL("../dist/sed.wasm", import.meta.url),
     },
   ],
-});
+})

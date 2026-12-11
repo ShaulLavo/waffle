@@ -1,9 +1,9 @@
-import type { PathStat } from "../types.js";
-import { NodeKinds } from "../../core/node-kinds.js";
-import { encodePathBytes } from "../../core/path-bytes.js";
-import type { VfsGuestClient } from "../transport/guest-client.js";
-import { VfsOpcode } from "../transport/lane-layout.js";
-import { posixToWasiErrno } from "./errno-map.js";
+import type { PathStat } from "../types.js"
+import { NodeKinds } from "../../core/node-kinds.js"
+import { encodePathBytes } from "../../core/path-bytes.js"
+import type { VfsGuestClient } from "../transport/guest-client.js"
+import { VfsOpcode } from "../transport/lane-layout.js"
+import { posixToWasiErrno } from "./errno-map.js"
 
 // The kernel requests behind Unix socket paths: binding a name, connecting to one, and removing a
 // bound name. Errors come back as WASI errnos.
@@ -24,7 +24,7 @@ function boundSocketStat(ino: bigint): PathStat {
     mtimeNs: 0n,
     ctimeNs: 0n,
     version: { file: "", entry: "", content: "", metadata: "" },
-  };
+  }
 }
 
 /** Bind a socket node at `name` under directory `dirFd`. */
@@ -40,9 +40,9 @@ export function bindSocketAt(
     0n,
     0n,
     encodePathBytes(name),
-  );
-  if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
-  return { stat: boundSocketStat(reply.res) };
+  )
+  if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) }
+  return { stat: boundSocketStat(reply.res) }
 }
 
 /** Resolve the socket node `path` names under directory `dirFd` for a connect. */
@@ -58,9 +58,9 @@ export function connectSocketAt(
     0n,
     0n,
     encodePathBytes(path),
-  );
-  if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) };
-  return { ino: Number(reply.res) };
+  )
+  if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) }
+  return { ino: Number(reply.res) }
 }
 
 /** Remove the bound socket name `name` under directory `dirFd`. */
@@ -72,6 +72,6 @@ export function unlinkSocketAt(client: VfsGuestClient, dirFd: number, name: stri
     0n,
     0n,
     encodePathBytes(name),
-  );
-  return posixToWasiErrno(reply.errno);
+  )
+  return posixToWasiErrno(reply.errno)
 }

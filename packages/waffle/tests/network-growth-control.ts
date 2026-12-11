@@ -1,6 +1,6 @@
-import assert from "node:assert/strict";
-import { networkGrowth, traceNetworkGrowth } from "../tooling/network-growth.js";
-import { instantiate, type BufferExports } from "../browser/net/network.buffer.js";
+import assert from "node:assert/strict"
+import { networkGrowth, traceNetworkGrowth } from "../tooling/network-growth.js"
+import { instantiate, type BufferExports } from "../browser/net/network.buffer.js"
 
 /**
  * The translated module grows by copying into a fresh `ArrayBuffer`, so 136 growths leave about
@@ -9,20 +9,20 @@ import { instantiate, type BufferExports } from "../browser/net/network.buffer.j
  * traced allocator or any assertion.
  */
 function collectAfterGrowth(exports: BufferExports): Record<string, unknown> {
-  const write = exports.net_write;
-  if (typeof write !== "function") throw new Error("Missing network export net_write");
-  let buffer = exports.memory.buffer;
+  const write = exports.net_write
+  if (typeof write !== "function") throw new Error("Missing network export net_write")
+  let buffer = exports.memory.buffer
   const collectingWrite = (id: number, length: number): unknown => {
-    const count: unknown = write(id, length);
-    if (exports.memory.buffer === buffer) return count;
-    buffer = exports.memory.buffer;
-    Bun.gc(true);
-    return count;
-  };
-  return Object.assign(Object.create(null), exports, { net_write: collectingWrite });
+    const count: unknown = write(id, length)
+    if (exports.memory.buffer === buffer) return count
+    buffer = exports.memory.buffer
+    Bun.gc(true)
+    return count
+  }
+  return Object.assign(Object.create(null), exports, { net_write: collectingWrite })
 }
 
-const form = process.argv[2];
+const form = process.argv[2]
 const trace =
   form === "wasm"
     ? await networkGrowth(
@@ -31,8 +31,8 @@ const trace =
         ),
       )
     : (() => {
-        const exports = instantiate({ waffle_tcp_host: { io: () => -10 } });
-        return traceNetworkGrowth(collectAfterGrowth(exports), exports.memory);
-      })();
-assert.equal(trace.growthPages.length, 136);
-console.log(JSON.stringify({ form, ...trace }));
+        const exports = instantiate({ waffle_tcp_host: { io: () => -10 } })
+        return traceNetworkGrowth(collectAfterGrowth(exports), exports.memory)
+      })()
+assert.equal(trace.growthPages.length, 136)
+console.log(JSON.stringify({ form, ...trace }))

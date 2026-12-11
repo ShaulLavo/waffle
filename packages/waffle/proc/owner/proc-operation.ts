@@ -1,4 +1,4 @@
-import { objectFreeze } from "../intrinsics/core.ts";
+import { objectFreeze } from "../intrinsics/core.ts"
 
 /** The `operation` of each runtime process request a guest posts to its page. */
 export const ProcOperation = objectFreeze({
@@ -9,4 +9,4 @@ export const ProcOperation = objectFreeze({
   REAP_PROCESS: "reap-process",
   EXEC_ACCESS: "exec-access",
   FORK_EXEC_RESOLVE: "fork-exec-resolve",
-});
+})

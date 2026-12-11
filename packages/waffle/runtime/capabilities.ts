@@ -1,6 +1,6 @@
-import type { BrowserProcessBroker } from "../browser/process-broker.js";
-import type { SharedFilesystem } from "../browser/shared-fs.js";
-import type { ProcessSupervisor } from "../proc/supervisor.js";
+import type { BrowserProcessBroker } from "../browser/process-broker.js"
+import type { SharedFilesystem } from "../browser/shared-fs.js"
+import type { ProcessSupervisor } from "../proc/supervisor.js"
 
 /** Filesystem authority is borrowed. Only the page runtime can close its service. */
 export type RuntimeFilesystem = Omit<
@@ -54,7 +54,7 @@ export type RuntimeFilesystem = Omit<
   | "matchFileContent"
   | "replaceFileIfMatches"
   | "removeFileIfMatches"
->;
+>
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
   // Embedders spawn through the process owner (`runtime.spawn`, `runtime.run`). The owner's
@@ -75,7 +75,7 @@ export type RuntimeSupervisor = Omit<
   | "finalizePresetRecord"
   | "completeDisposedNoWorkerRetirement"
   | "hasPendingRetirement"
->;
+>
 export type ProcessService = Omit<
   BrowserProcessBroker,
   | "dispose"
@@ -106,19 +106,19 @@ export type ProcessService = Omit<
   | "processFaultSettled"
   | "unendedMemoryGroups"
 > & {
-  ready(): Promise<RuntimeSupervisor>;
-};
+  ready(): Promise<RuntimeSupervisor>
+}
 /** A trusted owner promises this image runs only host work. Ordinary children are allowed.
  * Global host JavaScript remains trusted; this is not a sandbox for the registering owner. */
-export type HostProcessService = Omit<ProcessService, "takeWorker">;
+export type HostProcessService = Omit<ProcessService, "takeWorker">
 
 const CapabilityKind = {
   method: "method",
   async: "async",
   readonly: "readonly",
   callback: "callback",
-} as const;
-type CapabilityKind = (typeof CapabilityKind)[keyof typeof CapabilityKind];
+} as const
+type CapabilityKind = (typeof CapabilityKind)[keyof typeof CapabilityKind]
 // Positive, exhaustive projections: a new public owner member requires an explicit capability
 // decision here. TypeScript-private owner fields and future implementation details never leak.
 const filesystemCapabilities = {
@@ -154,7 +154,7 @@ const filesystemCapabilities = {
   ownershipLost: CapabilityKind.readonly,
   onOwnershipLost: CapabilityKind.callback,
   onStateChange: CapabilityKind.callback,
-} satisfies Record<keyof RuntimeFilesystem, CapabilityKind>;
+} satisfies Record<keyof RuntimeFilesystem, CapabilityKind>
 const processCapabilities = {
   ready: CapabilityKind.async,
   registerController: CapabilityKind.method,
@@ -187,9 +187,9 @@ const processCapabilities = {
   kill: CapabilityKind.async,
   killJob: CapabilityKind.async,
   rootExit: CapabilityKind.async,
-} satisfies Record<keyof ProcessService, CapabilityKind>;
-const { takeWorker: workerCapability, ...hostProcessCapabilities } = processCapabilities;
-void workerCapability;
+} satisfies Record<keyof ProcessService, CapabilityKind>
+const { takeWorker: workerCapability, ...hostProcessCapabilities } = processCapabilities
+void workerCapability
 const supervisorCapabilities = {
   table: CapabilityKind.readonly,
   get: CapabilityKind.method,
@@ -240,7 +240,7 @@ const supervisorCapabilities = {
   onProcessQuiescent: CapabilityKind.method,
   registerRevocation: CapabilityKind.method,
   registerCurrentImageRevocation: CapabilityKind.method,
-} satisfies Record<keyof RuntimeSupervisor, CapabilityKind>;
+} satisfies Record<keyof RuntimeSupervisor, CapabilityKind>
 
 /** Fresh capabilities, never an owner-backed Proxy. Even descriptors and prototype inspection
  * expose only wrappers/getters; the owner is reachable solely through their private closures.
@@ -251,58 +251,58 @@ function borrow<T extends object>(
   assertLive: () => void,
   overrides = new Map<PropertyKey, unknown>(),
 ): T {
-  const projection = Object.create(null) as T;
+  const projection = Object.create(null) as T
   for (const [key, kind] of Object.entries(capabilities)) {
     if (kind === CapabilityKind.readonly) {
       Object.defineProperty(projection, key, {
         enumerable: true,
         get: () => Reflect.get(owner, key, owner),
-      });
-      continue;
+      })
+      continue
     }
     if (kind === CapabilityKind.callback) {
-      let callback: unknown = Reflect.get(owner, key, owner);
+      let callback: unknown = Reflect.get(owner, key, owner)
       // Owner-side method invocation must not give a consumer callback the private owner as `this`.
       const bridge = (value: unknown) =>
         typeof value === "function"
           ? (...args: unknown[]) => Reflect.apply(value, projection, args)
-          : value;
-      Reflect.set(owner, key, bridge(callback), owner);
+          : value
+      Reflect.set(owner, key, bridge(callback), owner)
       Object.defineProperty(projection, key, {
         enumerable: true,
         get: () => callback,
         set: (value: unknown) => {
-          assertLive();
-          Reflect.set(owner, key, bridge(value), owner);
-          callback = value;
+          assertLive()
+          Reflect.set(owner, key, bridge(value), owner)
+          callback = value
         },
-      });
-      continue;
+      })
+      continue
     }
     const invoke = (args: unknown[]) => {
-      assertLive();
+      assertLive()
       const method: unknown = overrides.has(key)
         ? overrides.get(key)
-        : Reflect.get(owner, key, owner);
-      if (typeof method !== "function") throw new TypeError(`Missing runtime capability: ${key}`);
-      return Reflect.apply(method, owner, args);
-    };
+        : Reflect.get(owner, key, owner)
+      if (typeof method !== "function") throw new TypeError(`Missing runtime capability: ${key}`)
+      return Reflect.apply(method, owner, args)
+    }
     Object.defineProperty(projection, key, {
       enumerable: true,
       value:
         kind === CapabilityKind.async
           ? async (...args: unknown[]) => invoke(args)
           : (...args: unknown[]) => invoke(args),
-    });
+    })
   }
-  return Object.freeze(projection);
+  return Object.freeze(projection)
 }
 
 export function borrowFilesystem(
   owner: SharedFilesystem,
   assertLive: () => void,
 ): RuntimeFilesystem {
-  return borrow<RuntimeFilesystem>(owner, filesystemCapabilities, assertLive);
+  return borrow<RuntimeFilesystem>(owner, filesystemCapabilities, assertLive)
 }
 
 /** The service's `ready()` hands out one borrowed view per supervisor, never the supervisor. */
@@ -310,29 +310,29 @@ export function borrowProcessService(
   owner: BrowserProcessBroker,
   assertLive: () => void,
 ): ProcessService {
-  const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>();
+  const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>()
   const ready = async () => {
-    assertLive();
-    const supervisor = await owner.ready();
-    assertLive();
-    let borrowed = supervisors.get(supervisor);
+    assertLive()
+    const supervisor = await owner.ready()
+    assertLive()
+    let borrowed = supervisors.get(supervisor)
     if (!borrowed) {
-      borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive);
-      supervisors.set(supervisor, borrowed);
+      borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive)
+      supervisors.set(supervisor, borrowed)
     }
-    return borrowed;
-  };
+    return borrowed
+  }
   return borrow<ProcessService>(
     owner,
     processCapabilities,
     assertLive,
     new Map<PropertyKey, unknown>([["ready", ready]]),
-  );
+  )
 }
 
 export function borrowHostService(
   service: ProcessService,
   assertLive: () => void,
 ): HostProcessService {
-  return borrow<HostProcessService>(service, hostProcessCapabilities, assertLive);
+  return borrow<HostProcessService>(service, hostProcessCapabilities, assertLive)
 }

@@ -10,8 +10,8 @@ import {
   mapGet,
   mapSet,
   objectFreeze,
-} from "../proc/intrinsics.ts";
-import type { Stream } from "../core/descriptors.js";
+} from "../proc/intrinsics.ts"
+import type { Stream } from "../core/descriptors.js"
 
 /** The stream methods that must pass the admission check before they run. */
 const GuardedStreamMethod = objectFreeze({
@@ -23,7 +23,7 @@ const GuardedStreamMethod = objectFreeze({
   RECV: "recv",
   SHUTDOWN: "shutdown",
   ACCEPT: "accept",
-} as const);
+} as const)
 
 function guardsAdmission(key: PropertyKey): boolean {
   return (
@@ -35,7 +35,7 @@ function guardsAdmission(key: PropertyKey): boolean {
     key === GuardedStreamMethod.RECV ||
     key === GuardedStreamMethod.SHUTDOWN ||
     key === GuardedStreamMethod.ACCEPT
-  );
+  )
 }
 
 function wrapStreamMethod(
@@ -47,17 +47,17 @@ function wrapStreamMethod(
 ) {
   if (key === "forProcess") {
     return (pid: number) => {
-      checkActive();
-      return guardedStream(reflectApply(value, stream, [pid]), checkActive, owned);
-    };
+      checkActive()
+      return guardedStream(reflectApply(value, stream, [pid]), checkActive, owned)
+    }
   }
   if (guardsAdmission(key)) {
     return (...args: unknown[]) => {
-      checkActive();
-      return reflectApply(value, stream, args);
-    };
+      checkActive()
+      return reflectApply(value, stream, args)
+    }
   }
-  return (...args: unknown[]) => reflectApply(value, stream, args);
+  return (...args: unknown[]) => reflectApply(value, stream, args)
 }
 
 /** Preserve endpoint prototypes, private receivers and optional immediate I/O while guarding
@@ -67,27 +67,27 @@ export function guardedStream(
   checkActive: () => void,
   owned?: (stream: Stream) => void,
 ): Stream {
-  const methods = new MapConstructor<PropertyKey, unknown>();
+  const methods = new MapConstructor<PropertyKey, unknown>()
   // Keep instanceof identity without proxying frozen own properties: wrapped methods must
   // differ from their originals, which a non-configurable target property would forbid.
-  const target: Stream = objectCreate(objectGetPrototypeOf(stream));
+  const target: Stream = objectCreate(objectGetPrototypeOf(stream))
   const handler: ProxyHandler<Stream> & { __proto__: null } = {
     __proto__: null,
     set(target, key, value, receiver) {
-      if (key !== "fdflags") return reflectSet(target, key, value, receiver);
-      checkActive();
-      return reflectSet(stream, key, value, stream);
+      if (key !== "fdflags") return reflectSet(target, key, value, receiver)
+      checkActive()
+      return reflectSet(stream, key, value, stream)
     },
     get(_target, key) {
-      const value = reflectGet(stream, key, stream);
-      if (typeof value !== "function") return value;
-      if (mapHas(methods, key)) return mapGet(methods, key);
-      const method = wrapStreamMethod(stream, key, value, checkActive, owned);
-      mapSet(methods, key, method);
-      return method;
+      const value = reflectGet(stream, key, stream)
+      if (typeof value !== "function") return value
+      if (mapHas(methods, key)) return mapGet(methods, key)
+      const method = wrapStreamMethod(stream, key, value, checkActive, owned)
+      mapSet(methods, key, method)
+      return method
     },
-  };
-  const guarded = new ProxyConstructor(target, handler);
-  owned?.(guarded);
-  return guarded;
+  }
+  const guarded = new ProxyConstructor(target, handler)
+  owned?.(guarded)
+  return guarded
 }

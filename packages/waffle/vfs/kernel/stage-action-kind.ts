@@ -1,4 +1,4 @@
-import { objectFreeze } from "../../proc/intrinsics/core.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js"
 
 /**
  * Kinds of the ordered file actions staged onto a spawned process's descriptor table. Frozen with
@@ -14,4 +14,4 @@ export const StageActionKind = objectFreeze({
   GUEST_CLOSE: "guestClose",
   GUEST_DUP2: "guestDup2",
   GUEST_CLOSE_FROM: "guestCloseFrom",
-} as const);
+} as const)

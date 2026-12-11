@@ -1,13 +1,13 @@
-import type { createRuntime } from "../../runtime.js";
-import { DescriptorTable } from "../../core/descriptors.js";
+import type { createRuntime } from "../../runtime.js"
+import { DescriptorTable } from "../../core/descriptors.js"
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   type WorkerProcessMessage,
-} from "../../proc/worker-client.js";
-import { SignalClaim } from "../../proc/signals.js";
+} from "../../proc/worker-client.js"
+import { SignalClaim } from "../../proc/signals.js"
 
-type RuntimeProcesses = Awaited<ReturnType<ReturnType<typeof createRuntime>["processes"]>>;
+type RuntimeProcesses = Awaited<ReturnType<ReturnType<typeof createRuntime>["processes"]>>
 
 /**
  * A page-side runtime root that spawns and waits for children without descriptors. Its
@@ -19,13 +19,13 @@ export function pageRootClient(runtime: ReturnType<typeof createRuntime>) {
     pid: runtime.identities.pid(),
     job: runtime.identities.job(),
     identity: runtime.identities.buffer,
-  });
-  root.data = { filesystem: runtime.filesystem.createIdentity() };
-  const descriptors = new DescriptorTable();
-  const notices: WorkerProcessMessage[] = [];
+  })
+  root.data = { filesystem: runtime.filesystem.createIdentity() }
+  const descriptors = new DescriptorTable()
+  const notices: WorkerProcessMessage[] = []
   const unused = (): never => {
-    throw new Error("unexpected descriptor transfer");
-  };
+    throw new Error("unexpected descriptor transfer")
+  }
   const connect = (service: RuntimeProcesses) =>
     new WorkerProcessClient({
       signalClaim: SignalClaim.MAIN,
@@ -34,6 +34,6 @@ export function pageRootClient(runtime: ReturnType<typeof createRuntime>) {
       codec: { export: unused, import: unused, discard: unused },
       postMessage: (message) => notices.push(message),
       processOwner: service.processOwner(root.pid),
-    });
-  return { root, descriptors, notices, connect };
+    })
+  return { root, descriptors, notices, connect }
 }

@@ -1,10 +1,10 @@
-import { startPage } from "../../testing/page-runner/page-main.js";
-import { installPublicationCloseBridge } from "./publication-bootstrap.js";
+import { startPage } from "../../testing/page-runner/page-main.js"
+import { installPublicationCloseBridge } from "./publication-bootstrap.js"
 
-installPublicationCloseBridge();
+installPublicationCloseBridge()
 declare global {
   interface Window {
-    __lifecycleWorker?: Worker;
+    __lifecycleWorker?: Worker
   }
 }
 startPage<null>({
@@ -15,4 +15,4 @@ startPage<null>({
     teardown: async () => ({ settled: true }),
   },
   finish: async (ledger) => ledger.slice(),
-});
+})

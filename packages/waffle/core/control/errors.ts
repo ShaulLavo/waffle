@@ -11,15 +11,15 @@ import {
   ENOTTY,
   EPERM,
   ESRCH,
-} from "./errno.ts";
-import { objectFreeze } from "../../proc/intrinsics/core.ts";
+} from "./errno.ts"
+import { objectFreeze } from "../../proc/intrinsics/core.ts"
 
 export class ProcessError extends Error {
-  readonly errno: number;
+  readonly errno: number
   constructor(errno: number, message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.errno = errno;
-    this.name = "ProcessError";
+    super(message, options)
+    this.errno = errno
+    this.name = "ProcessError"
   }
 }
 /**
@@ -27,11 +27,11 @@ export class ProcessError extends Error {
  * first. A guest sees the notice's failure, which is what it saw before the hook was isolated.
  */
 export class ExitCompletionError extends AggregateError {
-  readonly notice: unknown;
+  readonly notice: unknown
   constructor(revocation: unknown, notice: unknown) {
-    super([revocation, notice], "process revocation and exit notice both failed");
-    this.notice = notice;
-    this.name = "ExitCompletionError";
+    super([revocation, notice], "process revocation and exit notice both failed")
+    this.notice = notice
+    this.name = "ExitCompletionError"
   }
 }
 export const ProcessErrno = objectFreeze({
@@ -47,4 +47,4 @@ export const ProcessErrno = objectFreeze({
   NOTTY: ENOTTY,
   PERM: EPERM,
   SRCH: ESRCH,
-});
+})

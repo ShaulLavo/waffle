@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 export const awk = defineProgramPackage({
   name: "awk",
@@ -9,4 +9,4 @@ export const awk = defineProgramPackage({
       wasm: new URL("../dist/awk.wasm", import.meta.url),
     },
   ],
-});
+})

@@ -1,4 +1,4 @@
-import type { InodeId, ParentLink } from "./types.js";
+import type { InodeId, ParentLink } from "./types.js"
 
 /**
  * Whether `ancestor` is `dir` or above it. Walks the parent chain to its top, however deep, and
@@ -9,12 +9,12 @@ export async function isDirectoryAncestor(
   ancestor: InodeId,
   dir: InodeId,
 ): Promise<boolean> {
-  const visited = new Set<InodeId>();
-  let cur: InodeId | undefined = dir;
+  const visited = new Set<InodeId>()
+  let cur: InodeId | undefined = dir
   while (cur !== undefined && !visited.has(cur)) {
-    if (cur === ancestor) return true;
-    visited.add(cur);
-    cur = (await tree.getDirectoryParent(cur))?.parent;
+    if (cur === ancestor) return true
+    visited.add(cur)
+    cur = (await tree.getDirectoryParent(cur))?.parent
   }
-  return false;
+  return false
 }

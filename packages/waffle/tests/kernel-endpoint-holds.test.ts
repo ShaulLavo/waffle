@@ -1,15 +1,15 @@
-import { expect, test } from "bun:test";
-import { HeldEndpointKind } from "../vfs/kernel/endpoint-holds.js";
-import { KernelEndpointHolds } from "../vfs/worker/kernel-endpoint-holds.js";
-import { PageRequests } from "../vfs/worker/page-request.js";
+import { expect, test } from "bun:test"
+import { HeldEndpointKind } from "../vfs/kernel/endpoint-holds.js"
+import { KernelEndpointHolds } from "../vfs/worker/kernel-endpoint-holds.js"
+import { PageRequests } from "../vfs/worker/page-request.js"
 import {
   PipeRingEventType,
   TerminalEventType,
   type KernelWorkerNotification,
-} from "../vfs/worker/protocol.js";
+} from "../vfs/worker/protocol.js"
 
-const ENDPOINT = 7;
-const INSTALLER = 1;
+const ENDPOINT = 7
+const INSTALLER = 1
 
 function terminalRetirement(unpinned: Promise<void>) {
   return {
@@ -18,26 +18,26 @@ function terminalRetirement(unpinned: Promise<void>) {
     installer: INSTALLER,
     descriptionId: 1n,
     unpinned,
-  };
+  }
 }
 
 test("a retired terminal's hold goes to the page once nothing pins it", async () => {
-  const events: KernelWorkerNotification[] = [];
-  const emit = () => (event: KernelWorkerNotification) => events.push(event);
-  const holds = new KernelEndpointHolds(emit, () => true, new PageRequests(emit));
-  holds.retire(terminalRetirement(Promise.resolve()));
-  await Promise.resolve();
-  await Promise.resolve();
+  const events: KernelWorkerNotification[] = []
+  const emit = () => (event: KernelWorkerNotification) => events.push(event)
+  const holds = new KernelEndpointHolds(emit, () => true, new PageRequests(emit))
+  holds.retire(terminalRetirement(Promise.resolve()))
+  await Promise.resolve()
+  await Promise.resolve()
   expect(events).toEqual([
     { type: TerminalEventType.RELEASED, endpointId: ENDPOINT, installer: INSTALLER },
-  ]);
-});
+  ])
+})
 
 test("a terminal release that cannot happen reaches the page as a fault", async () => {
-  const events: KernelWorkerNotification[] = [];
-  const emit = () => (event: KernelWorkerNotification) => events.push(event);
-  const holds = new KernelEndpointHolds(emit, () => true, new PageRequests(emit));
-  holds.retire(terminalRetirement(Promise.reject(new Error("the pin never settled"))));
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(events).toEqual([{ type: PipeRingEventType.FAULT, message: "the pin never settled" }]);
-});
+  const events: KernelWorkerNotification[] = []
+  const emit = () => (event: KernelWorkerNotification) => events.push(event)
+  const holds = new KernelEndpointHolds(emit, () => true, new PageRequests(emit))
+  holds.retire(terminalRetirement(Promise.reject(new Error("the pin never settled"))))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(events).toEqual([{ type: PipeRingEventType.FAULT, message: "the pin never settled" }])
+})

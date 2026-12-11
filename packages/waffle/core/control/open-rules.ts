@@ -9,16 +9,16 @@ export function unfollowedLinkErrno<T>(
   directory: boolean,
   errnos: { readonly ENOTDIR: T; readonly ELOOP: T },
 ): T {
-  return directory ? errnos.ENOTDIR : errnos.ELOOP;
+  return directory ? errnos.ENOTDIR : errnos.ELOOP
 }
 
 /** What an open asks of the file it reaches. */
 export interface OpenIntent {
-  readonly create: boolean;
-  readonly exclusive: boolean;
-  readonly truncate: boolean;
-  readonly write: boolean;
-  readonly directory: boolean;
+  readonly create: boolean
+  readonly exclusive: boolean
+  readonly truncate: boolean
+  readonly write: boolean
+  readonly directory: boolean
 }
 
 /**
@@ -32,9 +32,9 @@ export function finalLinkErrno<T>(
   follow: boolean,
   errnos: { readonly EEXIST: T; readonly ENOTDIR: T; readonly ELOOP: T },
 ): T | undefined {
-  if (intent.create && intent.exclusive) return errnos.EEXIST;
-  if (!follow) return unfollowedLinkErrno(intent.directory, errnos);
-  return undefined;
+  if (intent.create && intent.exclusive) return errnos.EEXIST
+  if (!follow) return unfollowedLinkErrno(intent.directory, errnos)
+  return undefined
 }
 
 /**
@@ -44,7 +44,7 @@ export function finalLinkErrno<T>(
 export function refusesDirectoryOpen(
   intent: Pick<OpenIntent, "create" | "truncate" | "write">,
 ): boolean {
-  return intent.create || intent.truncate || intent.write;
+  return intent.create || intent.truncate || intent.write
 }
 
 /**
@@ -58,5 +58,5 @@ export function slashedCreateErrno<T>(
   exclusive: boolean,
   errnos: { readonly EISDIR: T; readonly EEXIST: T },
 ): T {
-  return lastIsDot && exclusive ? errnos.EEXIST : errnos.EISDIR;
+  return lastIsDot && exclusive ? errnos.EEXIST : errnos.EISDIR
 }

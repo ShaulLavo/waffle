@@ -1,50 +1,50 @@
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { test } from "bun:test";
-import { createRuntime } from "@waffle-os/runtime";
-import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
-import type { Stream } from "../../waffle/core/descriptors.ts";
-import { Wasi } from "../../waffle/core/wasi.ts";
-import { installLibcProfile } from "../../waffle/core/wasi/libc-profile.ts";
-import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts";
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { test } from "bun:test"
+import { createRuntime } from "@waffle-os/runtime"
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker"
+import type { Stream } from "../../waffle/core/descriptors.ts"
+import { Wasi } from "../../waffle/core/wasi.ts"
+import { installLibcProfile } from "../../waffle/core/wasi/libc-profile.ts"
+import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts"
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
   type LaunchRequest,
-} from "../../../tools/family-acceptance.ts";
-import { grep } from "../src/index.ts";
-import { commandSignalImports } from "../../../tools/program-wasi-command.ts";
+} from "../../../tools/family-acceptance.ts"
+import { grep } from "../src/index.ts"
+import { commandSignalImports } from "../../../tools/program-wasi-command.ts"
 
-const decoder = new TextDecoder();
-const encoder = new TextEncoder();
-const empty = (name: string) => ({ name, programs: [] });
+const decoder = new TextDecoder()
+const encoder = new TextEncoder()
+const empty = (name: string) => ({ name, programs: [] })
 
 interface GrepCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly env?: Readonly<Record<string, string>>;
-  readonly stdin?: string | Uint8Array;
-  readonly cwd?: string;
-  readonly files?: Readonly<Record<string, string | Uint8Array>>;
-  readonly symlinks?: Readonly<Record<string, string>>;
-  readonly closeStdout?: boolean;
-  readonly executable?: string;
-  readonly expectedExit: number;
-  readonly expectedStdout?: string;
-  readonly expectedStdoutLinesSorted?: readonly string[];
-  readonly stderrPresent?: boolean;
-  readonly stderrIncludes?: string;
+  readonly name: string
+  readonly args: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+  readonly stdin?: string | Uint8Array
+  readonly cwd?: string
+  readonly files?: Readonly<Record<string, string | Uint8Array>>
+  readonly symlinks?: Readonly<Record<string, string>>
+  readonly closeStdout?: boolean
+  readonly executable?: string
+  readonly expectedExit: number
+  readonly expectedStdout?: string
+  readonly expectedStdoutLinesSorted?: readonly string[]
+  readonly stderrPresent?: boolean
+  readonly stderrIncludes?: string
 }
 
 async function bounded<T>(label: string, pending: Promise<T>, milliseconds = 15_000): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label}: deadline exceeded`)), milliseconds);
-  });
+    timer = setTimeout(() => reject(new Error(`${label}: deadline exceeded`)), milliseconds)
+  })
   try {
-    return await Promise.race([pending, deadline]);
+    return await Promise.race([pending, deadline])
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }
 
@@ -54,10 +54,10 @@ async function writeFixtureFiles(
   files: Readonly<Record<string, string | Uint8Array>>,
 ): Promise<void> {
   for (const [relativePath, content] of Object.entries(files)) {
-    const fullPath = `${cwd}/${relativePath}`;
-    const lastSlash = fullPath.lastIndexOf("/");
-    if (lastSlash > 0) await session.filesystem.mkdirp(fullPath.slice(0, lastSlash));
-    await session.filesystem.writeFile(fullPath, content);
+    const fullPath = `${cwd}/${relativePath}`
+    const lastSlash = fullPath.lastIndexOf("/")
+    if (lastSlash > 0) await session.filesystem.mkdirp(fullPath.slice(0, lastSlash))
+    await session.filesystem.writeFile(fullPath, content)
   }
 }
 
@@ -68,27 +68,27 @@ async function writeFixtureSymlinks(
 ): Promise<void> {
   const admin = new FilesystemClient(
     session.runtime.filesystem.connect(session.runtime.filesystem.createIdentity()),
-  );
+  )
   try {
-    const root = admin.preopen("/");
+    const root = admin.preopen("/")
     for (const [relativePath, target] of Object.entries(symlinks)) {
-      const fullPath = `${cwd}/${relativePath}`.replace(/^\/+/, "");
-      const resolved = admin.resolve(root, fullPath, false);
-      assert.ok(typeof resolved === "object", `resolve ${fullPath}: errno ${String(resolved)}`);
-      assert.equal(admin.symlink(resolved, target), 0, `symlink ${fullPath}`);
+      const fullPath = `${cwd}/${relativePath}`.replace(/^\/+/, "")
+      const resolved = admin.resolve(root, fullPath, false)
+      assert.ok(typeof resolved === "object", `resolve ${fullPath}: errno ${String(resolved)}`)
+      assert.equal(admin.symlink(resolved, target), 0, `symlink ${fullPath}`)
     }
   } finally {
-    admin.dispose();
+    admin.dispose()
   }
 }
 
 async function runCase(session: FamilyAcceptanceSession, fixture: GrepCase, index: number) {
-  const cwd = fixture.cwd ?? `/grep-work-${index}`;
-  await session.filesystem.mkdirp(cwd);
-  if (fixture.files) await writeFixtureFiles(session, cwd, fixture.files);
-  if (fixture.symlinks) await writeFixtureSymlinks(session, cwd, fixture.symlinks);
-  const stdinBytes = fixture.stdin ?? "";
-  const stdinFd = session.filledPipe(stdinBytes);
+  const cwd = fixture.cwd ?? `/grep-work-${index}`
+  await session.filesystem.mkdirp(cwd)
+  if (fixture.files) await writeFixtureFiles(session, cwd, fixture.files)
+  if (fixture.symlinks) await writeFixtureSymlinks(session, cwd, fixture.symlinks)
+  const stdinBytes = fixture.stdin ?? ""
+  const stdinFd = session.filledPipe(stdinBytes)
   const fds = fixture.closeStdout
     ? [
         { child: 0, parent: stdinFd },
@@ -98,49 +98,49 @@ async function runCase(session: FamilyAcceptanceSession, fixture: GrepCase, inde
         { child: 0, parent: stdinFd },
         { child: 1, parent: 1 },
         { child: 2, parent: 2 },
-      ];
+      ]
   const launched: LaunchRequest = {
     executable: fixture.executable ?? "/usr/bin/grep",
     argv: ["grep"].concat(fixture.args),
     cwd,
     env: fixture.env ? { ...fixture.env } : { PATH: "/usr/bin:/bin", PWD: cwd, LC_ALL: "C" },
     fds,
-  };
+  }
   try {
-    const result = await bounded(fixture.name, session.exec(launched));
-    const stdout = decoder.decode(result.stdout);
-    const stderr = decoder.decode(result.stderr);
+    const result = await bounded(fixture.name, session.exec(launched))
+    const stdout = decoder.decode(result.stdout)
+    const stderr = decoder.decode(result.stderr)
     assert.deepEqual(
       result.exit,
       { kind: "exited", code: fixture.expectedExit, status: fixture.expectedExit },
       `${fixture.name}: exit (stderr=${JSON.stringify(stderr)})`,
-    );
+    )
     if (fixture.expectedStdout !== undefined) {
-      assert.equal(stdout, fixture.expectedStdout, `${fixture.name}: stdout`);
+      assert.equal(stdout, fixture.expectedStdout, `${fixture.name}: stdout`)
     }
     if (fixture.expectedStdoutLinesSorted !== undefined) {
       const actualLines = stdout
         .split("\n")
         .filter((line) => line.length > 0)
-        .toSorted();
-      const expectedLines = fixture.expectedStdoutLinesSorted.toSorted();
-      assert.deepEqual(actualLines, expectedLines, `${fixture.name}: sorted stdout lines`);
+        .toSorted()
+      const expectedLines = fixture.expectedStdoutLinesSorted.toSorted()
+      assert.deepEqual(actualLines, expectedLines, `${fixture.name}: sorted stdout lines`)
     }
     if (fixture.stderrPresent !== undefined) {
       assert.equal(
         stderr.length > 0,
         fixture.stderrPresent,
         `${fixture.name}: stderr=${JSON.stringify(stderr)}`,
-      );
+      )
     }
     if (fixture.stderrIncludes !== undefined) {
       assert.ok(
         stderr.includes(fixture.stderrIncludes),
         `${fixture.name}: expected stderr to include ${JSON.stringify(fixture.stderrIncludes)}, got ${JSON.stringify(stderr)}`,
-      );
+      )
     }
   } finally {
-    session.descriptors.close(stdinFd);
+    session.descriptors.close(stdinFd)
   }
 }
 
@@ -360,7 +360,7 @@ const coreCases: readonly GrepCase[] = [
     expectedStdout: "2:needle\n",
     stderrPresent: false,
   },
-];
+]
 
 const realWorldCases: readonly GrepCase[] = [
   {
@@ -744,15 +744,15 @@ const realWorldCases: readonly GrepCase[] = [
     expectedStdout: "",
     stderrIncludes: "Is a directory",
   },
-];
+]
 
 async function proveQuietEarlyBail(session: FamilyAcceptanceSession): Promise<void> {
-  await session.filesystem.mkdirp("/quiet-bail/tree");
-  await session.filesystem.writeFile("/quiet-bail/hit.txt", "hit\n");
-  await session.filesystem.writeFile("/quiet-bail/tree/a.txt", "hit\n");
-  await session.filesystem.writeFile("/quiet-bail/tree/b.txt", "miss\n");
-  const [reader, writer] = session.pipe();
-  const stdinFd = session.descriptors.open(reader, 2n | 0x0820_0000n, 0n);
+  await session.filesystem.mkdirp("/quiet-bail/tree")
+  await session.filesystem.writeFile("/quiet-bail/hit.txt", "hit\n")
+  await session.filesystem.writeFile("/quiet-bail/tree/a.txt", "hit\n")
+  await session.filesystem.writeFile("/quiet-bail/tree/b.txt", "miss\n")
+  const [reader, writer] = session.pipe()
+  const stdinFd = session.descriptors.open(reader, 2n | 0x0820_0000n, 0n)
   const openPipeLaunch: LaunchRequest = {
     executable: "/usr/bin/grep",
     argv: ["grep", "-q", "hit", "/quiet-bail/hit.txt", "-"],
@@ -763,24 +763,24 @@ async function proveQuietEarlyBail(session: FamilyAcceptanceSession): Promise<vo
       { child: 1, parent: 1 },
       { child: 2, parent: 2 },
     ],
-  };
+  }
   try {
     const result = await bounded(
       "quiet stops before open stdin",
       session.exec(openPipeLaunch),
       5_000,
-    );
-    assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 });
-    assert.equal(decoder.decode(result.stdout), "");
-    assert.equal(decoder.decode(result.stderr), "");
+    )
+    assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 })
+    assert.equal(decoder.decode(result.stdout), "")
+    assert.equal(decoder.decode(result.stderr), "")
   } finally {
-    writer.close?.();
-    session.descriptors.close(stdinFd);
+    writer.close?.()
+    session.descriptors.close(stdinFd)
   }
-  const [listReader, listWriter] = session.pipe();
-  const listStdinFd = session.descriptors.open(listReader, 2n | 0x0820_0000n, 0n);
-  const hitChunk = encoder.encode("hit\n");
-  assert.equal(listWriter.write([hitChunk]), hitChunk.length);
+  const [listReader, listWriter] = session.pipe()
+  const listStdinFd = session.descriptors.open(listReader, 2n | 0x0820_0000n, 0n)
+  const hitChunk = encoder.encode("hit\n")
+  assert.equal(listWriter.write([hitChunk]), hitChunk.length)
   try {
     const result = await bounded(
       "-L stops reading open stdin on first match",
@@ -796,13 +796,13 @@ async function proveQuietEarlyBail(session: FamilyAcceptanceSession): Promise<vo
         ],
       }),
       5_000,
-    );
-    assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 });
-    assert.equal(decoder.decode(result.stdout), "");
-    assert.equal(decoder.decode(result.stderr), "");
+    )
+    assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 })
+    assert.equal(decoder.decode(result.stdout), "")
+    assert.equal(decoder.decode(result.stderr), "")
   } finally {
-    listWriter.close?.();
-    session.descriptors.close(listStdinFd);
+    listWriter.close?.()
+    session.descriptors.close(listStdinFd)
   }
   const followups: readonly { readonly label: string; readonly argv: readonly string[] }[] = [
     {
@@ -813,9 +813,9 @@ async function proveQuietEarlyBail(session: FamilyAcceptanceSession): Promise<vo
       label: "quiet recursive stops cleanly on first matching file",
       argv: ["grep", "-qr", "hit", "/quiet-bail/tree"],
     },
-  ];
+  ]
   for (const item of followups) {
-    const emptyStdin = session.filledPipe("");
+    const emptyStdin = session.filledPipe("")
     try {
       const result = await bounded(
         item.label,
@@ -830,18 +830,18 @@ async function proveQuietEarlyBail(session: FamilyAcceptanceSession): Promise<vo
             { child: 2, parent: 2 },
           ],
         }),
-      );
-      assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 }, item.label);
-      assert.equal(decoder.decode(result.stdout), "", item.label);
-      assert.equal(decoder.decode(result.stderr), "", item.label);
+      )
+      assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 }, item.label)
+      assert.equal(decoder.decode(result.stdout), "", item.label)
+      assert.equal(decoder.decode(result.stderr), "", item.label)
     } finally {
-      session.descriptors.close(emptyStdin);
+      session.descriptors.close(emptyStdin)
     }
   }
 }
 
 async function proveBrokenStdoutPipe(session: FamilyAcceptanceSession): Promise<void> {
-  await session.filesystem.writeFile("/broken-pipe-large.txt", "hit payload line\n".repeat(4000));
+  await session.filesystem.writeFile("/broken-pipe-large.txt", "hit payload line\n".repeat(4000))
   const scenarios = [
     { label: "single-line broken pipe", args: ["-e", "hit"], stdin: "hit\n" },
     {
@@ -849,12 +849,12 @@ async function proveBrokenStdoutPipe(session: FamilyAcceptanceSession): Promise<
       args: ["-e", "hit", "/broken-pipe-large.txt"],
       stdin: "",
     },
-  ] as const;
+  ] as const
   for (const scenario of scenarios) {
-    const [reader, writer] = session.pipe();
-    const stdinFd = session.filledPipe(scenario.stdin);
-    const stdoutFd = session.descriptors.open(writer, 0x40n | 0x0820_0000n, 0n);
-    reader.close?.();
+    const [reader, writer] = session.pipe()
+    const stdinFd = session.filledPipe(scenario.stdin)
+    const stdoutFd = session.descriptors.open(writer, 0x40n | 0x0820_0000n, 0n)
+    reader.close?.()
     const launched: LaunchRequest = {
       executable: "/usr/bin/grep",
       argv: ["grep"].concat(scenario.args),
@@ -865,33 +865,33 @@ async function proveBrokenStdoutPipe(session: FamilyAcceptanceSession): Promise<
         { child: 1, parent: stdoutFd },
         { child: 2, parent: 2 },
       ],
-    };
+    }
     try {
-      const result = await bounded(scenario.label, session.exec(launched));
+      const result = await bounded(scenario.label, session.exec(launched))
       assert.equal(
         result.exit.status,
         141,
         `${scenario.label}: expected status 141, got ${JSON.stringify(result.exit)} stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
-      );
-      assert.equal(decoder.decode(result.stderr), "", `${scenario.label}: stderr must be empty`);
+      )
+      assert.equal(decoder.decode(result.stderr), "", `${scenario.label}: stderr must be empty`)
     } finally {
-      session.descriptors.close(stdinFd);
-      session.descriptors.close(stdoutFd);
+      session.descriptors.close(stdinFd)
+      session.descriptors.close(stdoutFd)
     }
   }
 }
 
 async function proveRuntimeProcCwd(session: FamilyAcceptanceSession): Promise<void> {
-  await session.filesystem.mkdirp("/review/café/sub");
-  await session.filesystem.writeFile("/file", "root-hit\n");
-  await session.filesystem.writeFile("/review/file", "review-hit\n");
-  await session.filesystem.writeFile("/review/café/sub/item.txt", "utf8-hit\n");
+  await session.filesystem.mkdirp("/review/café/sub")
+  await session.filesystem.writeFile("/file", "root-hit\n")
+  await session.filesystem.writeFile("/review/file", "review-hit\n")
+  await session.filesystem.writeFile("/review/café/sub/item.txt", "utf8-hit\n")
   const cases: readonly {
-    readonly label: string;
-    readonly cwd: string;
-    readonly env: Record<string, string>;
-    readonly args: readonly string[];
-    readonly expectedStdout: string;
+    readonly label: string
+    readonly cwd: string
+    readonly env: Record<string, string>
+    readonly args: readonly string[]
+    readonly expectedStdout: string
   }[] = [
     {
       label: "PWD unset uses shared runtime_proc.cwd",
@@ -935,9 +935,9 @@ async function proveRuntimeProcCwd(session: FamilyAcceptanceSession): Promise<vo
       args: ["-r", "hit", "sub"],
       expectedStdout: "sub/item.txt:utf8-hit\n",
     },
-  ];
+  ]
   for (const entry of cases) {
-    const stdinFd = session.filledPipe("");
+    const stdinFd = session.filledPipe("")
     const launched: LaunchRequest = {
       executable: "/usr/bin/grep",
       argv: ["grep"].concat(entry.args),
@@ -948,24 +948,24 @@ async function proveRuntimeProcCwd(session: FamilyAcceptanceSession): Promise<vo
         { child: 1, parent: 1 },
         { child: 2, parent: 2 },
       ],
-    };
+    }
     try {
-      const result = await bounded(entry.label, session.exec(launched));
+      const result = await bounded(entry.label, session.exec(launched))
       assert.deepEqual(
         result.exit,
         { kind: "exited", code: 0, status: 0 },
         `${entry.label}: stderr=${JSON.stringify(decoder.decode(result.stderr))}`,
-      );
-      assert.equal(decoder.decode(result.stdout), entry.expectedStdout, entry.label);
-      assert.equal(decoder.decode(result.stderr), "", entry.label);
+      )
+      assert.equal(decoder.decode(result.stdout), entry.expectedStdout, entry.label)
+      assert.equal(decoder.decode(result.stderr), "", entry.label)
     } finally {
-      session.descriptors.close(stdinFd);
+      session.descriptors.close(stdinFd)
     }
   }
 }
 
 async function proveDevFd7(session: FamilyAcceptanceSession): Promise<void> {
-  const seven = session.filledPipe("one\ntwo\n");
+  const seven = session.filledPipe("one\ntwo\n")
   const launched: LaunchRequest = {
     executable: "/usr/bin/grep",
     argv: ["grep", "tw", "/dev/fd/7"],
@@ -977,14 +977,14 @@ async function proveDevFd7(session: FamilyAcceptanceSession): Promise<void> {
       { child: 2, parent: 2 },
       { child: 7, parent: seven },
     ],
-  };
+  }
   try {
-    const result = await bounded("/dev/fd/7", session.exec(launched));
-    assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 });
-    assert.equal(decoder.decode(result.stdout), "two\n");
-    assert.equal(decoder.decode(result.stderr), "");
+    const result = await bounded("/dev/fd/7", session.exec(launched))
+    assert.deepEqual(result.exit, { kind: "exited", code: 0, status: 0 })
+    assert.equal(decoder.decode(result.stdout), "two\n")
+    assert.equal(decoder.decode(result.stderr), "")
   } finally {
-    session.descriptors.close(seven);
+    session.descriptors.close(seven)
   }
 }
 
@@ -995,9 +995,9 @@ test("FreeBSD grep WASI binary passes core usage cases, real-world flags, EISDIR
       storage: "memory",
     },
     programs: { onDemand: [grep] },
-  });
+  })
   try {
-    await bounded("grep catalog ready", runtime.programs.ready);
+    await bounded("grep catalog ready", runtime.programs.ready)
     await runFamilyAcceptance({
       runtime,
       workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url),
@@ -1014,7 +1014,7 @@ test("FreeBSD grep WASI binary passes core usage cases, real-world flags, EISDIR
           family: "grep",
           async run(session) {
             for (const [index, fixture] of coreCases.entries()) {
-              await runCase(session, fixture, index);
+              await runCase(session, fixture, index)
             }
           },
         },
@@ -1023,7 +1023,7 @@ test("FreeBSD grep WASI binary passes core usage cases, real-world flags, EISDIR
           family: "grep",
           async run(session) {
             for (const [index, fixture] of realWorldCases.entries()) {
-              await runCase(session, fixture, coreCases.length + index);
+              await runCase(session, fixture, coreCases.length + index)
             }
           },
         },
@@ -1048,38 +1048,38 @@ test("FreeBSD grep WASI binary passes core usage cases, real-world flags, EISDIR
           run: proveQuietEarlyBail,
         },
       ],
-    });
+    })
   } finally {
-    await runtime.dispose();
+    await runtime.dispose()
   }
-}, 90_000);
+}, 90_000)
 
 function concatChunks(chunks: readonly Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const chunk of chunks) total += chunk.length;
-  const out = new Uint8Array(total);
-  let offset = 0;
+  let total = 0
+  for (const chunk of chunks) total += chunk.length
+  const out = new Uint8Array(total)
+  let offset = 0
   for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
+    out.set(chunk, offset)
+    offset += chunk.length
   }
-  return out;
+  return out
 }
 
 function createFaultyReadPipe(payload: Uint8Array, errno: number): Stream {
-  let offset = 0;
+  let offset = 0
   const readInto = (iovecs: readonly Uint8Array[]): number => {
-    if (offset >= payload.length) return -errno;
-    let written = 0;
+    if (offset >= payload.length) return -errno
+    let written = 0
     for (const chunk of iovecs) {
-      if (offset >= payload.length) break;
-      const take = Math.min(chunk.length, payload.length - offset);
-      chunk.set(payload.subarray(offset, offset + take));
-      offset += take;
-      written += take;
+      if (offset >= payload.length) break
+      const take = Math.min(chunk.length, payload.length - offset)
+      chunk.set(payload.subarray(offset, offset + take))
+      offset += take
+      written += take
     }
-    return written;
-  };
+    return written
+  }
   return {
     kind: "pipe",
     read: readInto,
@@ -1087,7 +1087,7 @@ function createFaultyReadPipe(payload: Uint8Array, errno: number): Stream {
     write: () => -9,
     tryWrite: () => -9,
     readiness: () => ({ readable: true, writable: false, hangup: false }),
-  };
+  }
 }
 
 function runDirectGrepWithFaultyStdin(
@@ -1096,10 +1096,10 @@ function runDirectGrepWithFaultyStdin(
   payload: Uint8Array,
   errno: number,
 ): { readonly status: number; readonly stdout: string; readonly stderr: string } {
-  const stdoutChunks: Uint8Array[] = [];
-  const stderrChunks: Uint8Array[] = [];
-  let memory: WebAssembly.Memory | undefined;
-  const fs = new TestVfs();
+  const stdoutChunks: Uint8Array[] = []
+  const stderrChunks: Uint8Array[] = []
+  let memory: WebAssembly.Memory | undefined
+  const fs = new TestVfs()
   const wasi = new Wasi({
     args: ["grep"].concat(args),
     env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
@@ -1109,86 +1109,82 @@ function runDirectGrepWithFaultyStdin(
     namespaces: {
       runtime_proc: {
         ...commandSignalImports(() => {
-          if (!memory) throw new Error("grep memory is required before runtime_proc");
-          return memory;
+          if (!memory) throw new Error("grep memory is required before runtime_proc")
+          return memory
         }),
         cwd: (ptr: number, cap: number) => {
-          if (cap === 0) return 1;
-          if (!memory || cap < 1) return -68;
-          new Uint8Array(memory.buffer)[ptr >>> 0] = 0x2f;
-          return 1;
+          if (cap === 0) return 1
+          if (!memory || cap < 1) return -68
+          new Uint8Array(memory.buffer)[ptr >>> 0] = 0x2f
+          return 1
         },
       },
     },
     stdout: (chunk) => stdoutChunks.push(chunk.slice()),
     stderr: (chunk) => stderrChunks.push(chunk.slice()),
     sleep() {},
-  });
+  })
   try {
-    if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi);
-    const instance = new WebAssembly.Instance(module, wasi.imports(module));
-    memory = instance.exports.memory as WebAssembly.Memory;
-    const status = wasi.start(instance);
+    if (wasi.needsFilesystemExtension(module)) installLibcProfile(wasi)
+    const instance = new WebAssembly.Instance(module, wasi.imports(module))
+    memory = instance.exports.memory as WebAssembly.Memory
+    const status = wasi.start(instance)
     return {
       status,
       stdout: decoder.decode(concatChunks(stdoutChunks)),
       stderr: decoder.decode(concatChunks(stderrChunks)),
-    };
+    }
   } finally {
-    wasi.descriptors.dispose();
-    fs.close();
+    wasi.descriptors.dispose()
+    fs.close()
   }
 }
 
 test("mid-stream stdin read failure reports error status 2 and preserves -q match precedence", () => {
-  const bytes = readFileSync(new URL("../dist/grep.wasm", import.meta.url));
-  const module = new WebAssembly.Module(bytes);
-  const EIO = 29;
-  const hitPayload = encoder.encode("hit\n".repeat(10_000));
-  const missPayload = encoder.encode("miss\n".repeat(8_000));
+  const bytes = readFileSync(new URL("../dist/grep.wasm", import.meta.url))
+  const module = new WebAssembly.Module(bytes)
+  const EIO = 29
+  const hitPayload = encoder.encode("hit\n".repeat(10_000))
+  const missPayload = encoder.encode("miss\n".repeat(8_000))
 
-  const countResult = runDirectGrepWithFaultyStdin(module, ["-c", "hit"], hitPayload, EIO);
-  assert.equal(countResult.status, 2, `count stderr=${JSON.stringify(countResult.stderr)}`);
+  const countResult = runDirectGrepWithFaultyStdin(module, ["-c", "hit"], hitPayload, EIO)
+  assert.equal(countResult.status, 2, `count stderr=${JSON.stringify(countResult.stderr)}`)
   assert.ok(
     countResult.stderr.includes("I/O error"),
     `expected I/O error diagnostic, got ${JSON.stringify(countResult.stderr)}`,
-  );
+  )
 
-  const quietResult = runDirectGrepWithFaultyStdin(module, ["-q", "hit"], hitPayload, EIO);
-  assert.equal(quietResult.status, 0);
-  assert.equal(quietResult.stdout, "");
-  assert.equal(quietResult.stderr, "");
+  const quietResult = runDirectGrepWithFaultyStdin(module, ["-q", "hit"], hitPayload, EIO)
+  assert.equal(quietResult.status, 0)
+  assert.equal(quietResult.stdout, "")
+  assert.equal(quietResult.stderr, "")
 
   const filesWithoutMatchMatched = runDirectGrepWithFaultyStdin(
     module,
     ["-L", "hit"],
     hitPayload,
     EIO,
-  );
-  assert.equal(filesWithoutMatchMatched.status, 0);
-  assert.equal(filesWithoutMatchMatched.stdout, "");
-  assert.equal(filesWithoutMatchMatched.stderr, "");
+  )
+  assert.equal(filesWithoutMatchMatched.status, 0)
+  assert.equal(filesWithoutMatchMatched.stdout, "")
+  assert.equal(filesWithoutMatchMatched.stderr, "")
 
-  const filesWithoutMatch = runDirectGrepWithFaultyStdin(module, ["-L", "hit"], missPayload, EIO);
-  assert.equal(
-    filesWithoutMatch.status,
-    2,
-    `-L stderr=${JSON.stringify(filesWithoutMatch.stderr)}`,
-  );
-  assert.equal(filesWithoutMatch.stdout, "");
+  const filesWithoutMatch = runDirectGrepWithFaultyStdin(module, ["-L", "hit"], missPayload, EIO)
+  assert.equal(filesWithoutMatch.status, 2, `-L stderr=${JSON.stringify(filesWithoutMatch.stderr)}`)
+  assert.equal(filesWithoutMatch.stdout, "")
   assert.ok(
     filesWithoutMatch.stderr.includes("I/O error"),
     `expected I/O error diagnostic, got ${JSON.stringify(filesWithoutMatch.stderr)}`,
-  );
-});
+  )
+})
 
 interface ParityVector {
-  readonly label: string;
-  readonly args: readonly string[];
-  readonly env: Readonly<Record<string, string>>;
-  readonly expectedExit: number;
-  readonly expectedStdout: string;
-  readonly stderrIncludes?: string;
+  readonly label: string
+  readonly args: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+  readonly expectedExit: number
+  readonly expectedStdout: string
+  readonly stderrIncludes?: string
 }
 
 const parityFiles: Readonly<Record<string, string>> = {
@@ -1202,7 +1198,7 @@ const parityFiles: Readonly<Record<string, string>> = {
   ".hidden": "dotval\n",
   "dir/file": "fval\n",
   "outer/dir/file.txt": "fval\n",
-};
+}
 
 const parityVectors: readonly ParityVector[] = [
   {
@@ -1353,22 +1349,22 @@ const parityVectors: readonly ParityVector[] = [
     expectedExit: 0,
     expectedStdout: "./umlaut:Ä\n",
   },
-];
+]
 
 async function collectParityResults(): Promise<
   readonly { readonly status: number; readonly stdout: string; readonly stderr: string }[]
 > {
   const results: { readonly status: number; readonly stdout: string; readonly stderr: string }[] =
-    [];
+    []
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       storage: "memory",
     },
     programs: { onDemand: [grep] },
-  });
+  })
   try {
-    await bounded("parity catalog ready", runtime.programs.ready);
+    await bounded("parity catalog ready", runtime.programs.ready)
     await runFamilyAcceptance({
       runtime,
       workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url),
@@ -1384,10 +1380,10 @@ async function collectParityResults(): Promise<
           name: "parity vectors",
           family: "grep",
           async run(session) {
-            await session.filesystem.mkdirp("/parity");
-            await writeFixtureFiles(session, "/parity", parityFiles);
+            await session.filesystem.mkdirp("/parity")
+            await writeFixtureFiles(session, "/parity", parityFiles)
             for (const vector of parityVectors) {
-              const stdinFd = session.filledPipe("");
+              const stdinFd = session.filledPipe("")
               try {
                 const outcome = await bounded(
                   vector.label,
@@ -1402,36 +1398,36 @@ async function collectParityResults(): Promise<
                       { child: 2, parent: 2 },
                     ],
                   }),
-                );
+                )
                 results.push({
                   status: outcome.exit.status,
                   stdout: decoder.decode(outcome.stdout),
                   stderr: decoder.decode(outcome.stderr),
-                });
+                })
               } finally {
-                session.descriptors.close(stdinFd);
+                session.descriptors.close(stdinFd)
               }
             }
           },
         },
       ],
-    });
+    })
   } finally {
-    await runtime.dispose();
+    await runtime.dispose()
   }
-  return results;
+  return results
 }
 
 test("FreeBSD grep WASI preserves recursive text-mode results", async () => {
-  const results = await collectParityResults();
+  const results = await collectParityResults()
   for (const [index, vector] of parityVectors.entries()) {
-    const result = results[index]!;
-    assert.equal(result.status, vector.expectedExit, vector.label);
-    assert.equal(result.stdout, vector.expectedStdout, vector.label);
+    const result = results[index]!
+    assert.equal(result.status, vector.expectedExit, vector.label)
+    assert.equal(result.stdout, vector.expectedStdout, vector.label)
     if (vector.stderrIncludes !== undefined) {
-      assert.ok(result.stderr.includes(vector.stderrIncludes), result.stderr);
-      continue;
+      assert.ok(result.stderr.includes(vector.stderrIncludes), result.stderr)
+      continue
     }
-    assert.equal(result.stderr, "", vector.label);
+    assert.equal(result.stderr, "", vector.label)
   }
-}, 90_000);
+}, 90_000)

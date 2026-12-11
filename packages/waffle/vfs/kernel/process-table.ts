@@ -3,18 +3,18 @@ import {
   RIGHTS_ALL,
   RIGHTS_SET_MODE,
   type AliasRightsPair,
-} from "../../core/rights.js";
-import { encodeBytePath } from "../bytes.js";
-import type { RetainedDirRef, VfsEngine } from "../engine.js";
-import { Errno, VfsErrnoError } from "../errno.js";
-import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
+} from "../../core/rights.js"
+import { encodeBytePath } from "../bytes.js"
+import type { RetainedDirRef, VfsEngine } from "../engine.js"
+import { Errno, VfsErrnoError } from "../errno.js"
+import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js"
 import {
   ROOT_CALLER,
   type BytePath,
   type CallerContext,
   type ExecutableCwdContext,
   type OpenOptions,
-} from "../types.js";
+} from "../types.js"
 import {
   CanonicalOfd,
   FD_RIGHT_STAT,
@@ -23,9 +23,9 @@ import {
   openRightsForAccess,
   type LastRefDrop,
   OfdResourceKind,
-} from "./ofd.js";
-import type { EndpointHoldHooks } from "./endpoint-holds.js";
-import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
+} from "./ofd.js"
+import type { EndpointHoldHooks } from "./endpoint-holds.js"
+import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js"
 import {
   applyGuestCloseFrom,
   applyGuestDup2,
@@ -37,92 +37,92 @@ import {
   type StageGuestFdSpec,
   type StageVfsEntry,
   type StagedVirtualOfdMeta,
-} from "./staged-open.js";
-import { OpenAccess } from "../../core/open-access.js";
-import { ForkExitMode } from "./fork-exit-mode.js";
-import { StageActionKind } from "./stage-action-kind.js";
-import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js";
-export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
+} from "./staged-open.js"
+import { OpenAccess } from "../../core/open-access.js"
+import { ForkExitMode } from "./fork-exit-mode.js"
+import { StageActionKind } from "./stage-action-kind.js"
+import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js"
+export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
 
-const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const ROOT_BYTES = new Uint8Array([0x2f]);
-const DOT_BYTES = new Uint8Array([0x2e]);
+const utf8Encoder = new TextEncoder()
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+const ROOT_BYTES = new Uint8Array([0x2f])
+const DOT_BYTES = new Uint8Array([0x2e])
 
 export interface FsContext {
   /** The context key: the filesystem kernel's only identity for a context. Never a pid. */
-  readonly context: number;
+  readonly context: number
   /** `context` as the bigint the fork, retire and socket requests name it by. */
-  readonly contextKey: bigint;
+  readonly contextKey: bigint
   /** The owner task this context runs for (process identity and lock owner only), or `NO_TASK`. */
-  readonly taskPid: number;
+  readonly taskPid: number
   /** The owner task's parent, or `NO_TASK`. */
-  readonly parentTaskPid: number;
-  readonly incarnation: bigint;
-  generation: bigint;
-  comm: string;
-  cmdline: Uint8Array;
-  exePath: Uint8Array;
-  caller: CallerContext;
-  cwdRef: RetainedDirRef | undefined;
-  cwdGeneration: number;
-  readonly fds: ProcessFdTable;
-  readonly threadCancels: Map<number, Set<() => void>>;
-  alive: boolean;
+  readonly parentTaskPid: number
+  readonly incarnation: bigint
+  generation: bigint
+  comm: string
+  cmdline: Uint8Array
+  exePath: Uint8Array
+  caller: CallerContext
+  cwdRef: RetainedDirRef | undefined
+  cwdGeneration: number
+  readonly fds: ProcessFdTable
+  readonly threadCancels: Map<number, Set<() => void>>
+  alive: boolean
   /** Hidden from procfs until `publishProcess`: a spawn or exec successor that can still fail. */
-  staged?: boolean;
+  staged?: boolean
   /** Host port whose `spawnFds` created this record; cleared when a lane adopts it. */
-  pendingPort?: number;
+  pendingPort?: number
 }
 
 export interface CreateProcessOptions {
-  readonly context: number;
+  readonly context: number
   /** Absent: the context runs for no task. */
-  readonly task?: TaskBinding;
+  readonly task?: TaskBinding
   /**
    * Who owns the record's POSIX locks. An exec successor passes its source's, so the locks
    * survive the exec whether or not it runs for a task. Absent: `lockOwnerOf(context, task)`.
    */
-  readonly lockOwner?: number;
-  readonly caller?: CallerContext;
-  readonly comm?: string;
-  readonly cmdline?: readonly string[];
-  readonly exePath?: BytePath;
-  readonly cwdRef?: RetainedDirRef;
-  readonly slotTable?: SharedSlotTableWriter;
-  readonly pinRegistry?: PinWordRegistry;
-  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
-  readonly onLastRef?: (drop: LastRefDrop) => void;
+  readonly lockOwner?: number
+  readonly caller?: CallerContext
+  readonly comm?: string
+  readonly cmdline?: readonly string[]
+  readonly exePath?: BytePath
+  readonly cwdRef?: RetainedDirRef
+  readonly slotTable?: SharedSlotTableWriter
+  readonly pinRegistry?: PinWordRegistry
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void
+  readonly onLastRef?: (drop: LastRefDrop) => void
 }
 
 export interface FsContextTableOptions {
-  readonly pinRegistry?: PinWordRegistry;
-  readonly onLastFdClosed?: (drop: LastRefDrop) => void;
-  readonly onLastRef?: (drop: LastRefDrop) => void;
-  readonly onContextInherited?: (sourceContext: number, childContext: number) => void;
-  readonly onContextRetired?: (context: number) => void;
+  readonly pinRegistry?: PinWordRegistry
+  readonly onLastFdClosed?: (drop: LastRefDrop) => void
+  readonly onLastRef?: (drop: LastRefDrop) => void
+  readonly onContextInherited?: (sourceContext: number, childContext: number) => void
+  readonly onContextRetired?: (context: number) => void
   /** Hold the endpoints lanes hand over (`EndpointHolds`). */
-  readonly endpointHolds?: EndpointHoldHooks;
+  readonly endpointHolds?: EndpointHoldHooks
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
 export type StageFileAction =
   | {
-      readonly kind: "open";
-      readonly targetFd: number;
-      readonly path: string;
-      readonly options: OpenOptions;
-      readonly cloexec: boolean;
-      readonly nonBlock: boolean;
-      readonly rights?: bigint;
+      readonly kind: "open"
+      readonly targetFd: number
+      readonly path: string
+      readonly options: OpenOptions
+      readonly cloexec: boolean
+      readonly nonBlock: boolean
+      readonly rights?: bigint
       /** Requested WASI base rights for the opened descriptor (capped by root inheriting rights). */
-      readonly wasiRightsBase?: bigint;
+      readonly wasiRightsBase?: bigint
       /** Requested WASI inheriting rights for the opened descriptor. */
-      readonly wasiRightsInheriting?: bigint;
+      readonly wasiRightsInheriting?: bigint
       /** Live staged kernel fd proving root (`/`) namespace authority at this action. */
-      readonly rootFd?: number;
+      readonly rootFd?: number
       /** Guest descriptor number receiving this open, tracked for later `/dev/fd/N` lookups. */
-      readonly guestFd?: number;
+      readonly guestFd?: number
     }
   | { readonly kind: "close"; readonly fd: number }
   | { readonly kind: "dup2"; readonly oldFd: number; readonly newFd: number }
@@ -131,105 +131,105 @@ export type StageFileAction =
   | { readonly kind: "closefrom"; readonly lowFd: number }
   | { readonly kind: "guestClose"; readonly fd: number }
   | {
-      readonly kind: "guestDup2";
-      readonly oldFd: number;
-      readonly newFd: number;
-      readonly kernelFd?: number;
+      readonly kind: "guestDup2"
+      readonly oldFd: number
+      readonly newFd: number
+      readonly kernelFd?: number
     }
-  | { readonly kind: "guestCloseFrom"; readonly lowFd: number };
+  | { readonly kind: "guestCloseFrom"; readonly lowFd: number }
 
 /** Implicit runtime-managed preopen installed after `FD_CLOEXEC` descriptors drop. */
 export interface StagePreopenSpec {
-  readonly path: string;
-  readonly minFd?: number;
-  readonly rights?: bigint;
+  readonly path: string
+  readonly minFd?: number
+  readonly rights?: bigint
 }
 
 /** Expected parent grant `(fd, slotIncarnation)` verified atomically before `stageContext` clones. */
 export interface StageExpectedGrant {
-  readonly fd: number;
-  readonly slotIncarnation: number;
+  readonly fd: number
+  readonly slotIncarnation: number
 }
 
 /** Full context staging request: snapshot all descriptors, apply file actions, drop CLOEXEC, install preopens. */
 export interface StageContextRequest {
-  readonly parentContext?: number;
-  readonly parentContextKey?: bigint;
-  readonly childContext: number;
+  readonly parentContext?: number
+  readonly parentContextKey?: bigint
+  readonly childContext: number
   /** The new task a spawned child runs for; `sameTask` successors keep their parent's. */
-  readonly task?: TaskBinding;
-  readonly sameTask?: boolean;
-  readonly dropCloexec?: boolean;
-  readonly actions?: readonly StageFileAction[];
-  readonly preopens?: readonly StagePreopenSpec[];
+  readonly task?: TaskBinding
+  readonly sameTask?: boolean
+  readonly dropCloexec?: boolean
+  readonly actions?: readonly StageFileAction[]
+  readonly preopens?: readonly StagePreopenSpec[]
   /** When set, clone ONLY these parent kernel fds at their original numbers (exact staging). */
-  readonly sourceFds?: readonly number[];
+  readonly sourceFds?: readonly number[]
   /** `sourceFds` are fds to keep: any kind, and one the parent does not hold is skipped. */
-  readonly heldFds?: boolean;
+  readonly heldFds?: boolean
   /** Initial staged guest-fd table for `/dev/fd/N` and `/dev/std*` open-action resolution. */
-  readonly guestFds?: readonly StageGuestFdSpec[];
+  readonly guestFds?: readonly StageGuestFdSpec[]
   /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
-  readonly hasMachineId?: boolean;
+  readonly hasMachineId?: boolean
   /** Whether to reconstruct and return `stagedCwd` (defaults to `true`; omit when unused). */
-  readonly includeCwd?: boolean;
-  readonly expectedGrants?: readonly StageExpectedGrant[];
-  readonly port: number;
+  readonly includeCwd?: boolean
+  readonly expectedGrants?: readonly StageExpectedGrant[]
+  readonly port: number
 }
 
 export interface StageContextResult {
-  readonly childContextKey: bigint;
-  readonly preopenFds: readonly number[];
-  readonly vfsEntries: readonly StageVfsEntry[];
+  readonly childContextKey: bigint
+  readonly preopenFds: readonly number[]
+  readonly vfsEntries: readonly StageVfsEntry[]
   /** Canonical post-action child working directory, omitted when unlinked/unreconstructible. */
-  readonly stagedCwd?: string;
+  readonly stagedCwd?: string
 }
 
 export interface EnterForkChildResult {
-  readonly parentContextKey: bigint;
-  readonly childContextKey: bigint;
+  readonly parentContextKey: bigint
+  readonly childContextKey: bigint
   /** The child's context, which the parent's lane rebinds to. */
-  readonly childContext: number;
-  readonly childIncarnation: bigint;
+  readonly childContext: number
+  readonly childIncarnation: bigint
 }
 
 interface ForkChildRecord {
-  readonly parentContextKey: bigint;
-  readonly childContextKey: bigint;
-  readonly authorityTag: number;
-  readonly borrowedSlotTable: SharedSlotTableWriter | undefined;
+  readonly parentContextKey: bigint
+  readonly childContextKey: bigint
+  readonly authorityTag: number
+  readonly borrowedSlotTable: SharedSlotTableWriter | undefined
 }
 
 interface StageRunState {
-  readonly guestFds: Map<number, StageGuestFdSpec>;
-  readonly virtualOfds: Map<bigint, StagedVirtualOfdMeta>;
-  readonly wasiRightsByKfd: Map<number, AliasRightsPair>;
-  readonly hasMachineId: boolean;
+  readonly guestFds: Map<number, StageGuestFdSpec>
+  readonly virtualOfds: Map<bigint, StagedVirtualOfdMeta>
+  readonly wasiRightsByKfd: Map<number, AliasRightsPair>
+  readonly hasMachineId: boolean
 }
 
 /** A context's caller names the context in `contextKey`, the lane attach key. */
 function cloneCaller(caller: CallerContext, context: number): CallerContext {
-  return { ...caller, contextKey: context, groups: Array.from(caller.groups ?? []) };
+  return { ...caller, contextKey: context, groups: Array.from(caller.groups ?? []) }
 }
 
 function encodeCmdline(args: readonly string[]): Uint8Array {
-  if (args.length === 0) return new Uint8Array(0);
-  const parts = args.map((a) => utf8Encoder.encode(a));
-  let total = 0;
-  for (const p of parts) total += p.byteLength + 1;
-  const out = new Uint8Array(total);
-  let pos = 0;
+  if (args.length === 0) return new Uint8Array(0)
+  const parts = args.map((a) => utf8Encoder.encode(a))
+  let total = 0
+  for (const p of parts) total += p.byteLength + 1
+  const out = new Uint8Array(total)
+  let pos = 0
   for (const p of parts) {
-    out.set(p, pos);
-    pos += p.byteLength;
-    out[pos++] = 0;
+    out.set(p, pos)
+    pos += p.byteLength
+    out[pos++] = 0
   }
-  return out;
+  return out
 }
 
 function adjustCount(counts: Map<number, number>, key: number, delta: number): void {
-  const next = (counts.get(key) ?? 0) + delta;
-  if (next <= 0) counts.delete(key);
-  else counts.set(key, next);
+  const next = (counts.get(key) ?? 0) + delta
+  if (next <= 0) counts.delete(key)
+  else counts.set(key, next)
 }
 
 /**
@@ -241,74 +241,74 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
  */
 export class FsContextTable {
   /** Every context by its key. A released record stays as a tombstone until replaced. */
-  private readonly processes = new Map<number, FsContext>();
+  private readonly processes = new Map<number, FsContext>()
   /**
    * Contexts retired before any record existed, kept like tombstones: a successor's cleanup can
    * reach the kernel before its create-mode attach does, and that late attach must refuse.
    */
-  private readonly retired = new Set<number>();
+  private readonly retired = new Set<number>()
   /** Contexts permanently fenced by `retireContext`; an exited context may be created again. */
-  private readonly retiredContexts = new Set<number>();
+  private readonly retiredContexts = new Set<number>()
   /**
    * Exits and context retirements still dropping descriptors, by record: a repeated exit,
    * retirement, or fence joins that record's release.
    */
-  private readonly exiting = new Map<FsContext, Promise<void>>();
+  private readonly exiting = new Map<FsContext, Promise<void>>()
   /** In-flight retirements indexed by monotonic `contextKey` for joinable teardown by key. */
-  private readonly retiringByKey = new Map<bigint, Promise<void>>();
+  private readonly retiringByKey = new Map<bigint, Promise<void>>()
   /** Active Phase 1 fork child contexts borrowing their parent's `slotTableSab` in place (I7). */
-  private readonly forkChildren = new Map<bigint, ForkChildRecord>();
+  private readonly forkChildren = new Map<bigint, ForkChildRecord>()
   /** Live contexts per lock owner: releasing the last live context drops all its locks. */
-  private readonly liveLockOwners = new Map<number, number>();
-  private readonly signalListeners = new Set<(context: number, signal: number) => void>();
-  private readonly exitListeners = new Set<(context: number, incarnation: bigint) => void>();
-  private readonly contextReleaseListeners = new Set<(contextKey: bigint) => void>();
-  private readonly pinRegistry: PinWordRegistry | undefined;
-  private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
-  private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
+  private readonly liveLockOwners = new Map<number, number>()
+  private readonly signalListeners = new Set<(context: number, signal: number) => void>()
+  private readonly exitListeners = new Set<(context: number, incarnation: bigint) => void>()
+  private readonly contextReleaseListeners = new Set<(contextKey: bigint) => void>()
+  private readonly pinRegistry: PinWordRegistry | undefined
+  private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined
+  private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined
   private readonly onContextInherited:
     | ((sourceContext: number, childContext: number) => void)
-    | undefined;
-  private readonly onContextRetired: ((context: number) => void) | undefined;
-  private readonly endpointHolds: EndpointHoldHooks | undefined;
-  private nextIncarnation = 1n;
-  private nextGeneration = 1n;
+    | undefined
+  private readonly onContextRetired: ((context: number) => void) | undefined
+  private readonly endpointHolds: EndpointHoldHooks | undefined
+  private nextIncarnation = 1n
+  private nextGeneration = 1n
 
   constructor(
     private readonly engine: VfsEngine,
     options?: FsContextTableOptions,
   ) {
-    this.pinRegistry = options?.pinRegistry;
-    this.onLastFdClosed = options?.onLastFdClosed;
-    this.onLastRef = options?.onLastRef;
-    this.endpointHolds = options?.endpointHolds;
-    this.onContextInherited = options?.onContextInherited;
-    this.onContextRetired = options?.onContextRetired;
+    this.pinRegistry = options?.pinRegistry
+    this.onLastFdClosed = options?.onLastFdClosed
+    this.onLastRef = options?.onLastRef
+    this.endpointHolds = options?.endpointHolds
+    this.onContextInherited = options?.onContextInherited
+    this.onContextRetired = options?.onContextRetired
   }
 
   onSignalDelivered(listener: (context: number, signal: number) => void): () => void {
-    this.signalListeners.add(listener);
+    this.signalListeners.add(listener)
     return () => {
-      this.signalListeners.delete(listener);
-    };
+      this.signalListeners.delete(listener)
+    }
   }
 
   onProcessExit(listener: (context: number, incarnation: bigint) => void): () => void {
-    this.exitListeners.add(listener);
+    this.exitListeners.add(listener)
     return () => {
-      this.exitListeners.delete(listener);
-    };
+      this.exitListeners.delete(listener)
+    }
   }
 
   onContextRelease(listener: (contextKey: bigint) => void): () => void {
-    this.contextReleaseListeners.add(listener);
+    this.contextReleaseListeners.add(listener)
     return () => {
-      this.contextReleaseListeners.delete(listener);
-    };
+      this.contextReleaseListeners.delete(listener)
+    }
   }
 
   createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): FsContext {
-    return this.commitChild(this.buildProcess(options, fds));
+    return this.commitChild(this.buildProcess(options, fds))
   }
 
   /** A spawn or exec successor's record: it reserves its ids but joins nothing until published. */
@@ -317,23 +317,23 @@ export class FsContextTable {
     fds?: ProcessFdTable,
     sourceContext?: number,
   ): FsContext {
-    const proc = this.buildProcess(options, fds);
-    proc.staged = true;
-    return this.commitChild(proc, sourceContext);
+    const proc = this.buildProcess(options, fds)
+    proc.staged = true
+    return this.commitChild(proc, sourceContext)
   }
 
   private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): FsContext {
-    const { context } = options;
-    this.assertContextAvailable(context);
-    const task = options.task ?? NO_TASK_BINDING;
-    const lockOwner = options.lockOwner ?? lockOwnerOf(context, task.taskPid);
+    const { context } = options
+    this.assertContextAvailable(context)
+    const task = options.task ?? NO_TASK_BINDING
+    const lockOwner = options.lockOwner ?? lockOwnerOf(context, task.taskPid)
     if (fds && fds.lockOwnerPid !== lockOwner) {
       throw new VfsErrnoError(
         Errno.EINVAL,
         `Supplied FD table lock owner ${fds.lockOwnerPid} disagrees with ${lockOwner}`,
-      );
+      )
     }
-    const caller = cloneCaller(options.caller ?? ROOT_CALLER, context);
+    const caller = cloneCaller(options.caller ?? ROOT_CALLER, context)
     const proc: FsContext = {
       context,
       contextKey: BigInt(context),
@@ -359,8 +359,8 @@ export class FsContextTable {
         }),
       threadCancels: new Map(),
       alive: true,
-    };
-    return proc;
+    }
+    return proc
   }
 
   /**
@@ -379,28 +379,28 @@ export class FsContextTable {
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
   ): number[] {
-    const source = this.requireProcess(sourceContext);
-    this.assertUnusedContext(childContext);
-    this.assertContextAvailable(childContext);
-    const lineage = lineageOf(childContext, task, source);
+    const source = this.requireProcess(sourceContext)
+    this.assertUnusedContext(childContext)
+    this.assertContextAvailable(childContext)
+    const lineage = lineageOf(childContext, task, source)
     const table = source.fds.cloneSelected(fds, {
       lockOwnerPid: lineage.lockOwner,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
       ...(targets ? { targets } : {}),
-    });
-    const childCwd = source.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined;
+    })
+    const childCwd = source.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined
     try {
       const child = this.createStaged(
         { context: childContext, ...lineage, caller: source.caller, cwdRef: childCwd },
         table,
         sourceContext,
-      );
-      child.pendingPort = port;
-      return targets ? targets.slice() : Array.from(fds, (_fd, index) => index);
+      )
+      child.pendingPort = port
+      return targets ? targets.slice() : Array.from(fds, (_fd, index) => index)
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
-      void table.closeAll().catch(() => {});
-      throw err;
+      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
+      void table.closeAll().catch(() => {})
+      throw err
     }
   }
 
@@ -416,16 +416,16 @@ export class FsContextTable {
     caller: CallerContext,
     task?: TaskBinding,
   ): FsContext {
-    const proc = this.processes.get(context);
+    const proc = this.processes.get(context)
     if (mode === "adopt") {
-      if (proc?.alive && proc.pendingPort !== undefined) return proc;
-      throw new VfsErrnoError(Errno.ESRCH, `No such context ${context}`);
+      if (proc?.alive && proc.pendingPort !== undefined) return proc
+      throw new VfsErrnoError(Errno.ESRCH, `No such context ${context}`)
     }
-    this.assertUnusedContext(context);
-    const source = this.processes.get(sourceContext);
+    this.assertUnusedContext(context)
+    const source = this.processes.get(sourceContext)
     // The child starts with its source's live mask and working directory, as a fork child does.
-    const umask = source?.caller.umask ?? caller.umask;
-    const childCwd = source?.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined;
+    const umask = source?.caller.umask ?? caller.umask
+    const childCwd = source?.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined
     try {
       return this.createStaged(
         {
@@ -436,10 +436,10 @@ export class FsContextTable {
         },
         undefined,
         sourceContext,
-      );
+      )
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
-      throw err;
+      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
+      throw err
     }
   }
 
@@ -451,15 +451,15 @@ export class FsContextTable {
    * fd order, and leave the parent untouched on failure (zero parent POSIX lock release).
    */
   async stageContext(req: StageContextRequest): Promise<StageContextResult> {
-    const parent = this.resolveStageParent(req);
-    this.assertUnusedContext(req.childContext);
-    this.assertContextAvailable(req.childContext);
+    const parent = this.resolveStageParent(req)
+    this.assertUnusedContext(req.childContext)
+    this.assertContextAvailable(req.childContext)
     if (req.expectedGrants && req.expectedGrants.length > 0) {
       for (let i = 0; i < req.expectedGrants.length; i++) {
-        const grant = req.expectedGrants[i]!;
-        const entry = parent.fds.require(grant.fd);
+        const grant = req.expectedGrants[i]!
+        const entry = parent.fds.require(grant.fd)
         if (grant.slotIncarnation !== 0 && entry.slotIncarnation !== grant.slotIncarnation) {
-          throw new VfsErrnoError(Errno.EBADF, `Descriptor ${grant.fd} slot incarnation mismatch`);
+          throw new VfsErrnoError(Errno.EBADF, `Descriptor ${grant.fd} slot incarnation mismatch`)
         }
       }
     }
@@ -467,13 +467,13 @@ export class FsContextTable {
       req.childContext,
       req.sameTask ? undefined : (req.task ?? NO_TASK_BINDING),
       parent,
-    );
-    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner);
-    childFds.setStaged(true);
-    let childCwd: RetainedDirRef | undefined;
-    let staged: FsContext;
+    )
+    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner)
+    childFds.setStaged(true)
+    let childCwd: RetainedDirRef | undefined
+    let staged: FsContext
     try {
-      childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
+      childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
       staged = this.createStaged(
         {
           context: req.childContext,
@@ -485,72 +485,72 @@ export class FsContextTable {
         },
         childFds,
         parent.context,
-      );
-      staged.cmdline = new Uint8Array(parent.cmdline);
-      staged.pendingPort = req.port;
+      )
+      staged.cmdline = new Uint8Array(parent.cmdline)
+      staged.pendingPort = req.port
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
-      void childFds.retireContext().catch(() => {});
-      throw err;
+      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
+      void childFds.retireContext().catch(() => {})
+      throw err
     }
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
       wasiRightsByKfd: new Map(),
       hasMachineId: req.hasMachineId === true,
-    };
+    }
     try {
-      const actions = req.actions ?? [];
+      const actions = req.actions ?? []
       for (let i = 0; i < actions.length; i++) {
-        await this.applyStageAction(staged, actions[i]!, runState);
+        await this.applyStageAction(staged, actions[i]!, runState)
       }
       if (req.dropCloexec !== false) {
-        const cloexec = staged.fds.detachCloexec();
+        const cloexec = staged.fds.detachCloexec()
         for (let i = 0; i < cloexec.length; i++) {
-          runState.wasiRightsByKfd.delete(cloexec[i]!.fd);
+          runState.wasiRightsByKfd.delete(cloexec[i]!.fd)
         }
-        await staged.fds.releaseDetachedEntries(cloexec);
+        await staged.fds.releaseDetachedEntries(cloexec)
       }
-      const preopenFds = await this.installStagePreopens(staged, req.preopens ?? []);
+      const preopenFds = await this.installStagePreopens(staged, req.preopens ?? [])
       const vfsEntries = await collectStagedVfsEntries(
         staged.fds,
         runState.virtualOfds,
         runState.wasiRightsByKfd,
-      );
+      )
       const stagedCwd =
-        req.includeCwd === false ? undefined : await this.reconstructStagedCwd(staged);
+        req.includeCwd === false ? undefined : await this.reconstructStagedCwd(staged)
       if (!staged.alive) {
         throw new VfsErrnoError(
           Errno.ESRCH,
           `Staged process ${staged.context} retired during staging`,
-        );
+        )
       }
-      if (!req.sameTask) staged.fds.setStaged(false);
+      if (!req.sameTask) staged.fds.setStaged(false)
       return {
         childContextKey: staged.contextKey,
         preopenFds,
         vfsEntries,
         ...(stagedCwd === undefined ? {} : { stagedCwd }),
-      };
+      }
     } catch (err) {
-      await this.retireContext(staged.context).catch(() => {});
-      throw err;
+      await this.retireContext(staged.context).catch(() => {})
+      throw err
     }
   }
 
   private resolveStageParent(req: StageContextRequest): FsContext {
     if (req.parentContextKey !== undefined) {
-      const byKey = this.getByContextKey(req.parentContextKey);
+      const byKey = this.getByContextKey(req.parentContextKey)
       if (!byKey) {
-        throw new VfsErrnoError(Errno.ESRCH, `Context ${req.parentContextKey} is not active`);
+        throw new VfsErrnoError(Errno.ESRCH, `Context ${req.parentContextKey} is not active`)
       }
-      return byKey;
+      return byKey
     }
-    if (req.parentContext !== undefined) return this.requireProcess(req.parentContext);
+    if (req.parentContext !== undefined) return this.requireProcess(req.parentContext)
     throw new VfsErrnoError(
       Errno.EINVAL,
       "STAGE_CONTEXT requires parentContext or parentContextKey",
-    );
+    )
   }
 
   private async applyStageAction(
@@ -559,59 +559,59 @@ export class FsContextTable {
     runState: StageRunState,
   ): Promise<void> {
     if (!staged.alive) {
-      throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.context} is not active`);
+      throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.context} is not active`)
     }
     switch (action.kind) {
       case StageActionKind.OPEN:
-        await this.applyStageOpen(staged, action, runState);
-        return;
+        await this.applyStageOpen(staged, action, runState)
+        return
       case StageActionKind.CLOSE:
-        staged.fds.close(action.fd);
-        runState.wasiRightsByKfd.delete(action.fd);
-        return;
+        staged.fds.close(action.fd)
+        runState.wasiRightsByKfd.delete(action.fd)
+        return
       case StageActionKind.DUP2: {
-        staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
-        if (action.oldFd === action.newFd) return;
-        const inherited = runState.wasiRightsByKfd.get(action.oldFd);
-        if (inherited) runState.wasiRightsByKfd.set(action.newFd, inherited);
-        else runState.wasiRightsByKfd.delete(action.newFd);
-        return;
+        staged.fds.dup2ForSpawn(action.oldFd, action.newFd)
+        if (action.oldFd === action.newFd) return
+        const inherited = runState.wasiRightsByKfd.get(action.oldFd)
+        if (inherited) runState.wasiRightsByKfd.set(action.newFd, inherited)
+        else runState.wasiRightsByKfd.delete(action.newFd)
+        return
       }
       case StageActionKind.CHDIR:
-        this.requireStageRootAuthority(staged, action.rootFd);
-        await this.chdir(staged.context, action.path);
-        return;
+        this.requireStageRootAuthority(staged, action.rootFd)
+        await this.chdir(staged.context, action.path)
+        return
       case StageActionKind.FCHDIR:
-        await this.applyStageFchdir(staged, action);
-        return;
+        await this.applyStageFchdir(staged, action)
+        return
       case StageActionKind.CLOSEFROM:
-        staged.fds.closeFrom(action.lowFd);
-        deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd);
-        return;
+        staged.fds.closeFrom(action.lowFd)
+        deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd)
+        return
       case StageActionKind.GUEST_CLOSE:
-        runState.guestFds.delete(action.fd);
-        return;
+        runState.guestFds.delete(action.fd)
+        return
       case StageActionKind.GUEST_DUP2:
-        applyGuestDup2(runState.guestFds, action.oldFd, action.newFd, action.kernelFd);
-        return;
+        applyGuestDup2(runState.guestFds, action.oldFd, action.newFd, action.kernelFd)
+        return
       case StageActionKind.GUEST_CLOSE_FROM:
-        applyGuestCloseFrom(runState.guestFds, action.lowFd);
-        return;
+        applyGuestCloseFrom(runState.guestFds, action.lowFd)
+        return
     }
   }
 
   private requireStageRootAuthority(staged: FsContext, rootFd: number | undefined): void {
-    if (rootFd === undefined) return;
-    const entry = staged.fds.get(rootFd);
+    if (rootFd === undefined) return
+    const entry = staged.fds.get(rootFd)
     if (!entry || entry.ofd.isClosed || entry.ofd.resource.kind !== OfdResourceKind.VFS) {
-      throw new VfsErrnoError(Errno.EACCES, `Root preopen descriptor ${rootFd} is not open`);
+      throw new VfsErrnoError(Errno.EACCES, `Root preopen descriptor ${rootFd} is not open`)
     }
     if ((entry.rights & FD_RIGHT_STAT) === 0n) {
-      throw new VfsErrnoError(Errno.EACCES, "Root preopen lacks stat authority");
+      throw new VfsErrnoError(Errno.EACCES, "Root preopen lacks stat authority")
     }
-    const file = entry.ofd.resource.file;
+    const file = entry.ofd.resource.file
     if (!this.engine.isRootDirectory(file.mountId, file.inode)) {
-      throw new VfsErrnoError(Errno.EACCES, "Root preopen does not name the filesystem root");
+      throw new VfsErrnoError(Errno.EACCES, "Root preopen does not name the filesystem root")
     }
   }
 
@@ -619,34 +619,34 @@ export class FsContextTable {
     staged: FsContext,
     action: Extract<StageFileAction, { readonly kind: "fchdir" }>,
   ): Promise<void> {
-    const entry = staged.fds.get(action.fd);
+    const entry = staged.fds.get(action.fd)
     if (!entry || entry.ofd.isClosed) {
-      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${action.fd}`);
+      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${action.fd}`)
     }
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
-      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${action.fd} is not a directory`);
+      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${action.fd} is not a directory`)
     }
-    this.requireStageRootAuthority(staged, action.rootFd);
-    await this.fchdir(staged.context, action.fd);
+    this.requireStageRootAuthority(staged, action.rootFd)
+    await this.fchdir(staged.context, action.fd)
   }
 
   /** Reconstruct `context`'s live retained cwd, or return `null` when unlinked/unreconstructible. */
   async reconstructCwd(context: number): Promise<string | null> {
-    const proc = this.requireProcess(context);
-    return (await this.reconstructStagedCwd(proc)) ?? null;
+    const proc = this.requireProcess(context)
+    return (await this.reconstructStagedCwd(proc)) ?? null
   }
 
   private async reconstructStagedCwd(staged: FsContext): Promise<string | undefined> {
-    if (!staged.cwdRef) return "/";
+    if (!staged.cwdRef) return "/"
     try {
       const bytes = await this.withCwdRef(staged.context, async (cwd) => {
-        if (!cwd) return new Uint8Array(ROOT_BYTES);
-        return this.engine.reconstructRetainedDirPath(cwd, staged.caller);
-      });
-      return utf8Decoder.decode(bytes);
+        if (!cwd) return new Uint8Array(ROOT_BYTES)
+        return this.engine.reconstructRetainedDirPath(cwd, staged.caller)
+      })
+      return utf8Decoder.decode(bytes)
     } catch (err) {
-      if (err instanceof VfsErrnoError || err instanceof TypeError) return undefined;
-      throw err;
+      if (err instanceof VfsErrnoError || err instanceof TypeError) return undefined
+      throw err
     }
   }
 
@@ -660,20 +660,17 @@ export class FsContextTable {
       action.targetFd < 0 ||
       action.targetFd >= MAX_OPEN_FDS_PER_PROCESS
     ) {
-      throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`);
+      throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`)
     }
-    this.requireStageRootAuthority(staged, action.rootFd);
-    const requestedRights = action.rights ?? openRightsForAccess(action.options.access);
-    const defaultWasi = openRequestedWasiRights(
-      action.options.access,
-      RIGHTS_ALL | RIGHTS_SET_MODE,
-    );
-    const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base;
-    const wasiRightsInheriting = action.wasiRightsInheriting ?? defaultWasi.inheriting;
-    let ofd: CanonicalOfd;
-    let rights = requestedRights;
-    let retain = false;
-    let finalWasiRights: AliasRightsPair | undefined;
+    this.requireStageRootAuthority(staged, action.rootFd)
+    const requestedRights = action.rights ?? openRightsForAccess(action.options.access)
+    const defaultWasi = openRequestedWasiRights(action.options.access, RIGHTS_ALL | RIGHTS_SET_MODE)
+    const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base
+    const wasiRightsInheriting = action.wasiRightsInheriting ?? defaultWasi.inheriting
+    let ofd: CanonicalOfd
+    let rights = requestedRights
+    let retain = false
+    let finalWasiRights: AliasRightsPair | undefined
     if (action.rootFd !== undefined) {
       const opened = await this.withCwdRef(staged.context, (cwd) =>
         openInStagedNamespace(
@@ -698,15 +695,15 @@ export class FsContextTable {
             wasiRightsInheriting,
           },
         ),
-      );
-      ofd = opened.ofd;
-      rights = opened.rights;
-      retain = opened.retain;
-      finalWasiRights = { base: opened.wasiRightsBase, inheriting: opened.wasiRightsInheriting };
+      )
+      ofd = opened.ofd
+      rights = opened.rights
+      retain = opened.retain
+      finalWasiRights = { base: opened.wasiRightsBase, inheriting: opened.wasiRightsInheriting }
     } else {
       const file = await this.withCwdRef(staged.context, (cwd) =>
         this.engine.openPath(encodeBytePath(action.path), action.options, staged.caller, cwd),
-      );
+      )
       ofd = new CanonicalOfd(
         { kind: "vfs", file },
         {
@@ -716,35 +713,32 @@ export class FsContextTable {
           onLastFdClosed: this.onLastFdClosed,
           onLastRef: this.onLastRef,
         },
-      );
+      )
     }
     try {
       if (!staged.alive) {
-        throw new VfsErrnoError(
-          Errno.ESRCH,
-          `Staged process ${staged.context} retired during open`,
-        );
+        throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.context} retired during open`)
       }
       staged.fds.installAt(action.targetFd, ofd, {
         cloexec: action.cloexec,
         rights,
         retain,
-      });
-      if (finalWasiRights) runState.wasiRightsByKfd.set(action.targetFd, finalWasiRights);
-      else runState.wasiRightsByKfd.delete(action.targetFd);
+      })
+      if (finalWasiRights) runState.wasiRightsByKfd.set(action.targetFd, finalWasiRights)
+      else runState.wasiRightsByKfd.delete(action.targetFd)
       if (action.guestFd !== undefined) {
-        const guestRights = finalWasiRights ?? { base: wasiRightsBase, inheriting: 0n };
+        const guestRights = finalWasiRights ?? { base: wasiRightsBase, inheriting: 0n }
         runState.guestFds.set(action.guestFd, {
           guestFd: action.guestFd,
           flags: StageGuestFdFlag.IS_VFS,
           ref: action.targetFd,
           rightsBase: guestRights.base,
           rightsInheriting: guestRights.inheriting,
-        });
+        })
       }
     } catch (err) {
-      if (!retain) await ofd.drop().catch(() => {});
-      throw err;
+      if (!retain) await ofd.drop().catch(() => {})
+      throw err
     }
   }
 
@@ -752,9 +746,9 @@ export class FsContextTable {
     staged: FsContext,
     preopens: readonly StagePreopenSpec[],
   ): Promise<number[]> {
-    const fds: number[] = [];
+    const fds: number[] = []
     for (let i = 0; i < preopens.length; i++) {
-      const spec = preopens[i]!;
+      const spec = preopens[i]!
       const file = await this.withCwdRef(staged.context, (cwd) =>
         this.engine.openPath(
           encodeBytePath(spec.path),
@@ -762,7 +756,7 @@ export class FsContextTable {
           staged.caller,
           cwd,
         ),
-      );
+      )
       const ofd = new CanonicalOfd(
         { kind: "vfs", file },
         {
@@ -771,26 +765,26 @@ export class FsContextTable {
           onLastFdClosed: this.onLastFdClosed,
           onLastRef: this.onLastRef,
         },
-      );
+      )
       try {
         if (!staged.alive) {
           throw new VfsErrnoError(
             Errno.ESRCH,
             `Staged process ${staged.context} retired during preopen install`,
-          );
+          )
         }
         const fd = staged.fds.install(ofd, {
           minFd: spec.minFd ?? 3,
           cloexec: false,
           rights: spec.rights,
-        });
-        fds.push(fd);
+        })
+        fds.push(fd)
       } catch (err) {
-        await ofd.drop().catch(() => {});
-        throw err;
+        await ofd.drop().catch(() => {})
+        throw err
       }
     }
-    return fds;
+    return fds
   }
 
   /**
@@ -805,16 +799,16 @@ export class FsContextTable {
     childTaskPid: number,
     authorityTag: number,
   ): EnterForkChildResult {
-    const parent = this.requireProcess(parentContext, parentIncarnation);
-    this.assertUnusedContext(childContext);
-    this.assertContextAvailable(childContext);
+    const parent = this.requireProcess(parentContext, parentIncarnation)
+    this.assertUnusedContext(childContext)
+    this.assertContextAvailable(childContext)
     const childFds = parent.fds.cloneForFork({
       lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
       keepReservations: true,
       keepRuntimeBand: true,
-    });
-    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
-    let child: FsContext;
+    })
+    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
+    let child: FsContext
     try {
       child = this.createStaged(
         {
@@ -827,22 +821,22 @@ export class FsContextTable {
         },
         childFds,
         parentContext,
-      );
-      child.cmdline = new Uint8Array(parent.cmdline);
-      child.pendingPort = authorityTag;
+      )
+      child.cmdline = new Uint8Array(parent.cmdline)
+      child.pendingPort = authorityTag
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
-      void childFds.retireContext().catch(() => {});
-      throw err;
+      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
+      void childFds.retireContext().catch(() => {})
+      throw err
     }
-    const { writer } = parent.fds.detachSlotTable();
+    const { writer } = parent.fds.detachSlotTable()
     if (writer) {
       try {
-        child.fds.attachSlotTableInPlace(writer);
+        child.fds.attachSlotTableInPlace(writer)
       } catch (err) {
-        parent.fds.reattachSlotTable(writer, new Set());
-        void this.retireContext(child.context).catch(() => {});
-        throw err;
+        parent.fds.reattachSlotTable(writer, new Set())
+        void this.retireContext(child.context).catch(() => {})
+        throw err
       }
     }
     this.forkChildren.set(child.contextKey, {
@@ -850,13 +844,13 @@ export class FsContextTable {
       childContextKey: child.contextKey,
       authorityTag,
       borrowedSlotTable: writer,
-    });
+    })
     return {
       parentContextKey: parent.contextKey,
       childContextKey: child.contextKey,
       childContext: child.context,
       childIncarnation: child.incarnation,
-    };
+    }
   }
 
   /**
@@ -870,59 +864,59 @@ export class FsContextTable {
     mode: ForkExitMode,
     beforeRetire?: (parentContextKey: bigint) => void,
   ): Promise<void> {
-    const record = this.forkChildren.get(childContextKey);
+    const record = this.forkChildren.get(childContextKey)
     if (!record) {
-      return this.retiringByKey.get(childContextKey) ?? Promise.resolve();
+      return this.retiringByKey.get(childContextKey) ?? Promise.resolve()
     }
-    this.forkChildren.delete(childContextKey);
-    const child = this.getByContextKey(childContextKey);
+    this.forkChildren.delete(childContextKey)
+    const child = this.getByContextKey(childContextKey)
     if (child) {
-      const { writer, dirtySlots } = child.fds.detachSlotTable();
-      const slotTable = writer ?? record.borrowedSlotTable;
-      const parent = this.getByContextKey(record.parentContextKey);
+      const { writer, dirtySlots } = child.fds.detachSlotTable()
+      const slotTable = writer ?? record.borrowedSlotTable
+      const parent = this.getByContextKey(record.parentContextKey)
       if (slotTable && parent) {
-        parent.fds.reattachSlotTable(slotTable, dirtySlots);
+        parent.fds.reattachSlotTable(slotTable, dirtySlots)
       } else {
-        slotTable?.clearAll();
+        slotTable?.clearAll()
       }
     }
-    beforeRetire?.(record.parentContextKey);
+    beforeRetire?.(record.parentContextKey)
     if (!child) {
-      this.onContextRetired?.(contextOfKey(childContextKey));
-      return this.retiringByKey.get(childContextKey) ?? Promise.resolve();
+      this.onContextRetired?.(contextOfKey(childContextKey))
+      return this.retiringByKey.get(childContextKey) ?? Promise.resolve()
     }
     if (mode === ForkExitMode.EXEC_COMMIT) {
-      this.retired.add(child.context);
-      this.retiredContexts.add(child.context);
-      return this.startRelease(child, "retire", { releaseCloexecLocks: true });
+      this.retired.add(child.context)
+      this.retiredContexts.add(child.context)
+      return this.startRelease(child, "retire", { releaseCloexecLocks: true })
     }
-    return this.exitProcess(child.context);
+    return this.exitProcess(child.context)
   }
 
   /** List active Phase 1 fork child context keys tagged with `authorityTag` (for `fenceSpawnLane`). */
   listForkChildrenByAuthority(authorityTag: number): readonly bigint[] {
-    const keys: bigint[] = [];
+    const keys: bigint[] = []
     for (const record of this.forkChildren.values()) {
-      if (record.authorityTag === authorityTag) keys.push(record.childContextKey);
+      if (record.authorityTag === authorityTag) keys.push(record.childContextKey)
     }
-    return keys;
+    return keys
   }
 
   /** List active Phase 1 fork child context keys parented by `parentContextKey`. */
   listForkChildrenByParent(parentContextKey: bigint): readonly bigint[] {
-    const keys: bigint[] = [];
+    const keys: bigint[] = []
     for (const record of this.forkChildren.values()) {
-      if (record.parentContextKey === parentContextKey) keys.push(record.childContextKey);
+      if (record.parentContextKey === parentContextKey) keys.push(record.childContextKey)
     }
-    return keys;
+    return keys
   }
 
   /** Make a live staged record visible. A record that already exited stays gone. */
   publishProcess(context: number): void {
-    const proc = this.processes.get(context);
-    if (!proc?.alive || !proc.staged) return;
-    proc.staged = false;
-    proc.fds.commitStaged();
+    const proc = this.processes.get(context)
+    if (!proc?.alive || !proc.staged) return
+    proc.staged = false
+    proc.fds.commitStaged()
   }
 
   /**
@@ -932,57 +926,57 @@ export class FsContextTable {
   async reapPending(port: number): Promise<void> {
     // Each exit registers its release; one sweep then joins every release under the port.
     for (const proc of this.processes.values()) {
-      if (proc.alive && proc.pendingPort === port) void this.exitProcess(proc.context);
+      if (proc.alive && proc.pendingPort === port) void this.exitProcess(proc.context)
     }
-    const releases: Promise<void>[] = [];
+    const releases: Promise<void>[] = []
     for (const [proc, released] of this.exiting) {
-      if (proc.pendingPort === port) releases.push(released);
+      if (proc.pendingPort === port) releases.push(released)
     }
-    await Promise.all(releases);
+    await Promise.all(releases)
   }
 
   ensureProcess(caller: CallerContext): FsContext {
-    const existing = this.processes.get(caller.contextKey);
-    if (!existing) this.assertUnusedContext(caller.contextKey);
+    const existing = this.processes.get(caller.contextKey)
+    if (!existing) this.assertUnusedContext(caller.contextKey)
     if (existing) {
       if (!existing.alive) {
-        throw new VfsErrnoError(Errno.EBADF, `Process ${caller.contextKey} has already exited`);
+        throw new VfsErrnoError(Errno.EBADF, `Process ${caller.contextKey} has already exited`)
       }
-      return existing;
+      return existing
     }
-    return this.createProcess({ context: caller.contextKey, caller });
+    return this.createProcess({ context: caller.contextKey, caller })
   }
 
   getProcess(context: number): FsContext | undefined {
-    const proc = this.processes.get(context);
-    return proc?.alive ? proc : undefined;
+    const proc = this.processes.get(context)
+    return proc?.alive ? proc : undefined
   }
 
   getByContextKey(key: bigint): FsContext | undefined {
-    return this.getProcess(contextOfKey(key));
+    return this.getProcess(contextOfKey(key))
   }
 
   isIncarnationAlive(context: number, incarnation: bigint): boolean {
-    const proc = this.processes.get(context);
-    return proc !== undefined && proc.alive && proc.incarnation === incarnation;
+    const proc = this.processes.get(context)
+    return proc !== undefined && proc.alive && proc.incarnation === incarnation
   }
 
   /** True once `context` has been exited or context-retired (excludes discarded unattached records). */
   isRetired(context: number): boolean {
-    if (this.retired.has(context) || this.retiredContexts.has(context)) return true;
-    const proc = this.processes.get(context);
-    return proc !== undefined && !proc.alive;
+    if (this.retired.has(context) || this.retiredContexts.has(context)) return true
+    const proc = this.processes.get(context)
+    return proc !== undefined && !proc.alive
   }
 
   requireProcess(context: number, expectedIncarnation?: bigint): FsContext {
-    const proc = this.processes.get(context);
+    const proc = this.processes.get(context)
     if (!proc || !proc.alive) {
-      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} is not active`);
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} is not active`)
     }
     if (expectedIncarnation !== undefined && proc.incarnation !== expectedIncarnation) {
-      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} incarnation expired`);
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} incarnation expired`)
     }
-    return proc;
+    return proc
   }
 
   /**
@@ -990,8 +984,8 @@ export class FsContextTable {
    * credential, so it keeps the process's live value.
    */
   setCaller(context: number, caller: CallerContext): void {
-    const proc = this.requireProcess(context);
-    proc.caller = { ...cloneCaller(caller, context), umask: proc.caller.umask };
+    const proc = this.requireProcess(context)
+    proc.caller = { ...cloneCaller(caller, context), umask: proc.caller.umask }
   }
 
   /**
@@ -999,10 +993,10 @@ export class FsContextTable {
    * by every create, inherited by a spawned child and kept by exec. Returns the previous mask.
    */
   exchangeUmask(context: number, mask: number): number {
-    const proc = this.requireProcess(context);
-    const previous = proc.caller.umask;
-    proc.caller = { ...proc.caller, umask: mask & 0o777 };
-    return previous;
+    const proc = this.requireProcess(context)
+    const previous = proc.caller.umask
+    proc.caller = { ...proc.caller, umask: mask & 0o777 }
+    return previous
   }
 
   /** Pin the live `cwdRef` for a process context, staged context key, or active fork child across an async callback. */
@@ -1011,45 +1005,45 @@ export class FsContextTable {
     fn: (cwd: RetainedDirRef | undefined) => Promise<T>,
   ): Promise<T> {
     if ("contextKey" in cwdContext) {
-      const proc = this.getByContextKey(cwdContext.contextKey);
+      const proc = this.getByContextKey(cwdContext.contextKey)
       if (!proc) {
         return Promise.reject(
           new VfsErrnoError(Errno.ESRCH, `Context ${cwdContext.contextKey} is not active`),
-        );
+        )
       }
-      return this.withCwdRef(proc.context, fn);
+      return this.withCwdRef(proc.context, fn)
     }
     if ("forkParentContext" in cwdContext) {
-      const parent = this.getProcess(cwdContext.forkParentContext);
+      const parent = this.getProcess(cwdContext.forkParentContext)
       if (!parent) {
         return Promise.reject(
           new VfsErrnoError(
             Errno.ESRCH,
             `Parent context ${cwdContext.forkParentContext} is not active`,
           ),
-        );
+        )
       }
-      const child = this.activeForkChildForParent(parent.contextKey);
+      const child = this.activeForkChildForParent(parent.contextKey)
       if (!child) {
         return Promise.reject(
           new VfsErrnoError(
             Errno.ESRCH,
             `Context ${cwdContext.forkParentContext} has no active fork child`,
           ),
-        );
+        )
       }
-      return this.withCwdRef(child.context, fn);
+      return this.withCwdRef(child.context, fn)
     }
-    return this.withCwdRef(cwdContext.context, fn);
+    return this.withCwdRef(cwdContext.context, fn)
   }
 
   /** The fork child borrowing `parentContextKey`'s lane; a parent has at most one. */
   private activeForkChildForParent(parentContextKey: bigint): FsContext | undefined {
     for (const record of this.forkChildren.values()) {
       if (record.parentContextKey === parentContextKey)
-        return this.getByContextKey(record.childContextKey);
+        return this.getByContextKey(record.childContextKey)
     }
-    return undefined;
+    return undefined
   }
 
   /** Run an async VFS operation with a pinned reference to `context`'s inode-bound `cwd`. */
@@ -1057,32 +1051,32 @@ export class FsContextTable {
     context: number,
     fn: (cwd: RetainedDirRef | undefined) => Promise<T>,
   ): Promise<T> {
-    const proc = this.requireProcess(context);
-    const pinned = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined;
-    let bodyErr: unknown;
-    let hasBodyErr = false;
-    let result!: T;
+    const proc = this.requireProcess(context)
+    const pinned = proc.cwdRef ? this.engine.cloneRetainedDirectory(proc.cwdRef) : undefined
+    let bodyErr: unknown
+    let hasBodyErr = false
+    let result!: T
     try {
-      result = await fn(pinned);
+      result = await fn(pinned)
     } catch (err) {
-      hasBodyErr = true;
-      bodyErr = err;
+      hasBodyErr = true
+      bodyErr = err
     }
     if (pinned) {
       try {
-        await this.engine.releaseRetainedDirectory(pinned);
+        await this.engine.releaseRetainedDirectory(pinned)
       } catch (releaseErr) {
-        if (!hasBodyErr) throw releaseErr;
+        if (!hasBodyErr) throw releaseErr
       }
     }
-    if (hasBodyErr) throw bodyErr;
-    return result;
+    if (hasBodyErr) throw bodyErr
+    return result
   }
 
   /** Change process current working directory by retaining the verified directory `(mountId, ino)`. */
   async chdir(context: number, path: BytePath): Promise<void> {
-    const { previousRef } = await this.swapCwd(context, path);
-    await this.releaseCwdSnapshot(previousRef);
+    const { previousRef } = await this.swapCwd(context, path)
+    await this.releaseCwdSnapshot(previousRef)
   }
 
   /**
@@ -1094,23 +1088,23 @@ export class FsContextTable {
     context: number,
     path: BytePath,
   ): Promise<{
-    readonly incarnation: bigint;
-    readonly previousRef: RetainedDirRef | undefined;
-    readonly appliedGeneration: number;
+    readonly incarnation: bigint
+    readonly previousRef: RetainedDirRef | undefined
+    readonly appliedGeneration: number
   }> {
-    const proc = this.requireProcess(context);
-    const raw = encodeBytePath(path);
+    const proc = this.requireProcess(context)
+    const raw = encodeBytePath(path)
     const nextRef = await this.withCwdRef(context, (cwd) =>
       this.engine.retainDirectory(raw, proc.caller, cwd),
-    );
+    )
     if (!proc.alive) {
-      await this.engine.releaseRetainedDirectory(nextRef);
-      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} exited during chdir`);
+      await this.engine.releaseRetainedDirectory(nextRef)
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} exited during chdir`)
     }
-    const previousRef = proc.cwdRef;
-    proc.cwdRef = nextRef;
-    const appliedGeneration = ++proc.cwdGeneration;
-    return { incarnation: proc.incarnation, previousRef, appliedGeneration };
+    const previousRef = proc.cwdRef
+    proc.cwdRef = nextRef
+    const appliedGeneration = ++proc.cwdGeneration
+    return { incarnation: proc.incarnation, previousRef, appliedGeneration }
   }
 
   /**
@@ -1118,86 +1112,86 @@ export class FsContextTable {
    * transferring ownership of the displaced `previousRef` and returning `(incarnation, appliedGeneration)`.
    */
   swapCwdToRoot(context: number): {
-    readonly incarnation: bigint;
-    readonly previousRef: RetainedDirRef | undefined;
-    readonly appliedGeneration: number;
+    readonly incarnation: bigint
+    readonly previousRef: RetainedDirRef | undefined
+    readonly appliedGeneration: number
   } {
-    const proc = this.requireProcess(context);
-    const previousRef = proc.cwdRef;
-    proc.cwdRef = undefined;
-    const appliedGeneration = ++proc.cwdGeneration;
-    return { incarnation: proc.incarnation, previousRef, appliedGeneration };
+    const proc = this.requireProcess(context)
+    const previousRef = proc.cwdRef
+    proc.cwdRef = undefined
+    const appliedGeneration = ++proc.cwdGeneration
+    return { incarnation: proc.incarnation, previousRef, appliedGeneration }
   }
 
   /** Change process current working directory to the directory referenced by `dirFd`. */
   async fchdir(context: number, dirFd: number): Promise<void> {
-    const proc = this.requireProcess(context);
-    const entry = proc.fds.get(dirFd);
+    const proc = this.requireProcess(context)
+    const entry = proc.fds.get(dirFd)
     if (!entry || entry.ofd.isClosed) {
-      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${dirFd}`);
+      throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${dirFd}`)
     }
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
-      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`);
+      throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${dirFd} is not a directory`)
     }
-    const file = entry.ofd.resource.file;
-    entry.ofd.pinIo();
-    let nextRef: RetainedDirRef;
+    const file = entry.ofd.resource.file
+    entry.ofd.pinIo()
+    let nextRef: RetainedDirRef
     try {
       nextRef = await this.engine.retainDirectory(DOT_BYTES, proc.caller, {
         mountId: file.mountId,
         dirIno: file.inode,
-      });
+      })
     } finally {
-      await entry.ofd.unpinIo();
+      await entry.ofd.unpinIo()
     }
     if (!proc.alive) {
-      await this.engine.releaseRetainedDirectory(nextRef);
-      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} exited during fchdir`);
+      await this.engine.releaseRetainedDirectory(nextRef)
+      throw new VfsErrnoError(Errno.ESRCH, `Context ${context} exited during fchdir`)
     }
-    const prevRef = proc.cwdRef;
-    proc.cwdRef = nextRef;
-    proc.cwdGeneration++;
-    await this.releaseCwdSnapshot(prevRef);
+    const prevRef = proc.cwdRef
+    proc.cwdRef = nextRef
+    proc.cwdGeneration++
+    await this.releaseCwdSnapshot(prevRef)
   }
 
   /** Reset process working directory back to the namespace root (`/`), releasing any retained dir. */
   async resetCwdToRoot(context: number): Promise<void> {
-    const { previousRef } = this.swapCwdToRoot(context);
-    await this.releaseCwdSnapshot(previousRef);
+    const { previousRef } = this.swapCwdToRoot(context)
+    await this.releaseCwdSnapshot(previousRef)
   }
 
   /** Reconstruct the current canonical absolute pathname of `context`'s retained working directory. */
   async getcwd(context: number): Promise<Uint8Array> {
-    const proc = this.requireProcess(context);
-    if (!proc.cwdRef) return new Uint8Array(ROOT_BYTES);
+    const proc = this.requireProcess(context)
+    if (!proc.cwdRef) return new Uint8Array(ROOT_BYTES)
     return this.withCwdRef(context, async (cwd) => {
-      if (!cwd) return new Uint8Array(ROOT_BYTES);
-      return this.engine.reconstructRetainedDirPath(cwd, proc.caller);
-    });
+      if (!cwd) return new Uint8Array(ROOT_BYTES)
+      return this.engine.reconstructRetainedDirPath(cwd, proc.caller)
+    })
   }
 
   /** Register a lane/thread cancellation callback for signal-safe wait interruption (`K6`). */
   registerThreadCancel(context: number, tid: number, cancel: () => void): () => void {
-    const proc = this.requireProcess(context);
-    let set = proc.threadCancels.get(tid);
+    const proc = this.requireProcess(context)
+    let set = proc.threadCancels.get(tid)
     if (!set) {
-      set = new Set();
-      proc.threadCancels.set(tid, set);
+      set = new Set()
+      proc.threadCancels.set(tid, set)
     }
-    set.add(cancel);
+    set.add(cancel)
     return () => {
-      set.delete(cancel);
-      if (set.size === 0) proc.threadCancels.delete(tid);
-    };
+      set.delete(cancel)
+      if (set.size === 0) proc.threadCancels.delete(tid)
+    }
   }
 
   /** Deliver a signal to `context`, waking any parked blocking syscalls/locks/socket waits with `EINTR`. */
   deliverSignal(context: number, signal: number): void {
-    const proc = this.processes.get(context);
-    if (!proc || !proc.alive) throw new VfsErrnoError(Errno.ESRCH, `No such context ${context}`);
-    for (const listener of this.signalListeners) listener(context, signal);
+    const proc = this.processes.get(context)
+    if (!proc || !proc.alive) throw new VfsErrnoError(Errno.ESRCH, `No such context ${context}`)
+    for (const listener of this.signalListeners) listener(context, signal)
     for (const set of Array.from(proc.threadCancels.values())) {
-      for (const cancel of Array.from(set)) cancel();
+      for (const cancel of Array.from(set)) cancel()
     }
   }
 
@@ -1210,15 +1204,15 @@ export class FsContextTable {
     childContext: number,
     childTaskPid: number = NO_TASK,
   ): Promise<FsContext> {
-    const parent = this.requireProcess(parentContext);
-    this.assertContextAvailable(childContext);
-    const childCaller = cloneCaller(parent.caller, childContext);
-    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
+    const parent = this.requireProcess(parentContext)
+    this.assertContextAvailable(childContext)
+    const childCaller = cloneCaller(parent.caller, childContext)
+    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
     try {
       const childFds = parent.fds.cloneForFork({
         lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
         keepReservations: true,
-      });
+      })
       const child: FsContext = {
         context: childContext,
         contextKey: BigInt(childContext),
@@ -1235,11 +1229,11 @@ export class FsContextTable {
         fds: childFds,
         threadCancels: new Map(),
         alive: true,
-      };
-      return this.commitChild(child, parentContext);
+      }
+      return this.commitChild(child, parentContext)
     } catch (err) {
-      if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
-      throw err;
+      if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
+      throw err
     }
   }
 
@@ -1250,26 +1244,26 @@ export class FsContextTable {
    * inherited locks (I5).
    */
   retireContext(context: number): Promise<void> {
-    this.retired.add(context);
-    this.retiredContexts.add(context);
-    const proc = this.processes.get(context);
+    this.retired.add(context)
+    this.retiredContexts.add(context)
+    const proc = this.processes.get(context)
     if (!proc) {
-      this.onContextRetired?.(context);
-      return Promise.resolve();
+      this.onContextRetired?.(context)
+      return Promise.resolve()
     }
-    return this.startRelease(proc, "retire");
+    return this.startRelease(proc, "retire")
   }
 
   /** Retire or join an in-flight retirement by `contextKey`. */
   retireContextByKey(contextKey: bigint): Promise<void> {
-    const proc = this.getByContextKey(contextKey);
-    if (proc) return this.retireContext(proc.context);
-    return this.retiringByKey.get(contextKey) ?? Promise.resolve();
+    const proc = this.getByContextKey(contextKey)
+    if (proc) return this.retireContext(proc.context)
+    return this.retiringByKey.get(contextKey) ?? Promise.resolve()
   }
 
   /** Release a retained cwd ref returned by `swapCwd`. */
   async releaseCwdSnapshot(ref: RetainedDirRef | undefined): Promise<void> {
-    if (ref) await this.engine.releaseRetainedDirectory(ref).catch(() => {});
+    if (ref) await this.engine.releaseRetainedDirectory(ref).catch(() => {})
   }
 
   /**
@@ -1283,21 +1277,21 @@ export class FsContextTable {
     expectedGeneration: number,
     nextRef: RetainedDirRef | undefined,
   ): Promise<boolean> {
-    const proc = this.processes.get(context);
+    const proc = this.processes.get(context)
     if (
       !proc ||
       !proc.alive ||
       proc.incarnation !== expectedIncarnation ||
       proc.cwdGeneration !== expectedGeneration
     ) {
-      await this.releaseCwdSnapshot(nextRef);
-      return false;
+      await this.releaseCwdSnapshot(nextRef)
+      return false
     }
-    const prevRef = proc.cwdRef;
-    proc.cwdRef = nextRef;
-    proc.cwdGeneration++;
-    await this.releaseCwdSnapshot(prevRef);
-    return true;
+    const prevRef = proc.cwdRef
+    proc.cwdRef = nextRef
+    proc.cwdGeneration++
+    await this.releaseCwdSnapshot(prevRef)
+    return true
   }
 
   /**
@@ -1310,26 +1304,26 @@ export class FsContextTable {
     expectedIncarnation: bigint,
     expectedGeneration: number,
   ): Promise<boolean> {
-    const proc = this.processes.get(context);
+    const proc = this.processes.get(context)
     if (
       !proc ||
       !proc.alive ||
       proc.incarnation !== expectedIncarnation ||
       proc.cwdGeneration !== expectedGeneration
     ) {
-      return false;
+      return false
     }
-    proc.alive = false;
-    this.processes.delete(context);
-    this.onContextRetired?.(context);
+    proc.alive = false
+    this.processes.delete(context)
+    this.onContextRetired?.(context)
     for (const listener of Array.from(this.contextReleaseListeners)) {
-      listener(proc.contextKey);
+      listener(proc.contextKey)
     }
-    adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, -1);
-    const cwdRef = proc.cwdRef;
-    proc.cwdRef = undefined;
-    await this.releaseCwdSnapshot(cwdRef);
-    return true;
+    adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, -1)
+    const cwdRef = proc.cwdRef
+    proc.cwdRef = undefined
+    await this.releaseCwdSnapshot(cwdRef)
+    return true
   }
 
   /**
@@ -1338,13 +1332,13 @@ export class FsContextTable {
    * published session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
   exitProcess(context: number): Promise<void> {
-    const proc = this.processes.get(context);
+    const proc = this.processes.get(context)
     if (!proc) {
-      this.retired.add(context);
-      this.onContextRetired?.(context);
-      return Promise.resolve();
+      this.retired.add(context)
+      this.onContextRetired?.(context)
+      return Promise.resolve()
     }
-    return this.startRelease(proc, "exit");
+    return this.startRelease(proc, "exit")
   }
 
   /** Register the teardown promise before running synchronous release hooks so listeners join it. */
@@ -1353,19 +1347,19 @@ export class FsContextTable {
     mode: "exit" | "retire",
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
-    const pending = this.exiting.get(proc);
-    if (pending || !proc.alive) return pending ?? Promise.resolve();
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const pending = this.exiting.get(proc)
+    if (pending || !proc.alive) return pending ?? Promise.resolve()
+    const { promise, resolve, reject } = Promise.withResolvers<void>()
     const tracked = promise.finally(() => {
-      this.exiting.delete(proc);
+      this.exiting.delete(proc)
       if (this.retiringByKey.get(proc.contextKey) === tracked) {
-        this.retiringByKey.delete(proc.contextKey);
+        this.retiringByKey.delete(proc.contextKey)
       }
-    });
-    this.exiting.set(proc, tracked);
-    this.retiringByKey.set(proc.contextKey, tracked);
-    void this.release(proc, mode, options).then(resolve, reject);
-    return tracked;
+    })
+    this.exiting.set(proc, tracked)
+    this.retiringByKey.set(proc.contextKey, tracked)
+    void this.release(proc, mode, options).then(resolve, reject)
+    return tracked
   }
 
   private async release(
@@ -1373,48 +1367,48 @@ export class FsContextTable {
     mode: "exit" | "retire",
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
-    const { context } = proc;
-    proc.alive = false;
+    const { context } = proc
+    proc.alive = false
     for (const listener of Array.from(this.contextReleaseListeners)) {
-      listener(proc.contextKey);
+      listener(proc.contextKey)
     }
-    adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, -1);
-    const isLastLiveForTask = !this.liveLockOwners.has(proc.fds.lockOwnerPid);
-    const releaseCloexecLocks = options?.releaseCloexecLocks ?? !proc.staged;
+    adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, -1)
+    const isLastLiveForTask = !this.liveLockOwners.has(proc.fds.lockOwnerPid)
+    const releaseCloexecLocks = options?.releaseCloexecLocks ?? !proc.staged
     const detachedFds =
       mode === "exit" || isLastLiveForTask
         ? proc.fds.detachAllForExit({ releaseTaskLocks: isLastLiveForTask })
-        : proc.fds.detachAllForContextRetire({ releaseCloexecLocks });
-    this.onContextRetired?.(context);
+        : proc.fds.detachAllForContextRetire({ releaseCloexecLocks })
+    this.onContextRetired?.(context)
     for (const listener of Array.from(this.exitListeners)) {
-      listener(context, proc.incarnation);
+      listener(context, proc.incarnation)
     }
     for (const set of Array.from(proc.threadCancels.values())) {
-      for (const cancel of Array.from(set)) cancel();
+      for (const cancel of Array.from(set)) cancel()
     }
-    proc.threadCancels.clear();
-    const cwdRef = proc.cwdRef;
-    proc.cwdRef = undefined;
-    if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {});
+    proc.threadCancels.clear()
+    const cwdRef = proc.cwdRef
+    proc.cwdRef = undefined
+    if (cwdRef) await this.engine.releaseRetainedDirectory(cwdRef).catch(() => {})
     for (const entry of detachedFds) {
-      await entry.ofd.drop();
+      await entry.ofd.drop()
     }
     // Descriptors closed before the release still reclaim their descriptions; the tombstone
     // resolves only after those finish, and their failures fail the release.
-    let reclaimFailure: { readonly error: unknown } | undefined;
+    let reclaimFailure: { readonly error: unknown } | undefined
     await proc.fds.reclaimed().catch((error: unknown) => {
-      reclaimFailure = { error };
-    });
-    const orphanForkChildren = this.listForkChildrenByParent(proc.contextKey);
+      reclaimFailure = { error }
+    })
+    const orphanForkChildren = this.listForkChildrenByParent(proc.contextKey)
     for (let i = 0; i < orphanForkChildren.length; i++) {
-      await this.exitForkChild(orphanForkChildren[i]!, ForkExitMode.EXIT).catch(() => {});
+      await this.exitForkChild(orphanForkChildren[i]!, ForkExitMode.EXIT).catch(() => {})
     }
-    if (reclaimFailure) throw reclaimFailure.error;
+    if (reclaimFailure) throw reclaimFailure.error
   }
 
   async exitAll(): Promise<void> {
-    const exits = Array.from(this.processes.keys(), (context) => this.exitProcess(context));
-    await Promise.all(exits.concat(Array.from(this.exiting.values())));
+    const exits = Array.from(this.processes.keys(), (context) => this.exitProcess(context))
+    await Promise.all(exits.concat(Array.from(this.exiting.values())))
   }
 
   /**
@@ -1424,19 +1418,19 @@ export class FsContextTable {
   createProcfsHooks(): ProcfsHooks {
     return {
       listPids: () => {
-        const pids = new Set<number>();
+        const pids = new Set<number>()
         for (const proc of this.processes.values()) {
-          if (isProcfsVisible(proc)) pids.add(proc.taskPid);
+          if (isProcfsVisible(proc)) pids.add(proc.taskPid)
         }
-        return Array.from(pids);
+        return Array.from(pids)
       },
       selfPid: (caller: CallerContext) => {
-        const proc = this.getProcess(caller.contextKey);
-        return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined;
+        const proc = this.getProcess(caller.contextKey)
+        return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
       },
       getProcess: (pid: number): ProcfsProcessSnapshot | undefined => {
-        const proc = this.taskImage(pid);
-        if (!proc) return undefined;
+        const proc = this.taskImage(pid)
+        if (!proc) return undefined
         return {
           pid: proc.taskPid,
           ppid: proc.parentTaskPid,
@@ -1451,9 +1445,9 @@ export class FsContextTable {
             fd: entry.fd,
             label: utf8Encoder.encode(entry.ofd.label),
           })),
-        };
+        }
       },
-    };
+    }
   }
 
   /**
@@ -1461,50 +1455,50 @@ export class FsContextTable {
    * predecessor still draining shows until its successor publishes.
    */
   private taskImage(taskPid: number): FsContext | undefined {
-    if (taskPid === NO_TASK) return undefined;
-    let newest: FsContext | undefined;
+    if (taskPid === NO_TASK) return undefined
+    let newest: FsContext | undefined
     for (const proc of this.processes.values()) {
-      if (!isProcfsVisible(proc) || proc.taskPid !== taskPid) continue;
-      if (!newest || proc.context > newest.context) newest = proc;
+      if (!isProcfsVisible(proc) || proc.taskPid !== taskPid) continue
+      if (!newest || proc.context > newest.context) newest = proc
     }
-    return newest;
+    return newest
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
   private commitChild(proc: FsContext, sourceContext?: number): FsContext {
-    this.processes.set(proc.context, proc);
-    adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, 1);
-    if (sourceContext !== undefined) this.onContextInherited?.(sourceContext, proc.context);
-    return proc;
+    this.processes.set(proc.context, proc)
+    adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, 1)
+    if (sourceContext !== undefined) this.onContextInherited?.(sourceContext, proc.context)
+    return proc
   }
 
   /** A successor context is fresh: never retired, and no record for it, not even a tombstone. */
   private assertUnusedContext(context: number): void {
     if (this.retired.has(context) || this.processes.has(context))
-      throw new VfsErrnoError(Errno.EEXIST, `Context ${context} already exists`);
+      throw new VfsErrnoError(Errno.EEXIST, `Context ${context} already exists`)
   }
 
   /** A context key is never live twice and never reused once retired. */
   private assertContextAvailable(context: number): void {
     if (this.retiredContexts.has(context)) {
-      throw new VfsErrnoError(Errno.EEXIST, `Context ${context} has been retired`);
+      throw new VfsErrnoError(Errno.EEXIST, `Context ${context} has been retired`)
     }
-    const existing = this.processes.get(context);
+    const existing = this.processes.get(context)
     if (existing?.alive) {
-      throw new VfsErrnoError(Errno.EEXIST, `Context ${context} already exists`);
+      throw new VfsErrnoError(Errno.EEXIST, `Context ${context} already exists`)
     }
   }
 }
 
 /** The task a context runs for and the owner of its POSIX locks. */
 interface Lineage {
-  readonly task: TaskBinding;
-  readonly lockOwner: number;
+  readonly task: TaskBinding
+  readonly lockOwner: number
 }
 
 /** An exec successor keeps its source's task and lock owner, so the task's locks survive (I5). */
 function inheritedLineage(source: FsContext): Lineage {
-  return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid };
+  return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid }
 }
 
 /**
@@ -1516,24 +1510,24 @@ function lineageOf(
   task: TaskBinding | undefined,
   source: FsContext | undefined,
 ): Lineage {
-  if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) };
-  if (source) return inheritedLineage(source);
-  return { task: NO_TASK_BINDING, lockOwner: lockOwnerOf(context, NO_TASK) };
+  if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) }
+  if (source) return inheritedLineage(source)
+  return { task: NO_TASK_BINDING, lockOwner: lockOwnerOf(context, NO_TASK) }
 }
 
 /** The task a context runs for, as its exec successor inherits it. */
 function taskOf(proc: FsContext): TaskBinding {
-  return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid };
+  return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid }
 }
 
 /** The context a bigint context key names; a key no context can have names none. */
 function contextOfKey(key: bigint): number {
-  return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0;
+  return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
 }
 
 /** Listed in `/proc`: live, published, and running for a task. */
 function isProcfsVisible(proc: FsContext): boolean {
-  return proc.alive && !proc.staged && proc.taskPid !== NO_TASK;
+  return proc.alive && !proc.staged && proc.taskPid !== NO_TASK
 }
 
 /** The staged child's first descriptor table: the selected parent fds, or all of them for a fork. */
@@ -1542,8 +1536,8 @@ function cloneStageFds(
   req: StageContextRequest,
   lockOwnerPid: number,
 ): ProcessFdTable {
-  const options = { lockOwnerPid };
-  if (req.sourceFds === undefined) return parentFds.cloneForFork(options);
-  if (req.heldFds) return parentFds.cloneHeld(req.sourceFds, options);
-  return parentFds.cloneSelectedExact(req.sourceFds, options);
+  const options = { lockOwnerPid }
+  if (req.sourceFds === undefined) return parentFds.cloneForFork(options)
+  if (req.heldFds) return parentFds.cloneHeld(req.sourceFds, options)
+  return parentFds.cloneSelectedExact(req.sourceFds, options)
 }

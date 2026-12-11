@@ -1,6 +1,6 @@
-import type { CursorRelay } from "./cursor-relay.js";
-import type { PageRequests } from "./page-request.js";
-import { CursorEventType, type KernelEventSink } from "./protocol.js";
+import type { CursorRelay } from "./cursor-relay.js"
+import type { PageRequests } from "./page-request.js"
+import { CursorEventType, type KernelEventSink } from "./protocol.js"
 
 /**
  * The fs kernel's synthetic-file cursors. A lane that opens a synthetic file posts its offset cell
@@ -9,8 +9,8 @@ import { CursorEventType, type KernelEventSink } from "./protocol.js";
  * page keeps a posted cell until the kernel says its description is gone.
  */
 export class KernelCursors {
-  private relay: Promise<CursorRelay> | undefined;
-  private loaded: CursorRelay | undefined;
+  private relay: Promise<CursorRelay> | undefined
+  private loaded: CursorRelay | undefined
 
   constructor(
     private readonly emit: () => KernelEventSink | undefined,
@@ -22,10 +22,10 @@ export class KernelCursors {
     this.relay ??= import("./cursor-relay.js").then(({ CursorRelay }) => {
       this.loaded = new CursorRelay({
         map: (cursorId, installer) => this.request(cursorId, installer),
-      });
-      return this.loaded;
-    });
-    return this.relay;
+      })
+      return this.loaded
+    })
+    return this.relay
   }
 
   /**
@@ -33,8 +33,8 @@ export class KernelCursors {
    * word of it: an operation checks that its description is open before it maps the cursor.
    */
   ended(descriptionId: bigint, cursorId: string): void {
-    this.loaded?.ended(descriptionId);
-    this.emit()?.({ type: CursorEventType.RELEASED, cursor: cursorId });
+    this.loaded?.ended(descriptionId)
+    this.emit()?.({ type: CursorEventType.RELEASED, cursor: cursorId })
   }
 
   private request(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
@@ -43,6 +43,6 @@ export class KernelCursors {
       cursor: cursorId,
       installer,
       request,
-    }));
+    }))
   }
 }

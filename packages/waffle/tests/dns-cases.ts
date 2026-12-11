@@ -1,34 +1,34 @@
 // The `libc-dns` cases the Bun suite and the browser runner both check: which programs run with
 // which records, the output each must print, and the exchanges the forwarder must have made.
-export const DNS = "/bin/dns";
-export const HOSTS_PATH = "/etc/hosts";
+export const DNS = "/bin/dns"
+export const HOSTS_PATH = "/etc/hosts"
 
 /** One registered program and the record its launch carries, if any. */
 interface Program {
-  readonly path: string;
+  readonly path: string
   /** Tag of the record; who.test answers `who` in its zone. */
-  readonly tag?: string;
-  readonly who?: string;
+  readonly tag?: string
+  readonly who?: string
 }
 
 /** One run of a program, concurrent with the case's other runs. */
 interface Run {
-  readonly path: string;
-  readonly args: readonly string[];
-  readonly stdout: string;
+  readonly path: string
+  readonly args: readonly string[]
+  readonly stdout: string
 }
 
 export interface DnsCase {
-  readonly name: string;
-  readonly programs: readonly Program[];
-  readonly runs: readonly Run[];
+  readonly name: string
+  readonly programs: readonly Program[]
+  readonly runs: readonly Run[]
   /** A physical /etc/hosts written before the runs. */
-  readonly hosts?: string;
+  readonly hosts?: string
   /** How many exchanges the records made for each name. */
-  readonly exchanges: Readonly<Record<string, number>>;
+  readonly exchanges: Readonly<Record<string, number>>
 }
 
-const withRecord = [{ path: DNS, tag: "A", who: "192.0.2.1" }];
+const withRecord = [{ path: DNS, tag: "A", who: "192.0.2.1" }]
 
 export const dnsCases: readonly DnsCase[] = [
   {
@@ -172,7 +172,7 @@ export const dnsCases: readonly DnsCase[] = [
     ],
     exchanges: { "who.test": 2 },
   },
-];
+]
 
 /** A case's exchange counts that differ from what the world recorded, as text. */
 export function exchangeMismatches(
@@ -181,5 +181,5 @@ export function exchangeMismatches(
 ): string[] {
   return Object.entries(expected)
     .filter(([name, want]) => count(name) !== want)
-    .map(([name, want]) => `${name}: ${count(name)} exchanges, expected ${want}`);
+    .map(([name, want]) => `${name}: ${count(name)} exchanges, expected ${want}`)
 }

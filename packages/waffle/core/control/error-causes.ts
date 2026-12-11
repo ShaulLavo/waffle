@@ -9,11 +9,11 @@
  * the whole text before it is cut, so a cut never hides part of a URL from it.
  */
 export function describeErrorCauses(error: unknown): string {
-  const listing: Listing = { lines: [], seen: new Set(), omitted: 0 };
-  appendCauses(error, 1, listing);
+  const listing: Listing = { lines: [], seen: new Set(), omitted: 0 }
+  appendCauses(error, 1, listing)
   if (listing.omitted)
-    listing.lines.push(`  ... at least ${listing.omitted} more causes or members not shown`);
-  return listing.lines.join("\n");
+    listing.lines.push(`  ... at least ${listing.omitted} more causes or members not shown`)
+  return listing.lines.join("\n")
 }
 
 /**
@@ -26,128 +26,128 @@ export function describeErrorCauses(error: unknown): string {
  * names the error.
  */
 export function reportWithCauses(heading: string, error: unknown): void {
-  let report: string | undefined;
+  let report: string | undefined
   try {
-    const causes = describeErrorCauses(error);
-    const headline = rawText(error);
-    const redacted = redactUrls(headline);
-    if (causes) report = `${heading} ${bounded(redacted)}\n${causes}`;
-    else if (redacted !== headline) report = `${heading} ${bounded(redacted)}`;
+    const causes = describeErrorCauses(error)
+    const headline = rawText(error)
+    const redacted = redactUrls(headline)
+    if (causes) report = `${heading} ${bounded(redacted)}\n${causes}`
+    else if (redacted !== headline) report = `${heading} ${bounded(redacted)}`
   } catch {
-    report = undefined;
+    report = undefined
   }
-  if (report === undefined) console.error(heading, error);
-  else console.error(report);
+  if (report === undefined) console.error(heading, error)
+  else console.error(report)
 }
 
 /** One value as a single redacted, then bounded, line of text. Never throws. */
 function describeErrorValue(value: unknown): string {
-  return bounded(redactUrls(rawText(value)));
+  return bounded(redactUrls(rawText(value)))
 }
 
-const MAX_DEPTH = 8;
-const MAX_ENTRIES = 32;
-const MAX_TEXT = 512;
+const MAX_DEPTH = 8
+const MAX_ENTRIES = 32
+const MAX_TEXT = 512
 
-type Listing = { lines: string[]; seen: Set<unknown>; omitted: number };
+type Listing = { lines: string[]; seen: Set<unknown>; omitted: number }
 
 function appendCauses(error: unknown, depth: number, listing: Listing): void {
-  if (!isError(error) || listing.seen.has(error)) return;
-  listing.seen.add(error);
-  const indent = "  ".repeat(depth);
+  if (!isError(error) || listing.seen.has(error)) return
+  listing.seen.add(error)
+  const indent = "  ".repeat(depth)
   if (read(() => error instanceof AggregateError) === true)
     appendMembers(
       read(() => (error as AggregateError).errors),
       `${indent}- `,
       depth,
       listing,
-    );
-  const cause = read(() => error.cause);
-  if (cause !== undefined) appendEntry(cause, `${indent}caused by `, depth, listing);
+    )
+  const cause = read(() => error.cause)
+  if (cause !== undefined) appendEntry(cause, `${indent}caused by `, depth, listing)
 }
 
 /** Each member is read on its own, so one that cannot be read is shown as such and the rest still are. */
 function appendMembers(members: unknown, prefix: string, depth: number, listing: Listing): void {
-  const length = read(() => (Array.isArray(members) ? members.length : 0));
-  if (typeof length !== "number") return;
+  const length = read(() => (Array.isArray(members) ? members.length : 0))
+  if (typeof length !== "number") return
   if (depth > MAX_DEPTH) {
-    listing.omitted += length;
-    return;
+    listing.omitted += length
+    return
   }
   for (let index = 0; index < length; index++) {
     if (listing.lines.length >= MAX_ENTRIES) {
-      listing.omitted += length - index;
-      return;
+      listing.omitted += length - index
+      return
     }
-    const member = readMember(members as readonly unknown[], index);
-    appendEntry(member, prefix, depth, listing);
+    const member = readMember(members as readonly unknown[], index)
+    appendEntry(member, prefix, depth, listing)
   }
 }
 
-const UNREADABLE: unique symbol = Symbol("unreadable");
+const UNREADABLE: unique symbol = Symbol("unreadable")
 
 function readMember(members: readonly unknown[], index: number): unknown {
   try {
-    return members[index];
+    return members[index]
   } catch {
-    return UNREADABLE;
+    return UNREADABLE
   }
 }
 
 /** `instanceof Error`, false for a value whose prototype cannot be read, such as a revoked proxy. */
 function isError(value: unknown): value is Error {
-  return read(() => value instanceof Error) === true;
+  return read(() => value instanceof Error) === true
 }
 
 function appendEntry(error: unknown, prefix: string, depth: number, listing: Listing): void {
   if (listing.lines.length >= MAX_ENTRIES || depth > MAX_DEPTH) {
-    listing.omitted++;
-    return;
+    listing.omitted++
+    return
   }
-  listing.lines.push(`${prefix}${describeErrorValue(error)}`);
-  appendCauses(error, depth + 1, listing);
+  listing.lines.push(`${prefix}${describeErrorValue(error)}`)
+  appendCauses(error, depth + 1, listing)
 }
 
 function rawText(value: unknown): string {
-  if (value === UNREADABLE) return "<unreadable>";
-  if (typeof value === "string") return value;
-  if (isError(value)) return errorHeadline(value);
+  if (value === UNREADABLE) return "<unreadable>"
+  if (typeof value === "string") return value
+  if (isError(value)) return errorHeadline(value)
   try {
-    return String(value);
+    return String(value)
   } catch {
-    return `[${typeof value} without a string form]`;
+    return `[${typeof value} without a string form]`
   }
 }
 
 /** Error.prototype.toString's shape, read without running a throwing getter or toString. */
 function errorHeadline(error: Error): string {
-  const name = textOf(read(() => error.name)) || "Error";
-  const message = textOf(read(() => error.message));
-  return message ? `${name}: ${message}` : name;
+  const name = textOf(read(() => error.name)) || "Error"
+  const message = textOf(read(() => error.message))
+  return message ? `${name}: ${message}` : name
 }
 
 function textOf(value: unknown): string {
-  return typeof value === "string" ? value : "";
+  return typeof value === "string" ? value : ""
 }
 
 function read(get: () => unknown): unknown {
   try {
-    return get();
+    return get()
   } catch {
-    return undefined;
+    return undefined
   }
 }
 
 function bounded(text: string): string {
-  if (text.length <= MAX_TEXT) return text;
-  return `${text.slice(0, MAX_TEXT)}... (${text.length - MAX_TEXT} more characters)`;
+  if (text.length <= MAX_TEXT) return text
+  return `${text.slice(0, MAX_TEXT)}... (${text.length - MAX_TEXT} more characters)`
 }
 
 /** `//` and userinfo up to its last `@`, in absolute and protocol-relative URLs. */
-const USERINFO = /(\/\/)[^\s/?#]*@/g;
+const USERINFO = /(\/\/)[^\s/?#]*@/g
 
 /** A plain numeric reference such as `#3` or `#3,` is kept; any other `#...` fragment is redacted. */
-const NUMERIC_TAG = /^[(["']*#\d+[.,;:!?)\]"']*$/;
+const NUMERIC_TAG = /^[(["']*#\d+[.,;:!?)\]"']*$/
 
 /**
  * Keeps a URL's scheme, host and path; credentials, query and fragment become placeholders. Works
@@ -155,16 +155,16 @@ const NUMERIC_TAG = /^[(["']*#\d+[.,;:!?)\]"']*$/;
  * relative URLs. A standalone numeric tag (like `#3` or `#3,`) stays untouched.
  */
 function redactUrls(text: string): string {
-  return text.replace(/\S+/g, redactToken);
+  return text.replace(/\S+/g, redactToken)
 }
 
 function redactToken(token: string): string {
-  const named = token.replace(USERINFO, "$1[redacted]@");
-  if (NUMERIC_TAG.test(named)) return named;
-  const hash = named.indexOf("#");
-  const path = hash < 0 ? named : named.slice(0, hash);
-  const query = path.indexOf("?");
-  const kept = query >= 0 && query < path.length - 1 ? `${path.slice(0, query)}?[redacted]` : path;
-  if (hash < 0 || hash === named.length - 1) return kept + named.slice(path.length);
-  return `${kept}#[redacted]`;
+  const named = token.replace(USERINFO, "$1[redacted]@")
+  if (NUMERIC_TAG.test(named)) return named
+  const hash = named.indexOf("#")
+  const path = hash < 0 ? named : named.slice(0, hash)
+  const query = path.indexOf("?")
+  const kept = query >= 0 && query < path.length - 1 ? `${path.slice(0, query)}?[redacted]` : path
+  if (hash < 0 || hash === named.length - 1) return kept + named.slice(path.length)
+  return `${kept}#[redacted]`
 }

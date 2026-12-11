@@ -1,6 +1,6 @@
-import { NodeKinds } from "../../core/node-kinds.ts";
-import { SyntheticKind } from "../../core/synthetic-names.ts";
-import { objectFreeze } from "../intrinsics/core.ts";
+import { NodeKinds } from "../../core/node-kinds.ts"
+import { SyntheticKind } from "../../core/synthetic-names.ts"
+import { objectFreeze } from "../intrinsics/core.ts"
 
 /**
  * The `kind` of a spawn resource: as the child's request names it, as the owner commits it, as
@@ -20,4 +20,4 @@ export const ResourceKind = objectFreeze({
   NULL_DEVICE_STAGED: "null-device-staged",
   SYNTHETIC_FILE_STAGED: "synthetic-file-staged",
   DROPPED: "dropped",
-});
+})

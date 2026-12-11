@@ -1,21 +1,21 @@
 /** A module worker URL or a factory that returns a fresh worker on every call. */
-export type WorkerSource = string | URL | (() => Worker);
+export type WorkerSource = string | URL | (() => Worker)
 
 /** Where a host without a DOM `Worker`, such as Node, gets the runtime's Worker factories. */
-const NODE_WORKERS_REMEDY = "on Node, workers: nodeWorkers() from @waffle-os/runtime/adapter/node";
+const NODE_WORKERS_REMEDY = "on Node, workers: nodeWorkers() from @waffle-os/runtime/adapter/node"
 
 function hasDomWorker(): boolean {
-  return typeof globalThis.Worker === "function";
+  return typeof globalThis.Worker === "function"
 }
 
 /** Starts `source`: a factory runs as given; a URL needs the host's DOM `Worker`. */
 export function createModuleWorker(source: WorkerSource): Worker {
-  if (typeof source === "function") return source();
+  if (typeof source === "function") return source()
   if (!hasDomWorker())
     throw new TypeError(
       `This host has no DOM Worker to start ${String(source)}: pass a Worker factory (${NODE_WORKERS_REMEDY})`,
-    );
-  return new Worker(source, { type: "module" });
+    )
+  return new Worker(source, { type: "module" })
 }
 
 /** The runtime's service Workers, by their `workers` option key. */
@@ -25,8 +25,8 @@ export const RuntimeService = {
   Preview1: "preview1",
   Notification: "notification",
   Gpu: "gpu",
-} as const;
-export type RuntimeService = (typeof RuntimeService)[keyof typeof RuntimeService];
+} as const
+export type RuntimeService = (typeof RuntimeService)[keyof typeof RuntimeService]
 
 /**
  * Each service's browser default: its own entry, written as `new Worker(new URL(...))` so a
@@ -55,7 +55,7 @@ const browserDefaults: Readonly<Record<RuntimeService, () => Worker>> = {
       type: "module",
       name: "waffle-gpu",
     }),
-};
+}
 
 /**
  * The source a page starts `service` from: the embedder's, else the browser default. A host with
@@ -66,12 +66,12 @@ export function serviceWorkerSource(
   service: RuntimeService,
   source: WorkerSource | undefined,
 ): WorkerSource {
-  if (source !== undefined) return source;
-  if (hasDomWorker()) return browserDefaults[service];
+  if (source !== undefined) return source
+  if (hasDomWorker()) return browserDefaults[service]
   // nodeWorkers() has no GPU entry: the GPU service runs only where the host provides WebGPU.
   const remedy =
     service === RuntimeService.Gpu
       ? "the GPU service is browser-only, so pass workers.gpu as a Worker factory"
-      : `pass workers.${service} (${NODE_WORKERS_REMEDY})`;
-  throw new TypeError(`This host has no DOM Worker to start the ${service} service: ${remedy}`);
+      : `pass workers.${service} (${NODE_WORKERS_REMEDY})`
+  throw new TypeError(`This host has no DOM Worker to start the ${service} service: ${remedy}`)
 }

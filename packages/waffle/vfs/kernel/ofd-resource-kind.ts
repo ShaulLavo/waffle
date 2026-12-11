@@ -1,4 +1,4 @@
-import { objectFreeze } from "../../proc/intrinsics/core.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js"
 
 // Kept apart from ofd.ts so page code can name drop kinds without loading the kernel tables.
 /** Which kind of backing an open file description holds. */
@@ -8,4 +8,4 @@ export const OfdResourceKind = objectFreeze({
   SOCKET_END: "socket-end",
   TTY: "tty",
   DEVICE: "device",
-} as const);
+} as const)
