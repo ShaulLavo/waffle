@@ -1,1 +1,1 @@
-throw new Error("watch worker startup failure");
+throw new Error("watch worker startup failure")

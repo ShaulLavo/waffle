@@ -1,30 +1,30 @@
-import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js";
-import type { CallerContext } from "../types.js";
-import type { FsContext, FsContextTable } from "./process-table.js";
-import { NO_TASK } from "./task-binding.js";
+import type { ProcfsHooks, ProcfsProcessSnapshot } from "../procfs.js"
+import type { CallerContext } from "../types.js"
+import type { FsContext, FsContextTable } from "./process-table.js"
+import { NO_TASK } from "./task-binding.js"
 
-type ProcRows = typeof import("../../proc/directory/procfs-rows.js");
-type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow;
+type ProcRows = typeof import("../../proc/directory/procfs-rows.js")
+type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow
 
-const utf8Encoder = new TextEncoder();
-const EMPTY_BYTES = new Uint8Array(0);
+const utf8Encoder = new TextEncoder()
+const EMPTY_BYTES = new Uint8Array(0)
 
 /** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
 export interface ProcIdentity {
-  readonly comm: Uint8Array;
-  readonly uid: number;
-  readonly gid: number;
+  readonly comm: Uint8Array
+  readonly uid: number
+  readonly gid: number
 }
 
 /** Where a row's files come from: a live context, a kept identity, or neither. */
 interface RowView {
   /** The context whose image the row shows, while it is live. */
-  readonly context?: FsContext;
-  readonly identity?: ProcIdentity;
+  readonly context?: FsContext
+  readonly identity?: ProcIdentity
   /** The context the view comes from, which versions the row's files. */
-  readonly version: number;
+  readonly version: number
   /** The row shows its parent's view: its own context has no record yet. */
-  readonly borrowed: boolean;
+  readonly borrowed: boolean
 }
 
 /**
@@ -33,9 +33,9 @@ interface RowView {
  * Each root's process directory is mapped here read-only while the root lives.
  */
 export class ProcfsSource implements ProcfsHooks {
-  private readonly directories = new Map<number, SharedArrayBuffer>();
+  private readonly directories = new Map<number, SharedArrayBuffer>()
   /** Loaded with the first root, so a page that runs no process never loads it. */
-  private rows: ProcRows | undefined;
+  private rows: ProcRows | undefined
   /**
    * @param left The identities of contexts that left while a row still names them. A process
    * frees its descriptors at exit but, as Linux keeps `comm` and credentials until reap, its
@@ -46,58 +46,58 @@ export class ProcfsSource implements ProcfsHooks {
     private readonly contexts: FsContextTable,
     private readonly left = new Map<number, ProcIdentity>(),
   ) {
-    contexts.onContextLeaving((proc) => this.keepLeaving(proc));
+    contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
 
   /** Map `root`'s process directory, or drop it with `null`. */
   async setDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
     if (!directory) {
-      this.directories.delete(root);
-      return;
+      this.directories.delete(root)
+      return
     }
     // Mapped before the first load yields, so a drop that arrives meanwhile is never undone.
-    this.directories.set(root, directory);
-    this.rows ??= await import("../../proc/directory/procfs-rows.js");
+    this.directories.set(root, directory)
+    this.rows ??= await import("../../proc/directory/procfs-rows.js")
   }
 
   /** Drop every mapping, as the kernel Worker stops. */
   clear(): void {
-    this.directories.clear();
-    this.left.clear();
+    this.directories.clear()
+    this.left.clear()
   }
 
   listPids(): readonly number[] {
-    const rows = this.rows;
-    if (!rows) return [];
+    const rows = this.rows
+    if (!rows) return []
     return Array.from(this.directories.values()).flatMap((directory) => {
       // One walk of the table per listing; a borrowed view finds its parent in the same capture.
-      const captured = rows.captureProcRows(directory);
-      const byPid = new Map(captured.map((row) => [row.pid, row]));
+      const captured = rows.captureProcRows(directory)
+      const byPid = new Map(captured.map((row) => [row.pid, row]))
       return captured
         .filter((row) => this.viewOf(rows, row, (pid) => byPid.get(pid)) !== undefined)
-        .map((row) => row.pid);
-    });
+        .map((row) => row.pid)
+    })
   }
 
   selfPid(caller: CallerContext): number | undefined {
-    const proc = this.contexts.getProcess(caller.contextKey);
-    return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined;
+    const proc = this.contexts.getProcess(caller.contextKey)
+    return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
   }
 
   getProcess(pid: number): ProcfsProcessSnapshot | undefined {
-    const rows = this.rows;
-    if (!rows) return undefined;
+    const rows = this.rows
+    if (!rows) return undefined
     for (const directory of this.directories.values()) {
-      const first = rows.captureProcRow(directory, pid);
-      if (!first) continue;
-      const snapshot = this.render(rows, directory, first);
-      if (rows.procRowCurrent(directory, first)) return snapshot;
+      const first = rows.captureProcRow(directory, pid)
+      if (!first) continue
+      const snapshot = this.render(rows, directory, first)
+      if (rows.procRowCurrent(directory, first)) return snapshot
       // The row moved while it was read: render once more from a fresh capture. Only a row that
       // is gone, or not yet shown, answers nothing.
-      const second = rows.captureProcRow(directory, pid);
-      return second ? this.render(rows, directory, second) : undefined;
+      const second = rows.captureProcRow(directory, pid)
+      return second ? this.render(rows, directory, second) : undefined
     }
-    return undefined;
+    return undefined
   }
 
   /**
@@ -109,11 +109,11 @@ export class ProcfsSource implements ProcfsHooks {
     directory: SharedArrayBuffer,
     row: ProcRow,
   ): ProcfsProcessSnapshot | undefined {
-    const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid));
-    if (!view) return undefined;
-    const zombie = row.state === rows.ProcState.ZOMBIE;
-    const { context, identity } = view;
-    const image = context?.image;
+    const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
+    if (!view) return undefined
+    const zombie = row.state === rows.ProcState.ZOMBIE
+    const { context, identity } = view
+    const image = context?.image
     return {
       pid: row.pid,
       ppid: row.ppid,
@@ -135,7 +135,7 @@ export class ProcfsSource implements ProcfsHooks {
               label: utf8Encoder.encode(entry.ofd.label),
             }))
           : [],
-    };
+    }
   }
 
   /**
@@ -150,25 +150,25 @@ export class ProcfsSource implements ProcfsHooks {
     row: ProcRow,
     rowOf: (pid: number) => ProcRow | undefined,
   ): RowView | undefined {
-    const own = this.contextOf(rows, row.context);
+    const own = this.contextOf(rows, row.context)
     if (own)
-      return { context: own, identity: identityOf(own), version: row.context, borrowed: false };
+      return { context: own, identity: identityOf(own), version: row.context, borrowed: false }
     // A context that already left still names its zombie; its descriptors are gone.
-    const kept = this.left.get(row.context);
-    if (kept) return { identity: kept, version: row.context, borrowed: false };
-    const parentRow = rowOf(row.ppid);
-    const parent = parentRow ? this.contextOf(rows, parentRow.context) : undefined;
-    if (!parentRow || !parent) return undefined;
+    const kept = this.left.get(row.context)
+    if (kept) return { identity: kept, version: row.context, borrowed: false }
+    const parentRow = rowOf(row.ppid)
+    const parent = parentRow ? this.contextOf(rows, parentRow.context) : undefined
+    if (!parentRow || !parent) return undefined
     return {
       context: parent,
       identity: identityOf(parent),
       version: parentRow.context,
       borrowed: true,
-    };
+    }
   }
 
   private contextOf(rows: ProcRows, context: number): FsContext | undefined {
-    return context === rows.NO_CONTEXT ? undefined : this.contexts.getProcess(context);
+    return context === rows.NO_CONTEXT ? undefined : this.contexts.getProcess(context)
   }
 
   /**
@@ -177,20 +177,20 @@ export class ProcfsSource implements ProcfsHooks {
    * the reap itself; the map holds at most the rows plus the context that just left.
    */
   private keepLeaving(proc: Readonly<FsContext>): void {
-    const rows = this.rows;
-    if (!rows) return;
-    this.left.set(proc.context, identityOf(proc));
+    const rows = this.rows
+    if (!rows) return
+    this.left.set(proc.context, identityOf(proc))
     const named = new Set(
       Array.from(this.directories.values()).flatMap((directory) =>
         rows.captureProcRows(directory).map((row) => row.context),
       ),
-    );
+    )
     for (const context of this.left.keys()) {
-      if (!named.has(context)) this.left.delete(context);
+      if (!named.has(context)) this.left.delete(context)
     }
   }
 }
 
 function identityOf(proc: Readonly<FsContext>): ProcIdentity {
-  return { comm: proc.image?.comm ?? EMPTY_BYTES, uid: proc.caller.uid, gid: proc.caller.gid };
+  return { comm: proc.image?.comm ?? EMPTY_BYTES, uid: proc.caller.uid, gid: proc.caller.gid }
 }

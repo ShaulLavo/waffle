@@ -1,27 +1,27 @@
-import { createRuntime, type Runtime, type RuntimeOptions } from "../../runtime.js";
-import { ProcessSupervisor } from "../../proc/supervisor.js";
-import { startApp } from "./app-launch.js";
-import { supervisedHost, type SupervisedHost } from "../support/process-host.js";
-import { kernelWorkerClass } from "./runtime-kernel-worker.js";
+import { createRuntime, type Runtime, type RuntimeOptions } from "../../runtime.js"
+import { ProcessSupervisor } from "../../proc/supervisor.js"
+import { startApp } from "./app-launch.js"
+import { supervisedHost, type SupervisedHost } from "../support/process-host.js"
+import { kernelWorkerClass } from "./runtime-kernel-worker.js"
 
-export const runtimeStopControlPath = import.meta.filename;
+export const runtimeStopControlPath = import.meta.filename
 
 function failureFor(kind: string): unknown {
   switch (kind) {
     case "undefined":
-      return undefined;
+      return undefined
     case "null":
-      return null;
+      return null
     case "false":
-      return false;
+      return false
     case "zero":
-      return 0;
+      return 0
     case "empty":
-      return "";
+      return ""
     case "object":
-      return Object.freeze({ failure: "original stop" });
+      return Object.freeze({ failure: "original stop" })
     default:
-      return new Error("original stop failed");
+      return new Error("original stop failed")
   }
 }
 
@@ -29,7 +29,7 @@ async function observe(pending: Promise<void>) {
   return pending.then(
     () => ({ status: "fulfilled" as const }),
     (reason: unknown) => ({ status: "rejected" as const, reason }),
-  );
+  )
 }
 
 function hostFactory(
@@ -42,18 +42,18 @@ function hostFactory(
       registry: options.registry,
       table: options.table,
       launch: options.launch,
-    });
+    })
     return {
       ready: async () => supervisor,
       suspend: () => supervisor.dispose(),
       quiesce: async () => {},
       dispose() {
-        events.push("host:stop");
-        started();
-        return hostJoin;
+        events.push("host:stop")
+        started()
+        return hostJoin
       },
-    } as Awaited<ReturnType<NonNullable<RuntimeOptions["processHost"]>>>;
-  };
+    } as Awaited<ReturnType<NonNullable<RuntimeOptions["processHost"]>>>
+  }
 }
 
 async function launchAdapter(
@@ -62,129 +62,129 @@ async function launchAdapter(
   stop: () => Promise<void>,
   late: boolean,
 ) {
-  const admitted = Promise.withResolvers<void>();
-  const launchGate = Promise.withResolvers<void>();
+  const admitted = Promise.withResolvers<void>()
+  const launchGate = Promise.withResolvers<void>()
   const { starting } = await startApp(runtime, host, async () => {
-    admitted.resolve();
-    if (late) await launchGate.promise;
-    return { terminate: stop };
-  });
-  await admitted.promise;
-  if (!late) await starting;
-  return { starting, release: () => launchGate.resolve() };
+    admitted.resolve()
+    if (late) await launchGate.promise
+    return { terminate: stop }
+  })
+  await admitted.promise
+  if (!late) await starting
+  return { starting, release: () => launchGate.resolve() }
 }
 
 async function run(mode: string, failure: unknown) {
-  const events: string[] = [];
-  const originalWorker = globalThis.Worker;
+  const events: string[] = []
+  const originalWorker = globalThis.Worker
   globalThis.Worker = kernelWorkerClass({
     seed: ["/app"],
     onStop() {
       if (Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) === undefined)
-        throw new Error("Page ownership released before filesystem stop");
-      events.push("filesystem:stop");
+        throw new Error("Page ownership released before filesystem stop")
+      events.push("filesystem:stop")
     },
-  }) as unknown as typeof Worker;
+  }) as unknown as typeof Worker
   try {
-    return await exercise(mode, failure, events);
+    return await exercise(mode, failure, events)
   } finally {
-    globalThis.Worker = originalWorker;
+    globalThis.Worker = originalWorker
   }
 }
 
 async function exercise(mode: string, failure: unknown, events: string[]) {
-  const originalStop = Promise.withResolvers<void>();
-  const siblingStop = Promise.withResolvers<void>();
-  const stopStarted = Promise.withResolvers<void>();
-  const siblingStarted = Promise.withResolvers<void>();
-  const siblingFailure = new Error("sibling stop failed");
-  const hostJoin = mode === "host" ? originalStop.promise : Promise.resolve();
+  const originalStop = Promise.withResolvers<void>()
+  const siblingStop = Promise.withResolvers<void>()
+  const stopStarted = Promise.withResolvers<void>()
+  const siblingStarted = Promise.withResolvers<void>()
+  const siblingFailure = new Error("sibling stop failed")
+  const hostJoin = mode === "host" ? originalStop.promise : Promise.resolve()
   const host = supervisedHost(
     hostFactory(events, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
-  );
+  )
   const runtime = createRuntime({
     workers: { fs: "https://example.test/fs.js" },
     filesystem: { storage: "memory" },
     processHost: host.processHost,
-  });
-  const token = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner"));
+  })
+  const token = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner"))
   const originalConsumer = {
     filesystem: runtime.filesystem.createIdentity(),
     revoke() {
-      events.push("consumer:revoke");
-      release();
-      releaseSibling();
+      events.push("consumer:revoke")
+      release()
+      releaseSibling()
     },
     stop() {
-      events.push("consumer:stop");
-      stopStarted.resolve();
-      release();
-      releaseSibling();
-      if (mode === "sync") throw failure;
-      return originalStop.promise;
+      events.push("consumer:stop")
+      stopStarted.resolve()
+      release()
+      releaseSibling()
+      if (mode === "sync") throw failure
+      return originalStop.promise
     },
-  };
-  const release = runtime.retainConsumer(originalConsumer);
+  }
+  const release = runtime.retainConsumer(originalConsumer)
   const releaseSibling = runtime.retainConsumer({
     filesystem: runtime.filesystem.createIdentity(),
     revoke() {
-      events.push("sibling:revoke");
+      events.push("sibling:revoke")
     },
     stop() {
-      events.push("sibling:stop");
-      siblingStarted.resolve();
-      return siblingStop.promise;
+      events.push("sibling:stop")
+      siblingStarted.resolve()
+      return siblingStop.promise
     },
-  });
+  })
   originalConsumer.stop = () => {
-    throw new Error("replacement stop ran");
-  };
-  if (mode === "host" || mode === "adapter" || mode === "late") release();
-  if (mode !== "inactive") await runtime.processes();
+    throw new Error("replacement stop ran")
+  }
+  if (mode === "host" || mode === "adapter" || mode === "late") release()
+  if (mode !== "inactive") await runtime.processes()
   const launch =
     mode === "adapter" || mode === "late"
       ? await launchAdapter(
           runtime,
           host,
           () => {
-            events.push("adapter:stop");
-            stopStarted.resolve();
-            return originalStop.promise;
+            events.push("adapter:stop")
+            stopStarted.resolve()
+            return originalStop.promise
           },
           mode === "late",
         )
-      : undefined;
-  const disposal = runtime.dispose();
-  const result = observe(disposal);
-  release();
-  releaseSibling();
-  launch?.release();
-  await launch?.starting;
-  await siblingStarted.promise;
-  if (mode === "host") siblingStop.resolve();
-  await stopStarted.promise;
+      : undefined
+  const disposal = runtime.dispose()
+  const result = observe(disposal)
+  release()
+  releaseSibling()
+  launch?.release()
+  await launch?.starting
+  await siblingStarted.promise
+  if (mode === "host") siblingStop.resolve()
+  await stopStarted.promise
   const retainedWhilePending =
     !events.includes("filesystem:stop") &&
-    Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) === token;
-  if (mode === "multiple") siblingStop.reject(siblingFailure);
-  else siblingStop.resolve();
-  await observe(siblingStop.promise);
-  if (mode === "success") originalStop.resolve();
-  else if (mode !== "sync") originalStop.reject(failure);
-  const settled = await result;
-  const repeated = await observe(runtime.dispose());
-  let guardHeld = false;
-  let next: Runtime | undefined;
+    Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) === token
+  if (mode === "multiple") siblingStop.reject(siblingFailure)
+  else siblingStop.resolve()
+  await observe(siblingStop.promise)
+  if (mode === "success") originalStop.resolve()
+  else if (mode !== "sync") originalStop.reject(failure)
+  const settled = await result
+  const repeated = await observe(runtime.dispose())
+  let guardHeld = false
+  let next: Runtime | undefined
   try {
     next = createRuntime({
       workers: { fs: "https://example.test/fs.js" },
       filesystem: { storage: "memory" },
-    });
+    })
   } catch (error) {
-    guardHeld = error instanceof Error && /live page runtime/.test(error.message);
+    guardHeld = error instanceof Error && /live page runtime/.test(error.message)
   }
-  const sameToken = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) === token;
-  await next?.dispose();
+  const sameToken = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) === token
+  await next?.dispose()
   return {
     rejected: settled.status === "rejected",
     sameFailure:
@@ -204,10 +204,10 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
     guardHeld,
     sameToken,
     events,
-  };
+  }
 }
 
 if (import.meta.main) {
-  const result = await run(process.argv[2] ?? "consumer", failureFor(process.argv[3] ?? "error"));
-  console.log(JSON.stringify(result));
+  const result = await run(process.argv[2] ?? "consumer", failureFor(process.argv[3] ?? "error"))
+  console.log(JSON.stringify(result))
 }

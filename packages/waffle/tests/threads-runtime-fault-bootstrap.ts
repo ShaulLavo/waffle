@@ -1,1 +1,1 @@
-throw new Error("fixture guest bootstrap load failed");
+throw new Error("fixture guest bootstrap load failed")

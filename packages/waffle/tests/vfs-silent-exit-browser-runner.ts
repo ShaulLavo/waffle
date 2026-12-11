@@ -1,20 +1,20 @@
-import { resolve } from "node:path";
-import type { Page } from "playwright";
-import { engines, runIsolatedPages } from "./isolated-page-runner.js";
-import type { SilentExitCase, SilentExitReport } from "./vfs-silent-exit-browser.js";
+import { resolve } from "node:path"
+import type { Page } from "playwright"
+import { engines, runIsolatedPages } from "./isolated-page-runner.js"
+import type { SilentExitCase, SilentExitReport } from "./vfs-silent-exit-browser.js"
 
 // A kernel filesystem Worker that calls self.close() fires no error event. The exit lock's grant
 // prompts the page to check the Worker's lifetime anchors (core/lifetime.ts), which prove the
 // exit: pending calls reject with it, the filesystem fails, and dispose() settles. A same-origin
 // steal of both anchors makes the exit unprovable, which fails the filesystem and keeps disposal
 // from returning its charges (an accepted denial of service), and disposal releases every lock.
-const EXITED = "rejected: VFS Kernel Worker exited";
-const UNPROVEN = "rejected: Kernel Worker exit is unproven";
-const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" };
-const disposedCleanly = { dispose: "resolved", final: "disposed" };
-const released = "exit locks: held 0, pending 0";
-const healthyRetry = ["resolved", "resolved", "exit locks: held 1, pending 1", "healthy"];
-const retryDisposed = { status: "", error: "", dispose: "resolved", final: "" };
+const EXITED = "rejected: VFS Kernel Worker exited"
+const UNPROVEN = "rejected: Kernel Worker exit is unproven"
+const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" }
+const disposedCleanly = { dispose: "resolved", final: "disposed" }
+const released = "exit locks: held 0, pending 0"
+const healthyRetry = ["resolved", "resolved", "exit locks: held 1, pending 1", "healthy"]
+const retryDisposed = { status: "", error: "", dispose: "resolved", final: "" }
 
 const expected: Record<SilentExitCase, SilentExitReport> = {
   exitAfterManyOperations: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
@@ -56,20 +56,20 @@ const expected: Record<SilentExitCase, SilentExitReport> = {
     dispose: "resolved",
     final: "",
   },
-};
+}
 
 function run(page: Page, name: SilentExitCase): Promise<SilentExitReport> {
   return page.evaluate(async (name) => {
-    const path = "/tests.js";
-    const fixture: typeof import("./vfs-silent-exit-browser.js") = await import(path);
-    return fixture.silentExitCase(name);
-  }, name);
+    const path = "/tests.js"
+    const fixture: typeof import("./vfs-silent-exit-browser.js") = await import(path)
+    return fixture.silentExitCase(name)
+  }, name)
 }
 
 async function checkBusyWorkerExits(page: Page): Promise<void> {
   const reports: Record<string, boolean>[] = await page.evaluate(async () => {
-    const path = "/worker-exit.js";
-    const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
+    const path = "/worker-exit.js"
+    const fixture: typeof import("./process-owner-exit-browser.js") = await import(path)
     return [
       await fixture.ownerExit(),
       await fixture.ownerExit({ retry: true }),
@@ -88,8 +88,8 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
       await fixture.guestExit({ lateRefund: true }),
       await fixture.opfsRetireExit(),
       fixture.kernelStartupWithoutExitProof(),
-    ];
-  });
+    ]
+  })
   const cases = [
     "first owner stop",
     "owner retry",
@@ -113,35 +113,35 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
     "cancel kernel admission before lifetime reply",
     "cancel kernel admission after lifetime reply",
     "refused startup without exit proof",
-  ];
-  await page.reload();
+  ]
+  await page.reload()
   reports.push(
     ...(await page.evaluate(async () => {
-      const path = "/worker-exit.js";
-      const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
+      const path = "/worker-exit.js"
+      const fixture: typeof import("./process-owner-exit-browser.js") = await import(path)
       return [
         await fixture.kernelExitWithoutProof(),
         await fixture.kernelShutdownDeadlineWaitsForExitProof(),
         await fixture.kernelStartupCancelAtLifetimeReply({ afterReply: false }),
         await fixture.kernelStartupCancelAtLifetimeReply({ afterReply: true }),
-      ];
+      ]
     })),
-  );
-  await page.reload();
+  )
+  await page.reload()
   reports.push(
     await page.evaluate(async () => {
-      const path = "/worker-exit.js";
-      const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
-      return fixture.refusedStartupWithoutExitProof();
+      const path = "/worker-exit.js"
+      const fixture: typeof import("./process-owner-exit-browser.js") = await import(path)
+      return fixture.refusedStartupWithoutExitProof()
     }),
-  );
+  )
   const failures = reports.flatMap((report, index) =>
     Object.entries(report)
       .filter(([, passed]) => !passed)
       .map(([name]) => `${cases[index]}: ${name}`),
-  );
-  if (failures.length) throw new Error(failures.join("; "));
-  console.log(JSON.stringify({ engine: "chromium", busyWorkerExits: reports }));
+  )
+  if (failures.length) throw new Error(failures.join("; "))
+  console.log(JSON.stringify({ engine: "chromium", busyWorkerExits: reports }))
 }
 
 await runIsolatedPages({
@@ -162,20 +162,20 @@ await runIsolatedPages({
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
-    const engine = page.context().browser()?.browserType().name();
+    const engine = page.context().browser()?.browserType().name()
     // An unhandled rejection or page error fails the run even when every report matches.
-    const pageErrors: string[] = [];
-    page.on("pageerror", (error) => pageErrors.push(error.message));
-    let found: string[] = [];
+    const pageErrors: string[] = []
+    page.on("pageerror", (error) => pageErrors.push(error.message))
+    let found: string[] = []
     for (const name of Object.keys(expected) as SilentExitCase[]) {
-      const report = await run(page, name);
-      console.log(JSON.stringify({ engine, case: name, ...report }));
+      const report = await run(page, name)
+      console.log(JSON.stringify({ engine, case: name, ...report }))
       if (JSON.stringify(report) !== JSON.stringify(expected[name]))
-        found = found.concat(`${name}: ${JSON.stringify(report)}`);
+        found = found.concat(`${name}: ${JSON.stringify(report)}`)
     }
-    if (found.length) throw new Error(`${engine}: ${found.join("; ")}`);
-    if (engine === "chromium") await checkBusyWorkerExits(page);
-    if (pageErrors.length) throw new Error(`${engine} page errors: ${pageErrors.join("; ")}`);
-    return { engine, cases: Object.keys(expected).length };
+    if (found.length) throw new Error(`${engine}: ${found.join("; ")}`)
+    if (engine === "chromium") await checkBusyWorkerExits(page)
+    if (pageErrors.length) throw new Error(`${engine} page errors: ${pageErrors.join("; ")}`)
+    return { engine, cases: Object.keys(expected).length }
   },
-});
+})

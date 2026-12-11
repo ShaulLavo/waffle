@@ -1,16 +1,16 @@
 export interface DateCase {
-  readonly name: string;
-  readonly args: readonly string[];
-  readonly status: number;
-  readonly input?: string;
-  readonly tz?: string;
-  readonly kind?: "metadata" | "unsupported";
+  readonly name: string
+  readonly args: readonly string[]
+  readonly status: number
+  readonly input?: string
+  readonly tz?: string
+  readonly kind?: "metadata" | "unsupported"
 }
 
 export const fixedTime = {
   nanoseconds: 1709210096123456789n,
   epoch: "@1709210096.123456789",
-} as const;
+} as const
 
 export const dateCases: readonly DateCase[] = [
   { name: "epoch zero UTC", args: ["-u", "-d", "@0"], status: 0 },
@@ -84,10 +84,10 @@ export const dateCases: readonly DateCase[] = [
   { name: "abbreviated clock setting rejected", args: ["--se=@0"], status: 1, kind: "unsupported" },
   { name: "help", args: ["--help"], status: 0, kind: "metadata" },
   { name: "version", args: ["--version"], status: 0, kind: "metadata" },
-];
+]
 
 export const currentDateCases = [
   { name: "current epoch", args: ["-u", "+%s %N"] },
   { name: "current ISO seconds", args: ["-u", "-Iseconds"] },
   { name: "current default", args: ["--utc"] },
-] as const;
+] as const

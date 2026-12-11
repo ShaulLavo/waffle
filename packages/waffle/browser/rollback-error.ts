@@ -9,6 +9,6 @@ export class RollbackError extends Error {
     readonly refusal: unknown,
     readonly cleanup: unknown,
   ) {
-    super("Filesystem staging rollback failed", { cause: cleanup });
+    super("Filesystem staging rollback failed", { cause: cleanup })
   }
 }

@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { expect } from "bun:test"
 
 /**
  * Run `script` as its own Bun page and return the JSON report it prints. A page that keeps its
@@ -10,12 +10,12 @@ export async function pageReport(script: string, ...args: string[]): Promise<unk
     stderr: "pipe",
     timeout: 30_000,
     killSignal: "SIGKILL",
-  });
+  })
   const [exitCode, stdout, stderr] = await Promise.all([
     page.exited,
     new Response(page.stdout).text(),
     new Response(page.stderr).text(),
-  ]);
-  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-  return JSON.parse(stdout);
+  ])
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" })
+  return JSON.parse(stdout)
 }

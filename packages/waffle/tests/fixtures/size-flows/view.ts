@@ -1,3 +1,3 @@
-import { handle } from "./handle-common.ts";
+import { handle } from "./handle-common.ts"
 
-export const view = (): string => `${handle("view")}:${String(globalThis.isSecureContext)}`;
+export const view = (): string => `${handle("view")}:${String(globalThis.isSecureContext)}`

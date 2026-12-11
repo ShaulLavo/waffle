@@ -1,35 +1,35 @@
-import { rewriteInterrupts } from "../../interrupt/rewriter.js";
-import { declareModuleMemory } from "../../memory/declarations.js";
-import type { ExecRequest } from "../../proc/types.js";
+import { rewriteInterrupts } from "../../interrupt/rewriter.js"
+import { declareModuleMemory } from "../../memory/declarations.js"
+import type { ExecRequest } from "../../proc/types.js"
 
-const encoder = new TextEncoder();
+const encoder = new TextEncoder()
 function leb(value: number): number[] {
-  const bytes: number[] = [];
+  const bytes: number[] = []
   do {
-    const part = value & 127;
-    value >>>= 7;
-    bytes.push(part | (value ? 128 : 0));
-  } while (value);
-  return bytes;
+    const part = value & 127
+    value >>>= 7
+    bytes.push(part | (value ? 128 : 0))
+  } while (value)
+  return bytes
 }
 function signed(value: number): number[] {
-  const bytes: number[] = [];
+  const bytes: number[] = []
   for (;;) {
-    const part = value & 127;
-    value >>= 7;
-    const done = (value === 0 && !(part & 64)) || (value === -1 && !!(part & 64));
-    bytes.push(part | (done ? 0 : 128));
-    if (done) return bytes;
+    const part = value & 127
+    value >>= 7
+    const done = (value === 0 && !(part & 64)) || (value === -1 && !!(part & 64))
+    bytes.push(part | (done ? 0 : 128))
+    if (done) return bytes
   }
 }
-const integer = (value: number) => [0x41].concat(signed(value));
-const call = (index: number) => [0x10].concat(leb(index));
+const integer = (value: number) => [0x41].concat(signed(value))
+const call = (index: number) => [0x10].concat(leb(index))
 const text = (value: string) => {
-  const bytes = Array.from(encoder.encode(value));
-  return leb(bytes.length).concat(bytes);
-};
-const section = (id: number, bytes: number[]) => [id].concat(leb(bytes.length), bytes);
-type Import = readonly [string, string, number];
+  const bytes = Array.from(encoder.encode(value))
+  return leb(bytes.length).concat(bytes)
+}
+const section = (id: number, bytes: number[]) => [id].concat(leb(bytes.length), bytes)
+type Import = readonly [string, string, number]
 function program(
   imports: readonly Import[],
   ops: number[],
@@ -40,12 +40,9 @@ function program(
 ): WebAssembly.Module {
   const types = Array.from({ length: 5 }, (_, count) =>
     [0x60, count].concat(Array<number>(count).fill(0x7f), [1, 0x7f]),
-  );
-  types.push(
-    [0x60, 0, 0],
-    [0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f],
-  );
-  const body = (locals ? [1, locals, 0x7f] : [0]).concat(ops, [0x0b]);
+  )
+  types.push([0x60, 0, 0], [0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f])
+  const body = (locals ? [1, locals, 0x7f] : [0]).concat(ops, [0x0b])
   const source = Uint8Array.from(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(
       section(1, leb(types.length).concat(types.flat())),
@@ -71,20 +68,20 @@ function program(
         ),
       ),
     ),
-  );
-  const rewritten = rewriteInterrupts(source);
-  const module = new WebAssembly.Module(rewritten);
-  declareModuleMemory(module, rewritten);
-  return module;
+  )
+  const rewritten = rewriteInterrupts(source)
+  const module = new WebAssembly.Module(rewritten)
+  declareModuleMemory(module, rewritten)
+  return module
 }
 const equals = (actual: number[], expected: number) =>
-  actual.concat(integer(expected), [0x47, 0x04, 0x40, 0, 0x0b]);
-const load = (address: number) => integer(address).concat([0x28, 2, 0]);
-const store = (address: number, value: number[]) => integer(address).concat(value, [0x36, 2, 0]);
+  actual.concat(integer(expected), [0x47, 0x04, 0x40, 0, 0x0b])
+const load = (address: number) => integer(address).concat([0x28, 2, 0])
+const store = (address: number, value: number[]) => integer(address).concat(value, [0x36, 2, 0])
 function equalText(offset: number, value: string): number[] {
   return Array.from(encoder.encode(value), (byte, index) =>
     equals(integer(offset + index).concat([0x2d, 0, 0]), byte),
-  ).flat();
+  ).flat()
 }
 
 export function execCallerGuest(
@@ -93,7 +90,7 @@ export function execCallerGuest(
   maximumPages = 64,
   openFile = false,
 ): WebAssembly.Module {
-  const json = encoder.encode(JSON.stringify(control ? { ...request, job: -1 } : request));
+  const json = encoder.encode(JSON.stringify(control ? { ...request, job: -1 } : request))
   if (openFile) {
     const ops = equals(
       integer(3).concat(
@@ -119,7 +116,7 @@ export function execCallerGuest(
       integer(json.length),
       call(0),
       [0],
-    );
+    )
     return program(
       [
         ["runtime_proc", "exec", 2],
@@ -133,7 +130,7 @@ export function execCallerGuest(
         [4200, encoder.encode("exec-file")],
       ],
       maximumPages,
-    );
+    )
   }
   if (!control)
     return program(
@@ -141,7 +138,7 @@ export function execCallerGuest(
       integer(1024).concat(integer(json.length), call(0), [0]),
       [[1024, json]],
       maximumPages,
-    );
+    )
   const ops = integer(1024).concat(
     integer(json.length),
     call(0),
@@ -155,7 +152,7 @@ export function execCallerGuest(
     call(1),
     [0x1a],
     equals([0x20, 0].concat(call(2)), 48),
-  );
+  )
   return program(
     [
       ["runtime_proc", "spawn", 2],
@@ -166,7 +163,7 @@ export function execCallerGuest(
     [[1024, json]],
     maximumPages,
     1,
-  );
+  )
 }
 
 export function execTargetGuest(
@@ -174,11 +171,11 @@ export function execTargetGuest(
   request: ExecRequest,
   preservePreopen = true,
 ): WebAssembly.Module {
-  const argv = request.argv.join("\0") + "\0";
+  const argv = request.argv.join("\0") + "\0"
   const env = Object.entries(request.env)
     .map(([key, value]) => `${key}=${value}\0`)
-    .join("");
-  const output = encoder.encode("exec-ok\n");
+    .join("")
+  const output = encoder.encode("exec-ok\n")
   const ops = equals(call(0), pid).concat(
     equals(integer(9).concat(call(2)), -8),
     equals(integer(0).concat(call(2)), -8),
@@ -249,7 +246,7 @@ export function execTargetGuest(
           ),
           8,
         ),
-  );
+  )
   return program(
     [
       ["runtime_proc", "getpid", 0],
@@ -271,9 +268,9 @@ export function execTargetGuest(
       [4200, encoder.encode("exec-file")],
     ],
     64,
-  );
+  )
 }
 
 export function execFailureGuest(startSection: boolean): WebAssembly.Module {
-  return program([], [0], [], 64, 0, startSection);
+  return program([], [0], [], 64, 0, startSection)
 }

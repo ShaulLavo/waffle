@@ -8,9 +8,9 @@ export const runtimeThreadCases = [
   "cpu",
   "wait32",
   "wait64",
-] as const;
+] as const
 
-export type RuntimeThreadCase = (typeof runtimeThreadCases)[number];
+export type RuntimeThreadCase = (typeof runtimeThreadCases)[number]
 
 export const runtimeThreadRegressions = [
   "fd-read",
@@ -20,19 +20,19 @@ export const runtimeThreadRegressions = [
   "tid-boundaries",
   "growth",
   "overlapping-waits",
-] as const;
+] as const
 
-export type RuntimeThreadRegression = (typeof runtimeThreadRegressions)[number];
-export type BrowserRuntimeThreadCase = RuntimeThreadCase | RuntimeThreadRegression;
+export type RuntimeThreadRegression = (typeof runtimeThreadRegressions)[number]
+export type BrowserRuntimeThreadCase = RuntimeThreadCase | RuntimeThreadRegression
 
 export function isRuntimeThreadCase(value: unknown): value is RuntimeThreadCase {
-  return runtimeThreadCases.some((selected) => selected === value);
+  return runtimeThreadCases.some((selected) => selected === value)
 }
 
 export function isRuntimeThreadRegression(value: unknown): value is RuntimeThreadRegression {
-  return runtimeThreadRegressions.some((selected) => selected === value);
+  return runtimeThreadRegressions.some((selected) => selected === value)
 }
 
 export function stockThreadCase(selected: BrowserRuntimeThreadCase): boolean {
-  return selected === "pair" || selected === "repeat" || selected === "nested";
+  return selected === "pair" || selected === "repeat" || selected === "nested"
 }

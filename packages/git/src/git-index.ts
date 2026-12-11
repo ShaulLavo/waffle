@@ -1,32 +1,32 @@
-import * as git from "#isomorphic-git";
-import { GitIndexManager } from "#isomorphic-git/managers";
-import { FileSystem } from "#isomorphic-git/models";
-import { GitFailure, output, type GitContext } from "./git-context";
-import { nestedHead } from "./git-nested";
-import type { GitStat } from "./git-types";
+import * as git from "#isomorphic-git"
+import { GitIndexManager } from "#isomorphic-git/managers"
+import { FileSystem } from "#isomorphic-git/models"
+import { GitFailure, output, type GitContext } from "./git-context"
+import { nestedHead } from "./git-nested"
+import type { GitStat } from "./git-types"
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
 export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
-  const result = new Map<string, string>();
+  const result = new Map<string, string>()
   await GitIndexManager.acquire(
     { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
-      for (const entry of index.entries) addConflict(result, entry);
+      for (const entry of index.entries) addConflict(result, entry)
     },
-  );
-  return result;
+  )
+  return result
 }
 
 /** The index's gitlinks: the directories that are submodules' work trees. */
 export async function indexGitlinks(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
-  const gitlinks = new Set<string>();
+  const gitlinks = new Set<string>()
   await GitIndexManager.acquire(
     { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
-      for (const entry of index.entriesFlat) if (entry.mode === 0o160000) gitlinks.add(entry.path);
+      for (const entry of index.entriesFlat) if (entry.mode === 0o160000) gitlinks.add(entry.path)
     },
-  );
-  return gitlinks;
+  )
+  return gitlinks
 }
 
 /**
@@ -34,23 +34,23 @@ export async function indexGitlinks(context: Pick<GitContext, "fs" | "gitdir" | 
  * each unmerged path is named on stdout (`<path>: needs merge`), then the command fails.
  */
 export async function requireMergedIndex(context: GitContext, message: string, status: number) {
-  const paths = Array.from((await conflictStatus(context)).keys());
-  if (!paths.length) return;
-  await output(context, paths.map((path) => `${path}: needs merge\n`).join(""));
-  throw new GitFailure(`error: ${message}\n`, status, true);
+  const paths = Array.from((await conflictStatus(context)).keys())
+  if (!paths.length) return
+  await output(context, paths.map((path) => `${path}: needs merge\n`).join(""))
+  throw new GitFailure(`error: ${message}\n`, status, true)
 }
 
 function addConflict(result: Map<string, string>, entry: unknown) {
   if (!entry || typeof entry !== "object" || !("path" in entry) || !("stages" in entry))
-    throw new Error("Invalid upstream index entry");
+    throw new Error("Invalid upstream index entry")
   if (typeof entry.path !== "string" || !Array.isArray(entry.stages))
-    throw new Error("Invalid upstream index stages");
-  const stages = entry.stages;
-  if (stages[0]) return;
-  const mask = (stages[1] ? 1 : 0) | (stages[2] ? 2 : 0) | (stages[3] ? 4 : 0);
-  const status = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][mask];
-  if (!status) throw new Error("Invalid upstream conflict stages");
-  result.set(entry.path, status);
+    throw new Error("Invalid upstream index stages")
+  const stages = entry.stages
+  if (stages[0]) return
+  const mask = (stages[1] ? 1 : 0) | (stages[2] ? 2 : 0) | (stages[3] ? 4 : 0)
+  const status = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][mask]
+  if (!status) throw new Error("Invalid upstream conflict stages")
+  result.set(entry.path, status)
 }
 
 /**
@@ -60,15 +60,15 @@ function addConflict(result: Map<string, string>, entry: unknown) {
  */
 export const heldFiles = new (class HeldFiles extends Set<string> {
   /** Runs once, before the first file is held: the CLI installs its signal handlers here. */
-  firstHold?: () => void;
+  firstHold?: () => void
 
   override add(path: string) {
-    const first = this.firstHold;
-    this.firstHold = undefined;
-    first?.();
-    return super.add(path);
+    const first = this.firstHold
+    this.firstHold = undefined
+    first?.()
+    return super.add(path)
   }
-})();
+})()
 
 /**
  * Take `index.lock` as native Git does before a command reads the index it will write
@@ -79,14 +79,14 @@ export const heldFiles = new (class HeldFiles extends Set<string> {
  */
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
   return withLockFile(context, `${context.gitdir}/index.lock`, async () => {
-    const hold = { held: true };
-    context.cache.indexLock = hold;
+    const hold = { held: true }
+    context.cache.indexLock = hold
     try {
-      return await run();
+      return await run()
     } finally {
-      hold.held = false;
+      hold.held = false
     }
-  });
+  })
 }
 
 /**
@@ -100,12 +100,12 @@ export async function withLockFile<T>(
   lock: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  await createLock(context, lock);
+  await createLock(context, lock)
   try {
-    return await run();
+    return await run()
   } finally {
-    context.cache.heldFiles?.delete(lock);
-    await releaseLock(context, lock);
+    context.cache.heldFiles?.delete(lock)
+    await releaseLock(context, lock)
   }
 }
 
@@ -116,18 +116,18 @@ export async function withLockFile<T>(
  */
 async function releaseLock(context: GitContext, lock: string) {
   try {
-    await context.fs.promises.unlink(lock);
+    await context.fs.promises.unlink(lock)
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return;
-    const reason = error instanceof Error ? error.message : String(error);
-    await warn(context, `warning: unable to unlink '${lock}': ${reason}\n`);
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return
+    const reason = error instanceof Error ? error.message : String(error)
+    await warn(context, `warning: unable to unlink '${lock}': ${reason}\n`)
   }
 }
 
 /** A warning that cannot be written is dropped; it never changes the command's result. */
 export async function warn(context: GitContext, text: string) {
   try {
-    await context.invocation.stderr(new TextEncoder().encode(text));
+    await context.invocation.stderr(new TextEncoder().encode(text))
   } catch {
     // Native `warning()` ignores a failed write to stderr too.
   }
@@ -141,20 +141,20 @@ export async function warn(context: GitContext, text: string) {
  * as it can in native.
  */
 export async function createHeld(context: GitContext, path: string) {
-  await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" });
-  context.cache.heldFiles?.add(path);
+  await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" })
+  context.cache.heldFiles?.add(path)
 }
 
 /** Create the empty lock exclusively. A failed create is never ours to remove. */
 export async function createLock(context: GitContext, lock: string) {
   try {
-    await createHeld(context, lock);
+    await createHeld(context, lock)
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
-      throw error;
+      throw error
     throw new GitFailure(
       `Unable to create '${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.`,
-    );
+    )
   }
 }
 
@@ -167,8 +167,8 @@ export async function createLock(context: GitContext, lock: string) {
  * can take the total past it. It bounds blob staging only: the status scan before it reads files
  * with upstream's own concurrency.
  */
-const STAGE_FILES = 16;
-const STAGE_BYTES = 4 << 20;
+const STAGE_FILES = 16
+const STAGE_BYTES = 4 << 20
 
 /**
  * Stage `tracked`, then `created`, from the work tree and remove `removed` from the index in one
@@ -189,29 +189,29 @@ export async function stagePaths(
   beforeCreated: () => Promise<readonly StoredBlob[]>,
 ) {
   if (!tracked.length && !created.length && !removed.length) {
-    await beforeCreated();
-    return;
+    await beforeCreated()
+    return
   }
-  const files = new FileSystem(context.fs);
-  const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
-  const createdFiles = created.filter((path) => !path.endsWith("/"));
+  const files = new FileSystem(context.fs)
+  const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" })
+  const createdFiles = created.filter((path) => !path.endsWith("/"))
   await GitIndexManager.acquire(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     async (index) => {
-      const stored = await storeBlobs(context, files, tracked, autocrlf);
-      const gitlinks = await beforeCreated();
-      const blobs = await storeBlobs(context, files, createdFiles, autocrlf);
+      const stored = await storeBlobs(context, files, tracked, autocrlf)
+      const gitlinks = await beforeCreated()
+      const blobs = await storeBlobs(context, files, createdFiles, autocrlf)
       // A file a repository replaced is removed, and its gitlink then takes the same name.
-      for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
+      for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath })
       for (const blob of stored.concat(blobs, gitlinks)) {
         // Native `add_to_index` passes `ADD_CACHE_OK_TO_REPLACE`: the entry replaces the
         // same-stage entries it conflicts with as a file or a directory. Upstream's declared
         // `insert` type predates the patched `replace` option.
-        const entry = { ...blob, replace: true };
-        index.insert(entry);
+        const entry = { ...blob, replace: true }
+        index.insert(entry)
       }
     },
-  );
+  )
 }
 
 /**
@@ -219,9 +219,9 @@ export async function stagePaths(
  * ending in `/` is an embedded repository, which `beforeCreated` stages as a gitlink.
  */
 interface StagedPaths {
-  readonly tracked: readonly string[];
-  readonly created: readonly string[];
-  readonly removed: readonly string[];
+  readonly tracked: readonly string[]
+  readonly created: readonly string[]
+  readonly removed: readonly string[]
 }
 
 /**
@@ -230,18 +230,18 @@ interface StagedPaths {
  * directory's own stats, as native `fill_stat_cache_info` records them. None without a commit.
  */
 export async function gitlink(context: GitContext, path: string): Promise<StoredBlob | undefined> {
-  const dir = `${context.dir}/${path}`;
-  const oid = await nestedHead(context.fs, dir);
-  if (oid === undefined) return undefined;
-  const stats = await new FileSystem(context.fs).lstat(dir);
-  const entry: GitStat = Object.assign(Object.create(stats) as GitStat, { mode: 0o160000 });
-  return { filepath: path, stats: entry, oid };
+  const dir = `${context.dir}/${path}`
+  const oid = await nestedHead(context.fs, dir)
+  if (oid === undefined) return undefined
+  const stats = await new FileSystem(context.fs).lstat(dir)
+  const entry: GitStat = Object.assign(Object.create(stats) as GitStat, { mode: 0o160000 })
+  return { filepath: path, stats: entry, oid }
 }
 
 export interface StoredBlob {
-  readonly filepath: string;
-  readonly stats: GitStat;
-  readonly oid: string;
+  readonly filepath: string
+  readonly stats: GitStat
+  readonly oid: string
 }
 
 /**
@@ -258,48 +258,50 @@ async function storeBlobs(
   paths: readonly string[],
   autocrlf: unknown,
 ) {
-  const stored: StoredBlob[] = [];
-  const running = new Set<Promise<void>>();
-  let bytes = 0;
-  let failure: { error: unknown; at: number } | undefined;
+  const stored: StoredBlob[] = []
+  const running = new Set<Promise<void>>()
+  let bytes = 0
+  let failure: { error: unknown; at: number } | undefined
   const fail = (error: unknown, at: number) => {
-    if (!failure || at < failure.at) failure = { error, at };
-  };
-  let written: Promise<void> = Promise.resolve();
+    if (!failure || at < failure.at) failure = { error, at }
+  }
+  let written: Promise<void> = Promise.resolve()
   for (const [at, filepath] of paths.entries()) {
-    const stats = await workTreeStats(context, files, filepath).catch((error: unknown) => fail(error, at));
-    if (!stats) break;
+    const stats = await workTreeStats(context, files, filepath).catch((error: unknown) =>
+      fail(error, at),
+    )
+    if (!stats) break
     while (running.size >= STAGE_FILES || (running.size && bytes + stats.size > STAGE_BYTES))
-      await Promise.race(running);
-    if (failure) break;
-    bytes += stats.size;
-    const read = readBlob(context, files, filepath, stats, autocrlf);
-    const previous = written;
+      await Promise.race(running)
+    if (failure) break
+    bytes += stats.size
+    const read = readBlob(context, files, filepath, stats, autocrlf)
+    const previous = written
     const write = async () => {
-      const blob = await read;
-      await previous;
+      const blob = await read
+      await previous
       // A failure earlier in staging order means native never reaches this file.
-      if (failure && failure.at < at) return;
-      stored.push({ filepath, stats, oid: await git.writeBlob({ ...context, blob }) });
-    };
+      if (failure && failure.at < at) return
+      stored.push({ filepath, stats, oid: await git.writeBlob({ ...context, blob }) })
+    }
     const job: Promise<void> = write()
       .catch((error: unknown) => fail(error, at))
       .finally(() => {
-        bytes -= stats.size;
-        running.delete(job);
-      });
-    written = job;
-    running.add(job);
+        bytes -= stats.size
+        running.delete(job)
+      })
+    written = job
+    running.add(job)
   }
-  await Promise.all(running);
-  if (failure) throw failure.error;
-  return stored;
+  await Promise.all(running)
+  if (failure) throw failure.error
+  return stored
 }
 
 async function workTreeStats(context: GitContext, files: FileSystem, filepath: string) {
-  const stats = await files.lstat(`${context.dir}/${filepath}`);
-  if (!stats) throw new git.Errors.NotFoundError(filepath);
-  return stats;
+  const stats = await files.lstat(`${context.dir}/${filepath}`)
+  if (!stats) throw new git.Errors.NotFoundError(filepath)
+  return stats
 }
 
 /**
@@ -314,12 +316,12 @@ async function readBlob(
   stats: GitStat,
   autocrlf: unknown,
 ) {
-  const path = `${context.dir}/${filepath}`;
+  const path = `${context.dir}/${filepath}`
   // Stored, so `core.safecrlf` refuses what it would; `add` already printed the warnings.
   const blob = stats.isSymbolicLink()
     ? await files.readlink(path)
-    : await files.read(path, { autocrlf, waffleWrite: "checked" });
+    : await files.read(path, { autocrlf, waffleWrite: "checked" })
   // Read without an encoding, the file comes back as bytes.
-  if (!blob || typeof blob === "string") throw new git.Errors.NotFoundError(filepath);
-  return blob;
+  if (!blob || typeof blob === "string") throw new git.Errors.NotFoundError(filepath)
+  return blob
 }

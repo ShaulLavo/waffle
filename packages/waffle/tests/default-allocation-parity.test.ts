@@ -1,15 +1,15 @@
-import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { tmpdir } from "node:os";
-import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.ts";
-import { PARK_LANE_BYTES } from "../core/control/park-lane.ts";
+import { fileURLToPath } from "node:url"
+import { expect, test } from "bun:test"
+import { execFileSync, spawnSync } from "node:child_process"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { join, resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.ts"
+import { PARK_LANE_BYTES } from "../core/control/park-lane.ts"
 import {
   ALLOCATION_REFERENCE_COMMIT as reference,
   requireAllocationReference,
-} from "../tooling/prepare-allocation-reference.js";
+} from "../tooling/prepare-allocation-reference.js"
 
 function capture(
   root: string,
@@ -20,13 +20,13 @@ function capture(
   const result = spawnSync(process.execPath, [fixture, root, fallback, agent], {
     encoding: "utf8",
     timeout: 20000,
-  });
-  expect(result.stderr).toBe("");
-  expect(result.status).toBe(0);
-  return JSON.parse(result.stdout);
+  })
+  expect(result.stderr).toBe("")
+  expect(result.status).toBe(0)
+  return JSON.parse(result.stdout)
 }
 function multiset(capture: { events: { rawURL?: string }[] }) {
-  return capture.events.map(({ rawURL: _rawURL, ...event }) => JSON.stringify(event)).sort();
+  return capture.events.map(({ rawURL: _rawURL, ...event }) => JSON.stringify(event)).sort()
 }
 function withoutIdleWorkers(expected: string[]) {
   for (const outcome of ["attempt", "success"]) {
@@ -36,15 +36,15 @@ function withoutIdleWorkers(expected: string[]) {
       constructor: "Worker",
       descriptor: { url: "guest-worker", options: { type: "module" } },
       outcome,
-    });
-    expect(expected.filter((event) => event === idle)).toHaveLength(3);
-    expected.splice(expected.indexOf(idle), 2);
+    })
+    expect(expected.filter((event) => event === idle)).toHaveLength(3)
+    expected.splice(expected.indexOf(idle), 2)
   }
-  return expected;
+  return expected
 }
 function withPublisherFilesystemWorker(expected: string[]) {
-  const previous = '"url":"filesystem-worker","options":{"type":"module"}';
-  expect(expected.filter((event) => event.includes(previous))).toHaveLength(2);
+  const previous = '"url":"filesystem-worker","options":{"type":"module"}'
+  expect(expected.filter((event) => event.includes(previous))).toHaveLength(2)
   return expected
     .map((event) =>
       event.replace(
@@ -52,19 +52,19 @@ function withPublisherFilesystemWorker(expected: string[]) {
         '"url":"filesystem-worker","options":{"type":"module","name":"waffle-fs"}',
       ),
     )
-    .sort();
+    .sort()
 }
 function withExecutionObservation(expected: string[]) {
-  const oldDirectory = '"initial":720928,"maximum":720928,"growable":false';
-  expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2);
+  const oldDirectory = '"initial":720928,"maximum":720928,"growable":false'
+  expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2)
   // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted, STAMP_WITNESS, jobStop, jobStopAck, sigchldFlags, sigchldInfo, the arbiter, the run state and the filesystem context.
-  const directoryBytes = 32 + 1024 * (104 + START_DIAGNOSTIC_WORDS) * 8;
+  const directoryBytes = 32 + 1024 * (104 + START_DIAGNOSTIC_WORDS) * 8
   const events = expected.map((event) =>
     event.replace(
       oldDirectory,
       `"initial":${directoryBytes},"maximum":${directoryBytes},"growable":false`,
     ),
-  );
+  )
   // Root lifetimes (connection, group, guest) plus page-ticketed spawned child lifetimes (group, guest).
   for (const purpose of ["connection", "group", "group", "guest", "guest"]) {
     for (const outcome of ["attempt", "success"])
@@ -76,9 +76,9 @@ function withExecutionObservation(expected: string[]) {
           descriptor: { initial: 16, maximum: 16, growable: false },
           outcome,
         }),
-      );
+      )
   }
-  return events.sort();
+  return events.sort()
 }
 /**
  * The page root spawns through the process owner: the owner's fault word, the root image's
@@ -95,7 +95,7 @@ function withProcessOwner(expected: string[]) {
         descriptor,
         outcome,
       }),
-    );
+    )
   return expected
     .concat(
       made("SharedArrayBuffer", { initial: 4, maximum: 4, growable: false }),
@@ -106,15 +106,15 @@ function withProcessOwner(expected: string[]) {
         options: { type: "module", name: "waffle-process-owner" },
       }),
     )
-    .sort();
+    .sort()
 }
 /**
  * Each image's owner request lane grows from 16 to 24 bytes: two Int32 words for the launch
  * attachment marker and the pipe-notice watermark (proc/owner/lane.ts).
  */
 function withOwnerLaneWatermarks(expected: string[]) {
-  const lane = '"initial":16,"maximum":16,"growable":false';
-  const events = expected.slice();
+  const lane = '"initial":16,"maximum":16,"growable":false'
+  const events = expected.slice()
   for (const purpose of ["connection", "group", "guest"])
     for (const outcome of ["attempt", "success"]) {
       const index = events.findIndex(
@@ -122,11 +122,11 @@ function withOwnerLaneWatermarks(expected: string[]) {
           event.includes(`"purpose":"${purpose}"`) &&
           event.includes(lane) &&
           event.includes(`"outcome":"${outcome}"`),
-      );
-      expect(index).toBeGreaterThanOrEqual(0);
-      events[index] = events[index]!.replace(lane, '"initial":24,"maximum":24,"growable":false');
+      )
+      expect(index).toBeGreaterThanOrEqual(0)
+      events[index] = events[index]!.replace(lane, '"initial":24,"maximum":24,"growable":false')
     }
-  return events.sort();
+  return events.sort()
 }
 /**
  * Each image's request area adds its body region, growable to the 128 KiB request limit, and
@@ -142,8 +142,8 @@ function withOwnerRequestAreas(expected: string[]) {
         descriptor,
         outcome,
       }),
-    );
-  const body = { initial: 8192, maximum: 131072, growable: true };
+    )
+  const body = { initial: 8192, maximum: 131072, growable: true }
   return expected
     .concat(
       made("connection", { initial: 8, maximum: 8, growable: false }),
@@ -153,11 +153,11 @@ function withOwnerRequestAreas(expected: string[]) {
       made("group", { initial: PARK_LANE_BYTES, maximum: PARK_LANE_BYTES, growable: false }),
       made("guest", { initial: PARK_LANE_BYTES, maximum: PARK_LANE_BYTES, growable: false }),
     )
-    .sort();
+    .sort()
 }
 /** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
-  const events = expected.slice();
+  const events = expected.slice()
   for (const purpose of ["group", "guest"])
     for (const outcome of ["attempt", "success"])
       events.push(
@@ -168,38 +168,38 @@ function withBootstrapClaims(expected: string[]) {
           descriptor: { initial: 4, maximum: 4, growable: false },
           outcome,
         }),
-      );
-  return events.sort();
+      )
+  return events.sort()
 }
 /**
  * Each root's terminal output adds its 4-byte order word, which every Worker of the root maps
  * to keep their writes in order (browser/terminal-output.ts).
  */
 function withTerminalOrderWords(expected: string[]) {
-  const events = expected.slice();
-  give(events, ["group", "guest"], { initial: 4, maximum: 4, growable: false });
-  return events.sort();
+  const events = expected.slice()
+  give(events, ["group", "guest"], { initial: 4, maximum: 4, growable: false })
+  return events.sort()
 }
 /** Nine reply words, four private futex-record words and one startup-revocation word replace the original five replies. */
 function withGroupMemberCells(expected: string[]) {
-  const oldReply = '"initial":20,"maximum":20,"growable":false';
-  expect(expected.filter((event) => event.includes(oldReply))).toHaveLength(2);
+  const oldReply = '"initial":20,"maximum":20,"growable":false'
+  expect(expected.filter((event) => event.includes(oldReply))).toHaveLength(2)
   return expected
     .map((event) => event.replace(oldReply, '"initial":56,"maximum":56,"growable":false'))
-    .sort();
+    .sort()
 }
 /** Reused pipe registry cells: 65,536 cells replace 1,048,576 append-only ones. */
 function withReusableRegistryCells(expected: string[]) {
-  const oldRegistry = '"initial":2105360,"maximum":16785424,"growable":true';
-  expect(expected.filter((event) => event.includes(oldRegistry))).toHaveLength(2);
+  const oldRegistry = '"initial":2105360,"maximum":16785424,"growable":true'
+  expect(expected.filter((event) => event.includes(oldRegistry))).toHaveLength(2)
   return expected
     .map((event) =>
       event.replace(oldRegistry, '"initial":1056784,"maximum":1056784,"growable":true'),
     )
-    .sort();
+    .sort()
 }
-type Descriptor = { initial: number; maximum: number; growable: boolean };
-const outcomes = ["attempt", "success"] as const;
+type Descriptor = { initial: number; maximum: number; growable: boolean }
+const outcomes = ["attempt", "success"] as const
 function allocation(purpose: string, descriptor: Descriptor, outcome: string) {
   return JSON.stringify({
     realm: "page-owned-javascript",
@@ -207,26 +207,26 @@ function allocation(purpose: string, descriptor: Descriptor, outcome: string) {
     constructor: "SharedArrayBuffer",
     descriptor,
     outcome,
-  });
+  })
 }
-const fixed = (bytes: number): Descriptor => ({ initial: bytes, maximum: bytes, growable: false });
+const fixed = (bytes: number): Descriptor => ({ initial: bytes, maximum: bytes, growable: false })
 function take(events: string[], purposes: readonly string[], descriptor: Descriptor) {
   for (const purpose of purposes)
     for (const outcome of outcomes) {
-      const at = events.indexOf(allocation(purpose, descriptor, outcome));
-      expect(at, `${purpose} ${JSON.stringify(descriptor)} ${outcome}`).toBeGreaterThanOrEqual(0);
-      events.splice(at, 1);
+      const at = events.indexOf(allocation(purpose, descriptor, outcome))
+      expect(at, `${purpose} ${JSON.stringify(descriptor)} ${outcome}`).toBeGreaterThanOrEqual(0)
+      events.splice(at, 1)
     }
 }
 function give(events: string[], purposes: readonly string[], descriptor: Descriptor) {
   for (const purpose of purposes)
-    for (const outcome of outcomes) events.push(allocation(purpose, descriptor, outcome));
+    for (const outcome of outcomes) events.push(allocation(purpose, descriptor, outcome))
 }
 /** Each adopted runtime root allocates one fixed 4 KiB shared TTY slot table. */
 function withRootTtyTables(expected: string[]) {
-  const events = expected.slice();
-  give(events, ["connection"], fixed(4096));
-  return events.sort();
+  const events = expected.slice()
+  give(events, ["connection"], fixed(4096))
+  return events.sort()
 }
 /**
  * The VFS kernel Worker owns all filesystem state. Each page identity (the startup root, two
@@ -237,33 +237,33 @@ function withRootTtyTables(expected: string[]) {
  * the 64 MiB storage root.
  */
 function withKernelLanes(expected: string[], fallback: boolean) {
-  const identities = ["startup", "connection", "connection", "fork", "group", "guest"];
-  const events = expected.slice();
-  take(events, identities, fixed(49156));
-  take(events, ["startup", "connection", "fork", "group", "guest"], fixed(64));
-  take(events, identities.slice(1), fixed(8));
-  const arena = (event: string) => /"maximum":(2147479552|67108864),"growable":true/.test(event);
-  expect(events.filter(arena)).toHaveLength(fallback ? 16 : 8);
-  const placeholder = { initial: 0, maximum: 16 * 1024 * 1024, growable: true };
-  for (let index = 0; index < 95; index++) take(events, ["startup"], placeholder);
-  take(events, ["startup"], fixed(262144));
-  take(events, ["startup"], fixed(32));
-  take(events, ["startup"], fixed(64 * 1024 * 1024));
-  const remaining = events.filter((event) => !arena(event));
-  give(remaining, identities, fixed(69632));
-  give(remaining, identities.slice(1), fixed(4));
-  give(remaining, ["startup"], fixed(16384));
-  return remaining.sort();
+  const identities = ["startup", "connection", "connection", "fork", "group", "guest"]
+  const events = expected.slice()
+  take(events, identities, fixed(49156))
+  take(events, ["startup", "connection", "fork", "group", "guest"], fixed(64))
+  take(events, identities.slice(1), fixed(8))
+  const arena = (event: string) => /"maximum":(2147479552|67108864),"growable":true/.test(event)
+  expect(events.filter(arena)).toHaveLength(fallback ? 16 : 8)
+  const placeholder = { initial: 0, maximum: 16 * 1024 * 1024, growable: true }
+  for (let index = 0; index < 95; index++) take(events, ["startup"], placeholder)
+  take(events, ["startup"], fixed(262144))
+  take(events, ["startup"], fixed(32))
+  take(events, ["startup"], fixed(64 * 1024 * 1024))
+  const remaining = events.filter((event) => !arena(event))
+  give(remaining, identities, fixed(69632))
+  give(remaining, identities.slice(1), fixed(4))
+  give(remaining, ["startup"], fixed(16384))
+  return remaining.sort()
 }
 /**
  * Each filesystem context identity adds its fixed 80 KiB shared descriptor slot table
  * (`VFS_SLOT_TABLE_BYTES`, 4,096 x 20 B slots with `SLOT_INCARNATION`) alongside its 68 KiB kernel lane.
  */
 function withKernelSlotTables(expected: string[]) {
-  const identities = ["startup", "connection", "connection", "fork", "group", "guest"];
-  const events = expected.slice();
-  give(events, identities, fixed(81920));
-  return events.sort();
+  const identities = ["startup", "connection", "connection", "fork", "group", "guest"]
+  const events = expected.slice()
+  give(events, identities, fixed(81920))
+  return events.sort()
 }
 for (const [mode, agent] of [
   ["normal", "desktop"],
@@ -271,23 +271,23 @@ for (const [mode, agent] of [
   ["normal", "ios"],
 ] as const)
   test(`P7 PRE-IMPORT PAGE-OWNED JavaScript descriptors match the reference apart from approved storage, worker and process-control changes, ${mode}, ${agent} user agent`, async () => {
-    const scratch = await mkdtemp(join(tmpdir(), "waffle-parity-reference-"));
+    const scratch = await mkdtemp(join(tmpdir(), "waffle-parity-reference-"))
     try {
       const repository =
-        process.env.WAFFLE_PARITY_REFERENCE_GIT ?? resolve(import.meta.dir, "../../..");
-      requireAllocationReference(repository);
+        process.env.WAFFLE_PARITY_REFERENCE_GIT ?? resolve(import.meta.dir, "../../..")
+      requireAllocationReference(repository)
       const archive = execFileSync("git", ["archive", reference, "packages/waffle"], {
         cwd: repository,
         maxBuffer: 32 * 1024 * 1024,
-      });
-      execFileSync("tar", ["-x", "-C", scratch], { input: archive });
+      })
+      execFileSync("tar", ["-x", "-C", scratch], { input: archive })
       // The immutable historical runtime consumes source plans. Give that comparison its
       // own fixture; the candidate and all shipped callers use compiled images only.
-      const baselineFixture = join(scratch, "allocation-baseline.ts");
+      const baselineFixture = join(scratch, "allocation-baseline.ts")
       const fixtureSource = await readFile(
         new URL("./fixtures/default-allocation-capture.ts", import.meta.url),
         "utf8",
-      );
+      )
       await writeFile(
         baselineFixture,
         fixtureSource
@@ -312,21 +312,21 @@ for (const [mode, agent] of [
             '"./memory-group-pie.js"',
             JSON.stringify(new URL("./fixtures/memory-group-pie.ts", import.meta.url).href),
           ),
-      );
-      const baseline = capture(join(scratch, "packages/waffle"), mode, "desktop", baselineFixture);
+      )
+      const baseline = capture(join(scratch, "packages/waffle"), mode, "desktop", baselineFixture)
       const current = capture(
         process.env.WAFFLE_PARITY_CANDIDATE_ROOT ?? resolve(import.meta.dir, ".."),
         mode,
         agent,
-      );
-      const output = process.env.WAFFLE_PARITY_REPORT;
+      )
+      const output = process.env.WAFFLE_PARITY_REPORT
       if (output)
         await writeFile(
           join(output, `P7-${mode}-${agent}.json`),
           JSON.stringify({ reference, baseline, current }, null, 2),
-        );
-      expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
-      expect(current.fixtures).toEqual(baseline.fixtures);
+        )
+      expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript")
+      expect(current.fixtures).toEqual(baseline.fixtures)
       expect(multiset(current)).toEqual(
         withTerminalOrderWords(
           withRootTtyTables(
@@ -352,14 +352,14 @@ for (const [mode, agent] of [
             ),
           ),
         ),
-      );
+      )
       // No page-owned startup construction is a growable buffer sized for a data segment.
       expect(
         multiset(current).filter((event) => event.includes('"maximum":16777216,"growable":true')),
-      ).toEqual([]);
+      ).toEqual([])
     } finally {
-      await rm(scratch, { recursive: true, force: true });
+      await rm(scratch, { recursive: true, force: true })
     }
     // A hang cap, not a speed limit: the reference archive and two captures take seconds
     // alone and much longer under full-suite load, past Bun's 5 s default.
-  }, 120_000);
+  }, 120_000)

@@ -1,15 +1,15 @@
-import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
-import { runInNewContext } from "node:vm";
-import { Int32Array as UnlistedView } from "./fixtures/intrinsics.ts";
-import { ExecutableRegistry } from "../proc/registry.ts";
-import { ProcessSupervisor } from "../proc/supervisor.ts";
-import { decodeOwnerRequest } from "../proc/owner/request-codec.ts";
-import type * as Intrinsics from "../proc/intrinsics.ts";
-import { afterNativePromise } from "../proc/intrinsics/host.ts";
-import { encodeBytePath } from "../vfs/bytes.ts";
-import { Errno, VfsErrnoError } from "../vfs/errno.ts";
-import { VfsGuestClient } from "../vfs/transport/guest-client.ts";
+import { describe, expect, test } from "bun:test"
+import { resolve } from "node:path"
+import { runInNewContext } from "node:vm"
+import { Int32Array as UnlistedView } from "./fixtures/intrinsics.ts"
+import { ExecutableRegistry } from "../proc/registry.ts"
+import { ProcessSupervisor } from "../proc/supervisor.ts"
+import { decodeOwnerRequest } from "../proc/owner/request-codec.ts"
+import type * as Intrinsics from "../proc/intrinsics.ts"
+import { afterNativePromise } from "../proc/intrinsics/host.ts"
+import { encodeBytePath } from "../vfs/bytes.ts"
+import { Errno, VfsErrnoError } from "../vfs/errno.ts"
+import { VfsGuestClient } from "../vfs/transport/guest-client.ts"
 import {
   LANE_TOTAL_BYTES,
   LaneState,
@@ -27,15 +27,15 @@ import {
   WORD_TARGET_GENERATION,
   wakeLaneWaiters,
   wakeWatchWaiters,
-} from "../vfs/transport/lane-layout.ts";
+} from "../vfs/transport/lane-layout.ts"
 import {
   enforcedModules,
   payloadExceptions,
   scanAuthorityProject,
-} from "../tooling/private-authority.ts";
+} from "../tooling/private-authority.ts"
 
-const root = resolve(import.meta.dir, "..");
-const fixture = "tests/fixtures/private-authority-cases.ts";
+const root = resolve(import.meta.dir, "..")
+const fixture = "tests/fixtures/private-authority-cases.ts"
 
 async function isolatedIntrinsics(
   cryptoHost: { getRandomValues: typeof crypto.getRandomValues; randomUUID?: () => string } = {
@@ -46,11 +46,11 @@ async function isolatedIntrinsics(
     entrypoints: [resolve(root, "proc/intrinsics.ts")],
     target: "browser",
     format: "cjs",
-  });
-  if (!built.success || !built.outputs[0]) throw new Error("cannot bundle isolated intrinsics");
+  })
+  if (!built.success || !built.outputs[0]) throw new Error("cannot bundle isolated intrinsics")
   const source = (await built.outputs[0].text()).concat(
     "\nglobalThis.captured = { arrayAppend: module.exports.arrayAppend, cryptoRandomUUID: module.exports.cryptoRandomUUID }; globalThis.guestObject = Object;\n",
-  );
+  )
   const context = {
     module: { exports: {} },
     crypto: cryptoHost,
@@ -65,22 +65,22 @@ async function isolatedIntrinsics(
     TextDecoder: class extends TextDecoder {},
     captured: undefined as unknown as Pick<typeof Intrinsics, "arrayAppend" | "cryptoRandomUUID">,
     guestObject: undefined as unknown as ObjectConstructor,
-  };
-  runInNewContext(source, context);
-  return context;
+  }
+  runInNewContext(source, context)
+  return context
 }
 
 /** The worker client and descriptor table bundled for evaluation in a fresh guest-like realm. */
 async function bundleProcessClient(): Promise<{
-  context: Record<string, unknown>;
-  modules: Record<string, string>;
+  context: Record<string, unknown>
+  modules: Record<string, string>
 }> {
   const built = await Bun.build({
     entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
     target: "browser",
     format: "cjs",
-  });
-  expect(built.success).toBe(true);
+  })
+  expect(built.success).toBe(true)
   const context: Record<string, unknown> = {
     crypto,
     performance,
@@ -96,18 +96,18 @@ async function bundleProcessClient(): Promise<{
     AbortSignal,
     TextEncoder,
     TextDecoder,
-  };
-  const modules: Record<string, string> = {};
+  }
+  const modules: Record<string, string> = {}
   const names: Record<string, string> = {
     "worker-client.js": "processAPI",
     "descriptors.js": "descriptorAPI",
-  };
-  for (const output of built.outputs) {
-    const name = names[output.path.split("/").at(-1)!]!;
-    modules[name] =
-      `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
   }
-  return { context, modules };
+  for (const output of built.outputs) {
+    const name = names[output.path.split("/").at(-1)!]!
+    modules[name] =
+      `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`
+  }
+  return { context, modules }
 }
 
 describe("private process authority builtin boundary", () => {
@@ -115,7 +115,7 @@ describe("private process authority builtin boundary", () => {
     const context = await isolatedIntrinsics({
       getRandomValues: crypto.getRandomValues.bind(crypto),
       randomUUID: crypto.randomUUID.bind(crypto),
-    });
+    })
     const result: unknown = runInNewContext(
       `
       const api = module.exports;
@@ -183,12 +183,12 @@ describe("private process authority builtin boundary", () => {
       nativeApply(() => true, null, []);
     `,
       context,
-    );
-    expect(result).toBe(true);
-  });
+    )
+    expect(result).toBe(true)
+  })
 
   test("diagnostic encoding keeps native methods after guest prototype replacement", async () => {
-    const context = await isolatedIntrinsics();
+    const context = await isolatedIntrinsics()
     const text = runInNewContext(
       `
       TextEncoder.prototype.encodeInto = () => { throw new Error("guest encoder"); };
@@ -198,46 +198,46 @@ describe("private process authority builtin boundary", () => {
       api.decodeUtf8(api.encodeUtf8Prefix(api.stringSlice("底🙂tail", 0, 3), 7));
     `,
       context,
-    );
-    expect(text).toBe("底🙂");
-  });
+    )
+    expect(text).toBe("底🙂")
+  })
   test("captured array appends ignore inherited descriptor fields and replaced defineProperty", async () => {
-    const { captured, guestObject } = await isolatedIntrinsics();
+    const { captured, guestObject } = await isolatedIntrinsics()
     const inherited = () => {
-      throw new Error("inherited descriptor field consulted");
-    };
-    const descriptor = { __proto__: null, configurable: true, get: inherited };
+      throw new Error("inherited descriptor field consulted")
+    }
+    const descriptor = { __proto__: null, configurable: true, get: inherited }
     for (const key of ["get", "set", "value"])
-      guestObject.defineProperty(guestObject.prototype, key, descriptor);
-    guestObject.defineProperty = inherited;
+      guestObject.defineProperty(guestObject.prototype, key, descriptor)
+    guestObject.defineProperty = inherited
     const value = {},
-      entries: object[] = [];
-    captured.arrayAppend(entries, value);
-    expect(entries).toEqual([value]);
+      entries: object[] = []
+    captured.arrayAppend(entries, value)
+    expect(entries).toEqual([value])
     expect(Object.getOwnPropertyDescriptor(entries, "0")).toEqual({
       value,
       writable: true,
       enumerable: true,
       configurable: true,
-    });
-  });
+    })
+  })
 
   test("UUID capture retains both its method and crypto receiver", async () => {
     const cryptoHost = {
       getRandomValues: crypto.getRandomValues.bind(crypto),
       randomUUID() {
-        expect(this).toBe(cryptoHost);
-        return "captured-uuid";
+        expect(this).toBe(cryptoHost)
+        return "captured-uuid"
       },
-    };
-    const context = await isolatedIntrinsics(cryptoHost);
-    cryptoHost.randomUUID = () => "guest-uuid";
+    }
+    const context = await isolatedIntrinsics(cryptoHost)
+    cryptoHost.randomUUID = () => "guest-uuid"
     context.crypto = {
       getRandomValues: cryptoHost.getRandomValues,
       randomUUID: () => "replaced-crypto-uuid",
-    };
-    expect(context.captured.cryptoRandomUUID()).toBe("captured-uuid");
-  });
+    }
+    expect(context.captured.cryptoRandomUUID()).toBe("captured-uuid")
+  })
 
   test("a spawn request never hands private state to an inherited cgroup getter", async () => {
     const built = await Bun.build({
@@ -248,8 +248,8 @@ describe("private process authority builtin boundary", () => {
       ],
       target: "browser",
       format: "cjs",
-    });
-    expect(built.success).toBe(true);
+    })
+    expect(built.success).toBe(true)
     const context: Record<string, unknown> = {
       crypto,
       performance,
@@ -265,17 +265,17 @@ describe("private process authority builtin boundary", () => {
       AbortSignal,
       TextEncoder,
       TextDecoder,
-    };
-    const modules: Record<string, string> = {};
+    }
+    const modules: Record<string, string> = {}
     const names: Record<string, string> = {
       "worker-client.js": "processAPI",
       "descriptors.js": "descriptorAPI",
       "lane.js": "laneAPI",
-    };
+    }
     for (const output of built.outputs) {
-      const name = names[output.path.split("/").at(-1)!]!;
+      const name = names[output.path.split("/").at(-1)!]!
       modules[name] =
-        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
+        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`
     }
     // One realm, in bootstrap order: runtime modules load before guest code runs.
     const result: unknown = runInNewContext(
@@ -321,21 +321,21 @@ describe("private process authority builtin boundary", () => {
       });
     `,
       context,
-    );
+    )
     const published = JSON.parse(result as string) as {
-      observed: number;
-      rung: number;
-      attachments: number;
-      body: number[];
-    };
-    expect(published).toMatchObject({ observed: 0, rung: 1, attachments: 0 });
-    const decoded = decodeOwnerRequest(new Uint8Array(published.body));
-    expect(decoded.executable).toBe("fixture");
-    expect(Object.hasOwn(decoded, "cgroup")).toBe(false);
-  });
+      observed: number
+      rung: number
+      attachments: number
+      body: number[]
+    }
+    expect(published).toMatchObject({ observed: 0, rung: 1, attachments: 0 })
+    const decoded = decodeOwnerRequest(new Uint8Array(published.body))
+    expect(decoded.executable).toBe("fixture")
+    expect(Object.hasOwn(decoded, "cgroup")).toBe(false)
+  })
 
   test("exact exec never exposes Descriptor or OpenDescription to a guest-replaced Array.prototype.sort", async () => {
-    const { context, modules } = await bundleProcessClient();
+    const { context, modules } = await bundleProcessClient()
     const result: unknown = runInNewContext(
       `
       const processAPI = ${modules.processAPI};
@@ -398,16 +398,16 @@ describe("private process authority builtin boundary", () => {
       JSON.stringify({ sortCalls, sawPrivate, bindings });
     `,
       context,
-    );
+    )
     expect(JSON.parse(result as string)).toEqual({
       sortCalls: 0,
       sawPrivate: false,
       bindings: [0, 3, 4],
-    });
-  });
+    })
+  })
 
   test("a live process lookup after bootstrap ignores a guest-replaced Number", async () => {
-    const { context, modules } = await bundleProcessClient();
+    const { context, modules } = await bundleProcessClient()
     const result: unknown = runInNewContext(
       `
       const processAPI = ${modules.processAPI};
@@ -447,18 +447,18 @@ describe("private process authority builtin boundary", () => {
       JSON.stringify({ cwd, observed });
     `,
       context,
-    );
-    expect(JSON.parse(result as string)).toEqual({ cwd: "/work", observed: 0 });
-  });
+    )
+    expect(JSON.parse(result as string)).toEqual({ cwd: "/work", observed: 0 })
+  })
 
   test("descriptor collision rollback and error aggregation ignore replaced Error, AggregateError, iterator, and Math.min", async () => {
     const built = await Bun.build({
       entrypoints: [resolve(root, "core/descriptors.ts")],
       target: "browser",
       format: "cjs",
-    });
-    expect(built.success).toBe(true);
-    const bundled = `(function(){const module={exports:{}};${await built.outputs[0]!.text()};return module.exports;})()`;
+    })
+    expect(built.success).toBe(true)
+    const bundled = `(function(){const module={exports:{}};${await built.outputs[0]!.text()};return module.exports;})()`
     const result: unknown = runInNewContext(
       `
       const NativeError = Error;
@@ -605,23 +605,23 @@ describe("private process authority builtin boundary", () => {
       JSON.stringify({ observed });
     `,
       {},
-    );
-    expect(result).toBe('{"observed":0}');
-  });
+    )
+    expect(result).toBe('{"observed":0}')
+  })
 
   test("capturing absent UUID allocation allows core imports but never uses a later replacement", async () => {
-    const { captured, crypto: cryptoHost } = await isolatedIntrinsics();
-    expect(typeof captured.arrayAppend).toBe("function");
-    cryptoHost.randomUUID = () => "guest-uuid";
-    expect(() => captured.cryptoRandomUUID()).toThrow(/undefined|function/);
-  });
+    const { captured, crypto: cryptoHost } = await isolatedIntrinsics()
+    expect(typeof captured.arrayAppend).toBe("function")
+    cryptoHost.randomUUID = () => "guest-uuid"
+    expect(() => captured.cryptoRandomUUID()).toThrow(/undefined|function/)
+  })
 
   test("guest-realm implementation does not hand private state to mutable builtins", async () => {
-    const findings = await scanAuthorityProject(root, [fixture]);
-    const production = findings.filter((finding) => finding.file !== fixture);
-    expect(production).toEqual([]);
-    const cases = findings.filter((finding) => finding.file === fixture);
-    const rejected = new Set(Array.from(cases, (finding) => finding.scope));
+    const findings = await scanAuthorityProject(root, [fixture])
+    const production = findings.filter((finding) => finding.file !== fixture)
+    expect(production).toEqual([])
+    const cases = findings.filter((finding) => finding.file === fixture)
+    const rejected = new Set(Array.from(cases, (finding) => finding.scope))
     for (const name of [
       "liveAtomics",
       "liveConstructor",
@@ -677,7 +677,7 @@ describe("private process authority builtin boundary", () => {
       "liveObservationIteration",
       "liveDescriptorEntrySort",
     ])
-      expect(rejected.has(name), name).toBe(true);
+      expect(rejected.has(name), name).toBe(true)
     for (const name of [
       "captured",
       "indexed",
@@ -696,7 +696,7 @@ describe("private process authority builtin boundary", () => {
       "reassignedPortAlias",
       "localFunctionParameterBind",
     ])
-      expect(rejected.has(name), name).toBe(false);
+      expect(rejected.has(name), name).toBe(false)
     for (const name of [
       "liveMessageAfterCatch",
       "liveMessageAfterFor",
@@ -714,26 +714,26 @@ describe("private process authority builtin boundary", () => {
             finding.rule === "authority-global" &&
             (finding.scope === name || finding.scope.startsWith(name + ".")),
         )
-        .map((finding) => finding.expression);
-      expect(expressions, name).toEqual(["postMessage(0)"]);
+        .map((finding) => finding.expression)
+      expect(expressions, name).toEqual(["postMessage(0)"])
     }
     expect(
       cases
         .filter((finding) => finding.scope.startsWith("liveAfterNamedClass"))
         .map((finding) => finding.expression),
-    ).toEqual(['new Worker("./worker.js")']);
-    expect(cases.some((finding) => finding.rule === "mutable-getter")).toBe(true);
-    expect(cases.some((finding) => finding.rule === "private-iteration")).toBe(true);
-    expect(cases.some((finding) => finding.rule === "species")).toBe(true);
-    expect(cases.some((finding) => finding.rule === "native-conversion")).toBe(true);
-    expect(cases.some((finding) => finding.rule === "authority-global")).toBe(true);
-    expect(enforcedModules).toContain("proc/intrinsics.ts");
-    expect(enforcedModules).toContain("proc/observation.ts");
-  }, 20_000);
+    ).toEqual(['new Worker("./worker.js")'])
+    expect(cases.some((finding) => finding.rule === "mutable-getter")).toBe(true)
+    expect(cases.some((finding) => finding.rule === "private-iteration")).toBe(true)
+    expect(cases.some((finding) => finding.rule === "species")).toBe(true)
+    expect(cases.some((finding) => finding.rule === "native-conversion")).toBe(true)
+    expect(cases.some((finding) => finding.rule === "authority-global")).toBe(true)
+    expect(enforcedModules).toContain("proc/intrinsics.ts")
+    expect(enforcedModules).toContain("proc/observation.ts")
+  }, 20_000)
 
   test("var loop bindings and qualified globals use their local value bindings", async () => {
-    const entry = resolve(root, "browser/preview1-worker.ts");
-    const source = await Bun.file(entry).text();
+    const entry = resolve(root, "browser/preview1-worker.ts")
+    const source = await Bun.file(entry).text()
     const probe = `
 function ownedAfterLoop(callbacks: readonly ((value: number) => void)[]) {
   for (var postMessage of callbacks) postMessage(1);
@@ -742,22 +742,22 @@ function ownedAfterLoop(callbacks: readonly ((value: number) => void)[]) {
 function ownedQualifiedSender(globalThis: { self: { postMessage(value: number): void } }) {
   globalThis.self.postMessage(0);
 }
-`;
+`
     expect(
       await scanAuthorityProject(root, [], false, (path) =>
         path === entry ? source + probe : undefined,
       ),
-    ).toEqual([]);
-  }, 20_000);
+    ).toEqual([])
+  }, 20_000)
 
   test("the default guest transport scan catches a reverted VFS doorbell", async () => {
-    const client = resolve(root, "vfs/transport/guest-client.ts");
-    const source = await Bun.file(client).text();
-    const reverted = source.replace("postPortMessage(this.port, 0)", "this.port.postMessage(0)");
-    expect(reverted).not.toBe(source);
+    const client = resolve(root, "vfs/transport/guest-client.ts")
+    const source = await Bun.file(client).text()
+    const reverted = source.replace("postPortMessage(this.port, 0)", "this.port.postMessage(0)")
+    expect(reverted).not.toBe(source)
     const findings = await scanAuthorityProject(root, [], false, (path) =>
       path === client ? reverted : undefined,
-    );
+    )
     expect(findings).toEqual([
       expect.objectContaining({
         file: "vfs/transport/guest-client.ts",
@@ -765,136 +765,133 @@ function ownedQualifiedSender(globalThis: { self: { postMessage(value: number): 
         rule: "authority-global",
         expression: "this.port.postMessage(0)",
       }),
-    ]);
-  }, 20_000);
+    ])
+  }, 20_000)
 
   test("the Preview 1 entry and guest memory helper receive the transport scan", async () => {
-    const files = ["browser/preview1-worker.ts", "core/memory-views.ts"];
+    const files = ["browser/preview1-worker.ts", "core/memory-views.ts"]
     const sources = await Promise.all(
       files.map(async (path) => {
-        const file = resolve(root, path);
-        return [file, (await Bun.file(file).text()) + "\nglobalThis.postMessage(908);\n"] as const;
+        const file = resolve(root, path)
+        return [file, (await Bun.file(file).text()) + "\nglobalThis.postMessage(908);\n"] as const
       }),
-    );
-    const overlays = new Map(sources);
-    const findings = await scanAuthorityProject(root, [], false, (path) => overlays.get(path));
-    expect(findings).toHaveLength(files.length);
+    )
+    const overlays = new Map(sources)
+    const findings = await scanAuthorityProject(root, [], false, (path) => overlays.get(path))
+    expect(findings).toHaveLength(files.length)
     for (const file of files)
       expect(findings).toContainEqual(
         expect.objectContaining({ file, expression: "globalThis.postMessage(908)" }),
-      );
+      )
 
-    const audit = await scanAuthorityProject(root, [], true, (path) => overlays.get(path));
+    const audit = await scanAuthorityProject(root, [], true, (path) => overlays.get(path))
     expect(audit.filter((finding) => finding.file === "core/memory-views.ts")).toEqual([
       expect.objectContaining({ expression: "globalThis.postMessage(908)" }),
-    ]);
-  }, 20_000);
+    ])
+  }, 20_000)
 
   test("only runtime module edges reach the page launcher", async () => {
-    const entry = resolve(root, "browser/worker.ts");
-    const source = await Bun.file(entry).text();
+    const entry = resolve(root, "browser/worker.ts")
+    const source = await Bun.file(entry).text()
     const withEdge = (edge: string) => (path: string) =>
-      path === entry ? source + "\n" + edge + "\n" : undefined;
+      path === entry ? source + "\n" + edge + "\n" : undefined
     const types = [
       'import type { WorkerSource as DefaultSource } from "./worker/source.js";',
       'import { type WorkerSource as InlineSource } from "./worker/source.js";',
       'export type { WorkerSource } from "./worker/source.js";',
       'export { type WorkerSource as InlineExport } from "./worker/source.js";',
-    ].join("\n");
-    expect(await scanAuthorityProject(root, [], false, withEdge(types))).toEqual([]);
+    ].join("\n")
+    expect(await scanAuthorityProject(root, [], false, withEdge(types))).toEqual([])
 
     const dynamic = await scanAuthorityProject(
       root,
       [],
       false,
       withEdge("void import(`./worker/source.js`);"),
-    );
+    )
     expect(dynamic).toContainEqual(
       expect.objectContaining({ file: "browser/worker/source.ts", rule: "authority-global" }),
-    );
-  }, 20_000);
+    )
+  }, 20_000)
 
   test("exceptions explain a precise payload boundary, not a whole implementation", () => {
-    expect(enforcedModules).toContain("core/descriptors.ts");
-    expect(enforcedModules).toContain("browser/runtime-terminals.ts");
-    expect(enforcedModules).toContain("proc/worker-pipes.ts");
+    expect(enforcedModules).toContain("core/descriptors.ts")
+    expect(enforcedModules).toContain("browser/runtime-terminals.ts")
+    expect(enforcedModules).toContain("proc/worker-pipes.ts")
     for (const entry of payloadExceptions) {
-      expect(enforcedModules).toContain(entry.file);
-      expect(entry.scope).not.toBe("<module>");
-      expect(entry.expression.length).toBeGreaterThan(0);
-      expect(entry.reason.length).toBeGreaterThan(30);
+      expect(enforcedModules).toContain(entry.file)
+      expect(entry.scope).not.toBe("<module>")
+      expect(entry.expression.length).toBeGreaterThan(0)
+      expect(entry.reason.length).toBeGreaterThan(30)
     }
-  });
-});
+  })
+})
 
 function unlistedConstructor(buffer: SharedArrayBuffer): Int32Array {
-  return new UnlistedView(buffer);
+  return new UnlistedView(buffer)
 }
 
 test("similarly named unlisted modules are neither captured imports nor trusted implementations", async () => {
-  expect(unlistedConstructor(new SharedArrayBuffer(4))).toBeInstanceOf(Int32Array);
-  const unlisted = "tests/fixtures/intrinsics.ts";
-  const findings = await scanAuthorityProject(root, [
-    unlisted,
-    "tests/intrinsics-boundary.test.ts",
-  ]);
+  expect(unlistedConstructor(new SharedArrayBuffer(4))).toBeInstanceOf(Int32Array)
+  const unlisted = "tests/fixtures/intrinsics.ts"
+  const findings = await scanAuthorityProject(root, [unlisted, "tests/intrinsics-boundary.test.ts"])
   expect(
     findings.some((finding) => finding.file === unlisted && finding.scope === "unlistedGetter"),
-  ).toBe(true);
+  ).toBe(true)
   expect(
     findings.some(
       (finding) => finding.scope === "unlistedConstructor" && finding.rule === "mutable-builtin",
     ),
-  ).toBe(true);
-}, 20_000);
+  ).toBe(true)
+}, 20_000)
 
 test("page-side process validation accepts cross-realm shared signal words and wakes while rejecting non-shared buffers", () => {
-  const foreignSab = runInNewContext("new SharedArrayBuffer(4)") as SharedArrayBuffer;
-  const foreignInt32 = runInNewContext("new Int32Array(new SharedArrayBuffer(4))") as Int32Array;
-  const foreignWake = runInNewContext("new Int32Array(new SharedArrayBuffer(4))") as Int32Array;
+  const foreignSab = runInNewContext("new SharedArrayBuffer(4)") as SharedArrayBuffer
+  const foreignInt32 = runInNewContext("new Int32Array(new SharedArrayBuffer(4))") as Int32Array
+  const foreignWake = runInNewContext("new Int32Array(new SharedArrayBuffer(4))") as Int32Array
   const foreignCleanupWake = runInNewContext(
     "new Int32Array(new SharedArrayBuffer(4))",
-  ) as Int32Array;
-  const foreignUnshared = runInNewContext("new Int32Array(new ArrayBuffer(4))") as Int32Array;
+  ) as Int32Array
+  const foreignUnshared = runInNewContext("new Int32Array(new ArrayBuffer(4))") as Int32Array
   const foreignUint8 = runInNewContext(
     "new Uint8Array(new SharedArrayBuffer(4))",
-  ) as unknown as Int32Array;
+  ) as unknown as Int32Array
 
-  const registry = new ExecutableRegistry();
+  const registry = new ExecutableRegistry()
   const supervisor = new ProcessSupervisor({
     registry,
     launch() {
-      throw new Error("unused");
+      throw new Error("unused")
     },
-  });
+  })
   try {
     const pid = supervisor.createRoot({
       interrupt: foreignSab,
       requestedSignal: foreignInt32,
-    });
-    const record = supervisor.get(pid)!;
-    expect(record).toBeDefined();
-    const stopJobWake = supervisor.registerJobWake(pid, record.job, foreignWake);
-    const stopCleanupWake = supervisor.registerJobCleanupWake(pid, record.job, foreignCleanupWake);
-    stopJobWake();
-    stopCleanupWake();
+    })
+    const record = supervisor.get(pid)!
+    expect(record).toBeDefined()
+    const stopJobWake = supervisor.registerJobWake(pid, record.job, foreignWake)
+    const stopCleanupWake = supervisor.registerJobCleanupWake(pid, record.job, foreignCleanupWake)
+    stopJobWake()
+    stopCleanupWake()
 
-    expect(() => supervisor.createRoot({ interrupt: foreignUnshared })).toThrow(TypeError);
-    expect(() => supervisor.registerJobWake(pid, record.job, foreignUnshared)).toThrow(TypeError);
-    expect(() => supervisor.registerJobWake(pid, record.job, foreignUint8)).toThrow(TypeError);
+    expect(() => supervisor.createRoot({ interrupt: foreignUnshared })).toThrow(TypeError)
+    expect(() => supervisor.registerJobWake(pid, record.job, foreignUnshared)).toThrow(TypeError)
+    expect(() => supervisor.registerJobWake(pid, record.job, foreignUint8)).toThrow(TypeError)
   } finally {
-    supervisor.dispose();
+    supervisor.dispose()
   }
-});
+})
 
 test("VFS park, doorbell kick, and public async attach/reply paths bypass live Atomics, MessagePort, and Promise intrinsics", () => {
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  const ctrl = new Int32Array(sab);
-  const park = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.store(ctrl, WORD_OWNER_EPOCH, 1);
-  Atomics.store(ctrl, WORD_TARGET_GENERATION, 1);
-  Atomics.store(ctrl, WORD_KICK_ARMED, 1);
-  const ch = new MessageChannel();
+  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES)
+  const ctrl = new Int32Array(sab)
+  const park = new Int32Array(new SharedArrayBuffer(4))
+  Atomics.store(ctrl, WORD_OWNER_EPOCH, 1)
+  Atomics.store(ctrl, WORD_TARGET_GENERATION, 1)
+  Atomics.store(ctrl, WORD_KICK_ARMED, 1)
+  const ch = new MessageChannel()
   const client = new VfsGuestClient({
     laneId: 77,
     sab,
@@ -904,157 +901,157 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
     park,
     attachGeneration: 1,
     replyRecheckMs: null,
-  });
+  })
 
-  const savedLoad = Atomics.load;
-  const savedStore = Atomics.store;
-  const savedAdd = Atomics.add;
-  const savedNotify = Atomics.notify;
-  const savedWait = Atomics.wait;
-  const savedCas = Atomics.compareExchange;
-  const savedPost = MessagePort.prototype.postMessage;
-  const savedOnMessageDesc = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage");
-  const savedThen = Promise.prototype.then;
-  const savedRace = Promise.race;
-  const savedWithResolvers = Promise.withResolvers;
-  const savedSetTimeout = globalThis.setTimeout.bind(globalThis);
-  const savedClearTimeout = globalThis.clearTimeout.bind(globalThis);
-  let observed = 0;
-  let settled = false;
-  let attachTimer: ReturnType<typeof setTimeout> | undefined;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const savedLoad = Atomics.load
+  const savedStore = Atomics.store
+  const savedAdd = Atomics.add
+  const savedNotify = Atomics.notify
+  const savedWait = Atomics.wait
+  const savedCas = Atomics.compareExchange
+  const savedPost = MessagePort.prototype.postMessage
+  const savedOnMessageDesc = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage")
+  const savedThen = Promise.prototype.then
+  const savedRace = Promise.race
+  const savedWithResolvers = Promise.withResolvers
+  const savedSetTimeout = globalThis.setTimeout.bind(globalThis)
+  const savedClearTimeout = globalThis.clearTimeout.bind(globalThis)
+  let observed = 0
+  let settled = false
+  let attachTimer: ReturnType<typeof setTimeout> | undefined
+  let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
   const poison = () => {
-    observed++;
-    throw new Error("live intrinsic observed");
-  };
+    observed++
+    throw new Error("live intrinsic observed")
+  }
   const restore = () => {
-    if (attachTimer !== undefined) savedClearTimeout(attachTimer);
-    if (pollTimer !== undefined) savedClearTimeout(pollTimer);
-    if (deadlineTimer !== undefined) savedClearTimeout(deadlineTimer);
-    attachTimer = undefined;
-    pollTimer = undefined;
-    deadlineTimer = undefined;
-    (Atomics as unknown as Record<string, unknown>).load = savedLoad;
-    (Atomics as unknown as Record<string, unknown>).store = savedStore;
-    (Atomics as unknown as Record<string, unknown>).add = savedAdd;
-    (Atomics as unknown as Record<string, unknown>).notify = savedNotify;
-    (Atomics as unknown as Record<string, unknown>).wait = savedWait;
-    (Atomics as unknown as Record<string, unknown>).compareExchange = savedCas;
-    MessagePort.prototype.postMessage = savedPost;
+    if (attachTimer !== undefined) savedClearTimeout(attachTimer)
+    if (pollTimer !== undefined) savedClearTimeout(pollTimer)
+    if (deadlineTimer !== undefined) savedClearTimeout(deadlineTimer)
+    attachTimer = undefined
+    pollTimer = undefined
+    deadlineTimer = undefined
+    ;(Atomics as unknown as Record<string, unknown>).load = savedLoad
+    ;(Atomics as unknown as Record<string, unknown>).store = savedStore
+    ;(Atomics as unknown as Record<string, unknown>).add = savedAdd
+    ;(Atomics as unknown as Record<string, unknown>).notify = savedNotify
+    ;(Atomics as unknown as Record<string, unknown>).wait = savedWait
+    ;(Atomics as unknown as Record<string, unknown>).compareExchange = savedCas
+    MessagePort.prototype.postMessage = savedPost
     if (savedOnMessageDesc) {
-      Object.defineProperty(MessagePort.prototype, "onmessage", savedOnMessageDesc);
+      Object.defineProperty(MessagePort.prototype, "onmessage", savedOnMessageDesc)
     }
-    Reflect.set(Promise.prototype, "then", savedThen);
-    Reflect.set(Promise, "race", savedRace);
-    Reflect.set(Promise, "withResolvers", savedWithResolvers);
-    client.close();
-    ch.port1.close();
-    ch.port2.close();
-  };
+    Reflect.set(Promise.prototype, "then", savedThen)
+    Reflect.set(Promise, "race", savedRace)
+    Reflect.set(Promise, "withResolvers", savedWithResolvers)
+    client.close()
+    ch.port1.close()
+    ch.port2.close()
+  }
 
   return new Promise<void>((resolve, reject) => {
     const finish = (err?: unknown) => {
-      if (settled) return;
-      settled = true;
-      restore();
+      if (settled) return
+      settled = true
+      restore()
       if (err) {
-        reject(err);
-        return;
+        reject(err)
+        return
       }
       try {
-        expect(observed).toBe(0);
-        resolve();
+        expect(observed).toBe(0)
+        resolve()
       } catch (assertionError) {
-        reject(assertionError);
+        reject(assertionError)
       }
-    };
+    }
     deadlineTimer = savedSetTimeout(() => {
-      finish(new Error("poisoned VfsGuestClient test timed out"));
-    }, 2_500);
+      finish(new Error("poisoned VfsGuestClient test timed out"))
+    }, 2_500)
     try {
-      (Atomics as unknown as Record<string, unknown>).load = poison;
-      (Atomics as unknown as Record<string, unknown>).store = poison;
-      (Atomics as unknown as Record<string, unknown>).add = poison;
-      (Atomics as unknown as Record<string, unknown>).notify = poison;
-      (Atomics as unknown as Record<string, unknown>).wait = poison;
-      (Atomics as unknown as Record<string, unknown>).compareExchange = poison;
+      ;(Atomics as unknown as Record<string, unknown>).load = poison
+      ;(Atomics as unknown as Record<string, unknown>).store = poison
+      ;(Atomics as unknown as Record<string, unknown>).add = poison
+      ;(Atomics as unknown as Record<string, unknown>).notify = poison
+      ;(Atomics as unknown as Record<string, unknown>).wait = poison
+      ;(Atomics as unknown as Record<string, unknown>).compareExchange = poison
       MessagePort.prototype.postMessage =
-        poison as unknown as typeof MessagePort.prototype.postMessage;
+        poison as unknown as typeof MessagePort.prototype.postMessage
       Object.defineProperty(MessagePort.prototype, "onmessage", {
         configurable: true,
         get: poison,
         set: poison,
-      });
-      Reflect.set(Promise.prototype, "then", poison);
-      Reflect.set(Promise, "race", poison);
-      Reflect.set(Promise, "withResolvers", poison);
+      })
+      Reflect.set(Promise.prototype, "then", poison)
+      Reflect.set(Promise, "race", poison)
+      Reflect.set(Promise, "withResolvers", poison)
 
       // 1. wakeLaneWaiters + wakeWatchWaiters with armed reply kick.
-      savedStore(ctrl, WORD_REPLY_KICK_ARMED, 1);
-      wakeLaneWaiters(ctrl, park, ch.port1);
-      wakeWatchWaiters(ctrl, park);
+      savedStore(ctrl, WORD_REPLY_KICK_ARMED, 1)
+      wakeLaneWaiters(ctrl, park, ch.port1)
+      wakeWatchWaiters(ctrl, park)
 
       // 2. Public async VFS call starting unattached (exercises waitForAttachAsync,
       //    pollAttachReadyAsync, raceNativePromises, createDeferredVoid, setPortMessageHandler,
       //    and waitForSeqChangeAsync end-to-end while all live intrinsics are poisoned).
-      const pending = client.stat(encodeBytePath("/a"));
+      const pending = client.stat(encodeBytePath("/a"))
       afterNativePromise(
         pending,
         () => finish(new Error("expected ENOENT from poisoned statAsync")),
         (err) => {
           try {
             if (!(err instanceof VfsErrnoError) || err.errno !== Errno.ENOENT) {
-              finish(err);
-              return;
+              finish(err)
+              return
             }
             // 3. VfsGuestClient sync wait + cancel + ringDoorbell over park word.
-            savedStore(ctrl, WORD_KICK_ARMED, 1);
+            savedStore(ctrl, WORD_KICK_ARMED, 1)
             client.flockSync(3, "exclusive", true, {
               isJobStopped: () => {
-                const inc = savedLoad(ctrl, WORD_REQUEST_INCARNATION);
-                savedStore(ctrl, WORD_REPLY_INCARNATION, inc);
-                savedStore(ctrl, WORD_ERRNO, 0);
-                savedStore(ctrl, WORD_RES_LO, 0);
-                savedStore(ctrl, WORD_RES_HI, 0);
-                savedStore(ctrl, WORD_FRAME_LEN, 0);
-                savedStore(ctrl, WORD_STATE, LaneState.DONE);
-                savedAdd(park, 0, 1);
-                return false;
+                const inc = savedLoad(ctrl, WORD_REQUEST_INCARNATION)
+                savedStore(ctrl, WORD_REPLY_INCARNATION, inc)
+                savedStore(ctrl, WORD_ERRNO, 0)
+                savedStore(ctrl, WORD_RES_LO, 0)
+                savedStore(ctrl, WORD_RES_HI, 0)
+                savedStore(ctrl, WORD_FRAME_LEN, 0)
+                savedStore(ctrl, WORD_STATE, LaneState.DONE)
+                savedAdd(park, 0, 1)
+                return false
               },
-            });
-            client.close();
-            finish();
+            })
+            client.close()
+            finish()
           } catch (innerError) {
-            finish(innerError);
+            finish(innerError)
           }
         },
-      );
+      )
 
       // Complete attach after waitForAttachAsync arms WORD_REPLY_KICK_ARMED.
       attachTimer = savedSetTimeout(() => {
-        if (settled) return;
-        savedStore(ctrl, WORD_ATTACH_GENERATION, 1);
-        wakeLaneWaiters(ctrl, park, ch.port1);
+        if (settled) return
+        savedStore(ctrl, WORD_ATTACH_GENERATION, 1)
+        wakeLaneWaiters(ctrl, park, ch.port1)
         const pollRequest = () => {
-          if (settled) return;
+          if (settled) return
           if (savedLoad(ctrl, WORD_STATE) !== LaneState.REQUEST_READY) {
-            pollTimer = savedSetTimeout(pollRequest, 1);
-            return;
+            pollTimer = savedSetTimeout(pollRequest, 1)
+            return
           }
-          const inc = savedLoad(ctrl, WORD_REQUEST_INCARNATION);
-          savedStore(ctrl, WORD_REPLY_INCARNATION, inc);
-          savedStore(ctrl, WORD_ERRNO, Errno.ENOENT);
-          savedStore(ctrl, WORD_RES_LO, 0);
-          savedStore(ctrl, WORD_RES_HI, 0);
-          savedStore(ctrl, WORD_FRAME_LEN, 0);
-          savedStore(ctrl, WORD_STATE, LaneState.DONE);
-          wakeLaneWaiters(ctrl, park, ch.port1);
-        };
-        pollTimer = savedSetTimeout(pollRequest, 1);
-      }, 10);
+          const inc = savedLoad(ctrl, WORD_REQUEST_INCARNATION)
+          savedStore(ctrl, WORD_REPLY_INCARNATION, inc)
+          savedStore(ctrl, WORD_ERRNO, Errno.ENOENT)
+          savedStore(ctrl, WORD_RES_LO, 0)
+          savedStore(ctrl, WORD_RES_HI, 0)
+          savedStore(ctrl, WORD_FRAME_LEN, 0)
+          savedStore(ctrl, WORD_STATE, LaneState.DONE)
+          wakeLaneWaiters(ctrl, park, ch.port1)
+        }
+        pollTimer = savedSetTimeout(pollRequest, 1)
+      }, 10)
     } catch (error) {
-      finish(error);
+      finish(error)
     }
-  });
-}, 10_000);
+  })
+}, 10_000)

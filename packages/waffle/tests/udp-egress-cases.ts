@@ -1,24 +1,24 @@
 // The `libc-udp-egress` cases the browser runner checks in each engine; the Bun suite in
 // `network-egress-udp-libc.test.ts` runs the same modes against host UDP peers.
-export const UDP = "/bin/udp";
-const SPAWNER = "/bin/spawner";
+export const UDP = "/bin/udp"
+const SPAWNER = "/bin/spawner"
 
 /** Which built fixture a program runs, and the record its launch carries. */
 interface Program {
-  readonly path: string;
-  readonly spawner?: boolean;
-  readonly tag?: string;
+  readonly path: string
+  readonly spawner?: boolean
+  readonly tag?: string
 }
 
 /** One case: the programs, what runs, and the output that must appear. */
 export interface UdpCase {
-  readonly name: string;
-  readonly programs: readonly Program[];
-  readonly args: readonly string[];
-  readonly path?: string;
-  readonly gate?: boolean;
-  readonly stdout: string;
-  readonly tags: readonly string[];
+  readonly name: string
+  readonly programs: readonly Program[]
+  readonly args: readonly string[]
+  readonly path?: string
+  readonly gate?: boolean
+  readonly stdout: string
+  readonly tags: readonly string[]
 }
 
 /** Each mode, with its programs, their records and the output and associations it must show. */
@@ -85,4 +85,4 @@ export const udpCases: readonly UdpCase[] = [
     stdout: "leave: ok\n",
     tags: ["A"],
   },
-];
+]

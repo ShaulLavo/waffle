@@ -1,29 +1,29 @@
-import type { Wasi } from "../../core/index.js";
-import { BigIntConstructor } from "../../proc/intrinsics.ts";
-import { createSignalHandlers, type SignalHandlerBackend } from "../../proc/abi/signal-handlers.js";
-import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
-import type { WorkerForkController } from "./fork-controller.js";
+import type { Wasi } from "../../core/index.js"
+import { BigIntConstructor } from "../../proc/intrinsics.ts"
+import { createSignalHandlers, type SignalHandlerBackend } from "../../proc/abi/signal-handlers.js"
+import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
+import type { WorkerForkController } from "./fork-controller.js"
 
-const WASI_ENOSYS = 52;
-const WASI_ENOENT = 44;
+const WASI_ENOSYS = 52
+const WASI_ENOENT = 44
 
 export interface StandaloneProcImportsOptions {
-  readonly forkController: WorkerForkController;
-  readonly wasi: () => Wasi | undefined;
-  readonly inherited: () => readonly number[];
-  readonly dispatcher: SignalDispatcher;
-  readonly executorSignal?: (signal: number, mode: number) => number;
-  readonly fatal: () => number;
-  readonly defaultSignal: (signal: number) => void;
-  readonly checkActive: () => void;
-  readonly checkFatal: () => void;
-  readonly parkIfStopped: () => void;
+  readonly forkController: WorkerForkController
+  readonly wasi: () => Wasi | undefined
+  readonly inherited: () => readonly number[]
+  readonly dispatcher: SignalDispatcher
+  readonly executorSignal?: (signal: number, mode: number) => number
+  readonly fatal: () => number
+  readonly defaultSignal: (signal: number) => void
+  readonly checkActive: () => void
+  readonly checkFatal: () => void
+  readonly parkIfStopped: () => void
 }
 
 export interface StandaloneProcImports {
-  readonly imports: Record<string, (...args: number[]) => number | void>;
+  readonly imports: Record<string, (...args: number[]) => number | void>
   /** Switch the canonical signal handlers to a managed `ProcessABI` backend without replacing bindings. */
-  attachSignalBackend(backend: SignalHandlerBackend): void;
+  attachSignalBackend(backend: SignalHandlerBackend): void
 }
 
 /**
@@ -38,15 +38,15 @@ export function createFatalCheckpoint(
   signalDispatcher: SignalDispatcher,
 ): () => number {
   return () => {
-    if (!isStarted()) enter();
-    else parkWhileJobStopped();
-    const fatalNow = checkFatalCheckpoint();
-    if (fatalNow !== 0) return fatalNow;
-    if (!signalDispatcher.canDispatchAtCheckpoint()) return 0;
-    signalDispatcher.dispatchPendingSignals();
-    parkWhileJobStopped();
-    return checkFatalCheckpoint();
-  };
+    if (!isStarted()) enter()
+    else parkWhileJobStopped()
+    const fatalNow = checkFatalCheckpoint()
+    if (fatalNow !== 0) return fatalNow
+    if (!signalDispatcher.canDispatchAtCheckpoint()) return 0
+    signalDispatcher.dispatchPendingSignals()
+    parkWhileJobStopped()
+    return checkFatalCheckpoint()
+  }
 }
 
 /**
@@ -57,7 +57,7 @@ export function createFatalCheckpoint(
 export function createStandaloneProcImports(
   options: StandaloneProcImportsOptions,
 ): StandaloneProcImports {
-  const { forkController, checkActive } = options;
+  const { forkController, checkActive } = options
   let signalBackend: SignalHandlerBackend = {
     dispatcher: options.dispatcher,
     assertNotLanding: () => forkController.assertNotLanding(),
@@ -68,16 +68,16 @@ export function createStandaloneProcImports(
     interrupted: () => options.executorSignal?.(0, 0) ?? 0,
     signal: (sig, mode) => options.executorSignal?.(sig, mode) ?? -WASI_ENOSYS,
     defaultSignal: (sig) => {
-      options.defaultSignal(sig);
-      return 0;
+      options.defaultSignal(sig)
+      return 0
     },
     signalMask: () => -WASI_ENOSYS,
     signalPending: () => -WASI_ENOSYS,
     claimSignal: () => -WASI_ENOSYS,
     sigsuspend: () => -WASI_ENOSYS,
-  };
-  const signalHandlers = createSignalHandlers(() => signalBackend);
-  const forkImports = forkController.buildForkImports(options.fatal);
+  }
+  const signalHandlers = createSignalHandlers(() => signalBackend)
+  const forkImports = forkController.buildForkImports(options.fatal)
   const imports: Record<string, (...args: number[]) => number | void> = {
     fd_reopen: (
       fd: number,
@@ -86,29 +86,29 @@ export function createStandaloneProcImports(
       base: number | bigint,
       out: number,
     ) => {
-      forkController.assertNotLanding();
-      checkActive();
-      return options.wasi()!.fdReopen(fd, oflags, fdflags, BigIntConstructor(base), out);
+      forkController.assertNotLanding()
+      checkActive()
+      return options.wasi()!.fdReopen(fd, oflags, fdflags, BigIntConstructor(base), out)
     },
     fd_kind: (fd) => {
-      forkController.assertNotLanding();
-      checkActive();
-      return options.wasi()!.descriptors.kind(fd! >>> 0);
+      forkController.assertNotLanding()
+      checkActive()
+      return options.wasi()!.descriptors.kind(fd! >>> 0)
     },
     inherited_fd: (index) => {
-      forkController.assertNotLanding();
-      checkActive();
-      if (forkController.inChildMode) return -WASI_ENOSYS;
-      return options.inherited()[index! >>> 0] ?? -WASI_ENOENT;
+      forkController.assertNotLanding()
+      checkActive()
+      if (forkController.inChildMode) return -WASI_ENOSYS
+      return options.inherited()[index! >>> 0] ?? -WASI_ENOENT
     },
     ...forkImports,
     ...signalHandlers,
-  };
+  }
   return {
     imports,
     attachSignalBackend(next: SignalHandlerBackend): void {
-      if (next === signalBackend) return;
-      signalBackend = next;
+      if (next === signalBackend) return
+      signalBackend = next
     },
-  };
+  }
 }

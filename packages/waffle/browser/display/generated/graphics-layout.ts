@@ -15,18 +15,18 @@ export const gpuPayloadLayout = {
   ready: 1,
   reading: 2,
   consumed: 3,
-};
-export const GPU_COMMAND_HEADER_BYTES = 8;
-export const GPU_COMPLETION_HEADER_BYTES = 16;
-export const GPU_RECORD_FLAGS_OFFSET = 2;
-export const GPU_RECORD_LENGTH_OFFSET = 4;
-export const GPU_RECORD_ALIGN = 8;
-export const GPU_HANDLE_BYTES = 8;
-export const GPU_CHUNK_OPCODE = 4100;
-export const GPU_CHUNK_MORE = 1;
-export const GPU_CHUNK_FINAL = 2;
-export const GPU_CHUNK_LOGICAL_LENGTH_OFFSET = 8;
-export const GPU_CHUNK_OFFSET_OFFSET = 12;
-export const GPU_CHUNK_PAYLOAD_LENGTH_OFFSET = 16;
-export const GPU_CHUNK_RESERVED_OFFSET = 20;
-export const GPU_CHUNK_PAYLOAD_OFFSET = 24;
+}
+export const GPU_COMMAND_HEADER_BYTES = 8
+export const GPU_COMPLETION_HEADER_BYTES = 16
+export const GPU_RECORD_FLAGS_OFFSET = 2
+export const GPU_RECORD_LENGTH_OFFSET = 4
+export const GPU_RECORD_ALIGN = 8
+export const GPU_HANDLE_BYTES = 8
+export const GPU_CHUNK_OPCODE = 4100
+export const GPU_CHUNK_MORE = 1
+export const GPU_CHUNK_FINAL = 2
+export const GPU_CHUNK_LOGICAL_LENGTH_OFFSET = 8
+export const GPU_CHUNK_OFFSET_OFFSET = 12
+export const GPU_CHUNK_PAYLOAD_LENGTH_OFFSET = 16
+export const GPU_CHUNK_RESERVED_OFFSET = 20
+export const GPU_CHUNK_PAYLOAD_OFFSET = 24

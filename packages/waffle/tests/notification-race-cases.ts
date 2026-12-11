@@ -1,18 +1,18 @@
-import { VfsRuntimeClient, reapVfsIdentity, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
-import { createTestVfsPair } from "./vfs-test-fs.js";
-import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js";
+import { VfsRuntimeClient, reapVfsIdentity, revokeVfsIdentity } from "../vfs/runtime-bridge.js"
+import { createTestVfsPair } from "./vfs-test-fs.js"
+import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js"
 
-const yieldChannel = new MessageChannel();
+const yieldChannel = new MessageChannel()
 /** One task turn, without the timer clamp a setTimeout loop would add. */
 function nextTask(): Promise<void> {
   return new Promise((resolve) => {
-    yieldChannel.port2.onmessage = () => resolve();
-    yieldChannel.port1.postMessage(0);
-  });
+    yieldChannel.port2.onmessage = () => resolve()
+    yieldChannel.port1.postMessage(0)
+  })
 }
 
 /** A real timer turn: long enough on any runner for the park to reach the relay's waiter. */
-const timerTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 1));
+const timerTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 1))
 
 async function forward(
   state: Int32Array,
@@ -21,39 +21,39 @@ async function forward(
   park: () => void,
   settle: boolean,
 ): Promise<number> {
-  const before = Atomics.load(state, 0);
-  park();
+  const before = Atomics.load(state, 0)
+  park()
   // Odd handoffs give the relay time to block in its waiter first, so the notify below lands
   // on an idle relay; even ones race the park message.
-  if (iteration % 2) for (let turn = 0; turn < 3; turn++) await nextTask();
-  if (iteration % 2 && settle) await timerTurn();
-  Atomics.add(word, 0, 1);
-  const notified = Atomics.notify(word, 0);
+  if (iteration % 2) for (let turn = 0; turn < 3; turn++) await nextTask()
+  if (iteration % 2 && settle) await timerTurn()
+  Atomics.add(word, 0, 1)
+  const notified = Atomics.notify(word, 0)
   // A finite native wait changes timer scheduling and can mask the lost dispatch
   // wake. Bound the test from JavaScript instead.
-  const waiting = Atomics.waitAsync(state, 0, before);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waiting = Atomics.waitAsync(state, 0, before)
+  let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
       () => reject(Error(`Relay stalled at ${iteration}, notify=${notified}, sequence=${before}`)),
       1000,
-    );
-  });
+    )
+  })
   try {
-    await Promise.race([waiting.value, timeout]);
+    await Promise.race([waiting.value, timeout])
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
-  return notified;
+  return notified
 }
 
 function armed(port: MessagePort): Promise<void> {
   return new Promise((resolve, reject) => {
     port.onmessage = ({ data }) => {
-      if (data.type === "armed") resolve();
-      else reject(Error(data.message));
-    };
-  });
+      if (data.type === "armed") resolve()
+      else reject(Error(data.message))
+    }
+  })
 }
 
 /**
@@ -64,45 +64,45 @@ export async function notificationRelayRaceCase(
   helperUrl: string,
   { iterations = 200_000, floor = 4000 } = {},
 ) {
-  const worker = new Worker(helperUrl, { type: "module" });
-  const channel = new MessageChannel();
-  const state = new Int32Array(new SharedArrayBuffer(NOTIFICATION_STATE_BYTES));
-  const words = Array.from({ length: 3 }, () => new Int32Array(new SharedArrayBuffer(4)));
+  const worker = new Worker(helperUrl, { type: "module" })
+  const channel = new MessageChannel()
+  const state = new Int32Array(new SharedArrayBuffer(NOTIFICATION_STATE_BYTES))
+  const words = Array.from({ length: 3 }, () => new Int32Array(new SharedArrayBuffer(4)))
   try {
-    const ready = armed(channel.port2);
-    worker.postMessage({ id: 1, port: channel.port1, state }, [channel.port1]);
-    channel.port2.postMessage({ type: "arm", words: words.map((cells) => ({ cells, index: 0 })) });
-    await ready;
+    const ready = armed(channel.port2)
+    worker.postMessage({ id: 1, port: channel.port1, state }, [channel.port1])
+    channel.port2.postMessage({ type: "arm", words: words.map((cells) => ({ cells, index: 0 })) })
+    await ready
     // Each handoff parks like a guest about to block on the values it observed.
     const parker = notificationParker(
       state,
       (request) => channel.port2.postMessage(request),
       () => words.map((cells) => Atomics.load(cells, 0)),
-    );
-    const park = () => void parker.park();
+    )
+    const park = () => void parker.park()
     // Both orderings must each be seen at least `floor` times: a notify that found the relay
     // blocked in its waiter (the idle path) and one that ran ahead of the park (the race).
     // How the raced handoffs split depends on scheduling, so a short side is topped up with
     // more handoffs. While blocked ones are short, odd top-ups pause on a timer first.
-    const cap = iterations + 8 * floor;
-    let blocked = 0;
-    let unblocked = 0;
-    let iteration = 0;
+    const cap = iterations + 8 * floor
+    let blocked = 0
+    let unblocked = 0
+    let iteration = 0
     for (; iteration < iterations || blocked < floor || unblocked < floor; iteration++) {
       if (iteration === cap)
         throw Error(
           `of ${iteration} handoffs, ${blocked} found the relay blocked and ${unblocked} did not`,
-        );
-      const word = words[iteration % words.length]!;
-      const settle = iteration >= iterations && blocked < floor;
-      if (await forward(state, word, iteration, park, settle)) blocked++;
-      else unblocked++;
+        )
+      const word = words[iteration % words.length]!
+      const settle = iteration >= iterations && blocked < floor
+      if (await forward(state, word, iteration, park, settle)) blocked++
+      else unblocked++
     }
-    return { iterations, topUp: iteration - iterations, blocked, unblocked };
+    return { iterations, topUp: iteration - iterations, blocked, unblocked }
   } finally {
-    Atomics.store(state, 1, 1);
-    channel.port2.close();
-    worker.terminate();
+    Atomics.store(state, 1, 1)
+    channel.port2.close()
+    worker.terminate()
   }
 }
 
@@ -111,29 +111,29 @@ async function relayConnection(
   helperUrl: string,
   words: readonly { cells: Int32Array; index: number }[],
 ) {
-  const worker = new Worker(helperUrl, { type: "module" });
-  const channel = new MessageChannel();
-  const state = new Int32Array(new SharedArrayBuffer(NOTIFICATION_STATE_BYTES));
-  const ready = armed(channel.port2);
-  worker.postMessage({ id: 1, port: channel.port1, state }, [channel.port1]);
-  channel.port2.postMessage({ type: "arm", words });
-  await ready;
+  const worker = new Worker(helperUrl, { type: "module" })
+  const channel = new MessageChannel()
+  const state = new Int32Array(new SharedArrayBuffer(NOTIFICATION_STATE_BYTES))
+  const ready = armed(channel.port2)
+  worker.postMessage({ id: 1, port: channel.port1, state }, [channel.port1])
+  channel.port2.postMessage({ type: "arm", words })
+  await ready
   return {
     state,
     parker: (values: () => number[]) =>
       notificationParker(state, (request) => channel.port2.postMessage(request), values),
     close() {
-      Atomics.store(state, 1, 1);
-      channel.port2.close();
-      worker.terminate();
+      Atomics.store(state, 1, 1)
+      channel.port2.close()
+      worker.terminate()
     },
-  };
+  }
 }
 
 /** Resolves true when state[0] moves past `sequence` within `ms`. */
 async function published(state: Int32Array, sequence: number, ms: number): Promise<boolean> {
-  const waiting = Atomics.waitAsync(state, 0, sequence, ms);
-  return (waiting.async ? await waiting.value : waiting.value) !== "timed-out";
+  const waiting = Atomics.waitAsync(state, 0, sequence, ms)
+  return (waiting.async ? await waiting.value : waiting.value) !== "timed-out"
 }
 
 /**
@@ -142,33 +142,33 @@ async function published(state: Int32Array, sequence: number, ms: number): Promi
  * Loaded dynamically by the browser runner's served bundle.
  */
 export async function notificationRevokeParkCase(helperUrl: string) {
-  const outcomes: string[] = [];
+  const outcomes: string[] = []
   for (const [name, revoke] of [
     ["revoke", revokeVfsIdentity],
     ["reap", reapVfsIdentity],
   ] as const) {
-    const pair = createTestVfsPair();
-    const client = new VfsRuntimeClient(pair.client);
-    const cells = client.watches.cells;
-    const relay = await relayConnection(helperUrl, [{ cells, index: 3 }]);
+    const pair = createTestVfsPair()
+    const client = new VfsRuntimeClient(pair.client)
+    const cells = client.watches.cells
+    const relay = await relayConnection(helperUrl, [{ cells, index: 3 }])
     try {
       // A reap follows a revoke; revoke first, so only the reap's own advance can wake here.
-      if (name === "reap") revokeVfsIdentity(pair.client);
-      const observed = Atomics.load(cells, 3);
-      const sequence = Atomics.load(relay.state, 0);
-      revoke(pair.client);
-      relay.parker(() => [observed]).park();
+      if (name === "reap") revokeVfsIdentity(pair.client)
+      const observed = Atomics.load(cells, 3)
+      const sequence = Atomics.load(relay.state, 0)
+      revoke(pair.client)
+      relay.parker(() => [observed]).park()
       if (!(await published(relay.state, sequence, 1000)))
-        throw Error(`${name} between readiness and registration never woke the parked guest`);
-      outcomes.push(name);
+        throw Error(`${name} between readiness and registration never woke the parked guest`)
+      outcomes.push(name)
     } finally {
-      relay.close();
-      client.dispose();
-      pair.client.port.close();
-      pair.server.port.close();
+      relay.close()
+      client.dispose()
+      pair.client.port.close()
+      pair.server.port.close()
     }
   }
-  return { outcomes };
+  return { outcomes }
 }
 
 /**
@@ -177,29 +177,29 @@ export async function notificationRevokeParkCase(helperUrl: string) {
  * Loaded dynamically by the browser runner's served bundle.
  */
 export async function notificationRetiredParkCase(helperUrl: string, rounds = 50) {
-  const word = new Int32Array(new SharedArrayBuffer(4));
-  const relay = await relayConnection(helperUrl, [{ cells: word, index: 0 }]);
-  const parker = relay.parker(() => [Atomics.load(word, 0)]);
+  const word = new Int32Array(new SharedArrayBuffer(4))
+  const relay = await relayConnection(helperUrl, [{ cells: word, index: 0 }])
+  const parker = relay.parker(() => [Atomics.load(word, 0)])
   try {
     for (let round = 0; round < rounds; round++) {
-      parker.park();
-      await nextTask();
-      await nextTask();
+      parker.park()
+      await nextTask()
+      await nextTask()
       // The blocking call returned without a publication: the guest retires its park.
-      parker.retire();
-      const sequence = Atomics.load(relay.state, 0);
-      Atomics.add(word, 0, 1);
-      Atomics.notify(word, 0);
+      parker.retire()
+      const sequence = Atomics.load(relay.state, 0)
+      Atomics.add(word, 0, 1)
+      Atomics.notify(word, 0)
       if (await published(relay.state, sequence, 30))
-        throw Error(`round ${round}: a retired park published while the guest ran`);
-      parker.park();
-      Atomics.add(word, 0, 1);
-      Atomics.notify(word, 0);
+        throw Error(`round ${round}: a retired park published while the guest ran`)
+      parker.park()
+      Atomics.add(word, 0, 1)
+      Atomics.notify(word, 0)
       if (!(await published(relay.state, sequence, 1000)))
-        throw Error(`round ${round}: a fresh park after a retired one was not woken`);
+        throw Error(`round ${round}: a fresh park after a retired one was not woken`)
     }
-    return { rounds };
+    return { rounds }
   } finally {
-    relay.close();
+    relay.close()
   }
 }

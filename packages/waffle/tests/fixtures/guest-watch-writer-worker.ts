@@ -1,45 +1,45 @@
-import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
-import { RingWriter } from "../../browser/net/ring.js";
-import { Kind } from "../../browser/net/protocol.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js"
+import { RingWriter } from "../../browser/net/ring.js"
+import { Kind } from "../../browser/net/protocol.js"
 
 export type GuestWatchWriterMessage =
   | { connection: VfsConnection; ring: SharedArrayBuffer; conn: number }
   | { write: number }
-  | { dispose: true };
+  | { dispose: true }
 
-let state: { client: VfsRuntimeClient; ring: RingWriter; conn: number; root: number } | undefined;
+let state: { client: VfsRuntimeClient; ring: RingWriter; conn: number; root: number } | undefined
 
 /** A second guest: a direct shared-memory write, then one byte to the watcher's listener. */
 async function write(index: number): Promise<void> {
-  const { client, ring, conn, root } = state!;
-  const path = client.resolve(root, `w/d${index}`);
-  if (typeof path === "number" || path.node === undefined) throw Error("writer file missing");
-  client.retain(path.node);
+  const { client, ring, conn, root } = state!
+  const path = client.resolve(root, `w/d${index}`)
+  if (typeof path === "number" || path.node === undefined) throw Error("writer file missing")
+  client.retain(path.node)
   try {
-    const written = client.write(path.node, [new Uint8Array([index & 0xff])], 0);
-    if (written !== 1) throw new Error(`direct write returned ${written}`);
-    await ring.write(conn, Kind.Data, new Uint8Array([index & 0xff]));
+    const written = client.write(path.node, [new Uint8Array([index & 0xff])], 0)
+    if (written !== 1) throw new Error(`direct write returned ${written}`)
+    await ring.write(conn, Kind.Data, new Uint8Array([index & 0xff]))
   } finally {
-    client.release(path.node);
+    client.release(path.node)
   }
 }
 
 self.onmessage = ({ data }: MessageEvent<GuestWatchWriterMessage>) => {
   if ("connection" in data) {
-    const client = new VfsRuntimeClient(data.connection);
-    const root = client.preopen("/");
-    state = { client, ring: new RingWriter(data.ring), conn: data.conn, root };
-    self.postMessage({ ready: true });
-    return;
+    const client = new VfsRuntimeClient(data.connection)
+    const root = client.preopen("/")
+    state = { client, ring: new RingWriter(data.ring), conn: data.conn, root }
+    self.postMessage({ ready: true })
+    return
   }
   if ("dispose" in data) {
-    state?.client.dispose();
-    state = undefined;
-    self.postMessage({ disposed: true });
-    return;
+    state?.client.dispose()
+    state = undefined
+    self.postMessage({ disposed: true })
+    return
   }
   void write(data.write).then(
     () => self.postMessage({ wrote: data.write }),
     (error: unknown) => self.postMessage({ error: String(error) }),
-  );
-};
+  )
+}

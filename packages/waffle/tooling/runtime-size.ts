@@ -1,7 +1,7 @@
-import { gzipSync } from "node:zlib";
-import { relative, resolve } from "node:path";
+import { gzipSync } from "node:zlib"
+import { relative, resolve } from "node:path"
 
-const PACKAGE_ROOT = resolve(import.meta.dir, "..");
+const PACKAGE_ROOT = resolve(import.meta.dir, "..")
 
 async function bundle(entrypoint: string, independent = false): Promise<number> {
   const result = await Bun.build({
@@ -10,12 +10,12 @@ async function bundle(entrypoint: string, independent = false): Promise<number> 
     format: "esm",
     minify: true,
     metafile: independent,
-  });
-  if (!result.success) throw new Error(result.logs.map(String).join("\n"));
-  if (independent) checkIndependentBundle(entrypoint, result.metafile);
-  const output = result.outputs.find((output) => output.path.endsWith(".js"));
-  if (!output) throw new Error(`Missing bundle for ${entrypoint}`);
-  return gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
+  })
+  if (!result.success) throw new Error(result.logs.map(String).join("\n"))
+  if (independent) checkIndependentBundle(entrypoint, result.metafile)
+  const output = result.outputs.find((output) => output.path.endsWith(".js"))
+  if (!output) throw new Error(`Missing bundle for ${entrypoint}`)
+  return gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length
 }
 
 // Split builds use the same flags as `bundle()` plus code splitting:
@@ -23,18 +23,18 @@ async function bundle(entrypoint: string, independent = false): Promise<number> 
 // and every emitted `.js` chunk is measured with gzip level 9.
 export interface SplitGraph {
   /** Gzip of every chunk the build emits. */
-  readonly totalGzip: number;
+  readonly totalGzip: number
   /**
    * Chunks loaded by the first entry point plus the named dynamic imports: the static
    * (`import-statement`) closure of the entry chunk and of each output whose metafile
    * `entryPoint` is a named module. A module that is already in the entry's static closure adds
    * nothing. Any other module throws, because the worker never imports it by name.
    */
-  readonly flowChunks: (dynamicImports: readonly string[]) => ReadonlySet<string>;
+  readonly flowChunks: (dynamicImports: readonly string[]) => ReadonlySet<string>
   /** Gzip of a set of chunks; each chunk counts once. */
-  readonly gzip: (chunks: ReadonlySet<string>) => number;
+  readonly gzip: (chunks: ReadonlySet<string>) => number
   /** Source modules bundled into a chunk, relative to the build root. */
-  readonly inputs: (chunk: string) => readonly string[];
+  readonly inputs: (chunk: string) => readonly string[]
 }
 
 /** Build `entrypoints` (relative to `root`) with code splitting and index the metafile. */
@@ -49,78 +49,77 @@ export async function splitGraph(
     minify: true,
     splitting: true,
     metafile: true,
-  });
-  if (!result.success || !result.metafile) throw new Error(result.logs.map(String).join("\n"));
-  const outputs = result.metafile.outputs;
-  const gzipByChunk = new Map<string, number>();
-  let totalGzip = 0;
+  })
+  if (!result.success || !result.metafile) throw new Error(result.logs.map(String).join("\n"))
+  const outputs = result.metafile.outputs
+  const gzipByChunk = new Map<string, number>()
+  let totalGzip = 0
   for (const output of result.outputs) {
-    if (!output.path.endsWith(".js")) continue;
-    const gz = gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
-    totalGzip += gz;
-    gzipByChunk.set(output.path, gz);
-    gzipByChunk.set(output.path.replace(/^\.\//, ""), gz);
+    if (!output.path.endsWith(".js")) continue
+    const gz = gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length
+    totalGzip += gz
+    gzipByChunk.set(output.path, gz)
+    gzipByChunk.set(output.path.replace(/^\.\//, ""), gz)
   }
-  const relativeToRoot = (path: string) => relative(root, resolve(path));
-  const chunkByEntry = new Map<string, string>();
-  const chunkByModule = new Map<string, string>();
+  const relativeToRoot = (path: string) => relative(root, resolve(path))
+  const chunkByEntry = new Map<string, string>()
+  const chunkByModule = new Map<string, string>()
   for (const [key, output] of Object.entries(outputs)) {
-    if (output.entryPoint) chunkByEntry.set(relativeToRoot(output.entryPoint), key);
-    for (const input of Object.keys(output.inputs)) chunkByModule.set(relativeToRoot(input), key);
+    if (output.entryPoint) chunkByEntry.set(relativeToRoot(output.entryPoint), key)
+    for (const input of Object.keys(output.inputs)) chunkByModule.set(relativeToRoot(input), key)
   }
   const staticClosure = (seeds: readonly string[]): Set<string> => {
-    const seen = new Set<string>();
-    const queue = seeds.slice();
+    const seen = new Set<string>()
+    const queue = seeds.slice()
     while (queue.length > 0) {
-      const key = queue.pop()!;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const key = queue.pop()!
+      if (seen.has(key)) continue
+      seen.add(key)
       for (const imp of outputs[key]?.imports ?? []) {
-        if (imp.kind === "import-statement" && outputs[imp.path] !== undefined)
-          queue.push(imp.path);
+        if (imp.kind === "import-statement" && outputs[imp.path] !== undefined) queue.push(imp.path)
       }
     }
-    return seen;
-  };
-  const entry = entrypoints[0]!;
-  const entryChunk = chunkByEntry.get(entry);
-  if (entryChunk === undefined) throw new Error(`${entry} has no entry chunk`);
-  const eager = staticClosure([entryChunk]);
+    return seen
+  }
+  const entry = entrypoints[0]!
+  const entryChunk = chunkByEntry.get(entry)
+  if (entryChunk === undefined) throw new Error(`${entry} has no entry chunk`)
+  const eager = staticClosure([entryChunk])
   const flowChunks = (dynamicImports: readonly string[]): ReadonlySet<string> => {
-    const seeds = [entryChunk];
+    const seeds = [entryChunk]
     for (const module of dynamicImports) {
-      const chunk = chunkByEntry.get(module);
+      const chunk = chunkByEntry.get(module)
       if (chunk !== undefined) {
-        seeds.push(chunk);
-        continue;
+        seeds.push(chunk)
+        continue
       }
-      const holder = chunkByModule.get(module);
+      const holder = chunkByModule.get(module)
       if (holder === undefined || !eager.has(holder))
-        throw new Error(`${module} is neither eager nor a dynamic entry of the ${entry} build`);
+        throw new Error(`${module} is neither eager nor a dynamic entry of the ${entry} build`)
     }
-    return staticClosure(seeds);
-  };
+    return staticClosure(seeds)
+  }
   const gzip = (chunks: ReadonlySet<string>): number => {
-    let sum = 0;
+    let sum = 0
     for (const chunk of chunks) {
-      const gzip = gzipByChunk.get(chunk);
-      if (gzip === undefined) throw new Error(`Missing JavaScript output for ${chunk}`);
-      sum += gzip;
+      const gzip = gzipByChunk.get(chunk)
+      if (gzip === undefined) throw new Error(`Missing JavaScript output for ${chunk}`)
+      sum += gzip
     }
-    return sum;
-  };
+    return sum
+  }
   const inputs = (chunk: string): readonly string[] =>
-    Object.keys(outputs[chunk]?.inputs ?? {}).map(relativeToRoot);
-  return { totalGzip, flowChunks, gzip, inputs };
+    Object.keys(outputs[chunk]?.inputs ?? {}).map(relativeToRoot)
+  return { totalGzip, flowChunks, gzip, inputs }
 }
 
 function checkIndependentBundle(entrypoint: string, metadata: Bun.BuildOutput["metafile"]): void {
-  if (!metadata) throw new Error(`Missing build metadata for ${entrypoint}`);
-  const dependencies = Object.keys(metadata.inputs);
+  if (!metadata) throw new Error(`Missing build metadata for ${entrypoint}`)
+  const dependencies = Object.keys(metadata.inputs)
   const runtime = dependencies.filter((path) =>
     /(^|\/)(runtime\.ts|browser\/(process-broker|shared-fs)\.ts)$/.test(path),
-  );
-  if (runtime.length) throw new Error(`${entrypoint} loaded runtime owners: ${runtime.join(", ")}`);
+  )
+  if (runtime.length) throw new Error(`${entrypoint} loaded runtime owners: ${runtime.join(", ")}`)
 }
 
 // The modules each kernel-worker request passes to `import()`. A row is the static closure of the
@@ -128,33 +127,33 @@ function checkIndependentBundle(entrypoint: string, metadata: Bun.BuildOutput["m
 // still bundles eagerly adds nothing, so making it lazy moves its bytes into the rows that load
 // it without editing this table. If a module here stops being an `import()` target, the tool
 // throws until the table names the new target.
-const KERNEL_WORKER = "browser/fs-worker.ts";
-const IDB_DISK = "vfs/diskfs/idb-disk.ts";
-const OPFS_DISK = "vfs/diskfs/opfs-disk.ts";
+const KERNEL_WORKER = "browser/fs-worker.ts"
+const IDB_DISK = "vfs/diskfs/idb-disk.ts"
+const OPFS_DISK = "vfs/diskfs/opfs-disk.ts"
 // The `rootOpen` request: `openPublicRoot` and `PublicRootedHandle`. Scoped views
 // (`RuntimeViewHost`) belong to the separate `viewPort` request and are not in any row.
-const FIRST_ROOT = ["vfs/public/handles.ts"];
+const FIRST_ROOT = ["vfs/public/handles.ts"]
 // The guest syscall service, loaded once a process runs.
 const FIRST_GUEST = [
   "vfs/kernel/process-table.ts",
   "vfs/transport/kernel-dispatcher.ts",
   "vfs/worker/socket-scopes.ts",
-];
+]
 
 interface KernelWorkerBackendFlows {
   /** Kernel worker for a page that opens storage and runs no process. */
-  readonly pageOnly: number;
-  readonly firstRoot: number;
-  readonly firstGuest: number;
+  readonly pageOnly: number
+  readonly firstRoot: number
+  readonly firstGuest: number
   /** First-guest worker + `browser/shared-fs.ts` page code + guest adapter, each built alone. */
-  readonly installUnion: number;
+  readonly installUnion: number
 }
 
 export interface KernelWorkerFlows {
-  readonly idb: KernelWorkerBackendFlows;
-  readonly opfs: KernelWorkerBackendFlows;
+  readonly idb: KernelWorkerBackendFlows
+  readonly opfs: KernelWorkerBackendFlows
   /** Every chunk the kernel-worker split build emits. */
-  readonly totalEmitted: number;
+  readonly totalEmitted: number
 }
 
 /** Flow rows from the kernel-worker split build and the single-file page and adapter sizes. */
@@ -162,34 +161,34 @@ export function kernelWorkerFlows(
   worker: SplitGraph,
   singleFile: { readonly pageGzip: number; readonly guestAdapterGzip: number },
 ): KernelWorkerFlows {
-  const row = (dynamicImports: readonly string[]) => worker.gzip(worker.flowChunks(dynamicImports));
+  const row = (dynamicImports: readonly string[]) => worker.gzip(worker.flowChunks(dynamicImports))
   const backend = (disk: string): KernelWorkerBackendFlows => {
-    const firstGuest = row(FIRST_GUEST.concat(disk));
+    const firstGuest = row(FIRST_GUEST.concat(disk))
     return {
       pageOnly: row([disk]),
       firstRoot: row(FIRST_ROOT.concat(disk)),
       firstGuest,
       installUnion: firstGuest + singleFile.pageGzip + singleFile.guestAdapterGzip,
-    };
-  };
-  return { idb: backend(IDB_DISK), opfs: backend(OPFS_DISK), totalEmitted: worker.totalGzip };
+    }
+  }
+  return { idb: backend(IDB_DISK), opfs: backend(OPFS_DISK), totalEmitted: worker.totalGzip }
 }
 
 export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
-  coreGzip: number;
-  fsGzip: number;
-  opfsWorkerGzip: number;
-  kernelWorkerGzip: number;
-  kernelWorkerFlowsGzip: KernelWorkerFlows;
-  persistentRuntimeUnionGzip: number;
-  procGzip: number;
+  coreGzip: number
+  fsGzip: number
+  opfsWorkerGzip: number
+  kernelWorkerGzip: number
+  kernelWorkerFlowsGzip: KernelWorkerFlows
+  persistentRuntimeUnionGzip: number
+  procGzip: number
   /** The runtime entry plus the process implementation a page loads at its first spawn. */
-  firstSpawnGzip: number;
-  workspacesEagerGzip: number;
-  workspacesOpenGzip: number;
-  workspacesExportImportGzip: number;
-  workspacesGzip: number;
-  previewServiceWorkerGzip: number;
+  firstSpawnGzip: number
+  workspacesEagerGzip: number
+  workspacesOpenGzip: number
+  workspacesExportImportGzip: number
+  workspacesGzip: number
+  previewServiceWorkerGzip: number
 }> {
   const [
     coreGzip,
@@ -221,21 +220,21 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
     splitGraph(["workspaces.ts"], root),
     bundle(resolve(root, "workspaces.ts"), true),
     bundle(resolve(root, "preview/sw.ts"), true),
-  ]);
+  ])
   const kernelWorkerFlowsGzip = kernelWorkerFlows(kernelWorkerGraph, {
     pageGzip,
     guestAdapterGzip: fsGzip,
-  });
-  const persistentRuntimeUnionGzip = persistentUnion.totalGzip;
-  const firstSpawnGzip = runtimeGraph.gzip(runtimeGraph.flowChunks(["browser/process-broker.ts"]));
-  const workspacesEagerGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([]));
+  })
+  const persistentRuntimeUnionGzip = persistentUnion.totalGzip
+  const firstSpawnGzip = runtimeGraph.gzip(runtimeGraph.flowChunks(["browser/process-broker.ts"]))
+  const workspacesEagerGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([]))
   const workspacesOpenGzip = workspacesGraph.gzip(
     workspacesGraph.flowChunks([
       "vfs/public/browser-workspace-disk.ts",
       "vfs/public/workspace-session.ts",
     ]),
-  );
-  const workspacesExportImportGzip = workspacesGraph.totalGzip;
+  )
+  const workspacesExportImportGzip = workspacesGraph.totalGzip
   return {
     coreGzip,
     fsGzip,
@@ -250,7 +249,7 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
     workspacesExportImportGzip,
     workspacesGzip,
     previewServiceWorkerGzip,
-  };
+  }
 }
 
-if (import.meta.main) console.log(JSON.stringify(await runtimeSize(), null, 2));
+if (import.meta.main) console.log(JSON.stringify(await runtimeSize(), null, 2))

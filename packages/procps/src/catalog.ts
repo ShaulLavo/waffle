@@ -1,7 +1,7 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import type { Command } from "./model.ts";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import type { Command } from "./model.ts"
 
-const names: readonly Command[] = ["ps", "pgrep", "pkill"];
+const names: readonly Command[] = ["ps", "pgrep", "pkill"]
 
 /** Optional commands. Installation does not load their implementation. */
 export const procps = defineProgramPackage({
@@ -14,6 +14,6 @@ export const procps = defineProgramPackage({
       load: async () => (await import("./command.ts")).procpsCommand(name),
     },
   })),
-});
+})
 
-export const procpsPrograms = procps.programs;
+export const procpsPrograms = procps.programs

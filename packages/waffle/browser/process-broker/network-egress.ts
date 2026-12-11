@@ -1,5 +1,5 @@
-import type { ProcessTable } from "../../proc/table.js";
-import { snapshotEgress, type NetworkEgress } from "../net/outbound.js";
+import type { ProcessTable } from "../../proc/table.js"
+import { snapshotEgress, type NetworkEgress } from "../net/outbound.js"
 
 /**
  * The page-owned outbound authority of every process, like a Linux network namespace reference.
@@ -9,16 +9,16 @@ import { snapshotEgress, type NetworkEgress } from "../net/outbound.js";
  */
 export class ProcessEgress {
   /** The record each process runs with. Undefined value: it runs without egress. */
-  readonly #processes = new Map<number, NetworkEgress | undefined>();
+  readonly #processes = new Map<number, NetworkEgress | undefined>()
   /** Each live owner image's record, until the image settles or its process row goes. */
   readonly #images = new Map<
     number,
     { readonly pid: number; readonly record: NetworkEgress | undefined }
-  >();
-  readonly #imageKeys = new Map<number, Set<number>>();
+  >()
+  readonly #imageKeys = new Map<number, Set<number>>()
 
   constructor(table: Pick<ProcessTable, "onRemove">) {
-    table.onRemove((row) => this.forget(row.pid));
+    table.onRemove((row) => this.forget(row.pid))
   }
 
   /**
@@ -26,25 +26,25 @@ export class ProcessEgress {
    * process already holds (exec, or a child's inherited record). Nothing is published.
    */
   prepare(pid: number, launched: NetworkEgress | undefined): NetworkEgress | undefined {
-    return launched === undefined ? this.#processes.get(pid) : snapshotEgress(launched);
+    return launched === undefined ? this.#processes.get(pid) : snapshotEgress(launched)
   }
 
   /** Publish the record `pid` holds: an accepted launch's, or the one its spawn captured. */
   hold(pid: number, record: NetworkEgress | undefined): void {
-    this.#processes.set(pid, record);
+    this.#processes.set(pid, record)
   }
 
   /** Name the accepted image `imageKey` of `pid` as a spawn source with the process's record. */
   acceptImage(imageKey: number, pid: number): void {
-    this.#images.set(imageKey, { pid, record: this.#processes.get(pid) });
-    const keys = this.#imageKeys.get(pid);
-    if (keys) keys.add(imageKey);
-    else this.#imageKeys.set(pid, new Set([imageKey]));
+    this.#images.set(imageKey, { pid, record: this.#processes.get(pid) })
+    const keys = this.#imageKeys.get(pid)
+    if (keys) keys.add(imageKey)
+    else this.#imageKeys.set(pid, new Set([imageKey]))
   }
 
   /** Spawn admission: the source image's record, or none when the page has no such live image. */
   ofImage(imageKey: number): NetworkEgress | undefined {
-    return this.#images.get(imageKey)?.record;
+    return this.#images.get(imageKey)?.record
   }
 
   /**
@@ -52,26 +52,26 @@ export class ProcessEgress {
    * channel and captured their records, so later admissions cannot name it.
    */
   releaseImage(imageKey: number): void {
-    const image = this.#images.get(imageKey);
-    if (!image) return;
-    this.#images.delete(imageKey);
-    const keys = this.#imageKeys.get(image.pid);
-    keys?.delete(imageKey);
-    if (keys?.size === 0) this.#imageKeys.delete(image.pid);
+    const image = this.#images.get(imageKey)
+    if (!image) return
+    this.#images.delete(imageKey)
+    const keys = this.#imageKeys.get(image.pid)
+    keys?.delete(imageKey)
+    if (keys?.size === 0) this.#imageKeys.delete(image.pid)
   }
 
   /** Live image entries, for leak checks. */
   get imageCount(): number {
-    return this.#images.size;
+    return this.#images.size
   }
 
   of(pid: number): NetworkEgress | undefined {
-    return this.#processes.get(pid);
+    return this.#processes.get(pid)
   }
 
   private forget(pid: number): void {
-    this.#processes.delete(pid);
-    for (const imageKey of this.#imageKeys.get(pid) ?? []) this.#images.delete(imageKey);
-    this.#imageKeys.delete(pid);
+    this.#processes.delete(pid)
+    for (const imageKey of this.#imageKeys.get(pid) ?? []) this.#images.delete(imageKey)
+    this.#imageKeys.delete(pid)
   }
 }

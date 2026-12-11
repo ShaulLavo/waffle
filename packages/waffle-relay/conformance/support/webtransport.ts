@@ -2,126 +2,126 @@
 // pinned Node WebTransport client sends no Origin). The page speaks the length-framed stream
 // protocol from docs/reference.md directly; it imports no relay code. `RELAY_ENGINE` picks the
 // Playwright engine: chromium (default) or firefox.
-import { createServer, type Server } from "node:http";
-import { once } from "node:events";
-import { createReadStream } from "node:fs";
-import { chromium, firefox, type Browser, type Page } from "playwright";
-import { fillPayload } from "./payload.ts";
-import { refuseLate } from "./ownership.ts";
-import { onTeardown } from "./rows.ts";
+import { createServer, type Server } from "node:http"
+import { once } from "node:events"
+import { createReadStream } from "node:fs"
+import { chromium, firefox, type Browser, type Page } from "playwright"
+import { fillPayload } from "./payload.ts"
+import { refuseLate } from "./ownership.ts"
+import { onTeardown } from "./rows.ts"
 
 export interface WtStatus {
-  readonly received: number;
-  readonly released: number;
-  readonly creditHanded: number;
-  readonly sendCredit: number;
-  readonly peerWindow: number;
-  readonly peerFin: boolean;
-  readonly mismatch: number;
+  readonly received: number
+  readonly released: number
+  readonly creditHanded: number
+  readonly sendCredit: number
+  readonly peerWindow: number
+  readonly peerFin: boolean
+  readonly mismatch: number
   /**
    * `graceful` (transport EOF after both protocol FINs and full credit both ways), `eof:<what was
    * missing>`, `reset:<code>`, `error:<message>` or null while open.
    */
-  readonly end: string | null;
-  readonly text: string;
+  readonly end: string | null
+  readonly text: string
 }
 
 /** What the server did to a denied stream before the client touched it. */
 export interface WtTerminal {
-  readonly readable: string;
-  readonly writable: string;
-  readonly extraBytes: number;
+  readonly readable: string
+  readonly writable: string
+  readonly extraBytes: number
 }
 
 export interface WtOpen {
-  readonly ok: boolean;
-  readonly terminal?: WtTerminal;
-  readonly id?: number;
-  readonly code?: string;
-  readonly error?: string;
-  readonly remote?: unknown;
+  readonly ok: boolean
+  readonly terminal?: WtTerminal
+  readonly id?: number
+  readonly code?: string
+  readonly error?: string
+  readonly remote?: unknown
 }
 
 /** One Chromium page on a loopback origin. The relay under test must allow `origin`. */
 export interface WtPage {
-  readonly origin: string;
-  readonly page: Page;
+  readonly origin: string
+  readonly page: Page
   open(options: {
-    endpoint: string;
-    token: string;
-    host: string;
-    port: number;
-    window?: number;
-    credit?: "auto" | "manual";
+    endpoint: string
+    token: string
+    host: string
+    port: number
+    window?: number
+    credit?: "auto" | "manual"
     /** Header written one byte per write. */
-    bytewise?: boolean;
+    bytewise?: boolean
     /** Extra bytes written in the same write as the header (merged rest). */
-    merged?: number[];
+    merged?: number[]
     /** Session key: streams with the same key share one WebTransport session. */
-    session?: string;
+    session?: string
     /** Payload seed checked byte by byte on receipt. */
-    seed?: number;
+    seed?: number
     /** Keep received text (small replies). */
-    text?: boolean;
+    text?: boolean
     /** Token for discovery when it differs from the open header's token. */
-    sessionToken?: string;
+    sessionToken?: string
     /** A discovery body fetched elsewhere; the page then makes no discovery request. */
-    discovered?: unknown;
+    discovered?: unknown
     /** Certificate hashes to pin instead of the discovered ones. */
-    pin?: readonly { algorithm: string; value: string }[];
+    pin?: readonly { algorithm: string; value: string }[]
     /** Bytes written `ms` after the header, before any reply (input while the dial is pending). */
-    after?: { ms: number; bytes: number[] };
+    after?: { ms: number; bytes: number[] }
     /** Sends the open header without its `window` field. */
-    omitWindow?: boolean;
+    omitWindow?: boolean
     /**
      * For a stream the server resets as it arrives (a limit): when the header write fails, report
      * the readable side's RESET_STREAM code. Off by default, so a failed write elsewhere (the
      * `after` input of an early-input row) stays a write failure and cannot pass as a reset.
      */
-    resetOnWriteFailure?: boolean;
-  }): Promise<WtOpen>;
-  write(id: number, seed: number, length: number): Promise<void>;
-  writeText(id: number, text: string): Promise<void>;
-  raw(id: number, bytes: number[]): Promise<void>;
-  fin(id: number): Promise<void>;
-  release(id: number, bytes: number): Promise<void>;
-  resume(id: number): Promise<void>;
-  status(id: number): Promise<WtStatus>;
-  until(id: number, predicate: string, ms?: number): Promise<WtStatus>;
-  closeSession(session: string): Promise<void>;
+    resetOnWriteFailure?: boolean
+  }): Promise<WtOpen>
+  write(id: number, seed: number, length: number): Promise<void>
+  writeText(id: number, text: string): Promise<void>
+  raw(id: number, bytes: number[]): Promise<void>
+  fin(id: number): Promise<void>
+  release(id: number, bytes: number): Promise<void>
+  resume(id: number): Promise<void>
+  status(id: number): Promise<WtStatus>
+  until(id: number, predicate: string, ms?: number): Promise<WtStatus>
+  closeSession(session: string): Promise<void>
   /** Closes every session the page opened. A row calls it before asserting the server is clean. */
-  closeSessions(): Promise<void>;
+  closeSessions(): Promise<void>
   discovery(
     endpoint: string,
     token: string,
-  ): Promise<{ status: number; cache: string | null; body: unknown }>;
-  close(): Promise<void>;
+  ): Promise<{ status: number; cache: string | null; body: unknown }>
+  close(): Promise<void>
 }
 
 /** The browser engine the rows run in. Chromium alone writes a net log. */
 export const engine: "chromium" | "firefox" = (() => {
-  const name = process.env.RELAY_ENGINE ?? "chromium";
-  if (name !== "chromium" && name !== "firefox") throw new Error(`unknown RELAY_ENGINE ${name}`);
-  return name;
-})();
-const launcher = { chromium, firefox }[engine];
+  const name = process.env.RELAY_ENGINE ?? "chromium"
+  if (name !== "chromium" && name !== "firefox") throw new Error(`unknown RELAY_ENGINE ${name}`)
+  return name
+})()
+const launcher = { chromium, firefox }[engine]
 
-let browser: Browser | undefined;
-const pages = new Set<WtPage>();
+let browser: Browser | undefined
+const pages = new Set<WtPage>()
 
 async function sharedBrowser(): Promise<Browser> {
   // Bun's test runner kills processes left by a failed row, the browser included.
-  if (!browser?.isConnected()) browser = await launcher.launch({ headless: true });
-  return browser;
+  if (!browser?.isConnected()) browser = await launcher.launch({ headless: true })
+  return browser
 }
 
 /** Closes every page and the browser. */
 export async function closeBrowser(): Promise<number> {
-  const open = pages.size;
-  await Promise.allSettled(Array.from(pages, (entry) => entry.close()));
-  await browser?.close();
-  browser = undefined;
-  return open;
+  const open = pages.size
+  await Promise.allSettled(Array.from(pages, (entry) => entry.close()))
+  await browser?.close()
+  browser = undefined
+  return open
 }
 
 /**
@@ -133,31 +133,31 @@ export async function closeBrowser(): Promise<number> {
 export async function wtPage(
   options: { netLog?: string; files?: Readonly<Record<string, string>> } = {},
 ): Promise<WtPage> {
-  refuseLate("page");
+  refuseLate("page")
   const server: Server = createServer((request, response) => {
-    const file = options.files?.[request.url ?? ""];
-    response.setHeader("content-type", file ? "text/javascript" : "text/html");
-    if (file) createReadStream(file).pipe(response);
-    else response.end("<!doctype html><title>relay conformance</title>");
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("page server address");
-  const origin = `http://127.0.0.1:${address.port}`;
+    const file = options.files?.[request.url ?? ""]
+    response.setHeader("content-type", file ? "text/javascript" : "text/html")
+    if (file) createReadStream(file).pipe(response)
+    else response.end("<!doctype html><title>relay conformance</title>")
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("page server address")
+  const origin = `http://127.0.0.1:${address.port}`
   const own =
     options.netLog && engine === "chromium"
       ? await chromium.launch({
           headless: true,
           args: [`--log-net-log=${options.netLog}`, "--net-log-capture-mode=Everything"],
         })
-      : undefined;
-  const context = await (own ?? (await sharedBrowser())).newContext();
-  const page = await context.newPage();
-  await page.goto(origin);
-  await page.evaluate(`window.fillPayload = ${fillPayload.toString()}`);
-  await page.evaluate(pageClient);
-  let closing: Promise<void> | undefined;
+      : undefined
+  const context = await (own ?? (await sharedBrowser())).newContext()
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.evaluate(`window.fillPayload = ${fillPayload.toString()}`)
+  await page.evaluate(pageClient)
+  let closing: Promise<void> | undefined
   const value: WtPage = {
     origin,
     page,
@@ -185,18 +185,18 @@ export async function wtPage(
       page.evaluate(([e, t]) => (window as any).relay.discovery(e, t), [endpoint, token]),
     close() {
       closing ??= (async () => {
-        pages.delete(value);
-        await context.close();
-        await own?.close();
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-      })();
-      return closing;
+        pages.delete(value)
+        await context.close()
+        await own?.close()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      })()
+      return closing
     },
-  };
-  pages.add(value);
+  }
+  pages.add(value)
   // The row that opened the page owns it; one opened after its row ended is closed at once.
-  onTeardown(() => value.close());
-  return value;
+  onTeardown(() => value.close())
+  return value
 }
 
 /**
@@ -426,30 +426,30 @@ export const pageClient = `(() => {
     closeSessions: async () => { sessions.clear(); for (const wt of Array.from(opened)) { try { wt.close(); } catch {} } opened.clear(); },
     closeSession: async (key) => { const pending = sessions.get(key); sessions.delete(key); (await pending?.catch(() => null))?.close(); },
   };
-})()`;
+})()`
 
 /** What a page's Chromium net log shows about its WebTransport sessions. */
 export interface WtNetLog {
   /** Client state transitions in order, e.g. `CONNECTING`, `CONNECTED`, `FAILED`. */
-  readonly states: readonly string[];
+  readonly states: readonly string[]
   /** Frames received on the CONNECT request stream (stream 0): the server's response, if any. */
-  readonly responseFrames: number;
+  readonly responseFrames: number
 }
 
 /** Reads a net log written by a page opened with `netLog`, after that page closed. */
 export async function readNetLog(file: string): Promise<WtNetLog> {
   const log = (await Bun.file(file).json()) as {
-    constants: { logEventTypes: Record<string, number> };
-    events: { type: number; params?: Record<string, unknown> }[];
-  };
-  const types = log.constants.logEventTypes;
-  const changed = types.QUIC_SESSION_WEBTRANSPORT_CLIENT_STATE_CHANGED;
-  const frame = types.QUIC_SESSION_STREAM_FRAME_RECEIVED;
+    constants: { logEventTypes: Record<string, number> }
+    events: { type: number; params?: Record<string, unknown> }[]
+  }
+  const types = log.constants.logEventTypes
+  const changed = types.QUIC_SESSION_WEBTRANSPORT_CLIENT_STATE_CHANGED
+  const frame = types.QUIC_SESSION_STREAM_FRAME_RECEIVED
   const states = log.events
     .filter((event) => event.type === changed)
-    .map((event) => String(event.params?.next_state));
+    .map((event) => String(event.params?.next_state))
   const responseFrames = log.events.filter(
     (event) => event.type === frame && event.params?.stream_id === 0,
-  ).length;
-  return { states, responseFrames };
+  ).length
+  return { states, responseFrames }
 }

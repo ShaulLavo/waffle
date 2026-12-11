@@ -1,20 +1,20 @@
-import { afterEach, expect, test } from "bun:test";
-import { controlLoad } from "../core/control/cells.ts";
-import { EINTR, EIO } from "../core/control/errno.ts";
-import { PARK_LANE_BYTES } from "../core/control/park-lane.ts";
-import { controlStore } from "../proc/control.ts";
-import { directoryState } from "../proc/directory.ts";
+import { afterEach, expect, test } from "bun:test"
+import { controlLoad } from "../core/control/cells.ts"
+import { EINTR, EIO } from "../core/control/errno.ts"
+import { PARK_LANE_BYTES } from "../core/control/park-lane.ts"
+import { controlStore } from "../proc/control.ts"
+import { directoryState } from "../proc/directory.ts"
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
   OwnerRequestLane,
-} from "../proc/owner/lane.ts";
-import { OwnerControlType } from "../proc/owner/message-types.ts";
-import { encodeOwnerSetpgid } from "../proc/owner/request-codec.ts";
-import { ProcessOwnerService } from "../proc/owner/service.ts";
-import type { OwnerRoot } from "../proc/owner/spawn.ts";
-import { PipePublicationRegistry } from "../proc/pipe/registry.ts";
-import { SignalDisposition, takeSignal } from "../proc/signals.ts";
+} from "../proc/owner/lane.ts"
+import { OwnerControlType } from "../proc/owner/message-types.ts"
+import { encodeOwnerSetpgid } from "../proc/owner/request-codec.ts"
+import { ProcessOwnerService } from "../proc/owner/service.ts"
+import type { OwnerRoot } from "../proc/owner/spawn.ts"
+import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
+import { SignalDisposition, takeSignal } from "../proc/signals.ts"
 import {
   decodeTtyEndpointReply,
   encodeOwnerTtyIoctl,
@@ -23,7 +23,7 @@ import {
   encodeOwnerTtyOpenpt,
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
-} from "../proc/tty/endpoint.ts";
+} from "../proc/tty/endpoint.ts"
 import {
   decodeTermios,
   encodeTermios,
@@ -31,10 +31,10 @@ import {
   TermiosLFlag,
   TtyIoctl,
   TtyOpenFlag,
-} from "../proc/tty/table.ts";
-import { Signal } from "../proc/types.ts";
-import { createWorkerProcessTransport } from "../proc/worker-client.ts";
-import { reserveOwnerChild } from "./owner-harness.ts";
+} from "../proc/tty/table.ts"
+import { Signal } from "../proc/types.ts"
+import { createWorkerProcessTransport } from "../proc/worker-client.ts"
+import { reserveOwnerChild } from "./owner-harness.ts"
 
 // A session leader whose terminal is its controlling terminal, with its own group in the
 // foreground, and a child in a process group of its own: a background job that is not orphaned,
@@ -44,45 +44,45 @@ import { reserveOwnerChild } from "./owner-harness.ts";
 // background write goes through, as on Linux for a thread that blocks them. The main image's
 // handlers run, so its read and write fail with EINTR.
 
-const ROOT_KEY = 1;
-const LEADER_IMAGE = 1;
-const MAIN_IMAGE = 2;
-const THREAD_IMAGE = 3;
-const WAIT_CAP_MS = 5000;
-const POLL_MS = 2;
-const READ_BYTES = 16;
-const EMPTY = new Uint8Array(0);
-const CALLER = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
+const ROOT_KEY = 1
+const LEADER_IMAGE = 1
+const MAIN_IMAGE = 2
+const THREAD_IMAGE = 3
+const WAIT_CAP_MS = 5000
+const POLL_MS = 2
+const READ_BYTES = 16
+const EMPTY = new Uint8Array(0)
+const CALLER = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 }
 
-const cleanup: (() => void)[] = [];
+const cleanup: (() => void)[] = []
 afterEach(() => {
-  for (const run of cleanup.splice(0)) run();
-});
+  for (const run of cleanup.splice(0)) run()
+})
 
 async function waitUntil(predicate: () => boolean): Promise<void> {
-  const deadline = performance.now() + WAIT_CAP_MS;
+  const deadline = performance.now() + WAIT_CAP_MS
   while (!predicate()) {
-    if (performance.now() >= deadline) throw new Error("timed out waiting for the owner");
-    await Bun.sleep(POLL_MS);
+    if (performance.now() >= deadline) throw new Error("timed out waiting for the owner")
+    await Bun.sleep(POLL_MS)
   }
 }
 
 /** A frame's result and reply, once the owner answered it on `lane`. */
 async function send(lane: OwnerRequestLane, frame: Uint8Array) {
-  const id = lane.publish(frame);
-  await waitUntil(() => lane.result(id) !== undefined);
-  return { res: lane.result(id)!, payload: lane.reply(id) };
+  const id = lane.publish(frame)
+  await waitUntil(() => lane.result(id) !== undefined)
+  return { res: lane.result(id)!, payload: lane.reply(id) }
 }
 
 /** The owner, the session leader's image, and the child's main and thread images. */
 function mountOwner() {
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
-  const leader = createWorkerProcessTransport({ capacity: 8 });
-  const pipes = new PipePublicationRegistry();
-  pipes.registerProcess(leader.pid);
-  const service = new ProcessOwnerService({ postMessage() {} });
-  cleanup.push(() => service.stop());
-  service.handle({ type: OwnerControlType.DOORBELL, doorbell });
+  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
+  const leader = createWorkerProcessTransport({ capacity: 8 })
+  const pipes = new PipePublicationRegistry()
+  pipes.registerProcess(leader.pid)
+  const service = new ProcessOwnerService({ postMessage() {} })
+  cleanup.push(() => service.stop())
+  service.handle({ type: OwnerControlType.DOORBELL, doorbell })
   service.handle({
     type: OwnerControlType.ROOT,
     key: ROOT_KEY,
@@ -93,9 +93,9 @@ function mountOwner() {
     identity: leader.identity,
     pipeRegistry: pipes.handle(),
     vfsAllocator: new SharedArrayBuffer(8),
-  });
+  })
   const register = (key: number, process: typeof leader, parkLane?: SharedArrayBuffer) => {
-    const area = allocateOwnerRequestArea();
+    const area = allocateOwnerRequestArea()
     service.handle({
       type: OwnerControlType.IMAGE,
       key,
@@ -109,13 +109,13 @@ function mountOwner() {
       lane: area.lane,
       body: area.body,
       ...(parkLane ? { parkLane } : {}),
-    });
-    return new OwnerRequestLane(area, doorbell);
-  };
-  const child = reserveOwnerChild(leader);
-  const leaderLane = register(LEADER_IMAGE, leader);
-  const main = register(MAIN_IMAGE, child, new SharedArrayBuffer(PARK_LANE_BYTES));
-  const threadArea = allocateOwnerRequestArea();
+    })
+    return new OwnerRequestLane(area, doorbell)
+  }
+  const child = reserveOwnerChild(leader)
+  const leaderLane = register(LEADER_IMAGE, leader)
+  const main = register(MAIN_IMAGE, child, new SharedArrayBuffer(PARK_LANE_BYTES))
+  const threadArea = allocateOwnerRequestArea()
   service.handle({
     type: OwnerControlType.ADMIT_THREAD,
     key: THREAD_IMAGE,
@@ -123,10 +123,10 @@ function mountOwner() {
     lane: threadArea.lane,
     body: threadArea.body,
     parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
-  });
-  const thread = new OwnerRequestLane(threadArea, doorbell);
-  const root = (service as unknown as { roots: Map<number, OwnerRoot> }).roots.get(ROOT_KEY)!;
-  return { leader, leaderLane, child, main, thread, root };
+  })
+  const thread = new OwnerRequestLane(threadArea, doorbell)
+  const root = (service as unknown as { roots: Map<number, OwnerRoot> }).roots.get(ROOT_KEY)!
+  return { leader, leaderLane, child, main, thread, root }
 }
 
 /**
@@ -135,53 +135,53 @@ function mountOwner() {
  * the child's `/dev/tty` endpoint.
  */
 async function backgroundChildCtty(owner: ReturnType<typeof mountOwner>): Promise<number> {
-  const { leader, leaderLane, child, main, root } = owner;
-  const master = decodeTtyEndpointReply((await send(leaderLane, encodeOwnerTtyOpenpt(0))).payload);
-  const unlock = encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, EMPTY);
-  expect((await send(leaderLane, unlock)).res).toBe(0);
-  const slaveOpen = await send(leaderLane, encodeOwnerTtyOpenPeer(master.endpointId, 0));
-  expect(slaveOpen.res).toBe(0);
-  const slave = decodeTtyEndpointReply(slaveOpen.payload).endpointId;
-  const got = await send(leaderLane, encodeOwnerTtyIoctl(slave, TtyIoctl.TCGETS, 0, EMPTY));
-  const termios = decodeTermios(got.payload);
-  const tostop = new Uint8Array(TERMIOS_BYTES);
-  encodeTermios({ ...termios, lflag: termios.lflag | TermiosLFlag.TOSTOP }, tostop);
-  const setTermios = encodeOwnerTtyIoctl(slave, TtyIoctl.TCSETS, 0, tostop);
-  expect((await send(leaderLane, setTermios)).res).toBe(0);
-  const childPid = directoryState(child).processIdentity.pid;
-  root.ttys.onSpawnProcess(directoryState(leader).processIdentity.pid, childPid, false);
-  expect((await send(leaderLane, encodeOwnerSetpgid(childPid, childPid))).res).toBe(0);
-  const ctty = await send(main, encodeOwnerTtyOpenCtty(TtyOpenFlag.NOCTTY));
-  expect(ctty.res).toBe(0);
-  return decodeTtyEndpointReply(ctty.payload).endpointId;
+  const { leader, leaderLane, child, main, root } = owner
+  const master = decodeTtyEndpointReply((await send(leaderLane, encodeOwnerTtyOpenpt(0))).payload)
+  const unlock = encodeOwnerTtyIoctl(master.endpointId, TtyIoctl.TIOCSPTLCK, 0, EMPTY)
+  expect((await send(leaderLane, unlock)).res).toBe(0)
+  const slaveOpen = await send(leaderLane, encodeOwnerTtyOpenPeer(master.endpointId, 0))
+  expect(slaveOpen.res).toBe(0)
+  const slave = decodeTtyEndpointReply(slaveOpen.payload).endpointId
+  const got = await send(leaderLane, encodeOwnerTtyIoctl(slave, TtyIoctl.TCGETS, 0, EMPTY))
+  const termios = decodeTermios(got.payload)
+  const tostop = new Uint8Array(TERMIOS_BYTES)
+  encodeTermios({ ...termios, lflag: termios.lflag | TermiosLFlag.TOSTOP }, tostop)
+  const setTermios = encodeOwnerTtyIoctl(slave, TtyIoctl.TCSETS, 0, tostop)
+  expect((await send(leaderLane, setTermios)).res).toBe(0)
+  const childPid = directoryState(child).processIdentity.pid
+  root.ttys.onSpawnProcess(directoryState(leader).processIdentity.pid, childPid, false)
+  expect((await send(leaderLane, encodeOwnerSetpgid(childPid, childPid))).res).toBe(0)
+  const ctty = await send(main, encodeOwnerTtyOpenCtty(TtyOpenFlag.NOCTTY))
+  expect(ctty.res).toBe(0)
+  return decodeTtyEndpointReply(ctty.payload).endpointId
 }
 
 test("a background thread's terminal read fails with EIO while its process handles SIGTTIN", async () => {
-  const owner = mountOwner();
-  const tty = await backgroundChildCtty(owner);
-  const signals = directoryState(owner.child).signals;
-  controlStore(signals.signalState, Signal.SIGTTIN, SignalDisposition.HANDLE);
+  const owner = mountOwner()
+  const tty = await backgroundChildCtty(owner)
+  const signals = directoryState(owner.child).signals
+  controlStore(signals.signalState, Signal.SIGTTIN, SignalDisposition.HANDLE)
 
   // The handler runs on the main image only: the thread counts SIGTTIN as blocked.
-  const read = encodeOwnerTtyRead(tty, READ_BYTES, false);
-  expect((await send(owner.thread, read)).res).toBe(-EIO);
-  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(0);
+  const read = encodeOwnerTtyRead(tty, READ_BYTES, false)
+  expect((await send(owner.thread, read)).res).toBe(-EIO)
+  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(0)
 
   // The main image's read signals its group, and fails with EINTR for the handler.
-  expect((await send(owner.main, read)).res).toBe(-EINTR);
-  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(Signal.SIGTTIN);
-});
+  expect((await send(owner.main, read)).res).toBe(-EINTR)
+  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(Signal.SIGTTIN)
+})
 
 test("a background thread's terminal write goes through under TOSTOP while its process handles SIGTTOU", async () => {
-  const owner = mountOwner();
-  const tty = await backgroundChildCtty(owner);
-  const signals = directoryState(owner.child).signals;
-  controlStore(signals.signalState, Signal.SIGTTOU, SignalDisposition.HANDLE);
+  const owner = mountOwner()
+  const tty = await backgroundChildCtty(owner)
+  const signals = directoryState(owner.child).signals
+  controlStore(signals.signalState, Signal.SIGTTOU, SignalDisposition.HANDLE)
 
-  const write = encodeOwnerTtyWrite(tty, new TextEncoder().encode("x"), false);
-  expect((await send(owner.thread, write)).res).toBe(1);
-  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(0);
+  const write = encodeOwnerTtyWrite(tty, new TextEncoder().encode("x"), false)
+  expect((await send(owner.thread, write)).res).toBe(1)
+  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(0)
 
-  expect((await send(owner.main, write)).res).toBe(-EINTR);
-  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(Signal.SIGTTOU);
-});
+  expect((await send(owner.main, write)).res).toBe(-EINTR)
+  expect(takeSignal(signals.signalState, signals.interrupt)).toBe(Signal.SIGTTOU)
+})

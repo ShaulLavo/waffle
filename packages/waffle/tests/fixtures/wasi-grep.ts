@@ -1,4 +1,4 @@
-import wabt from "wabt";
+import wabt from "wabt"
 
 // Minimal WASI Preview 1 `grep PATTERN FILE` for Vite quickstart bundle tests.
 // Reads PATTERN (argv[1]) and FILE (argv[2]) under root preopen fd 3, writes matching lines
@@ -131,14 +131,14 @@ const grepWat = `(module
         (local.set $pos (local.get $nextPos))
         (br $lines)))
     (if (i32.eqz (local.get $matched)) (then (call $proc_exit (i32.const 1))))))
-`;
+`
 
 export async function wasiGrep(): Promise<Uint8Array> {
-  const compiler = await wabt();
-  const module = compiler.parseWat("grep.wat", grepWat);
+  const compiler = await wabt()
+  const module = compiler.parseWat("grep.wat", grepWat)
   try {
-    return Uint8Array.from(module.toBinary({}).buffer);
+    return Uint8Array.from(module.toBinary({}).buffer)
   } finally {
-    module.destroy();
+    module.destroy()
   }
 }

@@ -1,4 +1,4 @@
-import type { FileHandle } from "../core/filesystem.js";
+import type { FileHandle } from "../core/filesystem.js"
 
 /** @public Lifecycle status reported by the shared filesystem state observer. */
 export const SharedFilesystemStatus = {
@@ -7,14 +7,14 @@ export const SharedFilesystemStatus = {
   Ready: "ready",
   Failed: "failed",
   Disposed: "disposed",
-} as const;
+} as const
 export type SharedFilesystemStatus =
-  (typeof SharedFilesystemStatus)[keyof typeof SharedFilesystemStatus];
+  (typeof SharedFilesystemStatus)[keyof typeof SharedFilesystemStatus]
 
 export interface SharedFilesystemState {
-  readonly status: SharedFilesystemStatus;
-  readonly error?: Error;
-  readonly lockGrantedAt?: number;
+  readonly status: SharedFilesystemStatus
+  readonly error?: Error
+  readonly lockGrantedAt?: number
 }
 
 /**
@@ -23,22 +23,22 @@ export interface SharedFilesystemState {
  */
 export type SharedFilesystemStateObserver = (
   state: SharedFilesystemState,
-) => void | PromiseLike<void>;
+) => void | PromiseLike<void>
 
 export interface StatOptions {
-  readonly follow?: boolean;
+  readonly follow?: boolean
 }
 
 export interface DirectoryHandleLease {
-  readonly handle: FileHandle;
-  release(): void;
+  readonly handle: FileHandle
+  release(): void
 }
 
 export type ResolvedEntry = { readonly path: string } & (
   | { readonly kind: "file" | "dir" | "socket" | "fifo" }
   | { readonly kind: "symlink"; readonly target: string }
-);
+)
 
 export interface RemoveCondition {
-  readonly ifContent: Uint8Array;
+  readonly ifContent: Uint8Array
 }

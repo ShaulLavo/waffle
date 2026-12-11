@@ -1,35 +1,35 @@
-import type { LinkPlanSource } from "../../link/index.js";
+import type { LinkPlanSource } from "../../link/index.js"
 
 const u32 = (n: number): number[] =>
-  n < 128 ? [n] : [(n % 128) + 128].concat(u32(Math.floor(n / 128)));
+  n < 128 ? [n] : [(n % 128) + 128].concat(u32(Math.floor(n / 128)))
 const text = (value: string) => {
-  const bytes = new TextEncoder().encode(value);
-  return u32(bytes.length).concat(Array.from(bytes));
-};
-const vector = (items: readonly number[][]) => u32(items.length).concat(items.flat());
-const section = (id: number, bytes: number[]) => [id].concat(u32(bytes.length), bytes);
+  const bytes = new TextEncoder().encode(value)
+  return u32(bytes.length).concat(Array.from(bytes))
+}
+const vector = (items: readonly number[][]) => u32(items.length).concat(items.flat())
+const section = (id: number, bytes: number[]) => [id].concat(u32(bytes.length), bytes)
 const binary = (...sections: number[][]) =>
-  new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0].concat(sections.flat()));
+  new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0].concat(sections.flat()))
 const type = (params: number[], results: number[] = []) =>
-  [0x60].concat(vector(params.map((value) => [value])), vector(results.map((value) => [value])));
+  [0x60].concat(vector(params.map((value) => [value])), vector(results.map((value) => [value])))
 const imp = (module: string, name: string, descriptor: number[]) =>
-  text(module).concat(text(name), descriptor);
-const exp = (name: string, kind: number, index: number) => text(name).concat([kind], u32(index));
-const body = (ops: number[]) => u32(ops.length + 2).concat([0], ops, [0x0b]);
+  text(module).concat(text(name), descriptor)
+const exp = (name: string, kind: number, index: number) => text(name).concat([kind], u32(index))
+const body = (ops: number[]) => u32(ops.length + 2).concat([0], ops, [0x0b])
 
 export function coreSource(
   writeSentinel: boolean,
   passive = false,
   bounds = false,
 ): Uint8Array<ArrayBuffer> {
-  const counter = bounds ? 5 : 3;
-  const tls = counter + 1;
+  const counter = bounds ? 5 : 3
+  const tls = counter + 1
   const info = vector(
     ["__stack_low", "__stack_high"].map((name) => text("env").concat(text(name), [17])),
-  );
+  )
   const memoryStage = [0x23, 1, 0x24, tls].concat(
     writeSentinel ? [0x23, tls, 0x41, 42, 0x36, 2, 0, 0x41, 1, 0x10, 1] : [0x41, 1, 0x10, 1],
-  );
+  )
   return binary(
     section(0, text("dylink.0").concat([1, 4, 16, 2, 0, 0], bounds ? section(4, info) : [])),
     section(1, vector([type([]), type([0x7f]), type([0x7f, 0x7f], [0x7f]), type([], [0x7f])])),
@@ -92,7 +92,7 @@ export function coreSource(
       ]),
     ),
     ...(passive ? [section(11, vector([[1, 1, 42]]))] : []),
-  );
+  )
 }
 
 export function sideSource(relocation = false): Uint8Array<ArrayBuffer> {
@@ -141,7 +141,7 @@ export function sideSource(relocation = false): Uint8Array<ArrayBuffer> {
         body([0x23, 4, 0x28, 2, 0]),
       ]),
     ),
-  );
+  )
 }
 
 export function source(writeSentinel = false, bounds = false): LinkPlanSource {
@@ -165,5 +165,5 @@ export function source(writeSentinel = false, bounds = false): LinkPlanSource {
       },
     ],
     reserve: "bun_core_alloc",
-  };
+  }
 }

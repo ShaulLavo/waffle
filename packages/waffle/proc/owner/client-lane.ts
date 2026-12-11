@@ -1,22 +1,22 @@
-import type { OwnerSpawnTicket } from "../abi.js";
-import { type ControlCells, controlLoad, isOwnerFaulted } from "../control.js";
+import type { OwnerSpawnTicket } from "../abi.js"
+import { type ControlCells, controlLoad, isOwnerFaulted } from "../control.js"
 import {
   directoryLogicalMembers,
   directoryMembershipEligible,
   isCollectedProcess,
   type directoryState,
-} from "../directory.js";
+} from "../directory.js"
 import {
   atomicsLoad,
   atomicsWait,
   WeakMapConstructor,
   weakMapGet,
   weakMapSet,
-} from "../intrinsics.ts";
-import { ProcessErrno, ProcessError } from "../types.js";
-import type { WorkerProcessOwner } from "../worker-client.js";
-import { OwnerAttachmentPort, type SpawnAttachment } from "./attachment.js";
-import { OwnerRequestLane } from "./lane.js";
+} from "../intrinsics.ts"
+import { ProcessErrno, ProcessError } from "../types.js"
+import type { WorkerProcessOwner } from "../worker-client.js"
+import { OwnerAttachmentPort, type SpawnAttachment } from "./attachment.js"
+import { OwnerRequestLane } from "./lane.js"
 
 /**
  * One request is outstanding per owner lane. Every client over a lane in this realm shares one
@@ -24,22 +24,22 @@ import { OwnerRequestLane } from "./lane.js";
  * as busy. A guest image has one client and one blocking caller, so it never queues.
  */
 export interface OwnerLaneTurns {
-  readonly lane: OwnerRequestLane;
-  tail: Promise<unknown>;
+  readonly lane: OwnerRequestLane
+  tail: Promise<unknown>
 }
 
-const ownerLanes = new WeakMapConstructor<SharedArrayBuffer, OwnerLaneTurns>();
+const ownerLanes = new WeakMapConstructor<SharedArrayBuffer, OwnerLaneTurns>()
 
 export function ownerLaneTurns(owner: WorkerProcessOwner): OwnerLaneTurns {
-  const existing = weakMapGet(ownerLanes, owner.lane);
-  if (existing) return existing;
-  const area = { lane: owner.lane, body: owner.body };
+  const existing = weakMapGet(ownerLanes, owner.lane)
+  if (existing) return existing
+  const area = { lane: owner.lane, body: owner.body }
   const created = {
     lane: new OwnerRequestLane(area, owner.doorbell, owner.kick),
     tail: Promise.resolve(),
-  };
-  weakMapSet(ownerLanes, owner.lane, created);
-  return created;
+  }
+  weakMapSet(ownerLanes, owner.lane, created)
+  return created
 }
 
 function checkOwnerImageReady(
@@ -48,10 +48,10 @@ function checkOwnerImageReady(
   generation: number,
   checkAlive: () => void,
 ): void {
-  if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+  if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted")
   if (controlLoad(admission) !== generation)
-    throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
-  checkAlive();
+    throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current")
+  checkAlive()
 }
 
 export function publishOwnerSpawnTicket(
@@ -63,36 +63,36 @@ export function publishOwnerSpawnTicket(
   attachment: SpawnAttachment | undefined,
   onSpawned?: () => void,
 ): OwnerSpawnTicket {
-  if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+  if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted")
   if (controlLoad(admission) !== generation)
-    throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
-  lane.checkIdle();
+    throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current")
+  lane.checkIdle()
   const attachments = attachment
     ? new OwnerAttachmentPort(owner.attachments, () => lane.announce())
-    : undefined;
+    : undefined
   const id = lane.publish(
     body,
     attachment ? (next) => attachments!.postAttach(next, attachment) : undefined,
-  );
+  )
   return {
     poll: () => {
-      const result = lane.result(id);
+      const result = lane.result(id)
       if (result === undefined) {
-        if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+        if (isOwnerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted")
         if (controlLoad(admission) !== generation)
-          throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
-        return undefined;
+          throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current")
+        return undefined
       }
-      if (result < 0) throw new ProcessError(-result, "spawn refused");
-      onSpawned?.();
-      return result;
+      if (result < 0) throw new ProcessError(-result, "spawn refused")
+      onSpawned?.()
+      return result
     },
     cancel: () => {
-      if (!lane.cancel(id)) return false;
-      attachments?.postWithdrawn(id);
-      return true;
+      if (!lane.cancel(id)) return false
+      attachments?.postWithdrawn(id)
+      return true
     },
-  };
+  }
 }
 
 function readEligibleMembershipWord(
@@ -100,13 +100,13 @@ function readEligibleMembershipWord(
   rootPid: number,
   index: 0 | 1,
 ): number | undefined {
-  if (entry.rootPid !== rootPid || !directoryMembershipEligible(entry)) return undefined;
+  if (entry.rootPid !== rootPid || !directoryMembershipEligible(entry)) return undefined
   try {
-    const value = controlLoad(entry.membership, index);
-    return value !== 0 ? value : undefined;
+    const value = controlLoad(entry.membership, index)
+    return value !== 0 ? value : undefined
   } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return undefined;
+    if (!isCollectedProcess(error)) throw error
+    return undefined
   }
 }
 
@@ -119,16 +119,16 @@ export function sampleDirectoryMembershipWord(
   index: 0 | 1,
 ): number | undefined {
   if (pid === 0 || pid === selfLogicalPid) {
-    if (!directoryMembershipEligible(self)) return undefined;
-    const own = controlLoad(self.membership, index);
-    return own !== 0 ? own : undefined;
+    if (!directoryMembershipEligible(self)) return undefined
+    const own = controlLoad(self.membership, index)
+    return own !== 0 ? own : undefined
   }
-  const rows = directoryLogicalMembers(directory, pid);
+  const rows = directoryLogicalMembers(directory, pid)
   for (let row = 0; row < rows.length; row++) {
-    const found = readEligibleMembershipWord(rows[row]!, self.rootPid, index);
-    if (found !== undefined) return found;
+    const found = readEligibleMembershipWord(rows[row]!, self.rootPid, index)
+    if (found !== undefined) return found
   }
-  return undefined;
+  return undefined
 }
 
 function awaitOwnerReplyLoop(
@@ -142,14 +142,14 @@ function awaitOwnerReplyLoop(
   checkAlive: () => void,
 ): Uint8Array {
   for (;;) {
-    const sequence = atomicsLoad(wake, 0);
-    const result = lane.result(id);
+    const sequence = atomicsLoad(wake, 0)
+    const result = lane.result(id)
     if (result !== undefined) {
-      if (result < 0) throw new ProcessError(-result, failureMessage);
-      return lane.reply(id);
+      if (result < 0) throw new ProcessError(-result, failureMessage)
+      return lane.reply(id)
     }
-    checkOwnerImageReady(owner, admission, generation, checkAlive);
-    atomicsWait(wake, 0, sequence);
+    checkOwnerImageReady(owner, admission, generation, checkAlive)
+    atomicsWait(wake, 0, sequence)
   }
 }
 
@@ -164,9 +164,9 @@ export function runOwnerReplyBlocking(
   failureMessage: string,
   checkAlive: () => void,
 ): Uint8Array {
-  checkOwnerImageReady(owner, admission, generation, checkAlive);
-  lane.checkIdle();
-  const id = lane.publish(body);
+  checkOwnerImageReady(owner, admission, generation, checkAlive)
+  lane.checkIdle()
+  const id = lane.publish(body)
   try {
     return awaitOwnerReplyLoop(
       owner,
@@ -177,9 +177,9 @@ export function runOwnerReplyBlocking(
       id,
       failureMessage,
       checkAlive,
-    );
+    )
   } catch (error) {
-    lane.cancel(id);
-    throw error;
+    lane.cancel(id)
+    throw error
   }
 }

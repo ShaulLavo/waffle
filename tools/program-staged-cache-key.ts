@@ -1,19 +1,19 @@
-import assert from "node:assert/strict";
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { programLocaleImplementation } from "./program-locales/prepare.ts";
+import assert from "node:assert/strict"
+import { readFileSync, realpathSync } from "node:fs"
+import { resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import { programLocaleImplementation } from "./program-locales/prepare.ts"
 import {
   isStagedProgramFamily,
   sha256,
   stagedProgramFamilies,
   type StagedProgramFamily,
-} from "./staged-cache-snapshot.ts";
+} from "./staged-cache-snapshot.ts"
 export {
   isStagedProgramFamily,
   stagedProgramFamilies,
   type StagedProgramFamily,
-} from "./staged-cache-snapshot.ts";
+} from "./staged-cache-snapshot.ts"
 import {
   defaultBuildEnvPattern,
   effectiveBuildEnv,
@@ -31,43 +31,43 @@ import {
   type NodeToolchainFingerprint,
   type WasiSdkFingerprint,
   type WasmOptFingerprint,
-} from "./staged-cache-primitives.ts";
+} from "./staged-cache-primitives.ts"
 
 export interface FamilyKeySpec {
-  readonly family: StagedProgramFamily;
-  readonly needsCargo: boolean;
-  readonly needsNativeCc: boolean;
-  readonly needsBison: boolean;
-  readonly needsCmakeNinja: boolean;
-  readonly needsLocales: boolean;
-  readonly stepPattern: RegExp;
-  readonly requiredAnchors: readonly string[];
-  readonly trackedInputPaths: readonly string[];
+  readonly family: StagedProgramFamily
+  readonly needsCargo: boolean
+  readonly needsNativeCc: boolean
+  readonly needsBison: boolean
+  readonly needsCmakeNinja: boolean
+  readonly needsLocales: boolean
+  readonly stepPattern: RegExp
+  readonly requiredAnchors: readonly string[]
+  readonly trackedInputPaths: readonly string[]
 }
 
 export interface FamilyStagedKeyToolchains {
-  readonly node: NodeToolchainFingerprint;
-  readonly bun: { readonly version: string; readonly revision: string };
-  readonly wasiSdk: WasiSdkFingerprint;
-  readonly wasmOpt: WasmOptFingerprint;
-  readonly compiler?: CompilerFingerprint;
-  readonly cargo?: CargoToolchainFingerprint;
-  readonly cc?: HostToolFingerprint;
-  readonly bison?: HostToolFingerprint;
-  readonly cmake?: HostToolFingerprint;
-  readonly ninja?: HostToolFingerprint;
-  readonly locales?: unknown;
+  readonly node: NodeToolchainFingerprint
+  readonly bun: { readonly version: string; readonly revision: string }
+  readonly wasiSdk: WasiSdkFingerprint
+  readonly wasmOpt: WasmOptFingerprint
+  readonly compiler?: CompilerFingerprint
+  readonly cargo?: CargoToolchainFingerprint
+  readonly cc?: HostToolFingerprint
+  readonly bison?: HostToolFingerprint
+  readonly cmake?: HostToolFingerprint
+  readonly ninja?: HostToolFingerprint
+  readonly locales?: unknown
 }
 
 export interface ProgramStagedKeyOptions {
-  readonly root?: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly workflowText?: string;
-  readonly toolchains?: FamilyStagedKeyToolchains;
-  readonly fileHashes?: readonly { readonly path: string; readonly sha256: string }[];
+  readonly root?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly workflowText?: string
+  readonly toolchains?: FamilyStagedKeyToolchains
+  readonly fileHashes?: readonly { readonly path: string; readonly sha256: string }[]
 }
 
-const workspaceRoot = resolve(import.meta.dirname, "..");
+const workspaceRoot = resolve(import.meta.dirname, "..")
 
 const sharedBaseInputs: readonly string[] = [
   "bun.lock",
@@ -96,7 +96,7 @@ const sharedBaseInputs: readonly string[] = [
   "tools/program-staged-cache-key.ts",
   "tools/program-staged-cache.ts",
   "tools/wasi-command-startup-inventory.ts",
-];
+]
 
 const sharedRustInputs: readonly string[] = [
   ".cargo",
@@ -106,12 +106,12 @@ const sharedRustInputs: readonly string[] = [
   ".github/actions/rust-build-cache",
   "packages/program-support",
   "packages/process-consumer",
-];
+]
 
-const sharedLocaleInputs: readonly string[] = ["tools/program-locales"];
+const sharedLocaleInputs: readonly string[] = ["tools/program-locales"]
 
 const sharedStepBase =
-  "staged-cache|program-optimizer|wasi-sdk|wasi-libc|setup-tools|GITHUB_ENV|GITHUB_PATH";
+  "staged-cache|program-optimizer|wasi-sdk|wasi-libc|setup-tools|GITHUB_ENV|GITHUB_PATH"
 
 export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>> = {
   tar: {
@@ -144,7 +144,10 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
     needsBison: false,
     needsCmakeNinja: true,
     needsLocales: false,
-    stepPattern: new RegExp(`git-wasi|git_wasi|ubuntu-main-archive|ninja-build|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(
+      `git-wasi|git_wasi|ubuntu-main-archive|ninja-build|${sharedStepBase}`,
+      "i",
+    ),
     requiredAnchors: [
       "setup-tools",
       "ubuntu-main-archive",
@@ -278,7 +281,10 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
     needsBison: false,
     needsCmakeNinja: false,
     needsLocales: true,
-    stepPattern: new RegExp(`findutils|xargs|rust-build-cache|rust-toolchain|${sharedStepBase}`, "i"),
+    stepPattern: new RegExp(
+      `findutils|xargs|rust-build-cache|rust-toolchain|${sharedStepBase}`,
+      "i",
+    ),
     requiredAnchors: [
       "setup-tools",
       "wasi-sdk",
@@ -293,10 +299,10 @@ export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>
       "packages/findutils",
     ]),
   },
-};
+}
 
 export function extractFamilyProducerRecipe(family: StagedProgramFamily, workflowText: string) {
-  const spec = familyKeySpecs[family];
+  const spec = familyKeySpecs[family]
   return extractProgramsProducerRecipe({
     workflowText,
     keyStepId: `${family}-staged-key`,
@@ -305,7 +311,7 @@ export function extractFamilyProducerRecipe(family: StagedProgramFamily, workflo
     requiredAnchors: spec.requiredAnchors,
     label: family,
     envPattern: defaultBuildEnvPattern,
-  });
+  })
 }
 
 function measureFamilyToolchains(
@@ -313,7 +319,7 @@ function measureFamilyToolchains(
   root: string,
   env: NodeJS.ProcessEnv,
 ): FamilyStagedKeyToolchains {
-  const cargoTool = spec.needsCargo ? measureCargoToolchain(root, env) : undefined;
+  const cargoTool = spec.needsCargo ? measureCargoToolchain(root, env) : undefined
   return {
     node: measureNodeToolchain(root, env),
     bun: { version: Bun.version, revision: Bun.revision },
@@ -329,7 +335,7 @@ function measureFamilyToolchains(
         }
       : {}),
     ...(spec.needsLocales ? { locales: programLocaleImplementation() } : {}),
-  };
+  }
 }
 
 /** Computes the exact-input staged cache key for one non-Coreutils WASI program family. */
@@ -337,15 +343,15 @@ export function programStagedCacheKey(
   family: StagedProgramFamily,
   options: ProgramStagedKeyOptions = {},
 ): string {
-  const spec = familyKeySpecs[family];
-  const root = realpathSync(resolve(options.root ?? workspaceRoot));
-  const env = options.env ?? process.env;
-  const runnerOs = requiredEnv(env, "RUNNER_OS");
-  const runnerArch = requiredEnv(env, "RUNNER_ARCH");
-  const imageOs = requiredEnv(env, "ImageOS");
-  const imageVersion = requiredEnv(env, "ImageVersion");
+  const spec = familyKeySpecs[family]
+  const root = realpathSync(resolve(options.root ?? workspaceRoot))
+  const env = options.env ?? process.env
+  const runnerOs = requiredEnv(env, "RUNNER_OS")
+  const runnerArch = requiredEnv(env, "RUNNER_ARCH")
+  const imageOs = requiredEnv(env, "ImageOS")
+  const imageVersion = requiredEnv(env, "ImageVersion")
   const workflowText =
-    options.workflowText ?? readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+    options.workflowText ?? readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8")
 
   const payload = {
     schema: `waffle-program-staged-key/v1/${family}`,
@@ -360,17 +366,17 @@ export function programStagedCacheKey(
     toolchains: options.toolchains ?? measureFamilyToolchains(spec, root, env),
     effectiveEnv: effectiveBuildEnv(env),
     files: options.fileHashes ?? hashTrackedInputs(root, spec.trackedInputPaths, family),
-  };
+  }
 
-  const digest = sha256(JSON.stringify(payload));
-  return `${runnerOs}-${runnerArch}-${imageOs}-${imageVersion}-${family}-staged-v1-${digest}`;
+  const digest = sha256(JSON.stringify(payload))
+  return `${runnerOs}-${runnerArch}-${imageOs}-${imageVersion}-${family}-staged-v1-${digest}`
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const family = process.argv[2];
+  const family = process.argv[2]
   assert.ok(
     process.argv.length === 3 && family && isStagedProgramFamily(family),
     `Usage: bun tools/program-staged-cache-key.ts <${stagedProgramFamilies.join("|")}>`,
-  );
-  console.log(programStagedCacheKey(family, { root: workspaceRoot }));
+  )
+  console.log(programStagedCacheKey(family, { root: workspaceRoot }))
 }

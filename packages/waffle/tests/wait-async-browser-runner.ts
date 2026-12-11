@@ -1,5 +1,5 @@
-import { resolve } from "node:path";
-import { engines, runIsolatedPages } from "./isolated-page-runner.js";
+import { resolve } from "node:path"
+import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 
 // Timed Atomics.waitAsync under racing notifies in Chromium, Firefox and WebKit.
 await runIsolatedPages({
@@ -15,8 +15,8 @@ await runIsolatedPages({
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   evaluate: (page) =>
     page.evaluate(async () => {
-      const path = "/tests.js";
-      const fixture: typeof import("./wait-async-browser.js") = await import(path);
-      return fixture.waitAsyncBrowserCases();
+      const path = "/tests.js"
+      const fixture: typeof import("./wait-async-browser.js") = await import(path)
+      return fixture.waitAsyncBrowserCases()
     }),
-});
+})

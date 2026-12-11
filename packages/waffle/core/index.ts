@@ -1,5 +1,5 @@
-export { Wasi, WasiExit } from "./wasi.js";
-export { type Stream } from "./descriptors.js";
+export { Wasi, WasiExit } from "./wasi.js"
+export { type Stream } from "./descriptors.js"
 export type {
   FileSystem,
   FileHandle,
@@ -7,5 +7,5 @@ export type {
   FileTime,
   DirectoryEntry,
   ResolvedPath,
-} from "./filesystem.js";
-export { normalize, dirname } from "./path.js";
+} from "./filesystem.js"
+export { normalize, dirname } from "./path.js"

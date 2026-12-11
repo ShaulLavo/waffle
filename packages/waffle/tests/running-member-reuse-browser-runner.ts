@@ -1,7 +1,7 @@
-import { resolve } from "node:path";
-import type { Page } from "playwright";
-import { engines, runIsolatedPages, type IsolatedPageContext } from "./isolated-page-runner.js";
-import type { Attack, RunningMemberOptions } from "./running-member-reuse-browser.js";
+import { resolve } from "node:path"
+import type { Page } from "playwright"
+import { engines, runIsolatedPages, type IsolatedPageContext } from "./isolated-page-runner.js"
+import type { Attack, RunningMemberOptions } from "./running-member-reuse-browser.js"
 
 // Plan group-futex-retirement, gap 1: a member terminated while running guest code must not
 // write into pages the owner already handed to a live sibling, and a member terminated while
@@ -9,43 +9,43 @@ import type { Attack, RunningMemberOptions } from "./running-member-reuse-browse
 // chunk size. WebKit never stops a terminated busy guest that does not poll, and its threads
 // outlive their page and context: every busy case runs after all other cases, each in its own
 // freshly launched browser closed right after, and WebKit runs fewer of them with a short cap.
-const repetitions = Number(process.env.RUNNING_MEMBER_REPETITIONS ?? 6);
-const pageSizes = [1, 4];
+const repetitions = Number(process.env.RUNNING_MEMBER_REPETITIONS ?? 6)
+const pageSizes = [1, 4]
 
 interface Report {
-  readonly runs: number;
-  readonly hits: number;
-  readonly reusedBeforeProof?: number;
-  readonly notQuarantined?: number;
-  readonly grewAfterTerminate?: number;
-  readonly extraLocks?: number;
-  readonly proven?: number;
-  readonly reusedAfterProof?: number;
-  readonly reusedAtOnce?: number;
-  readonly missedAttacks?: number;
-  readonly unprovable?: number;
+  readonly runs: number
+  readonly hits: number
+  readonly reusedBeforeProof?: number
+  readonly notQuarantined?: number
+  readonly grewAfterTerminate?: number
+  readonly extraLocks?: number
+  readonly proven?: number
+  readonly reusedAfterProof?: number
+  readonly reusedAtOnce?: number
+  readonly missedAttacks?: number
+  readonly unprovable?: number
 }
-type Entry = "runningMemberReuse" | "parkedMemberReuse";
+type Entry = "runningMemberReuse" | "parkedMemberReuse"
 
 /** Chromium and Firefox must prove every busy exit; WebKit only must not reuse early. */
 function failures(name: string, report: Report, expected: number, proofRequired: boolean) {
-  const found: string[] = [];
-  const proven = report.proven ?? 0;
-  if (report.runs !== expected) found.push(`ran ${report.runs} of ${expected}`);
-  if (report.reusedBeforeProof) found.push(`${report.reusedBeforeProof} reused before proof`);
-  if (report.notQuarantined) found.push(`${report.notQuarantined} not quarantined`);
+  const found: string[] = []
+  const proven = report.proven ?? 0
+  if (report.runs !== expected) found.push(`ran ${report.runs} of ${expected}`)
+  if (report.reusedBeforeProof) found.push(`${report.reusedBeforeProof} reused before proof`)
+  if (report.notQuarantined) found.push(`${report.notQuarantined} not quarantined`)
   if (report.grewAfterTerminate)
-    found.push(`${report.grewAfterTerminate} grew shared memory after terminate()`);
-  if (report.extraLocks) found.push(`${report.extraLocks} left an extra exit lock`);
-  if (report.hits) found.push(`${report.hits} terminated-member writes reached a reused chunk`);
+    found.push(`${report.grewAfterTerminate} grew shared memory after terminate()`)
+  if (report.extraLocks) found.push(`${report.extraLocks} left an extra exit lock`)
+  if (report.hits) found.push(`${report.hits} terminated-member writes reached a reused chunk`)
   if (proofRequired && proven !== report.runs)
-    found.push(`${report.runs - proven} exits never proven`);
+    found.push(`${report.runs - proven} exits never proven`)
   if (proven !== (report.reusedAfterProof ?? 0))
-    found.push(`${proven - (report.reusedAfterProof ?? 0)} proven chunks not reused`);
+    found.push(`${proven - (report.reusedAfterProof ?? 0)} proven chunks not reused`)
   if (report.reusedAtOnce !== undefined && report.reusedAtOnce !== report.runs)
-    found.push(`${report.runs - report.reusedAtOnce} parked chunks not reused at once`);
-  if (report.missedAttacks) found.push(`${report.missedAttacks} attacks found no lock to take`);
-  return found.map((failure) => `${name}: ${failure}`);
+    found.push(`${report.runs - report.reusedAtOnce} parked chunks not reused at once`)
+  if (report.missedAttacks) found.push(`${report.missedAttacks} attacks found no lock to take`)
+  return found.map((failure) => `${name}: ${failure}`)
 }
 
 /**
@@ -59,52 +59,52 @@ function attackFailures(
   expected: number,
   proofRequired: boolean,
 ) {
-  if (attack !== "steal-anchors") return failures(name, report, expected, proofRequired);
-  const found = failures(name, report, expected, false);
-  if (report.proven) found.push(`${name}: ${report.proven} exits proven without an anchor`);
+  if (attack !== "steal-anchors") return failures(name, report, expected, proofRequired)
+  const found = failures(name, report, expected, false)
+  if (report.proven) found.push(`${name}: ${report.proven} exits proven without an anchor`)
   if (report.unprovable !== expected)
-    found.push(`${name}: ${expected - (report.unprovable ?? 0)} exits not counted unprovable`);
-  return found;
+    found.push(`${name}: ${expected - (report.unprovable ?? 0)} exits not counted unprovable`)
+  return found
 }
 
 async function call(page: Page, entry: Entry, options: RunningMemberOptions): Promise<Report> {
   const report = await page.evaluate(
     async ({ entry, options }) => {
-      const path = "/tests.js";
-      const fixture: typeof import("./running-member-reuse-browser.js") = await import(path);
-      return fixture[entry](options);
+      const path = "/tests.js"
+      const fixture: typeof import("./running-member-reuse-browser.js") = await import(path)
+      return fixture[entry](options)
     },
     { entry, options },
-  );
-  console.log(JSON.stringify({ engine: engineOf(page), [entry]: report }));
-  return report;
+  )
+  console.log(JSON.stringify({ engine: engineOf(page), [entry]: report }))
+  return report
 }
 
 function engineOf(page: Page): string | undefined {
-  return page.context().browser()?.browserType().name();
+  return page.context().browser()?.browserType().name()
 }
 
 function optionsFor(pages: number): RunningMemberOptions {
   // Chromium proves a busy member's exit about 2 s after terminate(); the cap is a hang cap.
-  return { repetitions, pages, scanMs: 5, quietMs: 50, proofCapMs: 10_000 };
+  return { repetitions, pages, scanMs: 5, quietMs: 50, proofCapMs: 10_000 }
 }
 
 /** Parked and polling guests stop, so they share the runner's page. */
 async function stoppingCases(page: Page, pages: number): Promise<string[]> {
-  const options = optionsFor(pages);
-  const parked = await call(page, "parkedMemberReuse", options);
+  const options = optionsFor(pages)
+  const parked = await call(page, "parkedMemberReuse", options)
   // A guest that polls its checkpoint unwinds and frees its lock on every engine, WebKit too.
   // The page terminates it in the broker's order, only after the worker reported that it left.
-  const polling = await call(page, "runningMemberReuse", { ...options, polling: true });
+  const polling = await call(page, "runningMemberReuse", { ...options, polling: true })
   return failures(`parked ${pages}`, parked, repetitions, false).concat(
     failures(`polling ${pages}`, polling, repetitions, true),
-  );
+  )
 }
 
 function busyOptionsFor(page: Page, pages: number): RunningMemberOptions {
-  const options = optionsFor(pages);
-  if (engineOf(page) !== "webkit") return options;
-  return { ...options, repetitions: 2, proofCapMs: 1_000 };
+  const options = optionsFor(pages)
+  if (engineOf(page) !== "webkit") return options
+  return { ...options, repetitions: 2, proofCapMs: 1_000 }
 }
 
 async function busyCase(
@@ -112,9 +112,9 @@ async function busyCase(
   context: IsolatedPageContext,
   pages: number,
 ): Promise<string[]> {
-  const options = busyOptionsFor(page, pages);
-  const busy = await context.inFreshBrowser((fresh) => call(fresh, "runningMemberReuse", options));
-  return failures(`busy ${pages}`, busy, options.repetitions, engineOf(page) !== "webkit");
+  const options = busyOptionsFor(page, pages)
+  const busy = await context.inFreshBrowser((fresh) => call(fresh, "runningMemberReuse", options))
+  return failures(`busy ${pages}`, busy, options.repetitions, engineOf(page) !== "webkit")
 }
 
 /**
@@ -127,30 +127,28 @@ async function attackCase(
   context: IsolatedPageContext,
   attack: Attack,
 ): Promise<string[]> {
-  const options = { ...busyOptionsFor(page, 1), attack };
-  const report = await context.inFreshBrowser((fresh) =>
-    call(fresh, "runningMemberReuse", options),
-  );
-  const proofRequired = engineOf(page) !== "webkit";
-  return attackFailures(`${attack} 1`, attack, report, options.repetitions, proofRequired);
+  const options = { ...busyOptionsFor(page, 1), attack }
+  const report = await context.inFreshBrowser((fresh) => call(fresh, "runningMemberReuse", options))
+  const proofRequired = engineOf(page) !== "webkit"
+  return attackFailures(`${attack} 1`, attack, report, options.repetitions, proofRequired)
 }
 
 interface BoundedCasesState {
-  readonly tasks: readonly (() => Promise<string[]>)[];
-  readonly results: string[][];
-  readonly signal: AbortSignal;
-  next: number;
-  failed: boolean;
+  readonly tasks: readonly (() => Promise<string[]>)[]
+  readonly results: string[][]
+  readonly signal: AbortSignal
+  next: number
+  failed: boolean
 }
 
 async function runBoundedCaseWorker(state: BoundedCasesState): Promise<void> {
   while (!state.failed && !state.signal.aborted && state.next < state.tasks.length) {
-    const index = state.next++;
+    const index = state.next++
     try {
-      state.results[index] = await state.tasks[index]!();
+      state.results[index] = await state.tasks[index]!()
     } catch (error) {
-      state.failed = true;
-      throw error;
+      state.failed = true
+      throw error
     }
   }
 }
@@ -166,14 +164,14 @@ export async function runBoundedCases(
     signal,
     next: 0,
     failed: false,
-  };
-  const limit = Math.max(1, Math.min(concurrency, tasks.length));
-  const workers = Array.from({ length: limit }, () => runBoundedCaseWorker(state));
-  for (const worker of workers) {
-    worker.catch(() => {});
   }
-  await Promise.all(workers);
-  return state.results.flat();
+  const limit = Math.max(1, Math.min(concurrency, tasks.length))
+  const workers = Array.from({ length: limit }, () => runBoundedCaseWorker(state))
+  for (const worker of workers) {
+    worker.catch(() => {})
+  }
+  await Promise.all(workers)
+  return state.results.flat()
 }
 
 // Run steal-anchors first (LPT): it waits out the full proof cap per repetition, so overlapping
@@ -184,7 +182,7 @@ const attacks: readonly Attack[] = [
   "hold-exit",
   "queue-anchors",
   "steal-one-anchor",
-];
+]
 
 if (import.meta.main) {
   await runIsolatedPages({
@@ -199,18 +197,16 @@ if (import.meta.main) {
     },
     names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
     async evaluate(page, context) {
-      page.on("crash", () =>
-        console.error(JSON.stringify({ engine: engineOf(page), crash: true })),
-      );
-      let found: string[] = [];
-      for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
-      const nestedConcurrency = context.engine === "webkit" ? 1 : 2;
+      page.on("crash", () => console.error(JSON.stringify({ engine: engineOf(page), crash: true })))
+      let found: string[] = []
+      for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages))
+      const nestedConcurrency = context.engine === "webkit" ? 1 : 2
       const nestedTasks: (() => Promise<string[]>)[] = attacks
         .map((attack) => () => attackCase(page, context, attack))
-        .concat(pageSizes.map((pages) => () => busyCase(page, context, pages)));
-      found = found.concat(await runBoundedCases(nestedTasks, nestedConcurrency, context.signal));
-      if (found.length) throw new Error(found.join("; "));
-      return pageSizes.map((pages) => ({ pages, repetitions }));
+        .concat(pageSizes.map((pages) => () => busyCase(page, context, pages)))
+      found = found.concat(await runBoundedCases(nestedTasks, nestedConcurrency, context.signal))
+      if (found.length) throw new Error(found.join("; "))
+      return pageSizes.map((pages) => ({ pages, repetitions }))
     },
-  });
+  })
 }

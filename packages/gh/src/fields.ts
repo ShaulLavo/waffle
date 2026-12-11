@@ -1,13 +1,13 @@
-import { GhError } from "./errors.ts";
-import type { JsonObject, JsonValue } from "./types.ts";
+import { GhError } from "./errors.ts"
+import type { JsonObject, JsonValue } from "./types.ts"
 
-export type ResourceKind = "pr" | "issue" | "run" | "repo";
+export type ResourceKind = "pr" | "issue" | "run" | "repo"
 export interface FieldContext {
-  readonly state?: string;
-  readonly workflowName?: string;
+  readonly state?: string
+  readonly workflowName?: string
 }
 
-type Reader = (record: JsonObject, context: FieldContext) => JsonValue;
+type Reader = (record: JsonObject, context: FieldContext) => JsonValue
 
 const pr: Record<string, Reader> = {
   number: (r) => numberAt(r, ["number"]),
@@ -29,7 +29,7 @@ const pr: Record<string, Reader> = {
   deletions: (r) => numberAt(r, ["deletions"]),
   changedFiles: (r) => numberAt(r, ["changed_files"]),
   mergeCommit: (r) => mergeCommit(r),
-};
+}
 
 const issue: Record<string, Reader> = {
   number: (r) => numberAt(r, ["number"]),
@@ -44,7 +44,7 @@ const issue: Record<string, Reader> = {
   createdAt: (r) => textAt(r, ["created_at"]),
   updatedAt: (r) => textAt(r, ["updated_at"]),
   closedAt: (r) => textAt(r, ["closed_at"]),
-};
+}
 
 const run: Record<string, Reader> = {
   databaseId: (r) => numberAt(r, ["id"]),
@@ -64,7 +64,7 @@ const run: Record<string, Reader> = {
   updatedAt: (r) => textAt(r, ["updated_at"]),
   url: (r) => textAt(r, ["html_url"]),
   jobs: (r) => jobs(r),
-};
+}
 
 const repo: Record<string, Reader> = {
   name: (r) => textAt(r, ["name"]),
@@ -82,14 +82,13 @@ const repo: Record<string, Reader> = {
   createdAt: (r) => textAt(r, ["created_at"]),
   updatedAt: (r) => textAt(r, ["updated_at"]),
   pushedAt: (r) => textAt(r, ["pushed_at"]),
-};
+}
 
-const registries = { pr, issue, run, repo } satisfies Record<ResourceKind, Record<string, Reader>>;
+const registries = { pr, issue, run, repo } satisfies Record<ResourceKind, Record<string, Reader>>
 
 export function validateFields(kind: ResourceKind, fields: readonly string[]): void {
   for (const field of fields) {
-    if (!Object.hasOwn(registries[kind], field))
-      throw new GhError(`Unknown JSON field: "${field}"`);
+    if (!Object.hasOwn(registries[kind], field)) throw new GhError(`Unknown JSON field: "${field}"`)
   }
 }
 
@@ -99,26 +98,26 @@ export function project(
   selected: readonly string[],
   context: FieldContext = {},
 ): JsonObject {
-  const result: JsonObject = {};
-  for (const field of selected.toSorted()) result[field] = registries[kind][field](record, context);
-  return result;
+  const result: JsonObject = {}
+  for (const field of selected.toSorted()) result[field] = registries[kind][field](record, context)
+  return result
 }
 
 function pullState(record: JsonObject): string | null {
-  if (record.merged_at) return "MERGED";
-  return upper(textAt(record, ["state"]));
+  if (record.merged_at) return "MERGED"
+  return upper(textAt(record, ["state"]))
 }
 
 function mergeCommit(record: JsonObject): JsonValue {
-  if (!record.merged_at) return null;
-  const oid = textAt(record, ["merge_commit_sha"]);
-  return oid ? { oid } : null;
+  if (!record.merged_at) return null
+  const oid = textAt(record, ["merge_commit_sha"])
+  return oid ? { oid } : null
 }
 
 function visibility(record: JsonObject): JsonValue {
-  const value = textAt(record, ["visibility"]);
-  if (value) return value.toUpperCase();
-  return booleanAt(record, ["private"]) ? "PRIVATE" : "PUBLIC";
+  const value = textAt(record, ["visibility"])
+  if (value) return value.toUpperCase()
+  return booleanAt(record, ["private"]) ? "PRIVATE" : "PUBLIC"
 }
 
 function labels(record: JsonObject): JsonValue[] {
@@ -126,11 +125,11 @@ function labels(record: JsonObject): JsonValue[] {
     name: textAt(label, ["name"]),
     color: textAt(label, ["color"]),
     description: textAt(label, ["description"]),
-  }));
+  }))
 }
 
 function logins(record: JsonObject, key: string): JsonValue[] {
-  return objectArray(record[key], key).map((entry) => ({ login: textAt(entry, ["login"]) }));
+  return objectArray(record[key], key).map((entry) => ({ login: textAt(entry, ["login"]) }))
 }
 
 function jobs(record: JsonObject): JsonValue[] {
@@ -150,54 +149,53 @@ function jobs(record: JsonObject): JsonValue[] {
       startedAt: textAt(step, ["started_at"]),
       completedAt: textAt(step, ["completed_at"]),
     })),
-  }));
+  }))
 }
 
 function objectArray(value: JsonValue | undefined, context: string): JsonObject[] {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new GhError(`gh: invalid ${context}: expected an array`);
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw new GhError(`gh: invalid ${context}: expected an array`)
   return value.map((entry) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry))
-      throw new GhError(`gh: invalid ${context} entry: expected an object`);
-    return entry;
-  });
+      throw new GhError(`gh: invalid ${context} entry: expected an object`)
+    return entry
+  })
 }
 
 function login(record: JsonObject, path: readonly string[]): JsonObject {
-  return { login: textAt(record, path) };
+  return { login: textAt(record, path) }
 }
 
 function at(record: JsonObject, path: readonly string[]): JsonValue | undefined {
-  let value: JsonValue | undefined = record;
+  let value: JsonValue | undefined = record
   for (const key of path) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-    value = value[key];
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+    value = value[key]
   }
-  return value;
+  return value
 }
 
 function textAt(record: JsonObject, path: readonly string[]): string | null {
-  const value = at(record, path);
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string") throw new GhError(`gh: invalid response field: ${path.join(".")}`);
-  return value;
+  const value = at(record, path)
+  if (value === undefined || value === null) return null
+  if (typeof value !== "string") throw new GhError(`gh: invalid response field: ${path.join(".")}`)
+  return value
 }
 
 function numberAt(record: JsonObject, path: readonly string[]): number | null {
-  const value = at(record, path);
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "number") throw new GhError(`gh: invalid response field: ${path.join(".")}`);
-  return value;
+  const value = at(record, path)
+  if (value === undefined || value === null) return null
+  if (typeof value !== "number") throw new GhError(`gh: invalid response field: ${path.join(".")}`)
+  return value
 }
 
 function booleanAt(record: JsonObject, path: readonly string[]): boolean | null {
-  const value = at(record, path);
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "boolean")
-    throw new GhError(`gh: invalid response field: ${path.join(".")}`);
-  return value;
+  const value = at(record, path)
+  if (value === undefined || value === null) return null
+  if (typeof value !== "boolean") throw new GhError(`gh: invalid response field: ${path.join(".")}`)
+  return value
 }
 
 function upper(value: string | null): string | null {
-  return value?.toUpperCase() ?? null;
+  return value?.toUpperCase() ?? null
 }

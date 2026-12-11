@@ -1,17 +1,17 @@
-import { resolve } from "node:path";
-import { basePackages } from "@waffle-os/base";
-import assert from "node:assert/strict";
-import { runFamilyBrowser } from "./family-browser-runner.ts";
+import { resolve } from "node:path"
+import { basePackages } from "@waffle-os/base"
+import assert from "node:assert/strict"
+import { runFamilyBrowser } from "./family-browser-runner.ts"
 
-const root = resolve(import.meta.dirname, "..");
+const root = resolve(import.meta.dirname, "..")
 const assets = new Map(
   basePackages.flatMap((family) =>
     family.programs.map((program) => {
-      assert.ok(program.wasm);
-      return [program.path.split("/").at(-1) + ".wasm", program.wasm] as const;
+      assert.ok(program.wasm)
+      return [program.path.split("/").at(-1) + ".wasm", program.wasm] as const
     }),
   ),
-);
+)
 console.log(
   JSON.stringify(
     await runFamilyBrowser({
@@ -22,4 +22,4 @@ console.log(
       engine: "chromium",
     }),
   ),
-);
+)
