@@ -406,6 +406,12 @@ async function orphansFailed(
   )
 }
 
+/** An `Error` keeps its `name: message` form; anything else is named by its type. */
+function failureText(failure: unknown): string {
+  if (failure instanceof Error) return String(failure)
+  return typeof failure === "string" ? failure : typeof failure
+}
+
 async function killUnsettledBrowser(
   processes: BrowserProcessTree | undefined,
   unsettled: Error,
@@ -413,7 +419,7 @@ async function killUnsettledBrowser(
 ): Promise<void> {
   if (processes?.recordError !== undefined)
     console.error(
-      `${unsettled.message}; recording its processes failed: ${processes.recordError instanceof Error ? processes.recordError.message : typeof processes.recordError}`,
+      `${unsettled.message}; recording its processes failed: ${failureText(processes.recordError)}`,
     )
   if (!processes?.recorded) throw unsettled
   const members = await readBounded(() => processes.members(), "process inventory", unsettled)
