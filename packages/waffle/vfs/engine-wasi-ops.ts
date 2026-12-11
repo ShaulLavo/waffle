@@ -1,6 +1,7 @@
 import { clampDirPageLimit, joinPathComponents } from "./bytes.js"
 import type { VfsEngine } from "./engine.js"
 import {
+  openDriverDescription,
   reconstructCanonicalDirPath,
   retainReopenResources,
   validateOpenTarget,
@@ -60,9 +61,29 @@ export async function reopenOpenFile(
   admit?.()
   host.retainMountRef(mount.id)
   await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id))
+  await admitReopenedDescription(host, mount, inode, options, caller)
   const file = host.createOfd(mount, inode, options, caller)
   if (!options.truncate || inode.kind !== NodeKinds.FILE) return file
   return host.truncateOpened(file, { mount, inode, caller })
+}
+
+/** Run the driver's `openDescription` for a reopen; a refusal drops the reopen's references. */
+async function admitReopenedDescription(
+  host: WasiEngineHost,
+  mount: MountNode,
+  inode: InodeRecord,
+  options: OpenOptions,
+  caller: CallerContext,
+): Promise<void> {
+  const admitted = openDriverDescription(mount.driver, caller, inode.ino, options)
+  if (!admitted) return
+  try {
+    await admitted
+  } catch (err) {
+    mount.driver.releaseOpen(inode.ino)
+    await host.releaseMountRef(mount.id)
+    throw err
+  }
 }
 
 /**

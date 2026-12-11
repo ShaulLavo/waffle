@@ -22,6 +22,7 @@ import {
   MutationKind,
   SYMLOOP_MAX,
   type CallerContext,
+  type DescriptionAccess,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -387,6 +388,7 @@ export function buildSharedOfdState(params: {
     },
     inode: params.inode,
     access: params.options.access,
+    description: descriptionAccessOf(params.options),
     directory: params.kind === NodeKinds.DIRECTORY,
     fifo: params.kind === NodeKinds.FIFO,
     append: Boolean(params.options.append),
@@ -691,6 +693,28 @@ function accessMaskFor(access: OpenOptions["access"]): number {
   if (access === OpenAccess.READ) return ACCESS_READ
   if (access === OpenAccess.WRITE) return ACCESS_WRITE
   return ACCESS_READ | ACCESS_WRITE
+}
+
+/** The open-time access of a new description, as `FilesystemDriver.openDescription` receives it. */
+function descriptionAccessOf(options: OpenOptions): DescriptionAccess {
+  return {
+    read: options.access === OpenAccess.READ || options.access === OpenAccess.READWRITE,
+    write: options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE,
+    append: options.append === true,
+  }
+}
+
+/**
+ * Tell the driver about a new description before it exists. Undefined for a driver without the
+ * hook, so its opens take no extra await.
+ */
+export function openDriverDescription(
+  driver: FilesystemDriver,
+  caller: CallerContext,
+  inode: InodeId,
+  options: OpenOptions,
+): Promise<void> | undefined {
+  return driver.openDescription?.(caller, inode, descriptionAccessOf(options))
 }
 
 /** What a kernel open asks of the file it reaches, for the shared open rules. */

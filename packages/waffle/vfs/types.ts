@@ -299,6 +299,11 @@ export interface ContentRoot {
   readonly revisionToken: bigint
   /** Optional driver-persisted SHA-256 hex digest verified for this exact `contentVersion`. */
   readonly verifiedDigest?: string
+  /**
+   * `false` when `fileIdentity` and `contentVersion` do not prove this revision's bytes, so a
+   * result keyed on them must not be reused for another capture. Absent means `true`.
+   */
+  readonly reusable?: boolean
 }
 
 export interface VfsExecutableProbe {
@@ -309,12 +314,22 @@ export interface VfsExecutableProbe {
   readonly entryVersion: NamespaceVersion
   readonly size: bigint
   readonly verifiedDigest?: string
+  /** As `ContentRoot.reusable`. */
+  readonly reusable?: boolean
   readonly prefix: Uint8Array
 }
 
 export interface VfsExecutableLease extends VfsExecutableProbe {
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
   release(): Promise<void>
+}
+
+/** How a new open file description may use its inode, fixed at the open. */
+export interface DescriptionAccess {
+  readonly read: boolean
+  readonly write: boolean
+  /** `O_APPEND` at the open; `fcntl(F_SETFL)` can change the description's flag later. */
+  readonly append: boolean
 }
 
 export interface ParentLink {
@@ -534,6 +549,16 @@ export interface FilesystemDriver {
   /** Pin an immutable content snapshot for openRevision / executable leases. */
   captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>
   releaseRevision(revision: ContentRoot): void
+
+  /**
+   * A new open file description of `inode`, a file or a directory, awaited before the VFS builds
+   * it; a rejection fails the open. `access` is the description's access as of the open.
+   * Descriptions shared by `dup`, fork, spawn or descriptor passing call neither hook, and reads or
+   * writes made outside a description (rooted `readFile`, archive maps) never pass through it.
+   */
+  openDescription?(context: CallerContext, inode: InodeId, access: DescriptionAccess): Promise<void>
+  /** The final close of a description `openDescription` admitted, with the same `access`. */
+  closeDescription?(inode: InodeId, access: DescriptionAccess): void
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */
   retainOpen(inode: InodeId): void

@@ -12,6 +12,7 @@ import {
   applySymlinkTarget,
   assertDirectoryCreatable,
   buildSharedOfdState,
+  openDriverDescription,
   computeEntryVersionForDir,
   createIntermediateDirectory,
   createSpecialInodeInParent,
@@ -1544,6 +1545,13 @@ export class VfsEngine {
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino))
       }
+      const admitted = openDriverDescription(
+        target.mount.driver,
+        policy.caller,
+        target.inode.ino,
+        options,
+      )
+      if (admitted) await admitted
     } catch (err) {
       if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino)
       await this.releaseMountRef(target.mount.id)

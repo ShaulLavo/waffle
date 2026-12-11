@@ -13,6 +13,7 @@ import {
   type CallerContext,
   type CommitReceipt,
   type ContentRoot,
+  type DescriptionAccess,
   type FilesystemDriver,
   type InodeId,
   type InodeRecord,
@@ -145,6 +146,8 @@ export interface SharedOfdState {
   readonly mount: OfdMountView
   readonly inode: InodeId
   readonly access: OpenOptions["access"]
+  /** The access the driver's `openDescription` admitted; its final close passes it back. */
+  readonly description: DescriptionAccess
   readonly directory: boolean
   readonly fifo: boolean
   append: boolean
@@ -239,6 +242,7 @@ async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Pro
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return
   shared.finalReleaseDone = true
   shared.rendered = undefined
+  shared.mount.driver.closeDescription?.(shared.inode, shared.description)
   shared.mount.driver.releaseOpen(shared.inode)
   await host.releaseMountRef(shared.mount.id)
 }
