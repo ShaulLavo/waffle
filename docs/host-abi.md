@@ -885,20 +885,16 @@ worker cleanup errors. A registered controller's `startFailed(error, active)` ho
 unchanged; adapters own any output from that hook. The parent owns its user-facing diagnostic and
 may print a shell error or emit a spawn error. This policy applies to every generation, including
 grandchildren and retained orphan spawns. There is no configuration switch.
-A selected startup failure instead retains that lifetime through error acknowledgement and cleanup;
-for a suppressed runtime_proc child it is released without writing any diagnostic bytes.
+The page releases the child's inherited descriptors, stderr included, only after the error
+acknowledgement. The child's Worker may close its own copy of a pipe earlier, so a reader can see
+EOF before the acknowledgement, but it never receives bytes from Waffle.
 
-Controller hooks and the generic fallback for embedder roots may return a promise. The supervisor retains finishing ownership
-and stderr until it settles or disposal cancels it. Sinks receive an `active()` predicate and
-must stop writing when it becomes false. Disposal reports ECANCELED and releases ownership
-even if a custom sink never settles; late settlement cannot repeat cleanup or change the result.
-The browser broker uses only `tryWrite` (missing immediate I/O reports ENOTSUP), draining partial
-writes without blocking its page or pipe relay. A closed reader fails immediately; a live reader
-that never drains is bounded to **five seconds without write progress** (each positive write
-resets the deadline), and cancellation stops the drain on its next task turn.
-Undelivered bytes are reported to the host error sink as a `ProcessError` (the stream's errno
-or EAGAIN at the deadline), with the unwritten byte count when known. Delivery failure never
-replaces the selected child outcome or prevents descriptor cleanup.
+A controller's `startFailed` hook may return a promise. The supervisor keeps finishing ownership
+and the child's descriptors until it settles or disposal cancels it. The hook receives an
+`active()` predicate and must stop writing when it becomes false. A rejected promise or a thrown
+error is reported to the host error sink. Disposal reports ECANCELED and releases ownership even
+if the hook never settles; late settlement cannot repeat cleanup or change the result, and the
+selected child outcome is never replaced.
 
 A shell maps START_FAILED ENOENT (WASI 44) to status 127, other startup errors to
 126, signals to 128 + signal, and actual exit codes unchanged. A Node/Bun-style
@@ -1556,8 +1552,8 @@ fields use `OutcomeWord` (`BigInt64Array | OutcomeCell`). Import `ControlCells`,
 `TaggedCells` and the `controlLoad`/`controlStore`/other control helpers from
 `@waffle-os/runtime/adapter/host`; they accept both standalone and tagged words. `claimOutcome` and
 `readOutcome` accept that union, so consumers must use those helpers rather than
-raw atomics on outcome fields. `SpawnReservation` also carries optional
-`controlParent` and `rootPid`; `SharedJobIdentity` carries optional `controlParent`.
+raw atomics on outcome fields. `AdmittedSpawnReservation` also carries the published row's
+`rootPid` and optional `controlParent`; `SharedJobIdentity` carries optional `controlParent`.
 Cells are local class instances, not worker messages. Use `serializeOutcome` /
 `reviveOutcome` and `serializeTaggedCells` /
 `reviveTaggedCells` from `@waffle-os/runtime/adapter/node` for Node transports when carrying them in `postMessage`,
@@ -1592,7 +1588,7 @@ blocking writes, this drain uses only immediate `tryWrite` stream operations. Sh
 writes preserve byte order; `EAGAIN` yields to the event loop. Every positive write
 resets a five-second no-progress deadline, so a reader that keeps draining receives
 the complete diagnostic even when delivery takes longer than five seconds overall.
-The startup broker and post-entry worker use the same `drainDiagnostic` helper and
+The post-entry worker uses the `drainDiagnostic` helper and
 `DIAGNOSTIC_STALL_TIMEOUT_MS` constant, publicly available from
 `@waffle-os/runtime/adapter/worker` and `@waffle-os/runtime/adapter/node` without loading browser globals.
 Redirected regular-file stderr uses the same bounded policy: acquire its shared offset
