@@ -21,7 +21,7 @@ import {
   openCreating,
   SiblingGuests,
 } from "./fixtures/sibling-guests.js"
-import { compileWat } from "./fixtures/stop-runtime.js"
+import { compileWat } from "./fixtures/preview1-runtime.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 
 // A thread that spawns a process hands it a descriptor only main bound: the thread's own image

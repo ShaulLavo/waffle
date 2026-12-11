@@ -1,6 +1,6 @@
 import { O_CREAT } from "../../core/wasi/preview1-flags.js"
 import { ThreadImageWorkers } from "../threads-runtime-images.js"
-import { compileWat } from "./stop-runtime.js"
+import { compileWat } from "./preview1-runtime.js"
 import type { PackageProgram } from "../../programs/index.js"
 import { ThreadedProgram, type ThreadedCommand } from "./threaded-program.js"
 

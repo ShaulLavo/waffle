@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
+import { ReservedDevice } from "../core/filesystem.js"
 import { NULL_DEVICE_INODE } from "../core/synthetic-files.js"
 import { FT_CHAR } from "../core/wasi/constants.js"
 import {
@@ -33,6 +34,7 @@ const DEVFS_NULL_INODE = 2
 const MAIN_PATH_FILESTAT = 4096
 const THREAD_PATH_FILESTAT = 4160
 /** Preview 1 filestat field offsets and its whole size. */
+const FILESTAT_DEV = 0
 const FILESTAT_INO = 8
 const FILESTAT_FILETYPE = 16
 const FILESTAT_BYTES = 64
@@ -67,9 +69,12 @@ test("a thread stats a /dev/null main opened, and the bare path, as main does", 
   )
   expect(exit).toMatchObject({ kind: "exited", code: 0 })
   expect(answers(5)).toEqual([0, 0, 0, 0, 0])
-  // An open `/dev/null` is always the process-local device, with its fixed inode.
+  // An open `/dev/null` is always the process-local device: the runtime's own file, with its
+  // fixed inode.
+  expect(word(MAIN_FILESTAT + FILESTAT_DEV)).toBe(ReservedDevice.RUNTIME)
   expect(word(MAIN_FILESTAT + FILESTAT_INO)).toBe(NULL_DEVICE_INODE)
   // A runtime's root mounts devfs, so the bare path finds devfs's own node.
+  expect(word(MAIN_PATH_FILESTAT + FILESTAT_DEV)).toBe(ReservedDevice.DEVFS)
   expect(word(MAIN_PATH_FILESTAT + FILESTAT_INO)).toBe(DEVFS_NULL_INODE)
   for (const at of [MAIN_FILESTAT, MAIN_PATH_FILESTAT]) {
     expect(word(at + FILESTAT_FILETYPE) & BYTE_MASK).toBe(FT_CHAR)
