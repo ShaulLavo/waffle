@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import { test } from "node:test"
-import { WASM_FATAL_IMPORT } from "../packages/waffle/memory/wasm-format.ts"
+import * as wasmFormat from "../packages/waffle/memory/wasm-format.ts"
 import { wasiBuildConfiguration, wasiSysrootCommand } from "./program-build-tools.ts"
 import { preparedFixture } from "./program-derivation-fixture.ts"
+import { wasmFunctionImports } from "./wasm-function-imports.ts"
 import {
   commandProcessImports,
   ENOSYS,
@@ -177,8 +178,8 @@ int main(void) {
     const prepared = resolve(scratch, "fs-prepared.wasm")
     const { bytes } = preparedFixture(readFileSync(program))
     assert.ok(
-      WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
-        (entry) => entry.module === RUNTIME_PROC && entry.name === WASM_FATAL_IMPORT,
+      wasmFunctionImports(bytes, wasmFormat).some(
+        (entry) => entry.module === RUNTIME_PROC && entry.name === wasmFormat.WASM_FATAL_IMPORT,
       ),
       "expected the prepared program to import the interrupt checkpoint",
     )
