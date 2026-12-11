@@ -153,8 +153,13 @@ async function buildThreadImage(
   }
   shared.threads.set(record.tid, record)
   let posted: PostedAttachments
+  let key: number
   try {
     posted = main.attachments.attach({ tid: record.tid })
+    // The owner attachment registered the image; without an owner it never launches.
+    if (record.ownerImage === undefined)
+      throw new ProcessError(ProcessErrno.AGAIN, "the thread's process has no owner")
+    key = record.ownerImage
     record.output = host.terminalOutputs.open(main.identity.rootPid)
     record.workerImage.construct(
       host.workers,
@@ -167,12 +172,8 @@ async function buildThreadImage(
     abortThreadImage(host, main, record)
     throw error
   }
-  if (record.ownerImage === undefined) {
-    abortThreadImage(host, main, record)
-    throw new ProcessError(ProcessErrno.AGAIN, "the thread's process has no owner")
-  }
   return {
-    key: record.ownerImage,
+    key,
     admit: () => publishThreadImage(host, main, record, posted, payload.startArg),
     abort: () => abortThreadImage(host, main, record),
     started: record.started.promise,
@@ -206,7 +207,7 @@ function publishThreadImage(
     terminalOutput: record.output!.connection,
     socketLane: host.socketLanes.connectionOf(record.socketLane),
     parkLane: posted[AttachmentName.PARK] as SharedArrayBuffer,
-    sharedMemory: transferAlias(record),
+    sharedMemory: record.alias.transfer().memory,
     threadEntry: { tid: record.tid, startArg },
   } as RuntimeWorkerRequest
   const operations = host.enrollOperations(main, record.tid)
@@ -271,27 +272,25 @@ function threadMessage(
 /** A thread image whose start was never posted: release what it attached and its admission. */
 function abortThreadImage(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadImageRecord) {
   if (record.posted) return
-  main.sharedGuest?.threads.delete(record.tid)
-  const thread = { tid: record.tid }
-  main.attachments?.detach(thread, DetachWitness.UNPOSTED)
-  record.threadPark.abortUnposted()
-  record.output?.retire()
-  const terminated = record.workerImage.acquired
-    ? record.workerImage.terminate(true, undefined, () => {})
-    : undefined
-  record.ticket.abort()
-  if (record.transferred) {
-    // The start request carried the memory: the alias settles on the Worker's exit proof.
+  try {
+    main.sharedGuest?.threads.delete(record.tid)
+    const thread = { tid: record.tid }
+    main.attachments?.detach(thread, DetachWitness.UNPOSTED)
+    record.threadPark.abortUnposted()
+    record.output?.retire()
+    // Acquiring the Worker launched the alias: it may hold the memory, so the alias settles on
+    // the Worker's exit proof. An alias never launched aborts with its admission.
+    if (!record.workerImage.acquired) {
+      record.ticket.abort()
+      record.alias.abortBeforeTransfer()
+      return
+    }
+    const terminated = record.workerImage.terminate(true, undefined, () => {})
     stopAbortedAlias(record, terminated).catch((error) => host.images.report(error))
-  } else record.alias.abortBeforeTransfer()
-  record.started.resolve(false)
-  record.stopped.resolve()
-}
-
-function transferAlias(record: ThreadImageRecord): WebAssembly.Memory {
-  const { memory } = record.alias.transfer()
-  record.transferred = true
-  return memory
+  } finally {
+    record.started.resolve(false)
+    record.stopped.resolve()
+  }
 }
 
 function stopAbortedAlias(
