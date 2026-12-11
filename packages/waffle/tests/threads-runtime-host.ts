@@ -27,6 +27,10 @@ export function createThreadRuntime(local: boolean, errors: string[]) {
       preview1: local
         ? new URL("../browser/preview1-worker.ts", import.meta.url)
         : `/${runtimeHostEntries.preview1}`,
+      // Every Preview 1 image, a threaded process's included, relays its notifications.
+      notification: local
+        ? new URL("../browser/notification-worker.ts", import.meta.url)
+        : `/${runtimeHostEntries.notification}`,
       // Bundled pages load the runner's owner bundle; local runs use its source.
       processOwner: ownerWorker(
         NativeWorker,

@@ -91,6 +91,7 @@ class WorkerExitObserver {
   private watch: GuestExitWatch | undefined
   private watchingClose = false
   private detachClose: (() => void) | undefined
+  private identified: (() => void) | undefined
 
   /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
   watchClose(worker: Worker): void {
@@ -113,6 +114,7 @@ class WorkerExitObserver {
   identify({ name, client }: WorkerLifetimeReply): void {
     const watch = this.watch
     if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return
+    this.identified?.()
     if (!client) {
       this.releaseWatch()
       return
@@ -124,6 +126,22 @@ class WorkerExitObserver {
       () => this.settle(false),
       false,
     )
+  }
+
+  /**
+   * A Worker posted its bootstrap moments ago may not have reported its lifetime yet, and one
+   * ended before it does can never prove its exit. Wait, within `boundMs`, for that report; no
+   * wait when there is no lifetime to report or it already came.
+   */
+  awaitIdentified(boundMs: number): Promise<void> | undefined {
+    if (!this.watch || this.watch.ready) return undefined
+    const reported = Promise.withResolvers<void>()
+    const cap = setTimeout(reported.resolve, boundMs)
+    this.identified = reported.resolve
+    return reported.promise.finally(() => {
+      clearTimeout(cap)
+      this.identified = undefined
+    })
   }
 
   /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
@@ -395,6 +413,11 @@ export class WorkerImage {
       const unwinding = this.guestUnwound(group)
       if (unwinding) await unwinding
     }
+    // Ended before it reports its lifetime, a posted Worker's exit stays unproven for good.
+    const identifying = this.#retiredUnstarted
+      ? undefined
+      : this.#exit.awaitIdentified(this.#stopUnwindMs)
+    if (identifying) await identifying
     try {
       // A Worker inside neither section is ended in this same turn.
       const inSection = closeStopAdmission(claim)

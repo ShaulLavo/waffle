@@ -7,4 +7,5 @@ export const runtimeHostEntries = {
   fs: "fs-worker.js",
   processOwner: "process-owner-worker.js",
   preview1: "preview1-worker.js",
+  notification: "notification-worker.js",
 } as const

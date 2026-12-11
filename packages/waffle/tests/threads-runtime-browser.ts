@@ -37,11 +37,13 @@ function checkExit(
   exit: ProcessExit | null,
   output: string,
   stderr: string,
+  errors: readonly string[],
 ): void {
   const expected = expectedRuntimeExit(selected)
   check(
     exit?.kind === expected.kind && exit.code === expected.code,
-    `Runtime ${selected} outcome ${JSON.stringify(exit)}, output ${output}, stderr ${stderr}`,
+    `Runtime ${selected} outcome ${JSON.stringify(exit)}, output ${output}, stderr ${stderr}, ` +
+      `runtime errors ${JSON.stringify(errors)}`,
   )
   check(
     output === expectedRuntimeOutput(selected),
@@ -166,9 +168,14 @@ export async function runThreadsRuntime(
     ])
     let regression = driven
     const output = decoder.decode(result.stdout.bytes)
-    checkExit(selected, result.exit, output, decoder.decode(result.stderr.bytes))
+    checkExit(selected, result.exit, output, decoder.decode(result.stderr.bytes), errors)
     regression = (await afterExit(selected, images, runtime)) ?? regression
-    await until(() => backings()[0]?.phase === "awaiting-collection", "process backing retired")
+    await until(
+      () => backings()[0]?.phase === "awaiting-collection",
+      "process backing retired",
+    ).catch((error: unknown) => {
+      throw new Error(`${String(error)}: ${JSON.stringify(backings())}`)
+    })
     const sharedGuests = backings()
     check(sharedGuests.length === 1, `expected one process backing, saw ${sharedGuests.length}`)
     checkBacking(sharedGuests[0], stock)
