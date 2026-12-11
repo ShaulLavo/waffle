@@ -30,6 +30,7 @@ import { bounded } from "../../testing/page-runner/driver.js"
 import { storageWorker } from "../../testing/page-runner/storage-worker.js"
 import { withStorageCleanup } from "../../testing/storage-allocation.js"
 import { browserBundle, engines } from "../../testing/browser-runner-lifecycle.js"
+import { BROWSER_TMPDIR_MAX_BYTES } from "../../testing/browser-tmpdir.js"
 import { captureWebKitDiagnostics } from "../capture-webkit-diagnostics.js"
 function hangWorker(): void {
   globalThis.onmessage = () => {}
@@ -458,7 +459,10 @@ async function isShortExistingDir(path: string | undefined): Promise<boolean> {
   if (!path) return false
   try {
     const resolved = await realpath(path)
-    return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory()
+    return (
+      Buffer.byteLength(resolved, "utf8") <= BROWSER_TMPDIR_MAX_BYTES &&
+      (await stat(resolved)).isDirectory()
+    )
   } catch {
     return false
   }
@@ -475,7 +479,9 @@ async function pinControlTmp(parent: string): Promise<() => Promise<void>> {
   }
   if (!(await isShortExistingDir(owned))) {
     await cleanup()
-    throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR")
+    throw new Error(
+      `Control scratch ${owned} is over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: set STORAGE_SCRATCH_ROOT to a shorter directory`,
+    )
   }
   process.env.TMPDIR = owned
   return cleanup

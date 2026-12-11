@@ -2,6 +2,7 @@ import { dlopen, FFIType } from "bun:ffi"
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { BROWSER_TMPDIR_MAX_BYTES } from "../testing/browser-tmpdir.ts"
 import { ProcessHandle } from "../testing/pidfd.ts"
 
 const PR_SET_CHILD_SUBREAPER = 36
@@ -134,7 +135,7 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
     const dispatcherTmp =
       process.env.TMPDIR &&
       process.env.TMPDIR === process.env.SCRATCH &&
-      Buffer.byteLength(realpathSync(process.env.TMPDIR), "utf8") <= 48
+      Buffer.byteLength(realpathSync(process.env.TMPDIR), "utf8") <= BROWSER_TMPDIR_MAX_BYTES
         ? process.env.TMPDIR
         : undefined
     const child = Bun.spawn(command, {

@@ -2,7 +2,7 @@ import { swiftShaderArgs } from "./gpu-browser-qualification.js"
 import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test"
 import { existsSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { NO_SESSION_BUS } from "../testing/browser-session-bus.ts"
@@ -10,6 +10,7 @@ import {
   defaultScratchRoot,
   engines,
   BrowserRunnerLifecycle,
+  SCRATCH_ROOT_MAX_BYTES,
 } from "../testing/browser-runner-lifecycle.ts"
 import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts"
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts"
@@ -269,14 +270,72 @@ test("the default scratch root is STORAGE_SCRATCH_ROOT, else the system temporar
   expect(defaultScratchRoot({ TMPDIR: "/ignored-here" }, temporary)).toBe("/system-temp")
 })
 
-test("a scratch root too long for a browser TMPDIR names the variable to set", async () => {
+/**
+ * Runs `body` with the given variables set (or unset, for `undefined`) and restores them after.
+ * `SCRATCH` is always cleared: a dispatcher's short TMPDIR equal to it skips the length check.
+ */
+async function withScratchEnv(
+  vars: Readonly<Record<string, string | undefined>>,
+  body: () => Promise<void>,
+): Promise<void> {
+  const names = Object.keys(vars).concat("SCRATCH")
+  const previous = new Map(names.map((name) => [name, process.env[name]]))
+  const assign = (name: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  assign("SCRATCH", undefined)
+  for (const [name, value] of Object.entries(vars)) assign(name, value)
+  try {
+    await body()
+  } finally {
+    for (const [name, value] of previous) assign(name, value)
+  }
+}
+
+/** A directory under `/tmp` whose real path is exactly `bytes` long. */
+async function rootOfBytes(base: string, bytes: number): Promise<string> {
+  const real = await realpath(base)
+  const padding = bytes - Buffer.byteLength(real, "utf8") - 1
+  if (padding < 1) throw new Error(`${real} leaves no room for a ${bytes}-byte root`)
+  return resolve(real, "x".repeat(padding))
+}
+
+test("a scratch root at the budget fits the browser TMPDIR and one byte more does not", async () => {
+  const base = await mkdtemp(resolve("/tmp", "w-root-"))
+  try {
+    await withScratchEnv({}, async () => {
+      const fits = new BrowserRunnerLifecycle(60_000)
+      try {
+        await fits.init(await rootOfBytes(base, SCRATCH_ROOT_MAX_BYTES))
+        expect(Buffer.byteLength(await realpath(fits.scratch), "utf8")).toBe(48)
+      } finally {
+        await fits.close()
+      }
+      const root = await rootOfBytes(base, SCRATCH_ROOT_MAX_BYTES + 1)
+      const over = new BrowserRunnerLifecycle(60_000)
+      try {
+        await expect(over.init(root)).rejects.toThrow(
+          `over the 48-byte browser TMPDIR limit: the scratch root ${root} is too long; its real path may have at most ${SCRATCH_ROOT_MAX_BYTES} bytes`,
+        )
+      } finally {
+        await over.close()
+      }
+    })
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test("a default scratch root too long for a browser TMPDIR names the variable to set", async () => {
   const base = await mkdtemp(resolve(tmpdir(), "vfs-long-"))
   const lifecycle = new BrowserRunnerLifecycle(60_000)
   try {
-    const root = resolve(base, "x".repeat(48))
-    await expect(lifecycle.init(root)).rejects.toThrow(
-      /over the 48-byte browser TMPDIR limit: set STORAGE_SCRATCH_ROOT/,
-    )
+    await withScratchEnv({ STORAGE_SCRATCH_ROOT: resolve(base, "x".repeat(48)) }, async () => {
+      await expect(lifecycle.init()).rejects.toThrow(
+        `set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${SCRATCH_ROOT_MAX_BYTES} bytes`,
+      )
+    })
   } finally {
     await lifecycle.close()
     await rm(base, { recursive: true, force: true })

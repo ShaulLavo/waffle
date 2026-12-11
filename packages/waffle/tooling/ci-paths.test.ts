@@ -1918,35 +1918,90 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+/** Package scripts that start BrowserRunnerLifecycle runners, keyed by package directory. */
+const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
+  ".": ["test:browser", "programs:browser"],
+  "packages/waffle": ["test:browser"],
+}
+const LIFECYCLE_MODULE = "packages/waffle/testing/browser-runner-lifecycle.ts"
+
+/** One `bun` invocation in a step: the directory it runs in and the script or file it starts. */
+interface BunLaunch {
+  readonly cwd: string
+  readonly script?: string
+  readonly file?: string
+}
+
+function bunLaunch(args: readonly string[], workingDirectory: string): BunLaunch {
+  let cwd = workingDirectory
+  let run = false
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === "--cwd") cwd = join(workingDirectory, args[++index] ?? "")
+    else if (arg.startsWith("--cwd=")) cwd = join(workingDirectory, arg.slice("--cwd=".length))
+    else if (arg === "run" && !run) run = true
+    else if (!arg.startsWith("-") && arg.endsWith(".ts")) return { cwd, file: arg }
+    else if (!arg.startsWith("-")) return run ? { cwd, script: arg } : { cwd }
+  }
+  return { cwd }
+}
+
+/** Every `bun` invocation in a step's script, one per command, with its working directory. */
+function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
+  const workingDirectory = join(".", String(step["working-directory"] ?? ""))
+  return Array.from(String(step.run ?? "").matchAll(/\bbun((?:[ \t]+[^\s|;&]+)+)/g), (match) =>
+    bunLaunch(match[1]!.trim().split(/[ \t]+/), workingDirectory),
+  )
+}
+
+/**
+ * Whether a launch starts a BrowserRunnerLifecycle runner. The suites spawn their runners by
+ * path, so no import graph reaches the lifecycle from a suite script: those are named in
+ * `lifecycleSuites`. A file launched directly counts when its import closure reaches the
+ * lifecycle; only browser entry points, which carry `browser` in their names, are traced.
+ */
+function startsLifecycle(launch: BunLaunch): boolean {
+  if (launch.file !== undefined && launch.file.includes("browser"))
+    return importClosure([join(launch.cwd, launch.file)]).includes(LIFECYCLE_MODULE)
+  return launch.script !== undefined && (lifecycleSuites[launch.cwd] ?? []).includes(launch.script)
+}
+
 test("browser suite steps keep their scratch under the runner's temp directory", () => {
-  // String-based: the suites spawn their BrowserRunnerLifecycle runners by path, so no import
-  // graph reaches the lifecycle. Every spelling that starts such a runner counts.
-  const suites = [
-    /\bbun run (?:--cwd packages\/waffle )?test:browser\b/,
-    /\bbun run programs:browser\b/,
-    /\bbun tools\/family-browser\.ts\b/,
-  ]
-  // A runner launched directly counts when it drives the lifecycle itself.
-  const direct = /\bbun (\S+-browser-runner\.ts)\b/g
-  const launches = (run: string) =>
-    suites.some((suite) => suite.test(run)) ||
-    Array.from(run.matchAll(direct), (match) => match[1]!).some((path) =>
-      readFileSync(join(repoRoot, path), "utf8").includes("BrowserRunnerLifecycle"),
-    )
+  for (const [directory, scripts] of Object.entries(lifecycleSuites)) {
+    const manifest = JSON.parse(readFileSync(join(repoRoot, directory, "package.json"), "utf8"))
+    for (const script of scripts)
+      expect(record(record(manifest).scripts)[script], `${directory} ${script}`).toBeDefined()
+  }
+  const launches = (step: Readonly<Record<string, unknown>>) =>
+    bunLaunches(step).some(startsLifecycle)
   const steps = Object.values(jobs).flatMap((job) => {
     const jobSteps = record(job).steps
     return Array.isArray(jobSteps) ? jobSteps.map(record) : []
   })
-  const runners = steps.filter((step) => launches(String(step.run ?? "")))
+  const runners = steps.filter(launches)
   expect(runners.length).toBeGreaterThanOrEqual(3)
   for (const step of runners)
     expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
-  // Python's browser gates run their own Playwright pages, and this runner takes its own root.
-  expect(launches("bun run --cwd packages/python test:browser -- chromium")).toBe(false)
-  expect(launches("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toBe(false)
-  expect(
-    launches("bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium"),
-  ).toBe(true)
+  const starts = (run: string, workingDirectory?: string) =>
+    launches({ run, "working-directory": workingDirectory })
+  for (const run of [
+    "bun run test:browser 2>&1 | tee protocol.log",
+    "bun run --cwd packages/waffle test:browser",
+    "bun run --cwd=packages/waffle test:browser",
+    "bun --cwd packages/waffle run test:browser",
+    "bun run programs:browser",
+    "bun tools/family-browser.ts",
+    "bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium",
+    // Reaches the lifecycle through its GPU qualification helper.
+    "bun packages/waffle/tests/gpu-async-browser-runner.ts chromium",
+  ])
+    expect(starts(run), run).toBe(true)
+  expect(starts("bun run test:browser", "packages/waffle")).toBe(true)
+  expect(starts("bun tests/notification-race-browser-runner.ts", "packages/waffle")).toBe(true)
+  // Python's browser gates run their own Playwright pages; the C threads runner takes its own root.
+  expect(starts("bun run --cwd packages/python test:browser -- chromium")).toBe(false)
+  expect(starts("bun run test:browser -- chromium", "packages/python")).toBe(false)
+  expect(starts("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toBe(false)
 })
 
 test("family acceptance runs in Chromium once every base family is built", () => {
