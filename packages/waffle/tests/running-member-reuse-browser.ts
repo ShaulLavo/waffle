@@ -106,10 +106,12 @@ function watchProof(owner: MemoryGroupOwner, lease: MemberLease, arm: LifetimeAr
   // Every lifetime on the page re-checks through this clock; only this member's counts.
   const restore = useLifetimeRecheckClock(navigator.locks, {
     schedule(run, ms, scheduled) {
-      const timer = setTimeout(async () => {
+      const timer = setTimeout(() => {
         const startedAt = now()
-        await run()
-        if (scheduled.exit === arm.exit) finished.push(startedAt)
+        // As the default clock does. A failed re-check never finishes, so the backstop reports it.
+        void run().then(() => {
+          if (scheduled.exit === arm.exit) finished.push(startedAt)
+        })
       }, ms)
       return () => clearTimeout(timer)
     },
