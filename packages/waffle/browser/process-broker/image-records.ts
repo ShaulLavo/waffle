@@ -135,7 +135,7 @@ export interface ThreadImageRecord {
   readonly alias: SharedGuestAlias
   readonly workerImage: WorkerImage
   readonly threadPark: ThreadParkHold
-  readonly memory: BigInt64Array
+  readonly memory: BigInt64Array<SharedArrayBuffer>
   readonly claim: Int32Array<SharedArrayBuffer>
   socketLane?: SocketLaneHold
   sibling?: FilesystemConnection

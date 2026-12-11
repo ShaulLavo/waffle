@@ -13,6 +13,7 @@ import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../../worker/co
 import { WorkerMessageType } from "../../worker/message-types.js"
 import { claimBootstrapCapabilities } from "../bootstrap-claims.js"
 import type { ProcessFilesystem } from "../contracts.js"
+import type { ProcessOwnerChannel } from "../process-owner.js"
 import type { ImageHost, RuntimeChild, ThreadImageRecord } from "../image-records.js"
 import type { SocketLaneManager } from "../socket-lanes.js"
 import type { TerminalOutputs } from "../terminal-outputs.js"
@@ -192,9 +193,11 @@ function publishThreadImage(
   startArg: number,
 ): void {
   const shared = main.sharedGuest!
-  const owner = posted[AttachmentName.OWNER] as { readonly channel: unknown } | undefined
+  const owner = posted[AttachmentName.OWNER] as
+    | { readonly channel: ProcessOwnerChannel }
+    | undefined
   const sibling = record.sibling!
-  const request = {
+  const request: RuntimeWorkerRequest = {
     ...shared.launch!.request,
     ...(owner ? { processOwner: owner.channel } : {}),
     hostIdentity: host.hostIdentity,
@@ -211,7 +214,7 @@ function publishThreadImage(
     parkLane: posted[AttachmentName.PARK] as SharedArrayBuffer,
     sharedMemory: record.alias.transfer().memory,
     threadEntry: { tid: record.tid, startArg },
-  } as RuntimeWorkerRequest
+  }
   const operations = host.enrollOperations(main, record.tid)
   if (operations) record.operationCapture = operations.captureId
   record.workerImage.publish(request, undefined, operations, {
