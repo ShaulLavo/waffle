@@ -1,6 +1,6 @@
 import type { KernelClock } from "../kernel/kernel-clock.js"
 import type { ProcfsSystem } from "../procfs-system.js"
-import { PAGE_BYTES, WASM32_MAX_PAGES } from "../../memory/charges.js"
+import { PAGE_BYTES, WASM32_MAX_PAGES } from "../../memory/wasm-pages.js"
 import { PID_MAX } from "../../proc/identity.js"
 
 /**
