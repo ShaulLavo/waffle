@@ -38,7 +38,7 @@ import type {
 import { UntransferableReason, createUntransferableToken } from "./attachment.js"
 import type { OwnerWireBinding } from "./request-codec.js"
 import { NodeKinds } from "../../core/node-kinds.js"
-import { isUnmappableEndpoint } from "../../core/descriptor-adopt.js"
+import { isSlotRelayedEndpoint, refuseUnmappableEndpoint } from "../../core/descriptor-adopt.js"
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
 
 export function snapshotSpawnRequest(
@@ -189,20 +189,19 @@ function isVfsDescriptor(source: Descriptor): boolean {
 }
 
 /**
- * Refuse an endpoint another lane holds: this realm cannot map it, so nothing can export it until
- * the kernel's endpoint relay carries it by slot.
+ * Refuse an endpoint this realm cannot map and no spawn or exec can carry. One the kernel relays
+ * by slot (another lane's pipe end) travels as that slot instead.
  */
 function refuseUnmappable(source: Descriptor): void {
-  if (!isUnmappableEndpoint(source.resource)) return
-  throw new ProcessError(
-    ProcessErrno.NOTSUP,
-    "endpoint inheritance from another lane is unsupported",
-  )
+  refuseUnmappableEndpoint(source.resource)
 }
 
-/** Files, directories and kernel sockets travel as kernel slots; streams travel as resources. */
+/**
+ * Files, directories, kernel sockets and endpoints the kernel relays by slot travel as kernel
+ * slots; other streams travel as resources.
+ */
 function isKernelBacked(source: Descriptor): boolean {
-  return isVfsDescriptor(source) || isKernelSocket(source)
+  return isVfsDescriptor(source) || isKernelSocket(source) || isSlotRelayedEndpoint(source.resource)
 }
 
 /**
@@ -324,8 +323,8 @@ export function exportExactSpawnBindings(
 
 /**
  * Snapshot live descriptors for an exact-table `execve`: drop `FD_CLOEXEC`, reject surviving
- * sockets and unmappable endpoints, and compact surviving implicit preopens into holes >= 3 in
- * ascending fd order.
+ * sockets and endpoints no exec can carry, and compact surviving implicit preopens into holes >= 3
+ * in ascending fd order.
  */
 export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   const snapshot = descriptors.snapshotAll()

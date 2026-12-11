@@ -33,7 +33,7 @@ function rootCheckingSource(handle: PipeSharedHandle) {
 
 function writerTarget(
   controller: PipeController,
-  descriptionId: bigint,
+  user: bigint,
   installer: number,
 ): PipeRelayTarget {
   const end = controller.retain(PID, PipeDirection.WRITE).handle()
@@ -46,7 +46,7 @@ function writerTarget(
       directoryWake: false,
     },
     direction: PipeDirection.WRITE,
-    descriptionId,
+    user,
     installer,
   }
 }
@@ -76,9 +76,9 @@ test("a refused map is not kept, so the pipe's own root still maps it afterwards
     expect(relay.mapped).toBe(1)
 
     // The refused description held no share of the mapping: the served one's end unmaps it.
-    relay.ended(foreign.descriptionId)
+    relay.ended(foreign.user)
     expect(page.unmaps).toEqual([])
-    relay.ended(own.descriptionId)
+    relay.ended(own.user)
     expect(page.unmaps).toEqual([controller.sharedHandle().id])
   } finally {
     controller.dispose()
@@ -96,9 +96,9 @@ test("descriptions that name a mapped pipe share its mapping without another map
     // The page checks each map, not each description: this one reuses the mapping.
     await poll(relay, second)
     expect(page.maps).toEqual([OWN_INSTALLER])
-    relay.ended(first.descriptionId)
+    relay.ended(first.user)
     expect(page.unmaps).toEqual([])
-    relay.ended(second.descriptionId)
+    relay.ended(second.user)
     expect(page.unmaps).toEqual([controller.sharedHandle().id])
   } finally {
     controller.dispose()

@@ -16,7 +16,7 @@ function terminalRetirement(unpinned: Promise<void>) {
     kind: HeldEndpointKind.TERMINAL,
     endpointId: ENDPOINT,
     installer: INSTALLER,
-    descriptionId: 1n,
+    holdId: 1n,
     unpinned,
   }
 }

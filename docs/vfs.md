@@ -153,9 +153,16 @@ or write waits on its process directory's wake word under the same stop and sign
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
-Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
-its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
-their ends release themselves on close as before.
+Exec and spawn carry a relayed end by its kernel slot, and fork copies it with the rest of the
+table. The kernel clones the slot into the child or exec successor and reserves a ring reference
+of the end for that process through the page's map of the pipe, which the new table holds as its
+own: the end stays open until every process that holds it has closed it, and the parent's close
+never unmaps the child's end. A fork child exits with its parent, so it uses the parent's reference
+and its close releases nothing; its exec successor reserves its own for the ends it keeps by slot.
+The child's lanes reach the end through the relay. A successor whose exec rolls back releases its
+references. The child's reads and writes each take an `ENDPOINT_IO` round trip, which a ring-mapped
+end does not. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no
+ring: their ends release themselves on close as before.
 
 A FIFO's ends are pipe ends the kernel itself holds. The kernel opens them in `vfs/kernel/fifo.ts`:
 the first open of a FIFO with no ends asks the page for a new pipe, charged to the opener's root,
@@ -175,7 +182,7 @@ as on Linux, and a reader that stays open while writers come and go keeps readin
 bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
 the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
 lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
-with `ENOTSUP`, as they refuse any relayed end, so `cat < fifo` fails its exec. Every other open
+with `ENOTSUP`, so `cat < fifo` fails its exec. Every other open
 path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
 FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 
@@ -263,7 +270,8 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 `/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
 and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
-directory holds `cmdline`, `status`, `fd/` and, once the program is known, `exe`. `/proc` reads
+directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/` and, once the program is
+known, `exe`. `/proc` reads
 the process owner's rows directly, so a process appears as soon as its row is live and leaves when
 its parent reaps it.
 
@@ -281,8 +289,20 @@ A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows
 publishes a state only when it changes the process, not on every blocking call. `/proc` lists
 processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
 thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
-directory holds only `status`, which keeps its name and ids until its parent reaps it. A
-`cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
+directory holds only `comm`, `stat`, `statm` and `status`, which keep its name, ids and start
+time until its parent reaps it. A `cmdline` opened before the exit reads empty from then on, as
+Linux's does once the image is gone.
+
+`stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
+between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
+Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
+`/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
+or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
+`stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
+thread. A process's controlling terminal and its foreground group live in the process layer's
+TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
+`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
+but `/proc` is read-only, so writing it fails with `EROFS`.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking

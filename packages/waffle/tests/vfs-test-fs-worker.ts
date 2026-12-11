@@ -194,7 +194,7 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
   const { processTable, supervisor, dispatcher } = existing
   try {
     const kernelFds = msg.keptFds.length
-      ? processTable.spawnProcess(msg.sourceContext, msg.context, msg.keptFds, 0, msg.task)
+      ? await processTable.spawnProcess(msg.sourceContext, msg.context, msg.keptFds, 0, msg.task)
       : []
     const mode = msg.keptFds.length ? "adopt" : "create"
     const proc = processTable.claimSpawned(

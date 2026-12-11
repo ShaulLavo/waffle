@@ -266,7 +266,23 @@ export async function runExecIntegration(options: {
     await seedFile.close()
   }
   const laneSupervisor = new LaneSupervisor()
-  const kernelProcessTable = new FsContextTable(engine)
+  // Every reading differs, so a context that took the clock never shares its start by chance.
+  let readings = 0
+  /** Each context made from another: both tasks and start times, in order. */
+  const inherited: {
+    readonly source: { readonly taskPid: number; readonly started: number }
+    readonly child: { readonly taskPid: number; readonly started: number }
+  }[] = []
+  const kernelProcessTable: FsContextTable = new FsContextTable(engine, {
+    clock: { sinceBoot: () => ++readings },
+    onContextInherited(source, child) {
+      const of = (context: number) => {
+        const proc = kernelProcessTable.getProcess(context)
+        return { taskPid: proc?.taskPid ?? 0, started: proc?.started ?? 0 }
+      }
+      inherited.push({ source: of(source), child: of(child) })
+    },
+  })
   const dispatcher = new VfsKernelDispatcher(engine, laneSupervisor, {
     processTable: kernelProcessTable,
     useWaitAsyncDoorbell: true,
@@ -461,6 +477,9 @@ export async function runExecIntegration(options: {
       controlFailure: failed?.result,
       events,
       budgetBytes: reservations.snapshot().budgetBytes,
+      // The start times of the contexts the exec'd process ran in, oldest first.
+      // Each exec successor of the process, against the context it replaced.
+      execs: inherited.filter((step) => step.child.taskPid === pid && step.source.taskPid === pid),
     }
   } finally {
     try {

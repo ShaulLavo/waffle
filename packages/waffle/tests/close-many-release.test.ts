@@ -28,9 +28,6 @@ class ClosingDescription implements HeldDescription {
   bound = 1
   readonly pinned = false
   constructor(readonly id: bigint) {}
-  boundIn(): number {
-    return this.bound
-  }
   whenUnpinned(): Promise<void> {
     return Promise.resolve()
   }
@@ -81,24 +78,23 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
     directoryWake: true,
   }
   const released: PipeEndRetirement[] = []
-  const holds = new EndpointHolds<ClosingDescription>(
-    {},
-    {
-      holdsEndpoints: () => true,
-      retire: (retirement) => {
-        if (retirement.kind !== HeldEndpointKind.PIPE_RING) throw new Error("not a pipe end")
-        released.push(retirement)
-        new SharedPipe(shared).release({ ...retirement.ring, mode: retirement.direction })
-      },
-      ended: () => {},
+  const holds = new EndpointHolds<ClosingDescription>((held) => held.bound, {
+    holdsEndpoints: () => true,
+    retire: (retirement) => {
+      if (retirement.kind !== HeldEndpointKind.PIPE_RING) throw new Error("not a pipe end")
+      released.push(retirement)
+      new SharedPipe(shared).release({ ...retirement.ring, mode: retirement.direction })
     },
-  )
+    ended: () => {},
+    inherit: () => Promise.reject(new Error("not inherited here")),
+  })
   const description = new ClosingDescription(1n)
   holds.hold(description, {
     kind: HeldEndpointKind.PIPE_RING,
     ring,
     installer: PID,
     direction: PipeDirection.WRITE,
+    holdId: 1n,
   })
   const { failure, processTable } = closingProcess(holds, description)
   const replies: string[] = []
@@ -120,7 +116,7 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
     failure,
   )
   expect(replies).toEqual([])
-  expect(released.map((retirement) => retirement.descriptionId)).toEqual([1n])
+  expect(released.map((retirement) => retirement.holdId)).toEqual([1n])
   const buffer = [new Uint8Array(8)]
   // Released once: the extra reference still holds the write end open.
   expect(reader.tryRead(buffer)).toBe(-EAGAIN)

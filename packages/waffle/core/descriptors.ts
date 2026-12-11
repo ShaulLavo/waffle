@@ -21,7 +21,11 @@ import {
   deviceKindOf,
   SlotKind,
 } from "./slot-kind.js"
-import { type SlotMaterializer, unmappableEndpoint } from "./descriptor-adopt.js"
+import {
+  isSlotRelayedEndpoint,
+  type SlotMaterializer,
+  unmappableEndpoint,
+} from "./descriptor-adopt.js"
 import {
   FilesystemError,
   type AdoptedSlot,
@@ -35,7 +39,7 @@ import {
   type SlotCacheSnapshot,
   type SlotGrantView,
 } from "./filesystem.js"
-import { EBADF, EMFILE, ESTALE } from "./control/errno.js"
+import { EBADF, EMFILE, ENOTSUP, ESTALE } from "./control/errno.js"
 import { NodeKinds } from "./node-kinds.js"
 import { SLOT_CLOSED } from "./slot-closed.js"
 import { isRuntimeFd, RUNTIME_FD_BASE } from "./fd-numbering.js"
@@ -781,6 +785,27 @@ export class DescriptorTable {
         ? mapGet(this.#deviceMaterializers, deviceKindOf(slot.endpointId))
         : mapGet(this.#materializers, slot.slotKind)
     return describeResource(materialize?.(slot) ?? unmappableEndpoint(slot.slotKind))
+  }
+  /**
+   * The open description of the endpoint slot a spawn or exec staged at `kernelFd` for this
+   * process, such as a pipe end another lane holds the ring of. It is served through the kernel's
+   * endpoint relay and owns the handle it adopts, which its last reference releases.
+   */
+  adoptEndpoint(kernelFd: number): OpenDescription {
+    const control = this.#control
+    if (!control) throw new FilesystemError(ENOTSUP, "endpoint adoption requires a kernel")
+    const slot = control.adoptSlot(kernelFd)
+    if (typeof slot === "number") throw bindFailure(slot)
+    const handle = slot.binding.handle
+    const stream =
+      slot.slotKind === SlotKind.DEVICE
+        ? undefined
+        : mapGet(this.#materializers, slot.slotKind)?.(slot)
+    if (stream === undefined || !isSlotRelayedEndpoint(stream)) {
+      control.releaseHandle(handle)
+      throw new FilesystemError(ENOTSUP, "the endpoint is not relayed to this lane")
+    }
+    return new OpenDescription(stream, () => control.releaseHandle(handle))
   }
   #ownHandleOf(source: Descriptor): FileHandle | undefined {
     if (ownValue(source, "tableId") !== this.#tableId) return undefined

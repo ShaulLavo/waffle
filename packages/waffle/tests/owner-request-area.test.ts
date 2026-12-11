@@ -97,6 +97,8 @@ describe("owner request codec", () => {
         { kind: "vfs", resource: "directory", kernelFd: 0x7fff_ffff },
         { kind: "synthetic-file", file: "machine-id", fdflags: 4 },
         { kind: "plain", token: { kind: "terminal", fd: 1, name: null } },
+        { kind: "socket", kernelFd: 6 },
+        { kind: "endpoint", kernelFd: 5, slotIncarnation: 3 },
       ],
       launchData: true,
     })
@@ -195,6 +197,16 @@ describe("owner request codec", () => {
     expect(joinSpawnResources(noAttach, undefined, unusedBind)).toEqual([
       { kind: "terminal", fd: 0 },
       { kind: "filesystem", resource: "directory", kernelFd: 3 },
+    ])
+
+    // An endpoint travels as its slot, committed or staged, and takes no attachment entry.
+    const endpoints: CommittedResource[] = [
+      { kind: "endpoint", kernelFd: 2 },
+      { kind: "vfs-staged", resource: "endpoint", kernelFd: 5 },
+    ]
+    expect(joinSpawnResources(endpoints, undefined, unusedBind)).toEqual([
+      { kind: "endpoint", kernelFd: 2 },
+      { kind: "endpoint", kernelFd: 5 },
     ])
 
     const withAttach: CommittedResource[] = [

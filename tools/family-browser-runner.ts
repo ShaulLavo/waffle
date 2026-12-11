@@ -18,14 +18,15 @@ import { programBytesIdentity } from "./program-derivation.ts"
 export type FamilyBrowser = keyof typeof engines
 
 const shell = `<!doctype html><body><script type="module" src="${FamilyBrowserRoute.APP}"></script>`
-const expectedWorkers = { created: 14, closed: 14, fs: 2, preview1: 12 }
+// Each of the workload's two rounds starts one filesystem and one process-owner Worker, and six
+// program Workers.
+const expectedWorkers = { created: 16, closed: 16, fs: 2, processOwner: 2, preview1: 12 }
 
 interface BrowserOptions {
   readonly entry: string
   readonly assets: ReadonlyMap<string, URL>
   readonly fsWorker: string
-  /** Absent for the packed workload page, which still starts its runtime with only `workers.fs`. */
-  readonly processOwnerWorker?: string
+  readonly processOwnerWorker: string
   readonly preview1Worker: string
   readonly engine: FamilyBrowser
   readonly workload?: boolean
@@ -62,11 +63,12 @@ async function settlePage(page: Page, origin: string, workload: boolean) {
 
 async function runPage(page: Page, origin: string, workload: boolean) {
   const errors: string[] = []
-  const workers = { created: 0, closed: 0, fs: 0, preview1: 0 }
+  const workers = { created: 0, closed: 0, fs: 0, processOwner: 0, preview1: 0 }
   const nativeWorkersClosed = Promise.withResolvers<void>()
   page.on("worker", (worker) => {
     workers.created++
     if (worker.url().endsWith(FamilyBrowserRoute.FS_WORKER)) workers.fs++
+    if (worker.url().endsWith(FamilyBrowserRoute.PROCESS_OWNER_WORKER)) workers.processOwner++
     if (worker.url().endsWith(FamilyBrowserRoute.PREVIEW1_WORKER)) workers.preview1++
     worker.once("close", () => {
       workers.closed++
@@ -145,10 +147,9 @@ export async function runFamilyBrowser(options: BrowserOptions) {
     const entries: [string, string][] = [
       [FamilyBrowserRoute.APP, options.entry],
       [FamilyBrowserRoute.FS_WORKER, options.fsWorker],
+      [FamilyBrowserRoute.PROCESS_OWNER_WORKER, options.processOwnerWorker],
       [FamilyBrowserRoute.PREVIEW1_WORKER, options.preview1Worker],
     ]
-    if (options.processOwnerWorker)
-      entries.push([FamilyBrowserRoute.PROCESS_OWNER_WORKER, options.processOwnerWorker])
     const bundled = await Promise.all(
       entries.map(async ([route, entry]) => [route, await bundleEntry(output, entry)] as const),
     )
@@ -194,11 +195,12 @@ export async function runPackedWorkload(consumer: string, entry: string, engine:
   }
   const paths = await Promise.all([
     installedPath("@waffle-os/runtime/workers/fs"),
+    installedPath("@waffle-os/runtime/workers/process-owner"),
     installedPath("@waffle-os/runtime/workers/preview1"),
     installedPath("@waffle-os/coreutils"),
   ])
-  const [fsWorker, preview1Worker, coreutils] = paths
-  assert.ok(fsWorker && preview1Worker && coreutils)
+  const [fsWorker, processOwnerWorker, preview1Worker, coreutils] = paths
+  assert.ok(fsWorker && processOwnerWorker && preview1Worker && coreutils)
   const assets = new Map<string, URL>()
   const guests = []
   for (const name of ["cat", "sha256sum"]) {
@@ -223,6 +225,7 @@ export async function runPackedWorkload(consumer: string, entry: string, engine:
     entry,
     assets,
     fsWorker,
+    processOwnerWorker,
     preview1Worker,
     engine,
     workload: true,

@@ -142,11 +142,12 @@ function checkedResource(value: unknown): WireResource {
         ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
       }
     }
-    case NodeKinds.SOCKET: {
+    case NodeKinds.SOCKET:
+    case ResourceKind.ENDPOINT: {
       if (!Number.isSafeInteger(resource.kernelFd) || resource.kernelFd < 0) throw malformed()
       const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation)
       return {
-        kind: NodeKinds.SOCKET,
+        kind: resource.kind,
         kernelFd: resource.kernelFd,
         ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
       }

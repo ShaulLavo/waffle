@@ -112,6 +112,8 @@ export interface LaneStageContextOptions {
   readonly sourceFds?: readonly number[]
   /** Clone only these parent fds, each one the parent holds (`StageContextFlagBit.HELD_FDS`). */
   readonly heldFds?: readonly number[]
+  /** The parent fds whose held pipe ends the child keeps by slot (`StageContextRequest`). */
+  readonly endpointFds?: readonly number[]
   readonly guestFds?: readonly StageGuestFdSpec[]
   readonly hasMachineId?: boolean
   readonly includeCwd?: boolean
@@ -227,41 +229,12 @@ export class LaneKernel {
   /** Stage a full successor context with ordered `posix_spawn` file actions and implicit preopens (I6). */
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
-      const byContextKey = options.parentContextKey !== undefined
-      const selectedFds = options.sourceFds ?? options.heldFds
-      const hasSelectedFds = selectedFds !== undefined
-      const hasGuestFds = options.guestFds !== undefined
-      let flags = 0
-      if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK
-      if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC
-      if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY
-      if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS
-      if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS
-      if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID
-      if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS
-      if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD
-      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentContext ?? 0)
-      const actions = options.actions ?? []
-      const preopens = options.preopens ?? []
-      const expectedGrants = options.expectedGrants ?? []
-      if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS
-      if (options.image !== undefined) flags |= StageContextFlagBit.WITH_IMAGE
-      let payload: Uint8Array | undefined
-      if (
-        actions.length > 0 ||
-        preopens.length > 0 ||
-        hasSelectedFds ||
-        hasGuestFds ||
-        expectedGrants.length > 0 ||
-        options.image !== undefined
-      ) {
-        payload = stageContextPayload(this.payloadScratch(), actions, preopens, {
-          ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
-          ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
-          ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
-          ...(options.image === undefined ? {} : { image: options.image }),
-        })
-      }
+      const arg0 =
+        options.parentContextKey !== undefined
+          ? options.parentContextKey
+          : BigInt(options.parentContext ?? 0)
+      const flags = stageContextFlags(options)
+      const payload = stageContextFrame(() => this.payloadScratch(), options)
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
         flags,
         arg0,
@@ -571,6 +544,57 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message)
+}
+
+/** The `STAGE_CONTEXT` flags a request sets. */
+function stageContextFlags(options: LaneStageContextOptions): number {
+  let flags = 0
+  if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK
+  if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC
+  if (options.parentContextKey !== undefined) flags |= StageContextFlagBit.BY_CONTEXT_KEY
+  if ((options.sourceFds ?? options.heldFds) !== undefined) {
+    flags |= StageContextFlagBit.SELECTED_FDS
+  }
+  if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS
+  if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID
+  if (options.guestFds !== undefined) flags |= StageContextFlagBit.HAS_GUEST_FDS
+  if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD
+  if ((options.expectedGrants?.length ?? 0) > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS
+  if (options.image !== undefined) flags |= StageContextFlagBit.WITH_IMAGE
+  if (options.endpointFds !== undefined) flags |= StageContextFlagBit.WITH_ENDPOINT_FDS
+  return flags
+}
+
+/**
+ * A request's `STAGE_CONTEXT` payload in the lane's scratch, in the sections its flags announce
+ * (`stageContextFlags`); none when it carries no action, preopen or section.
+ */
+function stageContextFrame(
+  scratch: () => Uint8Array,
+  options: LaneStageContextOptions,
+): Uint8Array | undefined {
+  const actions = options.actions ?? []
+  const preopens = options.preopens ?? []
+  const selectedFds = options.sourceFds ?? options.heldFds
+  const expectedGrants = options.expectedGrants ?? []
+  if (
+    actions.length === 0 &&
+    preopens.length === 0 &&
+    selectedFds === undefined &&
+    options.guestFds === undefined &&
+    expectedGrants.length === 0 &&
+    options.endpointFds === undefined &&
+    options.image === undefined
+  ) {
+    return undefined
+  }
+  return stageContextPayload(scratch(), actions, preopens, {
+    ...(selectedFds !== undefined ? { sourceFds: selectedFds } : {}),
+    ...(options.guestFds !== undefined ? { guestFds: options.guestFds } : {}),
+    ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
+    ...(options.endpointFds === undefined ? {} : { endpointFds: options.endpointFds }),
+    ...(options.image === undefined ? {} : { image: options.image }),
+  })
 }
 
 /**
