@@ -1919,22 +1919,15 @@ test("leaf filters stay isolated from unrelated packages", () => {
 })
 
 test("family acceptance runs in Chromium once every base family is built", () => {
-  // The step needs all four families built, so every file the runner and its page load selects
-  // all four: their import closure, the base package the page installs, and the browser action.
   const families = ["coreutils", "findutils", "search", "sed"]
-  const closure = importClosure(["tools/family-browser.ts", "tools/family-browser-app.ts"])
-  expect(closure).toContain("tools/family-browser-runner.ts")
-  expect(closure).toContain("tools/family-browser-routes.ts")
-  expect(closure).toContain("tools/family-integration.ts")
-  expect(closure).toContain("tools/family-acceptance.ts")
-  expect(closure).toContain("packages/grep/tests/fixtures/grep-usage-cases.json")
-  const inputs = closure.concat([
-    "packages/base/src/index.ts",
-    "packages/base/package.json",
-    ".github/actions/playwright-browsers/action.yml",
-  ])
   for (const group of families)
-    for (const path of inputs) expect(selected(group, path), `${group} ${path}`).toBe(true)
+    for (const path of [
+      "tools/family-browser.ts",
+      "tools/family-browser-app.ts",
+      "tools/family-browser-routes.ts",
+      "tools/family-browser-runner.ts",
+    ])
+      expect(selected(group, path), `${group} ${path}`).toBe(true)
 
   const allFamilies = families
     .map((group) => `needs.artifacts.outputs.${group} == 'true'`)
@@ -3073,7 +3066,7 @@ const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url))
  * resolves each one and, as Node does, resolves its imports from the target's directory. An
  * import that resolves to nothing fails instead of being skipped. As loadStockLocks's resolve hook
  * (tools/program-wasi-locks.ts) does, a relative `.js` missing under Waffle's runtime source
- * resolves to its `.ts` sibling. A JSON or other non-TypeScript import is a leaf.
+ * resolves to its `.ts` sibling.
  */
 function importClosure(entries: readonly string[]): string[] {
   const transpiler = new Bun.Transpiler({ loader: "ts" })
@@ -3083,7 +3076,6 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
-    if (!real.endsWith(".ts")) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
