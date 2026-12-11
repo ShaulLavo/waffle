@@ -25,7 +25,7 @@ import {
   objectKeys,
   wasmModuleImports,
 } from "../proc/intrinsics.ts"
-import { FILESTAT_BYTES, writeFilestat } from "../core/wasi/filestat.ts"
+import { Filestat, writeFilestat } from "../core/wasi/filestat.ts"
 import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts"
 import { guestProcExit, type GuestTerminal } from "./entry.ts"
 import type { ThreadLane } from "./lane.ts"
@@ -225,13 +225,13 @@ function seek(
   )
 }
 function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
-  memory.span(out, FILESTAT_BYTES)
+  memory.span(out, Filestat.Bytes)
   const result = options.lane.call({ kind: ThreadOp.Stat, fd: fd >>> 0 })
   options.lane.check()
   if (result.kind === ThreadResultKind.ERROR) return result.errno
   const value = result.value
   if (typeof value !== "object" || value === null || "filetype" in value) return EIO
-  memory.span(out, FILESTAT_BYTES)
+  memory.span(out, Filestat.Bytes)
   if ("stream" in value) writeFilestat(memory, out >>> 0, null, value.stream)
   else writeFilestat(memory, out >>> 0, value, value.inodeType)
   return 0

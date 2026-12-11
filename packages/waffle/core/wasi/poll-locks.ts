@@ -85,17 +85,10 @@ import {
 } from "./constants.js"
 import { NodeKinds } from "../node-kinds.js"
 import {
-  EVENT_BYTES,
-  EVENT_ERROR_OFFSET,
-  EVENT_FLAGS_OFFSET,
-  EVENT_NBYTES_OFFSET,
-  EVENT_TYPE_OFFSET,
-  SUBSCRIPTION_BYTES,
-  SUBSCRIPTION_CLOCK_FLAGS_OFFSET,
-  SUBSCRIPTION_CLOCK_ID_OFFSET,
-  SUBSCRIPTION_CLOCK_TIMEOUT_OFFSET,
-  SUBSCRIPTION_FD_OFFSET,
-  SUBSCRIPTION_TYPE_OFFSET,
+  EventRecord,
+  SubscriptionRecord,
+  SubscriptionClock,
+  SubscriptionFdReadwrite,
 } from "./layout.js"
 
 export function watchTable(state: WasiState): GuestWatchTable | undefined {
@@ -691,24 +684,23 @@ export function pollOneoff(
   const clocks: PollClock[] = []
   const subscriptions: PollSub[] = []
   for (let i = 0; i < nsubs; i++) {
-    const sub = inPtr + i * SUBSCRIPTION_BYTES
+    const sub = inPtr + i * SubscriptionRecord.Bytes
     const userdata = view.getBigUint64(sub, true)
-    const type = view.getUint8(sub + SUBSCRIPTION_TYPE_OFFSET)
+    const type = view.getUint8(sub + SubscriptionRecord.Type)
     if (type === EVENTTYPE_CLOCK) {
-      const clock = view.getUint32(sub + SUBSCRIPTION_CLOCK_ID_OFFSET, true)
+      const clock = view.getUint32(sub + SubscriptionClock.Id, true)
       if (!isSupportedClock(clock)) {
         arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 })
         continue
       }
-      const timeout = view.getBigUint64(sub + SUBSCRIPTION_CLOCK_TIMEOUT_OFFSET, true)
-      const abs =
-        (view.getUint16(sub + SUBSCRIPTION_CLOCK_FLAGS_OFFSET, true) & SUBCLOCK_ABSTIME) !== 0
+      const timeout = view.getBigUint64(sub + SubscriptionClock.Timeout, true)
+      const abs = (view.getUint16(sub + SubscriptionClock.Flags, true) & SUBCLOCK_ABSTIME) !== 0
       arrayAppend(clocks, { userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout })
     } else if (type === EVENTTYPE_FD_READ || type === 2) {
       arrayAppend(subscriptions, {
         userdata,
         type,
-        fd: view.getUint32(sub + SUBSCRIPTION_FD_OFFSET, true),
+        fd: view.getUint32(sub + SubscriptionFdReadwrite.Fd, true),
       })
     } else arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 })
   }
@@ -748,12 +740,12 @@ export function pollOneoff(
       // A service may have reentered or grown memory while waiting.
       const output = state.memory.view()
       attemptReady.forEach((ev, i) => {
-        const at = outPtr + i * EVENT_BYTES
+        const at = outPtr + i * EventRecord.Bytes
         output.setBigUint64(at, ev.userdata, true)
-        output.setUint16(at + EVENT_ERROR_OFFSET, ev.error, true)
-        output.setUint8(at + EVENT_TYPE_OFFSET, ev.type)
-        output.setBigUint64(at + EVENT_NBYTES_OFFSET, ev.nbytes, true)
-        output.setUint16(at + EVENT_FLAGS_OFFSET, ev.flags, true)
+        output.setUint16(at + EventRecord.Error, ev.error, true)
+        output.setUint8(at + EventRecord.Type, ev.type)
+        output.setBigUint64(at + EventRecord.Nbytes, ev.nbytes, true)
+        output.setUint16(at + EventRecord.Flags, ev.flags, true)
       })
       output.setUint32(neventsPtr, attemptReady.length, true)
       return SUCCESS

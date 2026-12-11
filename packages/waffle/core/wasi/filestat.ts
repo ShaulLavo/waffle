@@ -3,9 +3,11 @@ import { NodeKinds } from "../node-kinds.js"
 import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./preview1-flags.js"
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
-export const FILESTAT_BYTES = 64
-export const FILESTAT_FILETYPE_OFFSET = 16
-export const FILESTAT_NLINK_OFFSET = 24
+export enum Filestat {
+  Filetype = 16,
+  Nlink = 24,
+  Bytes = 64,
+}
 /**
  * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
  * guest worker can use its own captured intrinsics and this module calls no global at runtime.
@@ -83,8 +85,8 @@ export function writeFilestat(
   if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64)
   else write.u64Number(ptr + 8, node?.ino ?? 0)
   // filetype is one byte, followed by seven padding bytes.
-  write.u64Number(ptr + FILESTAT_FILETYPE_OFFSET, type)
-  write.u64Number(ptr + FILESTAT_NLINK_OFFSET, node?.nlink ?? 1)
+  write.u64Number(ptr + Filestat.Filetype, type)
+  write.u64Number(ptr + Filestat.Nlink, node?.nlink ?? 1)
   write.u64Number(ptr + 32, node?.size ?? 0)
   write.u64(ptr + 40, node?.atime ?? 0n)
   write.u64(ptr + 48, node?.mtime ?? 0n)
@@ -110,4 +112,4 @@ export interface FilestatRecord {
 }
 
 /** The Preview 1 `filestat` record. */
-export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: FILESTAT_BYTES, encode: encodeFilestat }
+export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: Filestat.Bytes, encode: encodeFilestat }
