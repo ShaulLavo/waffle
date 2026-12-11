@@ -138,7 +138,8 @@ test("a thread's exec of its threaded process is refused, and the process runs o
 })
 
 const INHERITED = ROOT_FD + 1
-const MOVED_STDERR = 9
+const DUP_EXACT = 2
+const DUPLICATED_STDERR = 9
 const PIPE_KIND = 1
 
 /** Read the first byte at the shared offset, then write it to a captured destination. */
@@ -178,8 +179,8 @@ async function exactSpawn(output: number) {
         1,
         `(call $fd_pwrite ${loaded(MAIN_FD)} (i32.const ${MAIN_IOV}) (i32.const 1) (i64.const 0) (i32.const ${MAIN_COUNT}))`,
       ),
-      output === MOVED_STDERR
-        ? keep(2, `(call $fd_renumber (i32.const 2) (i32.const ${output}))`)
+      output === DUPLICATED_STDERR
+        ? keep(2, `(call $fd_dup (i32.const 2) (i32.const ${output}) (i32.const ${DUP_EXACT}))`)
         : "",
       spawnThread(),
       awaitWord(DONE),
@@ -190,13 +191,16 @@ async function exactSpawn(output: number) {
       ),
     ].join("\n"),
     spawnAndWait(CHILD, 3, true),
+    '(import "runtime_proc" "fd_dup" (func $fd_dup (param i32 i32 i32) (result i32)))',
   )
   const command = await guests.start(source, [{ path: CHILD, source: () => readAndEcho(output) }])
   const result = await guests.program.settled(command)
   expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
   expect(word(MAIN_FD)).toBe(INHERITED)
-  expect(answers(6)).toEqual([0, 0, 0, expect.any(Number), 0, 0])
-  expect(answers(4)[3]).toBeGreaterThan(0)
+  const [opened, written, duplicated, pid, waited, read] = answers(6)
+  expect([opened, written, waited, read]).toEqual([0, 0, 0, 0])
+  if (output === DUPLICATED_STDERR) expect(duplicated).toBe(output)
+  expect(pid).toBeGreaterThan(0)
   expect(word(CHILD_STATUS)).toBe(0)
   expect(textAt(READ_BUFFER, word(MAIN_COUNT))).toBe("y")
   return [result.stdout, result.stderr].map(({ bytes }) => new TextDecoder().decode(bytes))
@@ -211,9 +215,9 @@ test(
 )
 
 test(
-  "a sibling's exact spawn keeps a moved stderr as a pipe to the original destination",
+  "a sibling's exact spawn keeps a duplicated stderr as a pipe to the original destination",
   async () => {
-    expect(await exactSpawn(MOVED_STDERR)).toEqual(["", "x"])
+    expect(await exactSpawn(DUPLICATED_STDERR)).toEqual(["", "x"])
   },
   TEST_CAP_MS,
 )
