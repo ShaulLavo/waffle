@@ -146,6 +146,7 @@ export async function guestWatchCase(
       connect(identity, park) {
         return page.connect(identity, park)
       },
+      initProcessCwd: (identity, cwd) => page.initProcessCwd(identity, cwd),
       revoke: (identity) => page.revoke(identity),
       reap: (identity) => page.reap(identity),
       quiesce: (identity) => page.quiesce(identity),

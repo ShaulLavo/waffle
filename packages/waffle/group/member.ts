@@ -30,6 +30,7 @@ import {
   GroupErrno,
   GroupOp,
   MEMBER_CELL_BYTES,
+  U32_BYTES,
   PAGE_BYTES,
   STARTUP_REVOKED,
   WAIT_ADDR,
@@ -208,8 +209,6 @@ function acknowledged(
   check()
   return promise
 }
-
-const U32_BYTES = Int32ArrayConstructor.BYTES_PER_ELEMENT
 
 /** Worker side of one member incarnation. Owner state stays on the page; see group/state.ts. */
 export function createGroupMember(

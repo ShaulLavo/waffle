@@ -9,6 +9,8 @@ import {
   arrayAppend,
   typedArrayLength,
   Uint8ArrayConstructor,
+  Int32ArrayConstructor,
+  BigInt64ArrayConstructor,
   DataViewConstructor,
   wasmMemoryBuffer,
   wasmMemoryByteLength,
@@ -31,6 +33,13 @@ import { ThreadOp, ThreadResultKind, type GuestSpan, type ThreadOperation } from
 
 /** The `WasmImportModule.RuntimeProc` exec import, which the thread route refuses. */
 const RUNTIME_PROC_EXEC = "exec"
+
+/** Bytes of a number written to a WASI result pointer: `size` is 32-bit, `filesize` 64-bit. */
+const ResultWidth = {
+  U32: Int32ArrayConstructor.BYTES_PER_ELEMENT as 4,
+  U64: BigInt64ArrayConstructor.BYTES_PER_ELEMENT as 8,
+} as const
+type ResultWidth = (typeof ResultWidth)[keyof typeof ResultWidth]
 
 const encoder = new TextEncoder()
 const encode = TextEncoder.prototype.encode
@@ -149,18 +158,18 @@ function numeric(
   memory: GuestMemory,
   request: ThreadOperation,
   out: number,
-  width: 4 | 8,
+  width: ResultWidth,
 ): number {
   memory.span(out, width)
   const result = options.lane.call(request)
   options.lane.check()
   if (result.kind === ThreadResultKind.ERROR) return result.errno
-  if (width === 8 && typeof result.value === "bigint") {
+  if (width === ResultWidth.U64 && typeof result.value === "bigint") {
     memory.u64(out, result.value)
     return 0
   }
   if (typeof result.value !== "number") return EIO
-  if (width === 4) memory.u32(out, result.value)
+  if (width === ResultWidth.U32) memory.u32(out, result.value)
   else memory.u64(out, bigint(result.value))
   return 0
 }
@@ -186,7 +195,7 @@ function io(
       ...(position === undefined ? {} : { position: number(position) }),
     },
     out,
-    4,
+    ResultWidth.U32,
   )
 }
 function seekWhence(value: number): SeekWhence | undefined {
@@ -212,7 +221,7 @@ function seek(
     memory,
     { kind: ThreadOp.Seek, fd: fd >>> 0, offset: wireOffset, whence: selected },
     out,
-    8,
+    ResultWidth.U64,
   )
 }
 function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
@@ -288,7 +297,9 @@ function wasiImports(options: GuestImportOptions): Record<string, GuestFunction>
     fd_seek: (fd: number, offset: bigint, whence: number, out: number) =>
       run(() => seek(options, memory, fd, offset, whence, out)),
     fd_tell: (fd: number, out: number) =>
-      run(() => numeric(options, memory, { kind: ThreadOp.Tell, fd: fd >>> 0 }, out, 8)),
+      run(() =>
+        numeric(options, memory, { kind: ThreadOp.Tell, fd: fd >>> 0 }, out, ResultWidth.U64),
+      ),
     fd_fdstat_get: (fd: number, out: number) => run(() => fdstat(options, memory, fd, out)),
     fd_filestat_get: (fd: number, out: number) => run(() => stat(options, memory, fd, out)),
     fd_close: (fd: number) =>

@@ -42,6 +42,7 @@ import { RollbackError } from "../rollback-error.js"
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
 import type { ThreadParkHold } from "./thread-park.js"
 import { ResourceKind } from "../../proc/owner/resource-kind.js"
+import { requestedImage } from "../../vfs/kernel/image-record.js"
 
 export interface SpawnReceiptsHost {
   readonly filesystem: ProcessFilesystem
@@ -807,6 +808,10 @@ export class SpawnReceipts {
             taskPid: payload.transport.pid,
             parentTaskPid: directoryState(transport).parentPid,
           },
+          // Only a record the attach creates takes it; an adopted one was staged with its own.
+          ...(payload.cloned
+            ? {}
+            : { image: requestedImage(payload.request.executable, payload.request.argv) }),
           parentCaller: payload.parentCaller,
           ...(payload.retiresChildContextKey !== undefined
             ? { retiresChildContextKey: payload.retiresChildContextKey }

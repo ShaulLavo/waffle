@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, setDefaultTimeout, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import {
   PipeController,
@@ -12,6 +12,13 @@ import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
 import type { ProcessContext } from "../proc/types.js"
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js"
+
+/**
+ * Hang cap for the 3001-writer loops. The registry loop takes 1.3 to 4 s on CI runners and once
+ * passed Bun's 5 s default, which then acted as a timing assertion. This only catches a hang.
+ */
+const PIPE_LIFETIME_TEST_MS = 60_000
+setDefaultTimeout(PIPE_LIFETIME_TEST_MS)
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const byte = new Uint8Array([120])

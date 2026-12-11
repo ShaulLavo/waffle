@@ -17,6 +17,7 @@ import type { ProcessContext } from "../proc/types.js"
 import { inspectProfile } from "../link/metadata.js"
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js"
 import { wireLinkPlan } from "./fixtures/link-wire-plan.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 
 const u32 = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(u32(Math.floor(n / 128)))
@@ -1667,6 +1668,7 @@ async function rootAdmissionFixture() {
     registry: new ExecutableRegistry(),
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect() {
         throw new Error("unexpected filesystem connection")
       },

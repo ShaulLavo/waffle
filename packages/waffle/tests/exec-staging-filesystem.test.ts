@@ -68,6 +68,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js"
 import { countThenReactions } from "./fixtures/promise-reactions.js"
+import { requestedImage } from "../vfs/kernel/image-record.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 useGlobalWorkerRestore(afterEach)
@@ -184,9 +185,10 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
-      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets) =>
-        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets),
+      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets, image) =>
+        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets, image),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
+      publishImage: (identity, argv, exePath) => fs.publishImage(identity, argv, exePath),
       attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (context) => fs.exitSpawned(context),
       exposeProcess: (context) => fs.exposeProcess(context),
@@ -491,6 +493,61 @@ test("an exec clones its successor over the page's host port, not the owner's au
   const after = f.spawnCalls()
   expect(after.port).toBeGreaterThan(before.port)
   expect(after.lane).toBe(before.lane)
+})
+
+test("an exec stages its successor's record with the program the exec asked for", async () => {
+  const f = await fixture()
+  const image = await f.source()
+  const fd = await f.openKernelFile(image.identity.contextKey, "/kept")
+  const descriptors = new DescriptorTable()
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n)
+  const staged: unknown[] = []
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") staged.push(req.image)
+  }
+  try {
+    const kept = { ...request("cmd", [{ parent: 5, child: 1 }]), argv: ["cmd", "--long"] }
+    const { completion, admitted } = f.exec(image, descriptors, kept)
+    await admitted
+    await until(() => readExecCompletion(completion) !== null, "exec completion")
+    expect(readExecCompletion(completion)!.result).toBe(0)
+    expect(staged).toEqual([requestedImage("cmd", ["cmd", "--long"])])
+  } finally {
+    f.hooks.onRequest = undefined
+  }
+  image.worker.emit({ type: "replaced" })
+  await image.exit
+  descriptors.dispose()
+  await f.fs.drain()
+})
+
+test("an exec successor's launch publishes its resolved image on the successor's record", async () => {
+  const f = await fixture()
+  const image = await f.source()
+  const published: { context: number; argv: readonly string[] }[] = []
+  f.hooks.onRequest = (req) => {
+    if (req.type === "publishImage") published.push({ context: req.context, argv: req.argv })
+  }
+  try {
+    const argv = ["source", "--after-exec"]
+    const { completion, admitted } = f.exec(image, new DescriptorTable(), {
+      ...request("source"),
+      argv,
+    })
+    await admitted
+    await until(() => readExecCompletion(completion) !== null, "exec completion")
+    expect(readExecCompletion(completion)!.result).toBe(0)
+    image.worker.emit({ type: "replaced" })
+    await until(() => published.length > 0, "successor image publish")
+    const successor = published[0]!.context
+    expect(successor).not.toBe(image.identity.contextKey)
+    expect(published).toEqual([{ context: successor, argv }])
+    await f.fs.drain()
+    const record = f.processTable.requireProcess(successor).image!
+    expect(new TextDecoder().decode(record.cmdline)).toBe("source\0--after-exec\0")
+  } finally {
+    f.hooks.onRequest = undefined
+  }
 })
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */
