@@ -366,8 +366,10 @@ export function commandProcessImports(
   return {
     cwd: commandCwdImport(memory, cwd),
     ...commandSignalImports(memory, getDispatch),
-    // Nothing outside Waffle can end the command between calls, and signals dispatch when raised,
-    // so a checkpoint never has an outcome to report.
+    // Nothing outside Waffle can end the command between calls. A raised signal dispatches at
+    // once, or stays pending while the guest is in a critical section or blocks it and dispatches
+    // when the guest leaves the section or changes its mask, so a checkpoint never has an outcome
+    // to report.
     [WASM_FATAL_IMPORT]: () => 0,
     ...unsupportedTimers,
     tty_openpt: noSystem,

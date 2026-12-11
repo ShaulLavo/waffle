@@ -218,24 +218,18 @@ function allStrings(values: readonly unknown[]): boolean {
 }
 
 function checkedBaseSpawnFields(object: Partial<SpawnRequest> | null): void {
-  if (
-    !object ||
-    typeof object !== "object" ||
-    typeof object.executable !== "string" ||
-    !object.executable ||
-    !arrayIsArray(object.argv) ||
-    !allStrings(object.argv) ||
-    !object.env ||
-    typeof object.env !== "object" ||
-    arrayIsArray(object.env) ||
-    !allStrings(objectValues(object.env)) ||
-    typeof object.cwd !== "string" ||
-    !object.cwd ||
-    !isInteger(object.job) ||
-    object.job < -1
-  ) {
+  if (!validBaseSpawnFields(object))
     throw new ProcessError(ProcessErrno.INVAL, "invalid spawn description")
-  }
+}
+
+function validBaseSpawnFields(object: Partial<SpawnRequest> | null): boolean {
+  if (!object || typeof object !== "object") return false
+  if (typeof object.executable !== "string" || !object.executable) return false
+  if (!arrayIsArray(object.argv) || !allStrings(object.argv)) return false
+  if (!object.env || typeof object.env !== "object" || arrayIsArray(object.env)) return false
+  if (!allStrings(objectValues(object.env))) return false
+  if (typeof object.cwd !== "string" || !object.cwd) return false
+  return isInteger(object.job) && object.job >= -1
 }
 
 function parseSpawnFds(

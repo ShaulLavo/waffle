@@ -94,19 +94,11 @@ test("build recipe, patch, BSD-2-Clause license, and frozen usage fixtures match
   const recipe: unknown = JSON.parse(
     readFileSync(resolve(packageRoot, "build-recipe.json"), "utf8"),
   )
-  assert.ok(
-    recipe &&
-      typeof recipe === "object" &&
-      "upstream" in recipe &&
-      recipe.upstream &&
-      typeof recipe.upstream === "object" &&
-      "revision" in recipe.upstream &&
-      "licenseSha256" in recipe.upstream &&
-      "patch" in recipe &&
-      recipe.patch &&
-      typeof recipe.patch === "object" &&
-      "sha256" in recipe.patch,
-  )
+  assert.ok(recipe && typeof recipe === "object")
+  assert.ok("upstream" in recipe && recipe.upstream && typeof recipe.upstream === "object")
+  assert.ok("revision" in recipe.upstream && "licenseSha256" in recipe.upstream)
+  assert.ok("patch" in recipe && recipe.patch && typeof recipe.patch === "object")
+  assert.ok("sha256" in recipe.patch)
   assert.equal(recipe.upstream.revision, lock.upstream.revision)
   assert.equal(recipe.upstream.licenseSha256, lock.upstream.licenseSha256)
   assert.equal(recipe.patch.sha256, sha256(readFileSync(patchPath)))

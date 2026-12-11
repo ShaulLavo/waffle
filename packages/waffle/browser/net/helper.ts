@@ -674,6 +674,11 @@ export class NetHelper {
       reset: () => {
         sending = sending.then(() => this.ring.write(id, Kind.Error, json(SOCKET_RESET)))
       },
+      // A peer that reset its end sent no end: the guest reads the reset in its place.
+      peerClosed: (reset: boolean) => {
+        if (!reset) return
+        sending = sending.then(() => this.ring.write(id, Kind.Error, json(SOCKET_RESET)))
+      },
     }
   }
 
@@ -894,10 +899,17 @@ export class NetHelper {
     return true
   }
 
-  /** Peers the listener announced but the guest never accepted read EOF. */
+  /** Peers the listener announced but the guest never accepted are reset, as in Linux. */
   private endPending(listener: number): void {
-    for (const conn of this.pending.get(listener) ?? []) this.close(conn)
+    for (const conn of this.pending.get(listener) ?? []) this.resetPending(conn)
     this.pending.delete(listener)
+  }
+
+  private resetPending(conn: number): void {
+    const socket = this.sockets.get(conn)
+    if (!socket) return this.close(conn)
+    this.sockets.delete(conn)
+    socket.close(true)
   }
 
   private executeTcp(req: Exclude<TcpRequest, UnixRequest>): [number, number] {
