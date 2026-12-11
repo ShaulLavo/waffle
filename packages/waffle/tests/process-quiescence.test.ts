@@ -15,6 +15,7 @@ import {
   waitForVfsQuiescence as waitForFilesystemQuiescence,
 } from "../vfs/runtime-bridge.js"
 import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
+import { CommandPrograms } from "../proc/types.js"
 
 /** Every owned supervisor a test makes is disposed after it, even when a spawn or check fails. */
 const owners: OwnedSupervisor[] = []
@@ -347,4 +348,83 @@ test("page shutdown: a fence rejecting after the physical stop completed still f
   } finally {
     owned.dispose()
   }
+})
+
+/** Retires a started child whose owned-job cleanups begin `earlier`, then throw `thrown`. */
+async function retireThroughThrowingCleanup(options: {
+  earlier: Promise<void>
+  thrown: Error
+  imageFailure?: Error
+}) {
+  const errors: unknown[] = []
+  // A command tree admits only guest programs, so the fixture's adapter child starts outside one;
+  // the tree's rule is switched on for its retirement, which is the path this checks.
+  let commandTree = false
+  const owned = trackedOwner({
+    registry: registry(),
+    launch: () => ({ terminate() {} }),
+    onError: (error) => errors.push(error),
+    commandPrograms: () => (commandTree ? CommandPrograms.GUEST : undefined),
+  })
+  const { supervisor } = owned
+  const child = await owned.spawn(request)
+  await supervisor.start(child)
+  const record = supervisor.get(child)!
+  if (options.imageFailure) {
+    const imageFailure = options.imageFailure
+    record.image.descriptors.open({ kind: "directory", handle: 1 }, 1n, 1n, () => {
+      throw imageFailure
+    })
+  }
+  supervisor.registerOwnedJobCleanup((pid) => (pid === child ? options.earlier : undefined))
+  supervisor.registerOwnedJobCleanup((pid) => {
+    if (pid === child) throw options.thrown
+  })
+  commandTree = options.imageFailure !== undefined
+  supervisor.kill(child, 9)
+  await turn()
+  return { errors, record }
+}
+
+// An owned-job cleanup that throws fails the retirement with its throw, and a cleanup begun
+// before it stays joined: its later rejection is observed, never unhandled.
+test("an owned cleanup that throws synchronously fails retirement and joins the cleanup begun before it", async () => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    const earlier = deferred<void>()
+    const thrown = new Error("owned cleanup threw")
+    const { errors, record } = await retireThroughThrowingCleanup({
+      earlier: earlier.promise,
+      thrown,
+    })
+    expect(record.retirement).toEqual({ kind: "failed", error: thrown })
+    expect(record.result).toBeNull()
+    earlier.reject(new Error("begun cleanup failed"))
+    await turn()
+    expect(unhandled).toEqual([])
+    expect(errors.filter((error) => error === thrown)).toHaveLength(1)
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
+  }
+})
+
+// When releasing the image has already failed the retirement, a different later failure of its
+// fence is still reported, once, and the recorded failure is not reported again.
+test("a fence failure after an image release failure is reported once beside it", async () => {
+  const imageFailure = new Error("descriptor release failed")
+  const thrown = new Error("owned cleanup threw")
+  const { errors, record } = await retireThroughThrowingCleanup({
+    earlier: Promise.resolve(),
+    thrown,
+    imageFailure,
+  })
+  expect(record.retirement).toMatchObject({ kind: "failed" })
+  expect(record.result).toBeNull()
+  const flattened = errors.flatMap((error) =>
+    error instanceof AggregateError ? error.errors : [error],
+  )
+  expect(flattened.filter((error) => error === imageFailure)).toHaveLength(1)
+  expect(flattened.filter((error) => error === thrown)).toHaveLength(1)
 })
