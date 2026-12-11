@@ -480,7 +480,7 @@ test("a thread image sends a raised job-control signal to its whole process", ()
   })
   try {
     // A stop signal stops the whole process, as it stops a thread group; SIGCONT continues it.
-    const jobControl = [Signal.SIGTSTP, Signal.SIGTTIN, Signal.SIGTTOU, Signal.SIGCONT]
+    const jobControl: number[] = [Signal.SIGTSTP, Signal.SIGTTIN, Signal.SIGTTOU, Signal.SIGCONT]
     for (const signal of jobControl)
       expect(thread.abi.imports.signal!(signal, RuntimeSignalMode.RAISE)).toBe(0)
     expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)

@@ -92,7 +92,7 @@ export class WorkerExitObserver {
   private watchingClose = false
   private detachClose: (() => void) | undefined
   /** Resolves when the Worker reports its lifetime; every concurrent `awaitIdentified` shares it. */
-  private identified: PromiseWithResolvers<void> | undefined
+  private identified: ReturnType<typeof Promise.withResolvers<void>> | undefined
 
   /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
   watchClose(worker: Worker): void {
