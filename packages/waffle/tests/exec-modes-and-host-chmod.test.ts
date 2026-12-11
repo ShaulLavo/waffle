@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { createRuntime, DurableWriteError, Errno, type Runtime } from "../index.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { DescriptorTable } from "../core/descriptors.js"
+import type { DescriptorTable } from "../core/descriptors.js"
 import {
   createEngineExecutableRegistry,
   createMockVfsExecutableRegistry,

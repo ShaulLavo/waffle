@@ -24,7 +24,7 @@ import {
   type ProcessTable,
 } from "../table.js"
 import {
-  CommandPrograms,
+  type CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,

@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js"
-import { CowBTree, computeBulkLoadPageCount, type BTreeEntry } from "./btree.js"
+import { type CowBTree, computeBulkLoadPageCount, type BTreeEntry } from "./btree.js"
 import {
   EXTENT_GROUP_DATA,
   EXTENT_GROUP_METADATA,

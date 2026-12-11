@@ -6,7 +6,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js"
 import {
-  BrowserProcessBroker,
+  type BrowserProcessBroker,
   createBrokerWith,
   type BrokerPumpClock,
 } from "../browser/process-broker.js"

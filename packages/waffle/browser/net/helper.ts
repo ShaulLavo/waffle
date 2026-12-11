@@ -56,10 +56,10 @@ import {
   type RuntimeNetworkLookupResult,
 } from "./address.js"
 import {
+  type NetNamespace,
+  type LoopbackSocket,
   BACKLOG_FULL,
   BacklogWaitQueue,
-  NetNamespace,
-  LoopbackSocket,
   tcpReply,
 } from "./namespace.js"
 export { NetNamespace } from "./namespace.js"
