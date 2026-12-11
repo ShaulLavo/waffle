@@ -19,6 +19,7 @@
     "vendor",
     "clear",
     "crates",
+    "!crates/**/target/**",
     "tests",
     "README.md",
     "LICENSE",

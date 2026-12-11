@@ -150,6 +150,7 @@ async function preparePackedConsumer(scratch: string): Promise<CoreutilsCatalog>
 
   const installedRoot = resolve(consumer, "node_modules/@waffle-os/coreutils")
   const expectedRoot = resolve(consumer, "node_modules") + "/"
+  assert.ok(!existsSync(resolve(installedRoot, "crates/utilities/target")), "packed Cargo output")
   verifyPackedAssets(installedRoot, expectedRoot)
 
   const entryUrl = pathToFileURL(resolve(installedRoot, "src/index.ts")).href
