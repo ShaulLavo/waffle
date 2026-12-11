@@ -131,6 +131,15 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
     expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
   }, 60_000)
 
+  test("a running fork child reads its own stat before exec or exit", async () => {
+    const result = await runForkFixture("libc-fork-self.wasm")
+    expect(result.stderr).toBe("")
+    expect(result.stdout).toBe(
+      readFileSync(join(import.meta.dir, "fixtures/libc-fork-self.expected"), "utf8"),
+    )
+    expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
+  }, 60_000)
+
   test("a fork() child inherits a bound UDP socket's queue and port", async () => {
     const result = await runForkFixture("libc-fork-udp.wasm")
     expect(result.stderr).toBe("")
