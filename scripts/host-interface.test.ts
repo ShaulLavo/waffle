@@ -60,7 +60,7 @@ test("the host interface pins the wafflify revision", () => {
   expect({
     waffleHostInterface: runtimeManifest.waffleHostInterface,
     wafflifyRevision: WAFFLIFY_REVISION,
-  }).toEqual({ waffleHostInterface: 8, wafflifyRevision: 2 })
+  }).toEqual({ waffleHostInterface: 8, wafflifyRevision: 3 })
 })
 
 function ownedFixture(run: (root: string) => void) {

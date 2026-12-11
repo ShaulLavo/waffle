@@ -1952,8 +1952,8 @@ Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 
 synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
 The 96-byte extended filestat, which adds a character device's number, requires
 `waffleHostInterface` 7.
-Prepared programs from wafflify revision 2, whose compact captures change `process()` output,
-require `waffleHostInterface` 8.
+Prepared programs from wafflify revision 3, whose compact captures and grouped region stubs
+change `process()` output, require `waffleHostInterface` 8.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
