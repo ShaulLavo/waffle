@@ -11,6 +11,7 @@ import type { ProcfsProcessSnapshot } from "../vfs/procfs-files.js"
 import type { ProcfsSystem } from "../vfs/procfs-system.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER } from "../vfs/types.js"
+import { PID_MAX as KERNEL_PID_MAX } from "../proc/identity.js"
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
@@ -56,7 +57,10 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
   }
 }
 
-/** `/proc` over three processes, one running, one sleeping and one a zombie, on `SYSTEM`. */
+/**
+ * `/proc` over three processes, one running, one sleeping and one a zombie, on `SYSTEM`. The
+ * kernel's last pid is 0: it has staged no context, so the listed pids alone name the last one.
+ */
 async function machine() {
   const engine = new VfsEngine()
   await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
@@ -66,6 +70,7 @@ async function machine() {
       listPids: () => processes.map((proc) => proc.pid),
       selfPid: () => 1,
       getProcess: (pid) => processes.find((proc) => proc.pid === pid),
+      lastPid: () => 0,
     },
     { system: SYSTEM },
   )
@@ -86,7 +91,7 @@ async function machine() {
     }
     return chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("")
   }
-  return { engine, driver, open, text }
+  return { engine, driver, processes, open, text }
 }
 
 const UPTIME = /^\d+\.\d{2} \d+\.\d{2}\n$/
@@ -147,6 +152,14 @@ test("uptime, loadavg, stat and cpuinfo have Linux's layouts, from the kernel cl
   expect(cpuinfo).toBe("processor\t: 0\n\nprocessor\t: 1\n\n")
 })
 
+test("a listed pid stays the last pid after its row is reaped, before the kernel stages its context", async () => {
+  const m = await machine()
+  expect(await m.text("/proc/loadavg")).toBe("0.00 0.00 0.00 1/3 9\n")
+  m.processes.pop()
+  expect(await m.text("/proc/loadavg")).toBe("0.00 0.00 0.00 1/2 9\n")
+  expect(await m.text("/proc/stat")).toContain("\nprocesses 9\n")
+})
+
 test("meminfo reports the budget as total, free and available, in Linux's columns and order", async () => {
   const m = await machine()
   const meminfo = await m.text("/proc/meminfo")
@@ -184,13 +197,15 @@ test("the machine-wide entries have Linux's modes, seeks and links, and /proc st
   }
   for (const [path, mode] of Object.entries(modes)) {
     const stat = await m.engine.statPath(encodeBytePath(path), { caller: ROOT_CALLER })
-    const { uid, size, mtimeNs } = stat
-    // Every `/proc` entry is timestamped with the boot on the kernel clock.
-    expect({ path, mode: stat.mode, uid, size, mtimeNs }).toEqual({
+    const { uid, size, nlink, mtimeNs } = stat
+    // Every `/proc` entry is timestamped with the boot on the kernel clock. Linux's sysctl
+    // directories keep one link, like its files.
+    expect({ path, mode: stat.mode, uid, size, nlink, mtimeNs }).toEqual({
       path,
       mode,
       uid: 0,
       size: 0n,
+      nlink: 1n,
       mtimeNs: BigInt(BOOT_EPOCH_MS) * 1_000_000n,
     })
   }
@@ -246,6 +261,10 @@ test("the kernel's /proc lists the machine-wide entries and counts time on the c
   expect(await listing(call, "/proc/sys")).toEqual(["kernel"])
   expect(await listing(call, "/proc/sys/kernel")).toEqual(["osrelease", "pid_max"])
   expect((await text("/proc/meminfo")).split("\n")[0]).toBe(meminfoLine("MemTotal", memoryBytes))
+  // The kernel's own limits, which libc reports too: its pid limit, libc's release and one CPU.
+  expect(await text("/proc/sys/kernel/pid_max")).toBe(`${KERNEL_PID_MAX}\n`)
+  expect(await text("/proc/sys/kernel/osrelease")).toBe("0.0.0\n")
+  expect(await text("/proc/cpuinfo")).toBe("processor\t: 0\n\n")
   // Boot is the kernel clock's origin, and a process's start comes before the uptime read after it.
   const stat = await text("/proc/stat")
   expect(stat).toContain(`\nbtime ${Math.floor(performance.timeOrigin / 1000)}\n`)
@@ -287,4 +306,38 @@ test("the page passes its declared memory budget, and /proc/meminfo reports it",
   cleanup.push(() => fs.dispose())
   const meminfo = decoder.decode(await fs.readFile("/proc/meminfo"))
   expect(meminfo.split("\n")[0]).toBe(meminfoLine("MemTotal", budgetBytes))
+})
+
+test("reaping the highest pid leaves stat's processes and loadavg's last pid where they were", async () => {
+  const ROOT = 1
+  const TOP = 11
+  const { call, table } = await procfsKernelHost(cleanup)
+  const stage = (pid: number) =>
+    table.createProcess({
+      context: pid,
+      task: { taskPid: pid },
+      caller: { ...ROOT_CALLER, contextKey: pid },
+      image: requestedImage("/bin/sh", ["sh"]),
+    })
+  stage(ROOT)
+  stage(TOP)
+  const rows = await mapProcRows(call, ROOT)
+  const top = rows.add(TOP, TOP)
+  const text = kernelText(call)
+  const lastPid = async () => (await text("/proc/loadavg")).trimEnd().split(" ").slice(3)
+  const processes = async () => /\nprocesses (\d+)\n/.exec(await text("/proc/stat"))?.[1]
+  expect(await lastPid()).toEqual(["2/2", `${TOP}`])
+  expect(await processes()).toBe(`${TOP}`)
+
+  rows.exit(top)
+  rows.reap(top)
+  await table.exitProcess(TOP)
+  // Linux's `last_pid` and `total_forks` only count up; a reap lowers neither.
+  expect(await lastPid()).toEqual(["1/1", `${TOP}`])
+  expect(await processes()).toBe(`${TOP}`)
+
+  // A process that starts and exits between two reads still counts: the kernel staged its context.
+  stage(TOP + 1)
+  await table.exitProcess(TOP + 1)
+  expect(await lastPid()).toEqual(["1/1", `${TOP + 1}`])
 })

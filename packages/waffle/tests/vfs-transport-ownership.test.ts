@@ -558,6 +558,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const procDriver = new ProcfsDriver(
       {
         listPids: () => [42],
+        lastPid: () => 0,
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 42

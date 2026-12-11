@@ -61,6 +61,8 @@ export interface ProcfsHooks {
   selfPid(caller: CallerContext): number | undefined
   /** One consistent snapshot of `pid`, zombie included, or none once it is reaped. */
   getProcess(pid: number): ProcfsProcessSnapshot | undefined
+  /** The last pid issued among the processes the kernel has run; it never goes down. */
+  lastPid(): number
 }
 
 const NS_PER_MS = 1_000_000n
@@ -179,6 +181,8 @@ export class ProcfsDriver implements FilesystemDriver {
   private readonly bootTimeNs: bigint
   private readonly dirCursors = new RetainedDirCursorTable()
   private readonly system: ProcfsSystem
+  /** The highest last pid reported, so `loadavg` and `stat` never report a lower one. */
+  private lastPidReported = 0
 
   constructor(
     private readonly hooks: ProcfsHooks,
@@ -409,7 +413,8 @@ export class ProcfsDriver implements FilesystemDriver {
       return { inode: this.selfRecord(target), entryVersion: `proc:self:${self}` }
     }
     const system = systemChild(INO_ROOT, name)
-    if (system) return { inode: this.systemRecord(system), entryVersion: `proc:sys:${system.ino}` }
+    if (system)
+      return { inode: this.systemRecord(system), entryVersion: systemEntryVersion(system) }
     const pid = parseDecimalUint(name, 10)
     if (pid === undefined || pid <= 0 || pid > MAX_PROC_PID) return undefined
     const proc = this.hooks.getProcess(pid)
@@ -427,14 +432,16 @@ export class ProcfsDriver implements FilesystemDriver {
     }
     const entry = systemChild(directory.ino, name)
     if (!entry) return undefined
-    return { inode: this.systemRecord(entry), entryVersion: `proc:sys:${entry.ino}` }
+    return { inode: this.systemRecord(entry), entryVersion: systemEntryVersion(entry) }
   }
 
-  /** A machine-wide entry: owned by root, size 0 like every generated file. */
+  /**
+   * A machine-wide entry: owned by root, size 0 like every generated file, and one link. The only
+   * machine-wide directories are sysctl's, which Linux's `proc_sys_make_inode` leaves at one link.
+   */
   private systemRecord(entry: SystemEntry): InodeRecord {
-    const nlink = entry.kind === NodeKinds.DIRECTORY ? 2n : 1n
     const { ino, kind, mode } = entry
-    return this.makeRecord(ino, kind, mode, ROOT_ID, ROOT_ID, 0n, nlink, SYSTEM_VERSION)
+    return this.makeRecord(ino, kind, mode, ROOT_ID, ROOT_ID, 0n, 1n, SYSTEM_VERSION)
   }
 
   private renderSystemFile(entry: SystemEntry): Uint8Array {
@@ -449,8 +456,10 @@ export class ProcfsDriver implements FilesystemDriver {
       const proc = this.hooks.getProcess(pid)
       return proc !== undefined && isRunning(proc)
     })
-    const lastPid = pids.reduce((last, pid) => Math.max(last, pid), 0)
-    return { processes: pids.length, running: running.length, lastPid }
+    // A listed process whose context the kernel has not seen yet still counts as issued.
+    const lastPid = pids.reduce((last, pid) => Math.max(last, pid), this.hooks.lastPid())
+    this.lastPidReported = Math.max(this.lastPidReported, lastPid)
+    return { processes: pids.length, running: running.length, lastPid: this.lastPidReported }
   }
 
   /** `/proc/self`: a plain symlink to the caller's pid, owned by root. */
@@ -625,6 +634,11 @@ function pidEntryTag(proc: ProcfsProcessSnapshot, name: Uint8Array): ProcTag | u
   // A program that has not resolved, or runs from no file, has no `exe` to name.
   if (entry.tag === "exe" && proc.exePath === undefined) return undefined
   return entry.tag
+}
+
+/** The lookup cache's version of a machine-wide entry, which never changes. */
+function systemEntryVersion(entry: SystemEntry): string {
+  return `proc:sys:${entry.ino}`
 }
 
 function systemDirectoryEntry(entry: SystemEntry): DirectoryEntry {

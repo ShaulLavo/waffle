@@ -1,5 +1,5 @@
 import { bytesEqual } from "./bytes.js"
-import { clockTicks } from "./procfs-files.js"
+import { clockTicks, MS_PER_SECOND } from "./procfs-files.js"
 import type { KernelClock } from "./kernel/kernel-clock.js"
 import type { InodeId } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
@@ -28,14 +28,13 @@ export interface ProcfsTally {
   readonly processes: number
   readonly running: number
   /**
-   * The highest listed pid. Pids are issued in order and never reused, so it stands in for
-   * Linux's last pid issued and its count of processes created since boot.
+   * The last pid issued, which never goes down. Pids are issued in order from 1 and never
+   * reused, so it is also the count of processes created since boot.
    */
   readonly lastPid: number
 }
 
 const BYTES_PER_KB = 1024
-const MS_PER_SECOND = 1000
 const MS_PER_CENTISECOND = 10
 const CENTISECONDS_PER_SECOND = 100
 /** Linux's `NR_SOFTIRQS`: `/proc/stat`'s `softirq` line counts each kind after the total. */
@@ -104,7 +103,7 @@ const SYSTEM_ENTRIES: readonly SystemEntry[] = [
   file(INO_CPUINFO, INO_ROOT, "cpuinfo", SEQUENCE_FILE, renderCpuinfo),
   file(INO_LOADAVG, INO_ROOT, "loadavg", SEQUENCE_FILE, renderLoadavg),
   file(INO_MEMINFO, INO_ROOT, "meminfo", SEQUENCE_FILE, renderMeminfo),
-  file(INO_STAT, INO_ROOT, "stat", SEQUENCE_FILE, renderStat),
+  file(INO_STAT, INO_ROOT, "stat", SEQUENCE_FILE, renderSystemStat),
   directory(INO_SYS, INO_ROOT, "sys"),
   file(INO_UPTIME, INO_ROOT, "uptime", SEQUENCE_FILE, renderUptime),
   directory(INO_SYS_KERNEL, INO_SYS, "kernel"),
@@ -160,7 +159,7 @@ function cpuLine(label: string, idleTicks: number): string {
  * `stat`: the CPU lines, then the counters. Interrupts, context switches and blocked tasks
  * have no source and print 0.
  */
-function renderStat(system: ProcfsSystem, tally: () => ProcfsTally): string {
+function renderSystemStat(system: ProcfsSystem, tally: () => ProcfsTally): string {
   const idle = clockTicks(system.clock.sinceBoot())
   const { running, lastPid } = tally()
   const perCpu = Array.from({ length: system.cpus }, (_, cpu) => cpuLine(`cpu${cpu}`, idle))

@@ -307,12 +307,14 @@ from the following sources.
   so `ps` computes the same start from `btime` and a process's start ticks. Nothing measures CPU
   use yet, so every CPU counts as idle since boot.
 - `loadavg` reports load averages of 0, and counts running and listed processes from the process
-  rows. Its last pid is the highest pid listed.
+  rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
+  has run a process for; pids are issued in order and never reused, so it never goes down.
 - `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
   per-process limit, not the host's memory.
-- `cpuinfo` has one `processor` block per CPU the browser reports, and nothing else about them.
+- `cpuinfo` and `stat` list one CPU, the count Waffle's libc `sysconf` reports, and `cpuinfo`
+  says nothing about it beyond its `processor` number.
 - `pid_max` is one past the largest pid the kernel issues. `osrelease` is `0.0.0`, the release
   Waffle's libc `uname` reports.
 

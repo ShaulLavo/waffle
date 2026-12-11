@@ -36,7 +36,7 @@ const NEWLINE = Uint8Array.of(BYTE_NEWLINE)
 
 /** Linux's `USER_HZ`: `stat` counts times in hundredths of a second. */
 const CLOCK_TICKS_PER_SECOND = 100
-const MS_PER_SECOND = 1000
+export const MS_PER_SECOND = 1000
 /** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
 const NORMAL_PRIORITY = 20
 const NORMAL_NICE = 0
@@ -60,7 +60,10 @@ const FIRST_CPU = 0
  */
 const UNKNOWN = 0
 
-/** The state letter of a runnable task. */
+/**
+ * `ProcState.RUNNING`. The value is restated, typed against it, because importing it would load
+ * the process rows module with the kernel instead of when `/proc` first reads a row.
+ */
 const RUNNING: ProcState = "R"
 /** Linux's words for each state letter in `status`. */
 const STATE_NAMES: Readonly<Record<ProcState, string>> = {

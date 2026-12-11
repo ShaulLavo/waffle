@@ -119,18 +119,18 @@ Risk to check: procps-ng reads the release to decide which kernel features it ca
 against Waffle's `/proc` should show whether any output differs because of the release; if it
 does, that settles the release to report.
 
-## `loadavg`'s last pid and `stat`'s `processes` are the highest listed pid
+## The CPU count is fixed at one
 
-Linux's `loadavg` prints the last pid issued (`idr_get_cursor`) and `/proc/stat`'s `processes`
-counts forks since boot (`total_forks`). Waffle prints the highest pid still listed for both, so
-both drop when the newest process is reaped. The pid allocator's counter
-(`ProcessIdentityAllocator` in `proc/identity.ts`) holds the last pid issued, which is also the
-number of processes created. Fix: map that counter into the kernel Worker and read it.
+`/proc/cpuinfo` and `/proc/stat` list one CPU, because Waffle's libc `sysconf(_SC_NPROCESSORS_ONLN)`
+returns 1 and `nproc` must agree with `/proc`. The browser reports
+`navigator.hardwareConcurrency`, and Linux counts the CPUs it brought online. Fix: the kernel owns
+one CPU count, taken from the browser when it starts, and serves it both to `sysconf` (as a kernel
+request) and to `/proc`, so the two cannot drift. Programs that size thread pools from the count
+need this too; see "Thread count" in [guest graphics](guest-graphics.md#measure-before-promising).
 
 ## `cpuinfo` lists only processor numbers
 
 Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU. The browser
-reports only a CPU count (`navigator.hardwareConcurrency`), so each block holds only its
-`processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
+reports nothing about a CPU but the count, so each block holds only its `processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
