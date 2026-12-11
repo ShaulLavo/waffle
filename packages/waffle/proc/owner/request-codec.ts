@@ -9,7 +9,7 @@ import {
   reflectGet,
   typedArrayByteLength,
 } from "../intrinsics.ts"
-import { WASM32_MAX_PAGES } from "../../memory/charges.js"
+import { WASM32_MAX_PAGES } from "../../memory/wasm-pages.js"
 import { OWNER_BODY_MAX_BYTES } from "./lane.ts"
 import { isInteger, Reader, Writer } from "./wire-io.js"
 import { PipeDirection } from "../../core/slot-kind.js"

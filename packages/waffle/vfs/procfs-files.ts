@@ -1,5 +1,5 @@
 import { ptsDeviceNumber } from "../core/filesystem.js"
-import { PAGE_BYTES } from "../memory/charges.js"
+import { PAGE_BYTES } from "../memory/wasm-pages.js"
 import { concatBytes } from "./bytes.js"
 import type { ProcState } from "../proc/directory/procfs-rows.js"
 

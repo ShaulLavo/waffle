@@ -1,4 +1,4 @@
-import { PAGE_BYTES } from "../../memory/charges.js"
+import { PAGE_BYTES } from "../../memory/wasm-pages.js"
 import { WasmJsKind } from "../../memory/wasm-format.js"
 import {
   BigInt64ArrayConstructor,
