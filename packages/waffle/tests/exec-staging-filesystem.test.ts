@@ -582,10 +582,10 @@ test("after an exec, /proc shows the successor once the predecessor's context is
 })
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */
-function withheldFinalization() {
+function withheldFinalization(budgetMiB = 256) {
   const platform = declareSharedMemoryPlatform({
     kind: "bounded",
-    budgetBytes: bytes(256 * 1024 ** 2),
+    budgetBytes: bytes(budgetMiB * 1024 ** 2),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   })
   return new SharedMemoryLedger(platform, undefined, () => ({ register() {} })).openRuntime(
@@ -2123,7 +2123,8 @@ test("cancellation joins an in-flight snapshot and refunds the unlaunched image"
 })
 
 test("a refused threaded successor can retry the same generation before collection", async () => {
-  const reservations = withheldFinalization()
+  // Three control grants plus both shared maxima already fill the usual 256 MiB before lanes.
+  const reservations = withheldFinalization(512)
   let refuse = true
   const f = await fixture(async () => 0, {
     ...reservations,

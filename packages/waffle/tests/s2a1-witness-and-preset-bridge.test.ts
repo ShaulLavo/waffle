@@ -451,7 +451,6 @@ function createTestReceipts(
     readonly open: () => boolean
     readonly attachSpawned?: () => Promise<{
       identity: object
-      kernelFds: never[]
       publish(): void
       rollback(): Promise<void>
     }>
