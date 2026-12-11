@@ -1,5 +1,4 @@
-import { ENOSYS } from "../../core/control/errno.ts"
-import { RuntimeSignalFlags } from "../../core/control/signal-restart.js"
+import { RuntimeSignalFlags, RuntimeSignalMode } from "../../core/control/signal-restart.js"
 import {
   controlCas,
   controlCasCommitted,
@@ -31,7 +30,7 @@ import {
   clearSignalPendingBit,
   encodeJobStop,
   JOB_STOP_ACK_FUTEX,
-  mirrorSignalDisposition,
+  fixedSignalMask,
   publishSignal,
   SIGNAL_PENDING,
   SignalDisposition,
@@ -46,6 +45,7 @@ import { ProcessExitKind, ProcessErrno, ProcessError, Signal } from "../types.js
 import type { TtyParkContext } from "../tty/controller.js"
 import type { OwnerLaneView } from "./lane.js"
 import type { OwnerImage, OwnerRoot } from "./spawn.js"
+import { memberDisposition } from "./directory-siblings.js"
 import { notifyParentChildState } from "./sigchld.js"
 
 type DirectoryProcess = ReturnType<typeof directoryState>
@@ -146,30 +146,6 @@ function rowUnexited(row: DirectoryProcess): boolean {
   }
 }
 
-function candidateRows(members: readonly DirectoryProcess[]): DirectoryProcess[] {
-  const leaders: DirectoryProcess[] = []
-  const siblings: DirectoryProcess[] = []
-  for (let i = 0; i < members.length; i++) {
-    const row = members[i]!
-    if (!rowUnexited(row)) continue
-    if (row.processKind === "process") leaders.push(row)
-    else siblings.push(row)
-  }
-  return leaders.concat(siblings)
-}
-
-function stopCandidates(
-  root: OwnerRoot,
-  liveRows: readonly DirectoryProcess[],
-  callerImageKey?: number,
-): DirectoryProcess[] {
-  const ordered = candidateRows(liveRows)
-  if (callerImageKey === undefined) return ordered
-  const callerRow = root.jobControl.resolveImageRow?.(callerImageKey)
-  if (!callerRow || !rowUnexited(callerRow)) return ordered
-  return [callerRow].concat(ordered.filter((row) => row.pid !== callerRow.pid))
-}
-
 function wakeRootRowParks(root: OwnerRoot, pid: number): void {
   const parks = root.imageParks?.get(pid)
   if (!parks) return
@@ -200,6 +176,7 @@ function safeNotifyHandled(root: OwnerRoot, row: DirectoryProcess, signal: numbe
 }
 
 function safeClearPending(row: DirectoryProcess, signal: number): void {
+  if (row.processKind === "thread") return
   try {
     clearSignalPendingBit(row.signals.signalState, signal, row.signals.interrupt)
   } catch (error) {
@@ -565,19 +542,6 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   root.ttys.onProcessContinued(logicalPid, new Set())
 }
 
-function publishContinueFallback(root: OwnerRoot, members: readonly DirectoryProcess[]): boolean {
-  const candidates = candidateRows(members)
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i]!
-    const action = safePublishSignal(candidate, Signal.SIGCONT)
-    if (!action) continue
-    if (action !== SignalAction.HANDLED) return false
-    safeNotifyHandled(root, candidate, Signal.SIGCONT)
-    return true
-  }
-  return false
-}
-
 const EMPTY_IMAGE_KEYS: ReadonlySet<number> = new Set()
 
 /**
@@ -634,7 +598,7 @@ export function resumeLogicalStop(
   return existing !== undefined
 }
 
-/** Deliver SIGCONT to `logicalPid`: clear pending stops, publish per-row caught SIGCONT BEFORE clearing `jobStop`, then wake & re-drive TTY waiters. */
+/** Deliver SIGCONT to `logicalPid`: clear pending stops, publish caught SIGCONT on the leader before clearing `jobStop`, then wake & re-drive TTY waiters. */
 function deliverLogicalContinue(
   root: OwnerRoot,
   logicalPid: number,
@@ -649,20 +613,16 @@ function deliverLogicalContinue(
   for (const key of root.ttys.takeStoppedTtyWaiters(logicalPid)) waiterKeys.add(key)
 
   const interruptedImageKeys = new Set<number>()
-  let handled = false
-  let publishedToWaiter = false
-  for (const imageKey of waiterKeys) {
-    const row = root.jobControl.resolveImageRow?.(imageKey)
-    if (!row || !rowUnexited(row)) continue
-    const action = safePublishSignal(row, Signal.SIGCONT)
-    if (!action) continue
-    publishedToWaiter = true
-    if (action !== SignalAction.HANDLED) continue
-    handled = true
-    interruptedImageKeys.add(imageKey)
-    safeNotifyHandled(root, row, Signal.SIGCONT)
+  const leader = members.find((row) => row.processKind === "process")
+  const handled =
+    leader !== undefined && safePublishSignal(leader, Signal.SIGCONT) === SignalAction.HANDLED
+  if (handled) {
+    safeNotifyHandled(root, leader, Signal.SIGCONT)
+    for (const imageKey of waiterKeys) {
+      if (root.jobControl.resolveImageRow?.(imageKey)?.pid === leader.pid)
+        interruptedImageKeys.add(imageKey)
+    }
   }
-  if (!publishedToWaiter && publishContinueFallback(root, members)) handled = true
 
   resumeLogicalStop(root, logicalPid, members, interruptedImageKeys)
   return { delivered: true, stopped: false, handled, pids }
@@ -674,7 +634,7 @@ export function deliverLogicalJobControlSignal(
   logicalPid: number,
   members: readonly DirectoryProcess[],
   signal: number,
-  options?: { readonly callerImageKey?: number; readonly isOrphaned?: boolean },
+  options?: { readonly isOrphaned?: boolean },
 ): LogicalJobControlDelivery {
   checkedSignalNumber(signal)
   const liveRows =
@@ -690,21 +650,17 @@ export function deliverLogicalJobControlSignal(
     return { delivered: stopped, stopped, handled: false, pids }
   }
 
-  const candidates = stopCandidates(root, liveRows, options?.callerImageKey)
-  for (let i = 0; i < candidates.length; i++) {
-    const targetRow = candidates[i]!
-    const action = safePublishSignal(targetRow, signal)
-    if (!action) continue
-    if (action === SignalAction.IGNORE || action === SignalAction.BLOCKED) {
-      return { delivered: true, stopped: false, handled: false, pids }
-    }
-    if (action === SignalAction.HANDLED) {
-      safeNotifyHandled(root, targetRow, signal)
-      wakeDirectory(root.directory)
-      return { delivered: true, stopped: false, handled: true, pids: [targetRow.pid] }
-    }
-    const mem = safeRowMembership(targetRow)
-    if (!mem) continue
+  const leader = liveRows.find((row) => row.processKind === "process")
+  const action = leader && safePublishSignal(leader, signal)
+  if (action === SignalAction.IGNORE || action === SignalAction.BLOCKED)
+    return { delivered: true, stopped: false, handled: false, pids }
+  if (leader && action === SignalAction.HANDLED) {
+    safeNotifyHandled(root, leader, signal)
+    wakeDirectory(root.directory)
+    return { delivered: true, stopped: false, handled: true, pids: [leader.pid] }
+  }
+  const mem = leader && action === SignalAction.STOP && safeRowMembership(leader)
+  if (mem) {
     const orphaned =
       options?.isOrphaned ?? isOrphanedProcessGroupLive(root.directory, mem.sid, mem.pgid)
     if (orphaned) return { delivered: true, stopped: false, handled: false, pids }
@@ -725,8 +681,7 @@ function applySigchldRowPolicy(
   if (baseMode !== SignalDisposition.HANDLE) atomicsStore(row.sigchldInfo, 0, NO_SIGCHLD_INFO)
 }
 
-/** Guest `SIGNAL_DISPOSITION` serialized on the owner: mirrors 2-bit disposition across all live rows
- * of `logicalPid` and initiates logical stop if an already-pending unblocked default stop was consumed. */
+/** Only images that share the leader's libc table can change its kernel disposition. */
 export function serveGuestSignalDisposition(
   image: OwnerImage,
   signal: number,
@@ -752,6 +707,16 @@ export function serveGuestSignalDisposition(
     readOutcome(selfRow.signals.outcome)
   )
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current")
+  const logicalPid = selfRow.processIdentity.pid
+  if (selfRow.processKind === "thread") {
+    if (mode !== RuntimeSignalMode.QUERY)
+      throw new ProcessError(ProcessErrno.INVAL, "a member cannot set a signal disposition")
+    return {
+      result: memberDisposition(image.handle, logicalPid, sig),
+      fatalPids: preSwept,
+      fatalSignal: preSwept.length > 0 ? Signal.SIGKILL : 0,
+    }
+  }
   const outcome = applySignalDisposition(
     selfRow.signals.signalState,
     sig,
@@ -759,47 +724,17 @@ export function serveGuestSignalDisposition(
     selfRow.signals.interrupt,
   )
   applySigchldRowPolicy(selfRow, sig, baseMode, chldFlags)
-  let triggeredFatal = outcome === SignalDispositionOutcome.FATAL
-  let triggeredStop = outcome === SignalDispositionOutcome.STOP
-  const logicalPid = selfRow.processIdentity.pid
-  const allRows = directoryLogicalMembers(image.root.directory, logicalPid)
-  for (let i = 0; i < allRows.length; i++) {
-    const sibling = allRows[i]!
-    if (sibling.pid === selfRow.pid || !rowUnexited(sibling)) continue
-    try {
-      const siblingOutcome = mirrorSignalDisposition(
-        sibling.signals.signalState,
-        sig,
-        baseMode,
-        sibling.signals.interrupt,
-      )
-      applySigchldRowPolicy(sibling, sig, baseMode, chldFlags)
-      if (siblingOutcome === SignalDispositionOutcome.FATAL) triggeredFatal = true
-      else if (siblingOutcome === SignalDispositionOutcome.STOP) triggeredStop = true
-    } catch (error) {
-      if (!isCollectedProcess(error)) throw error
-    }
-  }
-  if (triggeredFatal) {
-    image.root.timers?.onDispositionChanged(
-      logicalPid,
-      sig,
-      baseMode,
-      SignalDispositionOutcome.FATAL,
-    )
+  image.root.timers?.onDispositionChanged(logicalPid, sig, baseMode, outcome)
+  if (outcome === SignalDispositionOutcome.FATAL) {
+    const allRows = directoryLogicalMembers(image.root.directory, logicalPid)
     const fatalPids = Array.from(
       new Set(preSwept.concat(claimFatalForLogical(image.root, selfRow, allRows, sig))),
     )
     wakeDirectory(image.root.directory)
     return { result: 0, fatalPids, fatalSignal: sig }
   }
-  image.root.timers?.onDispositionChanged(
-    logicalPid,
-    sig,
-    baseMode,
-    triggeredStop ? SignalDispositionOutcome.STOP : SignalDispositionOutcome.NONE,
-  )
-  if (triggeredStop) {
+  if (outcome === SignalDispositionOutcome.STOP) {
+    const allRows = directoryLogicalMembers(image.root.directory, logicalPid)
     if (image.root.timers) {
       image.root.timers.discardPendingSignals(logicalPid, [Signal.SIGCONT], allRows)
     }
@@ -877,8 +812,8 @@ export function serveGuestSignalMask(
     throw new ProcessError(ProcessErrno.SRCH, "image is no longer current")
   if (selfRow.processKind === "thread") {
     return {
-      result: -ENOSYS,
-      previous: 0n,
+      result: 0,
+      previous: fixedSignalMask(how, set),
       fatalPids: preSwept,
       fatalSignal: preSwept.length > 0 ? Signal.SIGKILL : 0,
     }

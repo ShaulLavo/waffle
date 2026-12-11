@@ -701,14 +701,21 @@ function reserveDirectoryProcessIntent(
       groupMembership,
     )
     atomicsStore(raw, ProcessRow.OUTCOME, BigInt(pid) << 3n)
-    // The child's cells are initialized here, once: it inherits the mask before anyone can
-    // signal it, and adoption takes the published cells unchanged.
-    initializeSpawnSignals(
-      cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
-      liveParent ? signalMask(liveParent.signals.signalState) : 0n,
-      options?.signalInit,
-      liveParent?.signals.signalState,
-    )
+    // Only the leader owns catchable cells. Keep the fixed row's unused range sealed even
+    // during admission, before the first concurrent sender can see this member.
+    if (kind === "thread") sealDirectorySignals(raw, pid)
+    else {
+      const source =
+        liveParent?.processKind === "thread"
+          ? findDirectoryProcess(handle, liveParent.processIdentity.pid)
+          : liveParent
+      initializeSpawnSignals(
+        cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
+        source ? signalMask(source.signals.signalState) : 0n,
+        options?.signalInit,
+        source?.signals.signalState,
+      )
+    }
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent)
     storeRowContext(raw, pid, options?.contextKey)
@@ -842,7 +849,8 @@ function sealOneSignalCell(raw: BigInt64Array, index: number, pid: number, pidBi
 }
 function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
   const pidBits = BigIntConstructor(pid)
-  for (let index = 7; index <= 70; index++) sealOneSignalCell(raw, index, pid, pidBits)
+  for (let signal = 1; signal < SIGNAL_STATE_WORDS; signal++)
+    sealOneSignalCell(raw, ProcessRow.SIGNAL_STATE + signal, pid, pidBits)
 }
 export interface ConfirmDirectoryOptions {
   readonly autoReap?: boolean

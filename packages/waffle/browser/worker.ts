@@ -451,7 +451,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let started = false
   const recording = operations ? await captureOperations(operations) : undefined
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined
-  const signalClaim = imageSignalClaim(req)
   const fs = new FilesystemClient(req.filesystem, threadPark, {
     loadRelay: loads.loadRelay,
     loadSyntheticRelay: loads.loadSyntheticRelay,
@@ -1051,6 +1050,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const runtime = processModules ? await processModules.client : null
     startStep(memorySampler, "runtime-loaded")
     const { runtimeState, interrupt } = adoptRuntimeState(runtime)
+    const signalClaim = imageSignalClaim(req, isThreadMember)
     const signalView = createWorkerSignalView(runtimeState?.signals)
     signalDispatcher = new SignalDispatcher({
       signalView: () => signalView,
@@ -1219,7 +1219,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd)
     const netImports: Record<string, (...args: number[]) => number> = {}
     const raiseSigpipe = createRaiseSigpipe({
-      isThreadMember,
       signalClaim,
       isDiagnosticWrite: () => diagnosticWrite,
       signalView,
@@ -1375,7 +1374,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         futexReady: groupMember.watchReady,
         isJobStopped,
         parkIfStopped: parkWhileJobStopped,
-        threadMember: isThreadMember,
         signalClaim,
         signalDispatcher,
         raiseSigpipe,

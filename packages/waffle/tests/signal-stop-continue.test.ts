@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { RuntimeSignalMode } from "../core/control/signal-restart.js"
 import { controlLoad, controlStore } from "../proc/control.js"
 import {
   collectDirectoryProcess,
@@ -51,6 +52,7 @@ import {
   jobStopSignal,
   jobStopToken,
   SIGNAL_PENDING,
+  SIGNAL_SEALED,
   SignalDisposition,
   SignalMaskHow,
   SignalClaim,
@@ -517,6 +519,48 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
     expect(jobStopSignal(controlLoad(childRow.signals.jobStop!, 0))).toBe(Signal.SIGTSTP)
   })
 
+  test("member queries follow the leader across updates and never expose a handler", async () => {
+    const setup = setupDirectOwner()
+    const leader = await spawnChild(setup, setup.rootImg)
+    const set = (mode: number) =>
+      setup.runLane(leader.img.lane, encodeOwnerSignalDisposition(Signal.SIGINT, mode))
+    expect(await set(SignalDisposition.IGNORE)).toBe(0)
+    const member = await spawnChild(setup, leader.img, { processKind: "thread" })
+    const row = directoryState(member.transport)
+    const query = () =>
+      setup.runLane(
+        member.img.lane,
+        encodeOwnerSignalDisposition(Signal.SIGINT, RuntimeSignalMode.QUERY),
+      )
+    expect(controlLoad(row.signals.signalState, Signal.SIGINT)).toBe(SIGNAL_SEALED)
+    expect(await query()).toBe(SignalDisposition.IGNORE)
+    expect(
+      await setup.runLane(
+        member.img.lane,
+        encodeOwnerSignalDisposition(Signal.SIGINT, SignalDisposition.HANDLE),
+      ),
+    ).toBe(-ProcessErrno.INVAL)
+    expect(await query()).toBe(SignalDisposition.IGNORE)
+    expect(await set(SignalDisposition.HANDLE)).toBe(0)
+    expect(await query()).toBe(SignalDisposition.DEFAULT)
+    for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGCHLD, Signal.SIGTSTP]) {
+      expect(await setup.runLane(leader.img.lane, encodeOwnerKillPid(member.pid, sig))).toBe(0)
+      expect(controlLoad(row.signals.signalState, sig)).toBe(SIGNAL_SEALED)
+    }
+    expect(controlLoad(row.signals.jobStop!, 0)).toBe(0)
+    const send = (pid: number, signal: number) =>
+      setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(pid, signal))
+    expect(await send(member.pid, Signal.SIGSTOP)).toBe(0)
+    expect(await send(member.pid, Signal.SIGCONT)).toBe(0)
+    expect(jobStopSignal(controlLoad(row.signals.jobStop!, 0))).toBe(Signal.SIGSTOP)
+    expect(await send(leader.pid, Signal.SIGCONT)).toBe(0)
+    expect(controlLoad(row.signals.jobStop!, 0)).toBe(0)
+    expect(readOutcome(row.signals.outcome)).toBeNull()
+    expect(controlLoad(directoryState(leader.transport).signals.signalState, Signal.SIGINT)).toBe(
+      SignalDisposition.HANDLE,
+    )
+  })
+
   test("multi-member logical process & exec handoff: requires all members quiescent, ignores stale generation image-stopped, and survives leader exit/reap", async () => {
     const setup = setupDirectOwner()
     const leader = await spawnChild(setup, setup.rootImg)
@@ -684,7 +728,7 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
     expect(encodeOwnerSetpgid(0, 0).byteLength).toBeGreaterThan(0)
   })
 
-  test("unclaimed TTY request stays visible under cancelParked and opposite SIGCONT masks apply per caller", async () => {
+  test("unclaimed TTY request stays visible under cancelParked and only the leader can receive a caught SIGCONT", async () => {
     const setup = setupDirectOwner()
     // Session leader S opens a PTY and acquires it as controlling TTY.
     const s = await spawnChild(setup, setup.rootImg, { setsid: true })
@@ -712,14 +756,12 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
     }
     expect(s.img.lane.result(pendingId)).toBe(-6) // -EAGAIN (nonblocking read)
 
-    // 2. Two callers in the same logical process with opposite SIGCONT masks using the public
-    //    guest contract: typed-thread signal_mask returns -ENOSYS (-52), while leader blocks
-    //    SIGCONT and typed thread keeps its spawned unblocked mask!
+    // Both callers have terminal waiters. Only the leader can take the signal.
     const worker = await spawnChild(setup, s.img, { pgroup: 0 })
     const thread = await spawnChild(setup, worker.img, { processKind: "thread" })
     const workerRow = findDirectoryProcess(setup.root, worker.pid)!
     const threadRow = findDirectoryProcess(setup.root, thread.pid)!
-    // Catch SIGCONT on logical process (mirrors disposition to both members).
+    // Catch SIGCONT on the leader.
     expect(
       await setup.runLane(
         worker.img.lane,
@@ -727,15 +769,13 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
       ),
     ).toBe(0)
     const contBit = 1n << BigInt(Signal.SIGCONT - 1)
-    // Typed-thread signal_mask returns -ENOSYS (-52) per docs/host-abi.md.
     expect(
-      await setup.runLane(thread.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, contBit)),
-    ).toBe(-52)
-    // Block SIGCONT on the leader row only (supported public guest contract); thread stays unblocked.
+      await setup.runLane(thread.img.lane, encodeOwnerSignalMask(SignalMaskHow.UNBLOCK, contBit)),
+    ).toBe(-ProcessErrno.INVAL)
     expect(
       await setup.runLane(worker.img.lane, encodeOwnerSignalMask(SignalMaskHow.BLOCK, contBit)),
     ).toBe(0)
-    // Mark both callers in stoppedTtyWaiters so SIGCONT evaluates EACH caller's own mask!
+    // A waiter in the member cannot bypass the leader's block.
     const fakeRoot = setup.ownerRoot()
     const recordStopped = Reflect.get(fakeRoot.ttys, "recordStoppedTtyWaiter") as (
       logicalPid: number,
@@ -743,14 +783,11 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
     ) => void
     recordStopped.call(fakeRoot.ttys, worker.pid, worker.img.key)
     recordStopped.call(fakeRoot.ttys, worker.pid, thread.img.key)
-    // Deliver SIGCONT -> thread (unblocked) gets interrupt wake; leader (blocked) stays pending without wake!
     expect(
       await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(worker.pid, Signal.SIGCONT)),
     ).toBe(0)
-    expect(controlLoad(threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
-      SIGNAL_PENDING,
-    )
-    expect(controlLoad(threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT)
+    expect(controlLoad(threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(0)
+    expect(controlLoad(threadRow.signals.interrupt, 0)).toBe(0)
     expect(controlLoad(workerRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING).toBe(
       SIGNAL_PENDING,
     )

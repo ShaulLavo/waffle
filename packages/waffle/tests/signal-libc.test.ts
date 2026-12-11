@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import {
   commandProcessImports,
   stockRuntimeFs,
   type StockPreview1,
 } from "../../../tools/program-wasi-command.ts"
 import { Wasi } from "../core/wasi.js"
+import { Signal } from "../proc/types.js"
 import { createRuntime } from "../runtime.ts"
 import { defineProgramPackage, installPrograms } from "../programs/index.ts"
 import { runSignalCases, runtimeSignalCases } from "./signal-libc-runtime.ts"
@@ -74,6 +75,43 @@ test.skipIf(!fixtures)(
     expect(await runSignalCases(guests)).toEqual(expected)
   },
   120_000,
+)
+
+test.skipIf(!fixtures)(
+  "own-memory members and pthreads use the process signal actions",
+  async () => {
+    const runtime = createRuntime()
+    const member = "/bin/signal-members"
+    const pthread = "/bin/signal-pthreads"
+    try {
+      await installPrograms(runtime, [
+        defineProgramPackage({
+          name: "signal-actions",
+          programs: [member, pthread].map((path) => ({
+            path,
+            source: async () =>
+              new Uint8Array(readFileSync(join(fixtures!, `${basename(path)}.wasm`))),
+          })),
+        }),
+      ])
+      const ok = { kind: "exited", code: 0 }
+      const aborted = { kind: "signaled", code: Signal.SIGABRT }
+      for (const [path, args, exit, stdout] of [
+        [member, [], ok, ""],
+        [pthread, [], ok, ""],
+        [pthread, ["worker"], aborted, ""],
+        [pthread, ["main"], aborted, "handled\n"],
+      ] as const) {
+        const result = await runtime.run(path, args.slice(), { deadlineMs: 60_000 })
+        expect(new TextDecoder().decode(result.stderr.bytes)).toBe("")
+        expect(result.exit).toMatchObject(exit)
+        expect(new TextDecoder().decode(result.stdout.bytes)).toBe(stdout)
+      }
+    } finally {
+      await runtime.dispose()
+    }
+  },
+  300_000,
 )
 
 async function runSignalFixtureOracle(fixtureName: string, packageName: string): Promise<void> {

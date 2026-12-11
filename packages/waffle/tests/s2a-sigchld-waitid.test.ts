@@ -50,6 +50,7 @@ import { serveGuestSignalDisposition, serveGuestSignalMask } from "../proc/owner
 import {
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
+  SIGNAL_SEALED,
   SignalDisposition,
   signalDisposition,
   SignalMaskHow,
@@ -360,6 +361,48 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
         signo: Signal.SIGCHLD,
       })
     }
+  })
+
+  test("a member's child inherits the leader's signal state and reports SIGCHLD to the leader", () => {
+    const { image, identities } = makeS2a2OwnerEnv()
+    const leader = directoryState(image.handle)
+    const reserve = (parent: typeof image.handle, kind: "thread" | "process") =>
+      reserveDirectorySpawn(
+        parent,
+        identities.pid(),
+        identities.job(),
+        parent.pid,
+        undefined,
+        false,
+        "independent",
+        kind,
+        undefined,
+        { signalInit: { inheritIgnored: true } },
+      )
+    serveGuestSignalDisposition(image, Signal.SIGINT, SignalDisposition.IGNORE)
+    serveGuestSignalDisposition(image, Signal.SIGCHLD, SignalDisposition.HANDLE)
+    const member = reserve(image.handle, "thread")
+    const memberState = directoryState(member)
+    expect(controlLoad(memberState.signals.signalState, Signal.SIGINT)).toBe(SIGNAL_SEALED)
+    const child = directoryState(reserve(member, "process"))
+    expect(signalDisposition(child.signals.signalState, Signal.SIGINT)).toBe(
+      SignalDisposition.IGNORE,
+    )
+    claimOutcome(child.signals.outcome, { kind: "exited", code: 7 })
+    expect(serveChildConfirmed(image.root, child.slot, child.pid).autoReaped).toBe(false)
+    const { signalState, interrupt, sigchldInfo } = leader.signals
+    const info = takeSignalWithInfo(signalState, interrupt, sigchldInfo)
+    expect(info.signal).toBe(Signal.SIGCHLD)
+    expect(unpackSigchldInfo(info.sigchldInfoWord)).toEqual({
+      pid: child.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 7,
+    })
+    expect(controlLoad(memberState.signals.signalState, Signal.SIGCHLD)).toBe(SIGNAL_SEALED)
+    serveGuestSignalDisposition(image, Signal.SIGCHLD, SignalDisposition.IGNORE)
+    const next = directoryState(reserve(member, "process"))
+    claimOutcome(next.signals.outcome, { kind: "exited", code: 0 })
+    expect(serveChildConfirmed(image.root, next.slot, next.pid).autoReaped).toBe(true)
   })
 
   test("single-writer SIGCHLD coalescing (plain kill vs child exit, two child exits), SA_NOCLDSTOP, pre-existing zombie preservation, disposition clear, and exec reset", () => {

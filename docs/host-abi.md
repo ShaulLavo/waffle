@@ -187,9 +187,9 @@ runtime_proc.kill_group(pgid: i32, signal: i32) -> i32
   on `getsid` (matching POSIX/Linux), or `-ESRCH` (`-71`) when no eligible process with that
   logical PID exists in the caller's directory.
 - `kill_group(pgid, signal)`: `pgid == 0` targets the caller's current process group. Delivers
-  `signal` (or probes when `signal == 0`) once per logical process in the group, preferring an
-  unexited execution row before falling back to an unreaped zombie row and excluding the runtime
-  root itself; `SIGKILL` and any terminating catchable delivery retire every execution row of
+  `signal` (or probes when `signal == 0`) once per logical process in the group, excluding the
+  runtime root. Only the live leader can take a catchable signal. If it exits, no other member
+  takes its place. `SIGKILL` and any terminating catchable delivery retire every execution row of
   each targeted logical process (including typed threads in independent jobs). Returns `0` when
   at least one eligible target matched, `-EINVAL` (`-28`) for negative `pgid` or invalid signal,
   or `-ESRCH` (`-71`) when no eligible member exists in the group. Stop signals (`SIGSTOP`,
@@ -1125,6 +1125,18 @@ self-raise respectively. Mode `5` returns the current disposition (`0`, `1` or `
 changing it, so a new image reads what it inherited across exec. `SIGKILL` and `SIGSTOP` cannot
 be ignored or handled.
 
+A `processKind: "thread"` member has its own memory and cannot share the leader's libc handler
+table. Disposition writes through modes `0..2` fail with `-28` (`EINVAL`). Mode `5` reads the
+leader's current class and reports `SIG_IGN` for an ignored signal and `SIG_DFL` otherwise,
+including when the leader is gone. A catchable signal sent to the member's execution handle or
+raised by the member is discarded. It never runs on the leader. The member can still be stopped
+by `SIGSTOP` and killed by `SIGKILL`. A group continue resumes all stopped members.
+
+A [shared-memory thread](#threaded-program-imports) can install a handler. In the threaded
+sysroot, libc holds the action lock across claim, action copy, mask setup and any
+`SA_RESETHAND` reset. It releases the lock before calling the handler. Installs and rollback
+use the same lock.
+
 ### Logical process stop and continue
 
 Job-control stop and continue state is owned per logical process by the process owner
@@ -1198,9 +1210,11 @@ numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking fo
 not an error. When `set` is non-zero and `NO_DISPATCH` is clear, unblocking a deliverable
 handled signal dispatches it synchronously via `__waffle_signal_dispatch` before returning
 (unless a Phase 1 fork landing is pending). `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
-blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
-process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
-(`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
+blocked and pending. Both return `0` or a negative WASI errno. Only the main image changes
+the process mask. A secondary thread or own-memory member always reports every catchable
+signal blocked. Blocking more succeeds and trying to unblock one returns `-28` (`EINVAL`).
+An own-memory member has no pending catchable signals.
+An executor without a runtime process links both calls and they return `-52`
 (`ENOSYS`), as `signal` does.
 
 `runtime_proc.signal(0, 6)` (`CRITICAL_ENTER`), `runtime_proc.signal(0, 7)` (`CRITICAL_EXIT`),
@@ -1230,8 +1244,9 @@ only when `SIGABRT` is deliverable (not blocked or ignored), then `ABORT`, which
 whenever the raise returns. It blocks nothing and writes no `sigaction` state, and neither a
 handler that returns nor a blocked `SIGABRT` keeps the process alive, matching POSIX and Linux.
 
-`runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
-(`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
+`runtime_proc.claim_signal(info_ptr: u32) -> i32` and `sigsuspend` reject secondary threads
+and own-memory members with `-28` (`EINVAL`). On the main image, `claim_signal` validates
+a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
 `val_lo`, `val_hi`, `overrun`) before consuming any signal, checks job-stop and fatal outcomes,
 claims the lowest deliverable handled signal (returning `0` if none is deliverable or a Phase 1
 fork landing is pending), writes the coherent metadata record, and returns the claimed signal

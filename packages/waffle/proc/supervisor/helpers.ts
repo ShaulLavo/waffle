@@ -18,6 +18,7 @@ import {
   createSignalState,
   defaultSignalTerminates,
   encodeJobStop,
+  isCatchableSignal,
   requestSignal,
   resetImageSignalsWithStop,
   stopsByDefault,
@@ -337,6 +338,7 @@ export function recordSupervisorSignal(
   localSignal: boolean,
 ): void {
   if (record.result || record.revoked) return
+  if (record.processKind === "thread" && isCatchableSignal(signal)) return
   const delivery = requestSignal(record, signal, localSignal)
   if (delivery.action === SignalAction.DEFAULT || delivery.action === SignalAction.HANDLED)
     record.signal = controlLoad(record.requestedSignal, 0)

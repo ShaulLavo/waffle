@@ -1,13 +1,31 @@
 import {
   directoryLogicalMembers,
   directoryState,
+  findDirectoryProcess,
   isCollectedProcess,
   type DirectoryHandle,
 } from "../directory.js"
 import { arrayAppend } from "../intrinsics.ts"
 import { readOutcome, readOutcomeLocalSignal, type OutcomeWord } from "../outcome.js"
-import { terminateSignal } from "../signals.js"
+import { signalDisposition, SignalDisposition, terminateSignal } from "../signals.js"
 import type { ProcessKind } from "../types.js"
+
+/** A handler pointer in the leader's memory has no meaning in a member's memory. */
+export function memberDisposition(
+  handle: DirectoryHandle,
+  logicalPid: number,
+  signal: number,
+): number {
+  const leader = findDirectoryProcess(handle, logicalPid)
+  if (!leader) return SignalDisposition.DEFAULT
+  try {
+    if (signalDisposition(leader.signals.signalState, signal) === SignalDisposition.IGNORE)
+      return SignalDisposition.IGNORE
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error
+  }
+  return SignalDisposition.DEFAULT
+}
 
 /** True when another live logical member (optionally restricted to `"process"` leaders) exists. */
 export function hasLiveDirectoryLeader(
