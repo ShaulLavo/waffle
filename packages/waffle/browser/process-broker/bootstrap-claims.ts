@@ -10,15 +10,14 @@ export interface BootstrapCapabilities<Filesystem extends object, Outcome extend
   filesystem: Filesystem
   runtimeProcess: WorkerProcessTransport
   outcome: Outcome
-  startupStderr?: PipeEndpointHandle
 }
 
 /**
  * The only builder of the runtime-owned capability records a Worker's bootstrap carries. It
  * puts the image's claim (see core/control/bootstrap-claim) on each one: the transport, the
  * filesystem connection and the identity nested in the transport, the pipe registry handle,
- * inherited pipe and pty tokens with their endpoints' registries, synthetic file tokens, the
- * startup stderr endpoint, and the outcome and its diagnostic. User spawn metadata beside
+ * inherited pipe and pty tokens with their endpoints' registries, synthetic file tokens, and
+ * the outcome and its diagnostic. User spawn metadata beside
  * them is never copied or changed.
  */
 export function claimBootstrapCapabilities<
@@ -51,7 +50,6 @@ export function claimBootstrapCapabilities<
         ? { ...outcome, diagnostic: stamp(outcome.diagnostic) }
         : outcome,
     ),
-    startupStderr: records.startupStderr && endpoint(records.startupStderr),
   }
 }
 

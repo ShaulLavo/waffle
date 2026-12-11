@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Installs one of Waffle's hash-pinned prebuilt sysroots (wasm32-wasip1 by default, or
-# wasm32-wasip1-threads) from ShaulLavo/wasi-libc. Pin source of truth: scripts/wasi-libc.json.
+# wasm32-wasip1-threads) from waffle-computer/wasi-libc. Pin source of truth: scripts/wasi-libc.json.
 readonly repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 readonly sdk=${WASI_SDK_PATH:-/work/cache/wasi-sdk-34.0-x86_64-linux}
 

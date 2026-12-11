@@ -4,28 +4,12 @@
 mod common;
 mod oracle;
 
-use common::{SUSPEND, module};
+use common::{SUSPEND, module, operators, program};
 use oracle::{End, assert_bodies_fit, rewind_body_sizes, round_trip};
 use wafflify::{
     OPTIMIZING_TIER_MAX_BODY_BYTES, OUTLINE_ABOVE, SPLIT_COPIES_ABOVE, TransformError,
     TransformOptions, transform,
 };
-
-/// A program: the suspend import, three log imports, an exported memory, `$fork` over a 64 KiB
-/// arena at 1024, and `$fork_small` over a 256-byte arena that has to grow.
-fn program(body: &str) -> Vec<u8> {
-    module(&format!(
-        r#"(module
-            {SUSPEND}
-            (import "env" "log" (func $log (param i32)))
-            (import "env" "log64" (func $log64 (param i64)))
-            (import "env" "logf64" (func $logf64 (param f64)))
-            (memory (export "memory") 3)
-            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
-            (func $fork_small (result i32) (call $suspend (i32.const 1024) (i32.const 256)))
-            {body})"#
-    ))
-}
 
 /// Round-trips a program and checks it returned normally after `forks` captures.
 fn check(body: &str, forks: u32) {
@@ -552,35 +536,6 @@ fn output_has_no_intrinsic_and_exports_the_abi() {
     }
 }
 
-/// The operators of defined function `index` (counting imports), each as its `Debug` text.
-fn operators(wasm: &[u8], index: u32) -> Vec<String> {
-    use wasmparser::{Payload, TypeRef};
-    let mut imported = 0;
-    let mut defined = 0;
-    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-        match payload.expect("parse") {
-            Payload::ImportSection(reader) => {
-                let functions = reader.into_imports().filter(|import| {
-                    matches!(import.as_ref().expect("import").ty, TypeRef::Func(_))
-                });
-                imported += functions.count() as u32;
-            }
-            Payload::CodeSectionEntry(body) => {
-                if imported + defined == index {
-                    let reader = body.get_operators_reader().expect("operators");
-                    return reader
-                        .into_iter()
-                        .map(|operator| format!("{:?}", operator.expect("operator")))
-                        .collect();
-                }
-                defined += 1;
-            }
-            _ => {}
-        }
-    }
-    panic!("no function {index}");
-}
-
 /// Splits a normal body into the code that is not a capture, and the captures: each
 /// `global.get; if … end` the pass added, without its `global.get`, `if` and `end`.
 fn without_captures(body: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
@@ -608,10 +563,11 @@ fn without_captures(body: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
     (rest, captures)
 }
 
-/// Shape A: a normal body is its input body with one capture after each site, and nothing
-/// else. The capture passes the site, the locals live after it and the function ID to a save
-/// helper, returns typed zeros, and has no nested control. There is no entry check, so a body
-/// without a mode test before its first site never reads the mode on entry.
+/// Shape A, per-site form: a normal body is its input body with one capture after each site,
+/// and nothing else. The capture passes the site, the locals live after it and the function ID
+/// to a save helper, returns typed zeros, and has no nested control. There is no entry check, so
+/// a body without a mode test before its first site never reads the mode on entry. (The compact
+/// form is in `compact.rs`.)
 #[test]
 fn normal_bodies_add_only_a_capture_after_each_site() {
     let input = program(
@@ -626,7 +582,11 @@ fn normal_bodies_add_only_a_capture_after_each_site() {
     // Imports: suspend, log, log64, logf64; then $fork, $fork_small and `_start`, which the
     // output moves down one when it drops the suspend import.
     let (start, fork) = (6, 4);
-    let output = transform(&input, &TransformOptions::default()).expect("transform");
+    let per_site = TransformOptions {
+        compact_captures_up_to: 0,
+        ..TransformOptions::default()
+    };
+    let output = transform(&input, &per_site).expect("transform");
     let shifted = |operator: &String| match operator.strip_prefix("Call { function_index: ") {
         Some(index) => {
             let index: u32 = index.trim_end_matches(" }").parse().expect("index");

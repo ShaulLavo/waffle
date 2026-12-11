@@ -9,7 +9,10 @@
 use crate::abi;
 use crate::functions::FunctionMap;
 use crate::interrupt::{self, InterruptError, InterruptOptions, InterruptStats};
-use crate::transform::{self, TransformError, TransformOptions, TransformStats, over_cutoff};
+use crate::transform::{
+    self, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
+};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use wasmparser::{Parser, Payload};
 
@@ -56,6 +59,10 @@ pub struct Processed {
     /// too many values to outline is not carried: such a body that instrumentation pushes over
     /// the cutoff counts as a breach.
     pub cutoff_breaches: u32,
+    /// Input functions with a body the transform sized ([`Transformed::targets`]) over its
+    /// limit in the output: one the transform could not cut under it, such as a body whose code
+    /// is all inside a `try_table`.
+    pub functions_over_target: u32,
 }
 
 /// Processes one module.
@@ -71,20 +78,23 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
             instrumented.functions,
         ));
     }
-    let transformed =
-        transform::transform(bytes, &options.transform).map_err(ProcessError::Fork)?;
+    let transformed = fork_transform(bytes, options)?;
     let instrumented =
         interrupt::instrument(&transformed.bytes, &options.interrupt, &transformed.hints)
             .map_err(ProcessError::Interrupt)?;
+    let over_target = over_target(&transformed, &instrumented.bytes);
     let mut interrupt = instrumented.stats;
     interrupt.input_bytes = bytes.len();
-    Ok(Processed::measured(
-        &transformed.bytes,
-        instrumented.bytes,
-        Some(transformed.stats),
-        interrupt,
-        instrumented.functions.after(&transformed.functions),
-    ))
+    Ok(Processed {
+        functions_over_target: over_target,
+        ..Processed::measured(
+            &transformed.bytes,
+            instrumented.bytes,
+            Some(transformed.stats),
+            interrupt,
+            instrumented.functions.after(&transformed.functions),
+        )
+    })
 }
 
 impl Processed {
@@ -113,12 +123,33 @@ impl Processed {
             functions,
             largest_body_bytes: after.iter().copied().max().unwrap_or(0),
             cutoff_breaches: breaches + pushed_over,
+            functions_over_target: 0,
         }
     }
 }
 
+/// The fork transform exactly as [`process`] runs it, sizing every body with what
+/// instrumentation adds to it, for tests that compare against it.
+#[doc(hidden)]
+pub fn fork_transform(bytes: &[u8], options: &ProcessOptions) -> Result<Transformed, ProcessError> {
+    transform::transform_before(bytes, &options.transform, Some(&options.interrupt))
+        .map_err(ProcessError::Fork)
+}
+
+/// The input functions with a body the transform sized over its limit in `instrumented`.
+fn over_target(transformed: &Transformed, instrumented: &[u8]) -> u32 {
+    let after = body_sizes(instrumented);
+    let functions: BTreeSet<u32> = transformed
+        .targets
+        .iter()
+        .filter(|target| after[target.body as usize] > target.bytes as usize)
+        .map(|target| target.position)
+        .collect();
+    functions.len() as u32
+}
+
 /// Every defined function's encoded body size, in code section order, of a module that
-/// validated.
+/// validated or that the passes wrote.
 fn body_sizes(bytes: &[u8]) -> Vec<usize> {
     Parser::new(0)
         .parse_all(bytes)

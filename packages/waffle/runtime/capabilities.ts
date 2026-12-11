@@ -59,9 +59,8 @@ export type RuntimeFilesystem = Omit<
 >
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
-  // Embedders spawn through the process owner (`runtime.spawn`, `runtime.run`). The owner's
-  // admitted reservation and the supervisor tests' `reserveSpawn` stay private to the page.
-  | "reserveSpawn"
+  // Embedders spawn through the process owner (`runtime.spawn`, `runtime.run`). The page's
+  // adoption of the owner's admitted spawns stays private to the page.
   | "reserveAdmittedSpawn"
   | "dispose"
   | "registerOwnedJobCleanup"

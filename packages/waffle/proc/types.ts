@@ -270,13 +270,9 @@ export interface SharedJobIdentity {
   readonly foreground: boolean
   readonly jobLifetime?: JobLifetime
 }
+/** The identity and shared cells a root or an adopted spawn may bring with it. */
 export interface SpawnReservation {
-  readonly processIdentity?: LogicalProcessIdentity
   readonly observation?: ProcessObservationTransfer
-  /** Captured owner callback, invoked only at successful native return or proved no-agent rollback. */
-  nativeReturn?(): void
-  controlParent?: number
-  rootPid?: number
   pid?: number
   job?: number
   interrupt?: ControlCells | SharedArrayBuffer
@@ -286,8 +282,16 @@ export interface SpawnReservation {
   jobStopAck?: ControlCells | SharedArrayBuffer
   outcome?: OutcomeWord | SharedArrayBuffer
 }
+/** An owner-admitted spawn's published row: the supervisor adopts these values unchanged. */
 export interface AdmittedSpawnReservation extends SpawnReservation {
   readonly processIdentity: LogicalProcessIdentity
+  readonly observation: ProcessObservationTransfer
+  /** Captured owner callback, invoked only at successful native return or proved no-agent rollback. */
+  nativeReturn(): void
+  pid: number
+  job: number
+  rootPid: number
+  controlParent?: number
 }
 export interface ProcessHandle {
   /** Physical teardown only: revoked shared buffers are never reused, even after this returns. */

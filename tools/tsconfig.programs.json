@@ -33,6 +33,8 @@
     "../packages/coreutils/fixtures/nl-cases.ts",
     "../packages/findutils/src/index.ts",
     "../packages/findutils/tests/findutils-packed-cwd.test.ts",
+    "../packages/findutils/tests/findutils-packed-file-types.test.ts",
+    "../packages/findutils/tests/packed-findutils.ts",
     "../packages/grep/src/index.ts",
     "../packages/gh/src",
     "../packages/sed/src/index.ts",

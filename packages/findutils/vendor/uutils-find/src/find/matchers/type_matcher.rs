@@ -87,7 +87,7 @@ impl Matcher for XtypeMatcher {
 
         let file_type = follow
             .metadata(file_info)
-            .map(|m| m.file_type().into())
+            .map(|m| FileType::of(m.file_type(), file_info.path(), follow == Follow::Always))
             .or_else(|e| {
                 if e.is_loop() {
                     Ok(FileType::Symlink)

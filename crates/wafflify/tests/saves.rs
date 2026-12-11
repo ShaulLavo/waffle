@@ -1,5 +1,6 @@
-//! What a site saves, read from the transform's largest record: each site saves the locals live
-//! after it, and the values the pass holds in temporaries across it, and nothing else.
+//! What a site saves, read from the transform's largest record: in the per-site form each site
+//! saves the locals live after it, and the values the pass holds in temporaries across it, and
+//! nothing else.
 
 mod common;
 
@@ -9,16 +10,20 @@ use wafflify::{AnalyzeOptions, TransformOptions, TransformStats, analyze, transf
 
 const SITE: &str = "(drop (call $suspend (i32.const 0) (i32.const 0)))";
 
-fn stats(functions: &str) -> TransformStats {
+fn stats(functions: &str, options: &TransformOptions) -> TransformStats {
     let wat = format!("(module {SUSPEND} {functions} {PASS_ROOT})");
-    transform(&module(&wat), &TransformOptions::default())
+    transform(&module(&wat), options)
         .unwrap_or_else(|error| panic!("transform failed: {error}\n{wat}"))
         .stats
 }
 
-/// The payload of the largest record any site writes.
+/// The payload of the largest record any site writes, in the per-site capture form.
 fn largest_payload(functions: &str) -> u32 {
-    stats(functions).max_record_bytes - TRAILER_BYTES
+    let per_site = TransformOptions {
+        compact_captures_up_to: 0,
+        ..TransformOptions::default()
+    };
+    stats(functions, &per_site).max_record_bytes - TRAILER_BYTES
 }
 
 #[test]
@@ -47,6 +52,24 @@ fn each_site_saves_its_own_live_set() {
            (drop (local.get 1)))"
     ));
     assert_eq!(payload, 16);
+}
+
+/// In the compact form every site of a function saves one layout, the union of the sites' sets.
+#[test]
+fn a_compact_function_saves_the_union_of_its_sets() {
+    let compact = stats(
+        &format!(
+            "(func (param i32 v128)
+               {SITE}
+               (drop (local.get 0))
+               (local.set 1 (v128.const i64x2 0 0))
+               {SITE}
+               (drop (local.get 1)))"
+        ),
+        &TransformOptions::default(),
+    );
+    assert_eq!(compact.compact_functions, 1);
+    assert_eq!(compact.max_record_bytes - TRAILER_BYTES, 4 + 16);
 }
 
 #[test]
@@ -115,7 +138,7 @@ fn a_dead_call_is_not_a_site() {
         8,
         "$x is live across the site"
     );
-    let dead = stats(&function("(br 0)"));
+    let dead = stats(&function("(br 0)"), &TransformOptions::default());
     assert_eq!((dead.sites, dead.max_record_bytes), (0, 0));
 }
 

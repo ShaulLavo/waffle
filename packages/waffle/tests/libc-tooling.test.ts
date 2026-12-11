@@ -591,7 +591,8 @@ toolingTest(
       const tarball = makeFakeSysrootTarGz()
       const sha = createHash("sha256").update(tarball).digest("hex")
       writeFileSync(join(waffleDir, "scripts/wasi-libc.json"), pinWithSysrootSha(sha))
-      const assetApiUrl = "https://api.github.com/repos/ShaulLavo/wasi-libc/releases/assets/99"
+      const assetApiUrl =
+        "https://api.github.com/repos/waffle-computer/wasi-libc/releases/assets/99"
       for (const mode of ["public", "ci"] as const) {
         const destination = join(f.root, `race-output-${mode}`)
         await expect(

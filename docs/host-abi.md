@@ -409,7 +409,9 @@ names, a stat with the follow flag reports what `fd_filestat_get` reports for th
 following Linux's `/proc/self/fd` links reaches the open file. A stat without the follow flag
 does not reach the descriptor unless a trailing slash follows the name. Because `path_open` checks
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
-open.
+open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
+`fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
+device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -875,43 +877,26 @@ an observed worker failure). The supervisor handles the selected startup failure
 regardless of which producer selected the result; a competing exit or signal emits none.
 The generic worker does not also emit this startup diagnostic.
 
-For a child spawned through `runtime_proc`, the typed START_FAILED outcome and the optional
-`spawn_error` query let its guest parent inspect the failure. Waffle's generic startup fallback writes zero
-bytes to that child's stdio, pipes or terminal, including failures during registry resolution,
-lazy loading, invalid Wasm, missing `_start` and adapter entry. The full error and stack are
-reported once through the broker's host-side diagnostic channel (`onError`, or `console.error`
-by default), the same channel used for worker cleanup errors. A registered controller's
-`startFailed(error, active)` hook still runs unchanged; adapters own any output from that hook.
-The parent owns its user-facing diagnostic and may print a shell error or emit a spawn error.
-This policy applies to every generation, including grandchildren and retained orphan spawns.
+Every launched image is a child its process owner admitted, so a parent always consumes its
+START_FAILED. The typed outcome and the optional `spawn_error` query let that parent inspect the
+failure. Waffle's generic startup fallback writes zero bytes to the child's stdio, pipes or
+terminal, including failures during registry resolution, lazy loading, invalid Wasm, missing
+`_start` and adapter entry. The full error and stack are reported once through the broker's
+host-side diagnostic channel (`onError`, or `console.error` by default), the same channel used for
+worker cleanup errors. A registered controller's `startFailed(error, active)` hook still runs
+unchanged; adapters own any output from that hook. The parent owns its user-facing diagnostic and
+may print a shell error or emit a spawn error. This policy applies to every generation, including
+grandchildren and retained orphan spawns. There is no configuration switch.
+The page releases the child's inherited descriptors, stderr included, only after the error
+acknowledgement. The child's Worker may close its own copy of a pipe earlier, so a reader can see
+EOF before the acknowledgement, but it never receives bytes from Waffle.
 
-The broker identifies these children by **both** a nonzero immutable process-table `parentPid`
-and an admitted worker-process transport (`transportFor(pid)`). `controlParent` is not suitable:
-it can be compressed to zero when ancestors are reaped. An adopted runtime root has
-`parentPid === 0`, even though it has a transport. Embedder-controlled launches via the host
-supervisor have no admitted `runtime_proc` transport, even when they have a nonzero bookkeeping
-parent PID. Those roots keep the generic `runtime: process start failed: ...` line on stderr
-unless their controller supplies its own hook; they have no runtime_proc parent consuming it.
-There is no configuration switch.
-
-For an inherited pipe, the broker retains an independent diagnostic-only writer lifetime:
-the worker may release its imported endpoint before the final error acknowledgement. Bootstrap
-closes the diagnostic-only lifetime synchronously when executable entry commits, before guest
-code runs; normal guest stderr closure therefore produces EOF without an extra broker turn.
-A selected startup failure instead retains that lifetime through error acknowledgement and cleanup;
-for a suppressed runtime_proc child it is released without writing any diagnostic bytes.
-
-Controller hooks and the generic fallback for embedder roots may return a promise. The supervisor retains finishing ownership
-and stderr until it settles or disposal cancels it. Sinks receive an `active()` predicate and
-must stop writing when it becomes false. Disposal reports ECANCELED and releases ownership
-even if a custom sink never settles; late settlement cannot repeat cleanup or change the result.
-The browser broker uses only `tryWrite` (missing immediate I/O reports ENOTSUP), draining partial
-writes without blocking its page or pipe relay. A closed reader fails immediately; a live reader
-that never drains is bounded to **five seconds without write progress** (each positive write
-resets the deadline), and cancellation stops the drain on its next task turn.
-Undelivered bytes are reported to the host error sink as a `ProcessError` (the stream's errno
-or EAGAIN at the deadline), with the unwritten byte count when known. Delivery failure never
-replaces the selected child outcome or prevents descriptor cleanup.
+A controller's `startFailed` hook may return a promise. The supervisor keeps finishing ownership
+and the child's descriptors until it settles or disposal cancels it. The hook receives an
+`active()` predicate and must stop writing when it becomes false. A rejected promise or a thrown
+error is reported to the host error sink. Disposal reports ECANCELED and releases ownership even
+if the hook never settles; late settlement cannot repeat cleanup or change the result, and the
+selected child outcome is never replaced.
 
 A shell maps START_FAILED ENOENT (WASI 44) to status 127, other startup errors to
 126, signals to 128 + signal, and actual exit codes unchanged. A Node/Bun-style
@@ -1010,8 +995,8 @@ already had its only failure condition (a missing memory export) checked.
 A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
 record the bootstrap carries holds one claim word for that Worker image: the process
 transport, the filesystem connection and the filesystem identity nested in the transport,
-the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, the startup stderr
-endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
+the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, and the
+serialized outcome and its tagged diagnostic. The broker publishes user
 spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
 constructing `WorkerProcessClient`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
@@ -1569,8 +1554,8 @@ fields use `OutcomeWord` (`BigInt64Array | OutcomeCell`). Import `ControlCells`,
 `TaggedCells` and the `controlLoad`/`controlStore`/other control helpers from
 `@waffle-os/runtime/adapter/host`; they accept both standalone and tagged words. `claimOutcome` and
 `readOutcome` accept that union, so consumers must use those helpers rather than
-raw atomics on outcome fields. `SpawnReservation` also carries optional
-`controlParent` and `rootPid`; `SharedJobIdentity` carries optional `controlParent`.
+raw atomics on outcome fields. `AdmittedSpawnReservation` also carries the published row's
+`rootPid` and optional `controlParent`; `SharedJobIdentity` carries optional `controlParent`.
 Cells are local class instances, not worker messages. Use `serializeOutcome` /
 `reviveOutcome` and `serializeTaggedCells` /
 `reviveTaggedCells` from `@waffle-os/runtime/adapter/node` for Node transports when carrying them in `postMessage`,
@@ -1605,7 +1590,7 @@ blocking writes, this drain uses only immediate `tryWrite` stream operations. Sh
 writes preserve byte order; `EAGAIN` yields to the event loop. Every positive write
 resets a five-second no-progress deadline, so a reader that keeps draining receives
 the complete diagnostic even when delivery takes longer than five seconds overall.
-The startup broker and post-entry worker use the same `drainDiagnostic` helper and
+The post-entry worker uses the `drainDiagnostic` helper and
 `DIAGNOSTIC_STALL_TIMEOUT_MS` constant, publicly available from
 `@waffle-os/runtime/adapter/worker` and `@waffle-os/runtime/adapter/node` without loading browser globals.
 Redirected regular-file stderr uses the same bounded policy: acquire its shared offset
@@ -2148,8 +2133,8 @@ FIFO as POSIX does, after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` o
 read-only and write-only opens wait for the other side, `O_WRONLY | O_NONBLOCK` with no reader
 fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A handled
 signal ends a waiting open with `EINTR`, or restarts it when every handler is `SA_RESTART`, and a
-job stop stops the process while its open waits. Only the opening process can use the end: exec and
-spawn refuse it with `ENOTSUP`. The descriptor is a pipe end: `fd_filestat_get` reports the
+job stop stops the process while its open waits. Exec, spawn and fork carry the end by its kernel
+slot, as one open file description. The descriptor is a pipe end: `fd_filestat_get` reports the
 FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
 description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
 open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not
@@ -2204,8 +2189,9 @@ from the main thread and from a thread alike.
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
 stream or socket, reports zero words, and flags zero apart from a pipe's bit 3 and a character
-device's bit 4. The rights, lookup flags and errors are those of `fd_filestat_get` and
-`path_filestat_get`.
+device's bit 4. The null device without devfs also sets bit 0 (`FILESTAT_EXT_MODE`) with mode
+`0666`, as devfs's `/dev/null` does. The rights, lookup flags and errors are those of
+`fd_filestat_get` and `path_filestat_get`.
 
 Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gives it, so libc's
 `st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same
