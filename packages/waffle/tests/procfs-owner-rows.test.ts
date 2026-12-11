@@ -78,7 +78,8 @@ test("between registration and resolution /proc shows the requested image and no
   const ready = Promise.withResolvers<void>()
   const executable = "a-window-program-name"
   f.registerGuest(executable, ready.promise)
-  const pid = await parent.client.spawnAsync(
+  const pid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ executable, argv: [executable, "--x"] }),
   )
@@ -108,7 +109,9 @@ test("a child receives its whole argv while /proc keeps only the cmdline record'
   fixtures.push(f)
   const parent = await f.source()
   const argv = ["guest", "a".repeat(100_000)]
-  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({ argv })))
+  const child = await f.image(
+    await publishHostSpawn(parent.client, parent.pid, guestRequest({ argv })),
+  )
   // The child gets every argv byte; only `/proc`'s copy is cut.
   expect((child.worker.request as { args?: readonly string[] }).args).toEqual(argv)
   const cmdline = (await child.lane.readFile("/proc/self/cmdline")).bytes
@@ -121,7 +124,7 @@ test("a guest cannot rewrite its own or another process's /proc image", async ()
   fixtures.push(f)
   const parent = await f.source()
   const child = await f.image(
-    await parent.client.spawnAsync(parent.pid, guestRequest({ argv: ["guest", "--a"] })),
+    await publishHostSpawn(parent.client, parent.pid, guestRequest({ argv: ["guest", "--a"] })),
   )
   const targets = [
     "/proc/self/cmdline",
@@ -185,7 +188,11 @@ test("an exited child is a zombie under its own name until its parent reaps it",
   const executable = "a-zombie-name"
   f.registerGuest(executable, Promise.resolve())
   const child = await f.image(
-    await parent.client.spawnAsync(parent.pid, guestRequest({ executable, argv: [executable] })),
+    await publishHostSpawn(
+      parent.client,
+      parent.pid,
+      guestRequest({ executable, argv: [executable] }),
+    ),
   )
   const exit = f.supervisor.waitForExit(parent.pid, child.pid)
   f.supervisor.kill(child.pid, 9)
@@ -268,7 +275,8 @@ test("a spawned child shows its parent's name and credentials until the page att
   expect(await fdNames(observer.lane, parent.pid)).not.toEqual([])
   const held = holdChildAttach(f)
   // The spawn returns at the owner's commit, without waiting for the page's attach.
-  const pid = await parent.client.spawnAsync(
+  const pid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ executable, argv: [executable, "--y"] }),
   )
@@ -310,7 +318,8 @@ test("a spawned child whose parent is reaped before the page attaches it is not 
   const executable = "an-orphan-name"
   f.registerGuest(executable, Promise.resolve())
   const held = holdChildAttach(f)
-  const pid = await parent.client.spawnAsync(
+  const pid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ executable, argv: [executable] }),
   )

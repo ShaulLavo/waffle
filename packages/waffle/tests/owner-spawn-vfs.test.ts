@@ -364,7 +364,8 @@ test("a spawn with no inherited fds makes no kernel trip: the page's attach crea
     const image = f.processTable.getProcess(req.context)?.image
     atPublish.push({ comm: text(image?.comm), cmdline: text(image?.cmdline) })
   }
-  const childPid = await parent.client.spawnAsync(
+  const childPid = await publishHostSpawn(
+    parent.client,
     parent.pid,
     guestRequest({ executable, argv: [executable, "--flag"] }),
   )
@@ -395,7 +396,7 @@ test("a program name or argument holding a NUL is refused as INVAL, with or with
   const calls = f.spawnCalls()
   const attaches = f.spawnAttaches()
   const refusal = (parent: typeof bare, request: Parameters<typeof guestRequest>[0]) =>
-    parent.client.spawnAsync(parent.pid, guestRequest(request)).then(
+    publishHostSpawn(parent.client, parent.pid, guestRequest(request)).then(
       () => 0,
       (error: { errno?: number }) => error.errno,
     )
