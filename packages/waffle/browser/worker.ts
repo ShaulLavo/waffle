@@ -563,7 +563,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   }
   const outcomeSettled = (): boolean => {
     try {
-      return Boolean(outcome ? readOutcome(outcome) : localOutcome)
+      return (outcome ? readOutcome(outcome) : localOutcome) !== null
     } catch {
       return true
     }
@@ -764,9 +764,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (!executor.complete) attempt(() => runtimeProcess?.completeSelectedOutcome(completed))
     postToHost(
       workerCompletionMessage(result, completed, {
-        legacy: Boolean(executor.complete),
-        settled: Boolean(settled),
-        runtime: Boolean(req.runtimeProcess),
+        legacy: executor.complete !== undefined,
+        settled: settled !== null,
+        runtime: req.runtimeProcess !== undefined,
         startupFailure,
         replacementFailure,
         startupDiagnostic,
