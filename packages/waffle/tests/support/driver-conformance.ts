@@ -325,6 +325,17 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
   }
 
   describe(`driver conformance: ${driver.name}`, () => {
+    readTest("a released driver cannot be mounted again", async () => {
+      const engine = new VfsEngine()
+      const underTest = await driver.open(engine, [])
+      if (underTest.dispose) teardowns.push(underTest.dispose)
+      const options = { at: "/", driver: underTest.driver }
+      const mounted = await engine.mount(options)
+      await engine.unmount(mounted.id)
+      await expectErrno(engine.mount(options), Errno.EBUSY)
+      expect(engine.listMounts()).toHaveLength(0)
+    })
+
     readTest("a tree reads back through stat, readFile, readlink and raw byte names", async () => {
       const root = await openUnderTest(READ_TREE)
       expect((await root.stat("docs")).kind).toBe("directory")
