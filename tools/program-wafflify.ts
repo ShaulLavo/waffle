@@ -19,6 +19,7 @@ import {
 } from "./program-derivation.ts"
 import type { ProgramFunctionLayout } from "./program-symbols.ts"
 import { installRuntimeSourceResolution } from "./runtime-source.ts"
+import { wasmFunctionImports } from "./wasm-function-imports.ts"
 
 const require = createRequire(import.meta.url)
 
@@ -169,11 +170,8 @@ function validateWafflifyProcess(
 function assertInstrumentation(bytes: Uint8Array, profile: InterruptRewriteProfile): void {
   const { format, profiles } = preparingRuntime()
   const imported = new Set(
-    WebAssembly.Module.imports(new WebAssembly.Module(bytes))
-      .filter(
-        (entry) =>
-          entry.module === format.WasmImportModule.RuntimeProc && entry.kind === "function",
-      )
+    wasmFunctionImports(bytes, format)
+      .filter((entry) => entry.module === format.WasmImportModule.RuntimeProc)
       .map((entry) => entry.name),
   )
   assert.ok(

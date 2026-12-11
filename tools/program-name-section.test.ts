@@ -36,6 +36,7 @@ function sourceFixture(context: TestContext) {
     "tools/program-locales/sources.json",
     "tools/program-wafflify.ts",
     "tools/runtime-source.ts",
+    "tools/wasm-function-imports.ts",
     "packages/coreutils/scripts/build-family.ts",
     "packages/coreutils/scripts/build-config.ts",
     "packages/coreutils/scripts/programs.ts",

@@ -13,8 +13,16 @@ import {
 } from "node:fs"
 import { dirname, relative, resolve } from "node:path"
 import { test } from "node:test"
+import { InterruptProfile } from "../packages/waffle/core/interrupt-profile.ts"
 import { WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
 import { INTERRUPT_REWRITER_REVISION } from "../packages/waffle/interrupt/rewriter-internal.ts"
+import {
+  WASM_FATAL_IMPORT,
+  WasiThreads,
+  WasmImportModule,
+  WasmValType,
+} from "../packages/waffle/memory/wasm-format.ts"
+import { guestModule } from "../packages/waffle/tests/threads-guest-module.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
 import { stageProgram } from "./program-build-tools.ts"
 import { validateProgramDerivation } from "./program-derivation.ts"
@@ -27,6 +35,11 @@ import {
   wafflifyPreparation,
   type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
+
+/** The first staging run in a process builds the native CLI unless `WAFFLIFY_EXECUTABLE` names
+ * one, and a cold checkout's release build outlasts Bun's five-second default. Any staging test
+ * may run first, so each gets a hang cap that covers the build. */
+const staging = { timeout: 300_000 }
 
 function scratch(run: (directory: string) => void) {
   const parent = resolve(import.meta.dirname, "../.build")
@@ -55,7 +68,7 @@ function staged(directory: string, input: Uint8Array, emitSymbols = false) {
   return { receipt, output, bytes: readFileSync(output), optimized, strip, step: prepared }
 }
 
-test("staging prepares the stripped program and publishes its receipt module", () => {
+test("staging prepares the stripped program and publishes its receipt module", staging, () => {
   scratch((directory) => {
     const { receipt, output, bytes, strip, step } = staged(directory, cappedWasiFixture)
     assert.equal(step.operation, wafflifyPreparation.kind)
@@ -73,7 +86,7 @@ test("staging prepares the stripped program and publishes its receipt module", (
   })
 })
 
-test("the step's validator refuses another tool, rewriter, receipt or profile", () => {
+test("the step's validator refuses another tool, rewriter, receipt or profile", staging, () => {
   scratch((directory) => {
     const { receipt, bytes, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const zero = { bytes: 8, sha256: "0".repeat(64) }
@@ -114,10 +127,27 @@ test("the step's validator refuses another tool, rewriter, receipt or profile", 
       () => wafflifyPreparation.validate({ ...step }, ordinary),
       /lacks the interrupt instrumentation imports/,
     )
+    // A threaded program is supervised: instrumented without the supervised waits, it is refused.
+    const unsupervised = guestModule({
+      imports: [
+        { module: WasiThreads.Module, name: WasiThreads.Spawn, params: [WasmValType.I32] },
+        {
+          module: WasmImportModule.RuntimeProc,
+          name: WASM_FATAL_IMPORT,
+          params: [WasmValType.I32],
+          result: false,
+        },
+      ],
+    })
+    const supervised = { ...step.receipt, profile: InterruptProfile.Supervised }
+    assert.throws(
+      () => wafflifyPreparation.validate({ ...step, receipt: supervised }, unsupervised),
+      /__waffle_wait32 import does not match its supervised-thread profile/,
+    )
   })
 })
 
-test("a prepared program's symbols bind through the receipt's function map", () => {
+test("a prepared program's symbols bind through the receipt's function map", staging, () => {
   scratch((directory) => {
     const names = ["_start", "outer", "inner_trap"]
     const { receipt, output, bytes } = staged(directory, namedWasiFixture(names), true)
@@ -142,7 +172,7 @@ test("a prepared program's symbols bind through the receipt's function map", () 
   })
 })
 
-test("release refuses a packed program prepared under another wafflify revision", () => {
+test("release refuses a packed program prepared under another wafflify revision", staging, () => {
   scratch((directory) => {
     const { receipt, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const derivation = resolve(directory, "dist/program-program.json")
