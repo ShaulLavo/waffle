@@ -278,6 +278,7 @@ jobs:
               - "packages/grep/src/index.ts"
               - "packages/ripgrep/src/index.ts"
               - "packages/sed/src/index.ts"
+              - "tools/family-browser*.ts"
               - "tools/family-packed.ts"
               - "tools/family-packed-app.ts"
               - "tools/search-packed-programs.ts"
@@ -405,6 +406,7 @@ jobs:
               - "packages/findutils/src/index.ts"
               - "packages/grep/src/index.ts"
               - "packages/ripgrep/src/index.ts"
+              - "tools/family-browser*.ts"
               - "tools/family-packed.ts"
               - "tools/family-packed-app.ts"
               - "tools/search-packed-programs.ts"
@@ -473,6 +475,7 @@ jobs:
               - "packages/grep/src/index.ts"
               - "packages/ripgrep/src/index.ts"
               - "packages/sed/src/index.ts"
+              - "tools/family-browser*.ts"
               - "tools/family-packed.ts"
               - "tools/family-packed-app.ts"
               - "tools/search-packed-programs.ts"
@@ -529,6 +532,7 @@ jobs:
               - "packages/coreutils/src/index.ts"
               - "packages/findutils/src/index.ts"
               - "packages/sed/src/index.ts"
+              - "tools/family-browser*.ts"
               - "tools/family-packed.ts"
               - "tools/family-packed-app.ts"
               - "tools/search-packed-programs.ts"
@@ -2696,6 +2700,33 @@ jobs:
         run: |
           bun run programs:pack
           bun run programs:packed
+      # Family acceptance in Chromium needs every base family built above. It runs after the
+      # package tests, as the site smoke check does: the shared browser cache also restores WebKit
+      # and Firefox without their system packages.
+      - name: Resolve the Playwright browser cache key for family acceptance
+        id: family-playwright-cache
+        if: needs.artifacts.outputs.coreutils == 'true' && needs.artifacts.outputs.findutils == 'true' && needs.artifacts.outputs.search == 'true' && needs.artifacts.outputs.sed == 'true'
+        run: |
+          browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
+          test -s "$browsers"
+          . /etc/os-release
+          echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright browsers for family acceptance
+        if: steps.family-playwright-cache.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.family-playwright-cache.outputs.key }}
+      - name: Install Chromium for family acceptance
+        if: steps.family-playwright-cache.outcome == 'success'
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium
+      - name: Run family acceptance in Chromium
+        if: steps.family-playwright-cache.outcome == 'success'
+        run: bun run programs:browser
+        env:
+          STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:
