@@ -3413,7 +3413,7 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.14"
+          STANDARDS_VERSION: "0.2.15"
           STANDARDS_INTEGRITY: "sha512-EbQZcvNbIQK9PQnGPUh4KKfxzz/vk/+okZCQE+lTNf9jtjitkDWm5vSUEZNIynQqitT3xQMnAlm1/F4rWg/Cxg=="
         run: |
           set -euo pipefail
