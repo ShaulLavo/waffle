@@ -21,8 +21,8 @@
 //!
 //! The rewind copy restores the same union layout. A local the union restores at a site where it
 //! is dead gets back the value the frame held, which nothing reads. The pass keeps the compact
-//! form when its normal body is smaller than the per-site form's and, with what instrumentation
-//! adds, at most [`crate::INLINING_MAX_BODY_BYTES`]: V8 inlines no callee larger than that, and
+//! form when its normal body is smaller than the per-site form's and, once instrumented, at most
+//! [`crate::INLINING_MAX_BODY_BYTES`]: V8 inlines no callee larger than that, and
 //! the per-site captures push many small functions over it.
 //!
 //! The **rewind copy** runs only on a rewind, and from then on until its frame returns. It pops
@@ -76,6 +76,7 @@
 //! The walk keeps its own stack, so deeply nested input can't exhaust the native stack.
 
 use crate::hints::NOT_TAKEN;
+use crate::interrupt::Growth;
 use crate::ir::{FunctionIr, Item, Kind, Node, Site};
 use crate::module::Callee;
 use crate::outline::{self, Exit, Frame, Measure, Outline};
@@ -269,7 +270,7 @@ pub struct Copies {
 /// A function's rewind path: its copy, whole or split.
 pub enum Rewind {
     /// The copy, in the copy's slot, with its mode-test hints.
-    Whole(Function, Vec<BranchHint>),
+    Whole(Patched),
     Split(Split),
 }
 
@@ -289,9 +290,33 @@ pub struct Patched {
     pub hints: Vec<BranchHint>,
     /// Each call's index operand: its offset in the body and the region number.
     pub calls: Vec<(usize, u32)>,
+    /// The bytes instrumentation adds to the body ([`Growth`]).
+    pub grown: usize,
+    /// Index operands sized at their widest: each over-counts the instrumented body by at most
+    /// 4 bytes.
+    pub widest: u32,
 }
 
 impl Patched {
+    /// A body that instrumentation doesn't grow.
+    pub fn plain(body: Function) -> Patched {
+        Patched {
+            body,
+            hints: Vec::new(),
+            calls: Vec::new(),
+            grown: 0,
+            widest: 0,
+        }
+    }
+
+    /// The body's bytes once instrumented. Its calls of outlined functions are sized as the
+    /// five-byte operands the transform writes, which instrumentation writes shortest: the sum
+    /// over-counts by at most 4 bytes for each of [`Patched::widest`], and never under-counts, so
+    /// a body it sizes within a limit meets that limit.
+    pub fn sized(&self) -> usize {
+        self.body.byte_len() + self.grown
+    }
+
     /// The encoded body with outlined function `r`'s calls naming function `first + r`.
     pub fn finish(self, first: u32) -> Vec<u8> {
         let mut bytes = self.body.into_raw_body();
@@ -325,7 +350,22 @@ const CALL: u8 = 0x10;
 /// A restore prologue up to its call of the resume body.
 pub struct Prologue(Patched);
 
+/// What [`Prologue::finish`] appends, with the call's index at its widest:
+/// `call $resume; return; end; unreachable; end`.
+const FINISH_BYTES: usize = 1 + CALL_INDEX_BYTES + 4;
+
 impl Prologue {
+    /// The finished prologue's bytes once instrumented, with the resume body's index at its
+    /// widest.
+    pub fn sized(&self) -> usize {
+        self.0.sized() + FINISH_BYTES
+    }
+
+    /// Index operands sized at their widest, the resume body's among them.
+    pub fn widest(&self) -> u32 {
+        self.0.widest + 1
+    }
+
     /// The prologue calling the resume body at `resume`, and its restore functions from `first`.
     pub fn finish(self, resume: u32, first: u32) -> Vec<u8> {
         let mut out = self.0;
@@ -426,6 +466,11 @@ struct Emitter<'e, 'a> {
     calls: Vec<(usize, u32)>,
     /// The plain resume body records item and arm offsets for outlining.
     measure: Option<Measure>,
+    growth: Growth,
+    /// What instrumentation adds to the body so far, its entry's included.
+    grown: usize,
+    /// Index operands so far sized at their widest.
+    widest: u32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -696,58 +741,20 @@ struct Out {
     measure: Option<Measure>,
 }
 
-/// When a copy is split and its resume body outlined.
+/// When a copy is split and its resume body outlined. Every limit holds for the bodies once
+/// instrumented: the pass sizes each candidate as its bytes plus what instrumentation adds to it.
 #[derive(Clone, Copy)]
 pub struct Thresholds {
-    /// Split a copy whose emitted body, once a later pass grows it, would be over this many
-    /// bytes.
+    /// Split a copy whose body is over this many bytes.
     pub split_above: u32,
-    /// Outline a resume body that would be over this many bytes once grown, until every body
-    /// is at most this size.
+    /// Outline a resume body over this many bytes until every body is at most this size.
     pub outline_above: u32,
-    /// What the split and outline limits leave for the later pass's growth.
-    pub room: Room,
-    /// The largest normal body the compact capture form may emit, or `None` when the function
+    /// The largest normal body the compact capture form may have, or `None` when the function
     /// can't get under it. The compact form is kept only when its normal body is also strictly
     /// smaller than the per-site form's.
     pub compact_up_to: Option<u32>,
-}
-
-/// The room a function leaves in its split and outline limits for what a later pass adds to its
-/// bodies.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Room {
-    /// The function's input body size.
-    pub input: usize,
-    /// Growth spread over the input body like its code: a piece of the body grows by about its
-    /// share of it.
-    pub spread: u32,
-    /// The most bytes that grow a piece may hold, once a piece holding growth in one place
-    /// missed its limit.
-    pub cap: Option<u32>,
-}
-
-impl Room {
-    /// The largest body that meets `limit` once grown, of which `overhead` bytes don't grow:
-    /// the overhead, plus the rest of the limit scaled by the input body's share of the grown
-    /// body, `rest * input / (input + spread)`, and at most the cap. The scaled part only nears
-    /// zero as the growth per input byte grows without bound, so a body dense with growth is cut
-    /// into more pieces, never left whole.
-    pub fn fit(&self, limit: usize, overhead: usize) -> usize {
-        let rest = limit.saturating_sub(overhead);
-        let grows = scaled(rest, self.input, self.spread);
-        let capped = self.cap.map_or(grows, |cap| grows.min(cap as usize));
-        overhead + capped
-    }
-}
-
-/// `bytes * input / (input + spread)`, computed in 64 bits.
-fn scaled(bytes: usize, input: usize, spread: u32) -> usize {
-    if spread == 0 {
-        return bytes;
-    }
-    let (bytes, input) = (bytes as u64, input as u64);
-    (bytes * input / (input + u64::from(spread))) as usize
+    /// What instrumentation adds to each body.
+    pub growth: Growth,
 }
 
 /// Attempts at outlining, each with a smaller budget, while a body is still over it.
@@ -779,21 +786,21 @@ pub fn function(
     let Some(compact) = function_with(ir, shared, remap, copies, args, Capture::Compact)? else {
         return Ok(None);
     };
-    let compact_bytes = compact.function.body.byte_len();
+    let compact_bytes = compact.function.sized();
     shared.rollback(mark);
     let per_site = function_with(ir, shared, remap, copies, args, Capture::PerSite)?;
     let Some(per_site) = per_site else {
         return Ok(None);
     };
-    if !compact_wins(compact_bytes, per_site.function.body.byte_len(), limit) {
+    if !compact_wins(compact_bytes, per_site.function.sized(), limit) {
         return Ok(Some(per_site));
     }
     shared.rollback(mark);
     function_with(ir, shared, remap, copies, args, Capture::Compact)
 }
 
-/// Whether a function keeps the compact form: its normal body is at most `limit` bytes and
-/// strictly smaller than the per-site form's.
+/// Whether a function keeps the compact form: its normal body is at most `limit` bytes once
+/// instrumented and strictly smaller than the per-site form's.
 fn compact_wins(compact_bytes: usize, per_site_bytes: usize, limit: u32) -> bool {
     compact_bytes <= limit as usize && compact_bytes < per_site_bytes
 }
@@ -890,6 +897,9 @@ fn function_with(
             capture_label: NONE,
             calls: Vec::new(),
             measure: measure.then(|| Measure::new(ir)),
+            growth: thresholds.growth,
+            grown: thresholds.growth.entry as usize,
+            widest: 0,
         };
         match body {
             Body::Prologue => emitter.prologue()?,
@@ -902,6 +912,8 @@ fn function_with(
                 body: emitter.out,
                 hints: emitter.hints,
                 calls: emitter.calls,
+                grown: emitter.grown,
+                widest: emitter.widest,
             },
             checks: emitter.checks,
             measure: emitter.measure,
@@ -915,13 +927,12 @@ fn function_with(
     let outlinable = values.len() <= outline::MAX_FUNCTION_VALUES;
     let budget = Budget {
         limit: thresholds.outline_above as usize,
-        room: thresholds.room,
+        entry: thresholds.growth.entry as usize,
     };
     let mut outlined = Vec::new();
     let copy = emit(Body::Copy, &none, &[], false)?;
     let checks = copy.checks;
-    let split_above = thresholds.room.fit(thresholds.split_above as usize, 0);
-    let over = copy.body.body.byte_len() > split_above;
+    let over = copy.body.sized() > thresholds.split_above as usize;
     let rewind = if over && outlinable {
         let prologue = prologue(&mut emit, &plan, &values, budget, &mut outlined)?;
         let resume = outline_body(
@@ -937,11 +948,11 @@ fn function_with(
             resume,
         })
     } else {
-        Rewind::Whole(copy.body.body, copy.body.hints)
+        Rewind::Whole(copy.body)
     };
     let rewind_outlined = outlined.len() as u32;
     let mut normal = emit(Body::Normal, &none, &[], false)?.body;
-    let outline_normal = outlinable && normal.body.byte_len() > budget.whole();
+    let outline_normal = outlinable && normal.sized() > budget.limit;
     if outline_normal {
         normal = outline_body(
             &mut emit,
@@ -967,17 +978,17 @@ fn function_with(
 /// Emits one body: `(body, regions, restore functions, measure)`.
 type Emit<'a> = dyn FnMut(Body, &Outline, &[Range<usize>], bool) -> Result<Out, RuntimeError> + 'a;
 
-/// An outline limit and the room it leaves for a later pass's growth.
+/// An outline limit, and what instrumentation adds at each body's entry.
 #[derive(Clone, Copy)]
 struct Budget {
     limit: usize,
-    room: Room,
+    entry: usize,
 }
 
 impl Budget {
-    /// The largest body that meets the limit once grown.
-    fn whole(&self) -> usize {
-        self.room.fit(self.limit, 0)
+    /// The limit on what a body holds besides its entry.
+    fn past_entry(&self) -> usize {
+        self.limit.saturating_sub(self.entry)
     }
 }
 
@@ -991,20 +1002,20 @@ fn prologue(
     outlined: &mut Vec<Outlined>,
 ) -> Result<Prologue, RuntimeError> {
     let none = Outline::default();
-    let plain = emit(Body::Prologue, &none, &[], false)?.body;
-    let over = plain.body.byte_len() > budget.whole();
+    let plain = Prologue(emit(Body::Prologue, &none, &[], false)?.body);
+    let over = plain.sized() > budget.limit;
     let chunks = if over {
         restore::chunks(
             &plan.groups,
             plan.group_of.len(),
             values.len(),
-            budget.whole(),
+            budget.past_entry(),
         )
     } else {
         Vec::new()
     };
     if chunks.is_empty() {
-        return Ok(Prologue(plain));
+        return Ok(plain);
     }
     let base = outlined.len() as u32;
     let mut prologue = emit(Body::Prologue, &none, &chunks, false)?.body;
@@ -1039,26 +1050,26 @@ fn outline_body(
 ) -> Result<Patched, RuntimeError> {
     let none = Outline::default();
     let first = emit(plain, &none, &[], true)?;
-    let mut best = (first.body.body.byte_len(), first.body, Vec::new());
-    let Some(measure) = first.measure.filter(|_| best.0 > budget.whole()) else {
+    let mut best = (first.body.sized(), first.body, Vec::new());
+    let Some(measure) = first.measure.filter(|_| best.0 > budget.limit) else {
         return Ok(best.1);
     };
     debug_assert!(
         measure.nests(ir, best.0),
         "the measured arms don't nest in the emitted body"
     );
-    let mut target = budget.limit;
+    let mut target = budget.past_entry();
     for _ in 0..OUTLINE_ATTEMPTS {
-        let outline = outline::select(ir, frame, &measure, target, budget.room);
+        let outline = outline::select(ir, frame, &measure, target);
         if outline.regions.is_empty() {
             break;
         }
         let body = emit(plain, &outline, &[], false)?.body;
-        let mut largest = body.body.byte_len();
+        let mut largest = body.sized();
         let mut regions = Vec::new();
         for (index, region) in outline.regions.iter().enumerate() {
             let region_body = emit(plain.region(index as u32), &outline, &[], false)?.body;
-            largest = largest.max(region_body.body.byte_len());
+            largest = largest.max(region_body.sized());
             regions.push(Outlined {
                 params: Vec::from(values),
                 results: region.results(values, &ir.results),
@@ -1069,7 +1080,7 @@ fn outline_body(
             best = (largest, body, regions);
         }
         let smaller = target * 3 / 4;
-        if best.0 <= budget.whole() || smaller == target {
+        if best.0 <= budget.limit || smaller == target {
             break;
         }
         target = smaller;
@@ -1090,7 +1101,20 @@ fn types_of(saved: &[(u32, ValType)]) -> Vec<ValType> {
 
 impl Emitter<'_, '_> {
     fn ins(&mut self, instruction: Instruction<'_>) {
-        self.out.instruction(&instruction);
+        self.put(&instruction);
+    }
+
+    /// Writes `instruction` and counts what instrumentation adds to it.
+    fn put(&mut self, instruction: &Instruction<'_>) {
+        self.grown += self.growth.instruction(instruction);
+        if matches!(
+            instruction,
+            Instruction::MemoryAtomicWait32(_) | Instruction::MemoryAtomicWait64(_)
+        ) && self.growth.waits
+        {
+            self.widest += 1;
+        }
+        self.out.instruction(instruction);
     }
 
     /// `global.get $mode; if`, hinted not taken.
@@ -1619,7 +1643,7 @@ impl Emitter<'_, '_> {
                 .instruction(other.clone())
                 .map_err(|_| RuntimeError::UnencodableOperator(op))?,
         };
-        self.out.instruction(&instruction);
+        self.put(&instruction);
         Ok(())
     }
 
@@ -1860,7 +1884,7 @@ impl Emitter<'_, '_> {
             }
             _ => Instruction::Block(ty),
         };
-        self.out.instruction(&instruction);
+        self.put(&instruction);
         self.labels.push(Label::Node);
         self.node_label[node as usize] = self.labels.len() as u32 - 1;
         Ok(())
@@ -1892,28 +1916,7 @@ impl Emitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Room, compact_wins};
-
-    /// Only the part of a body that grows is scaled and capped: overhead that holds no loop
-    /// keeps its bytes.
-    #[test]
-    fn room_scales_only_what_grows() {
-        let spread = Room {
-            input: 100,
-            spread: 100,
-            cap: None,
-        };
-        assert_eq!(spread.fit(1_000, 0), 500);
-        assert_eq!(spread.fit(1_000, 400), 400 + 300);
-        assert_eq!(spread.fit(1_000, 1_200), 1_200);
-        let capped = Room {
-            cap: Some(200),
-            ..spread
-        };
-        assert_eq!(capped.fit(1_000, 0), 200);
-        assert_eq!(capped.fit(1_000, 400), 400 + 200);
-        assert_eq!(Room::default().fit(1_000, 0), 1_000);
-    }
+    use super::compact_wins;
 
     /// The compact form must fit the limit, which it may reach, and be strictly smaller: a tie
     /// keeps the per-site form, whose captures need no branch.

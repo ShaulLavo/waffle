@@ -11,7 +11,6 @@ use wafflify::{
     INLINING_MAX_BODY_BYTES, ProcessOptions, TransformOptions, Transformed, fork_transform,
     process, transform,
 };
-use wasmparser::{Parser, Payload};
 
 /// `_start` is defined function 6 in [`program`]'s input (after four imports, `$fork` and
 /// `$fork_small`) and 5 in the output, which drops the suspend import.
@@ -212,45 +211,17 @@ fn process_counts_what_instrumentation_adds() {
     assert_eq!(processed(size + growth), 1);
 }
 
-/// Every body `process` sized meets its limit in the processed module, unless the transform
-/// could not fit it before instrumentation. Returns how many transform passes sizing took.
+/// Every body `process` sized comes to the size the transform gave it and meets its limit
+/// ([`oracle::check_targets`]). Returns how many landed exactly on their limits.
 fn limits_met(input: &[u8]) -> u32 {
     let options = ProcessOptions::default();
     let processed = process(input, &options).expect("process");
     let transformed = fork_transform(input, &options).expect("transform");
-    let before = defined_body_sizes(&transformed.bytes);
-    let after = defined_body_sizes(&processed.bytes);
-    for target in &transformed.targets {
-        let (body, limit) = (target.body as usize, target.bytes as usize);
-        assert!(
-            after[body] <= limit || before[body] > limit,
-            "body {body} is {} bytes after instrumentation, over its {limit}",
-            after[body]
-        );
-    }
+    let targets = oracle::check_targets(&transformed, &processed.bytes)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(targets.over.is_empty(), "{targets:?}");
     assert_eq!(processed.functions_over_target, 0);
-    // One pass to measure what the estimate missed, one to fit it; a third would transform the
-    // module the same way again.
-    assert!(
-        processed.sizing_passes <= 2,
-        "{} passes",
-        processed.sizing_passes
-    );
-    processed.sizing_passes
-}
-
-/// Each defined function's encoded body size, in code section order.
-fn defined_body_sizes(wasm: &[u8]) -> Vec<usize> {
-    Parser::new(0)
-        .parse_all(wasm)
-        .filter_map(|payload| match payload {
-            Ok(Payload::CodeSectionEntry(body)) => {
-                let range = body.range();
-                Some((range.end - range.start) as usize)
-            }
-            _ => None,
-        })
-        .collect()
+    targets.on_limit
 }
 
 /// `_start` with a loop, two forks and `pad` `nop`s, in a module with `globals` mutable globals
@@ -277,24 +248,24 @@ fn with_globals(globals: u32, pad: usize) -> Vec<u8> {
 
 /// The transform's own globals move instrumentation's countdown global from a one-byte index to
 /// a two-byte one when the input has 121 to 127 globals, so each checkpoint in the output is
-/// wider than in the instrumented input. Bodies near the compact limit still meet it: `process`
-/// checks the instrumented output and gives a function that misses more room. Every pad is tried,
-/// so some body lands exactly on the limit, which meets it.
+/// wider than in the instrumented input. The transform sizes the output's checkpoints. Every pad
+/// is tried, so some compact body lands exactly on the limit, which meets it, and a byte missed
+/// anywhere would take it over.
 #[test]
 fn compact_bodies_meet_the_limit_when_the_countdown_index_widens() {
-    let mut corrected = 0;
+    let mut on_limit = 0;
     for globals in 121..=127 {
         for pad in 380..=410 {
-            corrected += u32::from(limits_met(&with_globals(globals, pad)) > 1);
+            on_limit += limits_met(&with_globals(globals, pad));
         }
     }
-    assert!(corrected > 0, "no fixture sat at the limit's edge");
+    assert!(on_limit > 0, "no fixture sat at the limit's edge");
 }
 
 /// `_start` calls `$target` `calls` times after a fork site and `pad` `nop`s. `$target` is
 /// function 128 in the input and 127 once the suspend import is gone, a one-byte index; the
-/// interrupt pass's import makes it 128 again, two bytes, so every call is a byte wider in the
-/// output than the estimate from the instrumented input says.
+/// interrupt pass's import makes it 128 again, two bytes, so instrumentation widens every call
+/// by a byte.
 fn crossing_call(calls: usize, pad: usize) -> Vec<u8> {
     // Two imports, `$fork`, `_start` and 124 fillers put `$target` at index 128.
     let fillers = "(func)\n".repeat(124);
@@ -318,9 +289,9 @@ fn crossing_call(calls: usize, pad: usize) -> Vec<u8> {
 
 #[test]
 fn compact_bodies_meet_the_limit_when_a_call_index_widens() {
-    let mut corrected = 0;
+    let mut on_limit = 0;
     for pad in 300..=460 {
-        corrected += u32::from(limits_met(&crossing_call(24, pad)) > 1);
+        on_limit += limits_met(&crossing_call(24, pad));
     }
-    assert!(corrected > 0, "no fixture sat at the limit's edge");
+    assert!(on_limit > 0, "no fixture sat at the limit's edge");
 }

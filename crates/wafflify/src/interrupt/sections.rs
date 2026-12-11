@@ -728,7 +728,6 @@ pub(super) fn rewrite(
             options.interval,
         ),
     };
-    stats.checkpoint_bytes = context.checkpoint.len() as u32;
     let globals = global_section(&input, &context, options.interval, &mut stats)?;
     output.set(id::GLOBAL, globals);
     if let Some(exports) = export_section(&input, &context)? {

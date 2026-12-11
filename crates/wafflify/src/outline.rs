@@ -19,7 +19,6 @@
 //! greedily into regions. A shrunk construct may itself sit in a region, so regions nest, and
 //! the number of regions grows with the body's size, not its depth.
 
-use crate::emit::Room;
 use crate::ir::{Cut, FunctionIr, Item, Kind};
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -107,7 +106,8 @@ impl Outline {
 }
 
 /// Byte offsets the plain normal or resume body recorded: each item's start, and each arm's start
-/// and end.
+/// and end. They are offsets in the body once instrumented, so an item's size includes what
+/// instrumentation adds to it.
 pub struct Measure {
     pub items: Vec<Vec<Vec<u32>>>,
     pub arms: Vec<Vec<(u32, u32)>>,
@@ -200,15 +200,9 @@ fn positions(ir: &FunctionIr<'_>) -> Vec<u32> {
     position
 }
 
-/// Chooses regions so the resume body and every region function come to at most `limit` bytes
-/// by the measured sizes once a later pass grows them by what `room` leaves for.
-pub fn select(
-    ir: &FunctionIr<'_>,
-    frame: &Frame<'_>,
-    measure: &Measure,
-    limit: usize,
-    room: Room,
-) -> Outline {
+/// Chooses regions so the resume body and every region function come to at most `budget`
+/// bytes besides their entries by the measured sizes.
+pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget: usize) -> Outline {
     let position = positions(ir);
     // A region inside a `try_table` body can't be cut out: an exception it throws would unwind
     // into the handler without handing back the locals it wrote.
@@ -228,9 +222,9 @@ pub fn select(
         region_items: 0,
         outline: Outline::default(),
     };
-    selector.region_items = selector.region_budget(limit, room);
+    selector.region_items = selector.region_budget(budget);
     if frame.values <= MAX_FUNCTION_VALUES {
-        selector.fit_arm(0, 0, room.fit(limit, 0), 0);
+        selector.fit_arm(0, 0, budget, 0);
     }
     selector.outline
 }
@@ -249,13 +243,11 @@ struct Selector<'s, 'a> {
 }
 
 impl Selector<'_, '_> {
-    /// The most bytes of items a region function may hold under `limit` once grown. Its
-    /// overhead, the loads and stores of the frame's values on each path, holds no loop, so only
-    /// the items leave room for growth.
-    fn region_budget(&self, limit: usize, room: Room) -> usize {
+    /// The most bytes of items a region function may hold under `budget`.
+    fn region_budget(&self, budget: usize) -> usize {
         let paths = BUDGETED_EXITS + 1;
         let overhead = REGION_BYTES + paths * self.frame.values * BYTES_PER_VALUE;
-        (room.fit(limit, overhead) - overhead).max(1)
+        budget.saturating_sub(overhead).max(1)
     }
 
     /// The bytes a region's call and exit dispatch take in its caller.

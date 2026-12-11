@@ -335,7 +335,6 @@ fn process(args: &ProcessArgs) -> Result<Value, String> {
         "outputBytes": processed.bytes.len(),
         "largestBodyBytes": processed.largest_body_bytes,
         "cutoffBreaches": processed.cutoff_breaches,
-        "sizingPasses": processed.sizing_passes,
         "functionsOverTarget": processed.functions_over_target,
         "fork": processed.fork.as_ref().map(|stats| stats_json(stats, &module.options)),
         "interrupt": interrupt_json(&processed.interrupt, &args.interrupt),

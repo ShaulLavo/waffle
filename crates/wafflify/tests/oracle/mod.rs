@@ -1324,7 +1324,7 @@ pub fn all_options() -> [wafflify::TransformOptions; 24] {
 }
 
 /// A split and outline limit that generated bodies reach, so `process` sizes some of their pieces
-/// by their share of the checkpoints.
+/// with the checkpoints they hold.
 pub const MID_LIMIT: u32 = 1_500;
 
 /// The most times a faithful run under `options` may run again with more fuel. Outlining every
@@ -1389,6 +1389,62 @@ pub fn body_sizes(wasm: &[u8]) -> Vec<(u32, usize)> {
         }
     }
     sizes
+}
+
+/// What the bodies a transform sized came to once processed.
+#[derive(Debug, Default)]
+pub struct Targets {
+    /// Input functions, by position, with a body over its limit.
+    pub over: std::collections::BTreeSet<u32>,
+    /// Those with a body over a limit other than zero: a zero limit asks for every cut there is,
+    /// and no body meets it.
+    pub missed: std::collections::BTreeSet<u32>,
+    /// Bodies that landed exactly on their limits.
+    pub on_limit: u32,
+    /// Bodies with an index operand sized at its widest.
+    pub widest: u32,
+    /// Bodies instrumentation made smaller than they were sized.
+    pub over_counted: u32,
+}
+
+/// Checks every body `transformed` sized against `processed`, the module instrumentation made
+/// of it. A body comes to exactly the size the transform gave it, except that each index operand
+/// the transform sized at its widest takes 1 to 5 bytes, so the body may come to up to 4 bytes
+/// less for each; a growth model that misses anything instrumentation adds fails here. A body
+/// over its limit was sized over it: the transform could not cut it under.
+pub fn check_targets(
+    transformed: &wafflify::Transformed,
+    processed: &[u8],
+) -> Result<Targets, String> {
+    let after = body_sizes(processed);
+    let mut targets = Targets::default();
+    for target in &transformed.targets {
+        let (body, limit) = (target.body as usize, target.bytes as usize);
+        let (size, sized) = (after[body].1, target.sized as usize);
+        let fewest = sized.saturating_sub(4 * target.widest as usize);
+        if !(fewest..=sized).contains(&size) {
+            return Err(format!(
+                "body {body} is {size} bytes once instrumented, sized at {sized} with {} \
+                 operands at their widest",
+                target.widest
+            ));
+        }
+        if size > limit {
+            if sized <= limit {
+                return Err(format!(
+                    "body {body} sized within its {limit} came to {size}"
+                ));
+            }
+            targets.over.insert(target.position);
+            if limit > 0 {
+                targets.missed.insert(target.position);
+            }
+        }
+        targets.on_limit += u32::from(size == limit);
+        targets.widest += u32::from(target.widest > 0);
+        targets.over_counted += u32::from(size < sized);
+    }
+    Ok(targets)
 }
 
 /// The output's function ranges: rewind copies, resume bodies with the functions outlined from

@@ -17,9 +17,10 @@ pub(super) enum Target {
 }
 
 impl Emitter<'_, '_> {
-    /// Records an offset when this body measures itself for outlining.
+    /// Records an offset when this body measures itself for outlining: the offset once
+    /// instrumented, so the measured sizes include what instrumentation adds.
     pub(super) fn mark(&mut self, record: impl FnOnce(&mut Measure, u32)) {
-        let at = self.out.byte_len() as u32;
+        let at = (self.out.byte_len() + self.grown) as u32;
         if let Some(measure) = self.measure.as_mut() {
             record(measure, at);
         }
@@ -71,11 +72,12 @@ impl Emitter<'_, '_> {
     }
 
     /// Calls this function's outlined function `number`, whose index is written once it is
-    /// placed.
+    /// placed, as five bytes: sized at its widest.
     pub(super) fn call_outlined(&mut self, number: u32) {
         self.out.raw([CALL]);
         self.calls.push((self.out.byte_len(), number));
         self.out.raw([0; CALL_INDEX_BYTES]);
+        self.widest += 1;
     }
 
     /// Branches on a region's exit code: 0 falls through, `k + 1` goes to exit `k`, a return
