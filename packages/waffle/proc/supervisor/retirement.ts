@@ -565,10 +565,13 @@ export class ProcessRetirement {
         this.failRetirementFence(record, error)
       }
     }
-    if (!fenceFailed) {
-      if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
-      else safe()
+    if (fenceFailed) {
+      // The retirement already failed closed; a later rejection of its fence adds nothing to report.
+      if (quiescence) void quiescence.catch(() => {})
+      return
     }
+    if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
+    else safe()
   }
   private finalizePublishedRecord(
     record: ProcessRecord,
