@@ -8,6 +8,7 @@ import {
 } from "../core/rights.js"
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import {
+  RelayControl,
   RelayLaneOp,
   openLane,
   type OpenResult,
@@ -175,14 +176,26 @@ test(
 // open must wait for the newer writer's bytes, never read end of file. A reader opened again while
 // a writer holds the pipe puts it in relay mode. Lane B reads through the kernel, so the kernel
 // decides between waiting and end of file; lane A's calls block the page's thread, so no pump runs
-// while lane A opens the newer writer.
+// while lane A opens the newer writer, and the test holds that thread until the kernel served the
+// read.
 
-/** How long the page's thread stays blocked while lane B's read is served, so no pump runs. */
-const PUMPLESS_WINDOW_MS = 300
+/** How long the page's thread waits for lane B's read to be served before the test fails. */
+const SERVE_CAP_MS = 10_000
 
-/** The page's thread blocked, as if lane A were in a long call. */
-function holdPageThread(): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, PUMPLESS_WINDOW_MS)
+/**
+ * Post a read of `fd` on lane B and block the page's thread, as if lane A were in a long call, so
+ * no pump runs until the kernel served the read: B was answered, or B's transfer found nothing to
+ * move and waits. The read's reply, still to settle.
+ */
+async function readWithoutPump(
+  b: RemoteLane,
+  control: Int32Array,
+  fd: number,
+): Promise<{ readonly reply: Promise<ReadResult> }> {
+  const served = Atomics.load(control, RelayControl.SERVED)
+  const { reply } = await b.post<ReadResult>(RelayLaneOp.READ, fd, { count: 16 })
+  expect(Atomics.wait(control, RelayControl.SERVED, served, SERVE_CAP_MS)).not.toBe("timed-out")
+  return { reply }
 }
 
 /**
@@ -220,13 +233,12 @@ test(
   "a nonblocking held reader sees no end of file while a second writer is open, and one after it closes",
   async () => {
     await withRelayLanes(
-      async ({ a, b, mkfifo }) => {
+      async ({ a, b, control, mkfifo }) => {
         expect(mkfifo("p")).toBe(SUCCESS)
         const reader = await readerPastFirstWriter(a, b, NONBLOCK)
         const second = openLane(a, "p", { rights: WRITE, ...NONBLOCK })
         expect(second.errno).toBe(SUCCESS)
-        const { reply } = await b.post<ReadResult>(RelayLaneOp.READ, reader, { count: 16 })
-        holdPageThread()
+        const { reply } = await readWithoutPump(b, control, reader)
         expect(await reply).toEqual({ errno: EAGAIN, text: "" })
         expect(writeText(a, second.fd, "b")).toBe(SUCCESS)
         expect(await readRemoteEventually(b, reader)).toEqual({ errno: SUCCESS, text: "b" })
@@ -244,15 +256,14 @@ test(
   "a blocking held reader waits through a writer's close for the next writer's bytes",
   async () => {
     await withRelayLanes(
-      async ({ a, b, mkfifo }) => {
+      async ({ a, b, control, mkfifo }) => {
         expect(mkfifo("p")).toBe(SUCCESS)
         const reader = await readerPastFirstWriter(a, b, {})
         const second = openLane(a, "p", { rights: WRITE, ...NONBLOCK })
         expect(second.errno).toBe(SUCCESS)
         let settled: ReadResult | undefined
-        const { reply } = await b.post<ReadResult>(RelayLaneOp.READ, reader, { count: 16 })
+        const { reply } = await readWithoutPump(b, control, reader)
         void reply.then((result) => (settled = result))
-        holdPageThread()
         await blockedWindow()
         expect(settled).toBeUndefined()
         expect(writeText(a, second.fd, "b")).toBe(SUCCESS)

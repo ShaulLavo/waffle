@@ -65,8 +65,13 @@ export const RelayControl = {
   INTERRUPT: 0,
   /** Non-zero: the job is stopped, so a transfer parks until it clears. */
   STOP: 1,
+  /**
+   * Counts each time the lane's current operation was served: answered, or a relayed transfer it
+   * makes found nothing to move and is about to wait. A test whose thread is blocked waits on it.
+   */
+  SERVED: 2,
 } as const
-export const RELAY_CONTROL_BYTES = 8
+export const RELAY_CONTROL_BYTES = 12
 
 /** The base rights of a relay test pipe's read and write ends. */
 export const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE

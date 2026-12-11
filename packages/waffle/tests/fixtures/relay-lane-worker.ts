@@ -100,6 +100,15 @@ const text = new TextDecoder()
 
 let lane: KernelLane | undefined
 let relay: EndpointRelay | undefined
+/** The control cells whose `SERVED` count this lane bumps. */
+let served: Int32Array | undefined
+
+/** The lane's current operation was answered, or found nothing to move and waits. */
+function bumpServed(): void {
+  if (!served) return
+  Atomics.add(served, RelayControl.SERVED, 1)
+  Atomics.notify(served, RelayControl.SERVED)
+}
 /** Lane B's owner terminal transport, when the process holds terminals. */
 let tty: OwnerTtyTransport | undefined
 
@@ -324,8 +333,13 @@ async function start(data: Start): Promise<void> {
         Atomics.wait(control, RelayControl.STOP, 1)
       }
     },
-    interrupted,
+    // Asked only after a transfer found nothing to move, just before the lane waits.
+    interrupted: () => {
+      bumpServed()
+      return interrupted()
+    },
   })
+  served = control
 }
 
 function startOpener(data: StartOpener): void {
@@ -360,4 +374,5 @@ self.onmessage = async ({ data }: MessageEvent<Start | StartOpener | RelayLaneRe
   } catch (error) {
     postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) })
   }
+  if (data.type === "op") bumpServed()
 }
