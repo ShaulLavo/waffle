@@ -1,11 +1,6 @@
-import { expect, test } from "bun:test"
-import {
-  ExecutableRegistry,
-  ProcessSupervisor,
-  claimOutcome,
-  readOutcome,
-  type SpawnRequest,
-} from "../proc"
+import { afterEach, expect, test } from "bun:test"
+import { ExecutableRegistry, claimOutcome, readOutcome, type SpawnRequest } from "../proc"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.js"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request: SpawnRequest = {
@@ -16,10 +11,33 @@ const request: SpawnRequest = {
   job: 0,
   fds: [],
 }
+const owners: OwnedSupervisor[] = []
+afterEach(() => {
+  for (const owned of owners.splice(0)) owned.dispose()
+})
+function owned(options: Parameters<typeof ownedSupervisor>[0]) {
+  const created = ownedSupervisor(options)
+  owners.push(created)
+  return created
+}
+/** Admission starts every child, so resolution waits here until the test prepared its image. */
+class GatedRegistry extends ExecutableRegistry {
+  readonly gate = Promise.withResolvers<void>()
+  override async resolve(...args: Parameters<ExecutableRegistry["resolve"]>) {
+    await this.gate.promise
+    return super.resolve(...args)
+  }
+}
+/** A registry whose "custom" program runs, for children that must not fail on their own. */
+function customRegistry() {
+  const registry = new ExecutableRegistry()
+  registry.register("custom", { module, adapter: "custom" })
+  return registry
+}
 
 for (const failure of ["missing", "compile", "launch"] as const)
   test(`${failure} startup failure reports once before inherited stderr is released`, async () => {
-    const registry = new ExecutableRegistry()
+    const registry = new GatedRegistry()
     const error = new Error(`${failure} failed`)
     const events: string[] = []
     let reported: unknown
@@ -33,7 +51,7 @@ for (const failure of ["missing", "compile", "launch"] as const)
             : module,
         adapter: "custom",
       })
-    const supervisor = new ProcessSupervisor({
+    const { supervisor, root, spawn } = owned({
       registry,
       launch: () => {
         throw error
@@ -49,7 +67,6 @@ for (const failure of ["missing", "compile", "launch"] as const)
         events.push("diagnostic")
       },
     })
-    const root = supervisor.createRoot()
     const descriptors = supervisor.get(root)!.image.descriptors
     const fd = descriptors.open(
       {
@@ -65,10 +82,14 @@ for (const failure of ["missing", "compile", "launch"] as const)
       7n,
       3n,
     )
-    const child = supervisor.reserveSpawn(root, { ...request, fds: [{ child: 2, parent: fd }] })
+    // The child inherits the terminal as its stderr while its executable is still resolving.
+    const child = await spawn(request)
+    supervisor.get(child)!.image.descriptors.inherit(2, descriptors.get(fd)!)
     descriptors.close(fd)
+    registry.gate.resolve()
     try {
       await supervisor.start(child)
+      await supervisor.waitForExit(root, child)
       expect(events).toEqual(["stderr", "diagnostic", "closed"])
       expect(failure === "missing" ? (reported as Error).name : reported).toBe(
         failure === "missing" ? "ExecutableNotFound" : error,
@@ -81,7 +102,7 @@ for (const failure of ["missing", "compile", "launch"] as const)
       supervisor.failStart(child, new Error("duplicate startup failure"))
       expect(events).toEqual(["stderr", "diagnostic", "closed"])
     } finally {
-      supervisor.dispose()
+      registry.gate.resolve()
     }
   })
 
@@ -92,7 +113,7 @@ test("a throwing startup diagnostic reports its error without replacing typed EI
     diagnosticError = new Error("diagnostic sink failed")
   const errors: unknown[] = []
   let reports = 0
-  const supervisor = new ProcessSupervisor({
+  const { supervisor, root, spawn } = owned({
     registry,
     launch: () => {
       throw startupError
@@ -103,72 +124,62 @@ test("a throwing startup diagnostic reports its error without replacing typed EI
     },
     onError: (error) => errors.push(error),
   })
-  const root = supervisor.createRoot()
-  const child = supervisor.reserveSpawn(root, request)
-  try {
-    await supervisor.start(child)
-    expect(reports).toBe(1)
-    expect(errors).toEqual([diagnosticError, startupError])
-    expect(supervisor.wait(root, child)).toEqual({
-      kind: "start-failed",
-      code: 5,
-      error: "EIO",
-      status: null,
-    })
-  } finally {
-    supervisor.dispose()
-  }
+  const child = await spawn(request)
+  await supervisor.start(child)
+  expect(await supervisor.waitForExit(root, child)).toEqual({
+    kind: "start-failed",
+    code: 5,
+    error: "EIO",
+    status: null,
+  })
+  expect(reports).toBe(1)
+  expect(errors).toEqual([diagnosticError, startupError])
 })
 
-test("a reentrant startup diagnostic cannot report the same process twice", () => {
+test("a reentrant startup diagnostic cannot report the same process twice", async () => {
   let reports = 0
   const error = new Error("startup failed")
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
+  const { supervisor, root, spawn } = owned({
+    registry: customRegistry(),
     launch: () => ({ terminate() {} }),
     startFailed(pid) {
       reports++
       if (reports === 1) supervisor.failStart(pid, error)
     },
   })
-  const root = supervisor.createRoot()
-  const child = supervisor.reserveSpawn(root, request)
-  try {
-    supervisor.failStart(child, error)
-    expect(reports).toBe(1)
-    expect(supervisor.wait(root, child)).toMatchObject({
-      kind: "start-failed",
-      error: "EIO",
-      status: null,
-    })
-  } finally {
-    supervisor.dispose()
-  }
+  // Launched but never entered: a host failure is still a startup failure.
+  const child = await spawn(request)
+  await supervisor.start(child)
+  supervisor.failStart(child, error)
+  expect(reports).toBe(1)
+  expect(await supervisor.waitForExit(root, child)).toMatchObject({
+    kind: "start-failed",
+    error: "EIO",
+    status: null,
+  })
 })
 
 for (const settled of ["exited", "signaled", "unconfirmed"] as const)
-  test(`startup failure stays silent after an ${settled} outcome wins`, () => {
+  test(`startup failure stays silent after an ${settled} outcome wins`, async () => {
     let reports = 0
-    const supervisor = new ProcessSupervisor({
-      registry: new ExecutableRegistry(),
+    const { supervisor, root, spawn } = owned({
+      registry: customRegistry(),
       launch: () => ({ terminate() {} }),
       startFailed: () => {
         reports++
       },
     })
-    const root = supervisor.createRoot()
-    const child = supervisor.reserveSpawn(root, request)
-    try {
-      if (settled === "exited") supervisor.exit(child, 23)
-      else if (settled === "signaled") supervisor.kill(child, 9)
-      else claimOutcome(supervisor.get(child)!.outcome, { kind: "exited", code: 23 })
-      supervisor.failStart(child, new Error("late loader rejection"))
-      supervisor.failStart(0x7fffffff, new Error("unknown process"))
-      expect(reports).toBe(0)
-      expect(supervisor.wait(root, child)?.status).toBe(settled === "signaled" ? 137 : 23)
-    } finally {
-      supervisor.dispose()
-    }
+    const child = await spawn(request)
+    await supervisor.start(child)
+    if (settled === "exited") supervisor.exit(child, 23)
+    else if (settled === "signaled") supervisor.kill(child, 9)
+    else claimOutcome(supervisor.get(child)!.outcome, { kind: "exited", code: 23 })
+    supervisor.failStart(child, new Error("late loader rejection"))
+    supervisor.failStart(0x7fffffff, new Error("unknown process"))
+    expect(reports).toBe(0)
+    expect((await supervisor.waitForExit(root, child)).status).toBe(
+      settled === "signaled" ? 137 : 23,
+    )
   })
 
 test("a worker-selected startup error waits for acknowledgement and an asynchronous diagnostic", async () => {
@@ -180,8 +191,8 @@ test("a worker-selected startup error waits for acknowledgement and an asynchron
     resolve = done
   })
   const error = new Error("worker setup failed")
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
+  const { supervisor, root, spawn } = owned({
+    registry: customRegistry(),
     launch: () => ({ terminate() {} }),
     canConfirmExit: () => acknowledged,
     startFailed(_pid, actual) {
@@ -190,8 +201,8 @@ test("a worker-selected startup error waits for acknowledgement and an asynchron
       return pending
     },
   })
-  const root = supervisor.createRoot(),
-    child = supervisor.reserveSpawn(root, request)
+  const child = await spawn(request)
+  await supervisor.start(child)
   supervisor.get(child)!.image.descriptors.open(
     {
       kind: "terminal",
@@ -224,7 +235,6 @@ test("a worker-selected startup error waits for acknowledgement and an asynchron
     expect(closed).toBe(1)
   } finally {
     resolve()
-    supervisor.dispose()
   }
 })
 
@@ -242,7 +252,7 @@ for (const settlement of ["never", "resolve", "reject"] as const)
       reject = fail
     })
     const errors: unknown[] = []
-    const supervisor = new ProcessSupervisor({
+    const { supervisor, root, spawn } = owned({
       registry,
       launch: () => ({
         terminate() {
@@ -255,8 +265,7 @@ for (const settlement of ["never", "resolve", "reject"] as const)
       },
       onError: (error) => errors.push(error),
     })
-    const root = supervisor.createRoot(),
-      child = supervisor.reserveSpawn(root, request)
+    const child = await spawn(request)
     const record = supervisor.get(child)!
     record.image.descriptors.open(
       {

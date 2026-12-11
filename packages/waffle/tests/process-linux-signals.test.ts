@@ -1,5 +1,3 @@
-import { controlStore, controlLoad } from "../proc/control.js"
-
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors"
 import { TestVfs } from "./vfs-test-fs.js"
@@ -8,8 +6,13 @@ type ProcessSignalExit = import("../proc/abi").ProcessSignalExit
 type ProcessError = import("../proc/types").ProcessError
 
 import { isolatedProcess } from "./fixtures/isolated-process.js"
+import { ownedSupervisor, type ProcessRealm } from "./support/owned-supervisor.js"
 
 const isolated = await isolatedProcess()
+// Directory signal cells belong to the isolated graph, so its control module reads them.
+const { controlLoad, controlStore } = isolated.load<typeof import("../proc/control")>("control")
+const { TaggedCells } =
+  isolated.load<typeof import("../core/control/cells")>("../core/control/cells")
 const Atomics = isolated.atomics
 const { ProcessABI, ProcessSignalExit } = isolated.load<typeof import("../proc/abi")>("abi")
 const { ExecutableRegistry } = isolated.load<typeof import("../proc/registry")>("registry")
@@ -18,24 +21,55 @@ const { claimOutcome, readOutcome } = isolated.load<typeof import("../proc/outco
 const { createSignalState, requestSignal, setSignalDisposition, SIGNAL_PENDING, takeSignal } =
   isolated.load<typeof import("../proc/signals")>("signals")
 const { checkedSignal, ProcessError } = isolated.load<typeof import("../proc/types")>("types")
-const { createWorkerProcessTransport, WorkerProcessClient } =
+const { createWorkerProcessTransport, WorkerProcessClient, workerProcessState } =
   isolated.load<typeof import("../proc/worker-client")>("worker-client")
+const { ProcessTable } = isolated.load<typeof import("../proc/table")>("table")
+const { ProcessIdentityAllocator } = isolated.load<typeof import("../proc/identity")>("identity")
+const { WorkerProcessBroker } =
+  isolated.load<typeof import("../proc/worker-broker")>("worker-broker")
+const { publishHostSpawn } =
+  isolated.load<typeof import("../proc/owner/host-spawn")>("owner/host-spawn")
+const realm: ProcessRealm = {
+  ProcessSupervisor,
+  ProcessTable,
+  ProcessIdentityAllocator,
+  WorkerProcessBroker,
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  workerProcessState,
+  publishHostSpawn,
+}
+const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
+const childRequest = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] }
 
+/**
+ * A root and its ABI. With `children`, the root is a directory root whose children spawn through
+ * the process owner; its signal cells are then tagged directory cells.
+ */
 function fixture(
   wait?: (
     milliseconds: number,
     word: import("../proc/control.js").ControlCells,
     expected: number,
   ) => void,
+  options: { readonly children?: true } = {},
 ) {
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched")
-    },
-  })
-  const pid = supervisor.createRoot(),
+  const owned = options.children ? ownerRoot() : undefined
+  const supervisor =
+    owned?.supervisor ??
+    new ProcessSupervisor({
+      registry: new ExecutableRegistry(),
+      launch() {
+        throw new Error("not launched")
+      },
+    })
+  const pid = owned?.root ?? supervisor.createRoot(),
     record = supervisor.get(pid)!
+  /** A child in the root's job, spawned through the owner and admitted by the page. */
+  const spawn = () => {
+    if (!owned) throw new Error("fixture has no process owner")
+    return owned.spawn(childRequest)
+  }
   const memory = new WebAssembly.Memory({ initial: 1 })
   const abi = new ProcessABI({
     processIdentity: record.processIdentity,
@@ -47,7 +81,18 @@ function fixture(
     signals: record,
     wait,
   })
-  return { supervisor, pid, record, abi, memory }
+  const dispose = () => (owned ? owned.dispose() : supervisor.dispose())
+  return { supervisor, pid, record, abi, memory, spawn, dispose }
+}
+function taggedCells(cells: import("../proc/control.js").ControlCells): BigInt64Array {
+  if (!(cells instanceof TaggedCells)) throw new Error("expected a directory root's tagged cells")
+  return cells.cells
+}
+function ownerRoot() {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module: emptyModule, adapter: "fixture" })
+  // Children stay running until a test exits them.
+  return ownedSupervisor({ registry, launch: () => ({ terminate() {} }) }, 64, realm)
 }
 const ignored = [17, 18, 23, 28]
 const fatal = Array.from({ length: 64 }, (_, index) => index + 1).filter(
@@ -74,7 +119,7 @@ for (const signal of ignored)
       f.supervisor.defaultSignal(f.pid, signal)
       expect(f.record.result).toBeNull()
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -89,7 +134,7 @@ for (const signal of fatal)
         status: 128 + signal,
       })
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -107,7 +152,7 @@ for (const signal of [1, 10, 12, 34, 64])
       expect(() => f.abi.imports.signal!(signal, 0)).toThrow(ProcessSignalExit)
       expect(f.record.result).toMatchObject({ kind: "signaled", code: signal })
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -164,7 +209,7 @@ for (const [signal, errno] of [
       expect(readOutcome(f.record.outcome)).toBeNull()
     } finally {
       descriptors.dispose()
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 }
@@ -220,7 +265,7 @@ test("stop signals 19..22 validate as Linux signals, SIGSTOP rejects disposition
     expect(readOutcome(f.record.outcome)).toBeNull()
   } finally {
     descriptors.dispose()
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -284,7 +329,7 @@ test("ABI default-ignore action cannot discard an already selected KILL", () => 
     expect((thrown as ProcessSignalExit).signal).toBe(9)
     expect(f.record.result).toMatchObject({ kind: "signaled", code: 9 })
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -306,27 +351,23 @@ test("ABI default action reports a KILL selected during service confirmation", (
     expect((thrown as ProcessSignalExit).signal).toBe(9)
     expect(f.record.result).toMatchObject({ kind: "signaled", code: 9 })
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
 for (const signal of [17, 18, 23, 28])
-  test(`resetting pending default-ignore signal ${signal} removes stale poll/job-wait hints`, () => {
+  test(`resetting pending default-ignore signal ${signal} removes stale poll/job-wait hints`, async () => {
     let child = 0,
       waits = 0
-    const f = fixture(() => {
-      waits++
-      f.supervisor.exit(child, 0)
-    })
+    const f = fixture(
+      () => {
+        waits++
+        f.supervisor.exit(child, 0)
+      },
+      { children: true },
+    )
     try {
-      child = f.supervisor.reserveSpawn(f.pid, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: 0,
-        fds: [],
-      })
+      child = await f.spawn()
       f.abi.imports.signal!(signal, 2)
       f.supervisor.kill(f.pid, signal)
       f.abi.imports.signal!(signal, 0)
@@ -335,7 +376,7 @@ for (const signal of [17, 18, 23, 28])
       expect(f.abi.imports.wait_job!(f.supervisor.jobOf(child), 0, 64)).toBe(0)
       expect(waits).toBe(1)
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -359,7 +400,7 @@ for (const winner of [
       expect(thrown).toBeInstanceOf(WasiExit)
       expect((thrown as InstanceType<typeof WasiExit>).code).toBe(waitStatus(selected))
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -376,7 +417,7 @@ test("discarding a pending ignored default rearms another handled signal", () =>
     expect(f.abi.imports.interrupted!()).toBe(10)
     expect(f.abi.imports.interrupted!()).toBe(0)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -405,32 +446,38 @@ test("discarding a pending ignored default cannot clear a racing KILL wake", () 
     expect(readOutcome(f.record.outcome)).toMatchObject({ kind: "signaled", code: 9 })
   } finally {
     hook.mockRestore()
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
 for (const reset of ["default", "reregister", "consume"] as const)
-  test(`disposition ${reset} before a delayed publisher wake cannot interrupt a blocking wait`, () => {
+  test(`disposition ${reset} before a delayed publisher wake cannot interrupt a blocking wait`, async () => {
     let child = 0,
       waits = 0
-    const f = fixture(() => {
-        waits++
-        f.supervisor.exit(child, 0)
-      }),
+    const f = fixture(
+        () => {
+          waits++
+          f.supervisor.exit(child, 0)
+        },
+        { children: true },
+      ),
       compareExchange = Atomics.compareExchange
     let changed = false
+    // The directory root's signal cells are tagged: `Atomics` sees their backing words, and the
+    // low half of each tagged value is the cell's value.
+    const signalCells = taggedCells(f.record.signalState)
     const hook = spyOn(Atomics, "compareExchange").mockImplementation(((
-      word: Int32Array,
+      word: BigInt64Array,
       index: number,
-      expected: number,
-      replacement: number,
+      expected: bigint,
+      replacement: bigint,
     ) => {
       const previous = compareExchange(word, index, expected, replacement)
       if (
         !changed &&
-        word === f.record.signalState &&
+        word === signalCells &&
         index === 17 &&
-        replacement === (2 | SIGNAL_PENDING) &&
+        Number(BigInt.asIntN(32, replacement)) === (2 | SIGNAL_PENDING) &&
         previous === expected
       ) {
         changed = true
@@ -447,20 +494,13 @@ for (const reset of ["default", "reregister", "consume"] as const)
       requestSignal(f.record, 17)
       expect(changed).toBe(true)
       expect(controlLoad(f.record.interrupt, 0)).toBe(0)
-      child = f.supervisor.reserveSpawn(f.pid, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: 0,
-        fds: [],
-      })
+      child = await f.spawn()
       expect(f.abi.imports.wait_job!(f.supervisor.jobOf(child), 0, 64)).toBe(0)
       expect(waits).toBe(1)
       expect(f.abi.imports.interrupted!()).toBe(0)
     } finally {
       hook.mockRestore()
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -524,29 +564,40 @@ for (const race of ["reregister", "kill", "terminal"] as const)
         })
     } finally {
       hook.mockRestore()
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
-test("a delayed rearm scan can leave an advisory hint but cannot interrupt job wait or poll", () => {
+test("a delayed rearm scan can leave an advisory hint but cannot interrupt job wait or poll", async () => {
   let child = 0,
     waits = 0
-  const f = fixture((_milliseconds, word, expected) => {
-      expect(word).toBe(f.record.interrupt)
-      expect(expected).toBe(10) // Waiting on zero would spin forever on this stale hint.
-      waits++
-      f.supervisor.exit(child, 0)
-    }),
+  const f = fixture(
+      (_milliseconds, word, expected) => {
+        expect(word).toBe(f.record.interrupt)
+        expect(expected).toBe(10) // Waiting on zero would spin forever on this stale hint.
+        waits++
+        f.supervisor.exit(child, 0)
+      },
+      { children: true },
+    ),
     compareExchange = Atomics.compareExchange
   let raced = false,
     armed = false
+  // The directory root's interrupt cells are tagged, as in the disposition tests above.
+  const interruptCells = taggedCells(f.record.interrupt)
   const hook = spyOn(Atomics, "compareExchange").mockImplementation(((
-    word: Int32Array,
+    word: BigInt64Array,
     index: number,
-    expected: number,
-    replacement: number,
+    expected: bigint,
+    replacement: bigint,
   ) => {
-    if (armed && !raced && word === f.record.interrupt && expected === 0 && replacement === 10) {
+    if (
+      armed &&
+      !raced &&
+      word === interruptCells &&
+      Number(BigInt.asIntN(32, expected)) === 0 &&
+      Number(BigInt.asIntN(32, replacement)) === 10
+    ) {
       raced = true
       f.abi.imports.signal!(10, 1)
     }
@@ -561,24 +612,10 @@ test("a delayed rearm scan can leave an advisory hint but cannot interrupt job w
     f.abi.imports.signal!(17, 0)
     expect(raced).toBe(true)
     expect(controlLoad(f.record.interrupt, 0)).toBe(10)
-    child = f.supervisor.reserveSpawn(f.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    })
+    child = await f.spawn()
     expect(f.abi.imports.wait_job!(f.supervisor.jobOf(child), 0, 64)).toBe(0)
     expect(waits).toBe(1)
-    child = f.supervisor.reserveSpawn(f.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    })
+    child = await f.spawn()
     const subscription = new DataView(f.memory.buffer)
     subscription.setUint32(0, 4, true)
     subscription.setUint32(4, f.supervisor.jobOf(child), true)
@@ -587,7 +624,7 @@ test("a delayed rearm scan can leave an advisory hint but cannot interrupt job w
     expect(f.abi.imports.interrupted!()).toBe(0)
   } finally {
     hook.mockRestore()
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
