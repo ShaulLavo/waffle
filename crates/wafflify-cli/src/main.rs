@@ -4,7 +4,8 @@
 //!   fork closure for one module and, when the leaf is the `wafflify.suspend` import (the
 //!   default), the transform's stats.
 //! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
-//!   [--split-copies-above <bytes>] [--outline-above <bytes>] [--allow-over-cutoff]` runs the
+//!   [--split-copies-above <bytes>] [--outline-above <bytes>] [--compact-captures-up-to <bytes>]
+//!   [--allow-over-cutoff]` runs the
 //!   fork continuation transform and prints what it did. It fails, writing nothing, when a body
 //!   breaks the optimizing tier's cutoff rules (`cutoffBreaches`), unless `--allow-over-cutoff`
 //!   asks for the module anyway, as when measuring thresholds.
@@ -15,7 +16,7 @@
 //!   fails when the transform breaks them or when instrumentation pushes a body over the cutoff,
 //!   and allows a body that was already over it before instrumentation. `--receipt <out.json>`
 //!   also writes the prepared program's receipt (S4 §8.4); it takes the production interval,
-//!   policy, levers, split and outline thresholds only.
+//!   policy, levers, split and outline thresholds and compact-capture limit only.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 // `stats_json` is one `json!` literal with more fields than the default limit expands.
@@ -35,11 +36,11 @@ const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
                      [--split-copies-above <bytes>] [--outline-above <bytes>]
-                     [--allow-over-cutoff]
+                     [--compact-captures-up-to <bytes>] [--allow-over-cutoff]
   wafflify process <in.wasm> -o <out.wasm> --json [--receipt <out.json>]
     [--profile ordinary|supervised-thread] [--interval <n>] [--policy countdown|entry]
     [--no-record-helpers] [--split-copies-above <bytes>] [--outline-above <bytes>]
-    [--allow-over-cutoff]
+    [--compact-captures-up-to <bytes>] [--allow-over-cutoff]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -83,7 +84,7 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
     if receipt.is_some() && !production(&module.options, &interrupt) {
         return Err(
             "--receipt takes the production interval, policy, levers, split and outline \
-                    thresholds only"
+                    thresholds and compact-capture limit only"
                 .into(),
         );
     }
@@ -173,6 +174,10 @@ fn parse_module(
             }
             "--outline-above" => {
                 options.outline_above = byte_count("--outline-above", rest.next())?;
+            }
+            "--compact-captures-up-to" => {
+                options.compact_captures_up_to =
+                    byte_count("--compact-captures-up-to", rest.next())?;
             }
             flag if flag.starts_with('-') => other(flag, rest.next())?,
             path if input.is_none() => input = Some(path.to_owned()),
@@ -330,6 +335,7 @@ fn process(args: &ProcessArgs) -> Result<Value, String> {
         "outputBytes": processed.bytes.len(),
         "largestBodyBytes": processed.largest_body_bytes,
         "cutoffBreaches": processed.cutoff_breaches,
+        "functionsOverTarget": processed.functions_over_target,
         "fork": processed.fork.as_ref().map(|stats| stats_json(stats, &module.options)),
         "interrupt": interrupt_json(&processed.interrupt, &args.interrupt),
     }))
@@ -394,12 +400,14 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         },
         "splitCopiesAbove": options.split_copies_above,
         "outlineAbove": options.outline_above,
+        "compactCapturesUpTo": options.compact_captures_up_to,
         "inputBytes": stats.input_bytes,
         "outputBytes": stats.output_bytes,
         "inputCodeBytes": stats.input_code_bytes,
         "outputCodeBytes": stats.output_code_bytes,
         "closureFunctions": stats.closure_functions,
         "transformedFunctions": stats.transformed_functions,
+        "compactFunctions": stats.compact_functions,
         "allLiveFunctions": stats.all_live_functions,
         "sites": stats.sites,
         "indirectSites": stats.indirect_sites,

@@ -11,8 +11,8 @@ mod sweep;
 
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
-use wafflify::{ProcessError, ProcessOptions, TransformError, TransformOptions, process};
-use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
+use wafflify::{ProcessError, ProcessOptions, TransformError, fork_transform, process};
+use wasmparser::{KnownCustom, Operator, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
 /// The interrupt pass's refusal when its validator rejects the input.
@@ -42,9 +42,10 @@ impl Pass for Process {
                         processed.interrupt.branch_hints, fork.branch_hints
                     ));
                 }
-                let transformed = wafflify::transform(wasm, &options.transform)
-                    .map_err(|error| error.to_string())?;
-                check_sources(wasm, &options.transform, &processed)?;
+                let transformed =
+                    fork_transform(wasm, &options).map_err(|error| error.to_string())?;
+                check_sources(wasm, &options, &processed)?;
+                check_limits(wasm, (&transformed, &processed))?;
                 Ok(Applied::Output(with_names(
                     processed.bytes,
                     &transformed.bytes,
@@ -77,6 +78,72 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
     assert!(tally.forked > 0, "no case forked: {tally:?}");
 }
 
+/// Every body the transform sized comes to the size it was given once processed
+/// ([`oracle::check_targets`]), so the transform's growth model is exact, and a body over its
+/// limit was sized over it. Only the outliner limits which bodies get under: none meets a zero
+/// limit, and at [`oracle::MID_LIMIT`] a region's loads and stores of the frame's values and its
+/// routing take about half the limit, so some small bodies have no cut that leaves every piece
+/// under it. At any other limit, a body over it must be one whose code is inside a `try_table`,
+/// which the outliner can't cut. `functions_over_target` counts exactly the functions with a
+/// body over its limit.
+fn check_limits(
+    source: &[u8],
+    (transformed, processed): (&wafflify::Transformed, &wafflify::Processed),
+) -> Result<oracle::Targets, String> {
+    let targets = oracle::check_targets(transformed, &processed.bytes)?;
+    let uncuttable = transformed.targets.iter().find(|target| {
+        target.sized > target.bytes
+            && ![0, oracle::MID_LIMIT].contains(&target.bytes)
+            && !has_try_table(source, target.position)
+    });
+    if let Some(target) = uncuttable {
+        return Err(format!(
+            "a body of defined function {} is over its limit, and the outliner could cut it: \
+             {target:?}",
+            target.position
+        ));
+    }
+    if targets.over.len() as u32 != processed.functions_over_target {
+        return Err(format!(
+            "{} functions over target, {} counted",
+            targets.over.len(),
+            processed.functions_over_target
+        ));
+    }
+    Ok(targets)
+}
+
+/// Whether the source's defined function at `position` has a `try_table`.
+fn has_try_table(source: &[u8], position: u32) -> bool {
+    let body = Parser::new(0)
+        .parse_all(source)
+        .filter_map(|payload| match payload {
+            Ok(Payload::CodeSectionEntry(body)) => Some(body),
+            _ => None,
+        })
+        .nth(position as usize);
+    let Some(Ok(mut reader)) = body.map(|body| body.get_operators_reader()) else {
+        return false;
+    };
+    while let Ok(operator) = reader.read() {
+        if matches!(operator, Operator::TryTable { .. }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `input` processed with the default options, with every body the transform sized checked
+/// ([`check_limits`]).
+fn processed_within_limits(input: &[u8]) -> (wafflify::Processed, oracle::Targets) {
+    let options = ProcessOptions::default();
+    let processed = process(input, &options).unwrap();
+    let transformed = fork_transform(input, &options).unwrap();
+    let targets =
+        check_limits(input, (&transformed, &processed)).unwrap_or_else(|error| panic!("{error}"));
+    (processed, targets)
+}
+
 /// The index map names each source definition once, each rewind copy, each resume body and each
 /// outlined function, and every function it names carries its source's name in the transform's
 /// name section, with the suffix of what it is. The source is renamed first, every definition
@@ -84,12 +151,12 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
 /// pass adds one import, so the transform's definitions sit one lower.
 fn check_sources(
     source: &[u8],
-    options: &TransformOptions,
+    options: &ProcessOptions,
     processed: &wafflify::Processed,
 ) -> Result<(), String> {
     let definitions = defined_functions(source);
     let named = renamed(source, definitions.clone());
-    let transformed = wafflify::transform(&named, options).map_err(|error| error.to_string())?;
+    let transformed = fork_transform(&named, options).map_err(|error| error.to_string())?;
     let source_names = function_names(&named);
     let transformed_names = function_names(&transformed.bytes);
     let fork = processed.fork.as_ref().ok_or("no transform")?;
@@ -421,6 +488,325 @@ fn hinted_functions(module: &[u8]) -> Vec<u32> {
     }
     functions
 }
+
+/// Instrumentation adds a checkpoint at every loop header, so a body the transform sized under
+/// its limits can cross the cutoff afterwards. `edge_work`'s normal body and whole rewind copy
+/// are under the default limits and over the cutoff once instrumented: `process` sizes them with
+/// their checkpoints, so it splits the copy and outlines the normal body, and nothing crosses.
+#[test]
+fn process_sizes_bodies_for_their_checkpoints() {
+    let cutoff = wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize;
+    let input = edge_work();
+    let options = ProcessOptions::default();
+    let sized_alone = wafflify::transform(&input, &options.transform).unwrap();
+    assert_eq!(sized_alone.stats.split_copies, 0);
+    assert_eq!(sized_alone.stats.normal_outlined_functions, 0);
+    let instrumented =
+        interrupt::instrument(&sized_alone.bytes, &options.interrupt, &sized_alone.hints).unwrap();
+    let crossing = oracle::body_sizes(&instrumented.bytes)
+        .into_iter()
+        .filter(|(_, bytes)| *bytes > cutoff)
+        .count();
+    assert_eq!(crossing, 2, "the fixture's normal body and copy both cross");
+    let (processed, _) = processed_within_limits(&input);
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    assert_eq!(fork.split_copies, 1, "{fork:?}");
+    assert!(fork.normal_outlined_functions > 0, "{fork:?}");
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert!(
+        processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+        "largest body {} bytes",
+        processed.largest_body_bytes
+    );
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    oracle::compare(&engines, &input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+}
+
+/// A fork program whose `$work` body, EDGE_STATEMENTS statements with every EDGE_LOOP_EVERY-th in
+/// a `loop` and two forks, has a normal body and a rewind copy a little under the default limits.
+fn edge_work() -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..EDGE_STATEMENTS {
+        let add = format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))");
+        if statement % (EDGE_STATEMENTS / 2) == 100 {
+            body.push_str("(drop (call $fork))\n");
+        } else if statement % EDGE_LOOP_EVERY == 0 {
+            body.push_str(&format!("(loop {add})\n"));
+        } else {
+            body.push_str(&add);
+            body.push('\n');
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// No region is cut from a `try_table` body, so a body that is one large `try_table` stays
+/// whole and over its limit, and its function is counted.
+#[test]
+fn a_body_the_outliner_cannot_cut_is_counted() {
+    let (processed, targets) = processed_within_limits(&shielded_work());
+    assert_eq!(processed.functions_over_target, 1);
+    assert_eq!(targets.over.len(), 1);
+}
+
+/// `edge_work`'s statements inside one `try_table`, with a fork before and after it.
+fn shielded_work() -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..EDGE_STATEMENTS {
+        let add = format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))");
+        if statement % EDGE_LOOP_EVERY == 0 {
+            body.push_str(&format!("(loop {add})\n"));
+        } else {
+            body.push_str(&add);
+            body.push('\n');
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32)
+              (drop (call $fork))
+              (block $caught (try_table (catch_all $caught) {body}))
+              (drop (call $fork))
+              (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+const EDGE_STATEMENTS: u32 = 11_000;
+const EDGE_LOOP_EVERY: u32 = 25;
+
+/// A body whose checkpoints add about as much as the outline limit. Sized with the checkpoints
+/// each piece holds, the body is cut into at least as many pieces as its input bytes need, each
+/// within the limit once instrumented, and the pieces are full: before instrumentation they
+/// average at least nine tenths of the limit, so a sizing that cut the body into more, smaller
+/// pieces than the checkpoints need fails.
+#[test]
+fn dense_checkpoints_are_sized_in_each_piece() {
+    let (processed, _) = processed_within_limits(&dense_work(CLIFF_STATEMENTS));
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    let limit = wafflify::OUTLINE_ABOVE as usize;
+    let pieces = fork.normal_outlined_functions as usize;
+    assert!(
+        pieces >= fork.original_body_bytes / limit,
+        "{pieces} pieces: {fork:?}"
+    );
+    let average = fork.normal_outlined_bytes / pieces;
+    assert!(
+        average >= limit * 9 / 10,
+        "{pieces} pieces of {average} bytes on average: {fork:?}"
+    );
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert_eq!(processed.functions_over_target, 0);
+    assert!(
+        processed.largest_body_bytes <= limit,
+        "largest body {} bytes",
+        processed.largest_body_bytes
+    );
+}
+
+/// The calls of outlined functions are sized at their widest, five bytes, and instrumentation
+/// writes them shortest. The over-count can only cut a piece smaller, never take it over its
+/// limit, and it stays within 4 bytes a call: every outlining body here lands within that of the
+/// size it was given ([`oracle::check_targets`]).
+#[test]
+fn outlined_calls_are_over_counted_by_at_most_four_bytes_each() {
+    let (_, targets) = processed_within_limits(&dense_work(CLIFF_STATEMENTS));
+    assert!(targets.widest > 0, "{targets:?}");
+    assert!(targets.over_counted > 0, "{targets:?}");
+    assert_eq!(targets.widest, targets.over_counted, "{targets:?}");
+}
+
+/// A fork program whose `$work` body has `statements` statements, every DENSE_LOOP_EVERY-th in a
+/// `loop`, and a fork every DENSE_FORK_EVERY.
+fn dense_work(statements: u32) -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..statements {
+        let add = format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))");
+        if statement % DENSE_FORK_EVERY == DENSE_FORK_EVERY / 2 {
+            body.push_str("(drop (call $fork))\n");
+        } else if statement % DENSE_LOOP_EVERY == 0 {
+            body.push_str(&format!("(loop {add})\n"));
+        } else {
+            body.push_str(&add);
+            body.push('\n');
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// A body of plain statements with one cluster of loops in the middle: every piece that holds
+/// the cluster carries all of its checkpoints, however small the piece. Each piece is sized with
+/// the checkpoints it holds, so nothing is over its limit and nothing breaches, for clusters
+/// that grow by a third of the limit, about two thirds of it, one mixed with statements, and one
+/// whose growth alone is over the limit.
+#[test]
+fn clustered_checkpoints_are_sized_where_they_are() {
+    for cluster in [(1_500, 100), (2_700, 100), (3_500, 60), (6_000, 100)] {
+        let input = clustered_work(&[cluster], 0, CLUSTER_STATEMENTS);
+        assert_sized(&input, &format!("{cluster:?}"));
+    }
+}
+
+/// Clusters of several sizes at several places in one body.
+#[test]
+fn several_clusters_are_sized_where_they_are() {
+    let clusters = [(6_000, 100), (1_500, 100), (3_500, 60), (2_700, 100)];
+    let input = clustered_work(&clusters, 0, CLUSTER_STATEMENTS);
+    assert_sized(&input, "several clusters");
+}
+
+/// A frame of hundreds of values makes each region function's loads and stores of them, which
+/// hold no loop, a large fixed overhead beside its items' checkpoints. Pieces holding a cluster
+/// are sized with both.
+#[test]
+fn wide_frames_are_sized_with_their_clusters() {
+    for locals in [600, 700, 990] {
+        for loops in [2_700, 20_000] {
+            let input = clustered_work(&[(loops, 100)], locals, WIDE_STATEMENTS);
+            assert_sized(&input, &format!("{loops} loops, {locals} locals"));
+        }
+    }
+}
+
+/// Known limit: regions don't nest at one level of an arm, so every region of a flat body
+/// leaves its call stub in that body, and each stub loads and stores every frame value. With
+/// 990 values a stub is about 5.9 KB, so about 16 of them fill the outline limit, and a flat body
+/// that needs more regions stays over it. The body is sized exactly, counted in
+/// `functions_over_target`, and reported as a breach.
+#[test]
+fn a_flat_body_too_wide_for_its_region_stubs_is_counted() {
+    let input = clustered_work(&[], 990, 170_000);
+    let options = ProcessOptions::default();
+    let processed = process(&input, &options).unwrap();
+    let transformed = fork_transform(&input, &options).unwrap();
+    let targets = oracle::check_targets(&transformed, &processed.bytes)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(targets.missed.len(), 1, "{targets:?}");
+    assert_eq!(processed.functions_over_target, 1);
+    assert!(processed.cutoff_breaches > 0);
+}
+
+/// `input` processes with every sized body within its limit, no breach, and no body over the
+/// outline limit.
+fn assert_sized(input: &[u8], case: &str) {
+    let (processed, _) = processed_within_limits(input);
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    assert!(fork.normal_outlined_functions > 0, "{case}: {fork:?}");
+    assert_eq!(processed.functions_over_target, 0, "{case}");
+    assert_eq!(processed.cutoff_breaches, 0, "{case}");
+    assert!(
+        processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+        "{case}: largest body {} bytes",
+        processed.largest_body_bytes
+    );
+}
+
+/// A fork program whose `$work` function has `locals` locals besides `$acc`, each written once,
+/// and a body of `statements` plain statements with a fork every DENSE_FORK_EVERY. Each
+/// cluster `(items, percent)` sits at its own evenly spaced statement: `items` items of which
+/// `percent` in a hundred are empty loops and the rest statements.
+fn clustered_work(clusters: &[(u32, u32)], locals: u32, statements: u32) -> Vec<u8> {
+    let add = |n: u32| format!("(local.set $acc (i32.add (local.get $acc) (i32.const {n})))\n");
+    let mut body = String::new();
+    for local in 1..=locals {
+        body.push_str(&format!("(local.set {local} (i32.const {local}))\n"));
+    }
+    let spacing = statements / (clusters.len() as u32 + 1);
+    for statement in 0..statements {
+        let at = statement / spacing;
+        if statement % spacing == 0 && (1..=clusters.len() as u32).contains(&at) {
+            let (items, percent) = clusters[at as usize - 1];
+            for item in 0..items {
+                // `percent` in each hundred items, spread evenly.
+                if (item + 1) * percent / 100 > item * percent / 100 {
+                    body.push_str("(loop)\n");
+                } else {
+                    body.push_str(&add(item));
+                }
+            }
+        }
+        if statement % DENSE_FORK_EVERY == DENSE_FORK_EVERY / 2 {
+            body.push_str("(drop (call $fork))\n");
+            continue;
+        }
+        body.push_str(&add(statement));
+    }
+    let declared = "(local i32) ".repeat(locals as usize);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {declared} {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// Instrumenting the input alone grows this body past the engines' function size limit. The
+/// transform sizes its pieces with their checkpoints, so each meets the limits once
+/// instrumented.
+#[test]
+fn a_body_past_the_function_size_limit_once_instrumented_is_cut() {
+    let input = looped_work(HUGE_LOOPS);
+    let alone = interrupt::instrument(&input, &InterruptOptions::default(), &[]);
+    assert!(
+        alone.is_err(),
+        "the instrumented input is too large to validate"
+    );
+    let (processed, _) = processed_within_limits(&input);
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert_eq!(processed.functions_over_target, 0);
+}
+
+/// A fork program whose `$work` body is `loops` empty loops with a fork in the middle.
+fn looped_work(loops: u32) -> Vec<u8> {
+    let half = "(loop)\n".repeat(loops as usize / 2);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) {half} (drop (call $fork)) {half} (i32.const 0))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// Empty loops in `looped_work` whose checkpoints take its body past 7,654,321 bytes.
+const HUGE_LOOPS: u32 = 700_000;
+
+/// Plain statements in `clustered_work`, about 960 KB of code.
+const CLUSTER_STATEMENTS: u32 = 110_000;
+/// Plain statements in a wide frame's `clustered_work`, about 350 KB of code.
+const WIDE_STATEMENTS: u32 = 40_000;
+
+/// Statements in `dense_work` at which the checkpoints add about the outline limit.
+const CLIFF_STATEMENTS: u32 = 260_000;
+const DENSE_LOOP_EVERY: u32 = 60;
+const DENSE_FORK_EVERY: u32 = 20_000;
 
 /// A fork program whose `$work` body, about 110 KB of statements with a fork every 1,500, is
 /// over the outline threshold.
