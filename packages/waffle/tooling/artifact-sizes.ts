@@ -36,18 +36,33 @@ async function measure(root: string) {
   }
 }
 
-async function readSizes(path: string): Promise<Map<string, number>> {
-  const data: unknown = await Bun.file(path).json()
+/** A tree that could not be built or measured. */
+class MeasurementError extends Error {}
+
+function parseSizes(text: string, source: string): Map<string, number> {
+  const data = parseJson(text, source)
   if (!data || typeof data !== "object" || Array.isArray(data))
-    throw new Error(`Invalid artifact sizes in ${path}`)
+    throw new MeasurementError(`Invalid artifact sizes in ${source}`)
   const sizes = new Map<string, number>()
   for (const [name, size] of Object.entries(data)) {
     if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0)
-      throw new Error(`Invalid size for ${name} in ${path}`)
+      throw new MeasurementError(`Invalid size for ${name} in ${source}`)
     sizes.set(name, size)
   }
-  if (sizes.size === 0) throw new Error(`Missing measurements in ${path}`)
+  if (sizes.size === 0) throw new MeasurementError(`Missing measurements in ${source}`)
   return sizes
+}
+
+function parseJson(text: string, source: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch (error) {
+    throw new MeasurementError(`Invalid artifact sizes in ${source}: ${String(error)}`)
+  }
+}
+
+async function readSizes(path: string): Promise<Map<string, number>> {
+  return parseSizes(await Bun.file(path).text(), path)
 }
 
 /**
@@ -117,8 +132,6 @@ export interface SizeReportOptions {
   readonly prHead?: string
 }
 
-class CommandError extends Error {}
-
 async function run(command: string[], cwd: string, env = process.env): Promise<string> {
   const child = Bun.spawn(command, { cwd, env, stdout: "pipe", stderr: "pipe" })
   const [stdout, stderr, code] = await Promise.all([
@@ -128,8 +141,10 @@ async function run(command: string[], cwd: string, env = process.env): Promise<s
   ])
   process.stderr.write(stderr)
   if (code === 0) return stdout
-  const tail = (stderr.trim() || stdout.trim()).split("\n").slice(-ERROR_LINES).join("\n")
-  throw new CommandError(`$ ${command.join(" ")} (exit ${code})\n${tail}`)
+  process.stderr.write(stdout)
+  const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n")
+  const tail = output.split("\n").slice(-ERROR_LINES).join("\n")
+  throw new MeasurementError(`$ ${command.join(" ")} (exit ${code})\n${tail}`)
 }
 
 /** Writes `commit`'s sizes to `output`, which is left untouched if anything fails. */
@@ -148,10 +163,12 @@ async function measureCommit(options: SizeReportOptions, commit: string, output:
   const checkout = join(scratch, "tree")
   try {
     await run(["git", "worktree", "add", "--detach", checkout, commit], workspace)
-    await Bun.write(output, await buildAndMeasure(workspace, checkout))
+    const sizes = await buildAndMeasure(workspace, checkout)
+    parseSizes(sizes, `the measurement of ${commit}`)
+    await Bun.write(output, sizes)
   } finally {
-    if (await Bun.file(join(checkout, ".git")).exists())
-      await run(["git", "worktree", "remove", "--force", checkout], workspace)
+    // Unchecked, so cleanup never replaces the error that got us here.
+    Bun.spawnSync(["git", "worktree", "remove", "--force", checkout], { cwd: workspace })
     await rm(scratch, { recursive: true, force: true })
   }
 }
@@ -179,7 +196,7 @@ async function measureBaseline(options: SizeReportOptions, output: string) {
     await measureCommit(options, options.base, output)
     return undefined
   } catch (error) {
-    if (!(error instanceof CommandError)) throw error
+    if (!(error instanceof MeasurementError)) throw error
     return error.message
   }
 }

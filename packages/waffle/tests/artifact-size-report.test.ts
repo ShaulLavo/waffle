@@ -14,7 +14,7 @@ afterEach(async () => {
 
 function git(cwd: string, ...args: string[]): string {
   const identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
-  const result = Bun.spawnSync(["git", ...identity, ...args], { cwd })
+  const result = Bun.spawnSync(["git"].concat(identity, args), { cwd })
   if (!result.success) throw new Error(result.stderr.toString())
   return result.stdout.toString().trim()
 }
@@ -45,7 +45,11 @@ async function commit(workspace: string, size: string, dependencies: Record<stri
 const UNINSTALLABLE = { gone: "file:./no-such-package" }
 
 /** A base commit, a PR head on it, and the merge commit CI checks out (here, one commit later). */
-async function fixture(base: Record<string, string>, head: Record<string, string> = {}) {
+async function fixture(
+  base: Record<string, string>,
+  head: Record<string, string> = {},
+  baseSize = "100",
+) {
   const root = await mkdtemp(join(tmpdir(), "waffle-size-report-"))
   roots.push(root)
   const workspace = join(root, "workspace")
@@ -53,7 +57,7 @@ async function fixture(base: Record<string, string>, head: Record<string, string
   await mkdir(workspace)
   await mkdir(temp)
   git(workspace, "init", "-q")
-  const baseSha = await commit(workspace, "100", base)
+  const baseSha = await commit(workspace, baseSize, base)
   const prHead = await commit(workspace, "120", head)
   await commit(workspace, "130", {})
   return { workspace, temp, base: baseSha, prHead }
@@ -99,6 +103,41 @@ test(
     const report = await artifactSizeReport(options)
     expect(report).toContain("Size baseline unavailable")
     expect(report).toContain("| procGzip | 130 |")
+  },
+  TIMEOUT_MS,
+)
+
+test(
+  "a base that measures to something other than sizes is unavailable and not cached",
+  async () => {
+    const options = await fixture({}, {}, "not a number")
+    const report = await artifactSizeReport(options)
+    expect(report).toContain("Size baseline unavailable")
+    expect(report).toContain("Invalid size for procGzip")
+    expect(report).toContain("| procGzip | 120 |")
+    expect(existsSync(baselineFile(options.temp))).toBe(false)
+  },
+  TIMEOUT_MS,
+)
+
+test(
+  "a cached baseline is used without installing the base",
+  async () => {
+    const options = await fixture(UNINSTALLABLE)
+    await writeFile(baselineFile(options.temp), JSON.stringify({ procGzip: 90 }))
+    expect(await artifactSizeReport(options)).toContain("| procGzip | 90 | 120 | +30 |")
+  },
+  TIMEOUT_MS,
+)
+
+test(
+  "a push measures its own commit once and leaves it as the baseline to cache",
+  async () => {
+    const options = await fixture({})
+    const head = git(options.workspace, "rev-parse", "HEAD")
+    const report = await artifactSizeReport({ ...options, base: head, prHead: undefined })
+    expect(report).toContain("| procGzip | 130 |")
+    expect(await Bun.file(baselineFile(options.temp)).json()).toEqual({ procGzip: 130 })
   },
   TIMEOUT_MS,
 )
