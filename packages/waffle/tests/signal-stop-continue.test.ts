@@ -77,7 +77,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js"
 import type { OwnerRoot } from "../proc/owner/spawn.js"
 import { RunState } from "../proc/directory/admission.js"
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 import { ownedSupervisor } from "./support/owned-supervisor.js"
 
@@ -947,7 +947,7 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
       compileWat("parent.wat", parentWat),
     ])
 
-    const runtime = createStopRuntime()
+    const runtime = createPreview1Runtime()
     cleanup.push(() => runtime.dispose())
 
     await runtime.filesystem.writeFile("/bin/child", childBytes, { mode: 0o755 })

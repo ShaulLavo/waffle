@@ -1,9 +1,10 @@
 import wabt from "wabt"
 import { createRuntime, type Runtime } from "../../runtime.js"
 
+/** Compile a WAT guest, which may use shared memory and the bulk memory instructions. */
 export async function compileWat(name: string, wat: string): Promise<Uint8Array<ArrayBuffer>> {
   const compiler = await wabt()
-  const parsed = compiler.parseWat(name, wat, { threads: true })
+  const parsed = compiler.parseWat(name, wat, { threads: true, bulk_memory: true })
   try {
     return new Uint8Array(parsed.toBinary({ log: false }).buffer.slice(0))
   } finally {
@@ -11,7 +12,8 @@ export async function compileWat(name: string, wat: string): Promise<Uint8Array<
   }
 }
 
-export function createStopRuntime(): Runtime {
+/** A memory-backed runtime whose `preview1` adapter runs each program in the preview1 guest Worker. */
+export function createPreview1Runtime(): Runtime {
   const runtime = createRuntime({
     filesystem: { storage: "memory" },
     workers: {

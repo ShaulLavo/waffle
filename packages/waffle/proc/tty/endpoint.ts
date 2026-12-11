@@ -2,6 +2,7 @@ import type { Readiness, Stream } from "../../core/descriptors.js"
 import {
   DeviceNumber,
   ptsDeviceNumber,
+  ReservedDevice,
   TtyDeviceKind,
   type FileStat,
   type KernelEndpoint,
@@ -351,6 +352,7 @@ export class TtyEndpoint implements Stream {
     if (this.role === TtyRole.MASTER) {
       return {
         kind: NodeKinds.FILE,
+        dev: ReservedDevice.DEVFS,
         ino: DEVFS_PTMX_INO,
         ino64: BigInt(DEVFS_PTMX_INO),
         nlink: 1,
@@ -368,6 +370,7 @@ export class TtyEndpoint implements Stream {
     if (this.viaCtty) {
       return {
         kind: NodeKinds.FILE,
+        dev: ReservedDevice.DEVFS,
         ino: DEVFS_TTY_INO,
         ino64: BigInt(DEVFS_TTY_INO),
         nlink: 1,
@@ -387,6 +390,7 @@ export class TtyEndpoint implements Stream {
     const ino64 = (BigInt(this.generation) << 32n) | BigInt(this.slot)
     return {
       kind: NodeKinds.FILE,
+      dev: ReservedDevice.DEVFS,
       ino: Number(ino64),
       ino64,
       nlink: 1,
