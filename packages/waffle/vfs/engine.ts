@@ -336,11 +336,28 @@ export class VfsEngine {
     })
   }
 
-  /** Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`. */
+  /**
+   * Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`.
+   *
+   * The mount leaves the namespace inside the serialized mutation; its driver is released after
+   * it, as Linux's `umount -l` drains a detached mount in the background. Releasing waits for the
+   * driver's running calls, which for a host directory can be host calls that never return, so
+   * it must not hold back every other mutation in the engine. The returned promise still settles
+   * only once the driver is released.
+   */
   async unmount(
     id: MountId,
     options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
   ): Promise<void> {
+    const detached = await this.detachMount(id, options)
+    if (detached) await this.finalizeDetachedMount(detached)
+  }
+
+  /** Take mount `id` out of the namespace; returns it when nothing references it any more. */
+  private detachMount(
+    id: MountId,
+    options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
+  ): Promise<MountNode | undefined> {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id)
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id")
@@ -376,9 +393,9 @@ export class VfsEngine {
       this.notifyNamespaceChange()
       this.detachedMounts.set(id, node)
       this.watches.invalidateMount(id, "reopened")
-      if (node.refCount > 0) return
+      if (node.refCount > 0) return undefined
       this.detachedMounts.delete(id)
-      await this.finalizeDetachedMount(node)
+      return node
     })
   }
 
