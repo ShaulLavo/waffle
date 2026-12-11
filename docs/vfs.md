@@ -153,9 +153,10 @@ or write waits on its process directory's wake word under the same stop and sign
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
-Exec and spawn carry a relayed end by its kernel slot. The kernel clones the slot into the child or
-exec successor and reserves a ring reference of the end for that process through the page's map of
-the pipe, which the new table holds as its own: the end stays open until every process that holds
+Exec and spawn carry a relayed end by its kernel slot, and fork copies it with the rest of the
+table. The kernel clones the slot into the child, exec successor or fork child and reserves a ring
+reference of the end for that process through the page's map of the pipe, which the new table holds
+as its own: the end stays open until every process that holds
 it has closed it, and the parent's close never unmaps the child's end. The child's lanes reach the
 end through the relay. A successor whose exec rolls back releases its references. The child's
 reads and writes each take an `ENDPOINT_IO` round trip, which a ring-mapped end does not. Pipes a

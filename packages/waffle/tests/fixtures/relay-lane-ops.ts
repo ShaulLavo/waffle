@@ -4,6 +4,7 @@ import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../co
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js"
 import { runTtyIoctl } from "../../proc/abi/tty.js"
 import type { PipeEndpointHandle } from "../../proc/pipes.js"
+import type { WorkerProcessTransport } from "../../proc/worker-client.js"
 import { ttyIoctlOutputLength } from "../../proc/tty/table.js"
 import { guestModule } from "./publication-wasm.js"
 
@@ -55,6 +56,28 @@ export const RelayLaneOp = {
    * relay benchmark: the errno and the elapsed milliseconds.
    */
   ECHO_LOOP: "echo-loop",
+  /**
+   * The lane's descriptor table enters Phase 1 fork child mode, once the kernel rebound the lane to
+   * the fork child (`DescriptorTable.enterForkChild`).
+   */
+  FORK_ENTER: "fork-enter",
+  /** The lane's descriptor table returns to its parent's, once the kernel rebound the lane back. */
+  FORK_EXIT: "fork-exit",
+  /**
+   * Describe an exact exec of the process's descriptors, as the image posts it: its bindings and
+   * descriptor tokens (`DescribedImage`).
+   */
+  DESCRIBE_EXEC: "describe-exec",
+  /**
+   * Plan an exact spawn of the process's descriptors on the owner's root `transport`, as the image
+   * publishes it: the owner request and its attachment (`OwnerSpawnPlan`).
+   */
+  PLAN_SPAWN: "plan-spawn",
+  /**
+   * Install a launched image's `bindings` and `resources` in the lane's table, through the process
+   * bindings a starting Worker builds (`processBindingOptions`): the errno.
+   */
+  INSTALL_BINDINGS: "install-bindings",
 } as const
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp]
 
@@ -122,6 +145,20 @@ export interface RelayLaneRequest {
   readonly pid?: number
   /** The guest fd an `IMPORT_ENDPOINT` binds the slot at. */
   readonly target?: number
+  /** A `SPAWN` names `fd` as the child's fd 1 (`SpawnRequest.fds`), not its exact descriptors. */
+  readonly legacy?: boolean
+  /** A `PLAN_SPAWN`'s owner root transport. */
+  readonly transport?: WorkerProcessTransport
+  /** An `INSTALL_BINDINGS`'s image bindings. */
+  readonly bindings?: WorkerProcessTransport["bindings"]
+  /** An `INSTALL_BINDINGS`'s joined descriptor tokens. */
+  readonly resources?: readonly unknown[]
+}
+
+/** What a `DESCRIBE_EXEC` posted. */
+export interface DescribedImage {
+  readonly bindings: WorkerProcessTransport["bindings"]
+  readonly resources: readonly unknown[]
 }
 
 /** What a `PIPE` installed: the descriptors of its two ends. */

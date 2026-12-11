@@ -229,15 +229,15 @@ export class SpawnHost {
     else this.calls.lane++
   }
 
-  private enterForkChild(
+  private async enterForkChild(
     parentLaneId: number,
     childContext: number,
     childTaskPid: number,
     authorityTag: number,
-  ): bigint {
+  ): Promise<bigint> {
     const { dispatcher, processTable } = this.kernel
     const { parentContext, parentIncarnation } = dispatcher.prepareForkEnter(parentLaneId)
-    const child = processTable.enterForkChild(
+    const child = await processTable.enterForkChild(
       parentContext,
       parentIncarnation,
       childContext,

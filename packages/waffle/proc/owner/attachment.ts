@@ -111,7 +111,11 @@ export type CommittedResource =
   | { readonly kind: typeof ResourceKind.ENDPOINT; readonly kernelFd: number }
   | {
       readonly kind: typeof ResourceKind.VFS_STAGED
-      readonly resource: "file" | "directory" | "socket" | "endpoint"
+      readonly resource:
+        | "file"
+        | "directory"
+        | typeof ResourceKind.SOCKET
+        | typeof ResourceKind.ENDPOINT
       readonly kernelFd: number
     }
   | { readonly kind: typeof ResourceKind.NULL_DEVICE_STAGED; readonly fdflags: number }

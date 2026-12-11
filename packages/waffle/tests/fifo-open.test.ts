@@ -346,7 +346,7 @@ test(
 )
 
 test(
-  "exact spawn and exec refuse a FIFO end with NOTSUP until it closes",
+  "spawn and exec refuse a FIFO end with NOTSUP until it closes",
   async () => {
     await withRelayLanes(
       async ({ a, b, mkfifo }) => {
@@ -361,6 +361,10 @@ test(
         const refused = { errno: ENOTSUP, posted: 0 } satisfies ProcessAttempt
         expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)).toEqual(refused)
         expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, both.fd)).toEqual(refused)
+        // A spawn that names the end as one of the child's fds is refused the same way.
+        expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd, { legacy: true })).toEqual(
+          refused,
+        )
         expect(await b.run(RelayLaneOp.CLOSE, both.fd)).toEqual({ errno: SUCCESS })
         expect((await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)).errno).toBe(SUCCESS)
       },

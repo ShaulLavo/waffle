@@ -250,7 +250,9 @@ function exportEndpoint(
   client: VfsRuntimeClient | undefined,
 ): EndpointKernelFdToken {
   const kernelFd = descriptorKernelFd(descriptor)
-  if (!client || kernelFd === undefined) throw new TypeError("endpoint export requires its slot")
+  if (!client || kernelFd === undefined) {
+    throw new ProcessError(ProcessErrno.BADF, "endpoint export requires its kernel slot")
+  }
   const slotIncarnation = descriptorSlotIncarnation(descriptor)
   return {
     kind: ResourceKind.ENDPOINT,

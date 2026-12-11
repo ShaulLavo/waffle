@@ -272,11 +272,6 @@ export class CanonicalOfd {
     this.boundTables.set(table, count - 1)
   }
 
-  /** Slots of this OFD in `table`, counted for slot-table-backed tables only. */
-  boundIn(table: object): number {
-    return this.boundTables.get(table as ProcessFdTable) ?? 0
-  }
-
   /** An operation in flight pins this OFD: a kernel I/O pin or a lane's slot pin. */
   get pinned(): boolean {
     return this.ioPins > 0 || Boolean(this.pinRegistry?.isPinned(this.slotDescId))
@@ -1503,36 +1498,69 @@ export class ProcessFdTable {
   }
 
   /**
-   * The step after a spawn or exec clone: `child`, the clone, holds a ring reference of its own,
-   * for process `pid`, on every pipe end it shares with this table whose ring this table holds. Its
-   * lanes then reach the end through the relay, and its own last close of the end releases that
-   * reference whoever else still holds the description, as each process's close does in Linux. One
-   * reservation per description, in clone order and one at a time, so two reservations for `pid`
-   * on one pipe never race in the kernel. Rejects with `ENOTSUP` for a context that runs for no
-   * task, which has no pid to reserve for; the caller retires `child`, which releases what was
-   * inherited.
+   * The step after a spawn, exec or fork clone: `child`, the clone, holds a ring reference of its
+   * own, for process `pid`, on every pipe end it shares with this table whose ring this table
+   * holds. Its lanes then reach the end through the relay, and its own last close of the end
+   * releases that reference whoever else still holds the description, as each process's close
+   * does in Linux. The sources are taken before the first reservation, and each description stays
+   * pinned until its reservation is held, so a close of this table's last slot meanwhile retires
+   * this table's reference only after the child holds its own. One reservation per description, in
+   * clone order and one at a time, so two reservations for `pid` on one pipe never race in the
+   * kernel; none once `child` exited. A FIFO end keeps its ring reservation on the description,
+   * not here, so the child shares it and takes none. Rejects with `ENOTSUP` for a context that runs
+   * for no task, which has no pid to reserve for; the caller retires `child`, which releases what
+   * was inherited.
    */
   async inheritHolds(child: ProcessFdTable, pid: number): Promise<void> {
     const hooks = this.holdHooks
-    if (!hooks || !this.holds) return
-    const inherited = new Set<CanonicalOfd>()
-    const entries = Array.from(child.entries.values())
-    for (let index = 0; index < entries.length; index++) {
-      const ofd = entries[index]!.ofd
-      const source = inherited.has(ofd) ? undefined : this.holds.ring(ofd)
-      if (!source) continue
-      inherited.add(ofd)
-      if (!Number.isInteger(pid) || pid <= 0) {
-        throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
-      }
-      const holdId = allocateDescriptionId()
-      const ring = await hooks.inherit(source, pid, holdId)
-      child.holdInherited(ofd, {
-        ...source,
-        ring: { ...ring, directoryWake: source.ring.directoryWake },
-        holdId,
-      })
+    if (!hooks) return
+    const sources = this.inheritedSources(child)
+    if (sources.length === 0) return
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
     }
+    for (const { ofd } of sources) ofd.pinIo()
+    let next = 0
+    try {
+      for (; next < sources.length && !child.exited; next++) {
+        const { ofd, source } = sources[next]!
+        const holdId = allocateDescriptionId()
+        const ring = await hooks.inherit(source, pid, holdId)
+        child.holdInherited(ofd, {
+          ...source,
+          ring: { ...ring, directoryWake: source.ring.directoryWake },
+          holdId,
+        })
+        await ofd.unpinIo()
+      }
+    } finally {
+      for (let index = next; index < sources.length; index++) await sources[index]!.ofd.unpinIo()
+    }
+  }
+
+  /** Each description `child` shares with this table whose ring this table holds, once each. */
+  private inheritedSources(
+    child: ProcessFdTable,
+  ): { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] {
+    const sources: { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] = []
+    if (!this.holds) return sources
+    const seen = new Set<CanonicalOfd>()
+    for (const entry of child.entries.values()) {
+      const ofd = entry.ofd
+      const source = seen.has(ofd) ? undefined : this.holds.ring(ofd)
+      if (!source) continue
+      seen.add(ofd)
+      sources.push({ ofd, source })
+    }
+    return sources
+  }
+
+  /**
+   * Release every ring reference this table holds, once unpinned: a record whose inheritance
+   * failed gives back what it took, whether or not its pid lives on.
+   */
+  retireHolds(): void {
+    this.holds?.retireAll()
   }
 
   /**

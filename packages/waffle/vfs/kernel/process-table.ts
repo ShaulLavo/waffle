@@ -416,20 +416,19 @@ export class FsContextTable {
   }
 
   /**
-   * Give staged record `child` its own ring reference on each held pipe end it cloned from
-   * `source`, for its task's pid: a spawn child's own, an exec successor's its source's. A refusal
-   * retires `child`, which releases the references it already took, before it rejects.
+   * Give new record `child` its own ring reference on each held pipe end it cloned from `source`,
+   * for its task's pid: a spawn or fork child's own, an exec successor's its source's. A refusal
+   * releases the references `child` already took, whatever its pid's fate, and retires `child`
+   * before it rejects.
    */
   private async inheritHolds(source: FsContext, child: FsContext): Promise<void> {
     try {
       await source.fds.inheritHolds(child.fds, child.taskPid)
       if (!child.alive) {
-        throw new VfsErrnoError(
-          Errno.ESRCH,
-          `Staged process ${child.context} retired during staging`,
-        )
+        throw new VfsErrnoError(Errno.ESRCH, `Process ${child.context} retired during staging`)
       }
     } catch (err) {
+      child.fds.retireHolds()
       await this.retireContext(child.context).catch(() => {})
       throw err
     }
@@ -826,16 +825,17 @@ export class FsContextTable {
    * Enter Phase 1 fork child mode (I7/I13): snapshot `parent -> child` with a fresh `taskPid`,
    * temporarily detach `parent.fds`'s `slotTableSab` and attach it in place to `child.fds`
    * (zero extra SAB allocation), and tag `child` with `authorityTag` so owner-loss fences sweep it.
-   * The child runs in its parent's realm on its parent's pipe endpoints, and fork is refused once
-   * a process has another lane, so it takes no ring reference of its own (`inheritHolds`).
+   * The child is a process of its own that may outlive its parent, so it takes its own ring
+   * reference on each held pipe end (`inheritHolds`) before it borrows the slot table, as a spawn
+   * child does; a refused reference retires it and leaves the parent as it was.
    */
-  enterForkChild(
+  async enterForkChild(
     parentContext: number,
     parentIncarnation: bigint,
     childContext: number,
     childTaskPid: number,
     authorityTag: number,
-  ): EnterForkChildResult {
+  ): Promise<EnterForkChildResult> {
     const parent = this.requireProcess(parentContext, parentIncarnation)
     this.assertUnusedContext(childContext)
     this.assertContextAvailable(childContext)
@@ -863,6 +863,12 @@ export class FsContextTable {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
       void childFds.retireContext().catch(() => {})
       throw err
+    }
+    await this.inheritHolds(parent, child)
+    if (!parent.alive || parent.incarnation !== parentIncarnation) {
+      child.fds.retireHolds()
+      await this.retireContext(child.context).catch(() => {})
+      throw new VfsErrnoError(Errno.ESRCH, `No such context ${parentContext}`)
     }
     const { writer } = parent.fds.detachSlotTable()
     if (writer) {
