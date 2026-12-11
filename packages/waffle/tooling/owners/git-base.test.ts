@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterAll, afterEach, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -15,16 +15,36 @@ afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
+/** An empty home, so no user configuration reaches the scratch repositories. */
+const home = mkdtempSync(join(tmpdir(), "waffle-git-base-home-"))
+afterAll(() => rmSync(home, { recursive: true, force: true }))
+
+/**
+ * Git's environment for the scratch repositories: no inherited `GIT_*` variable (such as a hook's
+ * `GIT_DIR` or `GIT_INDEX_FILE`) and no global or system configuration (such as `merge.ff = only`).
+ */
+const hermetic: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH,
+  HOME: home,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+}
+
 function git(cwd: string, args: readonly string[]): void {
   const identity = ["-c", "user.name=probe", "-c", "user.email=probe@example.invalid"]
   execFileSync("git", identity.concat("-c", "commit.gpgsign=false", args), {
     cwd,
+    env: hermetic,
     stdio: "ignore",
   })
 }
 
 function revParse(cwd: string, revision: string): string {
-  return execFileSync("git", ["rev-parse", revision], { cwd, encoding: "utf8" }).trim()
+  return execFileSync("git", ["rev-parse", revision], {
+    cwd,
+    env: hermetic,
+    encoding: "utf8",
+  }).trim()
 }
 
 function scratch(prefix: string): string {
@@ -79,7 +99,7 @@ interface Named {
 
 function pullRequestEnv(repo: string, { merge, head }: Named): NodeJS.ProcessEnv {
   return {
-    PATH: process.env.PATH,
+    ...hermetic,
     GIT_DIR: join(repo, ".git"),
     GITHUB_ACTIONS: "true",
     GITHUB_BASE_REF: "main",
@@ -101,7 +121,7 @@ test("resolveBaseRef forwards the supplied Git environment", () => {
   git(repo, ["commit", "--quiet", "-m", "base"])
   git(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"])
   const expected = revParse(repo, "HEAD")
-  expect(resolveBaseRef(nonGitDir, { GIT_DIR: join(repo, ".git") })).toBe(expected)
+  expect(resolveBaseRef(nonGitDir, { ...hermetic, GIT_DIR: join(repo, ".git") })).toBe(expected)
 })
 
 // CI merges the pull request into the base, then the base moves before the check reads it, and
