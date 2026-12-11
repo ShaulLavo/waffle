@@ -1,24 +1,39 @@
 import { expect, test } from "bun:test"
 import {
   encodeWireSockAddr,
+  NET_DOMAIN_INET4,
   NET_DOMAIN_UNIX,
   NET_PROTO_DEFAULT,
+  NET_PROTO_TCP,
   NET_SOCK_CLOEXEC,
+  NET_SOCK_NONBLOCK,
   NET_TYPE_STREAM,
 } from "../browser/net/socket-lane-layout.js"
-import { EBADF, ECONNRESET, EINTR, SUCCESS } from "../core/control/errno.js"
+import {
+  EBADF,
+  ECONNREFUSED,
+  ECONNRESET,
+  EINPROGRESS,
+  EINTR,
+  EPIPE,
+  SUCCESS,
+} from "../core/control/errno.js"
 import { EVENTTYPE_CLOCK, EVENTTYPE_FD_STATE } from "../core/wasi/constants.js"
 import { PollEvent } from "../core/wasi/poll-event.js"
 import { EVENTRWFLAGS_REVENTS, POLL_STATE_SHIFT } from "../core/wasi/poll-state.js"
 import { requestSignal, setSignalDisposition, SignalDisposition } from "../proc/signals.js"
 import { Signal } from "../proc/types.js"
 import { untilObserved } from "../testing/page-wait.js"
-import { createNetHarness, type SocketWorkerRig } from "./fixtures/n1-socket-harness.js"
+import {
+  createNetHarness,
+  startLoopbackListener,
+  type SocketWorkerRig,
+} from "./fixtures/n1-socket-harness.js"
 
 // poll_oneoff's FD_STATE subscription is Linux's pollfd with events 0: it waits for an error, a
 // hangup or a closed descriptor, and a descriptor that is only readable or writable never wakes it.
 // tests/fixtures/libc-poll-fd-state.c checks the same against native Linux in every engine.
-const { POLLERR, POLLHUP, POLLNVAL } = PollEvent
+const { POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL } = PollEvent
 const FD_USERDATA = 1
 const CLOCK_USERDATA = 2
 // A wait long enough to show a readable socket does not wake the poll; it bounds nothing.
@@ -41,14 +56,18 @@ function pollFdState(worker: SocketWorkerRig, fd: number, timeoutNs?: string) {
   })
 }
 
-function expectState(reply: PollReply, state: number, error: number) {
+function markedState(reply: PollReply, error: number): number {
   expect(reply.errno).toBe(SUCCESS)
   expect(reply.events).toHaveLength(1)
   const event = reply.events[0]!
   expect(event).toMatchObject({ userdata: FD_USERDATA, type: EVENTTYPE_FD_STATE, error })
   const { flags } = event
   expect(flags & EVENTRWFLAGS_REVENTS).toBe(EVENTRWFLAGS_REVENTS)
-  expect((flags >> POLL_STATE_SHIFT) & (POLLERR | POLLHUP | POLLNVAL)).toBe(state)
+  return (flags & ~EVENTRWFLAGS_REVENTS) >> POLL_STATE_SHIFT
+}
+
+function expectState(reply: PollReply, state: number, error: number) {
+  expect(markedState(reply, error) & (POLLERR | POLLHUP | POLLNVAL)).toBe(state)
 }
 
 async function unixPair(worker: SocketWorkerRig): Promise<[number, number]> {
@@ -196,4 +215,32 @@ test("a peer reset wakes a parked FD_STATE poll", async () => {
 
 test("a handled signal interrupts a parked FD_STATE poll and releases its watch", async () => {
   expect(await parkedPoll(Wake.SIGNAL)).toMatchObject({ errno: EINTR, events: [] })
+}, 30_000)
+
+test("FD_STATE leaves a refused loopback connection's error for the first send", async () => {
+  const h = await createNetHarness()
+  try {
+    const worker = await h.spawnWorker()
+    const { addr, fd: server } = await startLoopbackListener(worker)
+    expect(await worker.call({ op: "close", fd: server })).toMatchObject({ errno: SUCCESS })
+    const { errno, fd } = await worker.call<{ errno: number; fd: number }>({
+      op: "socket",
+      domain: NET_DOMAIN_INET4,
+      type: NET_TYPE_STREAM | NET_SOCK_NONBLOCK,
+      protocol: NET_PROTO_TCP,
+    })
+    expect(errno).toBe(SUCCESS)
+    expect(await worker.call({ op: "connect", fd, addr })).toMatchObject({ errno: EINPROGRESS })
+
+    const shut = POLLIN | POLLOUT | POLLHUP
+    const pending = await pollFdState(worker, fd, HANG_NS)
+    expect(markedState(pending, ECONNREFUSED)).toBe(shut | POLLERR)
+    const send = () => worker.call({ op: "send", fd, data: enc.encode("x"), flags: 0 })
+    expect(await send()).toMatchObject({ errno: ECONNREFUSED, sigpipeCount: 0 })
+    expect(await send()).toMatchObject({ errno: EPIPE, sigpipeCount: 1 })
+    const consumed = await pollFdState(worker, fd, HANG_NS)
+    expect(markedState(consumed, SUCCESS)).toBe(shut)
+  } finally {
+    await h.dispose()
+  }
 }, 30_000)
