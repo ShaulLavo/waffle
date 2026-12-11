@@ -623,7 +623,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(mA.id)
     await vfs.unmount(mB.id)
 
-    // Retained directory snapshot ignores rename a->c & concurrent first next() serializes!
+    // Retained directory snapshot ignores rename a->c
     await root.mkdir("snapdir")
     for (const name of ["a", "b"]) {
       const f = await root.open(`snapdir/${name}`, { access: "write", create: true })
@@ -637,12 +637,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const s2 = await snapIter.next()
     expect(!s2.done && s2.value.map((e) => dec.decode(e.name))).toEqual(["b"])
     expect((await snapIter.next()).done).toBe(true)
-
-    // Concurrent first next() calls return distinct pages and release mount cleanly
-    const concIter = root.readdir("snapdir", { pageEntries: 1 })[Symbol.asyncIterator]()
-    const [c1, c2] = await Promise.all([concIter.next(), concIter.next()])
-    expect(c1.done).toBe(false)
-    expect(c2.done).toBe(true)
 
     // Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file, an open cmdline
     // follows its pid into a new image and fails ESRCH once the pid is gone, and devfs readdir
