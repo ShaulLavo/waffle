@@ -386,7 +386,7 @@ function checkedForkExitOutcome(
 /**
  * Option A `FORK_EXIT`: atomically retires the child VFS context BEFORE turn C commits, then
  * activates the reserved terminal credit, publishes the preset outcome in place (`STARTED = 4n`)
- * on a row that names the forking image's context, skips `commandTransferFailed`, and posts
+ * on a row that names the child's context, skips `commandTransferFailed`, and posts
  * `OwnerPresetOutcomePayload`.
  */
 export async function serveForkExit(
@@ -417,10 +417,8 @@ export async function serveForkExit(
       reservation.pid,
       { kind: RowPublishKind.PRESET_OUTCOME, outcome },
       {
-        // The child ran in a copy of this image, so its zombie names the image's context. The
-        // key is fixed for the image's life, so it is the one the fork copied; `/proc` keeps the
-        // context's name and ids for the row after a later exec retires it.
-        contextKey: image.contextKey,
+        // The kernel retained the child's identity while this row was reserved.
+        contextKey: Number(reservation.childContextKey),
         armWitness: false,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, false, false),
       },
