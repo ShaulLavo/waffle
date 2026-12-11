@@ -65,8 +65,11 @@ export const RelayControl = {
   INTERRUPT: 0,
   /** Non-zero: the job is stopped, so a transfer parks until it clears. */
   STOP: 1,
-  /** How many operations the lane has answered, so a test whose thread is blocked can wait for one. */
-  ANSWERED: 2,
+  /**
+   * Counts each time the lane's current operation was served: answered, or a relayed transfer it
+   * makes found nothing to move and is about to wait. A test whose thread is blocked waits on it.
+   */
+  SERVED: 2,
 } as const
 export const RELAY_CONTROL_BYTES = 12
 
