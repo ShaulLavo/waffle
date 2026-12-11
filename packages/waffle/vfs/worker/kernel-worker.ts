@@ -243,6 +243,7 @@ export class VfsKernelWorkerHost {
       onLastFdClosed,
       onLastRef,
       endpointHolds: this.endpointHolds,
+      fifoPipes: () => this.endpointHolds.fifoPipes(),
       // A terminal table belongs to a context, so an exec predecessor's late retirement drops
       // only its own entry, never its successor's.
       onContextInherited: (sourceContext, childContext) => {
@@ -433,6 +434,9 @@ export class VfsKernelWorkerHost {
         return this.admitLane(req.id, req.context, req.caller)
       case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
         this.endpointHolds.serve()
+        return ok(req.id)
+      case KernelRequestType.ANSWER_PAGE_REQUEST:
+        this.page.answered(req.request, req.value)
         return ok(req.id)
       case KernelRequestType.ATTACH_LANE: {
         let registered = false

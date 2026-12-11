@@ -53,6 +53,7 @@ const DescriptionFlag = {
   APPEND: 32,
   DIRECTORY_WAKE: 64,
   VIA_CTTY: 128,
+  KERNEL_STATUS: 256,
 } as const
 
 /**
@@ -87,6 +88,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.append) flags |= DescriptionFlag.APPEND
   if (description.directoryWake) flags |= DescriptionFlag.DIRECTORY_WAKE
   if (description.viaCtty) flags |= DescriptionFlag.VIA_CTTY
+  if (description.kernelStatus) flags |= DescriptionFlag.KERNEL_STATUS
   view.setUint32(DescriptionLayout.FLAGS, flags, true)
   view.setUint32(DescriptionLayout.ACCESS, description.access, true)
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true)
@@ -125,6 +127,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     append: (flags & DescriptionFlag.APPEND) !== 0,
     directoryWake: (flags & DescriptionFlag.DIRECTORY_WAKE) !== 0,
     viaCtty: (flags & DescriptionFlag.VIA_CTTY) !== 0,
+    kernelStatus: (flags & DescriptionFlag.KERNEL_STATUS) !== 0,
   }
 }
 

@@ -4,6 +4,7 @@ import {
   Uint8ArrayConstructor,
   Uint32ArrayConstructor,
   atomicsAdd,
+  atomicsAnd,
   atomicsCompareExchange,
   atomicsLoad,
   atomicsOr,
@@ -44,6 +45,8 @@ export const RING_HEADER = 48
 export const SECTION_MASK = 0xff
 export const INCARNATION_SHIFT = 8
 export const LAST_INCARNATION = 0x7fffff
+/** The ring header word holding a home slot's incarnation, above its section bits. */
+export const RING_EPOCH_AT = 36
 export const RECLAIMING = -0x80000000
 const HOST_RESERVATION = -1
 const ABANDONED_RESERVATION = -1n
@@ -571,7 +574,7 @@ export class Ring {
     this.localConsumed = new BigInt64ArrayConstructor(buffer, offset + 16, 1)
     this.mapping = new Int32ArrayConstructor(buffer, offset + 24, 2)
     this.demand = new Int32ArrayConstructor(buffer, offset + 32, 1)
-    this.epoch = new Int32ArrayConstructor(buffer, offset + 36, 1)
+    this.epoch = new Int32ArrayConstructor(buffer, offset + RING_EPOCH_AT, 1)
     this.reservation = new BigInt64ArrayConstructor(buffer, offset + 40, 1)
     this.cellWords = registry?.cellWords
     this.capacity = space.capacity
@@ -825,6 +828,23 @@ export class Ring {
   }
   freezeWriter(): void {
     this.freeze(0)
+  }
+  /**
+   * Clear the published cursor's STOP by one CAS from `stoppedAt`, the exact stopped word the
+   * caller found the ring empty against. The local copy behind a mapped cell follows the win.
+   */
+  restartWriter(stoppedAt: bigint): boolean {
+    const mapped = this.hold(0)
+    try {
+      if (mapped === RETIRED) return false
+      const cursor = this.cursor(0, mapped)
+      if (atomicsCompareExchange(cursor, 0, stoppedAt, stoppedAt & ~STOP) !== stoppedAt)
+        return false
+      if (mapped > 0) atomicsAnd(this.localPublished, 0, ~STOP)
+      return true
+    } finally {
+      this.drop(mapped)
+    }
   }
   freezeReader(): void {
     this.freeze(1)

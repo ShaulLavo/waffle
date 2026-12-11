@@ -28,6 +28,7 @@ import {
   type MountFlags,
   type MountId,
   type MountType,
+  type NodeKind,
   type OpenOptions,
   type RootSymlinkPolicy,
   RootBinding,
@@ -372,7 +373,8 @@ export function buildSharedOfdState(params: {
   readonly driver: FilesystemDriver
   readonly flags: MountFlags
   readonly inode: InodeId
-  readonly directory: boolean
+  /** The opened inode's kind. */
+  readonly kind: NodeKind
   readonly options: OpenOptions
 }): SharedOfdState {
   return {
@@ -385,7 +387,8 @@ export function buildSharedOfdState(params: {
     },
     inode: params.inode,
     access: params.options.access,
-    directory: params.directory,
+    directory: params.kind === NodeKinds.DIRECTORY,
+    fifo: params.kind === NodeKinds.FIFO,
     append: Boolean(params.options.append),
     syncOnWrite: Boolean(params.options.sync),
     offset: 0n,
@@ -756,10 +759,10 @@ export function validateOpenTarget(params: {
   if (params.inode.kind === NodeKinds.DEVICE && isTtyDeviceId(params.inode.deviceId)) {
     throw new VfsErrnoError(Errno.ENOTSUP, "Character device requires TTY transport")
   }
-  // Every open of a FIFO inode ends here until FIFO open exists, before any description,
-  // reservation or rendezvous is made.
-  if (params.inode.kind === NodeKinds.FIFO) {
-    throw new VfsErrnoError(Errno.ENOTSUP, "FIFO open is not implemented")
+  // Only the kernel's FIFO open passes the intent: every other route fails closed here, before
+  // any description, reservation or rendezvous is made, instead of opening the FIFO as data.
+  if (params.inode.kind === NodeKinds.FIFO && !params.options.fifo) {
+    throw new VfsErrnoError(Errno.ENOTSUP, "This open path cannot open a FIFO")
   }
 }
 
