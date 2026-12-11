@@ -40,7 +40,6 @@ await runIsolatedPages({
   sources: {
     "/tests.js": "fast-exit-browser.ts",
     "/worker.js": "fixtures/fast-exit-worker.ts",
-    "/threads.js": "threads-runtime-browser.ts",
     ...runtimeHostRoutes,
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
@@ -50,9 +49,7 @@ await runIsolatedPages({
     const found: string[] = []
     // Kill at the first post carrying the sibling's ports, before the image runs guest code.
     const sibling = await page.evaluate(async () => {
-      const fixture: typeof import("./threads-runtime-browser.js") = await import(
-        "/threads.js" as string
-      )
+      const fixture: typeof import("./fast-exit-browser.js") = await import("/tests.js" as string)
       return fixture.runThreadsRuntime("kill-start")
     })
     let leaked = await liveAfterRetirement(page)
