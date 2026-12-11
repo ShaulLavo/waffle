@@ -1918,6 +1918,22 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+test("every browser runner step keeps its scratch under the runner's temp directory", () => {
+  // BrowserRunnerLifecycle puts its profiles and bundles under STORAGE_SCRATCH_ROOT; a hosted
+  // runner cannot create the local default.
+  const commands = ["bun run test:browser", "bun run programs:browser"]
+  const steps = Object.values(jobs).flatMap((job) => {
+    const jobSteps = record(job).steps
+    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
+  })
+  const runners = steps.filter((step) =>
+    commands.some((command) => String(step.run ?? "").includes(command)),
+  )
+  expect(runners.length).toBeGreaterThanOrEqual(3)
+  for (const step of runners)
+    expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
+})
+
 test("family acceptance runs in Chromium once every base family is built", () => {
   const families = ["coreutils", "findutils", "search", "sed"]
   for (const group of families)
