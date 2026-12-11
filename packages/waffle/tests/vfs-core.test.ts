@@ -116,6 +116,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [7],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         selfPid: () => 7,
         getProcess: (pid) => (pid === 7 ? proc : undefined),
       },
@@ -170,6 +173,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from(procs.keys()),
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) => (alive ? procs.get(pid) : undefined),
       },
@@ -651,6 +657,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [99],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 99 && !procGone
@@ -780,6 +789,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid >= 1 && pid <= 260

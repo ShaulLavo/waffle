@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js"
 import type { ProcfsHooks } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
@@ -89,6 +90,18 @@ export class ProcfsSource implements ProcfsHooks {
   selfPid(caller: CallerContext): number | undefined {
     const proc = this.contexts.getProcess(caller.contextKey)
     return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
+  }
+
+  setComm(caller: CallerContext, pid: number, bytes: Uint8Array): void {
+    const target = this.getProcess(pid)
+    if (!target) throw new VfsErrnoError(Errno.ESRCH, "Process was reaped")
+    const writer = this.contexts.getProcess(caller.contextKey)
+    if (writer?.taskPid !== pid)
+      throw new VfsErrnoError(Errno.EINVAL, "Cannot rename another process")
+    if (target.zombie || target.image !== writer.contextKey) {
+      throw new VfsErrnoError(Errno.ESRCH, "Process image has exited")
+    }
+    this.contexts.setComm(writer.context, bytes)
   }
 
   getProcess(pid: number): ProcfsProcessSnapshot | undefined {

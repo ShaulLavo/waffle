@@ -1,0 +1,98 @@
+import { afterEach, expect, test } from "bun:test"
+import { Errno, VfsErrnoError } from "../vfs/errno.js"
+import { requestedImage } from "../vfs/kernel/image-record.js"
+import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
+import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
+
+const ROOT = 20
+const CHILD = 21
+const CONTEXT = 31
+const encoder = new TextEncoder()
+const cleanup: (() => unknown)[] = []
+afterEach(async () => {
+  for (const step of cleanup.splice(0).toReversed()) await step()
+})
+
+async function fixture() {
+  const { call, table, engine } = await procfsKernelHost(cleanup)
+  const parent = table.createProcess({
+    context: ROOT,
+    task: { taskPid: ROOT },
+    caller: { ...ROOT_CALLER, uid: 1000, gid: 1000 },
+    image: requestedImage("/bin/parent", ["parent"]),
+  })
+  const rows = await mapProcRows(call, ROOT)
+  const open = async (caller: CallerContext, path: string, truncate = false) => {
+    const fd = await engine.openPath(path, { access: "readwrite", truncate }, caller)
+    cleanup.push(() => fd.close())
+    return fd
+  }
+  return { rows, table, engine, parent, open, text: kernelText(call) }
+}
+
+async function errorOf(operation: Promise<unknown>) {
+  try {
+    await operation
+  } catch (error) {
+    if (!(error instanceof VfsErrnoError)) throw error
+    return Object.keys(Errno).find((key) => Errno[key as keyof typeof Errno] === error.errno)
+  }
+  throw new Error("unexpected success")
+}
+
+test("comm writes match Linux for a live, zombie and reaped child", async () => {
+  const k = await fixture()
+  const child = k.table.createProcess({
+    context: CONTEXT,
+    task: { taskPid: CHILD },
+    caller: k.parent.caller,
+    image: requestedImage("/bin/child", ["child", "arg"]),
+  })
+  k.table.publishImage(CONTEXT, ["child", "arg"], "/bin/child")
+  const row = k.rows.add(CHILD, CONTEXT)
+  const path = `/proc/${CHILD}/comm`
+  const self = await k.open(child.caller, "/proc/self/comm", true)
+  expect(await k.text(path)).toBe("child\n")
+  expect(await self.write(encoder.encode("short\0tail"))).toBe(10)
+  const observer = await k.open(k.parent.caller, path)
+  const denied = () => errorOf(observer.write(encoder.encode("other")))
+  const live = `live ${await denied()} ${await k.text(path)}`
+  const own = await k.open(child.caller, path)
+  expect(await own.write(encoder.encode("0123456789abcdefghi"))).toBe(19)
+  expect(await k.text(`/proc/${CHILD}/status`)).toContain("Name:\t0123456789abcde\n")
+  expect(await k.text(`/proc/${CHILD}/stat`)).toContain("(0123456789abcde)")
+  expect(await k.text(`/proc/${CHILD}/cmdline`)).toBe("child\0arg\0")
+  expect(await k.engine.readlinkPath(`/proc/${CHILD}/exe`)).toEqual(encoder.encode("/bin/child"))
+  k.rows.exit(row)
+  const zombie = `zombie ${await denied()} ${await k.text(path)}`
+  k.rows.reap(row)
+  const reaped = `reaped ${await denied()} ${await errorOf(k.open(k.parent.caller, path))}\n`
+  const expected = await Bun.file(
+    new URL("./fixtures/procfs-comm.expected", import.meta.url),
+  ).text()
+  expect(live + zombie + reaped).toBe(expected)
+})
+
+test("a fork child's framed write changes just its own name once", async () => {
+  const k = await fixture()
+  const fork = k.table.enterForkChild(ROOT, k.parent.incarnation, CONTEXT, CHILD, 0)
+  cleanup.push(() => k.table.exitForkChild(fork.childContextKey, ForkExitMode.EXIT))
+  const child = k.table.requireProcess(fork.childContext)
+  k.rows.add(CHILD, child.context)
+  const own = await k.open(child.caller, "/proc/self/comm")
+  const frames = [encoder.encode("first"), encoder.encode("-second-part"), encoder.encode("tail")]
+  expect(await own.writeFramed(async () => frames.shift())).toBe(21)
+  expect(await k.text(`/proc/${CHILD}/comm`)).toBe("first-second-pa\n")
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("parent\n")
+})
+
+test("a read-only bind of procfs refuses even the writer's own comm", async () => {
+  const k = await fixture()
+  const root = await k.engine.openRoot("/proc")
+  cleanup.push(() => root.close())
+  await k.engine.bindMount(root, "/readonly", { readOnly: true, createMountPoint: true })
+  await expect(k.open(k.parent.caller, "/readonly/self/comm")).rejects.toMatchObject({
+    errno: Errno.EROFS,
+  })
+})

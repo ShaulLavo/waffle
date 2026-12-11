@@ -357,6 +357,8 @@ export interface InodeRecord {
   readonly dirRevision: bigint
   readonly inodeSealed: boolean
   readonly treeSealed: boolean
+  /** Refuse write access even for root, independently of the mount and permission bits. */
+  readonly readOnly?: boolean
   readonly magicLink?: boolean
   readonly deviceId?: string
   /** A character device's number in musl's `dev_t` layout; absent for every other inode. */
@@ -600,6 +602,16 @@ export interface FilesystemDriver {
    * driver without it serves each read from `readRange`.
    */
   renderFile?(context: CallerContext, inode: InodeId): Promise<Uint8Array>
+
+  /**
+   * One control write to a generated file. The driver consumes the frames as a single value.
+   * Such files have no stored contents to truncate at open and no write position.
+   */
+  writeControl?(
+    writer: CallerContext,
+    inode: InodeId,
+    source: Uint8Array | (() => Promise<Uint8Array | undefined>),
+  ): Promise<number>
 
   /**
    * Whether `inode` is a sequence the driver renders with no end to seek from, like a Linux

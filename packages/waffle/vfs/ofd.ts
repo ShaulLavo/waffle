@@ -102,6 +102,8 @@ export interface VfsOpenFile {
     pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
     options?: {
       readonly offset?: bigint
+      /** The dispatching lane may have inherited this description from a different process. */
+      readonly writer?: CallerContext
       readonly stageBuffer?: Uint8Array
       readonly nonBlock?: boolean
       readonly signal?: AbortSignal
@@ -400,11 +402,12 @@ export function createOpenFileHandle(
       if (shared.access === OpenAccess.READ) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"))
       }
+      const writer = shared.mount.driver.writeControl ? (opts?.writer ?? caller) : caller
       const stageBuf = opts?.stageBuffer
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset, stageBuf),
+            streamWriteToOfd(host, shared, writer, pullFrame, opts.offset, stageBuf),
           ),
         )
       }
@@ -415,7 +418,7 @@ export function createOpenFileHandle(
             const written = await streamWriteToOfd(
               host,
               shared,
-              caller,
+              writer,
               pullFrame,
               undefined,
               stageBuf,
@@ -773,6 +776,9 @@ async function streamWriteToOfd(
     }
   }
   assertWritableMount(shared.mount.flags)
+  if (shared.mount.driver.writeControl) {
+    return shared.mount.driver.writeControl(caller, shared.inode, pullFrame)
+  }
   if (stageBuffer && stageBuffer.byteLength > 0) {
     return stageAndPublishRegularWrite(
       host,
@@ -1004,6 +1010,9 @@ async function writeToOfd(
     }
   }
   assertWritableMount(shared.mount.flags)
+  if (shared.mount.driver.writeControl) {
+    return shared.mount.driver.writeControl(caller, shared.inode, bytes)
+  }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend)
   const offset = explicitOffset ?? shared.offset
 

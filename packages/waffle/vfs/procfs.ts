@@ -5,6 +5,7 @@ import {
   copyBytesFrom,
   parseDecimalUint,
 } from "./bytes.js"
+import { COMM_BYTES } from "./kernel/image-record.js"
 import { allocateDeviceId } from "./device-ids.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js"
 import {
@@ -62,6 +63,8 @@ export interface ProcfsHooks {
   selfPid(caller: CallerContext): number | undefined
   /** One consistent snapshot of `pid`, zombie included, or none once it is reaped. */
   getProcess(pid: number): ProcfsProcessSnapshot | undefined
+  /** Assign a name to the writer's current image. */
+  setComm(caller: CallerContext, pid: number, bytes: Uint8Array): void
   /** The last pid issued among the processes the kernel has run; it never goes down. */
   lastPid(): number
 }
@@ -146,7 +149,6 @@ const ENTRY_SHAPES: Readonly<Record<ProcTag, ProcEntryShape>> = {
   cmdline: { kind: "file", mode: 0o444, nlink: 1n },
   stat: { kind: "file", mode: 0o444, nlink: 1n },
   statm: { kind: "file", mode: 0o444, nlink: 1n },
-  // Linux lets the owner write `comm`; Waffle's `/proc` is read-only, so the write fails EROFS.
   comm: { kind: "file", mode: 0o644, nlink: 1n },
   fd_entry: { kind: "symlink", mode: 0o500, nlink: 1n, magicLink: true },
 }
@@ -172,7 +174,7 @@ function decodeProcIno(ino: InodeId): ProcBinding | undefined {
 let nextProcfsId = 1
 
 /**
- * Read-only virtual /proc filesystem; each `/proc/<pid>` file binds to the pid's lifetime. The
+ * Virtual /proc filesystem; each `/proc/<pid>` file binds to the pid's lifetime. The
  * machine-wide files come from `procfs-system.ts`.
  */
 export class ProcfsDriver implements FilesystemDriver {
@@ -180,7 +182,7 @@ export class ProcfsDriver implements FilesystemDriver {
   readonly volumeId: VolumeId
   readonly devId: bigint
   readonly rootInode: InodeId = INO_ROOT
-  readonly readOnlyDriver = true
+  readonly readOnlyDriver = false
 
   /** Every entry's timestamps: the kernel's boot, on the clock `/proc` counts time with. */
   private readonly bootTimeNs: bigint
@@ -343,8 +345,28 @@ export class ProcfsDriver implements FilesystemDriver {
     this.dirCursors.close(cursor)
   }
 
+  /** Linux comm_write accepts the whole write but copies only the leading task name. */
+  async writeControl(
+    writer: CallerContext,
+    inode: InodeId,
+    source: Uint8Array | (() => Promise<Uint8Array | undefined>),
+  ): Promise<number> {
+    const binding = decodeProcIno(inode)
+    if (binding?.tag !== "comm") throw new VfsErrnoError(Errno.EROFS, "Read-only procfs entry")
+    const prefix = new Uint8Array(COMM_BYTES)
+    let count = 0
+    let frame = typeof source === "function" ? await source() : source
+    while (frame?.byteLength) {
+      if (count < COMM_BYTES) prefix.set(frame.subarray(0, COMM_BYTES - count), count)
+      count += frame.byteLength
+      frame = typeof source === "function" ? await source() : undefined
+    }
+    if (count) this.hooks.setComm(writer, binding.pid, prefix)
+    return count
+  }
+
   async apply(_context: CallerContext, _tx: PreparedMutation): Promise<AppliedMutation> {
-    throw new VfsErrnoError(Errno.EROFS, "procfs is read-only")
+    throw new VfsErrnoError(Errno.EROFS, "Cannot mutate procfs storage")
   }
 
   async sync(throughMutation: bigint): Promise<SyncResult> {
@@ -525,7 +547,18 @@ export class ProcfsDriver implements FilesystemDriver {
     version: bigint,
   ): InodeRecord {
     const { kind, mode, nlink, magicLink } = shape
-    return this.makeRecord(ino, kind, mode, uid, gid, size, nlink, version, magicLink)
+    return this.makeRecord(
+      ino,
+      kind,
+      mode,
+      uid,
+      gid,
+      size,
+      nlink,
+      version,
+      magicLink,
+      shape !== ENTRY_SHAPES.comm,
+    )
   }
 
   private snapshotRootEntries(): readonly DirectoryEntry[] {
@@ -582,6 +615,7 @@ export class ProcfsDriver implements FilesystemDriver {
     nlink: bigint,
     version: bigint,
     magicLink?: boolean,
+    readOnly = true,
   ): InodeRecord {
     return {
       ino,
@@ -600,6 +634,7 @@ export class ProcfsDriver implements FilesystemDriver {
       contentVersion: `proc:c:${version.toString(16)}`,
       metadataVersion: `proc:m:${version.toString(16)}`,
       dirRevision: 1n,
+      readOnly,
       inodeSealed: true,
       treeSealed: true,
       ...(magicLink ? { magicLink: true } : {}),

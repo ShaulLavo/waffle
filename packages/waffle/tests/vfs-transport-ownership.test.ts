@@ -559,6 +559,9 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       {
         listPids: () => [42],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 42

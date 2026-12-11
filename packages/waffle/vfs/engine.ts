@@ -1501,6 +1501,7 @@ export class VfsEngine {
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
     const { mount, inode, caller } = target
+    if (mount.driver.writeControl) return file
     try {
       await this.inodeWrites.run(mount.driverRef.fsId, inode.ino, () =>
         this.runSerializedMutation(async () => {

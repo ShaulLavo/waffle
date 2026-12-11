@@ -304,8 +304,15 @@ or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memo
 `stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
 thread. A process's controlling terminal and its foreground group live in the process layer's
 TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
-`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
-but `/proc` is read-only, so writing it fails with `EROFS`.
+`ps -t` and `pgrep -t` find nothing.
+
+A process can rename itself by writing to `/proc/self/comm` or `/proc/<pid>/comm`. Each
+write sets the name in `comm`, `stat` and `status` to the first 15 bytes or up to the
+first NUL, whichever comes first. A trailing newline counts as part of the name.
+The write returns the full byte count. Opening with `O_TRUNC` alone leaves the name intact.
+The kernel checks the writer on every write, so writing another process's `comm` fails
+with `EINVAL` even on an inherited descriptor. After reap, a write on a held descriptor
+fails with `ESRCH`. Every other entry stays read-only.
 
 The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
 `meminfo` and `cpuinfo`, with `sys/kernel/pid_max` and `sys/kernel/osrelease`. Their numbers come
@@ -372,7 +379,7 @@ and a file opened in the window answers `ESRCH` if the parent exits before the a
 case where a live pid does. A new root is not listed until the owner binds its context. A read
 never waits for the attach. Once recorded, the program shows this way:
 
-- `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
+- `status` initially reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
   `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
   as `\n` and a backslash as `\\`, so a name cannot start a line of its own; other bytes print
   as they are.
@@ -386,8 +393,8 @@ never waits for the attach. Once recorded, the program shows this way:
 Until the program resolves, `readlink /proc/<pid>/exe` fails with `ENOENT` and `cmdline` holds
 the argv the spawn asked for, much as a Linux child shows its parent's image between `fork` and
 `execve`. The resolved record replaces the requested one whole, so a reader that sees `exe` also
-sees the resolved `cmdline`. Only the page that runs the process replaces it: `/proc` is
-read-only, and no request a guest can send changes another process's record or its own.
+sees the resolved `cmdline`. Only the page that runs the process can change its executable or argv.
+Writing `comm` leaves both intact.
 
 An embedder that runs its own guest as a root names that program with
 `adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks

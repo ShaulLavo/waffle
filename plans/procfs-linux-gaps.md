@@ -43,19 +43,6 @@ memory size, in pages, into a word of its directory row whenever the memory grow
 `statm` read it as `size` and `resident`. A growth is rare and already crosses the owner, so the
 write adds no hot-path work.
 
-## Writing `comm` fails `EROFS`
-
-Linux's `comm_write` (`base.c`) renames a task only when the writer is in its thread group
-(`same_thread_group(current, p)`): a process may rename itself through its own `comm`, and a
-write to any other process's `comm` fails `EINVAL`, even from the same user. The name is cut to
-`TASK_COMM_LEN - 1`, 15 bytes. `comm` has mode 0644 for that self-rename. Waffle reports the same
-mode, but `/proc` is mounted read-only, so the open for writing fails `EROFS`, as it would on a
-read-only Linux mount. That holds until a program needs the write: no traced `ps`, `top` or
-`pgrep` writes `comm`, and programs rename themselves with `prctl(PR_SET_NAME)`. Fix: let a
-process open its own `comm` for writing, route the write to the owner, which cuts it to 15 bytes
-and sets the image record's `comm` as `PR_SET_NAME` would, and fail `EINVAL` for any other
-process's.
-
 ## `stat` reports no controlling terminal
 
 `stat`'s `tty_nr` is 0 and `tpgid` is -1 for every process, so `ps` shows `?` in its `TTY`

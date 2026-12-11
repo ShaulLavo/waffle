@@ -1260,6 +1260,7 @@ export class VfsKernelDispatcher {
       )
       let end = 0n
       const writeOpts = {
+        writer: req.caller,
         ...(isPwrite ? { offset: req.arg1 } : {}),
         ...(canStage ? { stageBuffer: buf } : {}),
         // O_APPEND-style append: EOF placement and the resulting offset chosen under one lock.
