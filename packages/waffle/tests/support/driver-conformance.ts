@@ -19,9 +19,30 @@ interface DriverUnderTest {
   readonly dispose?: () => Promise<void>
 }
 
+/** What a captured revision guarantees once its file changes. */
+export const RevisionModel = {
+  /** The revision keeps the bytes it captured. */
+  FROZEN: "frozen",
+  /** A read through the revision fails with `ESTALE`. */
+  VALIDATED: "validated",
+} as const
+export type RevisionModel = (typeof RevisionModel)[keyof typeof RevisionModel]
+
+/**
+ * Where a driver's behaviour legitimately differs from tmpfs. Each field changes what a case
+ * expects; no case is skipped.
+ */
+interface DriverCapabilities {
+  readonly revisions: RevisionModel
+}
+
+const DEFAULT_CAPABILITIES: DriverCapabilities = { revisions: RevisionModel.FROZEN }
+
 /** A storage driver under test. `open` builds a fresh driver for one engine. */
 export interface ConformanceDriver {
   readonly name: string
+  /** Defaults to tmpfs's behaviour, `DEFAULT_CAPABILITIES`. */
+  readonly capabilities?: Partial<DriverCapabilities>
   open(engine: VfsEngine): Promise<DriverUnderTest>
 }
 
@@ -80,6 +101,25 @@ export async function readAllBytes(file: {
   return merged
 }
 
+/** Check what a revision captured before a write reads now, under the driver's revision model. */
+async function expectRevisionKept(
+  rev: { read(into: Uint8Array, offset: bigint): Promise<number>; close(): Promise<void> },
+  captured: string,
+  model: RevisionModel,
+): Promise<void> {
+  const buf = new Uint8Array(captured.length + 1)
+  try {
+    if (model === RevisionModel.VALIDATED) {
+      await expectErrno(rev.read(buf, 0n), Errno.ESTALE)
+      return
+    }
+    const n = await rev.read(buf, 0n)
+    expect(dec.decode(buf.subarray(0, n))).toBe(captured)
+  } finally {
+    await rev.close()
+  }
+}
+
 async function writeBytes(root: Root, path: string, bytes: Uint8Array): Promise<void> {
   const fd = await root.open(path, { access: "write", create: true, truncate: true })
   await fd.write(bytes)
@@ -135,7 +175,13 @@ async function race(
 async function readIndexOnce(root: Root, valid: ReadonlySet<string>): Promise<readonly string[]> {
   await root.stat("index")
   const fd = await root.open("index", { access: "read" })
-  const text = dec.decode(await readAllBytes(fd).finally(() => fd.close()))
+  let read: Uint8Array
+  try {
+    read = await readAllBytes(fd)
+  } finally {
+    await fd.close()
+  }
+  const text = dec.decode(read)
   const { bytes } = await root.readFile("index")
   const fdFailure = valid.has(text) ? [] : [`fd read saw ${text.slice(0, 24)}`]
   const fileFailure = valid.has(dec.decode(bytes)) ? [] : ["readFile saw a partial payload"]
@@ -147,6 +193,7 @@ async function readIndexOnce(root: Root, valid: ReadonlySet<string>): Promise<re
  * own engine and reaches it only through the engine's public calls.
  */
 export function describeDriverConformance(driver: ConformanceDriver): void {
+  const capabilities = { ...DEFAULT_CAPABILITIES, ...driver.capabilities }
   const teardowns: (() => Promise<void>)[] = []
 
   async function mountUnderTest(): Promise<VfsEngine> {
@@ -222,7 +269,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         await root.mkdir("dir")
         await expectErrno(root.link("dir", "dir-link"), Errno.EPERM)
 
-        // A revision captured before a write keeps the bytes it captured.
+        // A revision captured before a write keeps the bytes it captured, or refuses to read.
         const rev = await root.openRevision("a.txt")
         await f1.write(enc.encode(" world"))
 
@@ -235,10 +282,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         await f1.seek(0n, "start")
         expect(dec.decode(await readAllBytes(f1))).toBe("hello world")
 
-        const revBuf = new Uint8Array(16)
-        const revRead = await rev.read(revBuf, 0n)
-        expect(dec.decode(revBuf.subarray(0, revRead))).toBe("hello")
-        await rev.close()
+        await expectRevisionKept(rev, "hello", capabilities.revisions)
 
         // A write far past EOF leaves a hole that reads as zeroes.
         const sparse = await root.open("sparse.bin", {
@@ -296,7 +340,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         const r1 = new Uint8Array(1)
         const r2 = new Uint8Array(1)
         await Promise.all([dupA.read(r1), dupB.read(r2)])
-        expect([dec.decode(r1), dec.decode(r2)].sort()).toEqual(["A", "B"])
+        expect([dec.decode(r1), dec.decode(r2)].toSorted()).toEqual(["A", "B"])
         expect((await dupA.stat()).size).toBe(2n)
         await dupA.close()
         await dupB.close()
@@ -566,7 +610,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         const modBatch = batches[2]
         expect(modBatch?.kind).toBe("changes")
         if (modBatch?.kind === "changes") {
-          const paths = modBatch.changes.map((c) => dec.decode(c.path)).sort()
+          const paths = modBatch.changes.map((c) => dec.decode(c.path)).toSorted()
           expect(paths).toEqual(["alias.txt", "sub/orig.txt"])
         }
         const renBatch = batches[3]

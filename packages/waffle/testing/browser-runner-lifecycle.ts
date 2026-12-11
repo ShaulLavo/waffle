@@ -451,7 +451,7 @@ export class BrowserRunnerLifecycle {
       await this.stopContexts(failures)
       await this.stopBrowsers(failures)
       try {
-        this.server?.stop(true)
+        await this.server?.stop(true)
       } catch (error) {
         failures.push(error)
       }

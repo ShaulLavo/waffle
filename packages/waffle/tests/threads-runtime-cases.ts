@@ -33,6 +33,8 @@ export function isRuntimeThreadRegression(value: unknown): value is RuntimeThrea
   return runtimeThreadRegressions.some((selected) => selected === value)
 }
 
-export function stockThreadCase(selected: BrowserRuntimeThreadCase): boolean {
+export function stockThreadCase(
+  selected: BrowserRuntimeThreadCase,
+): selected is "pair" | "repeat" | "nested" {
   return selected === "pair" || selected === "repeat" || selected === "nested"
 }

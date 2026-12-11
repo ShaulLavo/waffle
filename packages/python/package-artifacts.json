@@ -6,7 +6,8 @@
     "assets/wasi-libc.NOTICES.txt",
     "assets/python-licenses.json",
     "assets/python-build.json",
-    "assets/python-program.json"
+    "assets/python-program.json",
+    "assets/python-prepared.ts"
   ],
   "payloadManifest": "assets/python-stdlib.json",
   "scriptTemplates": [

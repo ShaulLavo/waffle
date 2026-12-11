@@ -7,7 +7,7 @@ import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js"
 const restores: (() => void)[] = []
 
 afterEach(() => {
-  for (const restore of restores.splice(0).reverse()) restore()
+  for (const restore of restores.splice(0).toReversed()) restore()
 })
 
 interface HookableRequest {

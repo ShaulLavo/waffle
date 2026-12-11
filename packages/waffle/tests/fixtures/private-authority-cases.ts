@@ -430,7 +430,7 @@ export function liveObservationToken(
 export function liveObservationIteration(
   observers: readonly import("../../proc/observation.js").ProcessObserver[],
 ): void {
-  observers.forEach((observer) => observer.read())
+  for (const observer of observers) observer.read()
 }
 
 interface DescriptorSlotEntry {

@@ -154,7 +154,7 @@ test("runtime lazily memoizes networking and projects only live helper capabilit
     expect(Object.isFrozen(network)).toBe(true)
     const ring = createRing()
     const helper = network.createHelper({ ring, fetch: noFetch })
-    expect(Object.keys(helper).sort()).toEqual(
+    expect(Object.keys(helper).toSorted()).toEqual(
       [
         "handle",
         "dispose",
@@ -163,7 +163,7 @@ test("runtime lazily memoizes networking and projects only live helper capabilit
         "connect",
         "notifyFileChanged",
         "changeFile",
-      ].sort(),
+      ].toSorted(),
     )
     expect(Object.isFrozen(helper)).toBe(true)
     const secondRing = createRing()

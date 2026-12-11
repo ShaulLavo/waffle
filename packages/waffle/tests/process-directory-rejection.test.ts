@@ -9,7 +9,7 @@ import {
   type VfsIdentity,
 } from "../vfs/runtime-bridge.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
-import { PipeEndpoint, PipeErrno } from "../proc/pipes.js"
+import { type PipeEndpoint, PipeErrno } from "../proc/pipes.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessTable } from "../proc/table.js"
 import { readExecCompletion } from "../proc/exec.js"

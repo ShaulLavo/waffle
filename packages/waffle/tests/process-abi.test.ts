@@ -36,7 +36,7 @@ const encoder = new TextEncoder(),
   decoder = new TextDecoder()
 const cleanups: (() => void)[] = []
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) cleanup()
 })
 function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTable) {
   const fs = new TestVfs(),

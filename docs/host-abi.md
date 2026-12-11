@@ -63,6 +63,13 @@ store. It still checks and records everything the rewrite path does:
 Any mismatch, a malformed receipt, or a receipt from another tool revision is `ENOEXEC`.
 Prepared bytes can't be prepared again, so a receipt from another revision names the rebuild.
 
+Registration copies the receipt and freezes the copy, so a page that changes its receipt object
+afterwards doesn't change what the loader checks. Registration only copies it: a receipt that
+isn't plain data, such as one holding a function, is a `TypeError` when the program is
+registered, while a receipt with a wrong shape is `ENOEXEC` when the program loads. This keeps
+the load path the one place that reads a receipt, at the cost of reporting a malformed receipt
+on first exec rather than at registration.
+
 A receipt pins the bytes, the way a subresource integrity hash does, but it does not prove they
 are the tool's output: that is the page's claim. The import check shows the instrumentation
 imports are there, not that the checkpoints are. A prepared module stays interruptible, so the
@@ -456,7 +463,13 @@ these names before the filesystem, a filesystem entry at one of them answers `st
 open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
 `fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
 device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode on the device
-number of the runtime's own files, described with [file identity](#file-identity).
+number of the runtime's own files, described with [file identity](#file-identity). When the
+entry there is a character device numbered 1:3, such as devfs's node, every null device descriptor
+is that node: `fd_filestat_get` of one, however it was opened, inherited or passed, reports what
+`path_filestat_get` of the name does, as Linux reports the device node's inode. `fd_filestat_get`
+looks the name up when it runs, through the same lookup `path_filestat_get` uses. Any other entry
+there, such as a regular file, leaves the descriptor on the runtime's own null inode, while
+`path_filestat_get` reports the entry.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -1963,6 +1976,8 @@ Replacing `runtime_proc.{access_start,access_take,access_cancel}` and poll kind 
 synchronous `runtime_proc.exec_access` requires `waffleHostInterface` 6.
 The 96-byte extended filestat, which adds a character device's number, requires
 `waffleHostInterface` 7.
+Prepared programs from wafflify revision 3, whose compact captures and grouped region stubs
+change `process()` output, require `waffleHostInterface` 8.
 
 Runtime instances that share memory must be the same build. A host page and a worker bundled
 with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
@@ -2240,10 +2255,11 @@ is on major 0, as Linux numbers the filesystems it makes up itself:
 | 0:3 … | Each other filesystem instance in the order it is created: the root store, each tmpfs mount such as `/tmp` and `/run`, and procfs |
 
 Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
-differ in `dev`. A terminal's descriptor reports devfs's device and the inode of its devfs node,
-so `fd_filestat_get` of `/dev/ptmx`, `/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of
-the name. Pipes and sockets report device 0, which no filesystem takes, so they never match a
-file. Linux instead gives them nonzero devices on its own pipe and socket filesystems.
+differ in `dev`. A device has no inode of its own: its devfs node is the inode both a stat of the
+name and an fstat of an open descriptor report, so `fd_filestat_get` of `/dev/null`, `/dev/ptmx`,
+`/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of the name. Pipes and sockets report
+device 0, which no filesystem takes, so they never match a file. Linux instead gives them nonzero
+devices on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,

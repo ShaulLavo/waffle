@@ -30,10 +30,13 @@ import {
   restoreProgramSnapshot,
   verifyProgramSnapshot,
 } from "./program-staged-cache.ts"
+import { preparedFixture } from "./program-derivation-fixture.ts"
+import { preparedReceiptOf, preparedReference } from "./program-wafflify.ts"
 import { sha256, stagedProgramFamilies, type StagedProgramFamily } from "./staged-cache-snapshot.ts"
 
 // Minimal valid WebAssembly module without a name section (`\0asm\x01\0\0\0`).
 const minimalWasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+const preparedWasm = preparedFixture(minimalWasm)
 const workspaceRoot = resolve(import.meta.dirname, "..")
 
 function withScratch(fn: (root: string) => void): void {
@@ -45,9 +48,10 @@ function withScratch(fn: (root: string) => void): void {
   }
 }
 
-function makeReceipt(rawBytes: Uint8Array, finalBytes: Uint8Array) {
+function makeReceipt(rawBytes: Uint8Array, strippedBytes: Uint8Array) {
   const inputId = programBytesIdentity(rawBytes)
-  const outputId = programBytesIdentity(finalBytes)
+  const strippedId = programBytesIdentity(strippedBytes)
+  const outputId = programBytesIdentity(preparedWasm.bytes)
   return {
     operation: "optimize-and-strip-program",
     input: inputId,
@@ -61,7 +65,7 @@ function makeReceipt(rawBytes: Uint8Array, finalBytes: Uint8Array) {
         format: 1,
         stage: "wasm-opt-before-name-strip",
         input: inputId,
-        output: outputId,
+        output: strippedId,
         optimizer: {
           policy: programOptimizationPolicy,
           version: programOptimizer.version,
@@ -73,9 +77,10 @@ function makeReceipt(rawBytes: Uint8Array, finalBytes: Uint8Array) {
       },
       {
         operation: "strip-wasm-name-sections",
-        input: outputId,
-        output: outputId,
+        input: strippedId,
+        output: strippedId,
       },
+      preparedWasm.operation,
     ],
   }
 }
@@ -98,14 +103,25 @@ function seedFamilyWorkspace(root: string, family: StagedProgramFamily) {
       writeFileSync(`${rawPath}.locales.json`, JSON.stringify({ program: program.name }) + "\n")
     }
     const receipt = makeReceipt(rawBytes, minimalWasm)
-    writeFileSync(resolve(distDir, `${program.name}.wasm`), minimalWasm)
-    writeFileSync(resolve(distDir, `${program.name}.wasm.gz`), gzipSync(minimalWasm))
-    writeFileSync(resolve(distDir, `${program.name}.wasm.br`), brotliCompressSync(minimalWasm))
+    writeFileSync(resolve(distDir, `${program.name}.wasm`), preparedWasm.bytes)
+    writeFileSync(resolve(distDir, `${program.name}.wasm.gz`), gzipSync(preparedWasm.bytes))
+    writeFileSync(
+      resolve(distDir, `${program.name}.wasm.br`),
+      brotliCompressSync(preparedWasm.bytes),
+    )
     writeFileSync(
       resolve(distDir, `${program.name}-program.json`),
       JSON.stringify(receipt, null, 2) + "\n",
     )
-    artifactFiles.push(`dist/${program.name}.wasm`, `dist/${program.name}-program.json`)
+    writeFileSync(
+      resolve(distDir, `${program.name}-prepared.ts`),
+      preparedReference(program.name, preparedReceiptOf(receipt)),
+    )
+    artifactFiles.push(
+      `dist/${program.name}.wasm`,
+      `dist/${program.name}-program.json`,
+      `dist/${program.name}-prepared.ts`,
+    )
   }
   if (family === "tar" || family === "awk" || family === "git-wasi") {
     const sizesName = family === "git-wasi" ? "git.sizes.json" : `${family}.sizes.json`

@@ -15,6 +15,7 @@ import {
 } from "../outcome.js"
 import { requestSignal, terminateSignal } from "../signals.js"
 import { describeStartError } from "../start-diagnostic.ts"
+import { joinStarted, type StartedPart } from "./join-started.js"
 import { SpawnFinalizerState, appendDistinctErrors } from "./spawn-finalizer.js"
 import {
   JobLifetimeState,
@@ -24,7 +25,7 @@ import {
   type ProcessTable,
 } from "../table.js"
 import {
-  CommandPrograms,
+  type CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,
@@ -457,14 +458,11 @@ export class ProcessRetirement {
       retainReplacementCleanup(record, cancelled)
       void cancelled.catch((error) => this.host.report(error))
     }
-    let owned: Promise<void> | undefined
     let fenceFailed = false
-    try {
-      owned = this.closeOwnedJobs(record, winner)
-    } catch (error) {
-      fenceFailed = true
-      this.failRetirementFence(record, error)
-    }
+    const owned = this.closeOwnedJobs(record, winner)
+    // The quiescence fence reports a failure; until it joins `owned`, a later synchronous throw
+    // here must not leave that rejection unhandled.
+    void owned?.catch(() => {})
     const hooks = Array.from(record.revocations)
     record.revocations.clear()
     for (const hook of hooks) this.runRevocation(record, hook)
@@ -565,10 +563,14 @@ export class ProcessRetirement {
         this.failRetirementFence(record, error)
       }
     }
-    if (!fenceFailed) {
-      if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
-      else safe()
+    if (fenceFailed) {
+      // The retirement already failed closed. Its fence can still fail for another reason, which
+      // is reported; the recorded failure is not.
+      if (quiescence) void quiescence.catch((error) => this.reportLateFenceFailure(record, error))
+      return
     }
+    if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
+    else safe()
   }
   private finalizePublishedRecord(
     record: ProcessRecord,
@@ -673,7 +675,11 @@ export class ProcessRetirement {
     const processQuiesce = this.processQuiescence.get(record.pid)
     this.processQuiescence.delete(record.pid)
     const pending: Promise<void>[] = []
-    this.collectHostQuiescence(record.pid, Boolean(processQuiesce || owned), pending)
+    this.collectHostQuiescence(
+      record.pid,
+      processQuiesce !== undefined || owned !== undefined,
+      pending,
+    )
     if (processQuiesce) pending.push(processQuiesce)
     if (owned) pending.push(owned)
     if (pending.length === 0) return undefined
@@ -741,6 +747,15 @@ export class ProcessRetirement {
       record.revocationFailure ??= { error }
       this.host.report(error)
     }
+  }
+  /** Reports each failure in `error` that the record's failed retirement has not reported. */
+  private reportLateFenceFailure(record: ProcessRecord, error: unknown): void {
+    const reported: unknown[] = []
+    if (record.retirement?.kind === "failed")
+      appendDistinctErrors(reported, record.retirement.error)
+    const late: unknown[] = []
+    appendDistinctErrors(late, error)
+    for (const failure of late) if (!reported.includes(failure)) this.host.report(failure)
   }
   private failRetirementFence(record: ProcessRecord, error: unknown): void {
     record.retirement = { kind: "failed", error }
@@ -898,7 +913,17 @@ export class ProcessRetirement {
   /** Every live owned job is shared: its directory owner closes or disarms it, and the page pump
    * mirrors that state here. The supervisor still closes collected jobs it captured attached. */
   private closeOwnedJobs(owner: ProcessRecord, result: ProcessExit): Promise<void> | undefined {
-    const pending: Promise<void>[] = []
+    // A cleanup that throws still leaves every closure and cleanup begun before it joined.
+    return joinStarted((pending) => {
+      this.startOwnedClosures(owner, result, pending)
+      for (const cleanup of this.ownedCleanup) pending.push(cleanup(owner.pid, result))
+    })
+  }
+  private startOwnedClosures(
+    owner: ProcessRecord,
+    result: ProcessExit,
+    pending: StartedPart[],
+  ): void {
     for (const job of this.collectedOwned.values()) {
       if (job.ownerPid !== owner.pid) continue
       if (result.kind !== ProcessExitKind.SIGNALED) {
@@ -908,11 +933,6 @@ export class ProcessRetirement {
       job.lifetimeState = JobLifetimeState.CLOSING
       pending.push(this.ownedClosure(owner.pid, job))
     }
-    for (const cleanup of this.ownedCleanup) {
-      const work = cleanup(owner.pid, result)
-      if (work) pending.push(work)
-    }
-    return pending.length ? Promise.all(pending).then(() => {}) : undefined
   }
   /** Completion rescans for late-adopted jobs; each captured job keeps one closure barrier. */
   private ownedClosure(owner: number, job: ProcessJob): Promise<void> {

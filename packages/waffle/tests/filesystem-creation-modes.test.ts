@@ -16,7 +16,7 @@ import {
 // the extended filestat.
 const cleanup: (() => void)[] = []
 afterEach(() => {
-  for (const stop of cleanup.splice(0).reverse()) stop()
+  for (const stop of cleanup.splice(0).toReversed()) stop()
 })
 
 const O_CREAT = 1

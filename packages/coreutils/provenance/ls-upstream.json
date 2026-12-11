@@ -5,6 +5,6 @@
   "archiveSha256": "062cee52c508b4d2ab59907a97f610460e8147583b2b2772d66d634db22398c5",
   "crate": "src/uu/ls",
   "entry": "uucore::bin!(uu_ls)",
-  "localChanges": "No upstream edits. The wrapper sets libc cwd from the shell's PWD before calling upstream main.",
+  "localChanges": "Vendored in ../vendor/uutils-ls with wasi.patch, recorded in that directory's provenance.json: on WASI the file type, permission bits, -F marks and colors come from libc's st_mode. The wrapper sets libc cwd from the shell's PWD before calling uu_ls.",
   "license": "MIT"
 }

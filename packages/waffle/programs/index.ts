@@ -464,13 +464,22 @@ function trackedCommand(
   }
 }
 
+/**
+ * The embedder's launcher, or Waffle's own Preview 1 launcher, built only when the embedder gave
+ * none. A `null` from an untyped caller is kept, so the check after it refuses it.
+ */
+function launcherFor(custom: GuestLauncher | undefined, runtime: Runtime): GuestLauncher {
+  if (custom === undefined) return programLauncher(runtime)
+  return custom
+}
+
 function registerAdapters(
   installed: Installed,
   entries: readonly Entry[],
   options: InstallProgramsOptions,
 ) {
   const custom = options.launcher
-  const launch = custom === undefined ? programLauncher(installed.runtime) : custom
+  const launch = launcherFor(custom, installed.runtime)
   if (typeof launch !== "function") throw new TypeError("Program launcher is required")
   const install = ++installs
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>()

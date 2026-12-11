@@ -19,7 +19,16 @@ scope.postMessage = (message, transfer) => {
   if (transfer) nativePost(message, transfer)
   else nativePost(message)
 }
-scope.onmessage = async ({ data }) => {
+scope.onmessage = ({ data }) => {
+  // A failed bootstrap is rethrown as this worker's uncaught error, as a synchronous throw would be.
+  serve(data).catch((error: unknown) =>
+    queueMicrotask(() => {
+      throw error
+    }),
+  )
+}
+
+async function serve(data: RuntimeWorkerRequest | ObservedPreview1Bootstrap): Promise<void> {
   const { bootstrap, bootstrapObservedPreview1, preview1Executor } =
     await import("../../browser/worker.js")
   if (!Array.isArray(data)) {

@@ -88,6 +88,6 @@ for (;;) {
   const module = await input.frame()
   if (!header || !module) break
   const options = JSON.parse(decoder.decode(header)) as Header
-  output.write(options.facts ? answer(Status.Facts, facts()) : rewrite(options, module))
+  await output.write(options.facts ? answer(Status.Facts, facts()) : rewrite(options, module))
   await output.flush()
 }

@@ -17,7 +17,7 @@ import {
   ENXIO,
 } from "./control/errno.js"
 import type { Descriptor, DescriptorTable } from "./descriptors.js"
-import { createSyntheticFile } from "./devices.js"
+import { createSyntheticFile, NULL_DEVICE_PATH } from "./devices.js"
 import { resolvePath } from "./embedder-paths.js"
 import type {
   FileStat,
@@ -255,7 +255,7 @@ function descriptorPath(path: string): number | undefined {
 }
 
 function devicePath(path: string): "null" | undefined {
-  return path === "/dev/null" ? SyntheticName.NULL : undefined
+  return path === NULL_DEVICE_PATH ? SyntheticName.NULL : undefined
 }
 
 /** One step of the alias walk. `prefix` is the entry's guest path when the walk knows it, which

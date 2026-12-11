@@ -68,10 +68,10 @@ function stepLength(step: Step): number {
 function prepare(memory: WebAssembly.Memory, steps: readonly Step[]): void {
   const view = new DataView(memory.buffer)
   new Uint8Array(memory.buffer, ERRNOS, BUFFERS + steps.length * 16 - ERRNOS).fill(0)
-  steps.forEach((step, index) => {
+  for (const [index, step] of steps.entries()) {
     view.setUint32(iovec(index), buffer(index), true)
     view.setUint32(iovec(index) + 4, stepLength(step), true)
-  })
+  }
 }
 
 /** Each step's errno, its offset or byte count, and the bytes its buffer received. */

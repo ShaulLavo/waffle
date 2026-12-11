@@ -28,6 +28,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-awk.ts",
     "build:native": "node scripts/build-awk.ts --native",
@@ -50,5 +53,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

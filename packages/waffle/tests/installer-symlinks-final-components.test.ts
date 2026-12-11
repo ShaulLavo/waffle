@@ -12,7 +12,7 @@ const encoder = new TextEncoder()
 const READ = 2n,
   WRITE = 64n
 afterEach(() => {
-  for (const stop of cleanup.splice(0).reverse()) stop()
+  for (const stop of cleanup.splice(0).toReversed()) stop()
 })
 
 function resolved(fs: TestVfs, path: string, follow = false) {

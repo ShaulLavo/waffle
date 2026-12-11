@@ -49,9 +49,7 @@ test("a never-resolving page evaluation has bounded grace, then real resources c
           },
           {
             name: "listenerStopped",
-            run: () => {
-              server!.stop(true)
-            },
+            run: () => server!.stop(true),
           },
           { name: "scratchRemoved", run: () => rm(scratch!, { recursive: true, force: true }) },
         ])
@@ -74,12 +72,12 @@ test("a never-resolving page evaluation has bounded grace, then real resources c
       reusePort: false,
       fetch: () => new Response("rebound"),
     })
-    probe.stop(true)
+    await probe.stop(true)
     const durable = await Bun.file(join(reportScratch, "failure.json")).json()
     expect(durable.error).toBe("deadline exceeded")
     expect(durable.cleanup[0].ok).toBe(false)
   } finally {
-    server?.stop(true)
+    await server?.stop(true)
     if (scratch) await rm(scratch, { recursive: true, force: true })
     if (reportScratch) await rm(reportScratch, { recursive: true, force: true })
   }

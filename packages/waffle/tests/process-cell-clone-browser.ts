@@ -140,7 +140,7 @@ export async function browserBrokerCellClone(): Promise<void> {
       descriptors.dispose()
       await broker.dispose()
     } finally {
-      filesystem.dispose()
+      await filesystem.dispose()
     }
   }
 }

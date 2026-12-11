@@ -710,10 +710,10 @@ test("the unchanged peer must own a presenter in every snapshot", () => {
 test("replayed old completions cannot count as fresh screenshot-bracket work", () => {
   for (const index of all) {
     rejects((value) => {
-      value.phases[index]!.service.fairness.queue.forEach((item) => {
+      for (const item of value.phases[index]!.service.fairness.queue) {
         item.settlement.at = 1
         item.start = 0
-      })
+      }
     }, /fresh native peer observation/)
   }
 })

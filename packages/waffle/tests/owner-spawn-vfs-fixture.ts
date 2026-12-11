@@ -386,7 +386,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
       for (const worker of owner.workers) worker.payloads.delete(stopped.pid)
     },
     async dispose() {
-      for (const step of cleanup.splice(0).reverse()) await step()
+      for (const step of cleanup.splice(0).toReversed()) await step()
     },
   }
 }

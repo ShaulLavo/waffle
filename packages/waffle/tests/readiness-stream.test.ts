@@ -20,7 +20,7 @@ import { pollEventFlags } from "../core/wasi/poll-state.js"
 const ALL = (1n << 29n) - 1n
 const cleanups: (() => void)[] = []
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) cleanup()
 })
 type Wait = (word: Int32Array, expected: number, milliseconds: number) => void
 function fixture(options: Partial<WasiOptions> & { wait?: Wait; interrupt?: Int32Array } = {}) {

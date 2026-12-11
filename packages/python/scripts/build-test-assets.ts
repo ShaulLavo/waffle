@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import {
   compilePythonWasi,
@@ -7,11 +7,17 @@ import {
   stagePythonPayload,
   withPythonWorkspace,
 } from "./build-python.ts"
+import {
+  preparedModuleSuffix,
+  preparedReference,
+  wafflifyPreparation,
+} from "../../../tools/program-wafflify.ts"
 
 // Configures, compiles and links python.wasm against the pinned Waffle sysroot, verifies the
-// guest, and writes it with the stdlib manifest and payload tree into OUTPUT, the layout the
-// browser gates serve from `assets/`. The assets carry no producer receipt and are not
-// qualified: releases stage a qualified artifact with scripts/stage-assets.ts instead.
+// guest, prepares it with the wafflify CLI, and writes it with its prepared receipt module, the
+// stdlib manifest and payload tree into OUTPUT, the layout the browser gates serve from
+// `assets/`. The assets carry no producer receipt and are not qualified: releases stage a
+// qualified artifact with scripts/stage-assets.ts instead.
 const [destination, parent] = process.argv.slice(2)
 assert.ok(destination, "Usage: node scripts/build-test-assets.ts OUTPUT [WORK_PARENT]")
 const output = resolve(destination)
@@ -20,7 +26,12 @@ await withPythonWorkspace(resolve(parent ?? familyTargetRoot), async (work) => {
   const { initialLib, host, guest } = await compilePythonWasi(work)
   mkdirSync(output, { recursive: true })
   try {
-    copyFileSync(guest, resolve(output, "python.wasm"))
+    const { bytes, operation } = wafflifyPreparation.prepare(readFileSync(guest))
+    writeFileSync(resolve(output, "python.wasm"), bytes)
+    writeFileSync(
+      resolve(output, `python${preparedModuleSuffix}`),
+      preparedReference("python", operation.receipt),
+    )
     stagePythonPayload(initialLib, host, output)
   } catch (error) {
     rmSync(output, { recursive: true, force: true })

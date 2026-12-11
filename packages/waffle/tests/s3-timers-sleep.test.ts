@@ -134,7 +134,7 @@ class FakeTimerClock {
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
-  for (const fn of cleanups.splice(0).reverse()) fn()
+  for (const fn of cleanups.splice(0).toReversed()) fn()
 })
 
 function createTimerTestEnv() {

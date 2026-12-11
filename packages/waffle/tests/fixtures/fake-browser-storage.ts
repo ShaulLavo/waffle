@@ -90,7 +90,8 @@ class FakeStore {
     const entries = Array.from(this.data.values()).filter(
       (entry) => !range || range.includes(entry.key),
     )
-    return entries.sort((a, b) => compareKeys(a.key, b.key))
+    entries.sort((a, b) => compareKeys(a.key, b.key))
+    return entries
   }
 }
 
@@ -340,7 +341,7 @@ export class FakeLocks {
   }
   private notifyIfFree(name: string): void {
     if (this.queues.has(name) || this.shared.has(name)) return
-    this.onFree.get(name)?.forEach((notify) => notify())
+    for (const notify of this.onFree.get(name) ?? []) notify()
     this.onFree.delete(name)
   }
 }

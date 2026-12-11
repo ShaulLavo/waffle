@@ -79,6 +79,7 @@ import { DeviceEndpoint } from "./slot-kind.js"
 import { SyntheticName } from "./synthetic-names.js"
 import {
   createNullDevice,
+  NULL_DEVICE_PATH,
   nullDeviceStat,
   readVirtualFileBytes,
   seekVirtualFile,
@@ -547,7 +548,9 @@ export class Wasi {
 
   /** Names of the preview1 functions this shim implements. */
   static implemented(): string[] {
-    return Object.keys(Wasi.prototype.functions()).sort()
+    const names = Object.keys(Wasi.prototype.functions())
+    names.sort()
+    return names
   }
 
   private guardSuppliedImport(
@@ -845,7 +848,7 @@ export class Wasi {
       node = resource.stat?.() ?? null
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
-      node = nullDeviceStat()
+      node = this.nullDeviceNode()
     } else if (
       resource.kind === NodeKinds.PIPE &&
       resource.fifo &&
@@ -855,6 +858,24 @@ export class Wasi {
     }
     encode(this.filestatWriter(), ptr, node, streamType, streamRdev)
     return SUCCESS
+  }
+
+  /**
+   * The inode of every null device descriptor, however it was opened, inherited or passed. As on
+   * Linux, the device has no inode of its own: it is the filesystem's `/dev/null` node when that
+   * is a character device numbered 1:3, such as devfs's, so `fd_filestat_get` and
+   * `path_filestat_get` agree. With no entry there, or another kind of entry such as a regular
+   * file, it is the runtime's own; `path_open` opens the null device whatever the entry is.
+   */
+  private nullDeviceNode(): FileStat {
+    const root = this.state.descriptors.rootPreopen()?.resource
+    const directory = root?.kind === NodeKinds.DIRECTORY ? root.handle : this.opts.fs.preopen("/")
+    // The name beneath the root directory, looked up as path_filestat_get looks it up.
+    const name = NULL_DEVICE_PATH.slice(1)
+    const path = resolvePath(this.opts.fs, directory, name, true, wasiRooted(this.state))
+    if (typeof path === "number" || path.node === undefined) return nullDeviceStat()
+    const node = this.opts.fs.stat(path.node)
+    return node.rdev === DeviceNumber.NULL ? node : nullDeviceStat()
   }
 
   /** Write `record` for a path beneath a directory descriptor. */
@@ -1021,11 +1042,12 @@ export class Wasi {
     const fill = (list: Uint8Array[], ptrs: number, buf: number) => {
       const view = this.view()
       const mem = this.bytes()
-      list.forEach((item, i) => {
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!
         view.setUint32(ptrs + i * GuestPointer.Bytes, buf, true)
         mem.set(item, buf)
         buf += item.length
-      })
+      }
       return SUCCESS
     }
 

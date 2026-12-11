@@ -147,7 +147,7 @@ function checkSources(value: unknown): void {
     "process",
     "process-parked",
   ]
-  value.reports.forEach((report: unknown, index: number) => checkReport(report, stages[index]))
+  for (const [index, report] of value.reports.entries()) checkReport(report, stages[index])
 }
 function checkReport(value: unknown, stage: string | undefined): void {
   if (

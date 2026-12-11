@@ -26,14 +26,15 @@ export async function startPreviewReferenceHost(options: {
     options.allocated(server.url.origin)
     relay = await options.router.bindHost({ port: options.port, signal: lifetime.signal })
   } catch (error) {
-    server.stop(true)
+    await server.stop(true)
     throw error
   }
   return {
     url: server.url,
     close() {
       lifetime.abort()
-      server.stop(true)
+      // Force-stopping closes every connection at once; callers never wait on the listener.
+      void server.stop(true)
     },
   }
 }

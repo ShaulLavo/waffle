@@ -15,7 +15,7 @@ const FDFLAG_NONBLOCK = 4
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse()) await stop()
+  for (const stop of cleanup.splice(0).toReversed()) await stop()
 })
 
 function makeHost(

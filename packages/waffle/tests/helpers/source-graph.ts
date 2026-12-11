@@ -75,7 +75,8 @@ export function sourceGraphViolations(entries: readonly string[], root = package
       pending.push(target)
     }
   }
-  return violations.sort()
+  violations.sort()
+  return violations
 }
 
 /**
@@ -99,7 +100,7 @@ export function sourceClosure(
       pending.push(target)
     }
   }
-  return Array.from(reached).sort()
+  return Array.from(reached).toSorted()
 }
 
 function sourcePath(root: string, path: string): string {

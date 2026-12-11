@@ -73,12 +73,12 @@ async function acceptHandle(entry: AdmissionActor, handle: ProcessHandle, events
     },
   }
 }
-function observeStop(
+function observeStop<T extends void | Promise<void>>(
   entry: AdmissionActor,
-  stopping: void | Promise<void>,
+  stopping: T,
   events: Event[],
   prefix: string,
-) {
+): T {
   const event = (phase: string) => events.push({ phase, pid: entry.pid, serial: entry.serial })
   if (stopping)
     void stopping.then(
@@ -136,8 +136,7 @@ export async function admissionControl(capacity = 16) {
     override terminate(): Promise<void> {
       if (this.stopping) return this.stopping
       const stopping = (this.stopping = this.stopNow())
-      observeStop(this.entry, stopping, events, "native-stop")
-      return stopping
+      return observeStop(this.entry, stopping, events, "native-stop")
     }
     private async stopNow() {
       const entry = this.entry

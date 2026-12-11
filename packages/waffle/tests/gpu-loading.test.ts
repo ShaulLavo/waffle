@@ -19,7 +19,8 @@ for (const entry of [
       metafile: true,
       target: "browser",
     })
-    if (!build.success || !build.metafile) throw new Error(build.logs.join("\n"))
+    if (!build.success || !build.metafile)
+      throw new Error(build.logs.map((log) => log.message).join("\n"))
     const outputs = new Map(
       Object.entries(build.metafile.outputs).map(([path, value]) => [posix.normalize(path), value]),
     )
@@ -50,7 +51,8 @@ for (const entry of ["browser/worker.ts", "browser/gpu/guest.ts", "browser/displ
       metafile: true,
       target: "browser",
     })
-    if (!result.success || !result.metafile) throw new Error(result.logs.join("\n"))
+    if (!result.success || !result.metafile)
+      throw new Error(result.logs.map((log) => log.message).join("\n"))
     expect(
       Object.keys(result.metafile.inputs).filter(
         (path) =>
@@ -73,7 +75,8 @@ test("separate service entry reaches real WebGPU service without a process imple
     metafile: true,
     target: "browser",
   })
-  if (!result.success || !result.metafile) throw new Error(result.logs.join("\n"))
+  if (!result.success || !result.metafile)
+    throw new Error(result.logs.map((log) => log.message).join("\n"))
   const inputs = Object.keys(result.metafile.inputs)
   expect(inputs.some((path) => path.endsWith("gpu/replay.ts"))).toBe(true)
   expect(inputs.some((path) => path.endsWith("gpu/surfaces.ts"))).toBe(true)

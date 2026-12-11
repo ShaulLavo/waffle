@@ -12,7 +12,7 @@ import {
 } from "./codec.js"
 import { BufferMaps } from "./buffers.js"
 import { NativeMetadata, ShaderSources, cValue, errorMessage } from "./metadata.js"
-import { CompletionOwner } from "./completions.js"
+import type { CompletionOwner } from "./completions.js"
 import { HandleTable, SlotKind, numericObjectKind, objectKind, type ObjectKind } from "./handles.js"
 import { GpuCallContext, GpuLabelTarget, GpuLoweringKind, GpuWireType } from "./wire-names.js"
 import {

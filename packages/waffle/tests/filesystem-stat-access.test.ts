@@ -13,7 +13,7 @@ import { NULL_DEVICE_INODE } from "../core/synthetic-files.js"
 import { Wasi } from "../core/wasi.js"
 import { installLibcProfile } from "../core/wasi/libc-profile.js"
 import { filetype } from "../core/wasi/filestat.js"
-import { FT_CHAR } from "../core/wasi/preview1-flags.js"
+import { FT_CHAR, FT_FILE } from "../core/wasi/preview1-flags.js"
 import { allocateTtyTable } from "../proc/tty/table.js"
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
 import type { PathStat } from "../vfs/types.js"
@@ -24,7 +24,7 @@ import { TestVfs } from "./vfs-test-fs.js"
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse()) await stop()
+  for (const stop of cleanup.splice(0).toReversed()) await stop()
 })
 
 const FOLLOW = 1
@@ -49,6 +49,15 @@ const EXT_BYTES = 96
 /** Extended filestat flag: the rdev word carries a character device's number. */
 const FILESTAT_EXT_RDEV = 16
 const MACHINE_ID = "0123456789abcdef0123456789abcdef"
+/** The runtime's own null device: 1:3, open to everyone, on the runtime's device and inode. */
+const RUNTIME_NULL = {
+  filetype: FT_CHAR,
+  size: 0n,
+  mode: 0o666,
+  rdev: DeviceNumber.NULL,
+  dev: BigInt(ReservedDevice.RUNTIME),
+  ino: BigInt(NULL_DEVICE_INODE),
+}
 
 const extModule = guestModule("runtime_fs", [
   { name: "fd_filestat_ext", parameters: ["i32", "i32", "i32"] },
@@ -93,6 +102,8 @@ function createExtHarness(
     return bytes.length
   }
   const readExt = () => ({
+    dev: view().getBigUint64(STAT, true),
+    ino: view().getBigUint64(STAT + 8, true),
     filetype: view().getUint8(STAT + 16),
     size: view().getBigUint64(STAT + 32, true),
     flags: view().getUint32(STAT + 64, true),
@@ -355,19 +366,11 @@ test("stat of /dev/null with no filesystem entry reports what fstat of an opened
     expect(fs.symlink(link, target)).toBe(0)
   }
   const harness = createExtHarness(fs)
-  const ino = () => new DataView(harness.memory.buffer).getBigUint64(STAT + 8, true)
   const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
   const fstat = harness.fdExt(opened)
   expect(fstat.errno).toBe(0)
-  const expected = { ...fstat.stat!, ino: ino() }
-  // A character device numbered 1:3 that everyone may read and write, with one synthetic inode.
-  expect(expected).toMatchObject({
-    filetype: FT_CHAR,
-    size: 0n,
-    mode: 0o666,
-    rdev: DeviceNumber.NULL,
-    ino: BigInt(NULL_DEVICE_INODE),
-  })
+  const expected = fstat.stat!
+  expect(expected).toMatchObject(RUNTIME_NULL)
   expect(expected.flags & FILESTAT_EXT_RDEV).toBe(FILESTAT_EXT_RDEV)
   const spellings = [
     ["dev/null", FOLLOW],
@@ -380,7 +383,7 @@ test("stat of /dev/null with no filesystem entry reports what fstat of an opened
   for (const [name, flags] of spellings) {
     const stat = harness.pathExt(name, flags)
     expect([name, flags, stat.errno]).toEqual([name, flags, 0])
-    expect([name, flags, { ...stat.stat!, ino: ino() }]).toEqual([name, flags, expected])
+    expect([name, flags, stat.stat]).toEqual([name, flags, expected])
   }
   expect(harness.pathExt("dev/null/").errno).toBe(ENOTDIR)
 })
@@ -392,9 +395,9 @@ test("st_dev names each filesystem, so equal inode numbers on two filesystems ar
   fs.mkdirp("/etc")
   const harness = createExtHarness(fs, { machineId: MACHINE_ID })
   const identity = (name: string) => {
-    expect([name, harness.pathExt(name).errno]).toEqual([name, 0])
-    const view = new DataView(harness.memory.buffer)
-    return { dev: view.getBigUint64(STAT, true), ino: view.getBigUint64(STAT + 8, true) }
+    const { errno, stat } = harness.pathExt(name)
+    expect([name, errno]).toEqual([name, 0])
+    return { dev: stat!.dev, ino: stat!.ino }
   }
   const root = identity(".")
   const file = identity("file")
@@ -410,18 +413,52 @@ test("st_dev names each filesystem, so equal inode numbers on two filesystems ar
   // Files the runtime makes up share one device that no filesystem takes.
   expect(identity("etc/hosts").dev).toBe(BigInt(ReservedDevice.RUNTIME))
   expect(identity("etc/machine-id").dev).toBe(BigInt(ReservedDevice.RUNTIME))
-  const bareNull = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
-  expect(harness.fdExt(bareNull).errno).toBe(0)
-  const view = new DataView(harness.memory.buffer)
-  expect([view.getBigUint64(STAT, true), view.getBigUint64(STAT + 8, true)]).toEqual([
-    BigInt(ReservedDevice.RUNTIME),
-    BigInt(NULL_DEVICE_INODE),
-  ])
   // A second filesystem takes a device of its own.
   const other = new TestVfs()
   cleanup.push(() => other.close())
   other.writeFile("/file", "x")
   expect(other.stat(other.lookupHandle("/file", false)!).dev).not.toBe(Number(file.dev))
+})
+
+test("an opened /dev/null and its devfs name are one inode, as on Linux", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() })
+  cleanup.push(() => fs.close())
+  const harness = createExtHarness(fs)
+  const named = harness.pathExt("dev/null")
+  expect(named).toMatchObject({ errno: 0, stat: { filetype: FT_CHAR, rdev: DeviceNumber.NULL } })
+  expect(named.stat!.dev).toBe(harness.pathExt("dev").stat!.dev)
+  // A path_open of /dev/null opens this process-local device; a duplicate shares it.
+  const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, RIGHTS_ALL)
+  const duplicate = harness.wasi.descriptors.dup(opened)
+  for (const fd of [opened, duplicate]) {
+    expect([fd, harness.fdExt(fd)]).toEqual([fd, named])
+  }
+  // Following a descriptor name reaches the open file, the same inode again.
+  expect(harness.pathExt(`dev/fd/${opened}`)).toEqual(named)
+})
+
+test("an opened null device keeps the runtime's own inode when /dev/null is not a 1:3 device", () => {
+  // path_open opens the null device whatever entry the name has, so only a character device
+  // numbered 1:3 there can be its inode.
+  const file = new TestVfs()
+  cleanup.push(() => file.close())
+  file.mkdirp("/dev")
+  file.writeFile("/dev/null", "abc")
+  // A link to itself, whose lookup fails ELOOP.
+  const loop = new TestVfs()
+  cleanup.push(() => loop.close())
+  loop.mkdirp("/dev")
+  const link = loop.resolve(loop.preopen("/"), "dev/null", false)
+  if (typeof link === "number") throw new Error(`resolve errno ${link}`)
+  expect(loop.symlink(link, "null")).toBe(0)
+  for (const fs of [file, loop]) {
+    const harness = createExtHarness(fs)
+    const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
+    expect(harness.fdExt(opened)).toMatchObject({ errno: 0, stat: RUNTIME_NULL })
+  }
+  // stat reports the entry itself: here, the regular file.
+  const named = createExtHarness(file).pathExt("dev/null")
+  expect(named).toMatchObject({ errno: 0, stat: { filetype: FT_FILE, size: 3n } })
 })
 
 test("an opened /dev/zero reports 1:5 through its descriptor", () => {

@@ -1100,7 +1100,7 @@ export function applyGuestDup2(
   guestFds.set(newFd, {
     guestFd: newFd,
     flags: source.flags,
-    ref: kernelFd !== undefined ? kernelFd : source.ref,
+    ref: kernelFd ?? source.ref,
     rightsBase: source.rightsBase,
     rightsInheriting: source.rightsInheriting,
   })

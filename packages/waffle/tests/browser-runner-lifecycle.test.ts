@@ -719,7 +719,7 @@ test("a child can keep writing to stdout after ready", async () => {
   const watch = watchChild(child)
   try {
     await watch.ready
-    child.stdin.end()
+    await child.stdin.end()
     expect(await watch.done).toBe(0)
     expect(watch.stdout.text).toBe("ready\ncleanup\n")
     expect(watch.stderr.text).toBe("")

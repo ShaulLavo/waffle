@@ -318,6 +318,20 @@ const clock = performance.now.bind(performance)
  * bounded regular-file RPCs on direct-disabled backends wait. FileSystem supplies immediate
  * nonblocking I/O whenever direct shared-memory access is enabled; streams with potentially
  * blocking read/write must expose tryRead/tryWrite. */
+/** Writes ready poll events as 16-byte WASI `event` records. */
+function writePollEvents(
+  output: DataView,
+  ready: readonly { readonly sub: Subscription; readonly flags: number }[],
+): void {
+  for (let index = 0; index < ready.length; index++) {
+    const { sub, flags } = ready[index]!
+    const at = index * 16
+    dataViewSetBigUint64(output, at, sub.userdata, true)
+    dataViewSetUint32(output, at + 8, sub.kind, true)
+    dataViewSetUint32(output, at + 12, flags, true)
+  }
+}
+
 export class ProcessABI {
   readonly imports: Readonly<Record<string, (...args: number[]) => number>>
   readonly signalView: SignalView
@@ -1363,7 +1377,7 @@ export class ProcessABI {
     subscriptions: readonly PollSubscription[],
   ): PollWakeRegistration {
     const wake = this.options.wake
-    let covered = !!wake && sameWord(this.options.service.wake, wake)
+    let covered = wake !== undefined && sameWord(this.options.service.wake, wake)
     for (let index = 0; index < subscriptions.length; index++) {
       if (!sharedPollSource(ctx, subscriptions[index]!, wake)) covered = false
     }
@@ -1506,13 +1520,7 @@ export class ProcessABI {
         if (ready.length) {
           this.checkFatal()
           // Waiting/host services can grow memory; never retain a DataView across them.
-          const output = this.view(out, ready.length * 16)
-          ready.forEach(({ sub, flags }, index) => {
-            const at = index * 16
-            dataViewSetBigUint64(output, at, sub.userdata, true)
-            dataViewSetUint32(output, at + 8, sub.kind, true)
-            dataViewSetUint32(output, at + 12, flags, true)
-          })
+          writePollEvents(this.view(out, ready.length * 16), ready)
           return ready.length
         }
         this.checkFatal()

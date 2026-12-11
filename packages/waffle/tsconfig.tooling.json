@@ -10,6 +10,8 @@
     "build.ts",
     "scripts/**/*.ts",
     "tooling/**/*.ts",
+    "testing/**/*.ts",
+    "examples/**/*.ts",
     "tests/**/*.ts",
     "tests/**/*.js"
   ]
