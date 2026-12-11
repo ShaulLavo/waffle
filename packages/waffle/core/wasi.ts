@@ -65,7 +65,12 @@ import {
   type Stream,
 } from "./descriptors.js"
 import { memoryViews } from "./memory-views.js"
-import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js"
+import {
+  DataViewFilestatWriter,
+  PREVIEW1_FILESTAT,
+  filetype as statFiletype,
+  type FilestatRecord,
+} from "./wasi/filestat.js"
 import { Fdstat, Iovec, GuestPointer, Prestat, WasiSize } from "./wasi/layout.js"
 import { truncatePathIn } from "./wasi/truncate.js"
 import { type GuestWatchReadiness } from "./guest-watch.js"
@@ -79,7 +84,7 @@ import {
   tellVirtualFile,
 } from "./devices.js"
 import {
-  syntheticFileInode,
+  syntheticFileStat,
   syntheticFileText,
   validateMachineId,
   type SyntheticFileName,
@@ -205,20 +210,6 @@ export class Wasi {
   private hostWrite?: FdWrite
   private args: Uint8Array[]
   private env: Uint8Array[]
-  /** A synthetic `/etc` file (core/synthetic-files.ts) stats as a read-only regular file. */
-  private syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
-    return {
-      kind: NodeKinds.FILE,
-      ino: syntheticFileInode(file),
-      nlink: 1,
-      size,
-      atime: 0n,
-      mtime: 0n,
-      ctime: 0n,
-      mode: 0o444,
-    }
-  }
-
   private readStdin(iovecs: readonly Uint8Array[]): number {
     if (!this.opts.stdin) return 0
     const size = iovecs.reduce((n, chunk) => n + chunk.length, 0)
@@ -839,7 +830,7 @@ export class Wasi {
     const encode = record.encode
     if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
       const { file, data } = resource.virtualFile
-      encode(this.filestatWriter(), ptr, this.syntheticFileStat(file, data.length), FT_FILE)
+      encode(this.filestatWriter(), ptr, syntheticFileStat(file, data.length), FT_FILE)
       return SUCCESS
     }
     let streamType = FT_CHAR
@@ -905,14 +896,15 @@ export class Wasi {
       if (missed === undefined || !("syntheticFile" in missed)) return ENOENT
       return this.syntheticFilestat(missed.syntheticFile, buf, record)
     }
-    encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR)
+    const node = this.opts.fs.stat(path.node)
+    encode(this.filestatWriter(), buf, node, statFiletype(node))
     return SUCCESS
   }
 
   private syntheticFilestat(file: SyntheticFileName, buf: number, record: FilestatRecord): number {
     const text = syntheticFileText(file, wasiMachineId(this.state))
     if (text === undefined) return ENOENT
-    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_FILE)
+    record.encode(this.filestatWriter(), buf, syntheticFileStat(file, text.length), FT_FILE)
     return SUCCESS
   }
 

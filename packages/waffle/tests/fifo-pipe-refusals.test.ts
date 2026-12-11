@@ -58,7 +58,7 @@ test("a transfer on a FIFO end after its node ended the mapping fails and maps n
   const target = {
     ring: reader.ring,
     direction: PipeDirection.READ,
-    descriptionId: user,
+    user,
     adopted: true,
     writerOpen: () => false,
   } as const

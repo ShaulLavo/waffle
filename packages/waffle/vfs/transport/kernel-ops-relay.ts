@@ -117,7 +117,7 @@ async function servePipeIo(
     kind: RelayTargetKind.PIPE,
     ring: held.ring,
     direction: resource.direction,
-    descriptionId: held.ofd.id,
+    user: held.holdId,
     installer: held.installer,
   }
   held.ofd.pinIo()
@@ -166,7 +166,7 @@ async function serveFifoIo(
           kind: RelayTargetKind.PIPE,
           ring: fifo.ring(direction)!,
           direction,
-          descriptionId: fifo.mappingUser,
+          user: fifo.mappingUser,
           adopted: true,
           writerOpen: () => fifo.node.present(PipeDirection.WRITE),
         },

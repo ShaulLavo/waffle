@@ -27,6 +27,7 @@ import {
   ThreadResultKind,
 } from "./protocol.ts"
 import { NodeKinds } from "../core/node-kinds.js"
+import { syntheticFileStat } from "../core/synthetic-files.js"
 import { filetype } from "../core/wasi/filestat.ts"
 import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_UNKNOWN } from "../core/wasi/preview1-flags.ts"
 
@@ -38,10 +39,23 @@ const filetypes: Readonly<Record<Resource["kind"], number>> = {
   device: FT_CHAR,
   socket: FT_SOCKET,
 }
-/** A stream's Preview 1 filetype; a socket reports its own, so datagram sockets read as `SOCKET_DGRAM`. */
+/**
+ * A descriptor's Preview 1 filetype, as the main thread reports it: a socket reports its own, so
+ * datagram sockets read as `SOCKET_DGRAM`, and a synthetic `/etc` file is a regular file.
+ */
 function resourceFiletype(resource: Resource): number {
   if (resource.kind === NodeKinds.SOCKET) return resource.filetype?.() ?? filetypes.socket
+  if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return FT_FILE
   return filetypes[resource.kind]
+}
+
+/** The reply for an inode's stat, with the Preview 1 filetype the main writer derives from it. */
+function inodeStat(stat: FileStat): ThreadResult {
+  const { ino, nlink, size, atime, mtime, ctime } = stat
+  return {
+    kind: ThreadResultKind.OK,
+    value: { inodeType: filetype(stat), ino, nlink, size, atime, mtime, ctime },
+  }
 }
 const FDFLAG_APPEND = 1
 const FDFLAG_NONBLOCK = 4
@@ -443,15 +457,15 @@ export class ThreadService {
   /** An inode's stat, or the Preview 1 filetype of a stream with none, as the main writer reports. */
   private async stat(operation: Operation): Promise<ThreadResult> {
     const resource = operation.pin.resource
+    if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
+      const { file, data } = resource.virtualFile
+      return inodeStat(syntheticFileStat(file, data.length))
+    }
     if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
       return { kind: ThreadResultKind.OK, value: { stream: resourceFiletype(resource) } }
     const stat: FileStat = await this.request(operation, FsCall.STAT, [resource.handle])
     this.live()
-    const { ino, nlink, size, atime, mtime, ctime } = stat
-    return {
-      kind: ThreadResultKind.OK,
-      value: { inodeType: filetype(stat), ino, nlink, size, atime, mtime, ctime },
-    }
+    return inodeStat(stat)
   }
 
   private async stream(operation: Operation): Promise<ThreadResult> {
