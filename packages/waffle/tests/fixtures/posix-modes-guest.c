@@ -721,7 +721,8 @@ static void pty_hangup_mode(const char *prefix, int raw) {
   printf("%s %zd %s\n", labelled(prefix, "write"), written, error_name(errno));
   struct termios settings;
   refused_line(labelled(prefix, "tcgetattr"), tcgetattr(slave, &settings));
-  refused_line(labelled(prefix, "tcsetpgrp"), tcsetpgrp(slave, getpgrp()));
+  // Any group: the slave refuses TIOCSPGRP before it reads one.
+  refused_line(labelled(prefix, "tcsetpgrp"), tcsetpgrp(slave, 1));
   close(slave);
   master = open_pty_pair(&slave, raw);
   close(master);
