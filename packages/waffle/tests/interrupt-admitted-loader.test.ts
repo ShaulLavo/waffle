@@ -152,7 +152,13 @@ test("raw source with its correct digest is not an interruptible cache hit", asy
 
 test("malformed stored Wasm falls back while invalid source still fails ENOEXEC", async () => {
   const bytes = new Uint8Array([0, 1])
+  const errors = "waffle:program:store-error"
+  performance.clearMeasures(errors)
   await rejectedEntry(bytes, await sha256Hex(bytes))
+  const operations = performance
+    .getEntriesByName(errors)
+    .map((entry) => entry instanceof PerformanceMeasure && entry.detail.operation)
+  expect(operations).toEqual(["compile-stored"])
   const store = new MemoryAdmittedStore()
   await expect(new InterruptModuleCache(16, store).compile(bytes)).rejects.toThrow(
     "Cannot instrument",

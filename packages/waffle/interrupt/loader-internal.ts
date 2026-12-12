@@ -793,6 +793,21 @@ async function readStored(
   return { bytes, receipt }
 }
 
+function finishRewritten(
+  module: WebAssembly.Module,
+  bytes: Uint8Array<ArrayBuffer>,
+  source: AdmittedSource,
+  digest: string,
+  nonce?: string,
+): WebAssembly.Module | undefined {
+  if (!hasRequiredImports(module, source.profile)) return undefined
+  if (nonce && !recordRewriteDiagnostics(module, source.hash, digest, bytes, source.profile, nonce))
+    return undefined
+  declareModuleMemory(module, bytes)
+  recordDefaultLauncherAbi(module, bytes, true)
+  return module
+}
+
 async function reuseEntry(
   entry: AdmittedEntry,
   source: AdmittedSource,
@@ -800,32 +815,18 @@ async function reuseEntry(
   diagnostics: boolean,
 ): Promise<WebAssembly.Module | undefined> {
   const start = programTime()
-  let accepted = false
+  let accepted: WebAssembly.Module | undefined
   let size = 0
   try {
     const nonce = diagnostics ? randomModuleNonce() : undefined
-    const { module, bytes, receipt } = await compileEntry(entry, source, length, nonce)
+    const compiled = await compileEntry(entry, source, length, nonce)
+    if (!compiled) return undefined
+    const { module, bytes, receipt } = compiled
     size = bytes.length
-    if (receipt) finishPrepared(module, bytes, receipt, nonce)
-    else {
-      if (!hasRequiredImports(module, source.profile)) return undefined
-      if (
-        nonce &&
-        !recordRewriteDiagnostics(
-          module,
-          source.hash,
-          entry.admittedSha256,
-          bytes,
-          source.profile,
-          nonce,
-        )
-      )
-        return undefined
-      declareModuleMemory(module, bytes)
-      recordDefaultLauncherAbi(module, bytes, true)
-    }
-    accepted = true
-    return module
+    accepted = receipt
+      ? finishPrepared(module, bytes, receipt, nonce)
+      : finishRewritten(module, bytes, source, entry.admittedSha256, nonce)
+    return accepted
   } catch (error) {
     storeError("verify", start, error)
     return undefined
@@ -837,13 +838,12 @@ async function reuseEntry(
   }
 }
 
-async function compileStored(response: Response): Promise<WebAssembly.Module> {
-  const start = programTime()
+async function compileStored(
+  response: Response,
+  start: number | undefined,
+): Promise<WebAssembly.Module> {
   try {
     return await WebAssembly.compileStreaming(response)
-  } catch (error) {
-    storeError("compile-stored", start, error)
-    throw error
   } finally {
     programStage("compile", start, {
       bytes: Number(response.headers.get("content-length")),
@@ -867,11 +867,15 @@ async function compileEntry(
     return { ...stored, module }
   }
   const copy = entry.response.clone()
+  const start = programTime()
   const [compiled, verified] = await Promise.allSettled([
-    compileStored(entry.response),
+    compileStored(entry.response, start),
     readStored(entry, source, length, copy),
   ])
-  if (compiled.status === "rejected") throw compiled.reason
+  if (compiled.status === "rejected") {
+    storeError("compile-stored", start, compiled.reason)
+    return undefined
+  }
   if (verified.status === "rejected") throw verified.reason
   return { ...verified.value, module: compiled.value }
 }
