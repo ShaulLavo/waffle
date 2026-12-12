@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from "bun:test"
 import { returnDirectoryProcess } from "../proc/directory.js"
+import { memoryPublisher } from "../proc/directory/memory-pages.js"
+import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
+import { PAGE_BYTES } from "../memory/wasm-pages.js"
+import { procRows } from "./fixtures/proc-rows.js"
 import { OwnerThreads } from "../proc/owner/threads.js"
 import { PARK_LANE_BYTES } from "../core/control/park-lane.js"
 import { encodeBytePath } from "../vfs/bytes.js"
@@ -225,6 +229,33 @@ test("continuous changes yield EAGAIN instead of holding up the filesystem", asy
   expect(source.getProcess(PID)?.tids).toEqual([PID, member.pid])
 })
 
+test("only the selected group needs filesystem attachment checks", () => {
+  const rows = procRows(ROOT, ROOT)
+  let next = 100
+  const threads = new OwnerThreads({ allocateTaskId: () => next++, jobStopped: () => false })
+  const image = (key: number) => ({ key, parkLane: new SharedArrayBuffer(PARK_LANE_BYTES) })
+  const groups = [ROOT, PID, TID]
+  for (const pid of groups) {
+    const handle = pid === ROOT ? rows.root : rows.add(pid, pid)
+    threads.registerMain({ ...image(pid), handle, generation: 1 })
+    threads.bindThread(threads.reserveThread(handle, 1), image(next))
+  }
+  const checked: number[] = []
+  const visible = (context: number) => {
+    checked.push(context)
+    return true
+  }
+  for (const id of [PID, 101]) {
+    checked.length = 0
+    const snapshot = captureProcRow(rows.directory, id, visible)!
+    expect(snapshot.tids).toEqual([PID, 101])
+    expect(checked).toEqual([PID])
+    expect(procRowCurrent(rows.directory, snapshot, visible)).toBe(true)
+    expect(checked).toEqual([PID, PID])
+  }
+  for (const pid of groups) threads.epochStopped(pid, 1)
+})
+
 test("secondary images share a row but keep distinct task identities until retirement", async () => {
   const { leader, rows, call, list, text, absent } = await group()
   let next = 100
@@ -265,6 +296,17 @@ test("secondary images share a row but keep distinct task identities until retir
     expect(status).toContain("Threads:\t5\n")
   }
   expect(await text("/proc/102/comm")).toBe("member\n")
+  const pages = 6
+  memoryPublisher({ ...leader, generation: 1 })!(pages)
+  expect(memoryPublisher({ ...typed, generation: 1 })).toBeUndefined()
+  // Secondaries share their host row's memory. The typed row has no procfs sample.
+  for (const tid of [PID, 100, TID, 102]) {
+    const count = tid === PID || tid === 100 ? pages : 0
+    expect(await text(`/proc/${tid}/statm`)).toBe(`${count} ${count} 0 0 0 0 0\n`)
+    const stat = await text(`${TASK}/${tid}/stat`)
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+    expect(fields.slice(20, 22)).toEqual([String(count * PAGE_BYTES), String(count)])
+  }
   await absent("/proc/0102")
   threads.retire(2)
   await absent("/proc/100/comm")

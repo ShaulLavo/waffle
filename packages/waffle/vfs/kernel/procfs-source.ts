@@ -310,7 +310,8 @@ export class ProcfsSource implements ProcfsHooks {
       state,
       userTicks: row.userTicks,
       childTicks: row.childTicks,
-      memoryPages: zombie ? 0 : row.memoryPages,
+      // Only images hosted on the leader's row publish to its linear-memory sample.
+      memoryPages: zombie || row.taskRow !== row.pid ? 0 : row.memoryPages,
       terminal: this.terminal(rows, directory, row, leader),
       zombie,
       uid: identity?.uid ?? 0,

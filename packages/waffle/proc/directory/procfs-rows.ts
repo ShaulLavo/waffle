@@ -160,9 +160,20 @@ export interface ProcTaskGroup extends ProcRow {
 /** The filesystem supplies the live context and attachment half of task membership. */
 type VisibleTask = (context: number, row: number, tid: number) => boolean
 
-interface Group {
-  readonly tids: number[]
-  leader?: ProcRow
+/** Find the group without decoding unrelated leaders or consulting their filesystem lanes. */
+function groupOf(table: SlotTable, tid: number): number | undefined {
+  if (tid <= 0) return undefined
+  for (let slot = 0; slot < table.used; slot++) {
+    const token = slotToken(table, slot)
+    const id = Number(token >> 32n)
+    if (id <= 0 || token !== phaseToken(id, RowPhase.LIVE)) continue
+    if (id === tid) return slotWord(table, slot, PROCESS_ID, id)
+    for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
+      if (slotWord(table, slot, PROCESS_THREAD_IDS + index, id) === tid)
+        return slotWord(table, slot, PROCESS_ID, id)
+    }
+  }
+  return undefined
 }
 
 /** Add this row's visible tasks and report whether it hosts the requested tid. */
@@ -193,44 +204,35 @@ function addTasks(
   return selected
 }
 
-/**
- * Walk the used slots once. A reused low slot can hold a thread of a leader later in the
- * table, so collect by logical pid independently of when its anchor appears.
- */
+/** A reused slot can precede the leader, so collect the entire selected group in slot order. */
 function captureGroup(
   directory: SharedArrayBuffer,
   tid: number,
-  onlyPid?: number,
+  knownPid?: number,
   visible?: VisibleTask,
 ): ProcTaskGroup | undefined {
   const table = slotTable(directory, false)
-  const groups = new Map<number, Group>()
-  let selected: Group | undefined
+  const pid = knownPid ?? groupOf(table, tid)
+  if (pid === undefined) return undefined
+  const tids = [pid]
+  let leader: ProcRow | undefined
   let taskRow = NO_THREAD
   let taskContext: number | undefined
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot)
     const id = Number(token >> 32n)
     if (id <= 0 || token !== phaseToken(id, RowPhase.LIVE)) continue
-    const pid = slotWord(table, slot, PROCESS_ID, id)
-    if (pid === undefined || (onlyPid !== undefined && onlyPid !== pid)) continue
+    if (slotWord(table, slot, PROCESS_ID, id) !== pid) continue
     const context = slotWord(table, slot, PROCESS_CONTEXT, id)
     if (context === undefined) continue
-    let group = groups.get(pid)
-    if (!group) {
-      group = { tids: [pid] }
-      groups.set(pid, group)
-    }
-    if (addTasks(table, slot, id, context, group.tids, tid, visible)) {
-      selected = group
+    if (addTasks(table, slot, id, context, tids, tid, visible)) {
       taskRow = id
       taskContext = context
     }
     if (id === pid && isAnchor(table, slot, pid, token))
-      group.leader = decode(slot, pid, rowWords(table, slot))
+      leader = decode(slot, pid, rowWords(table, slot))
   }
-  if (!selected?.leader || taskContext === undefined) return undefined
-  const { leader, tids } = selected
+  if (!leader || taskContext === undefined) return undefined
   if (leader.state === ProcState.ZOMBIE) tids.length = 1
   if (!tids.includes(tid)) return undefined
   return { ...leader, tids, tid, taskRow, taskContext }
