@@ -30,6 +30,8 @@ import {
 import { readOutcome } from "../proc/outcome.js"
 import { captureProcRow } from "../proc/directory/procfs-rows.js"
 import { failFirstWorkerImport } from "./first-worker-import.js"
+import { OwnerLaneView } from "../proc/owner/lane.js"
+import { namedMemoryImportGuest } from "./fixtures/memory-observation-guest.js"
 import { ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js"
 import { onAbandonedTest, swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { SignalClaim } from "../proc/signals.js"
@@ -84,6 +86,7 @@ async function fixture(
   module: WebAssembly.Module,
   failure?: { at: "connect" | "construct" | "post"; error: unknown },
   stopping?: Promise<void>,
+  processKind: "thread" | "process" = "process",
 ) {
   const ports: MessagePort[] = [],
     workers: TestWorker[] = [],
@@ -193,6 +196,7 @@ async function fixture(
       processOwner: broker.processOwner(root.pid),
     })
     const pid = await publishHostSpawn(parent, parent.pid, {
+      processKind,
       executable: "fixture",
       argv: [],
       env: {},
@@ -369,6 +373,48 @@ test("worker bootstrap and broker preserve nested original errors through a real
     await f.dispose()
   }
 })
+
+for (const kind of ["thread", "process"] as const)
+  test(`a ${kind} samples diagnostics on bind and growth, only a leader reports pages`, async () => {
+    const f = await fixture(namedMemoryImportGuest(), undefined, undefined, kind)
+    try {
+      const { memoryObservation, processOwner } = f.worker.request
+      const lane = new OwnerLaneView(processOwner!)
+      const observed = new BigInt64Array(memoryObservation!)
+      const samples: [number, bigint, number | undefined][] = []
+      const { directory } = f.worker.request.runtimeProcess!
+      const sample = () =>
+        samples.push([
+          lane.published(),
+          Atomics.load(observed, 0),
+          captureProcRow(directory, f.pid)?.memoryPages,
+        ])
+      const request = lane.published()
+      let memory: WebAssembly.Memory
+      const ping = () => {
+        memory.grow(2)
+        return 42
+      }
+      const bound = (instance: WebAssembly.Instance) => {
+        memory = instance.exports.memory as WebAssembly.Memory
+        sample()
+      }
+      await runWorker(f.worker.request, {
+        namespaces: () => ({ env: { ping } }),
+        instantiated: (context) => bound(context.instance),
+        run: () => {
+          sample()
+          return 0
+        },
+      })
+      expect(samples).toEqual([
+        [request, 65536n, kind === "thread" ? undefined : 1],
+        [request, 196608n, kind === "thread" ? undefined : 3],
+      ])
+    } finally {
+      await f.dispose()
+    }
+  }, 30_000)
 
 test("a runnable guest still advertises readiness and completes with its ordinary exit", async () => {
   const f = await fixture(guest("valid"))

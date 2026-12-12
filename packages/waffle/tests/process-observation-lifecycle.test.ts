@@ -90,6 +90,7 @@ for (const mode of [
           if (event.data.type === "error" || event.data.type === "exit") workerFinished = true
         })
       }
+      // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
       override terminate(): void | Promise<void> {
         if (tearingDown) return super.terminate()
         stopCalls++
