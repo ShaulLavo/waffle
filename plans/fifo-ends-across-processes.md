@@ -1,6 +1,6 @@
 # FIFO ends across processes
 
-Status: Approved. Section 1 is on `main`; sections 2 to 4 remain.
+Status: Approved. Sections 1 and 2 are covered. Sections 3 and 4 remain.
 
 FIFO open serves every FIFO end through the fs kernel. Exec, spawn and fork carry a FIFO end by its
 kernel slot, as they carry a relayed plain-pipe end, so the end works in a child, an exec successor
@@ -24,19 +24,20 @@ into its exec successor; in each the other side sees end of file or `EPIPE` only
 closes. `tests/fifo-open.test.ts` checks that exact and legacy spawn and exec export the end as an
 endpoint token.
 
-## 2. `addopen` closes first (verified on Bun)
+## 2. `addopen` closes first
 
 The staged child drops the target guest number before path lookup. Opening `/dev/fd/9` into fd 9
 fails with `ENOENT` even after `dup2(9, 8)`. Opening `/dev/fd/8` into fd 9 still succeeds. The parent
 keeps its descriptors.
 
 A shared kernel slot stays open for the other bindings. A sole binding releases its description
-before lookup and reuses the same slot even when the table is full. If that slot is the root
-preopen authorizing this action, the kernel checks it first, then closes it before lookup. Later
-path actions still need a live root preopen.
+before lookup and reuses the same slot even when the table is full. The kernel checks the root preopen
+before releasing the old slot, even when replacing that preopen. Later path actions still need
+a live root preopen.
 
 `tests/spawn-addopen.test.ts` checks the plan and submits actions through the process owner.
-`tests/fixtures/spawn-addopen.c` runs the pipe cases with Linux `posix_spawn`.
+`tests/fixtures/libc-posix-spawn-exec.c` compares the pipe cases with Linux `posix_spawn` and
+checks that both child writers reach the parent before end of file.
 
 ## 3. Tests through real programs
 

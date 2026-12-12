@@ -1476,9 +1476,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
       { kind: "dup2", oldFd: 2, newFd: 3 },
     ])
     expect(fullPlan.slots.size).toBe(MAX_OPEN_FDS_PER_PROCESS)
-    expect(fullPlan.kernelActions.slice(0, 4)).toMatchObject([
-      { kind: "close", fd: 1 },
-      { kind: "guestClose", fd: 1 },
+    expect(fullPlan.kernelActions.slice(0, 2)).toMatchObject([
       { kind: "open", targetFd: 1, guestFd: 1 },
       { kind: "dup2", oldFd: 2, newFd: 3 },
     ])

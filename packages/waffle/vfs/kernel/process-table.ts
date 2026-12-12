@@ -795,8 +795,13 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`)
     }
     this.requireStageRootAuthority(staged, action.rootFd)
-    // When addopen replaces the root itself, validate the old slot before closing it for lookup.
-    if (action.targetFd === action.rootFd) staged.fds.close(action.targetFd)
+    // addopen closes the guest number before resolving aliases such as /dev/fd/N.
+    // The planner gives a shared binding a fresh slot, so only a reused slot can be live.
+    if (action.guestFd !== undefined) {
+      runState.guestFds.delete(action.guestFd)
+      staged.fds.closeIfCurrent(action.targetFd)
+      runState.wasiRightsByKfd.delete(action.targetFd)
+    }
     const requestedRights = action.rights ?? openRightsForAccess(action.options.access)
     const defaultWasi = openRequestedWasiRights(action.options.access, RIGHTS_ALL | RIGHTS_SET_MODE)
     const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base

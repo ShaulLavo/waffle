@@ -442,15 +442,6 @@ function applyExactOpen(
     ? (existing as ExactVfsSlot).kernelFd
     : allocateKernelFd(state)
   if (targetKernelFd instanceof ProcessError) return targetKernelFd
-  // Reuse keeps the number reserved, but closes its old description before path lookup.
-  // The kernel closes the authorizing root inside OPEN, immediately after validating it.
-  if (reuseInPlace && targetKernelFd !== root!.kernelFd) {
-    state.kernelActions.push({ kind: StageActionKind.CLOSE, fd: targetKernelFd })
-  }
-  if (!reuseInPlace && existing?.kind === ResourceKind.VFS)
-    releaseKernelFdRef(state, existing.kernelFd)
-  // Even when another binding keeps the description alive, /dev/fd must lose this guest fd.
-  if (existing) state.kernelActions.push({ kind: StageActionKind.GUEST_CLOSE, fd: action.targetFd })
   state.needsKernelStage = true
   state.hasFallibleKernelPrefix = true
   state.kernelActions.push({
@@ -460,8 +451,11 @@ function applyExactOpen(
     rights: openKernelRightsFor(action.options.access, rootInheriting),
     wasiRightsBase: requestedWasi.base,
     wasiRightsInheriting: requestedWasi.inheriting,
+    // OPEN needs both numbers to close the guest binding and any reused slot before lookup.
     guestFd: action.targetFd,
   })
+  if (!reuseInPlace && existing?.kind === ResourceKind.VFS)
+    releaseKernelFdRef(state, existing.kernelFd)
   state.kernelFdRefs.set(targetKernelFd, 1)
   if (action.cloexec) state.kernelCloexecCleared.delete(targetKernelFd)
   else state.kernelCloexecCleared.add(targetKernelFd)

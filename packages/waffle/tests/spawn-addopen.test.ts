@@ -34,19 +34,16 @@ const pipes: ExactStageResource[] = [
 ]
 
 for (const pipe of pipes) {
-  test(`addopen removes just the ${pipe.kind} target before lookup, including after dup2`, () => {
+  test(`addopen distinguishes the ${pipe.kind} guest target from the kernel slot, including after dup2`, () => {
     const plan = (actions: StageFileAction[]) =>
       planExactStage([rootBinding, writer], [root, pipe], actions)
     const self = open(9, "/dev/fd/9", "write")
-    const closeThenOpen = [
-      { kind: "guestClose", fd: 9 },
-      { kind: "open", guestFd: 9, targetFd: 10, rootFd: 9 },
-    ]
-    expect(plan([self]).kernelActions.slice(0, 2)).toMatchObject(closeThenOpen)
+    const replacement = { kind: "open", guestFd: 9, targetFd: 10, rootFd: 9 }
+    expect(plan([self]).kernelActions[0]).toMatchObject(replacement)
     const shared = plan([duplicate, self])
-    expect(shared.kernelActions.slice(0, 3)).toMatchObject([
+    expect(shared.kernelActions.slice(0, 2)).toMatchObject([
       { kind: "guestDup2", oldFd: 9, newFd: 8 },
-      ...closeThenOpen,
+      replacement,
     ])
     expect(shared.slots.get(8)).toMatchObject({ originalIndex: 1, rightsBase: RIGHT_FD_WRITE })
   })
@@ -56,18 +53,18 @@ test("addopen releases a kernel slot on its last binding and reuses it in place"
   const file = { kind: "vfs", resource: "file", kernelFd: 22 } as const
   const self = open(9, "/dev/fd/9")
   const single = planExactStage([rootBinding, reader], [root, file], [self])
-  expect(single.kernelActions.slice(0, 3)).toMatchObject([
-    { kind: "close", fd: 22 },
-    { kind: "guestClose", fd: 9 },
-    { kind: "open", guestFd: 9, targetFd: 22, rootFd: 9 },
-  ])
+  expect(single.kernelActions[0]).toMatchObject({
+    kind: "open",
+    guestFd: 9,
+    targetFd: 22,
+    rootFd: 9,
+  })
   const shared = planExactStage(
     [rootBinding, reader, { ...reader, fd: 8 }],
     [root, file],
     [self, { kind: "close", fd: 8 }],
   )
-  expect(shared.kernelActions.slice(0, 3)).toMatchObject([
-    { kind: "guestClose", fd: 9 },
+  expect(shared.kernelActions.slice(0, 2)).toMatchObject([
     { kind: "open", guestFd: 9, targetFd: 23, rootFd: 9 },
     { kind: "close", fd: 22 },
   ])
@@ -83,6 +80,19 @@ test("addopen keeps a reused kernel slot occupied when allocation wraps", () => 
   )
   expect(plan.slots.get(9)).toMatchObject({ kernelFd: 0 })
   expect(plan.slots.get(8)).toMatchObject({ kernelFd: 1 })
+})
+
+test("repeated addopen replacements still fit in one staging request", async () => {
+  const h = await createExactOwnerHarness()
+  try {
+    const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true })
+    // These opens fit in the existing lane. Separate close actions would overflow it.
+    const stageActions = Array.from({ length: 1000 }, () => open(9, "/dev/null"))
+    expect(await h.submitSpawn(exactRootSpawnRequest(rootKfd, { stageActions }))).toBeGreaterThan(0)
+    expect(h.payloads[0]!.transport.bindings.map((b) => b.fd)).toEqual([3, 9])
+  } finally {
+    await h.dispose()
+  }
 })
 
 test("addopen through the owner matches Linux for a pipe and its duplicate", async () => {
@@ -102,7 +112,7 @@ test("addopen through the owner matches Linux for a pipe and its duplicate", asy
     const self = open(9, "/dev/fd/9", "write")
     const registered = h.pipeRegistry.processCount
 
-    // Same rows as fixtures/spawn-addopen.c.
+    // Same rows as fixtures/libc-posix-spawn-exec.c.
     expect(await spawn(self)).toBe(-ENOENT)
     expect(await spawn(duplicate, self)).toBe(-ENOENT)
     expect(await spawn(duplicate, { kind: "close", fd: 9 }, self)).toBe(-ENOENT)
