@@ -41,6 +41,7 @@ function observeCanonical(worker: Worker): void {
 }
 globalThis.Worker = class extends NativeWorker {
   private readonly threadConsumer: boolean
+  // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
   override terminate(): void | Promise<void> {
     if (this.threadConsumer) nativeThreadStops++
     const returned = () => {

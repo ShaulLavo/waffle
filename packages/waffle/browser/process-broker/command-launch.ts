@@ -141,18 +141,15 @@ export class CommandLaunch {
       !policy.packages.has(definition.owner)
     )
       return null
-    const live = () =>
-      !this.host.suspended() &&
-      !this.host.faulted() &&
-      !holder.revoked &&
-      !anchor.revoked &&
-      !definition.admission?.aborted &&
-      this.options.table.get(holder.pid) === holder &&
-      this.options.table.get(anchor.pid) === anchor &&
-      this.#policies.get(anchor.pid) === policy &&
-      this.host.controllerFor(anchor.pid) === policy.controller &&
-      !readOutcome(holder.outcome) &&
-      !readOutcome(anchor.outcome)
+    const table = this.options.table
+    const live = () => {
+      if (this.host.suspended() || this.host.faulted()) return false
+      if (holder.revoked || anchor.revoked || definition.admission?.aborted) return false
+      if (table.get(holder.pid) !== holder || table.get(anchor.pid) !== anchor) return false
+      if (this.#policies.get(anchor.pid) !== policy) return false
+      if (this.host.controllerFor(anchor.pid) !== policy.controller) return false
+      return !readOutcome(holder.outcome) && !readOutcome(anchor.outcome)
+    }
     return Object.freeze({
       send: async (pid: number, signal: number) => {
         const sig = checkedSignal(signal)

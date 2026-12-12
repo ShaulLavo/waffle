@@ -52,7 +52,7 @@ import {
   type RootedCommonOperations,
   type WatchChange,
 } from "./types.js"
-import { retryVanishedInode, useWalkedInode } from "./walk-retry.js"
+import { retryStaleRevision, retryVanishedInode, useWalkedInode } from "./walk-retry.js"
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { OpenAccess } from "../core/open-access.js"
@@ -377,8 +377,10 @@ export function createRootedHandle(
     readFile: async (path, options) => {
       await assertLive()
       const maxBytes = validateReadFileMaxBytes(options?.maxBytes)
-      return retryVanishedInode(async () =>
-        readFileAtomically(mount, await resolvePath(path, true), maxBytes, caller),
+      return retryStaleRevision(() =>
+        retryVanishedInode(async () =>
+          readFileAtomically(mount, await resolvePath(path, true), maxBytes, caller),
+        ),
       )
     },
     mkdir: async (path, options) => {
