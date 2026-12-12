@@ -129,6 +129,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
           sourceReady.reject(new Error(data.message))
         })
       }
+      // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
       override async terminate() {
         if (!workers.includes(this)) return Reflect.apply(nativeTerminate, this, [])
         if (this === sourceWorker && !retiring && !negative) {

@@ -133,6 +133,7 @@ export async function admissionControl(capacity = 16) {
       workers.push(this)
       events.push({ phase: "constructed", pid: entry.pid, serial: entry.serial })
     }
+    // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
     override terminate(): Promise<void> {
       if (this.stopping) return this.stopping
       const stopping = (this.stopping = this.stopNow())

@@ -549,7 +549,22 @@ async function pinnedRevisionMatchesExpected(
     return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion }
   }
   const buf = new Uint8Array(expected.byteLength)
-  const n = await readFromRevision(driver, rev, buf, 0n)
-  if (n !== buf.byteLength || !bytesEqual(buf, expected)) return { matched: false }
+  if (!(await revisionHolds(driver, rev, buf, expected))) return { matched: false }
   return { matched: true, file: rev.fileIdentity, contentVersion: rev.contentVersion }
+}
+
+/** Whether `rev` reads as `expected`. A revision whose file changed mid-read (`ESTALE`) does not. */
+async function revisionHolds(
+  driver: FilesystemDriver,
+  rev: ContentRoot,
+  buf: Uint8Array,
+  expected: Uint8Array,
+): Promise<boolean> {
+  try {
+    const n = await readFromRevision(driver, rev, buf, 0n)
+    return n === buf.byteLength && bytesEqual(buf, expected)
+  } catch (err) {
+    if (isVfsErrnoError(err) && err.errno === Errno.ESTALE) return false
+    throw err
+  }
 }
