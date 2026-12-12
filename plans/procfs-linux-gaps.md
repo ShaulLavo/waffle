@@ -104,6 +104,18 @@ Stock Preview 1 links keep one CPU and release `0.0.0`. The supervised thread ro
 `runtime_fs.nprocessors` and `runtime_fs.uname_release` so threaded programs can size pools from
 the kernel's CPU count and report the same release as procfs.
 
+At the next libc pin, rebuild both Rust sysroot fixtures and update only the threaded inventory in
+`packages/waffle/scripts/build-rust-sysroot-fixtures.ts`. In `threads-waffle.wasm`, expect
+`wasi_snapshot_preview1.fd_fdstat_get` after `clock_time_get` and `runtime_fs.nprocessors` after
+`runtime_proc.cwd`. The ordinary command's imports stay unchanged. Verify the exact order against
+the released sysroots. Keep the current inventory until the pin changes.
+
+The thread route already serves `fd_fdstat_get`. The threaded Rust fixture is a link check.
+Before [running that fixture](thread-fixture-cutover.md), verify admission and execution for
+`runtime_fs.nprocessors` alongside the existing `runtime_proc.cwd`, `runtime_fs.getcwd` and
+`runtime_proc.signal` imports. A separate guest must exercise `uname_release`, which this fixture
+does not import.
+
 ## `cpuinfo` lists only processor numbers
 
 Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU. The browser
