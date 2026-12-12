@@ -9,8 +9,6 @@ import {
   listenAbort,
   objectEntries,
   reflectApply,
-  SetConstructor,
-  setAdd,
   unlistenAbort,
 } from "../../proc/intrinsics.ts"
 import { controlWait, type ControlCells } from "../../proc/control.js"
@@ -61,10 +59,6 @@ import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js"
 import { initialPreopens } from "./stdio.js"
 import { OutputStream } from "./message-types.js"
 
-export interface ExecDescriptorHandoff {
-  readonly keptFds: ReadonlySet<number>
-}
-
 interface ProcessBindingOptions {
   fs: FilesystemClient
   transport: WorkerProcessTransport
@@ -80,7 +74,6 @@ interface ProcessBindingOptions {
   interrupted?(): boolean
   park?: Int32Array
   parkIfStopped?(): void
-  onExecCommit(handoff: ExecDescriptorHandoff): void
   onThreadSpawn(): void
   processOwner?: WorkerProcessOwner
   /** The image's signal claim, which its owner terminal transport takes. */
@@ -135,14 +128,11 @@ export function processBindingOptions(
 
   // Exec describes its descriptors and holds nothing new: the page mints the successor's
   // identity and lane, clones its kernel fds and retains its pipe ends before the commit.
-  const prepareExec: NonNullable<WorkerProcessClientOptions["prepareExec"]> = (keptFds) => {
+  const prepareExec: NonNullable<WorkerProcessClientOptions["prepareExec"]> = () => {
     checkActive()
     const data = executor.spawnData?.()
     checkActive()
-    const keptSet = new SetConstructor<number>()
-    for (let i = 0; i < keptFds.length; i++) setAdd(keptSet, keptFds[i]!)
     return {
-      commit: () => options.onExecCommit({ keptFds: keptSet }),
       data: {
         ...data,
         pipeRegistry: pipes.registry.handle(),

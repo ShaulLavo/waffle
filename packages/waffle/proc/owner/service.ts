@@ -8,6 +8,7 @@ import type { CallerContext } from "../../vfs/types.js"
 import { controlLoad, controlStore } from "../control.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
+import { execHoldsMember, execSeal, execCommit } from "./exec.js"
 import { readOutcome } from "../outcome.js"
 import {
   attachPipePublicationRegistry,
@@ -50,7 +51,6 @@ import {
   checkSignalCaller,
   clearImagePark,
   encodeSignalMaskReply,
-  serveExecCommit,
   serveGuestKillJob,
   serveGuestKillPid,
   servePageSignalJob,
@@ -186,6 +186,7 @@ export type OwnerControlMessage =
       readonly slot: number
       readonly pid: number
       readonly generation: number
+      readonly guest: boolean
       /** The successor's filesystem context key, bound to the row as the exec commits. */
       readonly contextKey: number
     }
@@ -653,11 +654,22 @@ export class ProcessOwnerService {
         this.releaseRoot(message.key)
         return
       case OwnerControlType.EXEC_SEAL:
-        this.handleExecSeal(message)
+        this.postPageMessage(
+          execSeal(
+            message,
+            this.roots.get(message.root),
+            this.images.get(message.key),
+            this.threadSpawns,
+          ),
+        )
         return
-      case OwnerControlType.EXEC_COMMIT:
-        this.handleExecCommit(message)
+      case OwnerControlType.EXEC_COMMIT: {
+        const root = this.roots.get(message.root)
+        const reply = execCommit(message, root)
+        if (root && reply.fatal) this.reconcileRootLifecycles(root)
+        this.postPageMessage(reply)
         return
+      }
       case OwnerControlType.SIGNAL_PID:
         this.handlePageSignal(message.id, message.root, (root) =>
           servePageSignalPid(root, message.pid, message.signal),
@@ -697,7 +709,10 @@ export class ProcessOwnerService {
         if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation)
         else root.threads?.imageStopped(message.key)
         // The member leaves only once no image of its epoch still owes a stop witness.
-        if (!root.threads?.epochLive(message.pid, message.generation))
+        if (
+          !root.threads?.epochLive(message.pid, message.generation) &&
+          !execHoldsMember(root, message.pid, message.generation)
+        )
           removeLogicalMember(root, message.logicalPid, message.pid, message.generation)
         this.reconcileRootLifecycles(root)
         return
@@ -1067,69 +1082,6 @@ export class ProcessOwnerService {
   private releaseAllSignalAcks(): void {
     for (const pending of Array.from(this.signalAcks.values())) pending.resolve(-WASI_EIO)
     this.signalAcks.clear()
-  }
-
-  private handleExecSeal(
-    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.EXEC_SEAL }>,
-  ): void {
-    const { root, key, slot, pid, generation, id } = message
-    const type = OwnerPageType.EXEC_SEALED
-    const image = this.images.get(key)
-    const threads = image?.root.threads
-    try {
-      if (!image || !threads || image.retired || image.root !== this.roots.get(root) ||
-          image.handle.slot !== slot || image.handle.pid !== pid || image.generation !== generation)
-        throw new ProcessError(ProcessErrno.SRCH, "unknown exec caller")
-      threads.sealExec(image.handle, key, generation)
-      this.threadSpawns?.seal(threads, pid, generation)
-    } catch (error) {
-      this.postPageMessage({ type, id, ok: false, errno: spawnError(error).errno })
-      return
-    }
-    this.postPageMessage({ type, id, ok: true })
-  }
-
-  private handleExecCommit(
-    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.EXEC_COMMIT }>,
-  ): void {
-    const root = this.roots.get(message.root)
-    if (!root) {
-      this.postPageMessage({
-        type: OwnerPageType.EXEC_COMMITTED,
-        id: message.id,
-        ok: false,
-        fatal: 0,
-        errno: ProcessErrno.SRCH,
-      })
-      return
-    }
-    let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED }>
-    try {
-      const outcome = serveExecCommit(
-        root,
-        message.slot,
-        message.pid,
-        message.generation,
-        message.contextKey,
-      )
-      if (outcome.fatal !== 0) this.reconcileRootLifecycles(root)
-      reply = {
-        type: OwnerPageType.EXEC_COMMITTED,
-        id: message.id,
-        ok: outcome.ok,
-        fatal: outcome.fatal,
-        ...(outcome.errno === undefined ? {} : { errno: outcome.errno }),
-      }
-    } catch (error) {
-      reply = {
-        type: OwnerPageType.EXEC_COMMITTED,
-        id: message.id,
-        ok: false,
-        fatal: 0,
-        errno: spawnError(error).errno,
-      }
-    }
-    this.postPageMessage(reply)
   }
 
   private handlePageSignal(

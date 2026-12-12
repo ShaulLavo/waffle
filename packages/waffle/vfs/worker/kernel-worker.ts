@@ -551,6 +551,7 @@ export class VfsKernelWorkerHost {
       case KernelRequestType.SET_PROCESS_DIRECTORY:
         await this.procfs.setDirectory(req.root, req.directory)
         return { response: { id: req.id, ok: true } }
+      case KernelRequestType.RETIRE_CONTEXT:
       case KernelRequestType.EXIT_PROCESS:
         await this.spawns.handle(req, 0)
         // The acknowledgement proves no request of the process can still write its lanes.

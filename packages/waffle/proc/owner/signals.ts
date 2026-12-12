@@ -17,7 +17,8 @@ import {
 import { atomicsStore } from "../intrinsics.ts"
 import { hasLiveDirectoryLeader } from "./directory-siblings.js"
 import { claimOutcome, readOutcome } from "../outcome.js"
-import { isArbiterExiting } from "../directory/arbiter.js"
+import { installExecGeneration } from "./threads.js"
+import { readArbiter, ArbiterState } from "../directory/arbiter.js"
 import { failures } from "../start-errno.js"
 import {
   checkedSignalNumber,
@@ -36,6 +37,7 @@ import type { OwnerImage, OwnerRoot } from "./spawn.js"
 import { clearParentStartReceipts, publishSigchld } from "./sigchld.js"
 import {
   addLogicalMember,
+  removeLogicalMember,
   deliverLogicalJobControlSignal,
   isOrphanedProcessGroupLive,
   requestLogicalStop,
@@ -600,6 +602,7 @@ export function serveExecCommit(
   pid: number,
   generation: number,
   contextKey: number,
+  guest: boolean,
 ): ExecCommitOutcome {
   const preSwept = sweepRoot(root)
   let state: DirectoryProcess
@@ -612,7 +615,8 @@ export function serveExecCommit(
   }
   if (
     controlLoad(state.imageAdmission) !== -generation ||
-    isArbiterExiting(state.signals.arbiter) ||
+    readArbiter(state.signals.arbiter).kind !== ArbiterState.EXECING ||
+    root.threads?.epochLive(pid, generation) ||
     readOutcome(state.signals.outcome)
   ) {
     if (preSwept.length) wakeDirectory(root.directory)
@@ -645,6 +649,11 @@ export function serveExecCommit(
     return { ok: true, fatal: execFatal }
   }
   addLogicalMember(root, logicalPid, slot, pid, generation + 1, state)
+  removeLogicalMember(root, logicalPid, pid, generation)
+  // A page command or host adapter has no Worker permit. A guest remains fenced until
+  // registerMain installs generation + 1 and decides its permit, including job-stop deferral.
+  if (!guest && !installExecGeneration(state, generation + 1))
+    return { ok: false, fatal: 0, errno: ProcessErrno.SRCH }
   if (stop) {
     const sid = controlLoad(state.membership, 1)
     const pgid = controlLoad(state.membership, 0)

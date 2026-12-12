@@ -1,6 +1,19 @@
-import { controlCas } from "../control.js"
-import { directoryHasProcessSibling, directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js"
-import { claimArbiterExecing, epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
+import { controlCas, controlLoad } from "../control.js"
+import {
+  directoryHasProcessSibling,
+  directoryState,
+  isCollectedProcess,
+  type DirectoryHandle,
+} from "../directory.js"
+import {
+  ArbiterState,
+  readArbiter,
+  releaseArbiterExecing,
+  claimArbiterExecing,
+  epochAdmits,
+  MAIN_THREAD_ID,
+  THREAD_ID_LIMIT,
+} from "../directory/arbiter.js"
 import { atomicsLoad, atomicsStore, objectFreeze } from "../intrinsics.ts"
 import { ParkLaneWord, PermitState } from "../../core/control/park-lane.js"
 import { fenceSignalClaims, JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js"
@@ -127,6 +140,16 @@ function acked(ack: Int32Array | undefined, token: number): boolean {
   return value === token || value === JOB_STOP_ACK_FUTEX
 }
 
+/** Open only the successor epoch, in the same turn that admits its main image. */
+export function installExecGeneration(row: DirectoryProcess, generation: number): boolean {
+  const arbiter = row.signals.arbiter
+  const winner = readArbiter(arbiter)
+  if (winner.kind !== ArbiterState.EXECING) return false
+  const sealed = -(generation - 1)
+  if (controlCas(row.imageAdmission, 0, sealed, generation) !== sealed) return false
+  return releaseArbiterExecing(arbiter, winner.tid)
+}
+
 /**
  * The process owner's thread membership: per process row, the images of each incarnation,
  * their start permits, the main image, and tid allocation. Every method runs in an owner turn.
@@ -152,6 +175,8 @@ export class OwnerThreads {
     const set = this.#set(registration.handle, registration.generation, row)
     const image = this.#add(set, MAIN_THREAD_ID, registration.generation, registration)
     if (registration.generation === set.epoch) set.mainImage = registration.key
+    if (row && controlLoad(row.imageAdmission) === -(registration.generation - 1))
+      installExecGeneration(row, registration.generation)
     this.settlePermits(registration.handle.pid, row)
     return image
   }
@@ -164,9 +189,18 @@ export class OwnerThreads {
     const set = this.#processes.get(handle.pid)
     const caller = set?.images.get(key)
     const row = liveRow(handle)
-    if (!set || set.handle.slot !== handle.slot || set.epoch !== epoch ||
-        !caller || caller.epoch !== epoch || caller.retired || caller.phase !== ThreadImagePhase.GRANTED ||
-        !row || row.processKind !== "process" || !epochOpen(row, epoch))
+    if (
+      !set ||
+      set.handle.slot !== handle.slot ||
+      set.epoch !== epoch ||
+      !caller ||
+      caller.epoch !== epoch ||
+      caller.retired ||
+      caller.phase !== ThreadImagePhase.GRANTED ||
+      !row ||
+      row.processKind !== "process" ||
+      !epochOpen(row, epoch)
+    )
       throw new ProcessError(ProcessErrno.SRCH, "exec source is no longer running")
     const admission = row.imageAdmission
     if (controlCas(admission, 0, epoch, -epoch) !== epoch)

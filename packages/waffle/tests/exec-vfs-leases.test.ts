@@ -909,7 +909,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
 
   // Follow-up execve on the EXACT SAME live callerPid with valid raw Wasm succeeds and replaces image!
   execSupervisor.stageReplacement(callerPid, Promise.resolve())
-  const okExecDone = Promise.withResolvers<number>()
+  const replies: number[] = []
   const okInstalled = Promise.withResolvers<void>()
   const okFds = new DescriptorTable()
   cleanups.push(() => okFds.dispose())
@@ -923,7 +923,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
       fds: [],
     },
     descriptors: okFds,
-    complete: (result) => okExecDone.resolve(result),
+    complete: (result) => replies.push(result),
     install: () => {
       installedImages++
       okInstalled.resolve()
@@ -932,10 +932,8 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
       discardedCalls++
     },
   })
-  expect(await okExecDone.promise).toBe(0)
-  // Acknowledge the ready replacement for `initialGen` so stopImage -> install promotes the new image!
-  await execSupervisor.acknowledgeReplacement(callerPid, initialGen)
   await okInstalled.promise
+  expect(replies).toEqual([])
   expect(installedImages).toBe(1)
   expect(execSupervisor.get(callerPid)?.image.generation).toBeGreaterThan(initialGen)
 

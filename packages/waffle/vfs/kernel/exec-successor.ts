@@ -112,18 +112,10 @@ export class ExecReservation {
 
   private populateExact(child: ProcessFdTable): ExecSlot[] {
     const entries = this.exactEntries()
-    const occupied = new Set(entries.map((entry) => entry.fd))
-    let free = FIRST_PREOPEN_FD
+    const place = preopenPlacement(entries)
     const slots: ExecSlot[] = []
     for (const entry of entries) {
-      let fd = entry.fd
-      if (entry.grant.preopen !== undefined) {
-        while (free < fd && occupied.has(free)) free++
-        if (free < fd) {
-          occupied.delete(fd)
-          fd = free++
-        }
-      }
+      const fd = entry.grant.preopen === undefined ? entry.fd : place(entry.fd)
       const resource = this.resource(entry)
       if (typeof resource !== "number") cloneSlot(child, entry, fd)
       slots.push({
@@ -136,6 +128,18 @@ export class ExecReservation {
     }
     slots.sort((a, b) => a.fd - b.fd)
     return slots
+  }
+}
+
+/** Compact surviving preopens in descriptor order without moving ordinary descriptors. */
+function preopenPlacement(entries: readonly ProcessFdEntry[]) {
+  const occupied = new Set(entries.map((entry) => entry.fd))
+  let free = FIRST_PREOPEN_FD
+  return (fd: number) => {
+    while (free < fd && occupied.has(free)) free++
+    if (free >= fd) return fd
+    occupied.delete(fd)
+    return free++
   }
 }
 

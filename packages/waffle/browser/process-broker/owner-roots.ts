@@ -382,14 +382,21 @@ export class OwnerRoots {
     return this.host.sealExec(root.key, transport.slot, pid, generation, key)
   }
 
-  async commitExec(pid: number, generation: number): Promise<number> {
+  async commitExec(pid: number, generation: number, guest: boolean): Promise<number> {
     const { root, transport } = this.execSource(pid)
     // The bound transport is still the source's until the successor installs after this commit;
     // the exec staged the successor's identity into its own transport.
     const staged = this.broker.execSuccessorFor(pid)
     if (!staged) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone")
     const successor = filesystemIdentity(staged).contextKey
-    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation, successor)
+    const fatal = await this.host.commitExec(
+      root.key,
+      transport.slot,
+      pid,
+      generation,
+      successor,
+      guest,
+    )
     if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport))
     return fatal
   }

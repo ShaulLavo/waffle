@@ -1,3 +1,4 @@
+import { namesRoot, namesImage, namesAnyImage, isImageRegistration } from "../../proc/owner/queued-messages.js"
 import {
   bunWorkers,
   WorkerLifetimeType,
@@ -464,10 +465,21 @@ export class ProcessOwnerHost {
   }
 
   /** Seal the exact source the page received the request from. */
-  async sealExec(root: number, slot: number, pid: number, generation: number, key: number): Promise<void> {
+  async sealExec(
+    root: number,
+    slot: number,
+    pid: number,
+    generation: number,
+    key: number,
+  ): Promise<void> {
     await this.requestControl(this.pendingExecTurns, root, (id) => ({
       type: OwnerControlType.EXEC_SEAL,
-      id, root, slot, pid, generation, key,
+      id,
+      root,
+      slot,
+      pid,
+      generation,
+      key,
     }))
   }
 
@@ -478,6 +490,7 @@ export class ProcessOwnerHost {
     pid: number,
     generation: number,
     contextKey: number,
+    guest: boolean,
   ): Promise<number> {
     return this.requestControl(this.pendingExecTurns, root, (id) => ({
       type: OwnerControlType.EXEC_COMMIT,
@@ -487,6 +500,7 @@ export class ProcessOwnerHost {
       pid,
       generation,
       contextKey,
+      guest,
     }))
   }
 
@@ -1334,7 +1348,10 @@ export class ProcessOwnerHost {
     }
     if (message.type === OwnerControlType.PIPE_REGISTER)
       this.dropOwnerPipe(message.root, message.pipe.id)
-    if (message.type === OwnerControlType.EXEC_COMMIT || message.type === OwnerControlType.EXEC_SEAL) {
+    if (
+      message.type === OwnerControlType.EXEC_COMMIT ||
+      message.type === OwnerControlType.EXEC_SEAL
+    ) {
       const pending = this.pendingExecTurns.get(message.id)
       this.pendingExecTurns.delete(message.id)
       pending?.reject(new ProcessError(ProcessErrno.SRCH, `${message.type} was not sent`))
@@ -1665,13 +1682,18 @@ export class ProcessOwnerHost {
   }
 
   private settleExecTurn(
-    message: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED | typeof OwnerPageType.EXEC_SEALED }>,
+    message: Extract<
+      OwnerPageMessage,
+      { type: typeof OwnerPageType.EXEC_COMMITTED | typeof OwnerPageType.EXEC_SEALED }
+    >,
   ): void {
     const pending = this.pendingExecTurns.get(message.id)
     if (!pending) return
     this.pendingExecTurns.delete(message.id)
-    if (isLiteralTrue(message.ok)) pending.resolve(message.type === OwnerPageType.EXEC_COMMITTED ? message.fatal : 0)
-    else pending.reject(new ProcessError(message.errno ?? ProcessErrno.SRCH, `${message.type} failed`))
+    if (isLiteralTrue(message.ok))
+      pending.resolve(message.type === OwnerPageType.EXEC_COMMITTED ? message.fatal : 0)
+    else
+      pending.reject(new ProcessError(message.errno ?? ProcessErrno.SRCH, `${message.type} failed`))
   }
 
   private settleSignalResult(
@@ -1778,44 +1800,4 @@ export class ProcessOwnerHost {
     void fence.catch(() => {})
     this.options.fault(error, fence)
   }
-}
-
-/** A queued message that belongs to `root`, one of its images, or one of its pipes. */
-function namesRoot(message: OwnerControlMessage, root: number): boolean {
-  const { type } = message
-  if (type === OwnerControlType.ROOT) return message.key === root
-  const image = type === OwnerControlType.IMAGE || type === OwnerControlType.EXEC_COMMIT || type === OwnerControlType.EXEC_SEAL
-  const pipe = type === OwnerControlType.PIPE_REGISTER || type === OwnerControlType.PIPE_RETIRE
-  const signal =
-    type === OwnerControlType.SIGNAL_PID ||
-    type === OwnerControlType.SIGNAL_JOB ||
-    type === OwnerControlType.SIGNAL_TARGETS
-  const tty =
-    type === OwnerControlType.TTY_RETAIN_TRANSFER ||
-    type === OwnerControlType.TTY_RELEASE_TRANSFER ||
-    type === OwnerControlType.TTY_SESSION_LEADER_EXIT ||
-    type === OwnerControlType.TTY_PROCESS_EXIT
-  return (image || pipe || signal || tty) && message.root === root
-}
-
-/** An image registration: a process image's, or a thread image's under its main image. */
-function isImageRegistration(
-  message: OwnerControlMessage,
-): message is Extract<
-  OwnerControlMessage,
-  { readonly type: typeof OwnerControlType.IMAGE | typeof OwnerControlType.ADMIT_THREAD }
-> {
-  return message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.ADMIT_THREAD
-}
-
-function namesImage(message: OwnerControlMessage, key: number): boolean {
-  if (isImageRegistration(message) || message.type === OwnerControlType.RETIRE_IMAGE)
-    return message.key === key
-  return message.type === OwnerControlType.PIPE_NOTICE && message.image === key
-}
-
-function namesAnyImage(message: OwnerControlMessage, keys: ReadonlySet<number>): boolean {
-  if (isImageRegistration(message) || message.type === OwnerControlType.RETIRE_IMAGE)
-    return keys.has(message.key)
-  return message.type === OwnerControlType.PIPE_NOTICE && keys.has(message.image)
 }

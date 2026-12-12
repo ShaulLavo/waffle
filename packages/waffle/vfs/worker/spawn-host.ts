@@ -72,7 +72,7 @@ export class SpawnHost {
       req.type === "spawnFds" ||
       req.type === KernelRequestType.EXIT_PROCESS ||
       req.type === "stageContext" ||
-      req.type === "retireContext" ||
+      req.type === KernelRequestType.RETIRE_CONTEXT ||
       req.type === "forkEnterChild" ||
       req.type === "forkExitChild"
     ) {
@@ -115,7 +115,7 @@ export class SpawnHost {
           ...(req.image === undefined ? {} : { image: req.image }),
           port: tag,
         })
-      case "retireContext":
+      case KernelRequestType.RETIRE_CONTEXT:
         if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey)
         if (req.context !== undefined) return table.retireContext(req.context)
         throw new VfsErrnoError(Errno.EINVAL, "retireContext requires context or contextKey")

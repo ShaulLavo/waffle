@@ -639,13 +639,8 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
     const wakeBeforeReplace = Atomics.load(childClient.wake, 0)
     await f.broker.handle(execMsg, childPid)
     const execWords = new Int32Array(execCompletion)
-    for (let i = 0; i < 100 && Atomics.load(execWords, 0) === 0; i++) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 1))
-    }
-    expect(Atomics.load(execWords, 0)).toBe(1)
-    expect(Atomics.load(execWords, 1)).toBe(0)
-    const replacementAck = f.supervisor.acknowledgeReplacement(childPid, 1)
     await stopFence.entered
+    expect(Atomics.load(execWords, 0)).toBe(0)
     // Before stopImage releases (and before install()'s revoke runs), both the direct supervisor
     // query and every uncancelled transport ticket must already settle to -ESRCH (never -EIO).
     expect(await directQuery).toBe(-ProcessErrno.SRCH)
@@ -654,7 +649,8 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
       expect(oldTickets[i]!.poll()).toBe(-ProcessErrno.SRCH)
     }
     stopFence.release()
-    await replacementAck
+    await f.supervisor.get(childPid)?.image.stopping
+    expect(Atomics.load(execWords, 0)).toBe(0)
     expect(Atomics.load(childClient.wake, 0)).toBeGreaterThan(wakeBeforeReplace)
     for (let i = 2; i < oldCount; i++) {
       expect(oldTickets[i]!.poll()).toBe(-ProcessErrno.SRCH)

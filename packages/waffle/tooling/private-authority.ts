@@ -59,6 +59,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/backing.ts":
     "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/exec.ts": "Exec control turns run only on the process owner Worker.",
+  "proc/owner/queued-messages.ts": "Page-owned control queue selectors, never reachable in a guest.",
   "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
   "proc/owner/wake.ts": "Process-owner Worker only: its untimed waits and lost-wake backstop tick.",
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",

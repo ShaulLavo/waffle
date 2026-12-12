@@ -250,12 +250,7 @@ const {
 function takeAcrossExec(state: ControlCells): number {
   const compare = Atomics.compareExchange
   let sealed = false
-  Atomics.compareExchange = ((
-    array: Int32Array,
-    index: number,
-    expected: number,
-    next: number,
-  ) => {
+  Atomics.compareExchange = ((array: Int32Array, index: number, expected: number, next: number) => {
     if (!sealed && array === sharedWords(state) && index === Signal.SIGUSR1) {
       sealed = true
       fenceSignalClaims(state)

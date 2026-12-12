@@ -1,3 +1,4 @@
+import type { ExecCaller } from "../../proc/table.js"
 import type { GraphicsGrant } from "../display/protocol.js"
 import type { MemberLease } from "../../group/state.js"
 import type { Headroom, Ticket } from "../../memory/reservations.js"
@@ -62,14 +63,14 @@ export interface RuntimeChild {
   context: ProcessContext
   readonly workerImage?: WorkerImage
   acknowledged: boolean
-  replacementAcknowledged?: boolean
   failed: boolean
   stopped: boolean
   quiescence?: Promise<void>
   reaped?: void | Promise<void>
   stopping?: Promise<void>
-  /** Pending exit proof for cooperative exec replacement; never blocks `stopping`. */
-  unmapping?: Promise<void>
+  /** Main Worker stop for a secondary exec caller, independent of process teardown. */
+  mainStop?: Promise<void>
+  execExit?: Promise<boolean>
   /** Borrowed Worker stop excludes adapter-owned work and member/process retirement. */
   nativeStopping?: Promise<void>
   /** Exact accepted entry handle, captured before acquisition is published. */
@@ -207,7 +208,7 @@ export interface ImageHost {
     join: MemoryGroupLaunch,
     ticket: Headroom | null,
   ): MemberLease
-  acknowledgeReplacement(pid: number, generation: number): Promise<void> | undefined
+  sealExec(pid: number, generation: number, key: number): Promise<void>
   checkGroupIntents(pid: number, directory: string, buffer: SharedArrayBuffer): void
   collect(pid: number): void
   closeObservation(pid: number): void
@@ -218,7 +219,7 @@ export interface ImageHost {
   signalStop(pid: number): void
   watch(): void
   report(error: unknown): void
-  runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>
+  runtimeMessage(message: WorkerProcessMessage, pid: number, caller?: ExecCaller): Promise<void>
   rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void
   revokeExecAccess(pid: number, directory: string, generation: number): void
 }

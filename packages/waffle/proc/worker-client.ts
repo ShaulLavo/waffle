@@ -343,11 +343,8 @@ export class WorkerProcessClient {
     }
     const handoff = commandExecTransfer(staged)
     let published = false
-    const keptFds = exactExec
-      ? exactExec.keptFds
-      : Array.from(snapshot.fds, (binding) => binding.parent)
     try {
-      transfer = this.options.prepareExec(keptFds)
+      transfer = this.options.prepareExec()
       codec = transfer.codec ?? codec
       staged.data = transfer.data
       if (exactExec) {
@@ -384,12 +381,6 @@ export class WorkerProcessClient {
       if (published && handoff)
         recordCommandTransferFailure(this.options.transport, staged.generation, error)
       throw error
-    }
-    try {
-      transfer?.commit?.()
-    } catch (error) {
-      recordCommandTransferFailure(this.options.transport, staged.generation, error)
-      this.report(error)
     }
     return completion
   }
@@ -1412,12 +1403,5 @@ export class WorkerProcessClient {
   }
   ttyOpenDevice(callerPid: number, device: TtyDeviceIdentity, flags: number): TtyEndpoint {
     return openWorkerTtyDevice(this.admitTty(callerPid), device, flags)
-  }
-  private report(error: unknown): void {
-    try {
-      this.options.onError?.(error)
-    } catch {
-      /* Diagnostics never own cleanup. */
-    }
   }
 }

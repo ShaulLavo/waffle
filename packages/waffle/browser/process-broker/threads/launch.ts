@@ -41,6 +41,7 @@ import {
   registerOwnerWithThreadPark,
   type ThreadParkManager,
 } from "./park.js"
+import { revokeMainAttachments } from "./main-revocation.js"
 import { WorkerImage } from "../worker-image.js"
 import type { ReadyWorkerPool } from "../worker-pool.js"
 import { ProcessThreadImages, type BuiltThreadImage } from "./images.js"
@@ -69,7 +70,7 @@ export interface ThreadLaunchHost {
   /** The thread image `tid`'s operation diagnostics binding, when its process records one. */
   enrollOperations(main: RuntimeChild, tid: number): GuestOperationBinding | undefined
   /** A runtime-proc message one of `main`'s thread images sent for its process. */
-  processMessage(main: RuntimeChild, data: WorkerProcessMessage): void
+  processMessage(main: RuntimeChild, record: ThreadImageRecord, data: WorkerProcessMessage): void
   /** A thread image claimed its process's exit or failure (`EXIT`, `ERROR`, `CLEANUP_ERROR`). */
   processEnded(main: RuntimeChild, data: ThreadProcessEnd): void
   /** A thread image's Worker failed outside guest code: its process fails. */
@@ -109,13 +110,38 @@ export function stopThreadImages(host: ThreadLaunchHost, main: RuntimeChild): Pr
   return Array.from(shared.threads.values(), (record) => stopThreadImage(host, main, record))
 }
 
+/**
+ * Finish each selected bootstrap before closing its peers. Start every revocation in
+ * one turn, then join the stops. The caller remains parked on its own live lane.
+ */
+export async function stopExecSiblings(
+  host: ThreadLaunchHost,
+  main: RuntimeChild,
+  caller: number,
+  stopMain: () => Promise<void>,
+): Promise<void> {
+  const threads = Array.from(main.sharedGuest!.threads.values()).filter(
+    (record) => record.ownerImage !== caller,
+  )
+  const includeMain = main.ownerImage !== caller
+  const bootstraps = threads.map((record) => record.workerImage.settleBootstrap())
+  if (includeMain) bootstraps.push(main.workerImage!.settleBootstrap())
+  await Promise.all(bootstraps)
+  if (includeMain) void revokeMainAttachments(main)
+  for (const record of threads) record.revocation ??= revokeThread(main, record)
+  const stops = threads.map((record) => stopThreadImage(host, main, record))
+  if (includeMain) stops.push(stopMain())
+  const results = await Promise.allSettled(stops)
+  for (const result of results) if (result.status === "rejected") throw result.reason
+}
+
 async function buildThreadImage(
   host: ThreadLaunchHost,
   payload: ThreadLaunchPayload,
 ): Promise<BuiltThreadImage> {
   const main = host.mainImage(payload.pid, payload.mainImage)
   const shared = main?.sharedGuest
-  if (!main || !shared?.launch || !main.attachments || main.stopping)
+  if (!main || !shared?.launch || !main.attachments || main.stopping || shared.sealed)
     throw new ProcessError(ProcessErrno.AGAIN, "the thread's process image is gone")
   shared.threadAttachment ??= (name, thread) => threadAttachment(host, main, name, thread)
   const { backing } = shared
@@ -288,7 +314,7 @@ function threadMessage(
       host.images.report(new Error(data.message))
       return
     case WORKER_PROCESS_MESSAGE:
-      host.processMessage(main, data)
+      host.processMessage(main, record, data)
       return
     case WorkerMessageType.EXIT:
     case WorkerMessageType.ERROR:
@@ -300,7 +326,6 @@ function threadMessage(
     case WorkerLifetimeType.REPORT:
     case WorkerMessageType.PHASE:
     case WorkerMessageType.DEFAULT_SIGNAL:
-    case WorkerMessageType.REPLACED:
     case OutputStream.STDOUT:
     case OutputStream.STDERR:
       return
@@ -373,7 +398,7 @@ async function stopThreadImageNow(
 ): Promise<void> {
   const thread = { tid: record.tid }
   // As main's stop does, an unstarted bootstrap is retired before any of its ports' peers close.
-  await record.workerImage.settleBootstrap()
+  if (!record.revocation) await record.workerImage.settleBootstrap()
   record.revocation ??= revokeThread(main, thread)
   // The revoked owner attachment closed the image to new claims: what it counted is drained.
   let retired = false
@@ -388,12 +413,12 @@ async function stopThreadImageNow(
   let proven = false
   try {
     await record.alias.stop({
-      idle: () => {},
+      idle: () => record.revocation!,
       terminate: async () => {
         // A thread that returned has no guest code left to unwind; one its process stops does.
         const returned = record.workerImage.guestEnded
         await record.workerImage.terminate(
-          returned,
+          returned || main.replacing === true,
           undefined,
           () => host.images.signalStop(main.context.pid),
           drain,
@@ -402,6 +427,7 @@ async function stopThreadImageNow(
           host.images.processOwnerImageStopSettled(record.ownerImage)
         proven = await exitProof(record.workerImage)
         if (!proven) throw new Error(`thread ${record.tid}'s Worker exit is unproven`)
+        if (record.sibling) await host.filesystem.detachSibling?.(record.sibling)
       },
       cleanup: () => {},
     })
@@ -469,11 +495,7 @@ function threadAttachment(
   }
 }
 
-/**
- * The thread's own filesystem lane, a sibling of its process's. Revoking it alone would revoke
- * the process's context, which the siblings share: a returned thread has no request in flight,
- * and its process's teardown revokes the context. Its lane detaches after its stop witness.
- */
+/** A sibling shares its context. Only its lane is revoked, then unpinned after proof. */
 function siblingLane(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadImageRecord) {
   const filesystem = host.filesystem
   return {
@@ -483,9 +505,12 @@ function siblingLane(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadI
       record.sibling = filesystem.connectSibling(main.filesystem, record.threadPark.vfsHold())
       return record.sibling
     },
-    revoke: () => {},
+    revoke: () => {
+      if (record.posted && record.sibling) return filesystem.revokeLane?.(record.sibling)
+    },
     stopped: (proven: boolean) => {
-      if (proven && record.sibling) filesystem.detachSibling?.(record.sibling)
+      if (!record.posted && proven && record.sibling)
+        void filesystem.detachSibling?.(record.sibling)
     },
   }
 }

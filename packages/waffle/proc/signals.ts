@@ -743,7 +743,8 @@ export function takeSignalWithInfo(
   return taken
 }
 /** A handled delivery the image dequeues: pending (standard or timer) and not blocked. */
-const DELIVERABLE_STATE_MASK = DISPOSITION_MASK | SIGNAL_BLOCKED | SIGNAL_SEALED | SIGNAL_CLAIM_FENCED
+const DELIVERABLE_STATE_MASK =
+  DISPOSITION_MASK | SIGNAL_BLOCKED | SIGNAL_SEALED | SIGNAL_CLAIM_FENCED
 const TAGGED_DELIVERABLE_STATE_MASK = BigInt(DELIVERABLE_STATE_MASK)
 const TAGGED_HANDLE = BigInt(SignalDisposition.HANDLE)
 const TAGGED_ANY_PENDING = BigInt(SIGNAL_ANY_PENDING)

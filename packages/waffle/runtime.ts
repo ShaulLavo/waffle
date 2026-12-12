@@ -589,6 +589,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         filesystem: {
           connect: (identity, park) => filesystem.connect(identity, park),
           connectSibling: (identity, park) => filesystem.connectSibling(identity, park),
+          revokeLane: (identity) => filesystem.revokeLane(identity),
+          retirePredecessor: (identity) => filesystem.retirePredecessor(identity),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),
           reap: (identity) => filesystem.reapProcess(identity),

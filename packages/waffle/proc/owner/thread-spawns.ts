@@ -115,7 +115,12 @@ export class OwnerThreadSpawns {
   /** The seal dropped unbound reservations. No late start report may answer a spawn. */
   seal(threads: OwnerThreads, pid: number, epoch: number): void {
     for (const spawn of this.#pending.values()) {
-      if (spawn.threads !== threads || spawn.reservation.pid !== pid || spawn.reservation.epoch !== epoch) continue
+      if (
+        spawn.threads !== threads ||
+        spawn.reservation.pid !== pid ||
+        spawn.reservation.epoch !== epoch
+      )
+        continue
       this.#finish(spawn, -ProcessErrno.AGAIN)
     }
   }

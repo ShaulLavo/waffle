@@ -1,5 +1,4 @@
 import { EINTR } from "../core/control/errno.js"
-import { ExecutionUnwind } from "../core/unwind.js"
 import { controlLoad, controlWait, type ControlCells } from "./control.js"
 import {
   Int32ArrayConstructor,
@@ -78,8 +77,6 @@ export function waitForExecAccess(wake: Int32Array, hooks: ExecAccessWaitHooks):
     unregister?.()
   }
 }
-
-export class ProcessReplaced extends ExecutionUnwind {}
 
 export function publishExecCompletion(
   buffer: SharedArrayBuffer,

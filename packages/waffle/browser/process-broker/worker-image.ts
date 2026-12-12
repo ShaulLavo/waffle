@@ -152,13 +152,13 @@ export class WorkerExitObserver {
       this.settle(true)
       return
     }
+    if (bunWorkers) {
+      if (!this.watchingClose) this.settle(false)
+      return
+    }
     if (grouped) {
       this.releaseWatch()
       this.settle(false)
-      return
-    }
-    if (bunWorkers) {
-      if (!this.watchingClose) this.settle(false)
       return
     }
     const watch = this.watch
@@ -350,6 +350,11 @@ export class WorkerImage {
 
   controlAllocated(buffer: SharedArrayBuffer): void {
     this.#launched?.controlAllocated(buffer)
+  }
+
+  /** A positive execution-stop witness, independent of the return from terminate(). */
+  exitProof(): Promise<boolean> {
+    return new Promise((resolve) => this.#exit.whenExited(resolve))
   }
 
   /**

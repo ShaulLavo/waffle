@@ -3,7 +3,6 @@
 // retirement to collection. The page ledger charges the backing as one holder; this module
 // decides when that charge may retire.
 
-import type { ProcessExit } from "../proc/types.js"
 import { PAGE_BYTES, type Holder } from "./charges.js"
 import { pages } from "./platform.js"
 import { AliasAdmission, AliasPhase } from "./shared-guest-phases.js"
@@ -162,7 +161,7 @@ export class SharedGuestBackings {
       id: record.id,
       owner: record.owner,
       alias: (tid: number) => this.sharedGuestAlias(record, tid),
-      seal: (_winner: ProcessExit) => sealSharedGuest(record),
+      seal: () => sealSharedGuest(record),
       fence: (input: SharedGuestFence) => this.sharedGuestFence(record, input),
       fail: (_cause: unknown) => this.failSharedGuest(record),
       retire: () => this.retireSharedGuest(record),

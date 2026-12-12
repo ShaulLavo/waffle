@@ -1,3 +1,4 @@
+import { ArbiterState, readArbiter } from "./directory/arbiter.js"
 import { reopenDescriptor } from "../core/fd-reopen.js"
 import {
   arrayAppend,
@@ -47,7 +48,7 @@ import {
 export type { PollSubscription, PollWakeRegistration }
 import { EINTR, EPIPE } from "../core/control/errno.js"
 import { ExecutionUnwind } from "../core/unwind.js"
-import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js"
+import { readExecCompletion, waitForExecAccess } from "./exec.js"
 import { type ControlCells, controlLoad, controlWait } from "./control.js"
 import {
   describeResource,
@@ -963,9 +964,9 @@ export class ProcessABI {
       const sequence = controlLoad(wake, 0)
       this.checkFatal()
       const result = readExecCompletion(completion)
-      if (result) {
+      const arbiter = this.signalView.signals.arbiter
+      if (result && (!arbiter || readArbiter(arbiter).kind === ArbiterState.RUNNING)) {
         this.signalView.spawnDiagnostic = result.diagnostic
-        if (result.result === 0) throw new ProcessReplaced("process image replaced")
         this.afterJobControlAction()
         return result.result
       }

@@ -765,7 +765,10 @@ describe("I8: one authenticated exec caller", () => {
     const main = threads.registerMain({ key: 81, handle, generation: epoch, parkLane: lane().lane })
     const caller = { key: main.key, holder: main.key, handle, generation: epoch }
     const starting = spawns.begin(threads, caller, 1)
-    const thread = spawns.bind(starting.payload.ticket, handle.pid, { key: 82, parkLane: lane().lane })
+    const thread = spawns.bind(starting.payload.ticket, handle.pid, {
+      key: 82,
+      parkLane: lane().lane,
+    })
     threads.grantPermit(thread.key)
     const pending = lane()
     const unbound = spawns.begin(threads, caller, 2)
@@ -777,14 +780,20 @@ describe("I8: one authenticated exec caller", () => {
     expect(controlLoad(p.row.imageAdmission)).toBe(epoch)
     threads.sealExec(handle, thread.key, epoch)
     spawns.seal(threads, handle.pid, epoch)
-    expect(readArbiter(p.row.signals.arbiter)).toEqual({ kind: ArbiterState.EXECING, tid: thread.tid })
+    expect(readArbiter(p.row.signals.arbiter)).toEqual({
+      kind: ArbiterState.EXECING,
+      tid: thread.tid,
+    })
     expect(controlLoad(p.row.imageAdmission)).toBe(-epoch)
     expect(pending.permit()).toBe(PermitState.REVOKED)
     expect(threads.epochLive(handle.pid, epoch)).toBe(true)
     expect(spawns.ready(thread.key)).toBe(false)
     expect(threads.ready(main.key, epoch)).toBeUndefined()
-    for (const spawn of [starting, bound, unbound]) expect(await spawn.result).toBe(-ProcessErrno.AGAIN)
-    expect(() => spawns.bind(unbound.payload.ticket, handle.pid, { key: 85, parkLane: lane().lane })).toThrow(ProcessError)
+    for (const spawn of [starting, bound, unbound])
+      expect(await spawn.result).toBe(-ProcessErrno.AGAIN)
+    expect(() =>
+      spawns.bind(unbound.payload.ticket, handle.pid, { key: 85, parkLane: lane().lane }),
+    ).toThrow(ProcessError)
     expect(() => threads.reserveThread(handle, epoch)).toThrow(ProcessError)
     expect(() => threads.sealExec(handle, main.key, epoch)).toThrow(ProcessError)
     expect(claimOutcome(p.row.signals.outcome, KILLED)).toMatchObject(KILLED)

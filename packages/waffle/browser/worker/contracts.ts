@@ -81,7 +81,6 @@ export type SleepMode = "atomics" | "busy-wait"
 export type RuntimeWorkerMessage =
   | WorkerProcessMessage
   | WorkerLifetimeReply
-  | { type: typeof WorkerMessageType.REPLACED; cleanupErrors?: string[] }
   | { type: typeof WorkerMessageType.SHARED_CONTROL_ALLOCATION; buffer: SharedArrayBuffer }
   | { type: typeof WorkerMessageType.PHASE; name: string; duration: number }
   | { type: OutputStream; data: Uint8Array }
@@ -150,7 +149,6 @@ export interface ThreadEntry {
 export type WorkerResult =
   | { code: number; signal?: number }
   | { error: unknown }
-  | { replaced: true }
   /** A secondary thread returned from `wasi_thread_start`: only its image ends. */
   | { threadReturned: true }
 export type RuntimeWorkerState = ReturnType<typeof workerProcessState>

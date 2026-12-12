@@ -159,7 +159,11 @@ export interface ProcessFilesystem {
   contextForLane?(laneId: number): number | undefined
   connect(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection
   connectSibling?(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection
-  detachSibling?(sibling: FilesystemIdentity): void
+  detachSibling?(sibling: FilesystemIdentity): void | Promise<void>
+  /** Settle one lane, retaining its direct-plane pins until physical stop. */
+  revokeLane?(identity: FilesystemIdentity): Promise<void>
+  /** Every image stopped. Release the predecessor without exiting its task. */
+  retirePredecessor?(identity: FilesystemIdentity): Promise<void>
   revoke(identity: FilesystemIdentity): void
   reap(identity: FilesystemIdentity): void | Promise<void>
   quiesce(identity: FilesystemIdentity): Promise<void>

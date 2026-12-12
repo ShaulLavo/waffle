@@ -1,3 +1,4 @@
+import type { ExecCaller } from "../proc/table.js"
 import type { WorkerSource } from "./worker/source.js"
 
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js"
@@ -419,8 +420,7 @@ export class BrowserProcessBroker {
         neverConstructed: (error, pid) => this.launches.markNeverConstructed(error, pid),
         admitGroupMember: (pid, transport, join, ticket) =>
           this.membership.admitMember(pid, transport, join, ticket),
-        acknowledgeReplacement: (pid, generation) =>
-          this.supervisor?.acknowledgeReplacement(pid, generation),
+        sealExec: (pid, generation, key) => this.owners.sealExec(pid, generation, key),
         checkGroupIntents: (pid, directory, buffer) =>
           this.membership.checkReplacement(pid, directory, buffer),
         collect: (pid) => this.collectRuntimeProcess(pid),
@@ -432,7 +432,7 @@ export class BrowserProcessBroker {
         signalStop: (pid) => this.signals.signalStop(pid),
         watch: () => this.watch(),
         report: (error) => this.report(error),
-        runtimeMessage: (message, pid) => this.runtimeMessage(message, pid),
+        runtimeMessage: (message, pid, caller) => this.receiveMessage(message, pid, caller),
         rejectRuntimeMessage: (message, pid) => this.rejectRuntimeMessage(message, pid),
         revokeExecAccess: (pid, directory, generation) =>
           this.accesses.revoke(pid, directory, generation),
@@ -530,11 +530,10 @@ export class BrowserProcessBroker {
           },
           quiesce: (pid) => this.quiesceProcess(pid),
           retire: (pid) => this.retireProcess(pid),
-          stopImage: (pid, generation, active) => this.stopImage(pid, generation, active),
+          stopImage: (...args) => this.images.stopReplacing(...args),
           reserveReplacement: (...args) => this.images.reserveReplacement(...args),
-          commitReplacement: (pid, generation, resolved) =>
-            this.images.commitReplacement(pid, generation, resolved),
-          commitExec: (pid, generation) => this.owners.commitExec(pid, generation),
+          commitReplacement: (...args) => this.images.commitReplacement(...args),
+          commitExec: (...args) => this.owners.commitExec(...args),
           imageResolved: (pid, generation, argv, exePath) =>
             this.publishImage(pid, generation, argv, exePath),
           deliverSignal: (pid, signal) => this.signals.deliverManaged(pid, signal),
@@ -915,7 +914,15 @@ export class BrowserProcessBroker {
     })
   }
   async runtimeMessage(message: WorkerProcessMessage, senderPid: number): Promise<void> {
-    const sender = this.admission.authorize(message, senderPid)
+    return this.receiveMessage(message, senderPid)
+  }
+
+  private async receiveMessage(
+    message: WorkerProcessMessage,
+    senderPid: number,
+    caller?: ExecCaller,
+  ): Promise<void> {
+    const sender = this.admission.authorize(message, senderPid, caller)
     if (!sender) return
     if (message.operation === ProcOperation.EXEC_ACCESS) {
       await this.admission.accessMessage(message, senderPid, sender.transport, sender.result)
@@ -940,7 +947,7 @@ export class BrowserProcessBroker {
       )
       return
     }
-    await this.transport.handle(message, senderPid)
+    await this.transport.handle(message, senderPid, sender.caller)
     this.retireAndWatch()
   }
   private retireAndWatch(): void {
@@ -1127,9 +1134,6 @@ export class BrowserProcessBroker {
           : undefined,
     })
   }
-  private async stopImage(pid: number, generation: number, active: () => boolean): Promise<void> {
-    await this.images.stopReplacing(pid, generation, active)
-  }
   private finalizeProcess(pid: number): Promise<void> {
     return finalizeStoppedBrokerProcess(pid, this.images.pendingStop(pid), {
       nativeLaunchReturns: this.nativeLaunchReturns,
@@ -1210,7 +1214,6 @@ export class BrowserProcessBroker {
     this.suspended = true
     this.forkPrecommit.dispose()
     this.accesses.dispose()
-    this.images.cancelExecWaits()
     this.owners.host.dispose()
     this.workers.dispose()
     const { clear } = this.pumpClock
