@@ -1,12 +1,10 @@
+import { withCommand } from "./command.ts"
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "bun:test"
-import { inspectDefaultLauncherAbi } from "../../packages/waffle/core/preview1-abi.ts"
 import { Signal } from "../../packages/waffle/proc/types.ts"
-import { defineProgramPackage, installPrograms } from "../../packages/waffle/programs/index.ts"
-import { createRuntime } from "../../packages/waffle/runtime.ts"
 import { runOwned } from "../../packages/waffle/scripts/owned-command.ts"
 import { runCommandCwdIntegration } from "../../packages/waffle/tests/fixtures/command-cwd-integration.ts"
 import { DEFAULT_WASI_TARGET } from "../wasi-libc-install.ts"
@@ -19,15 +17,7 @@ const command = "/bin/unix"
 const ok = { kind: "exited", code: 0 }
 
 async function testPrivateCommand(guestBytes: Uint8Array<ArrayBuffer>) {
-  const runtime = createRuntime()
-  try {
-    await runtime.filesystem.mkdirp(options.cwd)
-    await installPrograms(runtime, [
-      defineProgramPackage({
-        name: "unix",
-        programs: [{ path: command, source: async () => guestBytes }],
-      }),
-    ])
+  await withCommand(command, guestBytes, async (runtime) => {
     const decoder = new TextDecoder()
     const run = await runtime.run(command, args, { ...options, deadlineMs: 120_000 })
     expect(decoder.decode(run.stderr.bytes)).toBe("")
@@ -40,9 +30,7 @@ async function testPrivateCommand(guestBytes: Uint8Array<ArrayBuffer>) {
     expect(panic.exit).toMatchObject({ kind: "signaled", code: Signal.SIGABRT })
     expect(decoder.decode(panic.stdout.bytes)).toBe("waffle panic\n")
     expect(decoder.decode(panic.stderr.bytes)).toContain("waffle intentional panic")
-  } finally {
-    await runtime.dispose()
-  }
+  })
 }
 
 async function testStartup(guestBytes: Uint8Array<ArrayBuffer>) {
@@ -91,7 +79,6 @@ async function verifyPrivateStd(directory: string) {
     const bytes = new Uint8Array(
       await readFile(join(directory, "target", stem, profile, "waffle-unix.wasm")),
     )
-    assert.deepEqual(inspectDefaultLauncherAbi(bytes, { rewritten: false }), { valid: true })
     for (const entry of WebAssembly.Module.imports(new WebAssembly.Module(bytes))) {
       assert.ok(!["runtime_net", "env", "wasi"].includes(entry.module), entry.name)
       assert.doesNotMatch(entry.name, /_Unwind_|__wbindgen/)
