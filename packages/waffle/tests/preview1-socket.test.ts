@@ -297,6 +297,67 @@ test("target reset appears in poll and worker disposal resets the responsive own
   expect(stream.aborted).toBe(1)
 })
 
+// WASI errnos the reset rows expect.
+const ERRNO_CONNRESET = 15
+const ERRNO_PIPE = 64
+
+/** Queue `reply` and then a target reset, and wait until the guest's poll reports the reset. */
+async function replyThenReset(guest: SocketGuest, stream: ReturnType<typeof scriptedSocket>) {
+  await opened(guest)
+  stream.data(bytes("reply"))
+  stream.error()
+  for (let n = 0; n < 1000; n++) {
+    if ((await poll(guest, 1, 1_000_000_000n))[0]?.error === ERRNO_CONNRESET) return
+    await Bun.sleep(1)
+  }
+  throw new Error("the reset never reached the guest")
+}
+
+/** One sock_recv into a 16-byte iovec: its errno and the bytes it read. */
+async function recv(guest: SocketGuest) {
+  await iovec(guest, new Uint8Array(), 16)
+  // A failed call leaves the count alone, so clear the last one first.
+  await guest.write(32, words(0))
+  const errno = await guest.call("sock_recv", 3, 0, 1, 0, 32, 36)
+  return { errno, data: await guest.read(128, uint(await guest.read(32, 4))) }
+}
+
+test("a target reset reaches sock_recv once, after the queued bytes, as Linux's tcp_recvmsg reports it", async () => {
+  const stream = scriptedSocket()
+  const guest = await socketGuest({ connect: async () => stream.stream })
+  try {
+    await replyThenReset(guest, stream)
+    // Drain the queued reply across iovecs and leave the reset for the next call.
+    await guest.write(0, words(128, 2, 256, 3, 384, 16))
+    expect(await guest.call("sock_recv", 3, 0, 3, 0, 32, 36)).toBe(0)
+    expect(uint(await guest.read(32, 4))).toBe(5)
+    expect(await guest.read(128, 2)).toEqual(bytes("re"))
+    expect(await guest.read(256, 3)).toEqual(bytes("ply"))
+    expect(await recv(guest)).toEqual({ errno: ERRNO_CONNRESET, data: new Uint8Array() })
+    expect(await recv(guest)).toEqual({ errno: 0, data: new Uint8Array() })
+    await iovec(guest, bytes("x"))
+    expect(await guest.call("sock_send", 3, 0, 1, 0, 32)).toBe(ERRNO_PIPE)
+  } finally {
+    await guest.close()
+  }
+})
+
+test("a send after a target reset takes it, and sock_recv still returns the queued bytes", async () => {
+  const stream = scriptedSocket()
+  const guest = await socketGuest({ connect: async () => stream.stream })
+  try {
+    await replyThenReset(guest, stream)
+    await iovec(guest, bytes("x"))
+    expect(await guest.call("sock_send", 3, 0, 1, 0, 32)).toBe(ERRNO_CONNRESET)
+    expect(await recv(guest)).toEqual({ errno: 0, data: bytes("reply") })
+    expect(await recv(guest)).toEqual({ errno: 0, data: new Uint8Array() })
+    await iovec(guest, bytes("x"))
+    expect(await guest.call("sock_send", 3, 0, 1, 0, 32)).toBe(ERRNO_PIPE)
+  } finally {
+    await guest.close()
+  }
+})
+
 test("disposal aborts pending opens and no-connector sockets report NOTSUP", async () => {
   let signal: AbortSignal | undefined
   const pending = Promise.withResolvers<NetOutboundStream>()

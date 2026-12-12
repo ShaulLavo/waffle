@@ -20,6 +20,7 @@
   "include": [
     "*.ts",
     "program-locales/**/*.ts",
+    "wafflify/**/*.ts",
     "../packages/base/src",
     "../packages/coreutils/src/index.ts",
     "../packages/coreutils/scripts/notices.ts",

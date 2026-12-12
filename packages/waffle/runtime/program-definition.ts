@@ -131,7 +131,7 @@ export function createProgramDefinitions({
         const compiled = await compileInterruptibleOwned(
           bytes,
           (snapshot) => {
-            threaded = inspectThreadSource(snapshot, { prepared: prepared !== undefined })
+            threaded = inspectThreadSource(snapshot)
             return threaded ? InterruptProfile.Supervised : InterruptProfile.Ordinary
           },
           { alreadyOwned: typeof ownedSource !== "function", prepared },

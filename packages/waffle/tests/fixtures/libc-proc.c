@@ -1,5 +1,11 @@
 // Compare the fields procps reads on Linux and in the installed Wasm command.
+#define _GNU_SOURCE
 #include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +69,40 @@ static void memory_counts(uint64_t *size, uint64_t *resident) {
   *resident = statm[1];
 }
 
-int main(void) {
+enum { TTY_NR = 7, TPGID = 8 };
+
+static void check_terminal(uint64_t device, pid_t foreground) {
+  uint64_t fields[STAT_FIELDS + 1];
+  task_stat(fields);
+  check(fields[TTY_NR] == device, "tty_nr matches the slave device");
+  check((int64_t)fields[TPGID] == foreground, "tpgid matches tcgetpgrp");
+}
+
+static int terminal_session(void) {
+  check(setsid() == getpid(), "start terminal session");
+  check_terminal(0, -1);
+  int master = posix_openpt(O_RDWR | O_NOCTTY);
+  check(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0, "open pt");
+  int slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+  check(slave >= 0, "open slave");
+  check_terminal(0, -1);
+  check(ioctl(slave, TIOCSCTTY, 0) == 0, "attach terminal");
+  struct stat st;
+  check(fstat(slave, &st) == 0 && st.st_rdev, "slave device");
+  check(tcgetpgrp(slave) == getpgrp(), "foreground group");
+  check_terminal(st.st_rdev, tcgetpgrp(slave));
+  check(signal(SIGHUP, SIG_IGN) != SIG_ERR, "ignore hangup");
+  check(ioctl(slave, TIOCNOTTY) == 0, "detach terminal");
+  check_terminal(0, -1);
+  check(close(slave) == 0 && close(master) == 0, "close pair");
+  return 0;
+}
+
+extern char **environ;
+
+int main(int argc, char **argv) {
+  if (argc > 1)
+    return terminal_session();
   uint64_t size, resident, grown, touched;
   memory_counts(&size, &resident);
   const size_t bytes = 16 * 1024 * 1024;
@@ -77,5 +116,14 @@ int main(void) {
   check(size && grown > size && touched >= resident && touched, "memory growth");
   free((void *)p);
   say("memory: stat bytes and pages agree with statm after growth\n");
+
+  // The parent may already lead a process group. Its child can always call setsid.
+  char *args[] = {argv[0], "tty", NULL};
+  pid_t child;
+  int status;
+  check(posix_spawn(&child, argv[0], NULL, NULL, args, environ) == 0, "spawn session");
+  check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 0, "terminal exit");
+  say("tty: device and foreground group follow attachment and detachment\n");
   return 0;
 }

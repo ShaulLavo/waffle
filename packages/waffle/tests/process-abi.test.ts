@@ -1,6 +1,7 @@
 import { observePipePoll } from "../browser/operations/guest.js"
 import { OperationOwner } from "../browser/operations/owner.js"
 import { createOperationWriters } from "../browser/operations/writer.js"
+import { MAIN_THREAD_ID } from "../proc/directory/arbiter.ts"
 import { PollKind } from "../proc/abi/poll.js"
 import { assertDescriptorKinds } from "./fixtures/fd-kind-cases.js"
 import { controlWait, controlLoad, controlExchange } from "../proc/control.js"
@@ -677,7 +678,7 @@ test("pipe diagnostics distinguish a poll failure from SIGINT after the wait gua
     () => true,
   )
   const observer = observePipePoll({
-    writer: createOperationWriters(owner.enroll(f.pid, 1)!).pipe,
+    writer: createOperationWriters(owner.enroll(f.pid, 1, MAIN_THREAD_ID)!).pipe,
     entered: () => true,
     memory: () => f.memory,
     descriptors: f.descriptors,

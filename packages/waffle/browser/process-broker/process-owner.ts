@@ -28,6 +28,7 @@ import type {
 } from "../../proc/owner/service.js"
 import type { OwnerSignalTarget } from "../../proc/owner/signals.js"
 import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js"
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts"
 import type { PipePublicationRegistryHandle, PipeSharedHandle } from "../../proc/pipes.js"
 import type { TtyTransferRecord } from "../../proc/tty/controller.js"
 import { ProcessErrno, ProcessError } from "../../proc/types.js"
@@ -102,6 +103,12 @@ export interface ProcessOwnerHostOptions {
   retainAlias?(original: SharedArrayBuffer, alias: SharedArrayBuffer): boolean
   reportStopFailure?(error: unknown): void
   launch(payload: OwnerLaunchPayload): void
+  /**
+   * Build the image of a reserved thread. It binds the reservation with `ADMIT_THREAD` carrying
+   * the payload's ticket, or reports `threadFailed(ticket)` when it cannot. Absent, every
+   * `thread-spawn` fails with `EAGAIN`.
+   */
+  launchThread?(payload: ThreadLaunchPayload): void
   /** Synchronous host revocation and observation for a guest lane signal request. */
   signalNotice?(notice: OwnerSignalNotice): void
   /** Pre-rewrite fork fence: freeze Page socket lane claims for `imageKey` and await settlement. */
@@ -195,6 +202,18 @@ export const ImageHolder = objectFreeze({
   COMMAND: "command",
 })
 export type ImageHolder = (typeof ImageHolder)[keyof typeof ImageHolder]
+
+/** What a guest image registers beside its request area. */
+export interface OwnerImageRegistration {
+  readonly parkLane?: SharedArrayBuffer
+  readonly onAccepted?: () => void
+  readonly onSettled?: (proven: boolean) => void
+  /**
+   * A secondary thread image: it binds the `thread-spawn` reservation `ticket` in the epoch of
+   * main image `mainImage`, with its own park lane, instead of registering a process image.
+   */
+  readonly thread?: Readonly<{ mainImage: number; ticket: number; parkLane: SharedArrayBuffer }>
+}
 
 /** The process owner faulted; the runtime's process layer is gone. */
 class ProcessOwnerFault extends Error {
@@ -534,6 +553,16 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: OwnerControlType.TTY_SESSION_LEADER_EXIT, root, sessionId })
   }
 
+  /** Thread image `key` ran its start section: the owner answers its `thread-spawn` caller. */
+  threadReady(key: number): void {
+    this.postQuietly({ type: OwnerControlType.THREAD_READY, key })
+  }
+
+  /** The image for `thread-spawn` ticket `ticket` was never bound: the owner drops its reservation. */
+  threadFailed(ticket: number): void {
+    this.postQuietly({ type: OwnerControlType.THREAD_FAILED, ticket })
+  }
+
   /** Notify the process owner Worker that VFS owner loss occurred, waking parked authority replies. */
   notifyVfsOwnerLost(): void {
     this.postQuietly({ type: OwnerControlType.VFS_OWNER_LOST })
@@ -656,11 +685,7 @@ export class ProcessOwnerHost {
     filesystem: VfsIdentity,
     holder: ImageHolder = ImageHolder.EMBEDDER,
     area: OwnerRequestArea = this.allocateArea(),
-    extra?: {
-      readonly parkLane?: SharedArrayBuffer
-      readonly onAccepted?: () => void
-      readonly onSettled?: (proven: boolean) => void
-    },
+    extra?: OwnerImageRegistration,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++
     const attachments = new MessageChannelConstructor()
@@ -684,14 +709,25 @@ export class ProcessOwnerHost {
     extra?.onAccepted?.()
     try {
       this.post(
-        {
-          ...this.image(key, root, transport, filesystem),
-          ...(holder === ImageHolder.COMMAND ? { hostCommand: true } : {}),
-          lane: area.lane,
-          body: area.body,
-          ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
-          kickPort: kickChannel.port1,
-        },
+        extra?.thread
+          ? {
+              type: OwnerControlType.ADMIT_THREAD,
+              key,
+              mainImage: extra.thread.mainImage,
+              ticket: extra.thread.ticket,
+              lane: area.lane,
+              body: area.body,
+              parkLane: extra.thread.parkLane,
+              kickPort: kickChannel.port1,
+            }
+          : {
+              ...this.image(key, root, transport, filesystem),
+              ...(holder === ImageHolder.COMMAND ? { hostCommand: true } : {}),
+              lane: area.lane,
+              body: area.body,
+              ...(extra?.parkLane ? { parkLane: extra.parkLane } : {}),
+              kickPort: kickChannel.port1,
+            },
         [kickChannel.port1],
         this.launchBackings.get(transport),
       )
@@ -845,7 +881,7 @@ export class ProcessOwnerHost {
   /** Remove an unsent image registration (and any queued notices for it) and settle it locally. */
   private dropQueuedImage(key: number): boolean {
     const queued = this.queued.some(
-      ({ message }) => message.type === OwnerControlType.IMAGE && message.key === key,
+      ({ message }) => isImageRegistration(message) && message.key === key,
     )
     if (!queued) return false
     this.queued = this.queued.filter(({ message, transfer }) => {
@@ -1252,6 +1288,14 @@ export class ProcessOwnerHost {
         ...(inherited ? { inherited } : {}),
       })
     }
+    // A thread image is held under its process's root, as its main image is: its retirement
+    // reaches the owner, which answers or drops the spawn the image bound.
+    if (message.type === OwnerControlType.ADMIT_THREAD) {
+      const main = this.ownerBackings.get(message.mainImage)
+      if (!main || !("registration" in main))
+        throw new ProcessError(ProcessErrno.SRCH, "thread's main image is retired")
+      this.ownerBackings.set(message.key, { registration: message, root: main.root })
+    }
     if (this.worker && this.exitWatch?.ready !== false) this.send(this.worker, message, transfer)
     else this.queued.push({ message, transfer })
   }
@@ -1276,7 +1320,7 @@ export class ProcessOwnerHost {
       this.dropRootPipes(message.key)
       this.settleRelease(message.key, true)
     }
-    if (message.type === OwnerControlType.IMAGE) {
+    if (isImageRegistration(message)) {
       this.imageIdentities.delete(message.key)
       this.dropImageBacking(message.key)
     }
@@ -1488,6 +1532,11 @@ export class ProcessOwnerHost {
         if (message.payload.kind === "spawn") this.retainInheritedBacking(message.payload)
         this.options.launch(message.payload)
         return
+      case OwnerPageType.THREAD_LAUNCH:
+        if (this.faulted || this.disposed) return
+        if (this.options.launchThread) this.options.launchThread(message.payload)
+        else this.threadFailed(message.payload.ticket)
+        return
       case OwnerPageType.FAULT:
         if (this.faulted || this.disposed) return
         this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`))
@@ -1697,7 +1746,7 @@ export class ProcessOwnerHost {
         registration.type === OwnerControlType.IMAGE
       )
         directories.add(registration.directory)
-      if (registration.type === OwnerControlType.IMAGE && registration.parkLane)
+      if (isImageRegistration(registration) && registration.parkLane)
         parks.add(registration.parkLane)
     }
     this.dropQueued()
@@ -1740,14 +1789,24 @@ function namesRoot(message: OwnerControlMessage, root: number): boolean {
   return (image || pipe || signal || tty) && message.root === root
 }
 
+/** An image registration: a process image's, or a thread image's under its main image. */
+function isImageRegistration(
+  message: OwnerControlMessage,
+): message is Extract<
+  OwnerControlMessage,
+  { readonly type: typeof OwnerControlType.IMAGE | typeof OwnerControlType.ADMIT_THREAD }
+> {
+  return message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.ADMIT_THREAD
+}
+
 function namesImage(message: OwnerControlMessage, key: number): boolean {
-  if (message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.RETIRE_IMAGE)
+  if (isImageRegistration(message) || message.type === OwnerControlType.RETIRE_IMAGE)
     return message.key === key
   return message.type === OwnerControlType.PIPE_NOTICE && message.image === key
 }
 
 function namesAnyImage(message: OwnerControlMessage, keys: ReadonlySet<number>): boolean {
-  if (message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.RETIRE_IMAGE)
+  if (isImageRegistration(message) || message.type === OwnerControlType.RETIRE_IMAGE)
     return keys.has(message.key)
   return message.type === OwnerControlType.PIPE_NOTICE && keys.has(message.image)
 }

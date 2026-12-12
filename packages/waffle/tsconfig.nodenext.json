@@ -21,7 +21,6 @@
     "proc/**/*.ts",
     "interrupt/**/*.ts",
     "group/**/*.ts",
-    "thread/**/*.ts",
     "link/**/*.ts",
     "programs/**/*.ts",
     "testing/interrupt-browser-runner-control.ts",

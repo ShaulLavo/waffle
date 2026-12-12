@@ -859,7 +859,6 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => ({ terminate() {} }),
     }),
   })

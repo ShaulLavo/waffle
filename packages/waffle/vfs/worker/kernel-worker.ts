@@ -306,7 +306,7 @@ export class VfsKernelWorkerHost {
         this.ttyTables.delete(context)
       },
     })
-    this.procfs = new ProcfsSource(this.processTable)
+    this.procfs = new ProcfsSource(this.processTable, undefined, this.ttyTables)
     this.executableLeases = new ExecutableLeaseTable(
       this.engine,
       (ctx, fn) => this.processTable.withCwdRefForContext(ctx, fn),

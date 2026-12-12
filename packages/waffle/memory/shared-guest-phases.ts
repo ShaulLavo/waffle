@@ -17,10 +17,3 @@ export const AliasAdmission = {
   Settled: "settled",
 } as const
 export type AliasAdmission = (typeof AliasAdmission)[keyof typeof AliasAdmission]
-export const ContinuationPhase = {
-  Active: "active",
-  Closing: "closing",
-  Settled: "settled",
-  Retained: "retained",
-} as const
-export type ContinuationPhase = (typeof ContinuationPhase)[keyof typeof ContinuationPhase]
