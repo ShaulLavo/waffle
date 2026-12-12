@@ -36,6 +36,7 @@ covers `fork_resume`.
 
 The fixtures and scripts are trusted. A missed or replayed syscall, a lost
 rewind or a trap must fail the row. Only memory crosses the instance boundary.
-Descriptors, pipe contents and child statuses stay on the host. The test
-covers builtins and bounded pipes. It makes no claims about concurrent
-scheduling, external commands, signal delivery or runtime speed.
+Descriptors, pipe contents and child statuses stay on the host. Each pipe
+writer finishes before its reader starts. The host buffers the output without
+enforcing a capacity limit. The test covers shell builtins and makes no claims
+about concurrent scheduling, external commands, signal delivery or runtime speed.
