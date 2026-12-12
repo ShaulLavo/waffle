@@ -2,5 +2,8 @@
   // Solution config: lets editors and type-aware lint find the project that owns each file.
   // Each referenced project is type-checked on its own with tsc -p.
   "files": [],
-  "references": [{ "path": "./packages/waffle/tsconfig.tooling.json" }]
+  "references": [
+    { "path": "./packages/waffle/tsconfig.tooling.json" },
+    { "path": "./tools/tsconfig.programs.json" }
+  ]
 }
