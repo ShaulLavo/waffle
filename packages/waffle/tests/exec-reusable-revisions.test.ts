@@ -84,7 +84,7 @@ test("exec reads a non-reusable revision on every compile and reuses a reusable 
   expect(proven.reads).toBe(1)
 })
 
-test("a revision with no key bypasses the revision index but not the content-hash cache", async () => {
+test("a non-reusable revision bypasses the revision index but not the content-hash cache", async () => {
   const cache = new InterruptModuleCache(2, null)
   let reads = 0
   const read = (id: number) => async () => {
@@ -92,9 +92,56 @@ test("a revision with no key bypasses the revision index but not the content-has
     return programBytes(id)
   }
   const size = programBytes(0).byteLength
-  const first = await cache.compileRevision(undefined, size, read(4), () => "ordinary")
-  expect(await cache.compileRevision(undefined, size, read(4), () => "ordinary")).toBe(first)
-  // The same key is never reused for other bytes: changed bytes get their own module.
-  expect(await cache.compileRevision(undefined, size, read(5), () => "ordinary")).not.toBe(first)
+  const racy = { reusable: false }
+  const first = await cache.compileRevision("racy:1", size, read(4), () => "ordinary", racy)
+  expect(await cache.compileRevision("racy:1", size, read(4), () => "ordinary", racy)).toBe(first)
+  // The key is never reused for other bytes: changed bytes under it get their own module.
+  const changed = await cache.compileRevision("racy:1", size, read(5), () => "ordinary", racy)
+  expect(changed).not.toBe(first)
   expect(reads).toBe(3)
+  expect(cache.revisionIndexSize).toBe(0)
+})
+
+/** Concurrent execs of one non-reusable capture. */
+const CONCURRENT_EXECS = 4
+
+test("concurrent compiles of a non-reusable revision share one read and one load reservation", async () => {
+  // One active load at a time: a second reservation would be refused as over budget.
+  const cache = new InterruptModuleCache(2, null, { maxActiveEntries: 1 })
+  let reads = 0
+  const read = async () => {
+    reads++
+    return programBytes(6)
+  }
+  const size = programBytes(6).byteLength
+  const loads = Array.from({ length: CONCURRENT_EXECS }, () =>
+    cache.compileRevision("racy:2", size, read, () => "ordinary", { reusable: false }),
+  )
+  const modules = await Promise.all(loads)
+  expect(new Set(modules).size).toBe(1)
+  expect(reads).toBe(1)
+  expect(cache.revisionIndexSize).toBe(0)
+})
+
+test("a non-reusable capture is never served from a key a reusable compile indexed", async () => {
+  const cache = new InterruptModuleCache(2, null)
+  const size = programBytes(0).byteLength
+  const indexed = await cache.compileRevision(
+    "key:1",
+    size,
+    async () => programBytes(7),
+    () => {
+      return "ordinary"
+    },
+  )
+  expect(cache.revisionIndexSize).toBe(1)
+  let reads = 0
+  const changed = async () => {
+    reads++
+    return programBytes(8)
+  }
+  const racy = { reusable: false }
+  const fresh = await cache.compileRevision("key:1", size, changed, () => "ordinary", racy)
+  expect(reads).toBe(1)
+  expect(fresh).not.toBe(indexed)
 })

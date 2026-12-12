@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
+import { retryStaleRevision } from "./walk-retry.js"
 import { copyBytesFrom } from "./bytes.js"
 import { OpenAccess } from "../core/open-access.js"
 import { SeekWhence } from "../core/seek-whence.js"
@@ -686,21 +687,46 @@ async function streamFromOfd(
   advanceCursor: boolean,
 ): Promise<number> {
   if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted")
-  const { rev, owned } = await tryCaptureOfdRevision(shared, caller)
+  const attempt = async () => {
+    const { rev, owned } = await tryCaptureOfdRevision(shared, caller)
+    try {
+      return await streamFromOfdLoop(
+        shared,
+        caller,
+        rev,
+        startOffset,
+        maxBytes,
+        chunkSize,
+        onChunk,
+        signal,
+        advanceCursor,
+      )
+    } finally {
+      if (owned && rev) shared.mount.driver.releaseRevision(rev)
+    }
+  }
+  // A local read never fails ESTALE. A revision that changed before any byte was delivered is
+  // captured once more; a second change in a row is a read error.
   try {
-    return await streamFromOfdLoop(
-      shared,
-      caller,
-      rev,
-      startOffset,
-      maxBytes,
-      chunkSize,
-      onChunk,
-      signal,
-      advanceCursor,
-    )
-  } finally {
-    if (owned && rev) shared.mount.driver.releaseRevision(rev)
+    return await retryStaleRevision(attempt)
+  } catch (err) {
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) throw err
+    throw new VfsErrnoError(Errno.EIO, "The file kept changing while it was read")
+  }
+}
+
+/** Fill `into`, or end the read short (0) when the revision changed after bytes were delivered. */
+async function readChunkOrEnd(
+  readChunk: (into: Uint8Array, offset: bigint) => Promise<number> | number,
+  into: Uint8Array,
+  offset: bigint,
+  delivered: number,
+): Promise<number> {
+  try {
+    return await readChunk(into, offset)
+  } catch (err) {
+    if (delivered > 0 && isVfsErrnoError(err) && err.errno === Errno.ESTALE) return 0
+    throw err
   }
 }
 
@@ -728,7 +754,7 @@ async function streamFromOfdLoop(
     }
     const want = Math.min(available - totalSent, scratch.byteLength)
     const slice = scratch.subarray(0, want)
-    const n = await readChunk(slice, curOffset)
+    const n = await readChunkOrEnd(readChunk, slice, curOffset, totalSent)
     if (n === 0) break
     const isFinal = totalSent + n >= available || n < want
     const keepGoing = await onChunk(slice.subarray(0, n), isFinal)

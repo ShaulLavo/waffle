@@ -3686,6 +3686,7 @@ test("test:libc runs the pinned libc oracle fixtures under Node after the browse
     "libc-pipe-fstat",
     "libc-descriptor-io",
     "libc-socket-poll",
+    "libc-socket-unconnected",
     "libc-sjlj",
     "s1b-signal-dispatch",
     "s2a-sigchld-waitid",
