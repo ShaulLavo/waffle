@@ -9,13 +9,13 @@ import { NodeKinds } from "../core/node-kinds.js"
  * `fs/proc/{uptime,loadavg,stat,meminfo}.c`, x86's `show_cpuinfo` and the `kernel` sysctl table.
  */
 
-/** What the machine-wide files report. Everything but the clock is fixed at kernel start. */
+/** What the machine-wide files report. The clock and reserved byte count are live. */
 export interface ProcfsSystem {
   /** The clock process start times are stamped with: `uptime` and `btime` read it too. */
   readonly clock: KernelClock
   readonly cpus: number
-  /** `MemTotal`. Free memory reports the same until the kernel counts what is charged. */
   readonly memoryBytes: number
+  readonly reservedBytes?: () => number
   /** One past the largest pid the kernel issues, as Linux's `pid_max`. */
   readonly pidMax: number
   /** The release `uname` reports. */
@@ -215,10 +215,15 @@ const UNCOUNTED_MEMORY = [
   "SUnreclaim",
 ] as const
 
-/** `meminfo`: the budget as total, all of it free, and 0 for what is not counted. */
+/** Sample once per rendering. Without a reclaim estimate, available equals free. */
 function renderMeminfo(system: ProcfsSystem): string {
   const total = system.memoryBytes
-  const totals = ["MemTotal", "MemFree", "MemAvailable"].map((label) => meminfoLine(label, total))
+  const free = Math.max(0, total - (system.reservedBytes?.() ?? 0))
+  const totals = [
+    meminfoLine("MemTotal", total),
+    meminfoLine("MemFree", free),
+    meminfoLine("MemAvailable", free),
+  ]
   const rest = UNCOUNTED_MEMORY.map((label) => meminfoLine(label, 0))
   return totals.concat(rest).join("")
 }

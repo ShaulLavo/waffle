@@ -86,6 +86,11 @@ export interface KernelWorkerInitConfig {
   readonly releaseTimeoutMs?: number
 }
 
+/** Private to a filesystem that owns its kernel. Never sent on a guest lane. */
+export interface OwnedKernelInit extends KernelWorkerInitConfig {
+  readonly reservedBytes?: BigUint64Array<SharedArrayBuffer>
+}
+
 /** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
 export interface RemoteObjectRef {
   readonly handle: number

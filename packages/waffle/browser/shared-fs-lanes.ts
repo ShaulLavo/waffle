@@ -1,3 +1,5 @@
+import type { OwnedKernelInit } from "../vfs/worker/protocol.js"
+import { reservationUpdates, runtimeBudgetBytes } from "../memory/runtime-budget.js"
 import { allocateSharedControl } from "../memory/control.js"
 import { bytes, type BufferCharge, type RuntimeReservations } from "../memory/reservations.js"
 import {
@@ -108,7 +110,52 @@ export function ledgerBackings(
  */
 export class FilesystemBuffers {
   private readonly charges: BufferCharge[] = []
-  constructor(private readonly reservations: RuntimeReservations | undefined) {}
+  // The kernel alone maps this view. A guest's failed exit cannot strand it as debt.
+  private publication?: {
+    readonly view: BigUint64Array<SharedArrayBuffer>
+    readonly charge: BufferCharge
+    readonly unsubscribe: () => void
+  }
+
+  constructor(
+    private readonly reservations: RuntimeReservations | undefined,
+    private readonly exposeOnDelivery: boolean,
+  ) {
+    if (!reservations) return
+    const subscribe = reservationUpdates(reservations)
+    if (!subscribe) return
+    const buffer = reservations.buffer("control", {
+      kind: "fixed-buffer",
+      length: bytes(BigUint64Array.BYTES_PER_ELEMENT),
+    })
+    try {
+      const charge = reservations.charge("control", buffer)
+      if (!charge) throw new Error("Missing reservation for kernel memory reporting")
+      const view = new BigUint64Array(buffer)
+      const unsubscribe = subscribe((total) => Atomics.store(view, 0, BigInt(total)))
+      this.publication = { view, charge, unsubscribe }
+    } catch (error) {
+      reservations.release("control", buffer)
+      throw error
+    }
+  }
+
+  kernelMemory(): Pick<OwnedKernelInit, "memoryBytes" | "reservedBytes"> {
+    if (!this.reservations) return {}
+    const memoryBytes = runtimeBudgetBytes(this.reservations)
+    if (memoryBytes === null) return {}
+    if (!this.publication) return { memoryBytes }
+    return { memoryBytes, reservedBytes: this.publication.view }
+  }
+
+  releaseKernelMemory(sent: boolean): void {
+    const publication = this.publication
+    if (!publication) return
+    publication.unsubscribe()
+    this.publication = undefined
+    if (sent && this.exposeOnDelivery) publication.charge.expose()
+    else publication.charge.release()
+  }
 
   allocator(label: "control" | "owner-states"): SharedBufferAllocator {
     const reservations = this.reservations
@@ -123,6 +170,7 @@ export class FilesystemBuffers {
 
   /** Startup failed before any Worker received them. */
   releaseUnpublished(): void {
+    this.releaseKernelMemory(false)
     for (const charge of this.charges) charge.release()
   }
 
