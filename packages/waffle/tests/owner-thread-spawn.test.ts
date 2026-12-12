@@ -13,14 +13,23 @@ import {
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import {
   decodeOwnerRequestFrame,
+  encodeOwnerSignalMask,
   OwnerRequestKind,
   writeOwnerForkReserveFixed,
 } from "../proc/owner/request-codec.ts"
 import { ProcessOwnerService } from "../proc/owner/service.ts"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { ThreadLaunchPayload } from "../proc/owner/thread-spawns.ts"
+import { readOutcome } from "../proc/outcome.ts"
 import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
-import { ProcessErrno, ProcessError } from "../proc/types.ts"
+import {
+  SIGNAL_BLOCKED,
+  SIGNAL_PENDING,
+  SignalMaskHow,
+  requestSignal,
+  signalMask,
+} from "../proc/signals.ts"
+import { ProcessErrno, ProcessError, Signal } from "../proc/types.ts"
 import { createWorkerProcessTransport } from "../proc/worker-client.ts"
 import { eventually } from "./fixtures/relay-lanes.ts"
 import { reserveOwnerChild } from "./owner-harness.ts"
@@ -352,6 +361,151 @@ describe("owner thread-spawn", () => {
     owner.service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: MAIN_IMAGE })
     await waitUntil(() => owner.settled(MAIN_IMAGE))
     expect(owner.main.result(id)).toBe(-ProcessErrno.SRCH)
+  })
+})
+
+const sigset = (...signals: number[]) =>
+  signals.reduce((bits, signal) => bits | (1n << BigInt(signal - 1)), 0n)
+/** A `how` that is none of block, unblock and set. */
+const UNKNOWN_HOW = SignalMaskHow.SETMASK + 5
+const SECOND_THREAD_IMAGE = THREAD_IMAGE + 1
+
+/** `signal_mask` on `lane` as its image's Worker sends it; `previous` when it succeeds. */
+async function maskRequest(
+  owner: ReturnType<typeof mountOwner>,
+  lane: OwnerRequestLane,
+  how: number,
+  set?: bigint,
+) {
+  const id = lane.publish(encodeOwnerSignalMask(how, set))
+  const result = await owner.result(lane, id)
+  if (result !== 0) return { result }
+  const reply = lane.reply(id)
+  const previous = new DataView(reply.buffer, reply.byteOffset, 8).getBigUint64(0, true)
+  return { result, previous }
+}
+
+/** The mask `lane`'s image reports, read with a null set. */
+async function maskOf(owner: ReturnType<typeof mountOwner>, lane: OwnerRequestLane) {
+  return (await maskRequest(owner, lane, SignalMaskHow.BLOCK)).previous
+}
+
+/** Spawn a thread from `creator`, bind it as image `key` and let it enter; returns its lane. */
+async function startedThread(
+  owner: ReturnType<typeof mountOwner>,
+  creator: OwnerRequestLane,
+  key: number,
+) {
+  const { id, payload } = await owner.spawn(creator)
+  const image = owner.admit(payload!, key)
+  owner.service.handle({ type: OwnerControlType.THREAD_READY, key })
+  expect(await owner.result(creator, id)).toBe(payload!.tid)
+  return new OwnerRequestLane(image.area, owner.doorbell)
+}
+
+// Each secondary thread has its own mask. It starts as its creator's mask at `thread-spawn`, the
+// thread alone changes it, and it never changes which signals the process takes or where.
+describe("a secondary thread's own signal mask", () => {
+  test("a thread starts with its creator's mask and changes only its own", async () => {
+    const owner = mountOwner()
+    const processMask = () => signalMask(directoryState(owner.child).signals.signalState)
+    for (const base of [0n, sigset(Signal.SIGPIPE)]) {
+      expect(await maskRequest(owner, owner.main, SignalMaskHow.SETMASK, base)).toMatchObject({
+        result: 0,
+      })
+      const thread = await startedThread(owner, owner.main, THREAD_IMAGE + Number(base > 0n) * 2)
+      expect(await maskOf(owner, thread)).toBe(base)
+
+      // The thread's changes stay in the thread.
+      expect(await maskRequest(owner, thread, SignalMaskHow.SETMASK, 0n)).toEqual({
+        result: 0,
+        previous: base,
+      })
+      expect(await maskRequest(owner, thread, SignalMaskHow.BLOCK, sigset(Signal.SIGUSR1))).toEqual(
+        {
+          result: 0,
+          previous: 0n,
+        },
+      )
+      expect(await maskOf(owner, thread)).toBe(sigset(Signal.SIGUSR1))
+      expect(processMask()).toBe(base)
+      expect(await maskOf(owner, owner.main)).toBe(base)
+
+      // Main's later changes stay in main.
+      expect(
+        await maskRequest(owner, owner.main, SignalMaskHow.BLOCK, sigset(Signal.SIGUSR2)),
+      ).toEqual({ result: 0, previous: base })
+      expect(await maskOf(owner, thread)).toBe(sigset(Signal.SIGUSR1))
+      expect(await maskRequest(owner, owner.main, SignalMaskHow.SETMASK, base)).toMatchObject({
+        result: 0,
+      })
+    }
+  })
+
+  test("a nested thread starts with the mask of the thread that created it", async () => {
+    const owner = mountOwner()
+    const base = sigset(Signal.SIGPIPE)
+    await maskRequest(owner, owner.main, SignalMaskHow.SETMASK, base)
+    const first = await startedThread(owner, owner.main, THREAD_IMAGE)
+    await maskRequest(owner, first, SignalMaskHow.BLOCK, sigset(Signal.SIGUSR1))
+    await maskRequest(owner, owner.main, SignalMaskHow.BLOCK, sigset(Signal.SIGUSR2))
+
+    const nested = await startedThread(owner, first, SECOND_THREAD_IMAGE)
+    expect(await maskOf(owner, nested)).toBe(sigset(Signal.SIGPIPE, Signal.SIGUSR1))
+    await maskRequest(owner, nested, SignalMaskHow.SETMASK, 0n)
+    expect(await maskOf(owner, first)).toBe(sigset(Signal.SIGPIPE, Signal.SIGUSR1))
+    expect(await maskOf(owner, owner.main)).toBe(sigset(Signal.SIGPIPE, Signal.SIGUSR2))
+  })
+
+  test("a thread's mask keeps the sigprocmask rules: unmaskable signals and unknown how", async () => {
+    const owner = mountOwner()
+    const thread = await startedThread(owner, owner.main, THREAD_IMAGE)
+    const asked = sigset(Signal.SIGKILL, Signal.SIGSTOP, Signal.SIGTERM)
+    expect(await maskRequest(owner, thread, SignalMaskHow.BLOCK, asked)).toEqual({
+      result: 0,
+      previous: 0n,
+    })
+    expect(await maskOf(owner, thread)).toBe(sigset(Signal.SIGTERM))
+    expect(await maskRequest(owner, thread, SignalMaskHow.SETMASK, asked)).toEqual({
+      result: 0,
+      previous: sigset(Signal.SIGTERM),
+    })
+    expect(await maskRequest(owner, thread, UNKNOWN_HOW, sigset(Signal.SIGUSR1))).toEqual({
+      result: -ProcessErrno.INVAL,
+    })
+    // A null set only reads, whatever `how` is.
+    expect(await maskRequest(owner, thread, UNKNOWN_HOW)).toEqual({
+      result: 0,
+      previous: sigset(Signal.SIGTERM),
+    })
+    expect(await maskRequest(owner, thread, SignalMaskHow.UNBLOCK, asked)).toEqual({
+      result: 0,
+      previous: sigset(Signal.SIGTERM),
+    })
+    expect(await maskOf(owner, thread)).toBe(0n)
+  })
+
+  test("unblocking in a thread delivers nothing: a signal main blocks stays pending for main", async () => {
+    const owner = mountOwner()
+    const usr1 = sigset(Signal.SIGUSR1)
+    await maskRequest(owner, owner.main, SignalMaskHow.BLOCK, usr1)
+    const thread = await startedThread(owner, owner.main, THREAD_IMAGE)
+    const row = directoryState(owner.child)
+    requestSignal(row.signals, Signal.SIGUSR1)
+    expect(await maskRequest(owner, thread, SignalMaskHow.UNBLOCK, usr1)).toEqual({
+      result: 0,
+      previous: usr1,
+    })
+    expect(await maskRequest(owner, thread, SignalMaskHow.SETMASK, 0n)).toEqual({
+      result: 0,
+      previous: 0n,
+    })
+    // The default action of SIGUSR1 ends the process once main unblocks it, not before.
+    const pendingBlocked = SIGNAL_BLOCKED | SIGNAL_PENDING
+    expect(controlLoad(row.signals.signalState, Signal.SIGUSR1) & pendingBlocked).toBe(
+      pendingBlocked,
+    )
+    expect(readOutcome(row.signals.outcome)).toBeNull()
   })
 })
 

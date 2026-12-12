@@ -725,7 +725,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true)
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true)
-  expect(selected("libc", "packages/waffle/tooling/libc/proc-threads.ts")).toBe(true)
+  expect(selected("libc", "packages/waffle/tooling/libc/threads.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/tooling/libc/socket-fixtures.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/scripts/build-rust-sysroot-fixtures.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/scripts/fixture-sysroot.ts")).toBe(true)
@@ -796,7 +796,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   for (const input of [
     "packages/waffle/tests/fixtures/libc-process.c",
     "packages/waffle/tests/fixtures/libc-proc-threads.c",
-    "packages/waffle/tooling/libc/proc-threads.ts",
+    "packages/waffle/tooling/libc/threads.ts",
     "packages/waffle/tooling/libc/socket-fixtures.ts",
     "packages/waffle/tests/fixtures/libc-cloexec-stock.c",
     "packages/waffle/tests/fixtures/libc-posix-wiring.c",
@@ -2910,7 +2910,7 @@ test("artifacts stages one relay binary for every consumer when relay inputs cha
     "if-no-files-found": "error",
   })
   // Every pattern that triggers browser, libc or relay-server must also select the relay artifact.
-  expect(selectsRelay("packages/waffle/tooling/libc/proc-threads.ts")).toBe(true)
+  expect(selectsRelay("packages/waffle/tooling/libc/threads.ts")).toBe(true)
   expect(selectsRelay("packages/waffle/tooling/libc/socket-fixtures.ts")).toBe(true)
   const serverPatterns = filters.relay_server
   const browserPatterns = filters.browser

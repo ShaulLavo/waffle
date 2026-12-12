@@ -1,4 +1,4 @@
-import { buildProcThreads, procThreadsFixture, runProcThreads } from "./libc/proc-threads.ts"
+import { buildThreadFixtures, runThreadFixtures, threadFixtures } from "./libc/threads.ts"
 import { tmpdir } from "node:os"
 import { WasmImportModule } from "../memory/wasm-format.ts"
 import assert from "node:assert/strict"
@@ -555,7 +555,7 @@ async function buildFixtures(): Promise<void> {
     () => buildForkFixtures(forkToolRunner(), sysroot, commandCwdObject),
     () => proveCommandStaging(sysroot, commandCwdObject),
     () => buildNativeComparedFixtures(sysroot, commandCwdObject),
-    () => buildProcThreads({ repo, root, sdk, run, signal: controller.signal }),
+    () => buildThreadFixtures({ repo, root, sdk, run, signal: controller.signal }),
     () => buildSplitLtoSjljFixtures(sysroot),
     () =>
       buildSignalFixtures(
@@ -1108,14 +1108,11 @@ async function verifySplitLtoSjljFixtures(): Promise<void> {
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
 async function runNativeComparedOracles(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures, [
-    procThreadsFixture,
-    sjljFixture,
-    s1bSignalFixture,
-    s2aSignalFixture,
-    s2bSignalFixture,
-    s3TimersFixture,
-  ])
+  const compared = (nativeComparedFixtures as readonly string[]).concat(
+    forkProcFixtures,
+    threadFixtures,
+    [sjljFixture, s1bSignalFixture, s2aSignalFixture, s2bSignalFixture, s3TimersFixture],
+  )
   for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8")
     const cwd = mkdtempSync(join(root, `${name}-native-`))
@@ -1311,7 +1308,7 @@ async function verifyCommandHarnessGuests(): Promise<void> {
 }
 
 async function runHostVerification(): Promise<void> {
-  await runProcThreads(repo, fixtures)
+  await runThreadFixtures(repo, fixtures)
   await runVfsStockRouteProof(join(root, "vfs-guest.wasm"))
   const tasks: (() => Promise<void>)[] = [
     () =>
@@ -1603,13 +1600,7 @@ async function runMain(): Promise<void> {
     forkCachedArtifacts,
     [`${s2bSignalFixture}-native`, "s3-sleep-waffle.wasm", "s3-sleep-stock.wasm"],
     (nativeComparedFixtures as readonly string[])
-      .concat([
-        sjljFixture,
-        s1bSignalFixture,
-        s2aSignalFixture,
-        s3TimersFixture,
-        procThreadsFixture,
-      ])
+      .concat([sjljFixture, s1bSignalFixture, s2aSignalFixture, s3TimersFixture], threadFixtures)
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
   )
   try {
