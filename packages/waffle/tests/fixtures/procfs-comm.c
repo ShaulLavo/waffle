@@ -51,15 +51,41 @@ int main(void) {
   check(alias >= 0 && write(alias, "parent", 6) == 6, "write through fd link");
   check(close(alias) == 0, "close fd link");
   expect_name(parent, "parent\n");
+#ifdef __linux__
+  // Linux 6.8 makes a zombie's comm root-owned. Hold the child alive until
+  // the parent opens it. Parent exit also releases the child through EOF.
+  int gate[2];
+  check(pipe(gate) == 0, "create comm gate");
+#endif
   pid_t child = fork();
-  if (!child) child_main(parent);
+  if (!child) {
+#ifdef __linux__
+    char byte;
+    check(close(gate[1]) == 0 && read(gate[0], &byte, 1) == 0, "wait for comm open");
+    check(close(gate[0]) == 0, "close comm reader");
+#endif
+    child_main(parent);
+  }
   check(child > 0, "fork");
+#ifdef __linux__
+  snprintf(path, sizeof path, "/proc/%d/comm", (int)child);
+  int held = open(path, O_RDWR);
+  check(held >= 0, "open live child comm");
+  check(close(gate[0]) == 0 && close(gate[1]) == 0, "release child");
+#endif
   siginfo_t info = {0};
   check(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0, "peek child");
   expect_name(parent, "parent\n");
+#ifdef __linux__
+  int fresh = open(path, O_RDONLY);
+  check(fresh >= 0, "open zombie comm for reading");
+  expect_name(fresh, "0123456789abcde\n");
+  check(close(fresh) == 0, "close zombie reader");
+#else
   snprintf(path, sizeof path, "/proc/%d/comm", (int)child);
   int held = open(path, O_RDWR);
   check(held >= 0, "open zombie comm");
+#endif
   refused(held, EINVAL);
   expect_name(held, "0123456789abcde\n");
   say("zombie EINVAL 0123456789abcde\n");
