@@ -3,8 +3,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
-  C_THREAD_CWD_PROBE_IMPORTS,
-  C_THREAD_CWD_PROBE_WASM,
   C_THREAD_FIXTURE_RECEIPT,
   C_THREAD_FIXTURE_WASM,
   buildCThreadFixtureForTest,
@@ -52,14 +50,6 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")(
       const firstReceipt = readFileSync(join(output, C_THREAD_FIXTURE_RECEIPT))
       expect(readFileSync(join(second, C_THREAD_FIXTURE_WASM))).toEqual(firstWasm)
       expect(readFileSync(join(second, C_THREAD_FIXTURE_RECEIPT))).toEqual(firstReceipt)
-      const firstProbe = readFileSync(join(output, C_THREAD_CWD_PROBE_WASM))
-      expect(readFileSync(join(second, C_THREAD_CWD_PROBE_WASM))).toEqual(firstProbe)
-      const probe = inspectCThreadFixture(new Uint8Array(firstProbe))
-      expect(probe.sharedMemory).toEqual({ minimum: 17, maximum: 16384, shared: true })
-      expect(probe.hasThreadSpawn).toBe(true)
-      expect(probe.imports.map((entry) => `${entry.module}.${entry.name}:${entry.kind}`)).toEqual(
-        Array.from(C_THREAD_CWD_PROBE_IMPORTS),
-      )
       const inspected = inspectCThreadFixture(new Uint8Array(firstWasm))
       expect(inspected.sharedMemory).toEqual({ minimum: 17, maximum: 16384, shared: true })
       expect(inspected.hasThreadSpawn).toBe(true)
@@ -82,18 +72,18 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")(
       const receipt = join(output, C_THREAD_FIXTURE_RECEIPT)
       const original = readFileSync(receipt)
       try {
-        writeFileSync(receipt, original.toString().replace('"schema": 3', '"schema": 4'))
+        writeFileSync(receipt, original.toString().replace('"schema": 4', '"schema": 5'))
         expect(() => verifiedCThreadFixture(output)).toThrow("receipt digest does not match")
       } finally {
         writeFileSync(receipt, original)
       }
-      const probe = join(output, C_THREAD_CWD_PROBE_WASM)
-      const probeBytes = readFileSync(probe)
+      const artifact = join(output, C_THREAD_FIXTURE_WASM)
+      const artifactBytes = readFileSync(artifact)
       try {
-        writeFileSync(probe, Buffer.concat([probeBytes, Buffer.from([0])]))
-        expect(() => verifiedCThreadFixture(output)).toThrow("C thread cwd probe output changed")
+        writeFileSync(artifact, Buffer.concat([artifactBytes, Buffer.from([0])]))
+        expect(() => verifiedCThreadFixture(output)).toThrow("C thread fixture output changed")
       } finally {
-        writeFileSync(probe, probeBytes)
+        writeFileSync(artifact, artifactBytes)
       }
       const run = budget.child("toolchain check", 560_000)
       await run.operation(560_000, (signal) => verifyCThreadCompiler(output, signal))

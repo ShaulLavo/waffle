@@ -34,7 +34,7 @@ export function unaccountedSharedMessage(files: readonly string[]): string {
     "Every SharedArrayBuffer and shared WebAssembly.Memory the runtime creates is charged to the",
     "ledger in memory/reservations.ts. Allocate it through one of these instead:",
     "- allocateSharedControl(bytes) from memory/allocator.ts, for a fixed buffer in a realm that",
-    "  installed an allocator: the page runtime, a guest Worker or the thread service.",
+    "  installed an allocator: the page runtime or a guest Worker.",
     "- RuntimeReservations.buffer(label, shape) on the page, attached to the Workers that map it,",
     "  for backing that crosses Workers or grows. release(label, buffer) returns it once nothing",
     "  can reach it.",

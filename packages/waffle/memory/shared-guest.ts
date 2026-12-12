@@ -26,20 +26,12 @@ export interface SharedGuestMemoryPlan {
 
 export type SharedGuestMemoryShape = SharedGuestMemoryPlan & { readonly kind: "shared-guest" }
 export type BackingOwner = Readonly<{ directory: string; pid: number; generation: number }>
-export type SharedGuestThreadKey = BackingOwner & Readonly<{ tid: number }>
-export type SharedGuestCallKey = Readonly<{ thread: SharedGuestThreadKey; sequence: number }>
-export type SharedGuestAliasRole =
-  | Readonly<{ kind: "service"; incarnation: number }>
-  | Readonly<{ kind: "guest"; thread: SharedGuestThreadKey }>
-  /** A process image (main or thread) with its own filesystem connection and controls. */
-  | Readonly<{ kind: "image"; thread: SharedGuestThreadKey }>
 
 export interface SharedGuestSnapshot extends SharedGuestMemoryPlan {
   readonly id: symbol
   readonly owner: BackingOwner
   readonly phase: BackingPhase
   readonly aliases: Readonly<{ reserved: number; transferred: number; retained: number }>
-  readonly continuations: Readonly<{ active: number; retained: number }>
   readonly fence: "pending" | "passed" | "failed"
   readonly chargedBytes: number
 }
@@ -56,6 +48,10 @@ export interface SharedGuestStopReceipt {
 }
 
 export type SharedGuestFence =
+  /**
+   * The rollback of a launch no Worker ran: seals admission, then passes once every alias was
+   * aborted or stopped without ever leaving the page.
+   */
   | Readonly<{ kind: "no-agent" }>
   /**
    * Every alias is an image. Passes once `revoked`, the joined settlement of every image's
@@ -70,13 +66,6 @@ export type SharedGuestFence =
    * caller can stop the rest and fence again.
    */
   | Readonly<{ kind: "images"; revoked: Promise<unknown> }>
-  | Readonly<{
-      kind: "service"
-      alias: SharedGuestAlias
-      drain(): void | Promise<void>
-      filesystem(): void | Promise<void>
-      dispose(): void | Promise<void>
-    }>
 
 /** The images fence was called before every alias began stopping; nothing changed. */
 export class SharedGuestFenceOrderError extends Error {
@@ -95,8 +84,11 @@ export interface SharedGuestSource {
 export interface SharedGuestBacking {
   readonly id: symbol
   readonly owner: BackingOwner
-  alias(role: SharedGuestAliasRole): SharedGuestAlias
-  continuation(call: SharedGuestCallKey): BackingContinuation
+  /**
+   * Reserves the alias of the process image (main or thread) `tid`. Every image holds its own
+   * filesystem connection and controls.
+   */
+  alias(tid: number): SharedGuestAlias
   seal(winner: ProcessExit): void
   fence(input: SharedGuestFence): Promise<SharedGuestSafetyReceipt>
   fail(cause: unknown): void
@@ -108,14 +100,6 @@ export interface SharedGuestAlias {
   transfer(): Readonly<{ memory: WebAssembly.Memory; alias: symbol }>
   abortBeforeTransfer(): void
   stop(lifecycle: SharedGuestStop): Promise<SharedGuestStopReceipt>
-  failed(cause: unknown): void
-}
-
-export interface BackingContinuation {
-  readonly id: symbol
-  /** Retain captured wait SABs and queued control deliveries under this admitted call. */
-  retain(buffer: SharedArrayBuffer): () => void
-  settle(close: () => void | Promise<void>): Promise<void>
   failed(cause: unknown): void
 }
 

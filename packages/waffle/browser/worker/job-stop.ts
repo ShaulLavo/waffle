@@ -199,12 +199,25 @@ export const noGroup: GroupAttachment = {
   dispose() {},
 }
 
+/** A threaded process's image: its module imports the process's one shared memory. */
+function sharedMemoryAttachment(memory: WebAssembly.Memory): GroupAttachment {
+  return {
+    namespaces: {},
+    memory,
+    bindings: () => ({ env: { memory }, "GOT.mem": {} }),
+    dispose() {},
+  }
+}
+
 export async function attachGroupMember(
   req: RuntimeWorkerRequest,
   hooks: Pick<GroupMemberHooks, "checkActive" | "checkFatal" | "onWaitEnter" | "onWaitExit">,
   signal: AbortSignal,
   runtime: typeof import("../../proc/worker-client.js") | null,
 ): Promise<GroupAttachment> {
+  if (req.sharedMemory && req.memoryGroup)
+    throw new ExecutableFormatError("a threaded image joins no memory group")
+  if (req.sharedMemory) return sharedMemoryAttachment(req.sharedMemory)
   if (!req.memoryGroup) return noGroup
   if (!("linkPlan" in req))
     throw new ExecutableFormatError("memory group members load through waffle/link plans")

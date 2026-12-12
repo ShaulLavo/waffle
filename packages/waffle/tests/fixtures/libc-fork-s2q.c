@@ -367,8 +367,10 @@ static void test_grow(void) {
 
 int main(int argc, char **argv) {
   self_path = argv[0];
-  if (argc >= 3 && strcmp(argv[1], "child-exit") == 0)
+  if (argc >= 3 && strcmp(argv[1], "child-exit") == 0) {
+    check_image_growth();
     return atoi(argv[2]);
+  }
   test_basic();
   test_forms();
   test_loop();

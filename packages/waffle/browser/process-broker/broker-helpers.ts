@@ -169,28 +169,22 @@ export function stopManagedController(options: {
 
 /**
  * A process's fence. Every part it begins is joined, even when a later part throws synchronously:
- * the throw is the fence's rejection, and an earlier part's own rejection is still observed. A
- * threaded process's fence is its thread fence alone; any other joins its command exec last.
+ * the throw is the fence's rejection, and an earlier part's own rejection is still observed. The
+ * command exec joins last.
  */
 export function buildProcessFence(options: {
   readonly revokeController: () => void
-  /** Begins a threaded process's fence parts; false for a process without threads. */
-  readonly threadFence: (pending: StartedPart[]) => boolean
   readonly adapterQuiesce: () => StartedPart
   readonly controllerFilesystemFence: () => StartedPart
   readonly imageFilesystemFence: () => StartedPart
   readonly joinCommandExec: () => StartedPart
 }): void | Promise<void> {
-  const fence = { threaded: false }
   const started = joinStarted((pending) => {
     options.revokeController()
-    fence.threaded = options.threadFence(pending)
-    if (fence.threaded) return
     pending.push(options.adapterQuiesce())
     pending.push(options.controllerFilesystemFence())
     pending.push(options.imageFilesystemFence())
   })
-  if (fence.threaded) return started
   const join = options.joinCommandExec
   return started ? started.then(() => join()) : join()
 }

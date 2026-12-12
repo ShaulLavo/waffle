@@ -77,11 +77,6 @@ tree.
     description's read handle without revision validation, as native `read` does, or validate
     only that the byte range read is unchanged, so an append is not stale. The driver slice
     adds a test with a concurrent appender.
-  - **Program bindings inside a host mount.** A binding keys on the embedder's host-write receipt
-    and runs the registered program, never the file's bytes. If the host rewrites a bound file
-    with the same size within the racy window, its identity and version do not change, so the
-    exec runs the registered program instead of the host's new bytes. Either refuse
-    `installPrograms` targets on host mounts or record this as an accepted residual.
   - **Opens that create.** An `O_CREAT` open awaits `openDescription` inside the engine's
     namespace mutation, so the driver's host I/O there holds the mutation chain; the benchmark
     includes `O_CREAT` opens. A refused admission after the open created the entry leaves the

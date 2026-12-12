@@ -135,9 +135,9 @@ export function wafflifyExecutable(): string {
 }
 
 /** The interrupt profile the runtime's loader infers for the program's bytes. */
-export function programProfile(bytes: Uint8Array, prepared: boolean): InterruptRewriteProfile {
+export function programProfile(bytes: Uint8Array): InterruptRewriteProfile {
   const { declarations, profiles } = preparingRuntime()
-  return declarations.inspectThreadSource(bytes, { prepared })
+  return declarations.inspectThreadSource(bytes)
     ? profiles.InterruptProfile.Supervised
     : profiles.InterruptProfile.Ordinary
 }
@@ -153,7 +153,7 @@ function processProgram(stripped: Uint8Array): {
     const output = resolve(scratch, "output.wasm")
     const receiptPath = resolve(scratch, "receipt.json")
     writeFileSync(input, stripped)
-    const profile = programProfile(stripped, false)
+    const profile = programProfile(stripped)
     execFileSync(
       wafflifyExecutable(),
       ["process", input, "-o", output, "--json", "--receipt", receiptPath, "--profile", profile],
@@ -209,7 +209,7 @@ function validateWafflifyProcess(
   assert.deepEqual(receipt.output, operation.output, "Prepared receipt output differs")
   assert.equal(
     receipt.profile,
-    programProfile(finalBytes, true),
+    programProfile(finalBytes),
     "Prepared receipt profile differs from the bytes",
   )
   assertInstrumentation(finalBytes, receipt.profile)
@@ -331,11 +331,13 @@ export function assertPreparedRevisions(root: string, source: string): void {
     const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations
     const step = Array.isArray(operations) ? record(operations.at(-1)) : {}
     // Read before parsing: the parser refuses another revision without naming the package.
-    const revision = step.operation === wafflifyProcessOperation ? record(step.receipt).revision : 0
+    const revision =
+      step.operation === wafflifyProcessOperation ? record(step.receipt).revision : undefined
+    const preparedBy = typeof revision === "number" && revision > 0 ? revision : "none"
     assert.equal(
       revision,
       loads,
-      `${source}: ${path} was prepared by wafflify revision ${String(revision || "none")}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
+      `${source}: ${path} was prepared by wafflify revision ${preparedBy}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
     )
   }
 }

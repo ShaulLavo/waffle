@@ -32,12 +32,14 @@ export class FileContentCache {
     chunks: readonly Uint8Array[],
     offset: number,
   ): number | undefined {
+    // Generated files such as /proc/self/comm report zero even while they have bytes to read.
+    if (file.size === 0) return undefined
     if (offset >= file.size) return 0
     const cached = this.entries.get(file.key)
     if (cached && client.currentNamespaceEpoch === file.epoch) {
       return copySliceIntoChunks(cached, offset, chunks)
     }
-    if (offset !== 0 || file.size === 0 || file.size > MAX_CACHED_FILE_BYTES) return undefined
+    if (offset !== 0 || file.size > MAX_CACHED_FILE_BYTES) return undefined
     return this.readWhole(client, fd, file, chunks)
   }
 

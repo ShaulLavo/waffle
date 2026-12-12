@@ -14,15 +14,12 @@ import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
 import { createWorkerProcessTransport, installWorkerBindings } from "../proc/worker-client.js"
 import { WorkerPipeBroker } from "../proc/worker-pipes.js"
-import { ThreadOp } from "../thread/protocol.js"
-import { ThreadService } from "../thread/service.js"
 import { SLOT_GEN, SLOT_WORDS } from "../vfs/kernel/slot-table.js"
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js"
 import { createNetHarness, type SocketWorkerRig } from "./fixtures/n1-socket-harness.js"
 
 const UDP_FD = 3
 const TCP_FD = 4
-
 /**
  * Run `body` while kernel slot `kernelFd` reads as a publish in progress: the odd generation a
  * writer leaves while it republishes the slot, which no seqlock read gets past.
@@ -59,7 +56,7 @@ async function openSocket(rig: SocketWorkerRig, type: number) {
   return { filetype: fdstat.filetype, ...kernel }
 }
 
-test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async () => {
+test("a thread image reports SOCKET_DGRAM for a UDP socket its process inherited", async () => {
   const h = await createNetHarness()
   const allocator = new ProcessIdentityAllocator()
   const codec = createFilesystemDescriptorCodec(undefined)
@@ -100,10 +97,10 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       { kind: "socket", kernelFd: expect.any(Number) },
     ])
 
-    // The thread service imports them as its worker does: a filesystem codec, no socket lane.
+    // The main image imports them as its worker does: a filesystem codec, no socket lane.
     const child = (successor.data as { readonly filesystem: VfsIdentity }).filesystem
     const fs = new VfsRuntimeClient(h.fs.connect(child))
-    const wasi = new Wasi({
+    const main = new Wasi({
       args: [],
       env: {},
       fs,
@@ -112,7 +109,7 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       stdout() {},
       stderr() {},
       sleep() {
-        throw new Error("thread service cannot block")
+        throw new Error("the main table cannot block")
       },
     })
     const [udpKernelFd] = resources.map((token) => (token as { kernelFd: number }).kernelFd)
@@ -122,56 +119,43 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       whilePublishing(slotTable, udpKernelFd!, () =>
         installWorkerBindings(
           { ...successor, resources },
-          wasi.descriptors,
+          main.descriptors,
           createFilesystemDescriptorCodec(fs),
         ),
       )
-      const service = new ThreadService({
-        directory: "thread-socket-filetype",
-        pid: child.contextKey,
-        memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
-        filesystem: fs,
-        descriptors: wasi.descriptors,
-      })
-      let sequence = 0
-      const ask = (kind: typeof ThreadOp.FdStat | typeof ThreadOp.Stat, fd: number) =>
-        service.submit(
-          {
-            thread: { directory: "thread-socket-filetype", pid: child.contextKey, tid: 1 },
-            sequence: ++sequence,
-          },
-          { kind, fd },
-        )
+      // A thread image of the process: a Worker on a sibling lane with its own socket lane. It
+      // binds neither socket itself; it adopts each from its kernel slot.
+      const thread = await h.spawnWorker({ siblingOf: child })
+      const fdstat = async (fd: number) => {
+        const reply = await thread.call<{ errno: number; filetype: number }>({
+          op: "wasiFdstatGet",
+          fd,
+        })
+        expect(reply.errno).toBe(0)
+        return reply.filetype
+      }
       const cases = [
         [UDP_FD, FT_SOCKET_DGRAM],
         [TCP_FD, FT_SOCKET],
       ] as const
-      for (const [fd, filetype] of cases) {
-        expect(await ask(ThreadOp.FdStat, fd)).toMatchObject({ kind: "ok", value: { filetype } })
-        expect(await ask(ThreadOp.Stat, fd)).toEqual({ kind: "ok", value: { stream: filetype } })
-      }
+      for (const [fd, filetype] of cases) expect(await fdstat(fd)).toBe(filetype)
 
       // A status-only republish (O_NONBLOCK) leaves the type alone, and so does a read that
       // lands inside a publish window.
-      const udpStream = wasi.descriptors.get(UDP_FD)!.resource
+      const udpStream = main.descriptors.get(UDP_FD)!.resource
       if (udpStream.kind !== "socket" || udpStream.kernelHandle === undefined)
         throw new Error("the UDP descriptor is not a kernel socket")
       // Staging cloned the socket at the child's number.
-      const liveUdpFd = descriptorKernelFd(wasi.descriptors.get(UDP_FD)!)!
+      const liveUdpFd = descriptorKernelFd(main.descriptors.get(UDP_FD)!)!
       expect(liveUdpFd).toBe(UDP_FD)
       const before = fs.client.slotGeneration(liveUdpFd)
       expect(fs.setFileFlags(udpStream.kernelHandle, FDFLAG_NONBLOCK)).toBe(0)
       expect(fs.client.slotGeneration(liveUdpFd)).not.toBe(before)
-      const dgram = { kind: "ok", value: { filetype: FT_SOCKET_DGRAM } }
-      expect(await ask(ThreadOp.FdStat, UDP_FD)).toMatchObject(dgram)
-      const held = whilePublishing(slotTable, liveUdpFd, () => [
-        ask(ThreadOp.FdStat, UDP_FD),
-        ask(ThreadOp.Stat, UDP_FD),
-      ])
-      expect(await held[0]).toMatchObject(dgram)
-      expect(await held[1]).toEqual({ kind: "ok", value: { stream: FT_SOCKET_DGRAM } })
+      expect(await fdstat(UDP_FD)).toBe(FT_SOCKET_DGRAM)
+      const held = whilePublishing(slotTable, liveUdpFd, () => fdstat(UDP_FD))
+      expect(await held).toBe(FT_SOCKET_DGRAM)
     } finally {
-      wasi.descriptors.dispose()
+      main.descriptors.dispose()
       fs.dispose()
     }
   } finally {

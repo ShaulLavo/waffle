@@ -1,0 +1,13 @@
+name: Install Wafflify Wasm
+description: Verify the shared producer's module before installation and forbid local recompilation
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: waffle-wafflify-wasm
+        path: packages/waffle/interrupt
+    - shell: bash
+      run: |
+        node packages/waffle/scripts/build-wafflify.ts --verify
+        echo 'WAFFLE_WAFFLIFY_PREBUILT=1' >> "$GITHUB_ENV"

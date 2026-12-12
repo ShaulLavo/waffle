@@ -7,11 +7,7 @@ import { fetchWasm } from "./download.js"
 import type { HostCommandDefinition } from "../proc/command.js"
 import type { RegisteredCommand } from "../proc/registry.js"
 import { ProgramLoadKind, type ProcessHandle } from "../proc/types.js"
-import {
-  interpreterLaunchers,
-  runtimeInterpreterLaunchers,
-  trustedLaunchers,
-} from "../browser/command-owner.js"
+import { runtimeInterpreterLaunchers, trustedLaunchers } from "../browser/command-owner.js"
 import {
   getProgramFsOwner,
   type ProgramFileIdentity,
@@ -21,7 +17,6 @@ import {
 import { ExecutableBindingConflictError, type ExecutableBindingToken } from "../proc/bindings.js"
 import { programLauncher } from "./preview1.js"
 import { reflectApply } from "../proc/intrinsics/core.js"
-import { NodeKinds } from "../core/node-kinds.js"
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -164,8 +159,6 @@ interface Entry {
   readonly command: RegisteredCommand | undefined
   readonly argv0: string | undefined
   readonly launch: ProgramLaunch | undefined
-  /** A script with no hook whose launch is the runtime's dispatch to its admitted interpreter. */
-  readonly interpreterDispatch: boolean
 }
 
 interface PublishedScriptRevision {
@@ -387,11 +380,6 @@ function programPaths(
   const hook = program.launch
   const script = program.script
   const launch = script ? scriptLaunch(program, script, hook, options) : hook
-  const interpreterDispatch =
-    script !== undefined &&
-    hook === undefined &&
-    options.launchInterpreter !== undefined &&
-    runtimeInterpreterLaunchers.has(options.launchInterpreter)
   const ownerGroupId = Symbol(`${pkg.name}:${program.path}`)
   return [program.path].concat(program.aliases ?? []).map((path) => ({
     path,
@@ -402,7 +390,6 @@ function programPaths(
     command,
     argv0,
     launch,
-    interpreterDispatch,
     program,
   }))
 }
@@ -484,7 +471,7 @@ function registerAdapters(
   const install = ++installs
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>()
   let serial = 0
-  for (const { argv0, launch: hook, command, interpreterDispatch } of entries) {
+  for (const { argv0, launch: hook, command } of entries) {
     if (command) continue
     let group = adapters.get(hook)
     if (!group) adapters.set(hook, (group = new Map()))
@@ -493,7 +480,6 @@ function registerAdapters(
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook)
     // Waffle's own Preview 1 launch never hands the process service to embedder code.
     if (custom === undefined && hook === undefined) trustedLaunchers.add(launcher)
-    if (interpreterDispatch) interpreterLaunchers.add(launcher)
     installed.leases.push(installed.runtime.registerAdapter(name, launcher))
     group.set(argv0, name)
   }
@@ -553,23 +539,18 @@ async function provision(
   entries: readonly Entry[],
   created: Entry[],
 ) {
-  const directories = new Set<string>()
   for (const entry of entries) {
     const existing = await runtime.filesystem.lookup(entry.path)
     if (existing) {
       // A matching marker survives from an earlier page on persistent storage. Reuse it,
       // but it never becomes this installation's to remove.
-      const adopted =
-        existing.kind === NodeKinds.FILE ? await adoptMarker(fsOwner, entry) : undefined
+      const adopted = await adoptMarker(fsOwner, entry)
       if (adopted) {
         entry.revision = adopted
         continue
       }
       throw new ProgramConflictError(entry.path, "another entry already exists")
     }
-    const directory = parentDirectory(entry.path)
-    if (!directories.has(directory)) await runtime.filesystem.mkdirp(directory)
-    directories.add(directory)
     entry.revision = await fsOwner.writeFileExclusive(entry.path, entry.marker, { mode: 0o755 })
     created.push(entry)
   }

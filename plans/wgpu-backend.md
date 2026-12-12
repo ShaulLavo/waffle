@@ -170,7 +170,7 @@ Other threads wait on a guest condition variable that the pump signals after eac
 | B0. Skeleton             | 4–6 days     | Against bridge slice G1: instance, adapter, device, surface, clear and present. wgpu's `hello_triangle` example runs as a `wasm32-wasip1` guest in Chromium.                                                  |
 | B1. Coverage             | 8–12 days    | Every trait method, mapping tables adapted from `webgpu.rs`, recorded passes and bundles, shader paths. wgpu examples `cube`, `shadow`, `mipmap`, `msaa_line`, `boids` (compute) and `texture_arrays` render. |
 | B2. Async and mapping    | 5–8 days     | Pump, futures, `poll` semantics, read and write mapping, `StagingBelt`, error scopes, compilation info, device loss. A screenshot readback through `map_async` + `poll(Wait)` matches native output.          |
-| B3. Threads              | 3–5 days     | With [guest threads](wasi-threads.md) S4: the `Send`/`Sync` patch, the pump under contention, encoders recorded on worker threads. Upstream PR opened.                                                        |
+| B3. Threads              | 3–5 days     | With [guest threads](../docs/host-abi.md#threaded-program-imports): the `Send`/`Sync` patch, the pump under contention, encoders recorded on worker threads. Upstream PR opened.                                                        |
 | B4. Conformance and size | 5–8 days     | A selected subset of wgpu's own tests ported as guest fixtures; code size of `waffle-wgpu` in a release guest recorded; public docs for app authors.                                                          |
 
 B0–B4 total **25–39 engineer-days**. B0–B2 need only single-threaded `wasm32-wasip1` and bridge

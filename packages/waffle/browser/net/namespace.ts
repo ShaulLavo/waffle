@@ -249,6 +249,11 @@ export class LoopbackSocket {
     this.wakeWriters()
     return sink
   }
+  /** The TCP write reply can precede delivery of the ordered reset on the ring. */
+  get resetBeforeFin(): boolean {
+    return this.resetByPeer && !this.ended
+  }
+
   write(bytes: Uint8Array): number {
     if (this.closed) return TCP_PIPE
     if (this.failed) return TCP_RESET

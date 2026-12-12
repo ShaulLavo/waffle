@@ -16,7 +16,7 @@ import type {
   OperationSummary,
 } from "./types.js"
 
-type Image = Pick<OperationImage, "pid" | "generation" | "captureId">
+type Image = Pick<OperationImage, "pid" | "generation" | "tid" | "captureId">
 interface Capture {
   readonly image: Image
   readonly cells: OperationCells
@@ -134,7 +134,7 @@ export class OperationOwner {
     this.skippedImages = counterStart("skippedImages", start.skippedImages)
   }
 
-  enroll(pid: number, generation: number): GuestOperationBinding | undefined {
+  enroll(pid: number, generation: number, tid: number): GuestOperationBinding | undefined {
     if (this.unavailable || this.captureId === MAX_VALUE) return
     if (!this.buffer) {
       try {
@@ -155,7 +155,7 @@ export class OperationOwner {
     const binding = { buffer: this.buffer, slot, captureId, origin }
     const cells = new OperationCells(binding)
     cells.assign()
-    this.slots[slot] = { image: { pid, generation, captureId }, cells, origin }
+    this.slots[slot] = { image: { pid, generation, tid, captureId }, cells, origin }
     return binding
   }
 

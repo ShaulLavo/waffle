@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { copyFileSync, cpSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import {
   compilePythonWasi,
@@ -13,7 +13,7 @@ import {
 import { wasiBuildConfiguration, wasiSysrootCommand } from "../program-build-tools.ts"
 import { optimizeProgram, programCOptimizationFlags } from "../program-optimize.ts"
 
-import { gates, intrinsic, suspend } from "./guest.ts"
+import { intrinsic, suspend } from "./guest.ts"
 
 export const program = { Dash: "dash", Python: "python" } as const
 export type Program = (typeof program)[keyof typeof program]
@@ -41,7 +41,7 @@ const buildPython: PythonExecute = (command, args, options) => {
   return execFileSync(command, args.with(host + 1, runner), { ...options, env })
 }
 
-async function buildDash(work: string) {
+async function buildDash(work: string, output: string) {
   const cwd = resolve(work, "dash")
   mkdirSync(cwd)
   const response = await fetch(dashUrl)
@@ -49,6 +49,12 @@ async function buildDash(work: string) {
   const archive = Buffer.from(await response.arrayBuffer())
   assert.equal(createHash("sha256").update(archive).digest("hex"), dashDigest)
   execFileSync("tar", ["-xz", "--strip-components=1"], { cwd, input: archive })
+  const native = resolve(work, "native")
+  cpSync(cwd, native, { recursive: true })
+  execFileSync("./configure", [], { cwd: native, stdio: "inherit" })
+  execFileSync("make", ["-j2"], { cwd: native, stdio: "inherit" })
+  copyFileSync(resolve(native, "src/dash"), resolve(output, program.Dash))
+
   const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true })
   const emulated = ["signal", "process-clocks", "getpid", "mman"]
   const flags = config.cFlags.concat(
@@ -64,6 +70,7 @@ async function buildDash(work: string) {
       .concat(
         config.processObject,
         forkObject(),
+        "-Wl,--export=__waffle_fork_arena",
         "-Wl,--max-memory=268435456",
         "-Wl,-z,stack-size=8388608",
         emulated.map((lib) => `-lwasi-emulated-${lib}`),
@@ -74,14 +81,8 @@ async function buildDash(work: string) {
   const make = (...args: string[]) => execFileSync("make", args, { cwd, stdio: "inherit" })
   make("-C", "src", "builtins.def", "CFLAGS=-O2")
   make("-C", "src", "builtins.h")
-  // A fork-free script must never wait for children. Keep the missing wait3
-  // declaration local to the fixture and trap if the shell tries to use it.
-  const header = resolve(work, "wait.h")
-  writeFileSync(
-    header,
-    `struct rusage; __attribute__((import_module("${gates}"), import_name("wait3"))) int wait3(int *,int,struct rusage *);\n`,
-  )
-  make("-j2", `CFLAGS=${env.CFLAGS} -Dvfork=fork -include ${header} -D_PATH_TTY=\\\"/dev/tty\\\"`)
+  // Dash always passes NULL for rusage. Use libc's waitpid and the host's existing waitid.
+  make("-j2", `CFLAGS=${env.CFLAGS} -Dvfork=fork '-Dwait3(s,f,r)=waitpid(-1,s,f)'`)
   return resolve(cwd, "src/dash")
 }
 
@@ -89,7 +90,7 @@ async function compile(work: string, output: string, name: Program) {
   if (name === program.Dash) {
     const [command, args] = wasiSysrootCommand(familyRecipe)
     execFileSync(command, args, { stdio: "inherit" })
-    return buildDash(work)
+    return buildDash(work, output)
   }
   const { guest, initialLib, host } = await compilePythonWasi(work, { execute: buildPython })
   stagePythonPayload(initialLib, host, output)

@@ -244,6 +244,15 @@ export class CanonicalOfd {
     this.onLastRef = options?.onLastRef
   }
 
+  /** The open mode shared by every duplicate, independent of a slot's attenuated rights. */
+  get access(): VfsOpenFile["access"] {
+    const res = this.resource
+    if (res.kind === OfdResourceKind.VFS) return res.file.access
+    if (res.kind !== OfdResourceKind.PIPE_END) return OpenAccess.READWRITE
+    if (res.fifo) return res.fifo.access
+    return res.direction === PipeDirection.READ ? OpenAccess.READ : OpenAccess.WRITE
+  }
+
   /** Attach default pin registry and close/drop callbacks when installed into a context table. */
   attachDropHooks(
     pinRegistry: PinWordRegistry | undefined,
@@ -497,16 +506,9 @@ export interface FdSlotReservation {
 }
 
 function accessStatusBits(ofd: CanonicalOfd): number {
-  const res = ofd.resource
-  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
-    return STATUS_FLAG_RDWR
-  }
-  if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
-  }
-  if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR
-  if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY
-  if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
+  const access = ofd.access
+  if (access === OpenAccess.READ) return STATUS_FLAG_RDONLY
+  if (access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
   return STATUS_FLAG_RDWR
 }
 

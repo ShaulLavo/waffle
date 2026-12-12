@@ -24,8 +24,8 @@ export async function registerEgressProgram(
   path: string,
   source: Uint8Array,
   record: NetworkEgress | undefined,
+  worker = new URL("/preview1-worker.js", location.href).href,
 ): Promise<void> {
-  const worker = new URL("/preview1-worker.js", location.href).href
   const adapter = `egress:${path}`
   runtime.registerAdapter(adapter, (context, service) =>
     service.launchWorker(context, {
