@@ -445,7 +445,8 @@ test("a shared Unix write after a kernel peer reset still returns EPIPE", async 
     try {
       const reply = new SharedArrayBuffer(TCP_REPLY_BYTES)
       const cells = new Int32Array(reply)
-      helper.handle({ type: NetRequestType.UNIX_CONNECT, id, path, reply })
+      const read = new SharedArrayBuffer(READ_COUNT_BYTES)
+      helper.handle({ type: NetRequestType.UNIX_CONNECT, id, path, read, reply })
       await until(() => Atomics.load(cells, TcpReplyCell.Done) === TcpReplyDone.Ready)
       expect(cells[TcpReplyCell.Status]).toBe(0)
       const child = listener.claimNextAccept(1)

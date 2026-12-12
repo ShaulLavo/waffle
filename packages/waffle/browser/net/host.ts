@@ -95,7 +95,7 @@ interface ConnHandle extends NetworkByteStream {
   pipe: number | null
   writeEnded?: boolean
   /**
-   * A loopback TCP connection's read count, shared with the helper (`READ_COUNT_BYTES`). Bytes
+   * A loopback stream's read count, shared with the helper (`READ_COUNT_BYTES`). Bytes
    * dropped after SHUT_RD never count, so they stay unread when the connection closes.
    */
   readCount?: Int32Array
@@ -593,13 +593,15 @@ export class NetHost {
   connectPath(path: string): number {
     if (this.disposed) return BADF
     if (!this.#reply) return this.unixUnsupported("connect", path)
+    const read = allocateSharedControl(READ_COUNT_BYTES)
     const id = this.nextHandle++
-    const [status, errno] = this.call({ type: NetRequestType.UNIX_CONNECT, id, path })
+    const [status, errno] = this.call({ type: NetRequestType.UNIX_CONNECT, id, path, read })
     if (status < 0) return this.fail(this.unixError("connect", errno, path))
     mapSet(this.handles, id, {
       kind: "conn",
-      local: { family: "Unix", path: null },
-      peer: { family: "Unix", path },
+      local: { family: UNIX_FAMILY, path: null },
+      peer: { family: UNIX_FAMILY, path },
+      readCount: new Int32ArrayConstructor(read),
       pipe: null,
       connecting: false,
       chunks: [],
@@ -916,7 +918,7 @@ export class NetHost {
     }
     // An allocation failure leaves the connection available to the next accept.
     const type = NetRequestType.TCP_ACCEPT
-    if (this.#reply && state.pipe === null && state.local.family !== UNIX_FAMILY) {
+    if (this.#reply && state.pipe === null) {
       const read = allocateSharedControl(READ_COUNT_BYTES)
       const [status] = this.call({ type, id: conn, listener, read })
       if (status < 0) return this.fail(this.tcpError(status))

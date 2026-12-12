@@ -4,8 +4,8 @@ import { createRing } from "../browser/net/ring.js"
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js"
 import { createRuntime } from "../index.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { ERROR } from "../browser/net/protocol.js"
-import { EBADF, ECANCELED, ECONNREFUSED } from "../browser/net/unix-status.js"
+import { ERROR, READ_COUNT_BYTES } from "../browser/net/protocol.js"
+import { EBADF, ECANCELED, ECONNREFUSED, EINVAL } from "../browser/net/unix-status.js"
 import { NetHelper, NetNamespace } from "../browser/net/helper.js"
 
 async function fixture() {
@@ -56,9 +56,9 @@ async function fixture() {
     helper.handle({ type: "unix-listen", id, path, unlinkOnClose: true, reply })
     return new Int32Array(reply)
   }
-  function connect(id: number, path: string) {
+  function connect(id: number, path: string, read = new SharedArrayBuffer(READ_COUNT_BYTES)) {
     const reply = new SharedArrayBuffer(12)
-    helper.handle({ type: "unix-connect", id, path, reply })
+    helper.handle({ type: "unix-connect", id, path, read, reply })
     return new Int32Array(reply)
   }
   return {
@@ -85,6 +85,7 @@ test("pending connect admissions have a finite bound before filesystem work", as
         type: "unix-connect",
         id,
         path: "/missing",
+        read: new SharedArrayBuffer(READ_COUNT_BYTES),
         reply: new SharedArrayBuffer(12),
       })
     await Bun.sleep(5)
@@ -214,6 +215,20 @@ test("admission is released exactly once on success, failure and cancellation", 
     expect(await replied(f.connect(2000, "/x"))).toEqual([1, -1, 42])
     second.resolve()
     await Promise.all(again.map(replied))
+  } finally {
+    f.helper.dispose()
+    await f.owner.dispose()
+  }
+})
+
+test("an invalid Unix read cell leaves the connection handle free", async () => {
+  const f = await fixture()
+  f.gate.resolve()
+  try {
+    expect(await replied(f.listen(1, "/s"))).toEqual([1, 0, 0])
+    const short = new SharedArrayBuffer(READ_COUNT_BYTES - 1)
+    expect(await replied(f.connect(2, "/s", short))).toEqual([1, ERROR, EINVAL])
+    expect(await replied(f.connect(2, "/s"))).toEqual([1, 0, 0])
   } finally {
     f.helper.dispose()
     await f.owner.dispose()
@@ -352,7 +367,14 @@ test("an abstract request reaching a shut-down helper replies ECANCELED and bind
     const reply = new SharedArrayBuffer(12)
     if (type === "unix-listen")
       helper.handle({ type, id, path: "\0gone", unlinkOnClose: true, reply })
-    else helper.handle({ type, id, path: "\0gone", reply })
+    else
+      helper.handle({
+        type,
+        id,
+        path: "\0gone",
+        read: new SharedArrayBuffer(READ_COUNT_BYTES),
+        reply,
+      })
     return replied(new Int32Array(reply))
   }
   try {

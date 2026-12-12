@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { NetHost } from "../browser/net/host.js"
 import { NetHelper, NetNamespace } from "../browser/net/helper.js"
 import { TcpReplyCell, TcpReplyDone } from "../browser/net/net-constants.js"
-import { BADF, ERROR, OK } from "../browser/net/protocol.js"
+import { BADF, ERROR, OK, READ_COUNT_BYTES } from "../browser/net/protocol.js"
 import { createRing } from "../browser/net/ring.js"
 import {
   CONTROL_GRANT_STATE_BYTES,
@@ -45,6 +45,26 @@ test("only shared hosts reserve one reply before sending anything", () => {
     expect(budget.receipts).toEqual([])
   } finally {
     budget.restore()
+  }
+})
+
+test("Unix connect needs a read cell before sending a request", () => {
+  const host = new NetHost(
+    createRing(),
+    () => {
+      throw new Error("unexpected request")
+    },
+    undefined,
+    { shared: true },
+  )
+  const budget = grant(READ_COUNT_BYTES - 1)
+  try {
+    expect(() => host.connectPath("/s")).toThrow(ProcessError)
+    expect(budget.consumed()).toBe(0)
+    expect(budget.receipts).toEqual([])
+  } finally {
+    budget.restore()
+    host.dispose()
   }
 })
 
