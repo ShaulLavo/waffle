@@ -40,6 +40,7 @@ import {
   PipeControl,
   PipeErrno,
   PipeFlag,
+  PipeLifetime,
   RING_UNOWNED,
   RingRefs,
   defaultPipeWake,
@@ -970,8 +971,6 @@ export class PipeEndpoint implements Stream {
   readonly kernelEndpoint: KernelEndpoint
   private readonly lifetime: Int32Array
   private readonly flags: Int32Array
-  /** The kernel holds this end's ring reference: `close` leaves it to the kernel's verdict. */
-  private kernelHeld = false
   constructor(
     private readonly state: PipeState,
     readonly pid: number,
@@ -1009,7 +1008,7 @@ export class PipeEndpoint implements Stream {
   get live(): boolean {
     return (
       !this.state.disposed &&
-      atomicsLoad(this.lifetime, 0) === PipeFlag.CLEAR &&
+      atomicsLoad(this.lifetime, 0) !== PipeLifetime.CLOSED &&
       this.ring.incarnation === this.incarnation &&
       this.ring.references > 0 &&
       !this.state.registry?.isRevoked(this.pid)
@@ -1056,19 +1055,20 @@ export class PipeEndpoint implements Stream {
     this.state.revoke(this.pid, this.mode)
   }
   close(): void {
-    if (!this.kernelHeld) this.release()
+    this.release(PipeLifetime.OPEN)
   }
   /**
    * The kernel holds this end's ring for the process: the process's last slot of the end decides
    * when the reference goes, so `close` no longer releases it and the returned function does.
    */
   private holdRing(): () => void {
-    this.kernelHeld = true
-    return () => this.release()
+    // The page and Worker imported the same lifetime. Once the kernel owns it,
+    // disposing the page proxy must not consume the successor's same-PID reference.
+    atomicsCompareExchange(this.lifetime, 0, PipeLifetime.OPEN, PipeLifetime.KERNEL)
+    return () => this.release(PipeLifetime.KERNEL)
   }
-  private release(): void {
-    if (atomicsCompareExchange(this.lifetime, 0, PipeFlag.CLEAR, PipeFlag.SET) !== PipeFlag.CLEAR)
-      return
+  private release(owner: typeof PipeLifetime.OPEN | typeof PipeLifetime.KERNEL): void {
+    if (atomicsCompareExchange(this.lifetime, 0, owner, PipeLifetime.CLOSED) !== owner) return
     this.state.releaseSlot(this.mode, this.slot, this.incarnation)
   }
   tryWrite(chunks: readonly Uint8Array[]): number {

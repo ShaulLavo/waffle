@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { EAGAIN } from "../core/control/errno.js"
 import type { Stream } from "../core/descriptors.js"
+import { attachPipeEndpoint, type PipeEndpoint } from "../proc/pipes.js"
 import { PipeDirection } from "../core/slot-kind.js"
 import type { KernelLane } from "./fixtures/kernel-lane.js"
 import {
@@ -31,6 +32,11 @@ test(
         const reader = streamOf(c.lane, read)
         // A second reference to the write ring: one release leaves the pipe open, two close it.
         const extra = controller.retain(PIPE_PID, PipeDirection.WRITE)
+        // The page also imported the same lifetime at launch. Stop its proxy
+        // before the kernel claims the uncollected release, as during exec.
+        const held = streamOf(c.lane, write) as PipeEndpoint
+        const page = attachPipeEndpoint(structuredClone(held.handle()))
+        page.close()
         await c.closeUncollected(write)
         sharedFs.detachSibling(c.connection)
         const pipeId = controller.sharedHandle().id
