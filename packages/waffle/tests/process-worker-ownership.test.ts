@@ -1866,6 +1866,19 @@ for (const stopAt of ["seal", "job-retiring", "member-retiring", "member-freed"]
     let interrupted = false
     const identityOffset = workerProcessState(leaderTransport).signals.outcome.byteOffset - 5 * 8
     const groupOffset = group.outcome.byteOffset - 3 * 8
+    const reachedStopPoint = (byteOffset: number, expected: bigint, replacement: bigint) => {
+      if (stopAt === "seal")
+        return (
+          byteOffset === group.pending.byteOffset && replacement === packedControl(group.id, -1)
+        )
+      if (stopAt === "job-retiring")
+        return byteOffset === groupOffset && replacement === packedControl(group.id, 3)
+      if (stopAt === "member-retiring")
+        return byteOffset === identityOffset && replacement === packedControl(leader, 3)
+      return (
+        byteOffset === identityOffset && expected === packedControl(leader, 4) && replacement === 0n
+      )
+    }
     Atomics.compareExchange = ((
       array: BigInt64Array,
       index: number,
@@ -1873,25 +1886,12 @@ for (const stopAt of ["seal", "job-retiring", "member-retiring", "member-freed"]
       replacement: bigint,
     ) => {
       const value = original(array, index, expected, replacement)
-      if (
+      const firstDirectoryExchange =
         !interrupted &&
         array instanceof BigInt64Array &&
         array.buffer === f.transport.directory &&
-        index === 0 &&
-        ((stopAt === "seal" &&
-          array.byteOffset === group.pending.byteOffset &&
-          replacement === packedControl(group.id, -1)) ||
-          (stopAt === "job-retiring" &&
-            array.byteOffset === groupOffset &&
-            replacement === packedControl(group.id, 3)) ||
-          (stopAt === "member-retiring" &&
-            array.byteOffset === identityOffset &&
-            replacement === packedControl(leader, 3)) ||
-          (stopAt === "member-freed" &&
-            array.byteOffset === identityOffset &&
-            expected === packedControl(leader, 4) &&
-            replacement === 0n))
-      ) {
+        index === 0
+      if (firstDirectoryExchange && reachedStopPoint(array.byteOffset, expected, replacement)) {
         interrupted = true
         throw stopped
       }

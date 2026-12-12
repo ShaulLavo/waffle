@@ -294,22 +294,25 @@ export async function runCThreadsRuntime(
     const workers = observer.snapshot()
     const expectedChildren = selected === "repeat" ? 16 : 2
     const debt = cThreadControlDebt(snapshot, expectedChildren)
-    const passed =
+    const cleanExit =
       defaultRoute.refused &&
       exit.kind === "exited" &&
       exit.code === 0 &&
-      output === "c-threads-ok\n" &&
+      output === "c-threads-ok\n"
+    const everyChildThreadReturned =
       workers.returned === expectedChildren &&
       workers.ready === expectedChildren + 1 &&
       new Set(workers.readyTids).size === expectedChildren + 1 &&
       new Set(workers.returnedTids).size === expectedChildren &&
-      workers.returnedTids.every((tid) => tid !== 1 && workers.readyTids.includes(tid)) &&
+      workers.returnedTids.every((tid) => tid !== 1 && workers.readyTids.includes(tid))
+    const guestMemoryWithinBounds =
       workers.initialGuestBytes.length === 1 &&
       workers.initialGuestBytes[0] === 17 * 65_536 &&
       workers.guestMemoryObservations.length > 0 &&
       workers.guestMemoryObservations.every(
         (item) => item.bytes >= 17 * 65_536 && item.bytes <= 512 * 65_536,
-      ) &&
+      )
+    const sharedGuestAwaitingCollection =
       snapshot.sharedGuests.length === 1 &&
       snapshot.sharedGuests.every(
         (item) =>
@@ -321,13 +324,19 @@ export async function runCThreadsRuntime(
           item.fence === "passed" &&
           item.aliases.retained === 0 &&
           item.continuations.active === 0,
-      ) &&
-      workers.stopped === workers.workers &&
-      runtime.disposed &&
-      debt.passed &&
-      errors.length === 0 &&
+      )
+    const cleanTeardown =
+      workers.stopped === workers.workers && runtime.disposed && debt.passed && errors.length === 0
+    const sameDocumentControl =
       control.documentNonce === documentIdentity.nonce &&
       control.url === (globalThis.location?.href ?? "Bun")
+    const passed =
+      cleanExit &&
+      everyChildThreadReturned &&
+      guestMemoryWithinBounds &&
+      sharedGuestAwaitingCollection &&
+      cleanTeardown &&
+      sameDocumentControl
     return {
       passed,
       selected,
