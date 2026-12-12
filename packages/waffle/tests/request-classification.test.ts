@@ -35,6 +35,7 @@ const OPCODE_CLASSES: Record<Exclude<keyof typeof VfsOpcode, FlaggedOpcode>, boo
   DUP2: CHANGES,
   CHDIR: CHANGES,
   GETCWD: READS,
+  SYSTEM_INFO: READS,
   POLL: READS,
   OPENAT: CHANGES,
   READDIR_FD: READS,

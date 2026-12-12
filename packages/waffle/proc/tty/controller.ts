@@ -87,6 +87,7 @@ export interface TtyControllerHost {
   resolveCaller?(imageKey: number): TtyCaller | undefined
   /** Called whenever any TTY slot publishes a readiness change, waking root directory/park words. */
   onSlotNotify?(): void
+  onControllingTty?(logicalPid: number, slot: number | undefined): void
   /** Optional initial endpoint ID / slot generation seed for deterministic boundary tests. */
   readonly initialEndpointId?: number
   readonly initialGeneration?: number
@@ -427,9 +428,7 @@ export class TtyController {
       if (stillLive) return false
       this.detachSessionFromPair(pair)
     }
-    pair.sid = sessionId
-    pair.foregroundPgid = sessionId
-    this.processCtty.set(sessionId, pair.slot)
+    this.attachSessionToPair(pair, sessionId, sessionId)
     this.publish(pair)
     return true
   }
@@ -585,25 +584,22 @@ export class TtyController {
 
   /** Propagate controlling terminal inheritance across spawn when staying in the same session. */
   onSpawnProcess(parentLogicalPid: number, childLogicalPid: number, newSession: boolean): void {
-    if (newSession) {
-      this.processCtty.delete(childLogicalPid)
-      return
-    }
-    const ctty = this.processCtty.get(parentLogicalPid)
-    if (ctty !== undefined) this.processCtty.set(childLogicalPid, ctty)
-    else this.processCtty.delete(childLogicalPid)
+    this.setControllingTty(
+      childLogicalPid,
+      newSession ? undefined : this.processCtty.get(parentLogicalPid),
+    )
   }
 
   /** `setsid()` detaches the caller from any prior controlling terminal. */
   onSetsid(logicalPid: number): void {
-    this.processCtty.delete(logicalPid)
+    this.setControllingTty(logicalPid, undefined)
   }
 
   /** Linux `disassociate_ctty`: session leader exit detaches ctty and signals foreground group. */
   onSessionLeaderExit(
     sessionId: number,
   ): { readonly sid: number; readonly pgid: number } | undefined {
-    this.processCtty.delete(sessionId)
+    this.setControllingTty(sessionId, undefined)
     let signalled: { readonly sid: number; readonly pgid: number } | undefined
     for (let i = 0; i < MAX_PTYS; i++) {
       const pair = this.slots[i]
@@ -686,8 +682,9 @@ export class TtyController {
     return matched
   }
 
-  onProcessExit(logicalPid: number): void {
-    this.processCtty.delete(logicalPid)
+  /** A zombie keeps just the slot number so session detach or hangup can clear its row. */
+  onProcessExit(logicalPid: number, zombie: boolean): void {
+    if (!zombie) this.setControllingTty(logicalPid, undefined)
     this.stoppedTtyWaiters.delete(logicalPid)
   }
 
@@ -1021,6 +1018,7 @@ export class TtyController {
         }
       }
       pair.waiters.length = 0
+      this.detachSessionFromPair(pair)
       pair.discipline.clearAll()
       this.slots[i] = undefined
       this.publishCleared(i, pair.generation)
@@ -1089,7 +1087,7 @@ export class TtyController {
     if (!this.host.hasLiveGroupInSession(caller.sid, pgid)) {
       throw fail(EPERM, "target process group is not in the caller's session")
     }
-    pair.foregroundPgid = pgid
+    this.setForeground(pair, pgid)
     this.wakeWaiters(pair)
     this.publish(pair)
     return { kind: "done", result: 0 }
@@ -1109,7 +1107,7 @@ export class TtyController {
       throw fail(EPERM, "only a session leader can acquire a controlling terminal")
     }
     if (pair.sid === caller.sid) {
-      this.processCtty.set(caller.logicalPid, pair.slot)
+      this.setControllingTty(caller.logicalPid, pair.slot)
       return { kind: "done", result: 0 }
     }
     if (pair.sid !== 0 || pair.pendingHostAttach) {
@@ -1119,7 +1117,7 @@ export class TtyController {
     if (existing && existing !== pair) {
       throw fail(EPERM, "session already has a controlling terminal")
     }
-    this.attachSessionToPair(pair, caller)
+    this.attachSessionToPair(pair, caller.sid, caller.pgid)
     return { kind: "done", result: 0 }
   }
 
@@ -1133,7 +1131,7 @@ export class TtyController {
     }
     if (caller.logicalPid !== caller.sid) {
       // Non-leader detaches only its own /dev/tty association; session leader retains ctty.
-      this.processCtty.delete(caller.logicalPid)
+      this.setControllingTty(caller.logicalPid, undefined)
       return { kind: "done", result: 0 }
     }
     const sid = pair.sid
@@ -1160,7 +1158,7 @@ export class TtyController {
       !pair.pendingHostAttach &&
       this.controllingPairFor(caller) === undefined
     ) {
-      this.attachSessionToPair(pair, caller)
+      this.attachSessionToPair(pair, caller.sid, caller.pgid)
     }
     this.publish(pair)
     return {
@@ -1171,17 +1169,29 @@ export class TtyController {
     }
   }
 
-  private attachSessionToPair(pair: TtyPair, caller: TtyCaller): void {
-    pair.sid = caller.sid
-    pair.foregroundPgid = caller.pgid
-    this.processCtty.set(caller.logicalPid, pair.slot)
+  private setControllingTty(pid: number, slot: number | undefined): void {
+    if (this.processCtty.get(pid) === slot) return
+    if (slot === undefined) this.processCtty.delete(pid)
+    else this.processCtty.set(pid, slot)
+    this.host.onControllingTty?.(pid, slot)
+  }
+
+  private setForeground(pair: TtyPair, pgid: number): void {
+    pair.foregroundPgid = pgid
+    this.writer.publishForeground(pair.slot, pair.sid, pgid)
+  }
+
+  private attachSessionToPair(pair: TtyPair, sid: number, pgid: number): void {
+    pair.sid = sid
+    this.setForeground(pair, pgid)
+    this.setControllingTty(sid, pair.slot)
   }
 
   private detachSessionFromPair(pair: TtyPair): void {
     pair.sid = 0
-    pair.foregroundPgid = 0
+    this.setForeground(pair, 0)
     for (const [logicalPid, slot] of Array.from(this.processCtty.entries())) {
-      if (slot === pair.slot) this.processCtty.delete(logicalPid)
+      if (slot === pair.slot) this.setControllingTty(logicalPid, undefined)
     }
   }
 

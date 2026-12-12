@@ -250,16 +250,20 @@ export function collectDisposalStopTasks(options: {
   return stops
 }
 
+/**
+ * Begins every pending fence on suspension. `report` receives each fence that fails with its
+ * failure, so the caller can leave a fence another owner reports to that owner.
+ */
 export function runSuspendFences(
   pids: Iterable<number>,
   quiesce: (pid: number) => void | Promise<void>,
   fences: Map<number, Promise<void>>,
-  report: (error: unknown) => void,
+  report: (fence: Promise<void>, error: unknown) => void,
 ): void {
   for (const pid of pids) {
     try {
       const pending = quiesce(pid)
-      if (pending) void pending.catch(report)
+      if (pending) void pending.catch((error) => report(pending, error))
     } catch (error) {
       fences.set(pid, Promise.reject(error))
     }
@@ -563,6 +567,7 @@ export interface BrokerDisposalContext {
     failed: Set<ProcessController>,
   ) => Promise<void>[]
   readonly disposePipes: () => void
+  readonly joinSharedGuests: () => Promise<void>
   readonly imageStops: () => Iterable<number>
   readonly finalizeProcess: (pid: number) => Promise<void>
   readonly observationOwners: () => Iterable<NativeObservationOwner>
@@ -617,6 +622,7 @@ export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promis
     errors.push(error)
   }
   await finalizeDisposedStops(ctx.imageStops(), ctx.finalizeProcess, errors)
+  await ctx.joinSharedGuests()
   await stopObservationOwners(ctx.observationOwners(), errors)
   ctx.retireDisposedControllers(failedControllers, errors)
   const unsettled = ctx.unsettledGroupMembers()

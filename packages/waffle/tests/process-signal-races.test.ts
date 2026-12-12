@@ -254,8 +254,12 @@ function execRace(tagged: boolean) {
     return { transport, seal: () => fenceSignalClaims(transport.signalState) }
   }
   const { OwnerThreads } = isolated.load<typeof import("../proc/owner/threads.js")>("owner/threads")
-  const threads = new OwnerThreads({ jobStopped: () => false })
   const handle = createWorkerProcessTransport({ capacity: 4 })
+  const identities = new ProcessIdentityAllocator(handle.identity)
+  const threads = new OwnerThreads({
+    allocateTaskId: () => identities.pid(),
+    jobStopped: () => false,
+  })
   const generation = handle.generation
   const transport = workerProcessState(handle).signals
   threads.registerMain({

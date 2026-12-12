@@ -6,6 +6,7 @@ import {
   OPERATION_BYTES,
   OPERATION_SLOTS,
   OperationCells,
+  Result,
 } from "../browser/operations/cells.js"
 import { OperationOwner, type OperationOwnerStart } from "../browser/operations/owner.js"
 import { createOperationWriters } from "../browser/operations/writer.js"
@@ -57,8 +58,8 @@ test("snapshots are copies and leave confirmed counts unchanged by rescans and s
   active.elapsedMs = -1
   expect(sample().owned[0]!.pipeReadWait?.active?.elapsedMs).not.toBe(-1)
   pipe.begin()
-  pipe.settle("signalPending")
-  pipe.settle("pollError")
+  pipe.settle(Result.signalPending)
+  pipe.settle(Result.pollError)
   expect(sample().owned[0]!.pipeReadWait).toMatchObject({
     latest: { phase: "cancelled", reason: "signal-pending" },
     completed: 0,
@@ -74,7 +75,7 @@ test("retirement uses the last stable sample and rejects every old writer after 
   const cells = new OperationCells(old)
   const { pipe } = createOperationWriters(old)
   pipe.begin()
-  pipe.settle("completed")
+  pipe.settle(Result.completed)
   pipe.begin()
   expect(sample().owned[0]?.pipeReadWait?.active?.phase).toBe("waiting")
   // The producer died after publishing the odd edge and touching some payload cells.
@@ -87,7 +88,7 @@ test("retirement uses the last stable sample and rejects every old writer after 
   expect(next.captureId).not.toBe(old.captureId)
   for (const index of Object.values(Field)) expect(cells.write(index, 99)).toBe(false)
   createOperationWriters(next).pipe.begin()
-  pipe.settle("completed")
+  pipe.settle(Result.completed)
   const { owned, departed } = sample()
   expect(owned[0]?.pipeReadWait).toMatchObject({ active: { phase: "waiting" }, completed: 0 })
   expect(departed[0]).toMatchObject({
@@ -124,7 +125,7 @@ test("bounds backing, capture count and history, and saturates confirmed counts"
   expect(cells.write(Field.failed, MAX_VALUE)).toBe(true)
   const { pipe } = createOperationWriters(first)
   pipe.begin()
-  pipe.settle("pollError")
+  pipe.settle(Result.pollError)
   expect(sample().owned[0]?.pipeReadWait).toMatchObject({
     latest: { phase: "failed", reason: "poll-error" },
     failed: MAX_VALUE,
@@ -169,13 +170,13 @@ test("the sequence limit leaves room to settle every published wait", () => {
 
   pipe.begin()
   expect(sample().owned[0]?.pipeReadWait?.active?.phase).toBe("waiting")
-  pipe.settle("completed")
+  pipe.settle(Result.completed)
   expect(cells.read(Field.sequence)).toBe(MAX_VALUE - 1)
   expect(sample().owned[0]?.pipeReadWait?.completed).toBe(1)
   expect(sample().owned[0]?.pipeReadWait?.active).toBeUndefined()
 
   pipe.begin()
-  pipe.settle("completed")
+  pipe.settle(Result.completed)
   expect(cells.read(Field.sequence)).toBe(MAX_VALUE - 1)
   expect(sample().owned[0]?.pipeReadWait?.completed).toBe(1)
 })
@@ -198,7 +199,6 @@ test("zero-time, mixed, pre-entry, and write-end subscriptions leave the pipe re
     memory: () => memory,
     descriptors,
     checkActive: () => {},
-    stopped: () => false,
   })
   const poll = observer.wrap(() => {
     observer.wait(0, word, 0)
@@ -245,7 +245,6 @@ test("a recorder failure leaves the wait result and cleanup unchanged", () => {
     memory: () => memory,
     descriptors,
     checkActive,
-    stopped: () => false,
   })
   const poll = observer.wrap(() => {
     observer.wait(0, word, 0)

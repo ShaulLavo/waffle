@@ -62,6 +62,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/exec.ts": "Exec control turns run only on the process owner Worker.",
   "proc/owner/queued-messages.ts":
     "Page-owned control queue selectors, never reachable in a guest.",
+  "proc/owner/procfs.ts":
+    "Process-owner Worker only: publishes process counters in the process directory.",
   "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
   "proc/owner/wake.ts": "Process-owner Worker only: its untimed waits and lost-wake backstop tick.",
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
@@ -81,6 +83,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker ITIMER_REAL and POSIX timer store; guests never import it.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
+  "proc/owner/continuation.ts":
+    "Only the process owner stages, publishes and unwinds hidden children.",
   "proc/owner/fork.ts":
     "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
@@ -238,6 +242,8 @@ export const enforcedModules = [
   "proc/control.ts",
   "proc/directory.ts",
   "proc/directory/admission.ts",
+  "proc/directory/memory-pages.ts",
+  "proc/directory/reserved-row.ts",
   "proc/directory/state.ts",
   "proc/directory/arbiter.ts",
   "proc/directory/procfs-rows.ts",
@@ -250,6 +256,7 @@ export const enforcedModules = [
   "proc/pipe/cursor-word.ts",
   "proc/pipe/registry.ts",
   "proc/pipe/ring.ts",
+  "proc/pipe/ring-list.ts",
   "proc/pipe/shared-pipe.ts",
   "proc/signals.ts",
   "proc/exec.ts",
@@ -270,6 +277,7 @@ export const enforcedModules = [
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
   "proc/owner/message-types.ts",
+  "proc/owner/service-messages.ts",
   "proc/owner/proc-operation.ts",
   "proc/owner/resource-kind.ts",
   "proc/owner/exact-bindings.ts",

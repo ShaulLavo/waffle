@@ -78,6 +78,7 @@ import {
   pipeSpace,
   stampPipeLayout,
 } from "./pipe/ring.js"
+import { availableBytes, ringFind, ringForEach, ringReduce, ringSome } from "./pipe/ring-list.js"
 
 export { PipeErrno } from "./pipe/control.js"
 export {
@@ -174,32 +175,8 @@ export const REOPEN_REFUSED: unique symbol = Symbol("reopen refused")
 const RELAY_SELECTION = 1n << 62n
 const RELAY_HIGH = 1 << 30
 
-function ringSome(rings: readonly Ring[], predicate: (ring: Ring) => boolean): boolean {
-  for (let index = 0; index < rings.length; index++) if (predicate(rings[index]!)) return true
-  return false
-}
-function ringEvery(rings: readonly Ring[], predicate: (ring: Ring) => boolean): boolean {
-  for (let index = 0; index < rings.length; index++) if (!predicate(rings[index]!)) return false
-  return true
-}
-function ringReduce(
-  rings: readonly Ring[],
-  initial: number,
-  reducer: (total: number, ring: Ring) => number,
-): number {
-  let total = initial
-  for (let index = 0; index < rings.length; index++) total = reducer(total, rings[index]!)
-  return total
-}
-function ringFind(rings: readonly Ring[], predicate: (ring: Ring) => boolean): Ring | undefined {
-  for (let index = 0; index < rings.length; index++) {
-    const ring = rings[index]!
-    if (predicate(ring)) return ring
-  }
-  return undefined
-}
-function ringForEach(rings: readonly Ring[], callback: (ring: Ring) => void): void {
-  for (let index = 0; index < rings.length; index++) callback(rings[index]!)
+function openWriter(ring: Ring): boolean {
+  return ring.owner !== RING_UNOWNED && !ring.closed
 }
 
 /** Longest single sleep, in milliseconds, of a reader waiting for a relay handoff to end. The
@@ -240,6 +217,7 @@ export class PipeState {
   private readonly bootstrap?: Int32Array
   private readonly reservationOwner: number
   private lastReader = 0
+  private lastWriter?: Ring
   readonly checkActive?: () => void
   readonly interrupted?: () => boolean
   readonly sharedDirectoryWake: boolean
@@ -445,7 +423,11 @@ export class PipeState {
   }
   eof(): boolean {
     const generation = atomicsLoad(this.control, PipeControl.GENERATION)
-    if (!ringEvery(this.writers, (ring) => ring.owner === 0 || ring.closed)) return false
+    const writer = ringFind(this.writers, openWriter)
+    if (writer) {
+      this.lastWriter = writer
+      return false
+    }
     // A child can reserve or reopen an earlier, already-scanned slot
     // before its parent closes a later slot. Validate the admission epoch so those two
     // observations cannot manufacture EOF while a reserved writer is still alive.
@@ -458,19 +440,31 @@ export class PipeState {
     return true
   }
   queued(): number {
-    return ringReduce(
-      this.writers,
-      0,
-      (total, ring) => total + (ring.owner !== 0 ? ring.available : 0),
-    )
+    return availableBytes(this.writers)
   }
-  /** Bytes in writer rings, staged by the relay (control word 4) and in delivery rings. Only the
-   * supervisor calls this directly: it is the one party that moves bytes between those places. */
+  /** Bytes in writer rings, staged by the relay and in delivery rings. Readers must validate
+   * the handoff generation because only the supervisor knows when these bytes are moving. */
   relayTotal(): number {
     return (
       this.queued() +
       Math.max(0, atomicsLoad(this.control, PipeControl.STAGED)) +
-      ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
+      availableBytes(this.readers)
+    )
+  }
+  /** A reader can see the last close before the supervisor stops delivery. Check writers first
+   * so a final write cannot follow the byte count. A reopen or a move between rings invalidates
+   * the observation. A nonblocking read must never wait for the supervisor to finish a move. */
+  relayDrained(): boolean {
+    // Remember only where to look. A slot may close or change hands between a read and a poll.
+    if (this.lastWriter && openWriter(this.lastWriter)) return false
+    const handoff = atomicsLoad(this.handoff, 0)
+    if (handoff & 1) return false
+    const generation = atomicsLoad(this.control, PipeControl.GENERATION)
+    return (
+      this.eof() &&
+      this.relayTotal() === 0 &&
+      atomicsLoad(this.handoff, 0) === handoff &&
+      atomicsLoad(this.control, PipeControl.GENERATION) === generation
     )
   }
   /** `relayTotal` for `reader`, read as one snapshot. The generation word is odd while the
@@ -1107,7 +1101,10 @@ export class PipeEndpoint implements Stream {
       if (!this.live) return -PipeErrno.BADF
       const result = this.ring.read(chunks)
       if (result > 0) this.state.signal()
-      else if (result === -PipeErrno.AGAIN && this.ring.request(length(chunks))) this.state.signal()
+      if (result === -PipeErrno.AGAIN) {
+        if (this.state.relayDrained()) return 0
+        if (this.ring.request(length(chunks))) this.state.signal()
+      }
       return result
     } finally {
       this.ring.leave()
@@ -1152,7 +1149,9 @@ export class PipeEndpoint implements Stream {
     }
     const nbytes = this.state.relay ? this.state.relayAvailable(this) : this.state.queued()
     if (nbytes < 0) return this.closedReadiness()
-    const hangup = this.state.relay ? this.ring.closed : this.state.eof()
+    const hangup = this.state.relay
+      ? this.ring.closed || (nbytes === 0 && this.state.relayDrained())
+      : this.state.eof()
     return { readable: nbytes > 0 || hangup, writable: false, hangup, nbytes }
   }
   private closedReadiness(): Readiness {

@@ -4,9 +4,10 @@ import {
   descriptorKernelFd,
   isKernelSocket,
   descriptorSlotAccess,
+  descriptorSlotIncarnation,
   type Descriptor,
 } from "../../core/descriptors.js"
-import type { StageFileAction } from "../../vfs/kernel/process-table.js"
+import type { StageContextRequest, StageFileAction } from "../../vfs/kernel/process-table.js"
 import {
   MapConstructor,
   SetConstructor,
@@ -38,6 +39,7 @@ import { UntransferableReason, createUntransferableToken } from "./attachment.js
 import type { OwnerWireBinding } from "./request-codec.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { isSlotRelayedEndpoint, refuseUnmappableEndpoint } from "../../core/descriptor-adopt.js"
+import { ResourceKind } from "./resource-kind.js"
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
 
 export function snapshotSpawnRequest(
@@ -278,9 +280,11 @@ export function exportExactSpawnBindings(
   actions: readonly StageFileAction[] | undefined,
   codec: WorkerDescriptorCodec,
   pid: number,
+  stage?: Pick<StageContextRequest, "dropCloexec">,
 ): { readonly bindings: OwnerWireBinding[]; readonly resources: unknown[] } {
   const snapshot = descriptors.snapshotAll()
-  const neededNonVfs = exportableNonVfsSources(snapshot, actions)
+  const neededNonVfs =
+    stage?.dropCloexec === false ? undefined : exportableNonVfsSources(snapshot, actions)
   const references = new MapConstructor<OpenDescription, Map<number | undefined, number>>()
   const bindings: OwnerWireBinding[] = []
   const resources: unknown[] = []
@@ -288,7 +292,8 @@ export function exportExactSpawnBindings(
   let droppedRef: number | undefined
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!
-    const kind = entry.descriptor.resource.kind
+    const resource = entry.descriptor.resource
+    const kind = resource.kind
     const kernelSocket = isKernelSocket(entry.descriptor)
     let reference: number
     if (kind === NodeKinds.SOCKET && !kernelSocket) {
@@ -297,7 +302,18 @@ export function exportExactSpawnBindings(
         arrayAppend(resources, createUntransferableToken(UntransferableReason.SOCKET))
       }
       reference = socketRef
-    } else if (!isKernelBacked(entry.descriptor) && !setHas(neededNonVfs, index)) {
+    } else if (!neededNonVfs && resource.kind === NodeKinds.PIPE && resource.kernelEndpoint?.ring) {
+      // The full clone already owns this ring. A second transfer would reserve it twice.
+      const kernelFd = descriptorKernelFd(entry.descriptor)
+      if (kernelFd !== entry.fd)
+        throw new ProcessError(ProcessErrno.BADF, "pipe has no matching slot")
+      reference = resources.length
+      arrayAppend(resources, {
+        kind: ResourceKind.ENDPOINT,
+        kernelFd,
+        slotIncarnation: descriptorSlotIncarnation(entry.descriptor),
+      })
+    } else if (neededNonVfs && !isKernelBacked(entry.descriptor) && !setHas(neededNonVfs, index)) {
       if (droppedRef === undefined) {
         droppedRef = resources.length
         arrayAppend(resources, createUntransferableToken(UntransferableReason.DROPPED))

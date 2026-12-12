@@ -1,3 +1,4 @@
+import { memoryPublisher } from "../proc/directory/memory-pages.js"
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
 import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
@@ -66,6 +67,7 @@ import { awaitImageStart } from "./worker/start-permit.js"
 import {
   attachGroupMember,
   createJobStopController,
+  startWorkerClock,
   entryMemory,
   instantiateGuestModule,
   noGroup,
@@ -166,7 +168,6 @@ import {
   typedArrayLength,
   reflectApply,
   SetConstructor,
-  isInstance,
 } from "../proc/intrinsics.ts"
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
@@ -449,7 +450,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let started = false
   const recording = operations ? await captureOperations(operations) : undefined
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined
-  const signalClaim = imageSignalClaim(req)
   const fs = new FilesystemClient(req.filesystem, threadPark, {
     loadRelay: loads.loadRelay,
     loadSyntheticRelay: loads.loadSyntheticRelay,
@@ -601,6 +601,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let hostOutput: TerminalOutputWriter | undefined
   let memorySampler: ReturnType<typeof createWorkerMemorySampler> | undefined
   let groupMember: GroupAttachment = noGroup
+  let stopClock: (() => void) | undefined
   let done = false
   let socketNetwork:
     | ReturnType<(typeof import("./preview1-socket.js"))["attachPreview1Sockets"]>
@@ -619,6 +620,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const finish = (result: WorkerResult): void => {
     if (done) return
     done = true
+    stopClock?.()
     cancellation.abort()
     cancelStartup()
     pendingFinish = finishOwned(result)
@@ -923,7 +925,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const sharedOutcome = initialProcessOutcome(req, executor, acquire)
     outcome = sharedOutcome || isolated ? outcomeWord(sharedOutcome) : null
     if (observation && outcome) validateObservationOutcome(observation, outcome)
-    if (req.memoryObservation) memorySampler = createWorkerMemorySampler(req.memoryObservation)
+    if (req.memoryObservation) {
+      const publish = req.runtimeProcess ? memoryPublisher(req.runtimeProcess) : undefined
+      memorySampler = createWorkerMemorySampler(req.memoryObservation, publish)
+    }
   }
   const adoptRuntimeState = (runtime: typeof import("../proc/worker-client.js") | null) => {
     const runtimeState = req.runtimeProcess
@@ -1039,6 +1044,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const runtime = processModules ? await processModules.client : null
     startStep(memorySampler, "runtime-loaded")
     const { runtimeState, interrupt } = adoptRuntimeState(runtime)
+    const signalClaim = imageSignalClaim(req, isThreadMember)
     const signalView = createWorkerSignalView(runtimeState?.signals)
     signalDispatcher = new SignalDispatcher({
       signalView: () => signalView,
@@ -1156,6 +1162,17 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       setSnapshotBytes: (bytes) => memorySampler?.setExtraBytes(bytes),
       onForkRestore: () => signalDispatcher?.resetCritical(),
     })
+    // Thread failures count from the grant, but CPU accounting starts only at guest entry.
+    const startClock = () => {
+      if (req.parkLane && req.processOwner)
+        stopClock = startWorkerClock(
+          req.parkLane,
+          req.filesystem.laneId,
+          req.processOwner.doorbell,
+          req.processOwner.kick,
+          perfNow,
+        )
+    }
     const enter = () => {
       checkFatal()
       if (!started) {
@@ -1164,6 +1181,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         else if (outcome) committed = markStarted(outcome)
         if (!committed) checkFatal()
         started = true
+        startClock()
       }
       parkWhileJobStopped()
       checkFatal()
@@ -1201,7 +1219,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd)
     const netImports: Record<string, (...args: number[]) => number> = {}
     const raiseSigpipe = createRaiseSigpipe({
-      isThreadMember,
       signalClaim,
       isDiagnosticWrite: () => diagnosticWrite,
       signalView,
@@ -1336,7 +1353,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         memory: () => boundMemory,
         descriptors,
         checkActive,
-        stopped: (error) => isInstance(error, WasiExit) || isInstance(error, RuntimeWorkerSignal),
       })
       process = new ProcessABI({
         memory: () => {
@@ -1356,7 +1372,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         futexReady: groupMember.watchReady,
         isJobStopped,
         parkIfStopped: parkWhileJobStopped,
-        threadMember: isThreadMember,
         signalClaim,
         signalDispatcher,
         raiseSigpipe,
@@ -1406,7 +1421,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
             reportStarted: () => postToHost({ type: WorkerMessageType.THREAD_STARTED }),
             checkFatal,
             entering: () => {
-              started = true
+              startClock()
               parkWhileJobStopped()
               checkFatal()
             },

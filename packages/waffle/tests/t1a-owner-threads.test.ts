@@ -27,6 +27,7 @@ import {
   selectOutcome,
   startStatus,
 } from "../proc/outcome.ts"
+import { captureProcRow } from "../proc/directory/procfs-rows.ts"
 import type { DirectoryHandle } from "../proc/directory.ts"
 import { OwnerThreadSpawns } from "../proc/owner/thread-spawns.ts"
 import { OwnerThreads, ThreadImagePhase, type ThreadAdmission } from "../proc/owner/threads.ts"
@@ -147,7 +148,10 @@ function admitThread(
 
 function owner() {
   const gate = { stopped: false }
-  return Object.assign(gate, { threads: new OwnerThreads({ jobStopped: () => gate.stopped }) })
+  let nextTask = 100
+  return Object.assign(gate, {
+    threads: new OwnerThreads({ allocateTaskId: () => nextTask++, jobStopped: () => gate.stopped }),
+  })
 }
 
 function sealExec(p: Process): void {
@@ -570,6 +574,7 @@ describe("T-I2: owner-granted start permits", () => {
       const decided = await parkAndDecide((p, parkLane) => {
         let sealed = false
         const threads = new OwnerThreads({
+          allocateTaskId: () => 100,
           jobStopped: () => {
             if (!sealed) seal(p)
             sealed = true
@@ -700,6 +705,24 @@ describe("owner-first thread admission", () => {
     expect(refused).toBeInstanceOf(ProcessError)
     expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN)
     expect(state.threads.image(56)).toBeUndefined()
+  })
+
+  test("exec removes predecessor task ids before its late stop reaches the successor", () => {
+    const p = process()
+    const { handle, epoch } = p
+    const { threads } = owner()
+    const image = (key: number) => ({ key, parkLane: lane().lane })
+    const members = () => captureProcRow(handle.directory, handle.pid)?.tids
+    threads.registerMain({ ...image(1), handle, generation: epoch })
+    const old = threads.bindThread(threads.reserveThread(handle, epoch), image(2))
+    expect(members()).toEqual([handle.pid, 100])
+    const successor = execToSuccessor(p)
+    threads.registerMain({ ...image(3), handle, generation: successor })
+    expect(members()).toEqual([handle.pid])
+    const fresh = threads.bindThread(threads.reserveThread(handle, successor), image(4))
+    expect(fresh.tid).toBe(old.tid)
+    threads.epochStopped(handle.pid, epoch)
+    expect(members()).toEqual([handle.pid, 101])
   })
 
   // An exec's successor epoch restarts thread ids, so the predecessor's late bind or drop names

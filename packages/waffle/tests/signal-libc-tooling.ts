@@ -2,12 +2,14 @@ import assert from "node:assert/strict"
 import { mkdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { wasiSjljCompileFlags, wasiSjljLinkFlags } from "../../../tools/program-build-tools.ts"
+import { pinnedFixtureSysroot } from "../scripts/fixture-sysroot.ts"
 import type { OwnedResult } from "../scripts/owned-command.ts"
 
 export interface SignalFixtureBuildContext {
   readonly repo: string
   readonly root: string
   readonly sdk: string
+  readonly signal: AbortSignal
   readonly s1bSignalFixture: string
   readonly s2aSignalFixture: string
   readonly s2bSignalFixture: string
@@ -34,6 +36,31 @@ export async function buildSignalFixtures(
     "-O2",
     "-Wl,--max-memory=268435456",
   ]
+  await run(
+    clang.concat([
+      "-Wall",
+      "-Werror",
+      join(repo, "tests/fixtures/signal-members.c"),
+      "-o",
+      join(root, "signal-members.wasm"),
+    ]),
+  )
+  const target = "wasm32-wasip1-threads"
+  const threads = await pinnedFixtureSysroot(target, ctx.signal)
+  await run([
+    join(sdk, "bin/clang"),
+    `--target=${target}`,
+    `--sysroot=${threads.path}`,
+    "-pthread",
+    "-Wall",
+    "-Werror",
+    "-O2",
+    "-Wl,--import-memory,--shared-memory,--max-memory=268435456",
+    "-Wl,--wrap=__waffle_runtime_signal,--wrap=__waffle_runtime_claim_signal",
+    join(repo, "tests/fixtures/signal-pthreads.c"),
+    "-o",
+    join(root, "signal-pthreads.wasm"),
+  ])
   const source = join(repo, "tests/fixtures/signal-guest.c")
   // Same basename: the linker records the output's name in the name section.
   const emulated = join(root, "emulated/signal-guest.wasm")

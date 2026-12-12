@@ -258,6 +258,27 @@ export function installLibcProfile(wasi: Wasi): void {
       wasi.createFifo(fd, ptr, len, (mode >>> 0) & 0o7777),
     path_truncate: (fd: number, ptr: number, len: number, size: bigint) =>
       wasi.truncatePath(fd, ptr, len, BigInt.asIntN(64, size)),
+    nprocessors: (out: number) => {
+      out >>>= 0
+      if (out + Uint32Array.BYTES_PER_ELEMENT > state.memory.bytes().length) return EFAULT
+      const info = fs.systemInfo?.() ?? ENOSYS
+      if (typeof info === "number") return info
+      state.memory.view().setUint32(out, info.cpus, true)
+      return SUCCESS
+    },
+    uname_release: (buf: number, capacity: number) => {
+      buf >>>= 0
+      capacity >>>= 0
+      if (buf + capacity > state.memory.bytes().length) return EFAULT
+      const info = fs.systemInfo?.() ?? ENOSYS
+      if (typeof info === "number") return info
+      const length = pathByteLength(info.release)
+      if (capacity <= length) return ERANGE
+      const output = state.memory.range(buf, length + 1)
+      writePathBytes(info.release, output)
+      output[length] = 0
+      return SUCCESS
+    },
     umask: (mask: number, previousOut: number) => {
       if (!fs.umask) return ENOTSUP
       previousOut >>>= 0

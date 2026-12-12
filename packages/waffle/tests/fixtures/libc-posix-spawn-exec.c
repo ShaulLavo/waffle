@@ -174,6 +174,9 @@ static int run_child(int argc, char **argv) {
               errno == ENOENT,
           "execve ENOENT");
     say("exec-fail: ENOENT\n");
+#ifdef __wasi__
+    check_image_growth();
+#endif
     // Open one CLOEXEC fd and one inherited fd before chaining execle.
     int keep = open("exec-keep.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     int drop = open("exec-drop.txt", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -207,6 +210,9 @@ static int run_child(int argc, char **argv) {
           "exec kept non-cloexec fd");
     close(keep);
     say("execle: ok\n");
+#ifdef __wasi__
+    check_image_growth();
+#endif
     execl(self, self, "exec-chain-3", self, self_base, subdir, argv[5],
           (char *)NULL);
     check(0, "execl failed");

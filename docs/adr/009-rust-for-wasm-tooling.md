@@ -50,8 +50,10 @@ them regardless.
     verifies it before installing and never runs Cargo.
   - The native binary is built only in this repository's program build and CI. No consumer install
     builds or runs it.
-  - CI builds and tests both forms in one path-filtered Rust job. The Core job does not build them
-    a second time.
+  - Shared CI artifacts builds the Wasm driver once on an exact cache miss. Each package
+    preparation job verifies the same three files before installation. The path-filtered Rust
+    job checks both targets and compares that module with the native CLI built by its tests.
+    Release restores and verifies the exact cache entry before packaging.
 - **TypeScript stays at the edges.** The loader for the Wasm build, the prepared-hash check, the
   host imports and the process runner stay TypeScript.
 
@@ -67,4 +69,6 @@ them regardless.
 - The page caches stay. These are the in-page compiled-module cache and the Cache Storage store in
   `admitted-store.ts`. The store holds the Rust tool's output, keyed by input SHA-256, tool revision
   and profile, so repeat launches and reloads of an unprepared binary skip the tool.
-- Until then the TypeScript rewriter keeps running on every binary, after any build-time transform.
+- Until cutover, the runtime uses TypeScript for unprepared binaries by default. The
+  `testing/interrupt` cache can opt in to the Wasm driver for comparison. Prepared programs
+  skip both rewriters.

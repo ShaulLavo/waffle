@@ -1,3 +1,4 @@
+import { buildProcThreads, procThreadsFixture, runProcThreads } from "./libc/proc-threads.ts"
 import { tmpdir } from "node:os"
 import { WasmImportModule } from "../memory/wasm-format.ts"
 import assert from "node:assert/strict"
@@ -37,7 +38,7 @@ import {
   startOwned,
 } from "../scripts/owned-command.ts"
 import { buildSignalFixtures } from "../tests/signal-libc-tooling.ts"
-import { buildSocketFixtures } from "./libc-socket-fixtures.ts"
+import { buildSocketFixtures } from "./libc/socket-fixtures.ts"
 import { inPublicLoopback, publicLoopbackEnv } from "../tests/public-loopback.ts"
 import {
   buildRustSysrootFixtures,
@@ -49,6 +50,7 @@ import {
 import {
   buildForkFixtures,
   forkCachedArtifacts,
+  forkProcFixtures,
   optimizeForkArtifact,
   verifyForkArtifactSet,
   verifyForkFixtures,
@@ -219,7 +221,17 @@ function runToolOp(op: ToolOp): void {
     return
   }
   if (op.kind === "verify-posix-modes") {
-    const posixModesImports = Array.from(waffleLibcProfileImports, (name) => `runtime_fs.${name}`)
+    // The process fixture covers system information. The modes fixture covers the rest.
+    const systemImports = new Set(["nprocessors", "uname_release"])
+    const profileImports = Array.from(waffleLibcProfileImports)
+    const posixModesImports = profileImports
+      .filter((name) => !systemImports.has(name))
+      .map((name) => `runtime_fs.${name}`)
+    verifyWasiGuest(join(op.root, "libc-process.wasm"), {
+      sdk: op.sdk,
+      commandCwd: "shared",
+      requiredImports: Array.from(systemImports, (name) => `runtime_fs.${name}`),
+    })
     const posixModesContract = {
       sdk: op.sdk,
       commandCwd: "shared",
@@ -319,18 +331,29 @@ function assertCompleted(result: OwnedResult): void {
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
 const nativeComparedFixtures = [
   "libc-posix-wiring",
+  "libc-proc",
   "libc-pipe-fstat",
   "libc-descriptor-io",
   "libc-socket-poll",
+  "libc-socket-unconnected",
+  "libc-socket-refused-connect",
+  "libc-poll-fd-state",
 ] as const
 // The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
 // process object.
 const processComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-proc",
   "libc-pipe-fstat",
   "libc-descriptor-io",
+  "libc-poll-fd-state",
 ])
 // The native-compared fixtures that open sockets, so their Waffle build links the sockets object.
-const socketComparedFixtures: ReadonlySet<string> = new Set(["libc-socket-poll"])
+const socketComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-socket-poll",
+  "libc-socket-unconnected",
+  "libc-socket-refused-connect",
+  "libc-poll-fd-state",
+])
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj"
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`
@@ -531,6 +554,7 @@ async function buildFixtures(): Promise<void> {
     () => buildForkFixtures(forkToolRunner(), sysroot, commandCwdObject),
     () => proveCommandStaging(sysroot, commandCwdObject),
     () => buildNativeComparedFixtures(sysroot, commandCwdObject),
+    () => buildProcThreads({ repo, root, sdk, run, signal: controller.signal }),
     () => buildSplitLtoSjljFixtures(sysroot),
     () =>
       buildSignalFixtures(
@@ -538,6 +562,7 @@ async function buildFixtures(): Promise<void> {
           repo,
           root,
           sdk,
+          signal: controller.signal,
           s1bSignalFixture,
           s2aSignalFixture,
           s2bSignalFixture,
@@ -553,7 +578,7 @@ async function buildFixtures(): Promise<void> {
   // Synchronize any rustup toolchain auto-install once before parallel rustc tasks run.
   await run([process.env.RUSTC ?? "rustc", "--version"])
   await runBounded(compileTasks, 6)
-  // The program calls every profile hook, so its link must keep every profile import.
+  // Together the modes and process fixtures call every profile hook.
   await runOwnedToolOp({ kind: "verify-posix-modes", root, sdk })
 }
 
@@ -593,6 +618,7 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   await run(
     wasm.concat([
       join(repo, "tests/fixtures/libc-process.c"),
+      commandCwdObject,
       processObject,
       locksObject,
       "-o",
@@ -986,6 +1012,9 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
         source,
       ].concat(objects, ["-o", join(root, `${name}.wasm`)]),
     )
+  }
+  for (const name of (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures)) {
+    const source = join(repo, `tests/fixtures/${name}.c`)
     await run([
       process.env.CC ?? "cc",
       "-O2",
@@ -1078,7 +1107,8 @@ async function verifySplitLtoSjljFixtures(): Promise<void> {
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
 async function runNativeComparedOracles(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat([
+  const compared = (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures, [
+    procThreadsFixture,
     sjljFixture,
     s1bSignalFixture,
     s2aSignalFixture,
@@ -1280,6 +1310,7 @@ async function verifyCommandHarnessGuests(): Promise<void> {
 }
 
 async function runHostVerification(): Promise<void> {
+  await runProcThreads(repo, fixtures)
   await runVfsStockRouteProof(join(root, "vfs-guest.wasm"))
   const tasks: (() => Promise<void>)[] = [
     () =>
@@ -1538,6 +1569,8 @@ async function runMain(): Promise<void> {
     "posix-modes-native",
     "posix-modes-plain.wasm",
     "signal-guest.wasm",
+    "signal-members.wasm",
+    "signal-pthreads.wasm",
     "abort-guest.wasm",
     "abort-command.wasm",
     "libc-process.wasm",
@@ -1569,7 +1602,13 @@ async function runMain(): Promise<void> {
     forkCachedArtifacts,
     [`${s2bSignalFixture}-native`, "s3-sleep-waffle.wasm", "s3-sleep-stock.wasm"],
     (nativeComparedFixtures as readonly string[])
-      .concat([sjljFixture, s1bSignalFixture, s2aSignalFixture, s3TimersFixture])
+      .concat([
+        sjljFixture,
+        s1bSignalFixture,
+        s2aSignalFixture,
+        s3TimersFixture,
+        procThreadsFixture,
+      ])
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
   )
   try {

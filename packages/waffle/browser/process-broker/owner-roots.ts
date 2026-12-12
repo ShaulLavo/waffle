@@ -187,6 +187,7 @@ export class OwnerRoots {
   /** Owner-minted TTY transfer holds mapped to their root key until released or root retires. */
   private readonly ttyTransferRoots = new Map<number, number>()
   private failure?: unknown
+  private faultFenceFailures?: Set<unknown>
   private disposal?: Promise<void>
   private disposalFenced = false
   /** Settles with the fault once the process layer it tore down has stopped. */
@@ -791,6 +792,11 @@ export class OwnerRoots {
     return this.failure === undefined ? undefined : { error: this.failure }
   }
 
+  /** Suspension or retirement reports these failures. Fault teardown also joins the same fences. */
+  noteFenceFailure(error: unknown): void {
+    this.faultFenceFailures?.add(error)
+  }
+
   /** Settles once the latched fault has torn the process layer down. Await only after `fault()`. */
   faultSettled(): Promise<unknown> {
     return this.faultTeardown.promise
@@ -905,6 +911,8 @@ export class OwnerRoots {
    */
   private enterFault(error: unknown): void {
     this.failure = error
+    const fenceFailures = new Set<unknown>()
+    this.faultFenceFailures = fenceFailures
     void (async () => {
       await this.fenceAndSweep()
       await this.receipts.fence(true).catch((failure: unknown) => this.broker.report(failure))
@@ -912,11 +920,14 @@ export class OwnerRoots {
       this.broker.retryGroupSeals()
       const teardown = this.broker.dispose()
       this.broker.report(error)
-      await teardown.catch((failure: unknown) => this.broker.report(failure))
+      await teardown.catch((failure: unknown) => {
+        if (!fenceFailures.has(failure)) this.broker.report(failure)
+      })
     })()
       .catch((teardown: unknown) => this.broker.report(teardown))
       .finally(() => {
         this.releaseAll()
+        this.faultFenceFailures = undefined
         this.faultTeardown.resolve(error)
       })
   }

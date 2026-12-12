@@ -2,6 +2,7 @@
 //! TypeScript loader keeps as `RUNTIME_PROC_SIGNATURES` (`packages/waffle/core/preview1-abi.ts`).
 //! The interrupt differential test compares the two.
 
+use crate::abi::{FORK_RESERVE_IMPORT, FORK_RESUME_IMPORT};
 use wasmparser::ValType::{self, I32, I64};
 
 /// One import's name and signature.
@@ -31,6 +32,8 @@ pub const RUNTIME_PROC_SIGNATURES: &[Signature] = &[
     import("fork_begin", &[]),
     import("fork_exit", &[I32]),
     import("fork_restore", &[]),
+    import(FORK_RESERVE_IMPORT, &[]),
+    import(FORK_RESUME_IMPORT, &[]),
     import("spawn_error", &[I32, I32, I32]),
     import("job_of", &[I32]),
     import("pipe", &[I32]),
@@ -41,6 +44,7 @@ pub const RUNTIME_PROC_SIGNATURES: &[Signature] = &[
     import("dup", &[I32]),
     import("fd_dup", &[I32, I32, I32]),
     import("fd_cloexec", &[I32, I32]),
+    import("fill_stdio", &[I32]),
     import("fd_kind", &[I32]),
     import("inherited_fd", &[I32]),
     import("fd_reopen", &[I32, I32, I32, I64, I32]),
@@ -81,4 +85,37 @@ pub fn runtime_proc(name: &str) -> Option<&'static Signature> {
     RUNTIME_PROC_SIGNATURES
         .iter()
         .find(|signature| signature.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interrupt::{HOST_MODULE, InterruptOptions, instrument};
+    use alloc::format;
+
+    #[test]
+    fn continuation_imports_take_no_arguments_and_return_i32() {
+        for name in [FORK_RESERVE_IMPORT, FORK_RESUME_IMPORT] {
+            let signature = runtime_proc(name).expect("libc fork import");
+            assert!(signature.params.is_empty(), "{name}");
+            assert_eq!(signature.results, &[I32], "{name}");
+        }
+    }
+
+    #[test]
+    fn continuation_imports_reject_a_parameter_or_a_wrong_result() {
+        for name in [FORK_RESERVE_IMPORT, FORK_RESUME_IMPORT] {
+            for ty in ["(param i32) (result i32)", "(result i64)", ""] {
+                let module = wat::parse_str(format!(
+                    r#"(module (import "{HOST_MODULE}" "{name}" (func {ty})))"#
+                ))
+                .unwrap();
+                let error = instrument(&module, &InterruptOptions::default(), &[]).unwrap_err();
+                assert_eq!(
+                    error.reason,
+                    format!("invalid {HOST_MODULE}.{name} signature")
+                );
+            }
+        }
+    }
 }

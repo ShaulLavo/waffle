@@ -62,6 +62,7 @@ test("family identities and program names are stable", () => {
       "mv",
       "echo",
       "date",
+      "dd",
       "b2sum",
       "cksum",
       "md5sum",
@@ -84,12 +85,13 @@ test("artifact admission lists every exported family guest and its notices", asy
       recipe && typeof recipe === "object" && "files" in recipe && Array.isArray(recipe.files),
     )
     const files: unknown[] = recipe.files
-    assert.deepEqual(
-      files.filter((file) => typeof file === "string" && file.endsWith(".wasm")).sort(),
-      family.programs.map((program) => `dist/${program.path.split("/").at(-1)}.wasm`).sort(),
-    )
+    const guests = files.filter((file) => typeof file === "string" && file.endsWith(".wasm"))
+    const expected = family.programs.map((program) => `dist/${program.path.split("/").at(-1)}.wasm`)
+    guests.sort()
+    expected.sort()
+    assert.deepEqual(guests, expected)
     assert.equal(
-      files.filter((file) => typeof file === "string" && /NOTICES\.txt$/.test(file)).length,
+      files.filter((file) => typeof file === "string" && file.endsWith("NOTICES.txt")).length,
       1,
     )
   }

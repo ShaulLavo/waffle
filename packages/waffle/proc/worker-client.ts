@@ -109,7 +109,7 @@ import {
   directoryControls,
   isCollectedProcess,
   readDirectoryMembership,
-  collectDirectoryProcess,
+  collectWaitedProcess,
   collectDirectoryJob,
   settleDirectoryJobLifetimes,
 } from "./directory.js"
@@ -138,11 +138,18 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js"
-import { hasLiveDirectoryLeader, terminateDirectorySiblings } from "./owner/directory-siblings.js"
+import { RuntimeSignalMode } from "../core/control/signal-restart.js"
+import {
+  hasLiveDirectoryLeader,
+  memberDisposition,
+  terminateDirectorySiblings,
+} from "./owner/directory-siblings.js"
 import {
   applySignalDisposition,
   changeSignalMask,
   defaultSignalTerminates,
+  fixedSignalMask,
+  isCatchableSignal,
   isJobControlSignal,
   registerLocalSignalScope,
   requestSignal,
@@ -717,7 +724,7 @@ export class WorkerProcessClient {
     const checked = checkedWaitFlags(flags)
     const target = this.child(parentPid, pid)
     if (controlLoad(target.confirmed) && controlLoad(target.jobConfirmed)) {
-      const result = collectDirectoryProcess({
+      const result = collectWaitedProcess({
         directory: this.options.transport.directory,
         slot: target.slot,
         pid,
@@ -868,15 +875,19 @@ export class WorkerProcessClient {
     const sig = this.tryDirectKill(pid, signal)
     if (sig !== undefined) await this.runOwnerAsync(encodeOwnerKillPid(pid, sig), "signal refused")
   }
-  signalDisposition(pid: number, signal: number, mode: number): void {
+  signalDisposition(pid: number, signal: number, mode: number): number {
     this.admit()
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process")
     if (this.options.processOwner) {
-      this.runOwnerBlocking(
+      return this.runOwnerBlocking(
         encodeOwnerSignalDisposition(signal, mode),
         "signal disposition refused",
       )
-      return
+    }
+    if (this.completion.processKind === "thread") {
+      if (mode !== RuntimeSignalMode.QUERY)
+        throw new ProcessError(ProcessErrno.INVAL, "a member cannot set a signal disposition")
+      return memberDisposition(this.options.transport, this.processIdentity.pid, signal)
     }
     const outcome = applySignalDisposition(
       this.signals.signalState,
@@ -886,6 +897,7 @@ export class WorkerProcessClient {
     )
     if (outcome === SignalDispositionOutcome.FATAL) this.defaultSignal(pid, signal)
     else if (outcome === SignalDispositionOutcome.STOP) this.deliverDirect(this.find(pid), signal)
+    return 0
   }
   signalMask(pid: number, how: number, set?: bigint): bigint {
     this.admit()
@@ -902,6 +914,7 @@ export class WorkerProcessClient {
         true,
       )
     }
+    if (this.completion.processKind === "thread") return fixedSignalMask(how, set)
     if (set === undefined) return signalMask(this.signals.signalState)
     const change = changeSignalMask(this.signals.signalState, how, set, this.signals.interrupt)
     if (change.fatal) this.defaultSignal(pid, change.fatal)
@@ -1096,6 +1109,7 @@ export class WorkerProcessClient {
   /** Direct self-delivery or direct single-PID SIGKILL to an already-identified target. */
   private deliverDirect(target: ReturnType<WorkerProcessClient["find"]>, signal: number): void {
     this.admit()
+    if (target.processKind === "thread" && isCatchableSignal(signal)) return
     const localSignal =
       target.processKind === "thread" &&
       hasLiveDirectoryLeader(

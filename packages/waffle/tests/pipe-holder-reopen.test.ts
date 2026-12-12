@@ -98,6 +98,25 @@ test("a relayed reader's stopped delivery restarts when a writer returns", async
   expect(fifo.pipe.closed).toBe(false)
 })
 
+test("seeing EOF before the relay pumps leaves a held reader open to the next writer", async () => {
+  const fifo = fifoPipe()
+  const { reader, writer } = await relayReader(fifo)
+  const output = new Uint8Array(1)
+  writer.close()
+  expect(reader.tryRead([output])).toBe(0)
+  expect(reader.readiness()).toMatchObject({ readable: true, hangup: true, nbytes: 0 })
+  const next = await open(fifo, PipeDirection.WRITE)
+  expect(reader.readiness()).toMatchObject({ readable: false, hangup: false, nbytes: 0 })
+  expect(reader.tryRead([output])).toBe(-pipes.PipeErrno.AGAIN)
+  write(next, "b")
+  next.close()
+  expect(reader.tryRead([output])).toBe(-pipes.PipeErrno.AGAIN)
+  fifo.pipe.pumpRelay()
+  expect(reader.tryRead([output])).toBe(1)
+  expect(new TextDecoder().decode(output)).toBe("b")
+  expect(reader.tryRead([output])).toBe(0)
+})
+
 /** Reads until `expected` arrives, noting each read: its text, or 0 for an end of file. */
 function readsUntil(fifo: Fifo, reader: Endpoint, expected: string): (string | 0)[] {
   const buffer = new Uint8Array(16)

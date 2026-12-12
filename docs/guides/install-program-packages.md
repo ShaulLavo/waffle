@@ -2,6 +2,25 @@
 
 A program package (`@waffle-os/base`, `@waffle-os/ripgrep`, `@waffle-os/sed`, `@waffle-os/python`, or your own WASI package) declares WASI programs and their canonical VFS paths. Installing a package writes tiny executable markers and registers metadata; nothing downloads, rewrites, or compiles until a command first runs.
 
+## Host directory mounts
+
+Install programs and aliases on tmpfs or diskfs. A host process can rewrite a file without
+changing the revision Waffle sees, even on a mount the guest can only read. `installPrograms`
+returns `ENOTSUP` if it would create a directory, write a marker or adopt one on a host mount.
+
+A registration can never supply the code for a file that resolves to a host mount. Executable
+access checks, spawn and exec return `EACCES` if the host file's revision matches a binding,
+including through a hard link. They also return `EACCES` if a program has reserved the resolved
+file's path or the absolute path used for lookup. Unmounting reveals the original installation.
+
+For example, suppose a host mount covers a registered `/mnt/host/link` with a symlink to an
+unregistered executable `/mnt/host/raw`. Looking up `/mnt/host/link` fails with `EACCES`. A
+guest looking up `./link` relative to its live working directory at `/mnt/host` can run the bytes
+in `raw`. The same applies to `/alias/link` if `/alias` points to `/mnt/host` and `/alias/link`
+is unregistered. Waffle checks the final path after following symlinks, without checking every
+intermediate name. If the caller supplies a working directory as a path string, Waffle joins it
+to a relative name before lookup, so the absolute path check applies too.
+
 ## Describe a package
 
 Export a `ProgramPackage` created with `defineProgramPackage` from `@waffle-os/runtime/programs`. Write each `wasm` URL as `new URL("./name.wasm", import.meta.url)` so bundlers emit and rewrite the asset URL automatically:

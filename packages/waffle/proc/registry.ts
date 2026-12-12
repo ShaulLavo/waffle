@@ -1,6 +1,7 @@
+import { EACCES, ELOOP, ENOENT, ENOTDIR, ESTALE } from "../core/control/errno.js"
 import { ErrnoName } from "../core/control/errno-name.ts"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
-import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js"
+import type { ExecutableCwdContext } from "../vfs/types.js"
 import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js"
 import type { ExecutableBindingStore } from "./bindings.js"
 import type { HostCommand, HostCommandDefinition } from "./command.js"
@@ -27,15 +28,14 @@ export interface AdapterExecution {
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>
 }
 
+/** Admission uses the same fields for an access probe and a pinned lease. */
+type ExecutableTarget = Omit<
+  HostExecutableProbe,
+  "metadataVersion" | "entryVersion" | "verifiedDigest"
+>
+
 /** Page-side refcounted handle to a VFS kernel executable revision lease. */
-export interface ExecutableLeaseHandle {
-  readonly path: string
-  readonly fileIdentity: FileIdentity
-  readonly contentVersion: ContentVersion
-  readonly size: number
-  /** As `ContentRoot.reusable`: `false` when `fileIdentity` and `contentVersion` do not prove the bytes. */
-  readonly reusable?: boolean
-  readonly prefix: Uint8Array
+export interface ExecutableLeaseHandle extends ExecutableTarget {
   retain(): void
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
   release(): void
@@ -77,6 +77,7 @@ export function createExecutableLeaseHandle(
   let released = false
   return {
     path: acquired.path,
+    ...(acquired.hostMount ? { hostMount: true } : {}),
     fileIdentity: acquired.fileIdentity,
     contentVersion: acquired.contentVersion,
     size: acquired.size,
@@ -118,12 +119,14 @@ const MAX_SHEBANG_BYTES = 256
 const MAX_BINDING_FENCE_RETRIES = 8
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const
 
-const VFS_ERRNO = {
-  EACCES: 2,
-  ELOOP: 32,
-  ENOENT: 44,
-  ENOTDIR: 54,
-} as const
+/** The WASI errno values a filesystem error carries to the registry. */
+const VFS_ERRNO = { EACCES, ELOOP, ENOENT, ENOTDIR, ESTALE } as const
+
+/** Whether `error` says an executable's revision changed while it was read. */
+function isStaleRevision(error: unknown): boolean {
+  if (error === null || typeof error !== "object" || !("errno" in error)) return false
+  return error.errno === VFS_ERRNO.ESTALE
+}
 
 /** The registered interpreter that admission selected for a script, carried to its launch. */
 export interface AdmittedInterpreter {
@@ -482,7 +485,43 @@ export class ExecutableRegistry {
     }
   }
 
+  /**
+   * Admit and load `name`, looking it up and capturing it once more if the attempt fails
+   * `ESTALE`: a revision that changed while it was read, as a host directory mount reports, or a
+   * walk whose inode kept vanishing. A second `ESTALE` fails the spawn, and an aborted spawn is
+   * not retried.
+   */
   private async admitAndLoad(
+    name: string,
+    cwd: string | null,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    commandPrograms: CommandPrograms | undefined,
+    searchPath: string | undefined,
+    cwdContext: ExecutableCwdContext | undefined,
+    options: ExecutableResolveOptions | undefined,
+  ): Promise<ResolvedExecutable> {
+    const attempt = () =>
+      this.admitAndLoadOnce(
+        name,
+        cwd,
+        assertActive,
+        argv,
+        commandPrograms,
+        searchPath,
+        cwdContext,
+        options,
+      )
+    try {
+      return await attempt()
+    } catch (error) {
+      if (options?.signal?.aborted || !isStaleRevision(error)) throw error
+      assertActive()
+      return attempt()
+    }
+  }
+
+  private async admitAndLoadOnce(
     name: string,
     cwd: string | null,
     assertActive: () => void,
@@ -832,7 +871,7 @@ export class ExecutableRegistry {
   ): Promise<
     | {
         readonly kind: "stable"
-        readonly probe: HostExecutableProbe
+        readonly probe: ExecutableTarget
         readonly bound: RegisteredExecutable | ScriptExecutable | undefined
         readonly holder: ExecutableLeaseHolder
       }
@@ -855,6 +894,16 @@ export class ExecutableRegistry {
       // Capture the bound definition in the same synchronous turn as the stability check so a
       // rebind settling before the caller resumes cannot delete the selected revision key.
       const bound = vfs.bindings.lookup(probe.fileIdentity, probe.contentVersion)
+      // A hard link can reach a direct registration by revision. A covering mount instead
+      // hides the registered revision and leaves only the path reservation visible.
+      if (
+        probe.hostMount &&
+        (bound ||
+          vfs.bindings.hasPath(probe.path) ||
+          (lookupPath.startsWith("/") && vfs.bindings.hasPath(lookupPath)))
+      ) {
+        throw new ExecutableNotRunnable(probe.path, false, ErrnoName.EACCES)
+      }
       keep = true
       return { kind: "stable", probe, bound, holder }
     } finally {
@@ -868,7 +917,7 @@ export class ExecutableRegistry {
     activeCwdContext: ExecutableCwdContext | undefined,
     ctx: AdmitContext,
   ): Promise<{
-    readonly probe: HostExecutableProbe
+    readonly probe: ExecutableTarget
     readonly bound: RegisteredExecutable | ScriptExecutable | undefined
     readonly holder: ExecutableLeaseHolder
   }> {
@@ -931,7 +980,7 @@ export class ExecutableRegistry {
     cwdContext: ExecutableCwdContext | undefined,
     ctx: AdmitContext,
   ): Promise<
-    { readonly probe: HostExecutableProbe; readonly lease?: ExecutableLeaseHandle } | undefined
+    { readonly probe: ExecutableTarget; readonly lease?: ExecutableLeaseHandle } | undefined
   > {
     try {
       if (ctx.lookupOnly) {
@@ -946,18 +995,7 @@ export class ExecutableRegistry {
         (abandoned) => abandoned?.release(),
       )
       if (!lease) return undefined
-      return {
-        lease,
-        probe: {
-          path: lease.path,
-          fileIdentity: lease.fileIdentity,
-          contentVersion: lease.contentVersion,
-          metadataVersion: "",
-          entryVersion: "",
-          size: lease.size,
-          prefix: lease.prefix,
-        },
-      }
+      return { lease, probe: lease }
     } catch (error) {
       if (ctx.signal?.aborted) throw error
       ctx.assertActive()
@@ -978,7 +1016,7 @@ export class ExecutableRegistry {
 
   private async admitUnboundVfs(
     vfs: VfsExecutableProvider,
-    probe: HostExecutableProbe,
+    probe: ExecutableTarget,
     holder: ExecutableLeaseHolder,
     argv: readonly string[] | undefined,
     depth: number,

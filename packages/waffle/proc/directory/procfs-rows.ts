@@ -5,9 +5,17 @@
  */
 import {
   OUTCOME_TAG_MASK,
+  MAX_PROCESS_THREADS,
+  NO_THREAD,
+  PROCESS_THREAD_IDS,
+  SLOT_USER_TICKS,
   ProcessKindWord,
   ProcessRow,
   PROCESS_CONTEXT,
+  PROCESS_MEMORY_PAGES,
+  PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
   PROCESS_ID,
   PROCESS_KIND,
   PROCESS_PARENT,
@@ -18,6 +26,7 @@ import {
   RunState,
   phaseToken,
 } from "./admission.js"
+import { readMemoryPages } from "./memory-pages.js"
 import { slotTable, slotToken, slotWord, type SlotTable } from "./state.js"
 import { atomicsLoad, objectFreeze } from "../intrinsics.ts"
 
@@ -40,10 +49,16 @@ export interface ProcRow {
   readonly state: ProcState
   /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
+  readonly userTicks: number
+  readonly childTicks: number
+  readonly memoryPages: number
+  readonly ttySlot: number | undefined
   /** Every word the capture read, compared whole by `procRowCurrent`. */
   readonly words: readonly bigint[]
 }
 
+/** Token and outcome precede the PID-tagged fields. */
+const CAPTURE_HEADER_WORDS = 2
 const CAPTURED_WORDS = [
   0,
   ProcessRow.OUTCOME,
@@ -52,6 +67,10 @@ const CAPTURED_WORDS = [
   PROCESS_SID,
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
+  PROCESS_MEMORY_PAGES,
+  PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
 ] as const
 
 function rowWords(table: SlotTable, slot: number): bigint[] {
@@ -86,19 +105,18 @@ function stateOf(outcome: bigint, runState: number): ProcState {
 }
 
 function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | undefined {
-  const [token, outcome, parent, pgid, sid, runState, context] = words as [
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-  ]
-  if (token !== phaseToken(pid, RowPhase.LIVE)) return undefined
-  const fields = [parent, pgid, sid, runState, context].map((word) => tagged(word, pid))
-  if (fields.some((value) => value === undefined)) return undefined
-  const [ppid, group, session, run, key] = fields as number[]
+  const [token, outcome] = words
+  if (token !== phaseToken(pid, RowPhase.LIVE) || outcome === undefined) return undefined
+  const fields: number[] = []
+  for (let i = CAPTURE_HEADER_WORDS; i < words.length; i++) {
+    const value =
+      CAPTURED_WORDS[i] === PROCESS_MEMORY_PAGES
+        ? readMemoryPages(words[i]!, pid)
+        : tagged(words[i]!, pid)
+    if (value === undefined) return undefined
+    fields.push(value)
+  }
+  const [ppid, group, session, run, key, pages, terminal, user, children] = fields
   return {
     slot,
     pid,
@@ -107,6 +125,10 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     sid: session!,
     state: stateOf(outcome, run!),
     context: key!,
+    userTicks: user! >>> 0,
+    childTicks: children! >>> 0,
+    memoryPages: pages!,
+    ttySlot: terminal ? terminal - 1 : undefined,
     words,
   }
 }
@@ -114,32 +136,85 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
 export { NO_CONTEXT } from "./admission.js"
 
 /** A capture of every published process's row, zombies included, in slot order; one table walk. */
-export function captureProcRows(directory: SharedArrayBuffer): ProcRow[] {
+export function captureProcRows(directory: SharedArrayBuffer, includeThreads = false): ProcRow[] {
   const table = slotTable(directory, false)
   const rows: ProcRow[] = []
   for (let slot = 0; slot < table.used; slot++) {
     const pid = Number(slotToken(table, slot) >> 32n)
-    if (pid <= 0 || !isAnchor(table, slot, pid)) continue
+    if (pid <= 0 || (!includeThreads && !isAnchor(table, slot, pid))) continue
     const row = decode(slot, pid, rowWords(table, slot))
     if (row) rows.push(row)
   }
   return rows
 }
 
-/** Capture `pid`'s anchor row, or undefined when no published process has that pid. */
-export function captureProcRow(directory: SharedArrayBuffer, pid: number): ProcRow | undefined {
-  const table = slotTable(directory, false)
-  for (let slot = 0; slot < table.used; slot++) {
-    if (!isAnchor(table, slot, pid)) continue
-    return decode(slot, pid, rowWords(table, slot))
-  }
-  return undefined
+/** A leader and its visible tasks. Raw rows used for CPU accounting stay independent. */
+export interface ProcTaskGroup extends ProcRow {
+  readonly tids: readonly number[]
 }
 
-/** Whether every word `row` captured still holds the value it read. */
-export function procRowCurrent(directory: SharedArrayBuffer, row: ProcRow): boolean {
-  const now = rowWords(slotTable(directory, false), row.slot)
-  return now.every((word, index) => word === row.words[index])
+/** One live row can host several images. A typed thread also has its own row. */
+function addTasks(table: SlotTable, slot: number, id: number, tids: number[]): void {
+  const outcome = atomicsLoad(table.words, table.base + slot * table.stride + ProcessRow.OUTCOME)
+  if ((outcome & OUTCOME_TAG_MASK) !== 0n) return
+  if (slotWord(table, slot, PROCESS_KIND, id) === ProcessKindWord.THREAD) tids.push(id)
+  for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
+    const tid = slotWord(table, slot, PROCESS_THREAD_IDS + index, id)
+    if (tid !== undefined && tid !== NO_THREAD) tids.push(tid)
+  }
+}
+
+/**
+ * Walk the used slots once. A reused low slot can hold a thread of a leader later in the
+ * table, so collect by logical pid independently of when its anchor appears.
+ */
+function taskGroups(directory: SharedArrayBuffer, onlyPid?: number): ProcTaskGroup[] {
+  const table = slotTable(directory, false)
+  const rows: ProcTaskGroup[] = []
+  const groups = new Map<number, number[]>()
+  for (let slot = 0; slot < table.used; slot++) {
+    const token = slotToken(table, slot)
+    const id = Number(token >> 32n)
+    if (id <= 0 || token !== phaseToken(id, RowPhase.LIVE)) continue
+    const pid = slotWord(table, slot, PROCESS_ID, id)
+    if (pid === undefined || (onlyPid !== undefined && onlyPid !== pid)) continue
+    let tids = groups.get(pid)
+    if (!tids) {
+      tids = [pid]
+      groups.set(pid, tids)
+    }
+    addTasks(table, slot, id, tids)
+    if (id !== pid || !isAnchor(table, slot, pid, token)) continue
+    const row = decode(slot, pid, rowWords(table, slot))
+    if (row) rows.push({ ...row, tids })
+  }
+  for (const row of rows) {
+    const tids = groups.get(row.pid)!
+    if (row.state === ProcState.ZOMBIE) tids.length = 1
+  }
+  return rows
+}
+
+/** A task inode names a globally unique tid. A top-level lookup accepts leaders only. */
+export function captureProcRow(
+  directory: SharedArrayBuffer,
+  id: number,
+  task = false,
+): ProcTaskGroup | undefined {
+  if (!task) return taskGroups(directory, id)[0]
+  return taskGroups(directory).find((row) => row.tids.includes(id))
+}
+
+/** Check membership as well as the leader. Even a new thread in a previously free slot matters. */
+export function procRowCurrent(directory: SharedArrayBuffer, row: ProcTaskGroup): boolean {
+  const now = captureProcRow(directory, row.pid)
+  if (!now) return false
+  return (
+    now.slot === row.slot &&
+    now.words.every((word, index) => word === row.words[index]) &&
+    now.tids.length === row.tids.length &&
+    now.tids.every((tid, index) => tid === row.tids[index])
+  )
 }
 
 /**
@@ -162,5 +237,15 @@ export function collectProcIdentities(
     if (!isAnchor(table, slot, pid, token)) continue
     const context = slotWord(table, slot, PROCESS_CONTEXT, pid)
     if (context !== undefined) contexts.add(context)
+  }
+}
+
+/** Include every slot ever used. Reaping a process leaves its contribution on the machine. */
+export function addSlotTicks(directory: SharedArrayBuffer, totals: number[], cpus?: number): void {
+  const table = slotTable(directory, false)
+  for (let slot = 0; slot < table.used; slot++) {
+    const ticks = atomicsLoad(table.words, table.base + slot * table.stride + SLOT_USER_TICKS)
+    const cpu = cpus === undefined ? slot : slot % cpus
+    totals[cpu] = (totals[cpu] ?? 0) + Number(ticks)
   }
 }

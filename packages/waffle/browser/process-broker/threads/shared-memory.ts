@@ -1,6 +1,8 @@
 // The one shared memory of a threaded process's epoch: created with its main image, sealed by exit
 // or exec, and retired after the `images` fence once every image's Worker stopped.
 
+import { RECHECK_MS } from "../../../core/lifetime.js"
+import type { BrokerPumpClock } from "../../process-broker.js"
 import type { ThreadModuleDeclaration } from "../../../memory/declarations.js"
 import type { RuntimeReservations } from "../../../memory/reservations.js"
 import { MAIN_THREAD_ID } from "../../../proc/directory/arbiter.js"
@@ -14,10 +16,41 @@ import type { WorkerLaunchOptions } from "../contracts.js"
 import type { RuntimeChild, SharedGuestImages } from "../image-records.js"
 import type { DetachedWorkerExit } from "../worker-image.js"
 
-/** What the shared memory's lifecycle needs from the page that launches its images. */
-export interface SharedMemoryHost {
-  readonly reservations: RuntimeReservations
-  report(error: unknown): void
+/** An exited child can leave the live image table before its Worker reports physical exit.
+ * Keep only the outstanding retirements, and give them one shared deadline at disposal.
+ * Expiry leaves the ordinary ledger rules for unproven exits intact. */
+export class SharedMemoryHost {
+  readonly #pending = new Set<Promise<void>>()
+
+  constructor(
+    readonly reservations: RuntimeReservations,
+    readonly report: (error: unknown) => void,
+    private readonly clock: BrokerPumpClock,
+  ) {}
+
+  async track(pending: Promise<void>): Promise<void> {
+    this.#pending.add(pending)
+    try {
+      await pending
+    } catch (error) {
+      this.report(error)
+    } finally {
+      this.#pending.delete(pending)
+    }
+  }
+
+  async joinRetirements(): Promise<void> {
+    if (!this.#pending.size) return
+    const deadline = Promise.withResolvers<void>()
+    const { set, clear } = this.clock
+    const timer = set(deadline.resolve, RECHECK_MS)
+    try {
+      await Promise.race([Promise.allSettled(this.#pending), deadline.promise])
+    } finally {
+      clear(timer)
+      this.#pending.clear()
+    }
+  }
 }
 
 /**
@@ -47,7 +80,7 @@ export function createSharedGuest(
       ended: false,
     }
   } catch (error) {
-    retireAbandoned(backing).catch((cleanup) => host.report(cleanup))
+    void host.track(retireAbandoned(backing))
     throw error
   }
 }
@@ -80,7 +113,7 @@ export function abandonSharedGuest(host: SharedMemoryHost, shared: SharedGuestIm
   } catch (error) {
     host.report(error)
   }
-  shared.retiring ??= retireAbandoned(shared.backing).catch((error) => host.report(error))
+  shared.retiring ??= host.track(retireAbandoned(shared.backing))
 }
 
 async function retireAbandoned(backing: SharedGuestImages["backing"]): Promise<void> {
@@ -118,8 +151,11 @@ export function retireSharedGuest(
     cleanup: () => {},
   })
   aliasStop.catch(() => {})
-  shared.retiring ??= fenceSharedGuest(child, shared, aliasStop)
-  void shared.retiring.catch((error) => host.report(error))
+  if (!shared.retiring) {
+    shared.retiring = fenceSharedGuest(child, shared, aliasStop)
+    // Exec needs the rejecting proof itself. Disposal tracks the same promise and reports failure.
+    void host.track(shared.retiring)
+  }
 }
 
 async function fenceSharedGuest(

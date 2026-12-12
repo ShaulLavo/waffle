@@ -34,6 +34,7 @@ export interface TtyCaller {
  * and it counts every catchable signal as blocked, leaving them pending for the main image.
  */
 export function callerSignalClaim(caller: TtyCaller): SignalClaim {
+  if (caller.logicalPid !== caller.pid) return SignalClaim.MEMBER
   return caller.holder === caller.imageKey ? SignalClaim.MAIN : SignalClaim.PROCESS_WIDE
 }
 

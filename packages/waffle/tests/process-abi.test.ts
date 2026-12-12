@@ -1,3 +1,8 @@
+import { observePipePoll } from "../browser/operations/guest.js"
+import { OperationOwner } from "../browser/operations/owner.js"
+import { createOperationWriters } from "../browser/operations/writer.js"
+import { MAIN_THREAD_ID } from "../proc/directory/arbiter.ts"
+import { PollKind } from "../proc/abi/poll.js"
 import { assertDescriptorKinds } from "./fixtures/fd-kind-cases.js"
 import { controlWait, controlLoad, controlExchange } from "../proc/control.js"
 
@@ -6,6 +11,7 @@ import { Worker } from "node:worker_threads"
 import type { PipeEndpointHandle } from "../proc/pipes.js"
 import { DescriptorTable, type Stream } from "../core/descriptors.js"
 import { Wasi } from "../core/wasi.js"
+import { EBUSY } from "../core/control/errno.js"
 import { createNullDevice } from "../core/devices.js"
 import { TestVfs, createTestVfsConnection } from "./vfs-test-fs.js"
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
@@ -208,6 +214,30 @@ function guestFixture(
     waits: () => waits,
   }
 }
+
+test("fill_stdio installs only the requested vacant standard descriptor", () => {
+  const f = fixture()
+  const fill = f.abi.imports.fill_stdio!
+  for (const invalid of [-1, 3, 1_000_000]) expect(fill(invalid)).toBe(-ProcessErrno.INVAL)
+  expect(f.descriptors.get(3)).toBeUndefined()
+  expect(fill(2)).toBe(0)
+  expect(f.descriptors.get(0)).toBeUndefined()
+  expect(f.descriptors.get(1)).toBeUndefined()
+  const first = f.descriptors.get(2)!
+  expect(first.rightsInheriting).toBe(0n)
+  expect(f.abi.imports.read!(2, 64, 4)).toBe(0)
+  expect(f.abi.imports.write!(2, 64, 4)).toBe(4)
+  expect(f.descriptors.setCloexec(2, true)).toBe(0)
+  expect(fill(2)).toBe(0)
+  expect(f.descriptors.get(2)!.description).toBe(first.description)
+  expect(f.descriptors.closeOnExec(2)).toBe(true)
+  f.descriptors.reserve(0)
+  expect(fill(0)).toBe(-EBUSY)
+  expect(f.descriptors.get(0)).toBeUndefined()
+  expect(fill(1)).toBe(0)
+  expect(f.descriptors.closeOnExec(1)).toBe(false)
+  expect(f.descriptors.rootPreopen()).toBeUndefined()
+})
 
 test("fd_kind is local, needs no rights and preserves every resource's state", () => {
   const f = fixture()
@@ -655,6 +685,59 @@ test("poll waits for readiness, hangup, child exit or interrupt, not read/write/
   action = () => f.supervisor.kill(f.pid, Signal.SIGINT)
   expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(0)
   expect(f.abi.imports.interrupted!()).toBe(Signal.SIGINT)
+})
+
+test("pipe diagnostics distinguish a poll failure from SIGINT after the wait guard returns", () => {
+  const failure = new Error("poll rescan failed")
+  let interrupt = false
+  const f = fixture({
+    wait(_ms, word, expected): void {
+      if (!(word instanceof Int32Array)) throw new Error("expected the pipe wake word")
+      observer.wait(0, word, expected)
+      if (!interrupt) throw failure
+      f.supervisor.kill(f.pid, Signal.SIGINT)
+    },
+  })
+  const owner = new OperationOwner(
+    (length) => new SharedArrayBuffer(length),
+    () => true,
+  )
+  const observer = observePipePoll({
+    writer: createOperationWriters(owner.enroll(f.pid, 1, MAIN_THREAD_ID)!).pipe,
+    entered: () => true,
+    memory: () => f.memory,
+    descriptors: f.descriptors,
+    checkActive() {},
+  })
+  f.sub(0, PollKind.FD_READ, f.pipe()[0])
+  const poll = observer.wrap(f.abi.imports.poll!)
+  const read = () => poll(256, 1, -1, 512)
+  expect(read).toThrow(failure)
+  expect(owner.snapshot()).toMatchObject({
+    owned: [
+      {
+        pipeReadWait: {
+          failed: 1,
+          cancelled: 0,
+          latest: { phase: "failed", reason: "poll-error" },
+        },
+      },
+    ],
+  })
+
+  interrupt = true
+  expect(read).toThrow(ProcessSignalExit)
+  expect(owner.snapshot()).toMatchObject({
+    owned: [
+      {
+        pipeReadWait: {
+          failed: 1,
+          cancelled: 1,
+          latest: { phase: "cancelled", reason: "process-stop" },
+        },
+      },
+    ],
+  })
 })
 
 test("poll timeout, invalid subscriptions and filesystem completion do not corrupt output", () => {

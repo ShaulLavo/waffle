@@ -875,6 +875,7 @@ export class VfsWorkerHostClient {
     bytes: Uint8Array,
     options: {
       readonly durable?: boolean
+      readonly programMarker?: true
       readonly exclusive?: boolean
       readonly mode?: number
       readonly ifContent?: Uint8Array

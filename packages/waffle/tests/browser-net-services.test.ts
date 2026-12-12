@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { NetHelper, NetNamespace, type NetFetch } from "../browser/net/helper"
 import { NetHost } from "../browser/net/host"
+import { createRuntimeNetwork } from "../browser/net/runtime"
 import { AGAIN, BADF, ERROR, Kind, type NetRequest, OK, UNSUPPORTED } from "../browser/net/protocol"
 import { createRing, type RingRecord, RingReader, RingWriter } from "../browser/net/ring"
 
@@ -279,6 +280,96 @@ test("generic filesystem notices wake the host without replaying contents", asyn
   }
 })
 
+// Submit two versions of the same view and overwrite it before the queue runs.
+function enqueueVersions<T>(bytes: Uint8Array, submit: (input: Uint8Array) => T) {
+  const first = submit(bytes)
+  bytes.set(encode("cd"))
+  const second = submit(bytes)
+  bytes.fill(0)
+  return [first, second]
+}
+
+async function snapshotFixture(shared: boolean) {
+  const owner = await createRuntimeNetwork(() => {})
+  const ring = createRing()
+  const updates: string[] = []
+  try {
+    const helper = owner.network.createHelper({
+      ring,
+      fetch: () => Promise.reject(new Error("unexpected fetch")),
+    })
+    const host = new NetHost(ring, helper.handle, (_path, bytes) => updates.push(decode(bytes)), {
+      shared,
+    })
+    return {
+      helper,
+      host,
+      updates,
+      async dispose() {
+        host.dispose()
+        await owner.dispose()
+      },
+    }
+  } catch (error) {
+    await owner.dispose()
+    throw error
+  }
+}
+
+async function fileSnapshots(bytes: Uint8Array, shared: boolean) {
+  const f = await snapshotFixture(shared)
+  try {
+    await Promise.all(enqueueVersions(bytes, (input) => f.helper.changeFile("/app.ts", input)))
+    f.host.poll(0)
+    expect(f.updates).toEqual(["ab", "cd"])
+  } finally {
+    await f.dispose()
+  }
+}
+
+async function listenerSnapshots(bytes: Uint8Array) {
+  const f = await snapshotFixture(false)
+  try {
+    const listener = f.host.listen("localhost", 3000)
+    const client = f.helper.connect(3000, {
+      data() {},
+      end() {},
+      error(message) {
+        throw new Error(message)
+      },
+    })
+    if (!client) throw new Error("preview connect failed")
+    enqueueVersions(bytes, client.write)
+    client.close()
+    await until(() => f.host.socketState(listener).readable)
+    const fd = f.host.accept(listener)
+    expect(fd).toBeGreaterThan(0)
+    let received = ""
+    await until(() => {
+      const chunk = f.host.read(fd, 16)
+      if (chunk === AGAIN) return false
+      if (chunk === 0) return true
+      received += decode(chunk)
+      return false
+    })
+    expect(received).toBe("abcd")
+  } finally {
+    await f.dispose()
+  }
+}
+
+for (const { label, view } of [
+  { label: "Buffer", view: () => Buffer.from("_ab_").subarray(1, 3) },
+  { label: "Uint8Array", view: () => encode("_ab_").subarray(1, 3) },
+]) {
+  for (const shared of [true, false]) {
+    test(`changeFile snapshots each ${label} in order (shared ${shared})`, () =>
+      fileSnapshots(view(), shared))
+  }
+  test(`a standalone listener receives each ${label} snapshot in order before EOF`, () =>
+    listenerSnapshots(view()))
+}
+
 async function loopbackFixture() {
   const sab = createRing()
   const reader = new RingReader(sab)
@@ -291,7 +382,7 @@ async function loopbackFixture() {
     {},
     namespace,
   )
-  return { reader, namespace, helper }
+  return { sab, reader, namespace, helper }
 }
 
 for (const ending of ["end", "error"] as const) {
@@ -385,34 +476,36 @@ test("closing a listener terminalizes pending local peers without helper close r
   }
 })
 
-test("closing a listener still refuses unaccepted helper-owned connections", async () => {
-  const sab = createRing()
+test("the helper retires an announced connection on the listener's single close", async () => {
+  const { sab, namespace, helper } = await loopbackFixture()
   const requests: NetRequest[] = []
-  const host = new NetHost(sab, (request) => requests.push(request))
-  const writer = new RingWriter(sab)
-  const listener = host.listen("localhost", 3000)
-  const remote = 0x40000001
+  const host = new NetHost(sab, (request) => {
+    requests.push(request)
+    helper.handle(request)
+  })
+  const events: string[] = []
   try {
-    await writer.write(
-      listener,
-      Kind.Conn,
-      encode(
-        JSON.stringify({
-          conn: remote,
-          peer: { address: "127.0.0.1", family: "IPv4", port: 40000 },
-          local: { address: "127.0.0.1", family: "IPv4", port: 3000 },
-        }),
-      ),
-    )
-    host.poll(0)
+    const listener = host.listen("localhost", 3000)
+    const pending = helper.connect(3000, {
+      data() {},
+      end: () => events.push("end"),
+      error: (message) => events.push(message),
+    })
+    expect(pending).not.toBeNull()
+    await until(() => host.socketState(listener).readable)
+    expect(events).toEqual([])
     expect(host.close(listener)).toBe(OK)
     expect(requests.filter((request) => request.type === "close")).toEqual([
-      { type: "close", id: remote },
       { type: "close", id: listener },
     ])
+    expect(host.accept(listener)).toBe(BADF)
+    expect(events).toEqual(["end"])
+    helper.dispose()
+    expect(events).toEqual(["end"])
   } finally {
-    host.close(listener)
-    writer.dispose()
+    host.dispose()
+    helper.dispose()
+    namespace.dispose()
   }
 })
 
@@ -447,7 +540,7 @@ for (const delivered of [false, true]) {
       const connection = JSON.parse(decode(announcement.payload)).conn
       expect(
         records.filter((record) => record.handle === connection).map((record) => record.kind),
-      ).toEqual([Kind.Data, Kind.End])
+      ).toEqual(delivered ? [Kind.Data, Kind.End] : [Kind.End])
       expect(records.filter((record) => record.handle === 2)).toEqual([])
       expect(Reflect.get(helper, "fetches").size).toBe(0)
     } finally {

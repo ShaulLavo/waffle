@@ -245,6 +245,15 @@ export class CanonicalOfd {
     this.onLastRef = options?.onLastRef
   }
 
+  /** The open mode shared by every duplicate, independent of a slot's attenuated rights. */
+  get access(): VfsOpenFile["access"] {
+    const res = this.resource
+    if (res.kind === OfdResourceKind.VFS) return res.file.access
+    if (res.kind !== OfdResourceKind.PIPE_END) return OpenAccess.READWRITE
+    if (res.fifo) return res.fifo.access
+    return res.direction === PipeDirection.READ ? OpenAccess.READ : OpenAccess.WRITE
+  }
+
   /** Attach default pin registry and close/drop callbacks when installed into a context table. */
   attachDropHooks(
     pinRegistry: PinWordRegistry | undefined,
@@ -498,16 +507,9 @@ export interface FdSlotReservation {
 }
 
 function accessStatusBits(ofd: CanonicalOfd): number {
-  const res = ofd.resource
-  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
-    return STATUS_FLAG_RDWR
-  }
-  if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
-  }
-  if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR
-  if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY
-  if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
+  const access = ofd.access
+  if (access === OpenAccess.READ) return STATUS_FLAG_RDONLY
+  if (access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
   return STATUS_FLAG_RDWR
 }
 
@@ -1509,6 +1511,11 @@ export class ProcessFdTable {
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
     }
+    // Retirement can detach the table during a reservation. Join the late release
+    // through reclaimed(), never from inside the section that holds its IO pins.
+    const fullFork = child.staged && keep === undefined && this.lockOwnerPid !== child.lockOwnerPid
+    const taking = fullFork ? Promise.withResolvers<void>() : undefined
+    if (taking) child.trackReclaim(taking.promise)
     for (const { ofd } of sources) ofd.pinIo()
     let next = 0
     try {
@@ -1530,7 +1537,11 @@ export class ProcessFdTable {
         await ofd.unpinIo()
       }
     } finally {
-      for (let index = next; index < sources.length; index++) await sources[index]!.ofd.unpinIo()
+      try {
+        for (let index = next; index < sources.length; index++) await sources[index]!.ofd.unpinIo()
+      } finally {
+        taking?.resolve()
+      }
     }
   }
 
@@ -1562,7 +1573,7 @@ export class ProcessFdTable {
    * failed gives back what it took, whether or not its pid lives on.
    */
   retireHolds(): void {
-    this.holds?.retireAll()
+    this.holds?.retireAll((release) => this.trackReclaim(release))
   }
 
   /**
@@ -1574,7 +1585,8 @@ export class ProcessFdTable {
       this.holds.hold(ofd, held)
       return
     }
-    this.holdHooks?.retire({ ...held, unpinned: ofd.whenUnpinned() })
+    const release = this.holdHooks?.retire({ ...held, unpinned: ofd.whenUnpinned() })
+    if (release) this.trackReclaim(release)
   }
 
   /** A sibling may have closed or replaced a pipe end after exec reserved its ring. */
@@ -1733,7 +1745,7 @@ export class ProcessFdTable {
   }): ProcessFdEntry[] {
     this.exited = true
     this.deferredLockReleases.clear()
-    if (options?.retireHolds) this.holds?.retireAll()
+    if (options?.retireHolds) this.retireHolds()
     else this.holds?.forget()
     const all = Array.from(this.entries.values())
     this.entries.clear()

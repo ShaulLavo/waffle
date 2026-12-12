@@ -305,7 +305,7 @@ export class SharedFilesystem {
   private readonly activeWatches = new Set<() => void>()
   /** Primary lanes attached through `connect` or `reserveSuccessor`, keyed by lane id. */
   private readonly lanes = new Map<number, VfsIdentity>()
-  /** Per-lane 4-byte park word holds and owner-loss listeners. */
+  /** Per-image park lane holds and owner-loss listeners. */
   private readonly parks = new SharedFsParkRegistry()
   /** Guest doorbells of staged successor lanes, already attached, until `connect` takes them. */
   private readonly stagedPorts = new Map<number, MessagePort>()

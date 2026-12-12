@@ -86,7 +86,10 @@ export async function runLibcFixture(
     }
     // A hang cap only; each fixture finishes in well under a second.
     recordPhase(name, "run")
-    const result = await runtime.run(path, Array.from(args), { deadlineMs: 60_000 })
+    const result = await runtime.run(path, Array.from(args), {
+      deadlineMs: 60_000,
+      env: { WAFFLE_TEST_CPUS: String(navigator.hardwareConcurrency) },
+    })
     return {
       stdout: decoder.decode(result.stdout.bytes),
       stderr: decoder.decode(result.stderr.bytes),

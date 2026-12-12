@@ -22,7 +22,7 @@ const SLASH = 0x2f
  * the page replaces it once with the resolved one, which adds the executable's path.
  */
 export interface ImageRecord {
-  /** The requested executable's basename, cut at `COMM_BYTES`, as Linux sets `comm` at exec. */
+  /** The process name, initially the requested executable's basename cut at `COMM_BYTES`. */
   readonly comm: Uint8Array
   /** argv, each argument NUL-terminated, cut at `CMDLINE_RECORD_BYTES`. */
   readonly cmdline: Uint8Array

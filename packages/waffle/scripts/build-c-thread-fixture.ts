@@ -42,24 +42,47 @@ export const C_THREAD_FIXTURE_RECEIPT = "c-threads.receipt.json"
 const sysrootPlaceholder = "$SYSROOT"
 const sysrootFlag = `--sysroot=${sysrootPlaceholder}`
 const compileFlags = ["--target=wasm32-wasip1-threads", sysrootFlag, "-pthread", "-O2", "-g0"]
-const startupObject = `${sysrootPlaceholder}/lib/${target}/waffle-command-cwd.o`
+const linkObjects = [
+  `${sysrootPlaceholder}/lib/${target}/waffle-command-cwd.o`,
+  `${sysrootPlaceholder}/lib/${target}/waffle-process.o`,
+]
 /**
- * The exact final imports: what `crt1-command.o` pulls in (arguments, `proc_exit`), the startup
- * object's `runtime_proc.cwd` and the preopen scan it runs, and the `runtime_proc.signal` import
- * of the `abort()` it links.
+ * Exact final imports of the pthread fixture, including command startup, libc path calls,
+ * process creation and wait.
  */
 export const C_THREAD_FIXTURE_IMPORTS = [
   "env.memory:memory",
   "runtime_proc.cwd:function",
+  "runtime_fs.nprocessors:function",
+  "runtime_fs.uname_release:function",
+  "runtime_fs.path_open_mode:function",
+  "runtime_fs.path_filestat_ext:function",
+  "runtime_fs.chdir:function",
+  "runtime_fs.fchdir:function",
+  "runtime_fs.getcwd:function",
+  "runtime_proc.fd_cloexec:function",
+  "runtime_proc.waitid:function",
+  "runtime_proc.job_of:function",
+  "runtime_proc.spawn:function",
+  "runtime_proc.start_status:function",
+  "runtime_proc.poll:function",
+  "runtime_proc.release_start_status:function",
   "wasi_snapshot_preview1.args_get:function",
   "wasi_snapshot_preview1.args_sizes_get:function",
+  "wasi_snapshot_preview1.environ_get:function",
+  "wasi_snapshot_preview1.environ_sizes_get:function",
   "wasi_snapshot_preview1.clock_time_get:function",
   "wasi_snapshot_preview1.fd_close:function",
   "wasi_snapshot_preview1.fd_fdstat_get:function",
+  "wasi_snapshot_preview1.fd_fdstat_set_rights:function",
   "wasi_snapshot_preview1.fd_prestat_get:function",
   "wasi_snapshot_preview1.fd_prestat_dir_name:function",
+  "wasi_snapshot_preview1.fd_read:function",
   "wasi_snapshot_preview1.fd_seek:function",
   "wasi_snapshot_preview1.fd_write:function",
+  "wasi_snapshot_preview1.path_filestat_get:function",
+  "wasi_snapshot_preview1.path_open:function",
+  "wasi_snapshot_preview1.path_rename:function",
   "wasi_snapshot_preview1.proc_exit:function",
   "wasi_snapshot_preview1.sched_yield:function",
   "wasi.thread-spawn:function",
@@ -205,7 +228,7 @@ function contract(): FixtureReceipt["contract"] {
     sysroot: pinnedSysrootIdentity(target),
     compileFlags,
     linkFlags,
-    linkObjects: [startupObject],
+    linkObjects,
     imports: C_THREAD_FIXTURE_IMPORTS,
   }
 }
@@ -332,7 +355,7 @@ async function inventories(
     ["-MD", "-MF", depfile],
     linkFlags,
     [sourceArgument],
-    bindSysroot([startupObject], sysroot),
+    bindSysroot(linkObjects, sysroot),
     ["-o", output],
   )
   const trace = await owned(command.concat("-###"), signal)
@@ -345,7 +368,7 @@ async function inventories(
     join(sdk, "VERSION"),
     join(sdk, "bin", "clang.cfg"),
     join(sysrootLib, "crt1-command.o"),
-    join(sysrootLib, "waffle-command-cwd.o"),
+    ...bindSysroot(linkObjects, sysroot),
     join(sysrootLib, "libpthread.a"),
     join(sysrootLib, "libc.a"),
     clang,
@@ -412,7 +435,7 @@ export async function buildCThreadFixtureForTest(
       ["-MD", "-MF", depfile],
       linkFlags,
       [sourceArgument],
-      bindSysroot([startupObject], sysroot),
+      bindSysroot(linkObjects, sysroot),
       ["-o", wasmPath],
     )
     await run(command, signal)

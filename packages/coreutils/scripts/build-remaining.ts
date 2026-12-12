@@ -5,7 +5,7 @@ import { availableParallelism } from "node:os"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { buildChecksums, stageChecksumsInParallel } from "./build-checksums.ts"
-import { packageRoot, releaseDirectory, workspaceRoot } from "./build-config.ts"
+import { packageRoot, programReleaseDirectory, workspaceRoot } from "./build-config.ts"
 import { buildDate } from "./build-date.ts"
 import {
   buildFamilyPrograms,
@@ -26,9 +26,9 @@ const remainingNameSet: ReadonlySet<string> = new Set(remainingCoreutilsNames)
 export function isProgramPrepared(
   name: string,
   root = packageRoot,
-  release = releaseDirectory,
+  workspace = workspaceRoot,
 ): boolean {
-  const rawPath = resolve(release, `${name}.wasm`)
+  const rawPath = resolve(programReleaseDirectory(name, workspace), `${name}.wasm`)
   const stagedPath = resolve(root, "dist", `${name}.wasm`)
   const derivationPath = resolve(root, "dist", `${name}-program.json`)
   const required = [rawPath, stagedPath, `${stagedPath}.gz`, `${stagedPath}.br`, derivationPath]

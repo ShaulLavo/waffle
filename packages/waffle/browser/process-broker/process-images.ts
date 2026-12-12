@@ -150,7 +150,6 @@ function imageSharedMemory(child: RuntimeChild): ArrayBufferLike | undefined {
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>()
   private readonly admissions: WorkerAdmissions
-  private readonly sharedGuestHost: SharedMemoryHost
   readonly unproven = new UnprovenWorkers()
   readonly #imageStops = new Map<number, Promise<void>>()
   /** The thread component, loaded on the runtime's first `thread-spawn`. */
@@ -181,6 +180,7 @@ export class ProcessImages {
       readonly workers: ReadyWorkerPool
       readonly pipes: WorkerPipeBroker
       readonly rootDirectories: RootDirectories
+      readonly sharedGuests: SharedMemoryHost
       readonly terminalOutputs: TerminalOutputs
       readonly admission: SenderAdmission
       readonly commands: CommandScopes
@@ -192,11 +192,7 @@ export class ProcessImages {
     const isPrivate = () => options.processesPrivate?.() ?? true
     this.#lifetimes = new HeldLifetimes(options.reservations, isPrivate)
     this.threadParks = new ThreadParkManager(options.reservations, isPrivate)
-    this.sharedGuestHost = {
-      reservations: options.reservations,
-      report: (error) => host.report(error),
-    }
-    this.admissions = new WorkerAdmissions(this.sharedGuestHost, this.threadParks, () =>
+    this.admissions = new WorkerAdmissions(this.owners.sharedGuests, this.threadParks, () =>
       options.reservations.sizing.groupShape(options.memoryGroups?.maximumPages),
     )
     this.egress = new ProcessEgress(options.table)
@@ -925,7 +921,7 @@ export class ProcessImages {
     child.attachments?.detach(MAIN_THREAD, DetachWitness.UNPOSTED)
     child.attachments?.retire()
     if (child.sharedGuest && !child.sharedGuest.memory)
-      abandonSharedGuest(this.sharedGuestHost, child.sharedGuest)
+      abandonSharedGuest(this.owners.sharedGuests, child.sharedGuest)
     child.threadPark?.abortUnposted()
     this.disposeNotifications(child)
     this.disposeNetwork(child)
@@ -1553,7 +1549,7 @@ export class ProcessImages {
     const shared = child.sharedGuest
     const settleTicket = shared ? undefined : detached?.settleTicket
     if (shared && detached)
-      retireSharedGuest(this.sharedGuestHost, child, shared, detached.observer)
+      retireSharedGuest(this.owners.sharedGuests, child, shared, detached.observer)
     const settle = (proven: boolean) => {
       settleTicket?.(proven)
       this.#directories.stopped(directory, token, proven)

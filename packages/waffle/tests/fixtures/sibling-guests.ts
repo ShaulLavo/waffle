@@ -88,6 +88,7 @@ export function threaded(
   main: string,
   thread: string,
   imports = "",
+  declarations = "",
 ): Promise<Uint8Array<ArrayBuffer>> {
   return compileWat(
     "thread-siblings",
@@ -123,6 +124,7 @@ export function threaded(
       (import "runtime_proc" "claim_signal" (func $claim_signal (param i32) (result i32)))
       (import "runtime_proc" "sigsuspend" (func $sigsuspend (param i32 i32) (result i32)))
       (import "env" "memory" (memory 2 512 shared))
+      ${declarations}
       (func $set (param $address i32)
         (i32.atomic.store (local.get $address) (i32.const 1))
         (drop (memory.atomic.notify (local.get $address) (i32.const 8))))

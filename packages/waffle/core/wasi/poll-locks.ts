@@ -73,6 +73,7 @@ import {
   ENOTSUP,
   EVENTTYPE_CLOCK,
   EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_STATE,
   EVENTTYPE_FD_WRITE,
   isSupportedClock,
   nowNs,
@@ -458,13 +459,16 @@ function pollFdEvent(
     }
     readiness = resource.readiness()
   }
-  const polled = pollState(resource.kind, entry.rightsBase, sub.type, readiness)
+  // An FD_STATE subscription sees the state a read subscription sees, hangups included, but
+  // reports only an error or hangup.
+  const stateType = sub.type === EVENTTYPE_FD_STATE ? EVENTTYPE_FD_READ : sub.type
+  const polled = pollState(resource.kind, entry.rightsBase, stateType, readiness)
   if (!pollStateReports(sub.type, polled)) return
   return {
     ...sub,
     error: readiness.error ?? SUCCESS,
     nbytes: BigInt(sub.type === EVENTTYPE_FD_READ ? (readiness.nbytes ?? 0) : 0),
-    flags: pollEventFlags(pollHangup(resource.kind, sub.type, readiness), polled),
+    flags: pollEventFlags(pollHangup(resource.kind, stateType, readiness), polled),
   }
 }
 
@@ -686,7 +690,11 @@ export function pollOneoff(
       const timeout = view.getBigUint64(sub + SubscriptionClock.Timeout, true)
       const abs = (view.getUint16(sub + SubscriptionClock.Flags, true) & SUBCLOCK_ABSTIME) !== 0
       arrayAppend(clocks, { userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout })
-    } else if (type === EVENTTYPE_FD_READ || type === EVENTTYPE_FD_WRITE) {
+    } else if (
+      type === EVENTTYPE_FD_READ ||
+      type === EVENTTYPE_FD_WRITE ||
+      type === EVENTTYPE_FD_STATE
+    ) {
       arrayAppend(subscriptions, {
         userdata,
         type,

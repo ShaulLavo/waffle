@@ -30,9 +30,6 @@ import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js"
 import { workerClock } from "../vfs/kernel/kernel-clock.js"
 import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
 
-/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
-const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
-
 const enc = new TextEncoder()
 const dec = new TextDecoder()
 
@@ -51,7 +48,9 @@ async function createPhase2Harness() {
   const processTable = new FsContextTable(engine)
   const devfs = new DevfsDriver()
   // No process owner maps its rows here, so `/proc` lists no process.
-  const procfs = new ProcfsDriver(new ProcfsSource(processTable), PROCFS_OPTIONS)
+  const procfs = new ProcfsDriver(new ProcfsSource(processTable), {
+    system: kernelProcfsSystem(workerClock, processTable.systemInfo),
+  })
   await mountDefaultEphemeral(engine, { devfs, procfs })
 
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 })

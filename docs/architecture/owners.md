@@ -188,6 +188,10 @@ not matter.
   Every import a guest source here declares needs a handler; guests outside this repository may
   call any listed import.
 
+The two owner channel unions in `proc/owner/service.ts` combine the process messages from
+`proc/owner/service-messages.ts` with the lifetime and fork fence protocols. The service
+handles control messages and the page handles replies.
+
 An operation set may leave this table only when its declaring file is gone.
 
 | Operations             | Declared                                         | Senders                                                                                                                 | Handlers                                                                                                                                                          |

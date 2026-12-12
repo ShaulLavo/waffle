@@ -274,7 +274,6 @@ export function installProcessImports(
   }
 }
 export interface RaiseSigpipeOptions {
-  readonly isThreadMember: boolean
   /** An image that takes no catchable signal discards its `SIGPIPE`; its write still fails. */
   readonly signalClaim: SignalClaim
   readonly isDiagnosticWrite?: () => boolean
@@ -292,8 +291,7 @@ export interface RaiseSigpipeOptions {
  */
 export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
   return () => {
-    if (options.isThreadMember || options.isDiagnosticWrite?.()) return
-    if (options.signalClaim === SignalClaim.PROCESS_WIDE) return
+    if (options.signalClaim !== SignalClaim.MAIN || options.isDiagnosticWrite?.()) return
     const view = options.signalView
     if (!view) {
       options.defaultSignal(Signal.SIGPIPE)
