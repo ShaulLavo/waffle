@@ -11,6 +11,19 @@ Waffle currently exposes task ids under `/proc/<pid>/task/`. The number returned
 `wasi.thread-spawn` is local to a Wasm image and can coincide with a different public task id.
 A future `gettid()` must return the same public id as the task directory.
 
+## Per-thread names
+
+The procfs work includes separating thread names when public `gettid()` and thread naming
+support land. Today a direct nonempty write through any live member’s
+`/proc/<pid>/task/<tid>/comm` renames the process and all member views. The Preview 1
+threads sysroot in Waffle libc 0.4.14 does not export `pthread_setname_np`. Before adding
+that API, make it use the public task id and change only the intended thread’s name.
+
+Run the same regression on Linux and Waffle with a leader and a live sibling. Rename the
+sibling through its task path and check that the leader’s name stays unchanged. Then rename
+the leader and check that the sibling keeps its name. Compare `comm`, `stat` and `status`
+for both tasks and the process. Repeat through `pthread_setname_np` when available.
+
 ## `meminfo` reports the budget, not what is charged
 
 `MemTotal` is the page's declared shared-memory budget, passed once when the kernel starts, and

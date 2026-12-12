@@ -355,6 +355,11 @@ The kernel checks the writer on each nonempty write. Writing another process's `
 with `EINVAL` even on an inherited descriptor. After reap, a write on a held descriptor
 fails with `ESRCH`. Every other entry stays read-only.
 
+Waffle shares one name across a process and its threads. A nonempty write to any live
+member’s `/proc/<pid>/task/<tid>/comm` renames the whole process and changes every
+member’s `comm`, `stat` and `status` view. Linux changes only the named thread. Writing
+a non-leader’s name on Linux leaves the process name unchanged.
+
 The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
 `meminfo` and `cpuinfo`, with `sys/kernel/pid_max` and `sys/kernel/osrelease`. Their numbers come
 from the following sources.
