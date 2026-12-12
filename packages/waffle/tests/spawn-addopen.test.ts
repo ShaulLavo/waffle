@@ -1,4 +1,11 @@
 import { expect, test } from "bun:test"
+import { publishHostSpawn, type SpawnRequest } from "../adapter/host.js"
+import {
+  DescriptorTable,
+  OpenDescription,
+  SignalClaim,
+  WorkerProcessClient,
+} from "../adapter/worker.js"
 import { EACCES, ENOENT, ENOTCAPABLE } from "../core/control/errno.js"
 import { RIGHTS_ALL, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import type { CommittedResource } from "../proc/owner/attachment.js"
@@ -176,6 +183,20 @@ test("addopen hides a shared VFS target, preserves the other binding and rolls b
   }
 })
 
+type OwnerHarness = Awaited<ReturnType<typeof createExactOwnerHarness>>
+
+async function watchLookup<T>(h: OwnerHarness, sample: () => T): Promise<T[]> {
+  const observed: T[] = []
+  class LookupProbe extends TmpfsDriver {
+    override async lookup(caller: CallerContext, dir: InodeId, name: Uint8Array) {
+      observed.push(sample())
+      return super.lookup(caller, dir, name)
+    }
+  }
+  await h.engine.mount({ at: "/probe", driver: new LookupProbe(), createMountPoint: true })
+  return observed
+}
+
 test("addopen drops the child's last reference before leaf lookup, even for the root", async () => {
   const h = await createExactOwnerHarness()
   try {
@@ -184,14 +205,7 @@ test("addopen drops the child's last reference before leaf lookup, even for the 
     const parent = h.processTable.requireProcess(100).fds
     const directory = parent.get(rootKfd)!.ofd
     const file = parent.get(fileKfd)!.ofd
-    const observed: number[][] = []
-    class LookupProbe extends TmpfsDriver {
-      override async lookup(caller: CallerContext, dir: InodeId, name: Uint8Array) {
-        observed.push([directory.refCount, file.refCount])
-        return super.lookup(caller, dir, name)
-      }
-    }
-    await h.engine.mount({ at: "/probe", driver: new LookupProbe(), createMountPoint: true })
+    const observed = await watchLookup(h, () => [directory.refCount, file.refCount])
     const request = exactRootSpawnRequest(rootKfd)
     request.resources.push({ kind: "vfs", resource: "file", kernelFd: fileKfd })
     request.bindings.push(reader)
@@ -239,3 +253,93 @@ test("addopen can replace its authorizing root once, after kernel validation", a
     await h.dispose()
   }
 })
+
+function hostFileClient(h: OwnerHarness, descriptors: DescriptorTable, fd: number) {
+  descriptors.addAt(
+    fd,
+    new OpenDescription({ kind: "file", handle: fd, append: false, fdflags: 0 }),
+    {
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: 0n,
+    },
+  )
+  return new WorkerProcessClient({
+    transport: h.rootTransport,
+    processOwner: h.processOwner,
+    descriptors,
+    signalClaim: SignalClaim.MAIN,
+    codec: {
+      export: () => ({ kind: "filesystem", resource: "file", kernelFd: fd }),
+      import() {
+        throw new Error("No worker starts in this test")
+      },
+      discard() {},
+    },
+    postMessage() {},
+    registerRevocation: () => () => {},
+  })
+}
+
+// A typed host can supply file actions with explicit descriptor bindings. The
+// action targets a kernel number, which can differ from the mapped source.
+for (const exactDescriptors of [undefined, false]) {
+  test(`host addopen closes only the staged target with exactDescriptors ${exactDescriptors}`, async () => {
+    const h = await createExactOwnerHarness()
+    const descriptors = new DescriptorTable()
+    try {
+      const fd = await h.parentVfs.open("/old", { access: "readwrite", create: true })
+      const parent = h.processTable.requireProcess(100).fds
+      const original = parent.require(fd).ofd
+      const counts = await watchLookup(h, () => original.refCount)
+      const client = hostFileClient(h, descriptors, fd)
+      const spawn = (child: number, ...fileActions: StageFileAction[]) => {
+        counts.length = 0
+        const request: SpawnRequest = {
+          executable: "/bin/child",
+          argv: ["child"],
+          env: {},
+          cwd: "/",
+          job: 20,
+          fds: [{ parent: fd, child }],
+          fileActions,
+          ...(exactDescriptors === undefined ? {} : { exactDescriptors }),
+        }
+        return publishHostSpawn(client, h.rootTransport.pid, request)
+      }
+      const missing = open(fd, "/probe/missing")
+      const dup = { kind: "dup2", oldFd: fd, newFd: 8 } as const
+      await expect(spawn(fd, missing)).rejects.toMatchObject({ errno: ENOENT })
+      expect(counts[0]).toBe(1)
+      await expect(spawn(fd, dup, missing)).rejects.toMatchObject({ errno: ENOENT })
+      expect(counts[0]).toBe(2)
+      expect(original.refCount).toBe(1)
+      expect(h.payloads).toHaveLength(0)
+
+      const create = (targetFd: number, path: string): StageFileAction => ({
+        kind: "open",
+        targetFd,
+        path,
+        options: { access: "readwrite", create: true },
+        cloexec: false,
+        nonBlock: false,
+      })
+      expect(await spawn(fd, create(fd, "/probe/new"))).toBeGreaterThan(0)
+      expect(counts[0]).toBe(1)
+      const first = h.processTable.requireProcess(h.payloads[0]!.contextKey).fds
+      expect(first.require(fd).ofd).not.toBe(original)
+
+      // Replacing guest 9 must leave its distinct kernel source usable by a later dup2.
+      expect(fd).not.toBe(9)
+      expect(await spawn(9, create(9, "/probe/remapped"), dup)).toBeGreaterThan(0)
+      expect(counts[0]).toBe(2)
+      const remapped = h.processTable.requireProcess(h.payloads[1]!.contextKey).fds
+      expect(remapped.require(8).ofd).toBe(original)
+      expect(remapped.require(9).ofd).not.toBe(original)
+      expect(parent.require(fd).ofd).toBe(original)
+      expect(h.errors).toEqual([])
+    } finally {
+      descriptors.dispose()
+      await h.dispose()
+    }
+  })
+}
