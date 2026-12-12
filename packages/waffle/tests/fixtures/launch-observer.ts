@@ -8,11 +8,14 @@ import { directoryState } from "../../proc/directory.js"
 import { controlLoad } from "../../proc/control.js"
 import { OwnerControlType } from "../../proc/owner/message-types.js"
 import { PipeState, type PipeSharedHandle } from "../../proc/pipes.js"
+import { beginLaneAttach } from "../../vfs/runtime-bridge.js"
+import { KernelRequestType } from "../../vfs/worker/protocol.js"
 import { ThreadImageWorkers } from "../threads-runtime-images.js"
 import { ThreadedProgram } from "./threaded-program.js"
 import { eventually } from "./relay-lanes.js"
 
 export const Gate = {
+  ATTACH: KernelRequestType.ATTACH_LANE,
   ADMISSION: OwnerControlType.ADMIT_THREAD,
   READY: OwnerControlType.THREAD_READY,
   BOOTSTRAP: "bootstrap",
@@ -28,11 +31,13 @@ export class LaunchObserver {
   sibling?: RuntimeWorkerRequest
   #resume: (() => void) | undefined
   #restore?: () => void
+  #attachment?: { generation: number }
 
   async start(source: Uint8Array<ArrayBuffer>, gate?: Gate) {
     this.images.intercept = (message, send) => {
       const at = this.#observe(message)
       if (gate !== undefined && at === gate) {
+        if (gate === Gate.ATTACH) this.#attachment = message as { generation: number }
         gate = undefined
         this.#resume = send
         return
@@ -48,6 +53,8 @@ export class LaunchObserver {
   #observe(message: unknown) {
     if (!message || typeof message !== "object") return
     if ("type" in message) {
+      // The main image has its own attachment. Only delay the later sibling.
+      if (message.type === Gate.ATTACH && !this.main) return
       if (message.type === OwnerControlType.PIPE_REGISTER && "pipe" in message)
         this.pipes.push(new PipeState(message.pipe as PipeSharedHandle))
       return message.type
@@ -67,7 +74,15 @@ export class LaunchObserver {
     return this.#resume !== undefined
   }
 
+  /** Deliver the next generation instead of the one the sibling was given. */
+  supersedeAttachment() {
+    if (!this.#attachment || !this.sibling) throw new Error("no held sibling attachment")
+    this.#attachment.generation = beginLaneAttach(this.sibling.filesystem.sab)
+    this.release()
+  }
+
   release() {
+    this.#attachment = undefined
     const resume = this.#resume
     this.#resume = undefined
     resume?.()

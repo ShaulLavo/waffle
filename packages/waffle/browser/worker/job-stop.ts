@@ -149,7 +149,7 @@ function parkOneStopCycle(
 
 export function createJobStopController(
   doorbellBuffer: SharedArrayBuffer | undefined,
-  isStarted: () => boolean,
+  canAcknowledgeStop: () => boolean,
   checkFatal: () => void,
   kickPort?: MessagePort,
 ): JobStopController {
@@ -169,10 +169,12 @@ export function createJobStopController(
       state.parkWord = undefined
     },
     isStopped() {
-      return isStarted() && state.jobStop !== undefined && controlLoad(state.jobStop, 0) !== 0
+      return (
+        canAcknowledgeStop() && state.jobStop !== undefined && controlLoad(state.jobStop, 0) !== 0
+      )
     },
     parkWhileStopped() {
-      if (!isStarted() || !state.jobStop || !state.jobStopAck) return
+      if (!canAcknowledgeStop() || !state.jobStop || !state.jobStopAck) return
       const waitWord = state.parkWord ?? state.directoryWake
       while (controlLoad(state.jobStop, 0) !== 0) {
         parkOneStopCycle(state.jobStop, state.jobStopAck, waitWord, doorbell, kickPort, checkFatal)
