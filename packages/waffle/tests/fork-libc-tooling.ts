@@ -22,6 +22,9 @@ export interface ForkToolRunner {
   readonly verifyForkArtifacts: () => Promise<void>
 }
 
+/** Native oracles whose Wasm commands require the fork profile and SjLj. */
+export const forkProcFixtures: readonly string[] = ["libc-fork-proc", "libc-fork-self"]
+
 const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-s2q-O0.wasm",
   "libc-fork-s2q-O2.wasm",
@@ -30,22 +33,24 @@ const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-s2q-O2-opt.wasm",
   "libc-fork-s2q-Oz-lto-opt.wasm",
   "libc-fork-start-command.wasm",
-  "libc-fork-proc.wasm",
   "libc-fork-single-opt.wasm",
   "s1b-fork-sendmsg.wasm",
   "s2b-sigpipe.wasm",
   "libc-fork-udp.wasm",
   "libc-egress.wasm",
-]
+].concat(forkProcFixtures.map((name) => `${name}.wasm`))
 
-export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
-  "libc-fork-wrapper-O2.wasm",
-  "libc-fork-wrapper-Oz-lto-opt.wasm",
-  "libc-fork-legacy.wasm",
-  "libc-fork-bad-join.wasm",
-  "libc-fork-bad-helper-boundary.wasm",
-  "libc-fork-bad-eh-alloca.wasm",
-])
+export const forkCachedArtifacts = forkVerifiedArtifacts.concat(
+  forkProcFixtures.map((name) => `${name}-native`),
+  [
+    "libc-fork-wrapper-O2.wasm",
+    "libc-fork-wrapper-Oz-lto-opt.wasm",
+    "libc-fork-legacy.wasm",
+    "libc-fork-bad-join.wasm",
+    "libc-fork-bad-helper-boundary.wasm",
+    "libc-fork-bad-eh-alloca.wasm",
+  ],
+)
 
 export function optimizeForkArtifact(
   source: string,
@@ -151,7 +156,7 @@ export async function buildForkFixtures(
   await buildS2qVariant("O2", ["-O2"])
   await buildS2qVariant("Oz-lto", ["-Oz", "-flto"])
 
-  for (const fixture of ["libc-fork-start-command", "libc-fork-proc"]) {
+  for (const fixture of ["libc-fork-start-command"].concat(forkProcFixtures)) {
     await ctx.run(
       [clang].concat(
         target,
@@ -537,14 +542,6 @@ async function verifyForkCompileAndLinkGuards(
 
 /** Layer 3 verification on both cold builds and warm fixture cache hits. */
 export async function verifyForkFixtures(ctx: ForkToolRunner): Promise<void> {
-  const native = join(ctx.root, "libc-fork-proc-native")
-  const fixture = join(ctx.repo, "tests/fixtures/libc-fork-proc")
-  await ctx.run([process.env.CC ?? "cc", "-O2", "-Wall", "-Werror", `${fixture}.c`, "-o", native])
-  const result = await ctx.capture([native])
-  assert.equal(result.stopped, false, result.stderr)
-  assert.equal(result.exitCode, 0, result.stderr)
-  assert.equal(result.stderr, "")
-  assert.equal(result.stdout, readFileSync(`${fixture}.expected`, "utf8"))
   await ctx.verifyForkArtifacts()
   for (const file of forkVerifiedArtifacts) {
     rewriteInterrupts(readFileSync(join(ctx.fixtures, file)))

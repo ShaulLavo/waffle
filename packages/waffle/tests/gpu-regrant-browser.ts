@@ -97,22 +97,27 @@ export function live(native: Record<string, unknown>, expected: Record<string, u
   )
 }
 export function retired(native: Record<string, unknown>, reason: number) {
-  requireProof(
+  const terminalAcknowledged =
     native.state === "terminal" &&
-      native.terminalReason === reason &&
-      native.retiredAck === true &&
-      native.readerDisposed === true &&
-      native.devices === 0 &&
-      native.created === 1 &&
-      native.destroyed === 1 &&
-      native.pending === 0 &&
-      native.payloadBytes === 0 &&
-      native.replayBusy === false &&
-      native.partial === false &&
-      native.presenter === false &&
-      native.presenterId === 0 &&
-      native.presenterDevice === 0 &&
-      native.frame === false &&
+    native.terminalReason === reason &&
+    native.retiredAck === true &&
+    native.readerDisposed === true
+  const deviceDestroyed = native.devices === 0 && native.created === 1 && native.destroyed === 1
+  const replayDrained =
+    native.pending === 0 &&
+    native.payloadBytes === 0 &&
+    native.replayBusy === false &&
+    native.partial === false
+  const presenterReleased =
+    native.presenter === false &&
+    native.presenterId === 0 &&
+    native.presenterDevice === 0 &&
+    native.frame === false
+  requireProof(
+    terminalAcknowledged &&
+      deviceDestroyed &&
+      replayDrained &&
+      presenterReleased &&
       record(native.commands).terminal === reason &&
       record(native.replies).terminal === reason,
     "unretired owner or presenter",
@@ -393,17 +398,20 @@ function snapshotProof(
   expected: { first: Record<string, unknown>; token: unknown },
   index: number,
 ) {
-  requireProof(
+  const sameSession =
     service.realm === expected.first.realm &&
-      typeof expected.first.realm === "string" &&
-      expected.first.realm.length > 0 &&
-      service.token === expected.token &&
-      service.mode === "regrant" &&
+    typeof expected.first.realm === "string" &&
+    expected.first.realm.length > 0 &&
+    service.token === expected.token &&
+    service.mode === "regrant"
+  const freshResponse =
+    typeof service.responseId === "string" && !state.responses.has(service.responseId)
+  requireProof(
+    sameSession &&
       service.armed === index >= 2 &&
       integer(service.serial) > state.serial &&
       number(service.at) > state.at &&
-      typeof service.responseId === "string" &&
-      !state.responses.has(service.responseId) &&
+      freshResponse &&
       record(service.fairness).overflow === false,
     "stale or uncorrelated service snapshot",
   )
@@ -580,6 +588,13 @@ function replacementResults(
     stableActivity(before, service, replacement.id)
   }
 }
+function fourOwnerCohort(final: Record<string, unknown>) {
+  return (
+    entries(final.owners).length === 4 &&
+    final.nativeRequests === 4 &&
+    entries(final.attempts).length === 4
+  )
+}
 function finalProof(
   result: Record<string, unknown>,
   expected: RegrantIdentity,
@@ -591,18 +606,16 @@ function finalProof(
   requireProof(previous !== undefined, "missing final checkpoint")
   cumulative(previous, final)
   for (const [id, before] of retiredOwners) noRetiredWork(before, final, id)
+  const sameSession =
+    final.realm === first.realm && final.token === result.token && final.mode === "regrant"
+  const freshResponse = typeof final.responseId === "string" && !responses.has(final.responseId)
   requireProof(
-    final.realm === first.realm &&
-      final.token === result.token &&
-      final.mode === "regrant" &&
+    sameSession &&
       integer(final.serial) > serial &&
       number(final.at) > at &&
-      typeof final.responseId === "string" &&
-      !responses.has(final.responseId) &&
+      freshResponse &&
       record(final.fairness).overflow === false &&
-      entries(final.owners).length === 4 &&
-      final.nativeRequests === 4 &&
-      entries(final.attempts).length === 4,
+      fourOwnerCohort(final),
     "wrong final correlated cohort",
   )
   knownProducers(final, [expected.control.id, peer.id, original.id, expected.replacement.id])
@@ -683,14 +696,16 @@ function attemptProof(service: Record<string, unknown>, native: Record<string, u
   const attempt = attempts[0]!,
     terminal = native.state === "terminal",
     reason = terminal ? native.terminalReason : 0
+  const sameOpen =
+    attempt.grant === native.grant && attempt.surface === native.surface && attempt.connection === 1
+  const settledForState =
+    attempt.status === (terminal ? -64 : 1) &&
+    attempt.reason === reason &&
+    attempt.arenaTerminal === reason &&
+    attempt.retiredAck === terminal
   requireProof(
-    attempt.grant === native.grant &&
-      attempt.surface === native.surface &&
-      attempt.connection === 1 &&
-      attempt.status === (terminal ? -64 : 1) &&
-      attempt.reason === reason &&
-      attempt.arenaTerminal === reason &&
-      attempt.retiredAck === terminal &&
+    sameOpen &&
+      settledForState &&
       record(attempt.commands).terminal === reason &&
       record(attempt.replies).terminal === reason &&
       attempt.beforeNativeRequests === attempt.afterNativeRequests &&

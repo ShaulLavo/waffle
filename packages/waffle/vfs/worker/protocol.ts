@@ -7,10 +7,9 @@ import type {
   ContentVersion,
   ExecutableCwdContext,
   FileIdentity,
-  MetadataVersion,
   MountInfo,
-  NamespaceVersion,
   RootOptions,
+  VfsExecutableProbe,
 } from "../types.js"
 import type { MountSpec } from "../public/types.js"
 import type { WorkspaceBusy } from "../diskfs/workspace-lock.js"
@@ -433,6 +432,8 @@ export type KernelWorkerRequest =
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.WRITE_FILE
+      /** Create the installer marker and its parent directories only on supported mounts. */
+      readonly programMarker?: true
       readonly path: string
       readonly bytes: Uint8Array
       readonly durable?: boolean
@@ -990,17 +991,8 @@ export type HostResolvedPath = { readonly path: string } & (
 )
 
 /** Unpinned executable probe result evaluated for the guest principal (`1000:1000`). */
-export interface HostExecutableProbe {
-  readonly path: string
-  readonly fileIdentity: FileIdentity
-  readonly contentVersion: ContentVersion
-  readonly metadataVersion: MetadataVersion
-  readonly entryVersion: NamespaceVersion
+export interface HostExecutableProbe extends Omit<VfsExecutableProbe, "size"> {
   readonly size: number
-  readonly verifiedDigest?: string
-  /** As `ContentRoot.reusable`. */
-  readonly reusable?: boolean
-  readonly prefix: Uint8Array
 }
 
 /** Pinned executable lease reply held in the VFS kernel until released. */

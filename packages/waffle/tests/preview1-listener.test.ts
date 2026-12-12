@@ -221,6 +221,29 @@ test("listener and accepted descriptor duplication preserve final-close, EOF and
   }
 })
 
+test.each([0, 1, 2])("Preview 1 teardown after reading %i of two bytes", async (count) => {
+  const f = await fixture()
+  try {
+    const handle = await f.connect()
+    expect(await f.peer.call({ op: "write", handle, bytes: bytes("ab") })).toBe(2)
+    const fd = await accepted(f.guest)
+    if (count) {
+      await io(f.guest, "", count)
+      expect(await f.guest.call("fd_read", fd, 0, 1, 32)).toBe(0)
+      expect(uint(await f.guest.read(32, 4))).toBe(count)
+    }
+    // The owner closes both ports with the accepted descriptor still open.
+    f.guest.network.dispose()
+    if (count < 2) {
+      expect(await readPeer(f.peer, handle)).toBe(ERROR)
+      expect(JSON.parse(String(await f.peer.call({ op: "error", handle }))).code).toBe("ECONNRESET")
+    }
+    expect(await readPeer(f.peer, handle)).toBe(0)
+  } finally {
+    await f.close()
+  }
+})
+
 test("last listener close resets unaccepted peers but accepted descriptors survive", async () => {
   const f = await fixture()
   try {

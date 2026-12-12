@@ -1,4 +1,4 @@
-import { WasmImportModule } from "../../memory/wasm-format.js"
+import { WASM_FATAL_IMPORT, WasmForkImport, WasmImportModule } from "../../memory/wasm-format.js"
 import type { Wasi } from "../../core/index.js"
 import { ExecutionUnwind } from "../../core/unwind.js"
 import type { ProcessABI } from "../../proc/abi.js"
@@ -221,15 +221,20 @@ export class WorkerForkController {
   /** Build strictly the fork and landing-guarded `__waffle_fatal` `runtime_proc` imports. */
   buildForkImports(
     fatal: () => number,
-  ): Record<
-    "fork_begin" | "fork_exit" | "fork_restore" | "__waffle_fatal",
-    (...args: number[]) => number
-  > {
+  ): Record<WasmForkImport | typeof WASM_FATAL_IMPORT, (...args: number[]) => number> {
+    // Refuse before libc suspends until the kernel can resume both images.
+    const unsupportedContinuation = () => {
+      this.assertNotLanding()
+      this.options.checkActive()
+      return -WASI_ENOSYS
+    }
     return {
-      fork_begin: () => this.forkBegin(),
-      fork_exit: (code) => this.forkExit(code!),
-      fork_restore: () => this.forkRestore(),
-      __waffle_fatal: () => {
+      [WasmForkImport.Begin]: () => this.forkBegin(),
+      [WasmForkImport.Exit]: (code) => this.forkExit(code!),
+      [WasmForkImport.Restore]: () => this.forkRestore(),
+      [WasmForkImport.Reserve]: unsupportedContinuation,
+      [WasmForkImport.Resume]: unsupportedContinuation,
+      [WASM_FATAL_IMPORT]: () => {
         if (this.pendingLanding !== undefined) {
           if (this.landingFatalChecksRemaining <= 0) this.assertNotLanding()
           this.landingFatalChecksRemaining--

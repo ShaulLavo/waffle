@@ -269,10 +269,8 @@ export async function compileLeasedWasm(
       import("../memory/declarations.js"),
     ])
     let threadDecl: ReturnType<typeof inspectThreadSource> | undefined
-    const revisionKey =
-      lease.reusable === false ? undefined : `${lease.fileIdentity}\0${lease.contentVersion}`
     const compiled = await compileInterruptibleRevision(
-      revisionKey,
+      `${lease.fileIdentity}\0${lease.contentVersion}`,
       lease.size,
       async () => {
         readStarted = true
@@ -287,6 +285,7 @@ export async function compileLeasedWasm(
         threadDecl = inspectThreadSource(bytes)
         return threadDecl ? InterruptProfile.Supervised : InterruptProfile.Ordinary
       },
+      { reusable: lease.reusable !== false },
     )
     if (threadDecl) declareThreadModule(compiled, threadDecl)
     assertLive()

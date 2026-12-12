@@ -1200,6 +1200,21 @@ export class FsContextTable {
     return this.withCwdRef(cwdContext.context, fn)
   }
 
+  /** Only the caller currently borrowing its parent's lane can name its unpublished pid. */
+  activeForkCaller(
+    context: number,
+    pid: number,
+  ): { parent: FsContext; child: FsContext } | undefined {
+    if (!this.forkChildren.size) return undefined
+    const record = this.forkChildren.get(BigInt(context))
+    if (!record) return undefined
+    const child = this.getByContextKey(record.childContextKey)
+    if (!child || child.taskPid !== pid) return undefined
+    const parent = this.getByContextKey(record.parentContextKey)
+    if (!parent || parent.taskPid === NO_TASK) return undefined
+    return { parent, child }
+  }
+
   /** The fork child borrowing `parentContextKey`'s lane; a parent has at most one. */
   private activeForkChildForParent(parentContextKey: bigint): FsContext | undefined {
     for (const record of this.forkChildren.values()) {

@@ -65,37 +65,19 @@ tree.
   kernel thread. A fallback that checks each path component with `lstat` and then uses the joined
   path stays ruled out: a guest running two processes can swap a directory for an outside symlink
   between one process's check and its use.
-- **Owed by the host-directory driver.** The driver interface it needs (description hooks and
-  `ContentRoot.reusable`) is in place; these land with the driver itself:
-  - **Mid-read `ESTALE`.** A revision read can fail with `ESTALE` once the host changes the file.
-    Exec retries the lookup and capture once and then fails the spawn with `ESTALE`; rooted
-    `readFile` retries the capture once; archive export fails with `ESTALE`; conditional writes
-    treat it as a version mismatch (`EAGAIN`); `RevisionReader` returns it and its docs say so.
-    Tests drive each consumer with a driver that returns it.
-  - **Concurrent execs of a non-reusable revision.** They do not join while compiling: each exec
-    takes its own active-load reservation before reading, so four concurrent execs of one 60 MiB
-    program exceed the 192 MiB budget and fail with `ENOMEM`, where a keyed revision joins one
-    load. Join in-flight unkeyed compiles of the same capture, keyed by
-    `fileIdentity\0contentVersion` only while the producer runs and never in the revision index,
-    or wait for settlement instead of refusing. The exec-after-build benchmark gains a concurrent
-    case.
-  - **Program bindings inside a host mount.** A binding keys on the embedder's host-write receipt
-    and runs the registered program, never the file's bytes. If the host rewrites a bound file
-    with the same size within the racy window, its identity and version do not change, so the
-    exec runs the registered program instead of the host's new bytes. Either refuse
-    `installPrograms` targets on host mounts or record this as an accepted residual.
+- **Owed by the host-directory driver.** The kernel side it needs is in place: description
+  hooks, `ContentRoot.reusable`, consumers that handle a revision read failing with `ESTALE`, and
+  concurrent execs of one non-reusable revision sharing one load. These land with the driver:
+  - **Exec after build.** The benchmark includes concurrent execs of one non-reusable program.
+  - **Guest reads under a steady writer.** A guest `read` that finds its revision stale twice in
+    a row before delivering a byte fails `EIO`. With `readPages` checking size and mtime around
+    every read, a host process appending to a log every few milliseconds makes `tail -f` hit
+    that within seconds, although an append never changes the bytes already read. Host fd
+    reads must not reach `EIO` under a steady writer: either serve them through the
+    description's read handle without revision validation, as native `read` does, or validate
+    only that the byte range read is unchanged, so an append is not stale. The driver slice
+    adds a test with a concurrent appender.
   - **Opens that create.** An `O_CREAT` open awaits `openDescription` inside the engine's
     namespace mutation, so the driver's host I/O there holds the mutation chain; the benchmark
     includes `O_CREAT` opens. A refused admission after the open created the entry leaves the
     entry in place, and tests cover what the driver does with it.
-
-## Unmount teardown
-
-`VfsEngine.unmount` takes a mount out of the namespace inside the engine's mutation queue and
-releases its driver after the queue moves on.
-
-- **The final commit still runs inside the queue.** `beforeDriverRelease`, which the kernel Worker
-  passes as the IndexedDB or OPFS store's last commit, runs inside the serialized mutation before
-  the mount leaves the namespace. A commit that stalls in the browser's storage stalls every
-  mutation on every filesystem in the engine. Move the commit after the namespace detach, with
-  the mount fenced, or bound it and fail the unmount with the mount left in place.
