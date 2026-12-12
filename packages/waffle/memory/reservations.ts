@@ -1,4 +1,5 @@
 import { issueGraphicsRetention, type GraphicsControlRetention } from "./graphics-retention.js"
+import { withRuntimeBudget } from "./runtime-budget.js"
 import {
   CONTROL_GRANT_BYTES,
   CONTROL_GRANT_STATE_BYTES,
@@ -354,7 +355,7 @@ export class SharedMemoryLedger {
           ? { kind: "fixed", pages: pages(maximum ?? BOUNDED_GROUP_MAXIMUM_PAGES) }
           : { kind: "growable", maximumPages: pages(maximum ?? UNBOUNDED_GROUP_MAXIMUM_PAGES) },
     }
-    return {
+    return withRuntimeBudget(platform, {
       sizing,
       groups: {
         control: (length) =>
@@ -414,7 +415,7 @@ export class SharedMemoryLedger {
         idle.clear()
         this.disposeRuntime(runtime)
       },
-    }
+    })
   }
   snapshot(): SharedMemorySnapshot {
     const reserved = this.total()
