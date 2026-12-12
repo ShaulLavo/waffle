@@ -761,6 +761,13 @@ test("a rejected filesystem fence does not stop consumers or force relay disposa
   }
 })
 
+test("a kill after disposal stays harmless when the supervisor never started", async () => {
+  const { broker } = lazyBroker()
+  const pid = broker.reserveRoot({})
+  await broker.dispose()
+  await expect(broker.kill(pid, 15)).resolves.toBeUndefined()
+})
+
 for (const operation of ["process", "job"] as const)
   test(`a ${operation} kill tolerates disposal while awaiting activation`, async () => {
     const identities = new ProcessIdentityAllocator(),
@@ -2130,8 +2137,11 @@ for (const completion of [
   })
 }
 
-test("disposal observes every fence when a child controller's quiesce throws synchronously", async () => {
+// The child's retirement takes its failed fence and reports it; suspension, which begins the
+// same fence, leaves that report to retirement.
+test("disposal observes every fence when a child controller's quiesce throws synchronously, and reports its failure once", async () => {
   const failure = new Error("synchronous adapter fence failure")
+  const reported: unknown[] = []
   const unhandled: unknown[] = []
   const onUnhandled = (reason: unknown) => unhandled.push(reason)
   process.on("unhandledRejection", onUnhandled)
@@ -2155,7 +2165,7 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     identities,
     table,
     registry,
-    onError() {},
+    onError: (error) => reported.push(error),
     filesystem: spawnableFilesystem({
       connect(identity) {
         const { client, server } = connectFilesystemIdentity(identity)
@@ -2189,12 +2199,100 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     // Unhandled rejections are reported after the microtask queue drains.
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
     expect(unhandled).toEqual([])
+    const failures = reported.flatMap((error) =>
+      error instanceof AggregateError ? error.errors : [error],
+    )
+    expect(failures.filter((error) => error === failure)).toHaveLength(1)
   } finally {
     process.off("unhandledRejection", onUnhandled)
     for (const port of channels) port.close()
     restoreWorker()
     disarm()
   }
+})
+
+function fenceBroker(activate?: () => Promise<typeof import("../proc/index.js")>) {
+  const identities = new ProcessIdentityAllocator()
+  const reported: unknown[] = []
+  const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table: new ProcessTable(identities),
+    registry: new ExecutableRegistry(),
+    onError: (error) => reported.push(error),
+    ...(activate ? { activate } : {}),
+    filesystem: unusedFilesystem(),
+    launch() {
+      throw new Error("unused")
+    },
+  })
+  return { broker, reported }
+}
+
+test("suspension reports a failed fence that no retirement takes", async () => {
+  const { broker, reported } = fenceBroker()
+  const failure = new Error("unsupervised fence failed")
+  broker.reserveRoot({}, { quiesce: () => Promise.reject(failure) })
+  await expect(bounded(broker.dispose())).rejects.toBe(failure)
+  // A late supervisor must not attach this root and retire the failed fence again.
+  const supervisor = await broker.ready()
+  expect(Array.from(supervisor.table.values())).toHaveLength(0)
+  expect(reported).toEqual([failure])
+})
+
+test("a late kill cannot delay the report of a suspended root's failure", async () => {
+  const proc = await import("../proc/index.js")
+  const activation = Promise.withResolvers<typeof proc>()
+  const { broker, reported } = fenceBroker(() => activation.promise)
+  const fence = Promise.withResolvers<void>()
+  const failure = new Error("suspended root fence failed")
+  const pid = broker.reserveRoot({}, { quiesce: () => fence.promise })
+  const disposed = broker.dispose()
+  const killing = broker.kill(pid, 15)
+  fence.reject(failure)
+  try {
+    await expect(bounded(disposed)).rejects.toBe(failure)
+    expect(reported).toEqual([failure])
+  } finally {
+    activation.resolve(proc)
+    await killing
+  }
+  expect(reported).toEqual([failure])
+})
+
+test("a supervisor activated after suspension reports the root's failed fence once", async () => {
+  const proc = await import("../proc/index.js")
+  const activation = Promise.withResolvers<typeof proc>()
+  const { broker, reported } = fenceBroker(() => activation.promise)
+  const failure = new Error("root fence failed during activation")
+  const admission = broker.adoptRoot({ memory: [] }, { quiesce: () => Promise.reject(failure) })
+  const disposed = broker.dispose()
+  // Observe the same rejected fence while the supervisor still cannot claim it.
+  try {
+    await expect(bounded(broker.quiesce())).rejects.toBe(failure)
+  } finally {
+    activation.resolve(proc)
+    await Promise.allSettled([admission, disposed])
+  }
+  await expect(admission).rejects.toThrow(/disposed/)
+  await expect(disposed).rejects.toBe(failure)
+  expect(reported).toEqual([failure])
+})
+
+test("suspension reports the failed root fence when supervisor activation rejects", async () => {
+  const activation = Promise.withResolvers<typeof import("../proc/index.js")>()
+  const { broker, reported } = fenceBroker(() => activation.promise)
+  const failure = new Error("root fence failed")
+  const unavailable = new Error("supervisor unavailable")
+  const admission = broker.adoptRoot({ memory: [] }, { quiesce: () => Promise.reject(failure) })
+  const disposed = broker.dispose()
+  activation.reject(unavailable)
+  await Promise.allSettled([admission, disposed])
+  await expect(admission).rejects.toBe(unavailable)
+  await expect(disposed).rejects.toBe(failure)
+  expect(reported.filter((error) => error === failure)).toHaveLength(1)
+  expect(reported).toContain(unavailable)
 })
 
 // Suspension revokes a generic guest's filesystem itself; this guest has no notification bridge.

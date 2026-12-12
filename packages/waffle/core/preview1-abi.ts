@@ -152,6 +152,8 @@ export const RUNTIME_PROC_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature>
   [WasmForkImport.Begin, fn([])],
   [WasmForkImport.Exit, fn([I32])],
   [WasmForkImport.Restore, fn([])],
+  [WasmForkImport.Reserve, fn([])],
+  [WasmForkImport.Resume, fn([])],
   ["spawn_error", fn([I32, I32, I32])],
   ["job_of", fn([I32])],
   ["pipe", fn([I32])],
