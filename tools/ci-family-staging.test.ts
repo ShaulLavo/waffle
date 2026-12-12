@@ -6,7 +6,7 @@ import { launchedFiles, SCRIPT_FILE, tracked } from "./ci-script-files.ts"
 import { YAML } from "bun"
 import { expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -80,9 +80,12 @@ function resolveImport(from: string, specifier: string): string | undefined {
     const candidates = [base, base.replace(/\.js$/, ".ts"), `${base}.ts`, `${base}/index.ts`]
     return candidates.find((path) => SCRIPT_FILE.test(path) && tracked.has(path))
   }
-  const directory = packageDirectories.get(specifier)
-  const index = directory && `${directory}/src/index.ts`
-  return index && tracked.has(index) ? index : undefined
+  const name = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/")
+  const directory = packageDirectories.get(name)
+  if (!directory) return
+  // Resolve as a package self-reference. Some workspaces have no link in the root node_modules.
+  const target = relative(root, Bun.resolveSync(specifier, join(root, directory)))
+  return SCRIPT_FILE.test(target) && tracked.has(target) ? target : undefined
 }
 
 /** The staged families whose index `files` load, following workspace source imports. */
