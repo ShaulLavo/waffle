@@ -174,6 +174,31 @@ test("a threads guest imports one shared capped env.memory and carries the wasi-
   })
 })
 
+test("a lower threaded cap is exact and cannot raise the program ceiling", () => {
+  fixture((path, sdk) => {
+    const target = "wasm32-wasip1-threads"
+    const threadMaximumPages = 512
+    const recipe = { sdk, target, threadMaximumPages } as const
+    writeFileSync(path, threadedModuleBytes({ maximum: threadMaximumPages }))
+    verifyWasiGuest(path, recipe)
+    assert.throws(() => verifyWasiGuest(path, { sdk, target }), /guest memory cap changed/)
+    for (const maximum of [256, 4096]) {
+      writeFileSync(path, threadedModuleBytes({ maximum }))
+      assert.throws(() => verifyWasiGuest(path, recipe), /guest memory cap changed/)
+    }
+    writeFileSync(path, threadedModuleBytes({ maximum: 8192 }))
+    assert.throws(
+      () => verifyWasiGuest(path, { ...recipe, threadMaximumPages: 8192 }),
+      /invalid threaded cap/,
+    )
+    writeFileSync(path, moduleBytes(4096))
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, threadMaximumPages }),
+      /requires a threads target/,
+    )
+  })
+})
+
 test("deadstripped libc is accepted only when no filesystem imports remain", () => {
   fixture((path, sdk) => {
     writeFileSync(

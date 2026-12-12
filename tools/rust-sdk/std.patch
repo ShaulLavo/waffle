@@ -791,7 +791,7 @@ index dfbfc2b..b8a56f6 100644
      target_os = "motor",
      target_os = "vexos",
 diff --git a/std/src/sys/thread/unix.rs b/std/src/sys/thread/unix.rs
-index b7908de..5998836 100644
+index b7908de..0825992 100644
 --- a/std/src/sys/thread/unix.rs
 +++ b/std/src/sys/thread/unix.rs
 @@ -6,6 +6,7 @@
@@ -821,7 +821,7 @@ index b7908de..5998836 100644
 
  pub fn available_parallelism() -> io::Result<NonZero<usize>> {
      cfg_select! {
-+        all(target_os = "waffle", not(target_has_threads)) => Ok(NonZero::<usize>::MIN),
++        target_os = "waffle" => Ok(NonZero::<usize>::MIN),
          any(
              target_os = "android",
              target_os = "emscripten",
@@ -841,6 +841,31 @@ index b7908de..5998836 100644
  ))]
  pub fn sleep_until(deadline: crate::time::Instant) {
      use crate::time::Instant;
+diff --git a/std/src/sys/thread_local/mod.rs b/std/src/sys/thread_local/mod.rs
+index 809ef5c..9a5e057 100644
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -106,7 +106,11 @@ pub(crate) mod guard {
+             pub(crate) use windows::enable;
+         }
+         any(
+-            all(target_family = "wasm", not(target_env = "p3")),
++            all(
++                target_family = "wasm",
++                not(target_env = "p3"),
++                not(all(target_os = "waffle", target_has_threads)),
++            ),
+             target_os = "uefi",
+             target_os = "zkvm",
+             target_os = "trusty",
+@@ -155,6 +159,7 @@ pub(crate) mod key {
+             all(not(target_thread_local), target_vendor = "apple"),
+             target_os = "teeos",
+             all(target_os = "wasi", target_env = "p3"),
++            all(target_os = "waffle", target_has_threads),
+         ) => {
+             mod racy;
+             mod unix;
 diff --git a/unwind/src/lib.rs b/unwind/src/lib.rs
 index 043f854..4a4b185 100644
 --- a/unwind/src/lib.rs
