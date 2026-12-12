@@ -218,9 +218,6 @@ static char *number(int value) {
 
 // Arguments are name=fd pairs; numbers differ between hosts, names do not.
 static int role_fds(int count, char **fds) {
-#ifdef __wasi__
-  check_image_growth();
-#endif
   for (int i = 0; i < count; i++) {
     char *separator = strchr(fds[i], '=');
     check(separator != NULL, "name=fd");
