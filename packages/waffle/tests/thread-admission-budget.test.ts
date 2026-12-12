@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
+import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { EAGAIN } from "../core/control/errno.js"
 import {
   allocateSharedControl,
@@ -9,7 +10,11 @@ import {
   bytes,
   declareSharedMemoryPlatform,
   pageSharedMemoryLedger,
+  type RuntimeReservations,
+  type SharedGuestSnapshot,
+  type SharedGuestSource,
 } from "../memory/reservations.js"
+import type { RuntimeOptions } from "../runtime.js"
 import { collectGarbage } from "./collect-garbage.js"
 import { eventually, TEST_CAP_MS } from "./fixtures/relay-lanes.js"
 import {
@@ -41,13 +46,34 @@ const bounded = (budget: number) =>
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
   })
 
-async function install(main: string) {
+async function install(main: string, processHost?: RuntimeOptions["processHost"]) {
   await collectGarbage()
   const base = pageSharedMemoryLedger(bounded(GRANT)).snapshot().reservedBytes
   return program.install(await threaded(main, ""), {
+    processHost,
     sharedMemory: bounded(base + 256 * MiB),
     filesystem: { storage: "memory" },
   })
+}
+
+// A finalizer can remove a retired backing before the command result reaches the test.
+// Capture the real ledger entry in the same turn that makes it eligible for collection.
+function observeRetirement(
+  reservations: RuntimeReservations,
+  retired: SharedGuestSnapshot[],
+): SharedGuestSource {
+  return {
+    create(plan) {
+      const backing = reservations.sharedGuests.create(plan)
+      const retire = () => {
+        const result = backing.retire()
+        const entry = reservations.snapshot().sharedGuests.find(({ id }) => id === backing.id)
+        if (entry) retired.push(entry)
+        return result
+      }
+      return { ...backing, retire }
+    },
+  }
 }
 
 // The page ledger includes earlier tests. Keep a charged buffer alive across the operation,
@@ -63,17 +89,24 @@ async function leaveAvailable(headroom: number) {
 test(
   "a refused main grant preserves ENOMEM and retires the unposted backing",
   async () => {
-    const runtime = await install("")
+    const retired: SharedGuestSnapshot[] = []
+    const runtime = await install("", (options) => {
+      const sharedGuests = observeRetirement(options.reservations, retired)
+      return new BrowserProcessBroker({
+        ...options,
+        reservations: { ...options.reservations, sharedGuests },
+      })
+    })
     const pad = await leaveAvailable(BACKING + CONTROL_GRANT_BYTES / 2)
-    const earlier = new Set(runtime.sharedMemory.snapshot().sharedGuests.map(({ id }) => id))
     const command = runtime.spawn("/bin/threaded", [])
     expect((await command.result).exit).toMatchObject({ kind: "start-failed", error: "ENOMEM" })
     await program.settled(command)
-    const backing = runtime.sharedMemory.snapshot().sharedGuests.find(({ id }) => !earlier.has(id))
-    expect(backing).toMatchObject({
+    expect(retired).toHaveLength(1)
+    expect(retired[0]).toMatchObject({
       chargedBytes: BACKING,
       phase: "awaiting-collection",
       fence: "passed",
+      aliases: { reserved: 0, transferred: 0, retained: 0 },
     })
     expect(pad.byteLength).toBeGreaterThan(0)
   },
