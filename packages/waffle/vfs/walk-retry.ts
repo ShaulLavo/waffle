@@ -14,7 +14,7 @@ class VanishedInodeError extends VfsErrnoError {
 }
 
 /** Each retry needs a rename or unlink to land inside a microtask-sized gap, so a few suffice. */
-const WALK_ATTEMPTS = 8
+export const WALK_ATTEMPTS = 8
 
 /** Run a walk-then-use `attempt`, walking again while its inode vanishes before use. */
 export async function retryVanishedInode<T>(attempt: () => Promise<T>): Promise<T> {
@@ -24,6 +24,20 @@ export async function retryVanishedInode<T>(attempt: () => Promise<T>): Promise<
     } catch (err) {
       if (!(err instanceof VanishedInodeError) || tries >= WALK_ATTEMPTS) throw err
     }
+  }
+}
+
+/**
+ * Run `attempt` once more if it failed with `ESTALE`: a revision it read changed under it, as a
+ * host directory mount reports. The second failure is the caller's.
+ */
+export async function retryStaleRevision<T>(attempt: () => Promise<T>): Promise<T> {
+  try {
+    return await attempt()
+  } catch (err) {
+    if (err instanceof VanishedInodeError) throw err
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) throw err
+    return attempt()
   }
 }
 
