@@ -32,6 +32,31 @@ of 512 pages, a 33,554,432-byte backing. Afterwards the runtime's filesystem mus
 reads and writes. These checks establish that the backing retired, not that the engine
 reclaimed its pages yet.
 
+The Rust and C `pair` cases use the same handshake. One thread enters `/before`. The other
+reads `note` there, writes `R` to stderr and waits on stdin. The page moves the directory to
+`/after`, puts a different file at the old path and replies with `G`. The waiting thread checks
+its cwd, reads the original file again and renames it. The page checks both files.
+
+The second C thread calls both processor-count queries in `sysconf` and reads the kernel
+release with `uname`. The runner checks the CPU rows in `/proc/cpuinfo` and `/proc/stat` against
+the host's available CPU count, then supplies that count and `/proc/sys/kernel/osrelease` to the
+guest for comparison.
+
+The C pair also drops file creation and inherited write access from the root preopen. A thread
+uses `posix_spawn` to start a child that can still read the moved file but cannot create a file
+through either the preopen or the cwd. The runner checks both processes' backing retirement.
+
+```sh
+WASI_SDK_PATH=/absolute/wasi-sdk-34.0 \
+  bun packages/waffle/scripts/build-c-thread-fixture.ts /absolute/c-fixture
+C_THREAD_FIXTURE_DIR=/absolute/c-fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
+  bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium firefox webkit
+```
+
+In browsers, `kill-start` records `lifetimeReportMs` on the page clock, from posting the thread
+bootstrap to receiving its lifetime lock report. The test requires the report and a retired
+backing. It sets no latency threshold.
+
 ## Run native Safari separately
 
 The iOS entry uses the maintained page-runner host and Safari driver. It requires macOS and
@@ -108,24 +133,24 @@ table.
 
 ### Original cases on Playwright and native Safari
 
-| Case                                | Guest operations                                                                                                                                | Outcome                                                                              |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `pair`, `repeat`, `nested`          | Rust `std::thread` spawn and join with `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`, `fd_write`, `proc_exit` and `sched_yield`. | Spawn and join preserve the expected TLS, stacks and results after a thread returns. |
-| `join`                              | `fd_write` and wait32/notify.                                                                                                                   | A thread writes `c` before main returns.                                             |
-| `child-exit`                        | `proc_exit` and wait64.                                                                                                                         | A thread's `proc_exit(0)` ends the process while main waits.                         |
-| `kill-start`, `cpu`, `wait32`, `wait64` | A thread in its start section, a busy loop, or a native wait32 or wait64.                                                                   | `SIGKILL` ends the process with status 137 and every thread's Worker stops.          |
+| Case                                    | Guest operations                                                          | Outcome                                                                              |
+| --------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `pair`, `repeat`, `nested`              | Rust `std::thread` spawn and join. The pair also follows a renamed cwd.   | Spawn and join preserve the expected TLS, stacks and results after a thread returns. |
+| `join`                                  | `fd_write` and wait32/notify.                                             | A thread writes `c` before main returns.                                             |
+| `child-exit`                            | `proc_exit` and wait64.                                                   | A thread's `proc_exit(0)` ends the process while main waits.                         |
+| `kill-start`, `cpu`, `wait32`, `wait64` | A thread in its start section, a busy loop, or a native wait32 or wait64. | `SIGKILL` ends the process with status 137 and every thread's Worker stops.          |
 
 ### Additional Playwright cases
 
-| Case                | Guest operations                                                         | Outcome                                                                                                                                                                         |
-| ------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fd-read`           | `path_open`, `fd_read`, `fd_write` and `fd_fdstat_get`.                  | Main and a thread read one open file through a shared cursor. A thread gets no preopen of its own.                                                                             |
-| `fd-write`          | `fd_write` and `fd_close` from a thread.                                 | A thread writes a file main opened and closes it; main's next write to that descriptor fails with `EBADF`.                                                                       |
-| `fatal-exit`        | `fd_read` on stdin, a long wait64 and `proc_exit`.                       | One thread's `proc_exit(23)` ends the process while another reads stdin and a third waits. No call returns into guest code after the exit.                                     |
-| `admission`         | Nested spawn, wait32 and `fd_write`.                                     | Four threads fill the process's thread places, the next spawn returns `-6` (`EAGAIN`), and a spawn after one thread returns gets a fresh tid.                                   |
-| `tid-boundaries`    | Two waves of spawns.                                                     | Each thread's entry receives the tid its spawn returned, and tids keep counting from 2 after places free up.                                                                    |
-| `growth`            | `memory.grow`, wait32 and `fd_write`.                                    | Main and a thread each grow the shared memory, and each image's host calls read the pages the other grew.                                                                       |
-| `overlapping-waits` | Finite wait32 and wait64 in two threads, and `fd_write` from main.       | Both waits stay parked while main writes, then each reports its own notification or timeout.                                                                                   |
+| Case                | Guest operations                                                   | Outcome                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fd-read`           | `path_open`, `fd_read`, `fd_write` and `fd_fdstat_get`.            | Main and a thread read one open file through a shared cursor. A thread gets no preopen of its own.                                            |
+| `fd-write`          | `fd_write` and `fd_close` from a thread.                           | A thread writes a file main opened and closes it; main's next write to that descriptor fails with `EBADF`.                                    |
+| `fatal-exit`        | `fd_read` on stdin, a long wait64 and `proc_exit`.                 | One thread's `proc_exit(23)` ends the process while another reads stdin and a third waits. No call returns into guest code after the exit.    |
+| `admission`         | Nested spawn, wait32 and `fd_write`.                               | Four threads fill the process's thread places, the next spawn returns `-6` (`EAGAIN`), and a spawn after one thread returns gets a fresh tid. |
+| `tid-boundaries`    | Two waves of spawns.                                               | Each thread's entry receives the tid its spawn returned, and tids keep counting from 2 after places free up.                                  |
+| `growth`            | `memory.grow`, wait32 and `fd_write`.                              | Main and a thread each grow the shared memory, and each image's host calls read the pages the other grew.                                     |
+| `overlapping-waits` | Finite wait32 and wait64 in two threads, and `fd_write` from main. | Both waits stay parked while main writes, then each reports its own notification or timeout.                                                  |
 
 To rerun just these cases on Linux, pass all seven selectors to the same runner:
 

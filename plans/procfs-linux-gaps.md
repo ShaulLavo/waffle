@@ -33,40 +33,12 @@ Fix: the page posts that total to the kernel whenever a charge changes, on the r
 already uses for the kernel, and `meminfo` reports `MemFree` as the budget minus the charged total.
 A page that declares no budget keeps reporting 4 GiB.
 
-## `osrelease` and `uname` are fixed in libc
-
-`/proc/sys/kernel/osrelease` reports `0.0.0`, because Waffle's libc `uname` hard-codes that
-release and `/proc` must agree with it. Linux's `uname` comes from the kernel (`UTS_RELEASE`).
-Fix: make `uname` a kernel request that reads the release `/proc` names, so the two stay one
-value, and choose a release that procps treats as current.
-
-Risk to check: procps-ng reads the release to decide which kernel features it can expect, so
-`0.0.0` may make `ps` or `top` skip fields or fall back to older parsing. Running procps-ng
-against Waffle's `/proc` should show whether any output differs because of the release; if it
-does, that settles the release to report.
-
-## The CPU count is fixed at one
-
-`/proc/cpuinfo` and `/proc/stat` list one CPU, because Waffle's libc `sysconf(_SC_NPROCESSORS_ONLN)`
-returns 1 and `nproc` must agree with `/proc`. The browser reports
-`navigator.hardwareConcurrency`, and Linux counts the CPUs it brought online. Fix: the kernel owns
-one CPU count, taken from the browser when it starts, and serves it both to `sysconf` (as a kernel
-request) and to `/proc`, so the two cannot drift. Programs that size thread pools from the count
-need this too; see "Thread count" in [guest graphics](guest-graphics.md#measure-before-promising).
-
 ## `cpuinfo` lists only processor numbers
 
 Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU. The browser
 reports nothing about a CPU but the count, so each block holds only its `processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
-
-## A non-leader loses its controlling terminal on exit
-
-Linux keeps an unreaped child's terminal and foreground group until session detach, hangup
-or reap. Waffle clears the association at exit, so `ps` shows `?` for the zombie. Keep the
-numeric association through zombie state without holding a descriptor or filesystem lane.
-Check that reattaching or reusing the same terminal leaves a detached zombie detached.
 
 ## Replace `@waffle-os/procps` with upstream procps-ng built for Waffle, reading `/proc`
 

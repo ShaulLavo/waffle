@@ -200,7 +200,7 @@ export class ProcfsSource implements ProcfsHooks {
       userTicks: row.userTicks,
       childTicks: row.childTicks,
       memoryPages: zombie ? 0 : row.memoryPages,
-      terminal: zombie ? undefined : this.terminal(row, view),
+      terminal: this.terminal(rows, directory, row, view),
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,
@@ -251,9 +251,23 @@ export class ProcfsSource implements ProcfsHooks {
     }
   }
 
-  private terminal(row: ProcRow, view: RowView): ProcfsProcessSnapshot["terminal"] {
+  private terminal(
+    rows: ProcRows,
+    directory: SharedArrayBuffer,
+    row: ProcRow,
+    view: RowView,
+  ): ProcfsProcessSnapshot["terminal"] {
     if (row.ttySlot === undefined) return undefined
-    const group = this.ttyTables?.get(view.version)?.foregroundGroup(row.ttySlot, row.sid)
+    let context = view.version
+    if (row.state === rows.ProcState.ZOMBIE) {
+      // The child's filesystem context has left. Its live session leader still maps the table.
+      if (row.pid === row.sid) return undefined
+      const leader = rows.captureProcRow(directory, row.sid)
+      if (!leader || leader.state === rows.ProcState.ZOMBIE || leader.ttySlot !== row.ttySlot)
+        return undefined
+      context = leader.context
+    }
+    const group = this.ttyTables?.get(context)?.foregroundGroup(row.ttySlot, row.sid)
     return group === undefined ? undefined : { slot: row.ttySlot, foreground: group }
   }
 

@@ -762,7 +762,7 @@ export async function retainReopenResources(
   releaseMount: () => Promise<void>,
 ): Promise<void> {
   try {
-    mount.driver.retainOpen(inode.ino)
+    mount.driver.retainOpen(inode.ino, inode)
   } catch (err) {
     await releaseMount()
     throw err
@@ -830,7 +830,7 @@ export async function retainAndVerifyRootDirectory<
   M extends WalkableMountNode & { readonly id: MountId },
 >(params: {
   readonly mount: M
-  readonly inode: InodeId
+  readonly inode: InodeRecord
   readonly binding: "entry" | "inode"
   readonly caller: CallerContext
   readonly retainMountRef: (id: MountId) => void
@@ -840,20 +840,20 @@ export async function retainAndVerifyRootDirectory<
   let inodeRetained = false
   try {
     const retained = params.mount.driver.tryRetainOpen
-      ? params.mount.driver.tryRetainOpen(params.inode)
-      : (params.mount.driver.retainOpen(params.inode), true)
+      ? params.mount.driver.tryRetainOpen(params.inode.ino)
+      : (params.mount.driver.retainOpen(params.inode.ino, params.inode), true)
     if (!retained) {
       throw new VfsErrnoError(Errno.ENOENT, "Directory is being reclaimed")
     }
     inodeRetained = true
-    const live = await params.mount.driver.getattr(params.caller, params.inode)
+    const live = await params.mount.driver.getattr(params.caller, params.inode.ino)
     if (live.kind !== NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Root capability requires a directory")
     }
     if (params.binding !== RootBinding.ENTRY) return undefined
-    return await captureMountAncestorAnchors(params.mount, params.inode, params.caller)
+    return await captureMountAncestorAnchors(params.mount, params.inode.ino, params.caller)
   } catch (err) {
-    if (inodeRetained) params.mount.driver.releaseOpen(params.inode)
+    if (inodeRetained) params.mount.driver.releaseOpen(params.inode.ino)
     await params.releaseMountRef(params.mount.id)
     throw err
   }

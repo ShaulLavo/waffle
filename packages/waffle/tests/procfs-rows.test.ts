@@ -25,6 +25,7 @@ import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import type { FsContextTable } from "../vfs/kernel/process-table.js"
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js"
 import type { VfsOpenFile } from "../vfs/ofd.js"
+import { retainWalkedInode } from "../vfs/walk-retry.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
 import { procRows } from "./fixtures/proc-rows.js"
 import { createKernelEnv } from "./helpers/authority-kernel-env.js"
@@ -206,14 +207,14 @@ test("an open /proc file of a reaped process still stats and seeks as Linux's do
   k.rows.exit(k.child)
   for (const file of [cmdline, fdDirectory]) expect((await file.stat()).uid).toBe(CALLER.uid)
   k.rows.reap(k.child)
-  // Linux's pid_getattr answers once the task is gone: same kind and mode, root, size 0.
+  // The pid directory falls back to root. A file keeps the owner of its inode.
   for (const [file, kind, mode] of [
     [status, "file", 0o444],
     [cmdline, "file", 0o444],
     [directory, "directory", 0o555],
-    [fdDirectory, "directory", 0o500],
   ] as const) {
-    expect(await file.stat()).toMatchObject({ kind, mode, uid: 0, gid: 0, size: 0n })
+    const { uid, gid } = kind === "directory" ? ROOT_CALLER : CALLER
+    expect(await file.stat()).toMatchObject({ kind, mode, uid, gid, size: 0n })
   }
   // `cmdline` seeks from size 0 with generic_file_llseek; `status` is a seq_file and refuses.
   expect(await cmdline.seek(0n, "end")).toBe(0n)
@@ -248,6 +249,8 @@ async function heldLinks() {
     const found = await driver.lookup(ROOT_CALLER, parent.inode, encoder.encode(name))
     if (!found) throw new Error(`missing ${name}`)
     const inode = found.inode.ino
+    retainWalkedInode(driver, found.inode)
+    cleanup.push(() => driver.releaseOpen(inode))
     const stat = () => driver.getattr(ROOT_CALLER, inode)
     const readlink = () => driver.readlink(ROOT_CALLER, inode)
     const live = await stat()
@@ -255,6 +258,7 @@ async function heldLinks() {
     expect(found.inode).toEqual(live)
     expect(decoder.decode((await readlink()).target)).toBe(target)
     return {
+      name,
       inode,
       readlink,
       stat,
@@ -270,7 +274,7 @@ async function heldLinks() {
     const fd = k.table.getProcess(FIRST)!.fds.install(ofd)
     links.push(await hold(fds, String(fd), access, "/target"))
   }
-  return { k, driver, fds, exe, links }
+  return { k, driver, dir, fds, exe, links }
 }
 
 test("exe reports size zero and readlink still returns the full path", async () => {
@@ -279,20 +283,99 @@ test("exe reports size zero and readlink still returns the full path", async () 
   expect(await k.engine.readlinkPath(`/proc/${CHILD}/exe`)).toEqual(encoder.encode("/bin/first"))
 })
 
-test("fd links report the open mode and size 64, then keep their mode after exit", async () => {
-  const { k, links } = await heldLinks()
+test("held links and files keep Linux ownership and size after close, exit and reap", async () => {
+  const { k, links, exe } = await heldLinks()
   expect(links.map((link) => link.row)).toEqual(linuxLinks.slice(1, 4))
+  const status = await k.open(`/proc/${CHILD}/status`)
+  const cmdline = await k.open(`/proc/${CHILD}/cmdline`)
+  cleanup.push(
+    () => status.close(),
+    () => cmdline.close(),
+  )
+  const rows: string[] = []
+  const capture = async (state: string) => {
+    const fields = [state]
+    for (const link of links)
+      expect(await link.stat()).toMatchObject({
+        mode: link.mode,
+        uid: CALLER.uid,
+        gid: CALLER.gid,
+        size: 64n,
+      })
+    for (const file of [links[0]!, exe, status, cmdline]) {
+      const { uid, gid, size } = await file.stat()
+      const owner = uid === CALLER.uid && gid === CALLER.gid ? "user" : "other"
+      fields.push(`${owner}:${size}`)
+    }
+    rows.push(fields.join(" "))
+  }
+  await capture("live")
+  for (const link of links) k.table.requireProcess(FIRST).fds.close(Number(link.name))
+  await capture("closed")
   k.rows.exit(k.child)
-  for (const link of links)
-    expect(await link.stat()).toMatchObject({
-      mode: link.mode,
-      uid: CALLER.uid,
-      gid: CALLER.gid,
-      size: 0n,
-    })
+  await capture("zombie")
   k.rows.reap(k.child)
-  for (const link of links)
-    expect(await link.stat()).toMatchObject({ mode: link.mode, uid: 0, gid: 0, size: 0n })
+  await capture("reaped")
+  const expected = await Bun.file(
+    new URL("./fixtures/procfs-held-stat.expected", import.meta.url),
+  ).text()
+  expect(rows.join("\n") + "\n").toBe(expected)
+})
+
+test("a walk pins the owner it saw even if the row vanishes before retain", async () => {
+  const k = await kernel()
+  const dir = await k.open(`/proc/${CHILD}`)
+  cleanup.push(() => dir.close())
+  const driver = k.engine.wasiOpsHost().getMount(dir.mountId)!.driver
+  const found = await driver.lookup(ROOT_CALLER, dir.inode, encoder.encode("status"))
+  if (!found) throw new Error("missing status")
+  k.rows.exit(k.child)
+  k.rows.reap(k.child)
+  retainWalkedInode(driver, found.inode)
+  cleanup.push(() => driver.releaseOpen(found.inode.ino))
+  expect(await driver.getattr(ROOT_CALLER, found.inode.ino)).toMatchObject({
+    uid: CALLER.uid,
+    gid: CALLER.gid,
+  })
+})
+
+test("a held file and later opens see changed credentials and keep them after reap", async () => {
+  const k = await kernel()
+  const path = `/proc/${CHILD}/status`
+  const first = await k.open(path)
+  cleanup.push(() => first.close())
+  expect((await first.stat()).uid).toBe(CALLER.uid)
+  const owner = { uid: 501, gid: 502 }
+  k.table.setCaller(FIRST, { ...CALLER, ...owner })
+  expect(await first.stat()).toMatchObject(owner)
+  const nextOwner = { uid: 503, gid: 504 }
+  k.table.setCaller(FIRST, { ...CALLER, ...nextOwner })
+  const later = await k.open(path)
+  cleanup.push(() => later.close())
+  for (const file of [first, later]) expect(await file.stat()).toMatchObject(nextOwner)
+  k.rows.exit(k.child)
+  k.rows.reap(k.child)
+  for (const file of [first, later]) expect(await file.stat()).toMatchObject(nextOwner)
+})
+
+test("only the last close forgets a reaped file's owner", async () => {
+  const k = await kernel()
+  const path = `/proc/${CHILD}/status`
+  const first = await k.open(path)
+  const last = await k.open(path)
+  cleanup.push(
+    () => first.close(),
+    () => last.close(),
+  )
+  const driver = k.engine.wasiOpsHost().getMount(first.mountId)!.driver
+  k.rows.exit(k.child)
+  k.rows.reap(k.child)
+  await first.close()
+  expect(await last.stat()).toMatchObject({ uid: CALLER.uid, gid: CALLER.gid })
+  await last.close()
+  await expect(driver.getattr(ROOT_CALLER, last.inode)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  })
 })
 
 test("held links distinguish a zombie from a reaped process", async () => {
@@ -312,6 +395,57 @@ test("held links distinguish a zombie from a reaped process", async () => {
   k.rows.reap(k.child)
   await check(linuxLinks[5]!)
   expect(await k.errno({ type: "readlink", path: `/proc/${CHILD}/exe` })).toBe(Errno.ENOENT)
+})
+
+test("a held fd directory counts open descriptors and loses its task on reap", async () => {
+  const { k, fds, links, dir } = await heldLinks()
+  const rows: string[] = []
+  const path = `/proc/${CHILD}/fd`
+  const checkCount = async (count: number) => {
+    const size = BigInt(count)
+    expect((await k.engine.statPath(path)).size).toBe(size)
+    expect((await fds.stat()).size).toBe(size)
+    expect(await fds.seek(7n, "end")).toBe(7n)
+  }
+  await checkCount(links.length)
+  k.table.requireProcess(FIRST).fds.close(Number(links[0]!.name))
+  await checkCount(links.length - 1)
+  rows.push("live count")
+  k.rows.exit(k.child)
+  expect(await fds.seek(4n, "end")).toBe(4n)
+  rows.push(`zombie ${(await fds.stat()).size}`)
+  k.rows.reap(k.child)
+  await expect(fds.stat()).rejects.toMatchObject({ errno: Errno.ENOENT })
+  expect(await dir.stat()).toMatchObject({ uid: 0, gid: 0, size: 0n })
+  expect(await fds.seek(7n, "end")).toBe(7n)
+  rows.push("reaped ENOENT root")
+  const expected = await Bun.file(
+    new URL("./fixtures/procfs-fd-stat.expected", import.meta.url),
+  ).text()
+  expect(rows.join("\n") + "\n").toBe(expected)
+})
+
+test("SEEK_END uses the current file size unless the driver supplies an origin", async () => {
+  const { k, driver, links } = await heldLinks()
+  const file = await k.engine.openPath(
+    "/regular",
+    { access: "readwrite", create: true },
+    ROOT_CALLER,
+  )
+  cleanup.push(() => file.close())
+  await file.write(encoder.encode("abcde"))
+  expect(await file.seek(-2n, "end")).toBe(3n)
+  expect(await file.seek(1n, "current")).toBe(4n)
+  expect(await file.seek(2n, "start")).toBe(2n)
+  await expect(file.seek(-6n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  const maxOffset = (1n << 63n) - 1n
+  await expect(file.seek(maxOffset, "end")).rejects.toMatchObject({ errno: Errno.EOVERFLOW })
+  expect(await file.seek(0n, "current")).toBe(2n)
+  await file.truncate(8n)
+  expect(await file.seek(3n, "end")).toBe(11n)
+  // Links cannot be opened directly through the engine. Their size still comes from getattr.
+  expect(driver.seekEnd?.(links[0]!.inode)).toBeUndefined()
+  expect((await links[0]!.stat()).size).toBe(64n)
 })
 
 test("a zombie's fd directory is empty even mid-listing and fails ENOENT after reap", async () => {
@@ -801,7 +935,7 @@ test("a /proc file reports size 0, and SEEK_END follows Linux per file", async (
   cleanup.push(() => status.close())
   expect((await status.stat()).size).toBe(0n)
   // `status` is a `seq_file` on Linux, whose `seq_lseek` refuses SEEK_END.
-  await expect(status.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  await expect(status.seek(3n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
   // Reads still return the whole render: its size never bounds them.
   expect(await readByteAtATime(status)).toBe(await k.text(`/proc/${CHILD}/status`))
   // `cmdline` uses `generic_file_llseek`, which seeks from its size of 0.

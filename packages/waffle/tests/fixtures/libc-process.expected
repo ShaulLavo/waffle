@@ -106,4 +106,6 @@ self-kill signal delivery
   blocked count: 1, pending: 1
   blocked probe count: 1
   unblocked count: 2, pending: 0
+uname -r matches /proc/sys/kernel/osrelease
+sysconf online and configured CPUs match processor and cpuN rows
 done

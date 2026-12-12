@@ -864,7 +864,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       )
       await kernelLane.retireContext({ contextKey: staged.childContextKey })
 
-      // 3b. ExecStaging clones SocketKernelFdToken via stageSuccessor and renumbers cleanly!
+      // 3b. ExecStaging clones SocketKernelFdToken via reserveSuccessor and renumbers cleanly!
       const pipes = new WorkerPipeBroker()
       const staging = new ExecStaging(sharedFs, pipes, { discard: () => codec })
       const sourceTransport = {
@@ -886,13 +886,14 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       }
       const exported = codec.export(parentWasi.descriptors.get(keepFd)!, 1)
       expect(isSocketKernelFdToken(exported)).toBe(true)
-      const stagedExec = await staging.stage(
+      const stagedExec = await staging.reserve(
         successorTransport,
         sourceTransport,
         [exported],
         () => true,
       )
-      const stagedTokens = stagedExec.resources
+      await stagedExec.populate()
+      const stagedTokens = successorTransport.resources
       expect(stagedTokens.length).toBe(1)
       expect(isSocketKernelFdToken(stagedTokens[0])).toBe(true)
       const childIdentity = (
@@ -928,7 +929,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
 
       // Malformed socket token is rejected by ExecStaging.
       await expect(
-        staging.stage(
+        staging.reserve(
           successorTransport,
           sourceTransport,
           [{ kind: "socket", kernelFd: -1 }],
@@ -1488,7 +1489,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         })
         const staging = new ExecStaging(sharedFs, new WorkerPipeBroker(), { discard: () => codec })
         await expect(
-          staging.stage(successorTransport, sourceTransport, [captured2], () => true),
+          staging.reserve(successorTransport, sourceTransport, [captured2], () => true),
         ).rejects.toThrow()
 
         parentFs.client.closeFdSync(peer2)
@@ -1683,13 +1684,14 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
         bindings: execBindings,
         exactDescriptors: true,
       }
-      const stagedOk = await staging.stage(
+      const stagedOk = await staging.reserve(
         okExecTransport,
         sourceTransport,
         execResources,
         () => true,
       )
-      expect(stagedOk.resources.some((tok) => isSocketKernelFdToken(tok))).toBe(true)
+      await stagedOk.populate()
+      expect(okExecTransport.resources.some((tok) => isSocketKernelFdToken(tok))).toBe(true)
       await staging.discard(okExecTransport)
 
       // 4. Different-OFD substitution after capture: exact posix_spawn refuses BADF!
@@ -1717,7 +1719,7 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
         exactDescriptors: true,
       }
       await expect(
-        staging.stage(badExecTransport, sourceTransport, execResources, () => true),
+        staging.reserve(badExecTransport, sourceTransport, execResources, () => true),
       ).rejects.toThrow()
 
       parentFs.client.closeFdSync(peer2)

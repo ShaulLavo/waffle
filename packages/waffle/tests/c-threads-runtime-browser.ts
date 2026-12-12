@@ -1,3 +1,5 @@
+import type { RuntimeFilesystem } from "../runtime/capabilities.js"
+import { checkMovedNote, cwdHandshake } from "./threads-runtime-cwd.js"
 import { inspectThreadSource } from "../memory/declarations.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { createThreadRuntime } from "./threads-runtime-host.js"
@@ -6,9 +8,9 @@ import { ThreadImageWorkers } from "./threads-runtime-images.js"
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested"
 export const cThreadArtifactSha256 =
-  "ac3a72bd90804bafea83a65c6ba5f6d0b03c1737e2f12dfbb22c3304be583d2f"
+  "7ed935fc8e8378595bd45e12c46b6bd3ae2ad7d2b61628f45142c8fc61e91ea8"
 export const cThreadReceiptSha256 =
-  "1f1514756c21ea80d10b13c10ea2276cac6b8383687d1a4911cc272d3f455cb1"
+  "50a421bb576628a58ec1366bfe9c600cc35a8ad4f3d86556801a01344201ddea"
 const EXECUTABLE = "/bin/c-threads"
 const PAGE = 65_536
 const BACKING = {
@@ -115,6 +117,21 @@ function controlDebt(before: DebtView, after: DebtView) {
   return { passed, controlDebts: controlDebts.map((holder) => holder.declaredBytes) }
 }
 
+async function pairOptions(fs: RuntimeFilesystem) {
+  const decoder = new TextDecoder()
+  const cpuinfo = decoder.decode(await fs.readFile("/proc/cpuinfo"))
+  const stat = decoder.decode(await fs.readFile("/proc/stat"))
+  const release = decoder.decode(await fs.readFile("/proc/sys/kernel/osrelease")).trim()
+  const cpus = navigator.hardwareConcurrency
+  check(cpuinfo.match(/^processor\s*:/gm)?.length === cpus, "cpuinfo disagrees with host")
+  check(stat.match(/^cpu[0-9]+ /gm)?.length === cpus, "stat disagrees with host")
+  check(release.length > 0, "empty procfs release")
+  return {
+    ...(await cwdHandshake(fs)),
+    env: { WAFFLE_TEST_CPUS: String(cpus), WAFFLE_TEST_RELEASE: release },
+  }
+}
+
 /** The retained C artifact runs through the default launcher: registry, admission and spawn. */
 export async function runCThreadsRuntime(
   source: Uint8Array<ArrayBuffer>,
@@ -143,14 +160,19 @@ export async function runCThreadsRuntime(
         programs: [{ path: EXECUTABLE, source: async () => source }],
       }),
     ])
+    const pair = selected === "pair"
+    const processes = pair ? 2 : 1
+    const options = pair ? await pairOptions(runtime.filesystem) : {}
     const result = await bounded(
-      runtime.spawn(EXECUTABLE, [selected]).result,
+      runtime.spawn(EXECUTABLE, [selected], options).result,
       "C Runtime exit deadline",
     )
     const output = new TextDecoder().decode(result.stdout.bytes)
     const stderr = new TextDecoder().decode(result.stderr.bytes)
+    if (pair && result.exit?.kind === "exited" && result.exit.code === 0)
+      await checkMovedNote(runtime.filesystem)
     await eventually(
-      () => backings()[0]?.phase === "awaiting-collection",
+      () => backings().every((item) => item.phase === "awaiting-collection"),
       "C Runtime backing retirement deadline",
     )
     const sharedGuests = backings()
@@ -175,8 +197,8 @@ export async function runCThreadsRuntime(
       workers.returned === expectedChildren &&
       workers.tids.every((tid) => tid !== 1)
     const sharedGuestAwaitingCollection =
-      workers.memories === 1 &&
-      sharedGuests.length === 1 &&
+      workers.memories === processes &&
+      sharedGuests.length === processes &&
       sharedGuests.every(
         (item) =>
           item.initialPages === BACKING.initialPages &&
@@ -185,6 +207,7 @@ export async function runCThreadsRuntime(
           item.chargedBytes === BACKING.chargedBytes &&
           item.phase === "awaiting-collection" &&
           item.fence === "passed" &&
+          item.aliases.reserved === 0 &&
           item.aliases.retained === 0 &&
           item.aliases.transferred === 0,
       )
@@ -214,7 +237,7 @@ export async function runCThreadsRuntime(
       stderr,
       expectedChildren,
       ...workers,
-      currentGuestBytes: images.memories.size ? images.memory.buffer.byteLength : 0,
+      currentGuestBytes: Array.from(images.memories, (memory) => memory.buffer.byteLength),
       minimumGuestBytes: BACKING.initialPages * PAGE,
       sharedGuests,
       debtBytes: snapshot.debtBytes,

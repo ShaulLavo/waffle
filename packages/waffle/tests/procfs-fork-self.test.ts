@@ -15,7 +15,7 @@ import { Errno } from "../vfs/errno.js"
 import { ProcfsSource } from "../vfs/kernel/procfs-source.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
-import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
+import { ROOT_CALLER, RootBinding, type CallerContext } from "../vfs/types.js"
 import { mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
 const PARENT = 20
@@ -165,6 +165,39 @@ test("a fork child keeps the terminal but starts with its own CPU history across
   expect(await times(parent.caller)).toEqual(history)
 })
 
+test("a private task directory can be listed and opened as a root", async () => {
+  const env = await shell()
+  const { child } = subshell(env)
+  const proc = await env.engine.openRoot("/proc", {}, child.caller)
+  cleanup.push(() => proc.close())
+  const names: string[] = []
+  for await (const page of proc.readdir(`${CHILD}/task`)) {
+    for (const entry of page) names.push(new TextDecoder().decode(entry.name))
+  }
+  expect(names).toEqual([String(CHILD)])
+  const tasks = await env.engine.openRoot(
+    "/proc/self/task",
+    { binding: RootBinding.INODE },
+    child.caller,
+  )
+  cleanup.push(() => tasks.close())
+  expect((await tasks.stat(String(CHILD))).kind).toBe("directory")
+})
+
+test("retaining a private task directory uses the child that walked it", async () => {
+  const env = await shell()
+  const { child, cancel } = subshell(env)
+  const dir = await env.engine.retainDirectory(encodeBytePath("/proc/self/task"), child.caller)
+  cleanup.push(() => env.engine.releaseRetainedDirectory(dir))
+  const driver = env.engine.wasiOpsHost().getMount(dir.mountId)!.driver
+  await cancel()
+  expect(await driver.getattr(ROOT_CALLER, dir.dirIno)).toMatchObject({
+    uid: 123,
+    gid: 456,
+    nlink: 2n,
+  })
+})
+
 test("a private fork child lists only its own task and validates the parent row", async () => {
   const env = await shell()
   const { engine, table } = env
@@ -204,4 +237,17 @@ test("a private fork child lists only its own task and validates the parent row"
     pgid: 6,
     sid: 4,
   })
+})
+
+test("a private task file refreshes its caller's credentials and retains them after handback", async () => {
+  const env = await shell()
+  const { child, cancel } = subshell(env)
+  const path = encodeBytePath(`/proc/self/task/${CHILD}/comm`)
+  const file = await env.engine.openPath(path, { access: "read" }, child.caller)
+  cleanup.push(() => file.close())
+  const owner = { uid: 321, gid: 654 }
+  env.table.setCaller(CHILD_CONTEXT, { ...child.caller, ...owner })
+  expect(await file.stat()).toMatchObject(owner)
+  await cancel()
+  expect(await file.stat()).toMatchObject({ ...owner, size: 0n, mode: 0o644 })
 })

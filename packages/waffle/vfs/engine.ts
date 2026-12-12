@@ -420,7 +420,7 @@ export class VfsEngine {
     }
     const anchors = await retainAndVerifyRootDirectory({
       mount: resolved.mount,
-      inode: resolved.inode.ino,
+      inode: resolved.inode,
       binding: options.binding ?? "entry",
       caller,
       retainMountRef: (id) => this.retainMountRef(id),
@@ -607,7 +607,7 @@ export class VfsEngine {
   private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
     this.retainMountRef(mount.id)
     try {
-      retainWalkedInode(mount.driver, inode.ino)
+      retainWalkedInode(mount.driver, inode)
       try {
         return (await useWalkedInode(mount.driver.readlink(caller, inode.ino))).target
       } finally {
@@ -630,7 +630,7 @@ export class VfsEngine {
     label: string,
   ) {
     this.retainMountRef(res.mount.id)
-    res.mount.driver.retainOpen(res.parent.ino)
+    res.mount.driver.retainOpen(res.parent.ino, res.parent)
     const { handle, registration } = createRootedHandle(
       this.rootedHost(),
       this.toRootedMountView(res.mount),
@@ -764,7 +764,7 @@ export class VfsEngine {
     }
     checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags)
     this.retainMountRef(target.mount.id)
-    target.mount.driver.retainOpen(target.inode.ino)
+    target.mount.driver.retainOpen(target.inode.ino, target.inode)
     return { mountId: target.mount.id, dirIno: target.inode.ino }
   }
 
@@ -1548,7 +1548,7 @@ export class VfsEngine {
     let inodeRetained = false
     let admission: DescriptionAdmission | undefined
     try {
-      retainWalkedInode(target.mount.driver, target.inode.ino)
+      retainWalkedInode(target.mount.driver, target.inode)
       inodeRetained = true
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino))

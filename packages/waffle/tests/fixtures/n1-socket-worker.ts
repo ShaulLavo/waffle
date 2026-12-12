@@ -87,6 +87,7 @@ export interface SocketWorkerInit {
   readonly memoryPages?: number
   readonly park?: SharedArrayBuffer
   readonly waitStats?: SharedArrayBuffer
+  readonly pollGate?: Int32Array<SharedArrayBuffer>
 }
 
 export type SocketWorkerCommandBody =
@@ -255,7 +256,7 @@ interface WorkerEnv {
   readonly isThreadMember: boolean
   readonly sigpipeCount: { value: number }
   readonly park: Int32Array | undefined
-  readonly waitStats: Int32Array | undefined
+  wait(word: ControlCells, expected: number, ms: number): void
 }
 
 let env: WorkerEnv | undefined
@@ -281,6 +282,28 @@ function buildSignalTransport(init: SocketWorkerInit["signals"]): SignalTranspor
     requestedSignal: new Int32Array(init.requestedSignal) as ControlCells,
     outcome,
   }
+}
+
+const POLL_GATE_TIMEOUT_MS = 20_000
+const WaitStat = { ENTERED: 0, WOKEN: 1, CHANGED: 2, TIMED_OUT: 3, WORDS: 4 } as const
+
+function waitAfterWake(
+  gate: Int32Array,
+  target: Int32Array | undefined,
+  word: ControlCells,
+  expected: number,
+  ms: number,
+): string {
+  if (!(word instanceof Int32Array) || !sameWord(target, word))
+    throw new Error("poll chose the wrong wake word")
+  if (Atomics.load(word, 0) !== expected) throw new Error("poll sampled a stale sequence")
+  if (Atomics.exchange(gate, OpenGate.READY, GateState.OPEN) !== GateState.CLOSED)
+    throw new Error("poll entered wait more than once")
+  Atomics.notify(gate, OpenGate.READY)
+  const release = Atomics.wait(gate, OpenGate.GO, GateState.CLOSED, POLL_GATE_TIMEOUT_MS)
+  if (release === "timed-out") throw new Error("poll gate timed out")
+  if (Atomics.load(word, 0) === expected) throw new Error("poll released before the wake")
+  return controlWait(word, 0, expected, ms)
 }
 
 function initWorker(msg: SocketWorkerInit): void {
@@ -318,14 +341,20 @@ function initWorker(msg: SocketWorkerInit): void {
   }
 
   const park = msg.park ? new Int32Array(msg.park, 0, 1) : undefined
-  const waitStats = msg.waitStats ? new Int32Array(msg.waitStats, 0, 4) : undefined
-  const recordWait = (word: Int32Array, expected: number, ms?: number): void => {
-    if (waitStats) Atomics.add(waitStats, 0, 1)
-    const res = Atomics.wait(word, 0, expected, ms)
-    if (!waitStats) return
-    if (res === "ok") Atomics.add(waitStats, 1, 1)
-    else if (res === "not-equal") Atomics.add(waitStats, 2, 1)
-    else Atomics.add(waitStats, 3, 1)
+  const { pollGate } = msg
+  const stats = msg.waitStats ? new Int32Array(msg.waitStats, 0, WaitStat.WORDS) : undefined
+  const wait = (word: ControlCells, expected: number, ms: number): void => {
+    if (pollGate && ms !== Infinity) throw new Error("idle socket poll requested a bounded rescan")
+    if (stats) Atomics.add(stats, WaitStat.ENTERED, 1)
+    const result = pollGate
+      ? waitAfterWake(pollGate, park, word, expected, ms)
+      : controlWait(word, 0, expected, ms)
+    if (pollGate && result !== "not-equal")
+      throw new Error(`idle socket poll wait returned ${result}`)
+    if (!stats) return
+    if (result === "ok") Atomics.add(stats, WaitStat.WOKEN, 1)
+    else if (result === "not-equal") Atomics.add(stats, WaitStat.CHANGED, 1)
+    else Atomics.add(stats, WaitStat.TIMED_OUT, 1)
   }
   const raiseSigpipe = () => {
     sigpipeCount.value++
@@ -355,7 +384,7 @@ function initWorker(msg: SocketWorkerInit): void {
     ...(signals ? { interrupt: signals.interrupt, interruptPending } : {}),
     wait: (word, expected, ms) => {
       checkActive()
-      recordWait(word as Int32Array, expected, ms)
+      wait(word, expected, ms)
       checkActive()
     },
   })
@@ -387,7 +416,7 @@ function initWorker(msg: SocketWorkerInit): void {
     isThreadMember,
     sigpipeCount,
     park,
-    waitStats,
+    wait,
   }
 }
 
@@ -805,12 +834,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
           waitTimeouts.push(ms)
-          if (e.waitStats) Atomics.add(e.waitStats, 0, 1)
-          const res = controlWait(word, 0, expected, ms)
-          if (!e.waitStats) return
-          if (res === "ok") Atomics.add(e.waitStats, 1, 1)
-          else if (res === "not-equal") Atomics.add(e.waitStats, 2, 1)
-          else Atomics.add(e.waitStats, 3, 1)
+          e.wait(word, expected, ms)
         },
       })
       const inPtr = SCRATCH_BUF
@@ -846,16 +870,8 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         wake: dirWake,
         ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
-          if (!(word instanceof Int32Array) || !sameWord(word, dirWake))
-            throw new Error("mixed watch poll chose the wrong wake word")
-          if (Atomics.load(word, 0) !== expected)
-            throw new Error("mixed watch poll sampled a stale directory sequence")
           const armed = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === KickFlag.ARMED
-          Atomics.store(gate, OpenGate.READY, GateState.OPEN)
-          Atomics.notify(gate, OpenGate.READY)
-          const release = Atomics.wait(gate, OpenGate.GO, GateState.CLOSED, cmd.timeoutMs)
-          if (release === "timed-out") throw new Error("mixed watch poll gate timed out")
-          waits.push({ armed, result: controlWait(word, 0, expected, ms) })
+          waits.push({ armed, result: waitAfterWake(gate, dirWake, word, expected, ms) })
         },
       })
       const inPtr = SCRATCH_BUF

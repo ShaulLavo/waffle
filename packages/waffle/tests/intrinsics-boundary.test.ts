@@ -403,7 +403,8 @@ describe("private process authority builtin boundary", () => {
     expect(JSON.parse(result as string)).toEqual({
       sortCalls: 0,
       sawPrivate: false,
-      bindings: [0, 3, 4],
+      // The kernel compacts the preopen at populate. The guest sends source numbers.
+      bindings: [0, 4, 5],
     })
   })
 

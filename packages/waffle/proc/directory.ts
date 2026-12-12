@@ -102,7 +102,14 @@ import {
   freeReturnedProcess,
   returnDirectoryProcess,
 } from "./directory/state.js"
+import {
+  initializeReservedRow,
+  RowPublishKind,
+  type ReservedRowPublishMode,
+} from "./directory/reserved-row.js"
 export {
+  RowPublishKind,
+  type ReservedRowPublishMode,
   DIRECTORY_MAX_ACTIVE,
   DIRECTORY_MAX_RESERVED,
   DIRECTORY_MAX_INTENT,
@@ -168,6 +175,7 @@ import {
   requestSignal,
   SIGNAL_SEALED,
   signalMask,
+  snapshotForkExecSignals,
   type SpawnSignalInit,
   SignalAction,
 } from "./signals.js"
@@ -184,8 +192,8 @@ import {
   mapHas,
   mapForEach,
   typedArrayLength,
-  objectFreeze,
 } from "./intrinsics.ts"
+import { ArbiterState, readArbiter } from "./directory/arbiter.js"
 import { NodeKinds } from "../core/node-kinds.js"
 
 function helpProcessCollection(directory: SharedArrayBuffer, slot: number, token: bigint): void {
@@ -225,7 +233,7 @@ function allocate(
     job ? "job directory is full" : "process directory is full",
   )
 }
-/** Claim a hidden phase-2 process row (for Phase 1 fork reservation). */
+/** Claim a hidden process row for a fork reservation. */
 export function reserveDirectoryForkRow(
   directory: SharedArrayBuffer,
   pid: number,
@@ -233,6 +241,17 @@ export function reserveDirectoryForkRow(
   const { slot } = allocate(directory, pid, false)
   return { slot }
 }
+/** The owner has proved rollback. Settle the converted stamp or return the unspent credit. */
+export function abortDirectoryFork(child: DirectoryStampUnit): boolean {
+  const { directory, slot, pid } = child
+  const raw = row(directory, slot)
+  if (atomicsLoad(raw, 0) !== phaseToken(pid, RowPhase.RESERVED)) return false
+  const converted = releaseDirectoryStampUnit(child)
+  releaseUncommittedProcessRow(raw, pid)
+  if (!converted) releaseDirectoryTerminalCredit(directory)
+  return true
+}
+
 /** Release an unpublished phase-2 process row after any armed witness has been settled. */
 export function releaseReservedDirectoryRow(
   directory: SharedArrayBuffer,
@@ -441,25 +460,7 @@ export interface DirectorySpawnOptions {
   readonly signalInit?: SpawnSignalInit
 }
 
-/** How a reserved directory row is published: with an outcome already decided, or as the
- * live image an exec installs. */
-export const RowPublishKind = objectFreeze({
-  PRESET_OUTCOME: "preset-outcome",
-  EXEC: "exec",
-} as const)
-
-export type ReservedRowPublishMode =
-  | {
-      readonly kind: typeof RowPublishKind.PRESET_OUTCOME
-      readonly outcome: Pick<ProcessExit, "kind" | "code">
-    }
-  | {
-      readonly kind: typeof RowPublishKind.EXEC
-      readonly initializeSignals: (signalCells: TaggedCells) => {
-        readonly fatal: number
-        readonly stop: number
-      }
-    }
+const RESTORE_FAILURE = { kind: ProcessExitKind.EXITED, code: 126 } as const
 
 export interface PublishReservedRowOptions {
   /** The filesystem context the new image runs in; published with the row. */
@@ -637,6 +638,46 @@ function unwindRowReservation(
   releaseUncommittedProcessRow(reserved.raw, pid)
 }
 
+/** A member can outlive its leader. A consuming wait can collect that leader even in
+ * the middle of this turn, so finish all tagged reads before changing the child's cells. */
+function inheritedSignalSets(
+  handle: DirectoryHandle,
+  parent: DirectoryCaller,
+  init?: SpawnSignalInit,
+) {
+  const member = parent?.processKind === "thread"
+  const source = member ? findDirectoryProcess(handle, parent.processIdentity.pid) : parent
+  if (!source) return
+  const state = source.signals.signalState
+  const inheritIgnored = init?.inheritIgnored
+  try {
+    if (inheritIgnored) return snapshotForkExecSignals(state)
+    return { signalMask: signalMask(state), signalIgnore: 0n }
+  } catch (error) {
+    if (!member || state.valid()) throw error
+    rethrowUnlessCollected(error)
+  }
+}
+
+/** Only leaders own catchable cells. Seal a member's unused range before publication. */
+function initializeRowSignals(
+  raw: BigInt64Array,
+  pid: number,
+  kind: ProcessKind,
+  handle: DirectoryHandle,
+  parent: DirectoryCaller,
+  init?: SpawnSignalInit,
+): void {
+  if (kind === "thread") return sealDirectorySignals(raw, pid)
+  const inherited = inheritedSignalSets(handle, parent, init)
+  initializeSpawnSignals(
+    cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
+    inherited?.signalMask ?? 0n,
+    init,
+    inherited?.signalIgnore,
+  )
+}
+
 function reserveDirectoryProcessIntent(
   handle: DirectoryHandle,
   pid: number,
@@ -705,14 +746,7 @@ function reserveDirectoryProcessIntent(
       groupMembership,
     )
     atomicsStore(raw, ProcessRow.OUTCOME, BigInt(pid) << 3n)
-    // The child's cells are initialized here, once: it inherits the mask before anyone can
-    // signal it, and adoption takes the published cells unchanged.
-    initializeSpawnSignals(
-      cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
-      liveParent ? signalMask(liveParent.signals.signalState) : 0n,
-      options?.signalInit,
-      liveParent?.signals.signalState,
-    )
+    initializeRowSignals(raw, pid, kind, handle, liveParent, options?.signalInit)
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent)
     storeRowContext(raw, pid, options?.contextKey)
@@ -743,18 +777,9 @@ function reserveDirectoryProcessIntent(
   }
 }
 
-function encodePresetOutcome(outcome: Pick<ProcessExit, "kind" | "code">): bigint {
-  let tag = 3n
-  if (outcome.kind === ProcessExitKind.EXITED) tag = 1n
-  else if (outcome.kind === ProcessExitKind.SIGNALED) tag = 2n
-  // Fork children already ran inside the parent Worker, so STARTED (4n) is set.
-  return (BigInt(outcome.code) << 3n) | 4n | tag
-}
-
 /**
- * Turn C publication of an already-claimed phase-2 fork row (FORK_EXIT or FORK_EXEC).
- * Inherits pgid and sid from the parent row, writes raw[73] before the authoritative parent
- * liveness check, and preserves STAMP_WITNESS throughout.
+ * A restored child owns the converted credit even on refusal. Its owner settles the
+ * witness only after rollback proves that the staged resources have been released.
  */
 export function publishReservedDirectoryRow(
   parent: DirectoryHandle,
@@ -770,17 +795,26 @@ export function publishReservedDirectoryRow(
   const raw = row(parent.directory, slot)
   if (atomicsLoad(raw, 0) !== phaseToken(pid, RowPhase.RESERVED))
     throw new ProcessError(ProcessErrno.SRCH, "reserved process row is missing")
+  const restore = mode.kind === RowPublishKind.RESTORE
+  if (restore) {
+    if (atomicsLoad(raw, STAMP_WITNESS) === packedControl(pid, 1))
+      throw new ProcessError(ProcessErrno.AGAIN, "fork credit was already converted")
+    activateDirectoryTerminalCredit(parent.directory)
+  }
   clearRowWords(raw, pid, true)
-  if (options?.armWitness) atomicsStore(raw, STAMP_WITNESS, packedControl(pid, 1))
-  // Write raw[73] strictly before the authoritative parent phase-1 check; never overwrite it.
+  if (restore || options?.armWitness) armDirectoryStampUnit(parent.directory, slot, pid)
+  // Parent collection forwards this edge even while the child is hidden.
   atomicsStore(raw, ProcessRow.CONTROL_PARENT, packedControl(pid, parent.pid))
+  let joined: ReturnType<typeof directoryState> | undefined
+  let existing: ReturnType<typeof directoryJob>
+  let pendingStop: number
   try {
     const parentState = directoryState(parent)
     settleDirectoryJobLifetimes(parent.directory)
     options?.checkParent?.(parentState)
     if (readOutcome(parentState.signals.outcome) !== null)
       throw new ProcessError(ProcessErrno.SRCH, "parent process has exited")
-    const existing = directoryJob(parent.directory, parentState.jobSlot, parentState.job)
+    existing = directoryJob(parent.directory, parentState.jobSlot, parentState.job)
     checkDirectoryJobJoinable(parent.directory, existing)
     const membership: DirectoryMembership = {
       pgid: controlLoad(parentState.membership, 0),
@@ -797,41 +831,36 @@ export function publishReservedDirectoryRow(
       "process",
       membership,
     )
-    let pendingStop = 0
-    if (mode.kind === RowPublishKind.PRESET_OUTCOME) {
-      atomicsStore(raw, ProcessRow.OUTCOME, encodePresetOutcome(mode.outcome))
-    } else {
-      const initialized = mode.initializeSignals(
-        cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
-      )
-      const fatal = initialized.fatal
-      pendingStop = fatal !== 0 ? 0 : initialized.stop
-      atomicsStore(
-        raw,
-        ProcessRow.OUTCOME,
-        fatal !== 0 ? (BigInt(fatal) << 3n) | 2n : BigInt(pid) << 3n,
-      )
-    }
-    joinDirectoryJob(parent.directory, existing, parentState)
+    pendingStop = initializeReservedRow(raw, pid, parentState, mode)
     storeRowContext(raw, pid, options?.contextKey)
-    options?.beforePublish?.()
-    atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE))
-    if (mode.kind === RowPublishKind.EXEC)
-      signalPublishedIfClosing(parent.directory, slot, pid, existing.lifetime)
-    return {
-      kind: NodeKinds.DIRECTORY,
-      directory: parent.directory,
-      slot,
-      pid,
-      stamp: { directory: parent.directory, slot, pid },
-      pendingStop,
+    joinDirectoryJob(parent.directory, existing, parentState)
+    joined = parentState
+    if (restore) {
+      mode.beforeObservation?.()
+      if (readArbiter(parentState.signals.arbiter).kind !== ArbiterState.RUNNING)
+        throw new ProcessError(ProcessErrno.SRCH, "fork parent is no longer running")
+      if (mode.failed()) throw new ProcessError(ProcessErrno.AGAIN, "child restore failed")
     }
+    options?.beforePublish?.()
   } catch (error) {
-    if (options?.armWitness) releaseDirectoryStampUnit({ directory: parent.directory, slot, pid })
+    if (joined) {
+      releaseJobPending(joined)
+      wakeDirectory(parent.directory)
+    }
+    if (!restore && options?.armWitness)
+      releaseDirectoryStampUnit({ directory: parent.directory, slot, pid })
     atomicsStore(raw, ProcessRow.CONTROL_PARENT, packedControl(pid, 0))
     throw error
   }
+
+  atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE))
+  if (mode.kind !== RowPublishKind.PRESET_OUTCOME)
+    signalPublishedIfClosing(parent.directory, slot, pid, existing.lifetime)
+  const stamp = { directory: parent.directory, slot, pid }
+  if (restore && mode.failed()) claimOutcome(directoryState(stamp).signals.outcome, RESTORE_FAILURE)
+  return { kind: NodeKinds.DIRECTORY, ...stamp, stamp, pendingStop }
 }
+
 function sealOneSignalCell(raw: BigInt64Array, index: number, pid: number, pidBits: bigint): void {
   for (;;) {
     const word = atomicsLoad(raw, index)
@@ -846,7 +875,8 @@ function sealOneSignalCell(raw: BigInt64Array, index: number, pid: number, pidBi
 }
 function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
   const pidBits = BigIntConstructor(pid)
-  for (let index = 7; index <= 70; index++) sealOneSignalCell(raw, index, pid, pidBits)
+  for (let signal = 1; signal < SIGNAL_STATE_WORDS; signal++)
+    sealOneSignalCell(raw, ProcessRow.SIGNAL_STATE + signal, pid, pidBits)
 }
 export interface ConfirmDirectoryOptions {
   readonly autoReap?: boolean

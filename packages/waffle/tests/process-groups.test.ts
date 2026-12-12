@@ -428,12 +428,6 @@ test("group SIGKILL and fatal catchable signals retire typed threads in independ
   const rootTerm = treeTerm.root.pid
   const mainTerm = await treeTerm.spawn(rootTerm, { pgroup: 0 })
   const threadTerm = await treeTerm.spawn(mainTerm, { processKind: "thread", job: -1 })
-  // Even if the thread row has SIGTERM handled, fatal termination of the logical process retires it.
-  setSignalDisposition(
-    workerProcessState(treeTerm.transport(threadTerm)).signals.signalState,
-    SIGTERM,
-    SignalDisposition.HANDLE,
-  )
   const beforeTermNotices = treeTerm.notices.length
   expect(await treeTerm.client(rootTerm).killGroupAsync(rootTerm, mainTerm, SIGTERM)).toBe(0)
   expect(
@@ -452,7 +446,7 @@ test("group SIGKILL and fatal catchable signals retire typed threads in independ
   expect(termNotice?.ack).toBeDefined()
 })
 
-test("group signals prefer a running thread over an unreaped exited main row and retire it", async () => {
+test("group delivery discards catchable signals after leader exit and still retires members on SIGKILL", async () => {
   const tree = createProcessTree()
   const root = tree.root.pid
   const main = await tree.spawn(root, { pgroup: 0 })
@@ -464,20 +458,15 @@ test("group signals prefer a running thread over an unreaped exited main row and
     code: 0,
   })
 
-  // Handled catchable signal picks a running thread (not the zombie main) and stays deduplicated.
-  for (const pid of [threadA, threadB]) {
-    setSignalDisposition(
-      workerProcessState(tree.transport(pid)).signals.signalState,
-      SIGUSR1,
-      SignalDisposition.HANDLE,
-    )
-  }
   const hasUsr1 = (pid: number) =>
     (controlLoad(workerProcessState(tree.transport(pid)).signals.signalState, SIGUSR1) &
       SIGNAL_PENDING) !==
     0
   expect(await tree.client(root).killGroupAsync(root, main, SIGUSR1)).toBe(0)
-  expect(Number(hasUsr1(threadA)) + Number(hasUsr1(threadB))).toBe(1)
+  expect(hasUsr1(threadA)).toBe(false)
+  expect(hasUsr1(threadB)).toBe(false)
+  for (const pid of [threadA, threadB])
+    expect(readOutcome(workerProcessState(tree.transport(pid)).signals.outcome)).toBeNull()
 
   // Group SIGKILL retires BOTH running threads and reports them in fatalPids/signal-notice.
   const beforeNotices = tree.notices.length
@@ -922,9 +911,6 @@ test("pending group signal taking fatal default later retires sibling threads, r
         1n << BigInt(SIGTERM - 1),
       )
     }
-    // Keep a handler on the sibling thread too; process termination must bypass it.
-    setSignalDisposition(threadState.signals.signalState, SIGTERM, SignalDisposition.HANDLE)
-
     // Queue group SIGTERM onto main: neither row is killed yet while handled/blocked.
     expect(await tree.client(root).killGroupAsync(root, main, SIGTERM)).toBe(0)
     expect(readOutcome(mainState.signals.outcome)).toBeNull()
@@ -1057,26 +1043,24 @@ test("pending group signal taking fatal default later retires sibling threads, r
   expect(terminated).toContain(supThread)
 })
 
-test("catchable group signal falls back to a running sibling if the primary exits normally after selection", async () => {
+test("catchable group delivery never switches to a member when the leader exits during selection", async () => {
   const tree = createProcessTree()
   const root = tree.root.pid
   const main = await tree.spawn(root, { pgroup: 0 })
   const thread = await tree.spawn(main, { processKind: "thread", job: -1 })
   const mainState = workerProcessState(tree.transport(main))
   const threadState = workerProcessState(tree.transport(thread))
-  setSignalDisposition(threadState.signals.signalState, SIGTERM, SignalDisposition.HANDLE)
 
   // Snapshot logical target while main is still live, then settle main with an ordinary exit.
   const targets = [{ primary: mainState, members: [mainState, threadState] }]
   claimOutcome(mainState.signals.outcome, { kind: "exited", code: 0 })
   const ownerRoot = Reflect.get(tree.harness.service!, "roots").get(1)
   const delivered = deliverOwnerGroupTargets(ownerRoot, targets, SIGTERM, [])
-  expect(delivered.delivered).toBe(true)
+  expect(delivered.delivered).toBe(false)
   expect(readOutcome(mainState.signals.outcome)).toMatchObject({ kind: "exited", code: 0 })
-  expect(controlLoad(threadState.signals.signalState, SIGTERM) & SIGNAL_PENDING).toBe(
-    SIGNAL_PENDING,
-  )
-  expect(delivered.pids).toContain(thread)
+  expect(controlLoad(threadState.signals.signalState, SIGTERM) & SIGNAL_PENDING).toBe(0)
+  expect(readOutcome(threadState.signals.outcome)).toBeNull()
+  expect(delivered.pids).not.toContain(thread)
 
   // When primary IS still live and accepts delivery, sibling must NOT receive a duplicate signal.
   const main2 = await tree.spawn(root, { pgroup: 0 })
@@ -1084,7 +1068,6 @@ test("catchable group signal falls back to a running sibling if the primary exit
   const main2State = workerProcessState(tree.transport(main2))
   const thread2State = workerProcessState(tree.transport(thread2))
   setSignalDisposition(main2State.signals.signalState, SIGTERM, SignalDisposition.HANDLE)
-  setSignalDisposition(thread2State.signals.signalState, SIGTERM, SignalDisposition.HANDLE)
   const delivered2 = deliverOwnerGroupTargets(
     ownerRoot,
     [{ primary: main2State, members: [main2State, thread2State] }],

@@ -47,7 +47,7 @@ import {
 } from "./unix-paths.js"
 import { EBADF, ECANCELED, ECONNREFUSED, ENOBUFS, ENOTCAPABLE } from "./unix-status.js"
 import { RingWriter } from "./ring.js"
-import { TCP_INVALID, TCP_REFUSED, TCP_RESET } from "./tcp-status.js"
+import { TCP_INVALID, TCP_REFUSED } from "./tcp-status.js"
 import type { NetConnect } from "./outbound.js"
 import { OutboundSocket, ringOutboundSink } from "./outbound-socket.js"
 import {
@@ -115,9 +115,18 @@ export interface PreviewConnection {
 }
 
 /** A connection whose `cancel` ends it without sending what was written but not sent yet. */
-interface CancellableConnection extends PreviewConnection {
+interface CancellableConnection {
+  write(bytes: Uint8Array): void
+  close(options: { drain: boolean }): void
   cancel(): void
 }
+
+const PreviewState = {
+  Open: "open",
+  Draining: "draining",
+  Closed: "closed",
+} as const
+type PreviewState = (typeof PreviewState)[keyof typeof PreviewState]
 
 export interface ConnectionSink {
   /** Completion releases receive credit; an omitted receipt means synchronous consumption. */
@@ -407,13 +416,14 @@ export class NetHelper {
       end: () => {
         if (finished) return
         finished = true
-        connection?.close()
+        // An early final response can leave the upload blocked on a server that stopped reading.
+        connection?.close({ drain: false })
         end()
       },
       error: (message) => {
         if (finished) return
         finished = true
-        connection?.close()
+        connection?.cancel()
         error(message)
       },
     }
@@ -481,7 +491,10 @@ export class NetHelper {
   ): PreviewConnection | null {
     const connection = this.openConnection(port, sink, host, expected)
     if (!connection) return null
-    return { write: (bytes) => connection.write(bytes), close: () => connection.close() }
+    return {
+      write: (bytes) => connection.write(bytes),
+      close: () => connection.close({ drain: true }),
+    }
   }
 
   /** `connect`, plus a `cancel` that drops the bytes not yet sent before the end. */
@@ -499,11 +512,8 @@ export class NetHelper {
     if (expected && this.namespace.activeListener(port)?.local !== expected) return null
     const listener = this.listenerFor(port)
     if (!this.live()) return null
-    if (listener === undefined || this.sharedListeners.has(listener)) {
-      const socket = this.connectNamespace(port, captured, host)
-      // A namespace socket's close already drops what it has not written yet.
-      return socket && { ...socket, cancel: () => socket.close() }
-    }
+    if (listener === undefined || this.sharedListeners.has(listener))
+      return this.connectNamespace(port, captured, host)
     sink = captured
     const bind = this.namespace.address(port)
     if (!bind) return null
@@ -562,58 +572,83 @@ export class NetHelper {
     port: number,
     sink: ConnectionSink,
     host?: string,
-  ): PreviewConnection | null {
-    let socket: LoopbackSocket | undefined = undefined
+  ): CancellableConnection | null {
+    let socket: LoopbackSocket | undefined
+    const id = this.nextConn++
+    let sending: Promise<void> | undefined
+    let state: PreviewState = PreviewState.Open
+    const close = (reset: boolean) => {
+      if (state === PreviewState.Closed) return
+      state = PreviewState.Closed
+      sending = undefined
+      this.connections.delete(id)
+      const current = socket
+      socket = undefined
+      current?.close(reset)
+    }
+    const fail = (message: string) => {
+      if (state === PreviewState.Closed) return
+      close(true)
+      sink.error(message)
+    }
+    const end = () => {
+      if (state === PreviewState.Open) sink.end()
+    }
     const connected = this.namespace.connect(
       port,
       {
         data: (bytes) => {
-          const receipt = sink.data(bytes)
+          const receipt = state === PreviewState.Open ? sink.data(bytes) : undefined
           if (!receipt) socket?.consumed(bytes.length)
           else
             void receipt.then(
               () => socket?.consumed(bytes.length),
-              (error: unknown) => {
-                socket?.close()
-                sink.error(String(error))
-              },
+              (error: unknown) => fail(String(error)),
             )
         },
-        end: () => sink.end(),
-        reset: () => sink.error("the network stopped"),
+        end,
+        reset: () => fail("the network stopped"),
         // A server that resets sends no end: the request fails in its place.
         peerClosed: (reset) => {
-          if (reset) sink.error("the server reset the connection")
+          if (reset) fail("the server reset the connection")
         },
       },
       host,
     )
     if (typeof connected === "number") return null
-    const id = this.nextConn++
+    if (state !== PreviewState.Open || this.disposed) {
+      connected.socket.close(true)
+      return null
+    }
     socket = connected.socket
-    this.sockets.set(id, socket)
-    // The guest reaches a namespace connection through its socket, never as ring data.
-    this.connections.set(id, {
-      data: () => {},
-      end: () => sink.end(),
-      error: (message) => sink.error(message),
-    })
-    const ownedSocket = socket
-    let live = true
-    let sending = Promise.resolve()
+    // The preview client has one owner. Disposal withdraws its sink through fail().
+    this.connections.set(id, { data: () => {}, end, error: fail })
+    const live = () => state !== PreviewState.Closed && !this.disposed
+    const write = (bytes: Uint8Array) => {
+      if (state !== PreviewState.Open || this.disposed) return
+      const owned = new Uint8Array(bytes)
+      const next = (sending ?? Promise.resolve()).then(() => {
+        if (socket) return this.sendSocket(socket, owned, live, fail)
+      })
+      sending = next
+      void next.then(
+        () => {
+          // A later write owns the drain, or cancellation already detached the socket.
+          if (sending !== next) return
+          sending = undefined
+          if (state === PreviewState.Draining) close(false)
+        },
+        (error: unknown) => fail(String(error)),
+      )
+    }
     return {
-      write: (bytes) => {
-        const owned = bytes.slice()
-        sending = sending.then(() =>
-          this.sendSocket(ownedSocket, owned, () => live && !this.disposed, sink),
-        )
+      write,
+      close: ({ drain }) => {
+        if (state !== PreviewState.Open) return
+        if (drain && sending) state = PreviewState.Draining
+        else close(false)
       },
-      close: () => {
-        live = false
-        this.sockets.delete(id)
-        this.connections.delete(id)
-        ownedSocket.close()
-      },
+      cancel: () => close(true),
     }
   }
 
@@ -621,7 +656,7 @@ export class NetHelper {
     socket: LoopbackSocket,
     bytes: Uint8Array,
     live: () => boolean,
-    sink: ConnectionSink,
+    fail: (message: string) => void,
   ): Promise<void> {
     let at = 0
     while (live() && at < bytes.length) {
@@ -631,7 +666,7 @@ export class NetHelper {
         continue
       }
       if (count < 0) {
-        sink.error("the server stopped")
+        fail("the server stopped")
         return
       }
       at += count
@@ -926,11 +961,8 @@ export class NetHelper {
 
   private writeStream(id: number, data: Uint8Array): number {
     const socket = this.sockets.get(id)
-    if (socket) {
-      // Only TCP takes a reset on send. A Unix send still fails with EPIPE.
-      if (socket.resetBeforeFin && this.reads.has(id)) return TCP_RESET
-      return socket.write(data)
-    }
+    // Only loopback TCP has read accounts. Unix writes keep their immediate EPIPE.
+    if (socket) return this.reads.has(id) ? socket.writeTcp(data) : socket.write(data)
     const outbound = this.outbound.get(id)
     if (outbound) return outbound.write(data)
     const sink = this.connections.get(id)
@@ -1163,20 +1195,20 @@ export class NetHelper {
     const stream = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>()
     const writer = stream.writable.getWriter()
     const url = new URL(req.url)
-    let connection: PreviewConnection | null = null
+    let connection: CancellableConnection | null = null
     let sending = Promise.resolve()
-    const close = () => {
+    const cancel = () => {
       signal.removeEventListener("abort", abort)
-      connection?.close()
+      connection?.cancel()
     }
     const fail = (error: unknown) => {
       result.reject(error)
       void sending.then(() => writer.abort(error)).catch(() => {})
-      close()
+      cancel()
     }
     const abort = () => fail(signal.reason)
     // Cancelling a redirect body must close its virtual peer even if the server never ends it.
-    void writer.closed.catch(close)
+    void writer.closed.catch(cancel)
     connection = this.requestConnection(
       port,
       {
@@ -1201,10 +1233,10 @@ export class NetHelper {
           }),
         data: (chunk) => {
           sending = sending.then(() => writer.write(chunk))
-          return sending.catch(close)
+          return sending.catch(cancel)
         },
         end: () => {
-          close()
+          signal.removeEventListener("abort", abort)
           void sending.then(() => writer.close()).catch(() => {})
         },
         error: (message) => fail(new TypeError(message)),

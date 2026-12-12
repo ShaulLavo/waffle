@@ -1,3 +1,4 @@
+import type { ExecSelection } from "../vfs/kernel/exec-successor.js"
 import { DevfsDriver } from "../vfs/devfs.js"
 import type { TaskBinding } from "../vfs/kernel/task-binding.js"
 import { DiskfsDriver } from "../vfs/diskfs/engine.js"
@@ -55,7 +56,7 @@ type WorkerMsg =
       readonly type: "stage-successor"
       readonly instanceId: number
       readonly sourceContext: number
-      readonly keptFds: readonly number[]
+      readonly selection: ExecSelection
       /** A spawned child's task; absent, the record is the source's exec successor. */
       readonly task?: TaskBinding
       readonly laneId: number
@@ -68,7 +69,7 @@ type WorkerMsg =
       readonly reply: MessagePort
     }
   | {
-      readonly type: "publish-process" | "exit-process"
+      readonly type: "publish-process" | "exit-process" | "populate-exec"
       readonly instanceId: number
       readonly context: number
       readonly reply?: MessagePort
@@ -184,7 +185,9 @@ function testCaller(context: number, uid = 1000) {
  * Spawn or exec staging as the kernel worker does it: clone kept fds, claim the record, attach
  * the lane. Without a task the record is the source's exec successor and shares its locks.
  */
-async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" }>): Promise<void> {
+async function reserveSuccessor(
+  msg: Extract<WorkerMsg, { type: "stage-successor" }>,
+): Promise<void> {
   const existing = instances.get(msg.instanceId)
   if (!existing) {
     msg.reply.postMessage({ error: "test filesystem instance is gone" })
@@ -193,13 +196,18 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
   await existing.ready
   const { processTable, supervisor, dispatcher } = existing
   try {
-    const kernelFds = msg.keptFds.length
-      ? await processTable.spawnProcess(msg.sourceContext, msg.context, msg.keptFds, 0, msg.task)
-      : []
-    const mode = msg.keptFds.length ? "adopt" : "create"
+    const kernelFds = msg.task
+      ? await processTable.spawnProcess(
+          msg.sourceContext,
+          msg.context,
+          msg.selection.fds,
+          0,
+          msg.task,
+        )
+      : await processTable.reserveExec(msg.sourceContext, msg.context, msg.selection, 0)
     const proc = processTable.claimSpawned(
       msg.context,
-      mode,
+      "adopt",
       msg.sourceContext,
       testCaller(msg.sourceContext),
       msg.task,
@@ -228,10 +236,14 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
 }
 
 async function settleProcess(
-  msg: Extract<WorkerMsg, { type: "publish-process" | "exit-process" }>,
+  msg: Extract<WorkerMsg, { type: "publish-process" | "exit-process" | "populate-exec" }>,
 ) {
   const existing = instances.get(msg.instanceId)
   if (existing) await existing.ready
+  if (msg.type === "populate-exec") {
+    msg.reply?.postMessage(await existing?.processTable.populateExec(msg.context))
+    return
+  }
   if (msg.type === "publish-process") existing?.processTable.publishProcess(msg.context)
   else await existing?.processTable.exitProcess(msg.context)
   msg.reply?.postMessage(null)
@@ -272,10 +284,14 @@ scope.onmessage = (event: MessageEvent<WorkerMsg>) => {
     return
   }
   if (msg.type === "stage-successor") {
-    void stageSuccessor(msg)
+    void reserveSuccessor(msg)
     return
   }
-  if (msg.type === "publish-process" || msg.type === "exit-process") {
+  if (
+    msg.type === "publish-process" ||
+    msg.type === "exit-process" ||
+    msg.type === "populate-exec"
+  ) {
     void settleProcess(msg)
     return
   }

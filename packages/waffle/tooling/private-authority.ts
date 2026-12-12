@@ -80,6 +80,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker ITIMER_REAL and POSIX timer store; guests never import it.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
+  "proc/owner/continuation.ts":
+    "Only the process owner stages, publishes and unwinds hidden children.",
   "proc/owner/fork.ts":
     "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
@@ -238,6 +240,7 @@ export const enforcedModules = [
   "proc/directory.ts",
   "proc/directory/admission.ts",
   "proc/directory/memory-pages.ts",
+  "proc/directory/reserved-row.ts",
   "proc/directory/state.ts",
   "proc/directory/arbiter.ts",
   "proc/directory/procfs-rows.ts",

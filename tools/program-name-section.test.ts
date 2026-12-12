@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import assert from "node:assert/strict"
 import {
   chmodSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -39,7 +40,6 @@ function sourceFixture(context: TestContext) {
     "tools/program-locales/sources.json",
     "tools/program-wafflify.ts",
     "tools/runtime-source.ts",
-    "tools/wasm-function-imports.ts",
     "packages/coreutils/scripts/build-family.ts",
     "packages/coreutils/scripts/build-config.ts",
     "packages/coreutils/scripts/programs.ts",
@@ -53,7 +53,7 @@ function sourceFixture(context: TestContext) {
   for (const name of sources) {
     const target = resolve(root, name)
     mkdirSync(dirname(target), { recursive: true })
-    copyFileSync(resolve(repository, name), target)
+    copyFileSync(resolve(repository, name), target, constants.COPYFILE_EXCL)
   }
   // The preparing step loads the runtime's receipt parser and builds the CLI from the crates.
   for (const name of ["packages/waffle", "crates"])

@@ -547,7 +547,6 @@ function heldAttach(rollback: () => Promise<void> = async () => {}) {
     if (attaching.length === 1) await gate.promise
     return {
       identity: { contextKey: child.contextKey } as never,
-      kernelFds: [],
       publish() {},
       async rollback() {
         await rollback()

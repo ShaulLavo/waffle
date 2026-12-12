@@ -20,6 +20,7 @@ import { prepared as cp } from "#prepared/cp"
 import { prepared as mv } from "#prepared/mv"
 import { prepared as echo } from "#prepared/echo"
 import { prepared as date } from "#prepared/date"
+import { prepared as dd } from "#prepared/dd"
 import { prepared as b2sum } from "#prepared/b2sum"
 import { prepared as cksum } from "#prepared/cksum"
 import { prepared as md5sum } from "#prepared/md5sum"
@@ -52,6 +53,7 @@ const names = [
   "mv",
   "echo",
   "date",
+  "dd",
   "b2sum",
   "cksum",
   "md5sum",
@@ -86,6 +88,7 @@ const prepared: Readonly<Record<(typeof names)[number], PreparedReceipt>> = {
   mv,
   echo,
   date,
+  dd,
   b2sum,
   cksum,
   md5sum,

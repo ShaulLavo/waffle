@@ -308,8 +308,14 @@ A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
 
 `stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
 A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
-Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit. A `cmdline`
+Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit.
+The size of `fd` counts open descriptors, so it falls to zero on exit. After reap,
+`fstat` on the held `fd` directory fails with `ENOENT`. A `cmdline`
 opened before exit reads empty from then on, as Linux's does once the image is gone.
+
+An unreaped child that did not lead its session keeps its terminal number and foreground
+group in `stat`. A session detach or hangup clears both fields. Reattaching or reusing
+the same terminal leaves the zombie detached.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
@@ -362,10 +368,16 @@ from the following sources.
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
   per-process limit, not the host's memory.
-- `cpuinfo` and `stat` list one CPU, the count Waffle's libc `sysconf` reports, and `cpuinfo`
-  says nothing about it beyond its `processor` number.
-- `pid_max` is one past the largest pid the kernel issues. `osrelease` is `0.0.0`, the release
-  Waffle's libc `uname` reports.
+- The filesystem kernel reads `navigator.hardwareConcurrency` once at startup in both
+  browsers and Node. On Node 26 this equals `os.availableParallelism()`. `stat` lists one
+  `cpuN` row per processor after the aggregate row. Each `cpuinfo` block contains only the
+  `processor` number, starting at zero.
+- `pid_max` is one past the largest pid the kernel issues. `osrelease` reports `6.12.0`.
+
+The [Waffle libc profile](host-abi.md#libc-profile-imports) reads that CPU count for both
+`sysconf` processor queries and that release for `uname`. Plain Preview 1 links keep one CPU
+and release `0.0.0`. [Threaded programs](host-abi.md#threaded-program-imports) cannot import
+the profile yet.
 
 `pid_max` has Linux's mode 0644, but writing it fails with `EROFS`. The files Linux makes
 `seq_file`s fail `SEEK_END` with `EINVAL`; the two `sys/kernel` files seek from their size of 0.
@@ -385,14 +397,15 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
-every state of its process. While the process lives or is a zombie, the entry is owned by the
-process. After reap, a held entry keeps its kind and mode and reports root
-ownership and size 0, so `SEEK_END` on `cmdline` returns 0.
+with `ESRCH`. A live lookup or stat refreshes the inode owner. A file, link or `task` directory held
+across reap keeps that owner and its mode. The `task` directory has two links once all threads
+are gone. The pid directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
+still reports size 0, so `SEEK_END` returns 0.
 
-An `exe` link reports size 0. An open descriptor's `fd/N` link reports size 64 and mode
-0500 for read, 0300 for write or 0700 for both. Neither size measures the target.
-After close, a held descriptor link reports size 0. Reading either held link fails with
+An `exe` link reports size 0. A descriptor's `fd/N` link reports size 64 and mode
+0500 for read, 0300 for write, 0700 for both or 0000 for search only. Neither size
+measures the target. A held descriptor link keeps its size even after the descriptor
+closes or the process is reaped. Reading either held link fails with
 `ENOENT` for a zombie and `EACCES` after reap, following Linux 6.18. Linux 7.2 returns
 `ENOENT` in both cases. A fresh path lookup after reap fails with `ENOENT`.
 
@@ -405,7 +418,10 @@ no read position beside the file offset.
 As on Linux, a `/proc/<pid>` file reports size 0: it has no length until it is rendered. Readers
 read to end of file, and a whole-file read returns the render, bounded by its own length rather
 than the reported size. `lseek` with `SEEK_END` follows Linux per file: `status`, a `seq_file`
-there, fails with `EINVAL`, while `cmdline` and the directories seek from their size of 0.
+there, fails with `EINVAL`, while `cmdline` and the directories seek from zero.
+The `fd` directory uses zero as its seek origin even when `stat` reports a descriptor
+count or the process has been reaped. Other files use their reported size unless they
+are sequence files, which reject `SEEK_END`.
 
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its

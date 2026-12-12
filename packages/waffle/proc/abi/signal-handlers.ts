@@ -10,7 +10,6 @@ import {
 import { type ControlCells, controlLoad, controlWait } from "../control.js"
 import { unpackSigchldInfo } from "../directory/admission.js"
 import {
-  BigIntConstructor,
   dataViewGetBigUint64,
   dataViewSetBigUint64,
   dataViewSetInt32,
@@ -24,11 +23,12 @@ import type { SignalDispatcher } from "./signal-dispatcher.js"
 import {
   applySignalDisposition,
   blockedPendingSignals,
-  CATCHABLE_SIGNALS_MASK,
   changeSignalMask,
   checkedSignalNumber,
   clearTimerPendingBit,
   defaultSignalTerminates,
+  fixedSignalMask,
+  isCatchableSignal,
   isJobControlSignal,
   isLocalSignalScopeFor,
   JOB_CONTROL_SIGNALS_MASK,
@@ -171,7 +171,7 @@ export function isSignalImportName(name: string): name is SignalImportName {
 interface ManagedSignalService {
   kill(pid: number, signal: number): void
   defaultSignal(pid: number, signal: number): void
-  signalDisposition?(pid: number, signal: number, mode: number): void
+  signalDisposition?(pid: number, signal: number, mode: number): number
   signalMask?(pid: number, how: number, set?: bigint): bigint
   claimTimerSignal?(pid: number, signo: number): ClaimedTimerSignal | null
 }
@@ -185,7 +185,6 @@ export interface ManagedSignalBackendOptions {
   readonly park?: Int32Array
   readonly wake?: Int32Array
   readonly wait?: (milliseconds: number, word: ControlCells, expected: number) => void
-  readonly threadMember?: boolean
   /**
    * Which pending signals the image takes. An image other than its process's main image takes no
    * catchable signal: it blocks every one, raises none, and cannot claim or wait for one.
@@ -205,21 +204,13 @@ export interface ManagedSignalBackendOptions {
   readonly exitSignal: (signal: number) => never
 }
 
-/** The catchable signals a raise or mask change names: all but `SIGKILL` and `SIGSTOP`. */
-function catchable(signal: number): boolean {
-  return (CATCHABLE_SIGNALS_MASK & (1n << BigIntConstructor(signal - 1))) !== 0n
-}
-
 /**
  * `signal_mask` for an image that takes no catchable signal: its mask always blocks every one, so
  * blocking more changes nothing and unblocking any is `EINVAL`.
  */
 function processWideMask(baseHow: number, set: bigint | undefined, old?: DataView): number {
-  if (set !== undefined && baseHow !== SignalMaskHow.BLOCK) {
-    const kept = baseHow === SignalMaskHow.UNBLOCK ? CATCHABLE_SIGNALS_MASK & ~set : set
-    if ((kept & CATCHABLE_SIGNALS_MASK) !== CATCHABLE_SIGNALS_MASK) return -ProcessErrno.INVAL
-  }
-  if (old) dataViewSetBigUint64(old, 0, CATCHABLE_SIGNALS_MASK, true)
+  const mask = fixedSignalMask(baseHow, set)
+  if (old) dataViewSetBigUint64(old, 0, mask, true)
   return 0
 }
 
@@ -275,7 +266,8 @@ export function createManagedSignalBackend(
   const dispatchIfDeliverable = (): void => {
     if (!host.hasPendingLanding()) host.dispatcher?.dispatchPendingSignals()
   }
-  const processWide = host.signalClaim === SignalClaim.PROCESS_WIDE
+  const member = host.signalClaim === SignalClaim.MEMBER
+  const processWide = (host.signalClaim ?? SignalClaim.MAIN) !== SignalClaim.MAIN
 
   const defaultSignal = (signal: number): number => {
     checkedSignalNumber(signal)
@@ -394,12 +386,11 @@ export function createManagedSignalBackend(
   }
 
   /**
-   * A raised catchable signal is directed at this image, which takes none: it is discarded. A
-   * job-control signal acts on the whole process, as a stop signal stops a thread group, so it is
-   * sent to the process.
+   * Only a shared-memory thread forwards raised job-control signals to its process.
+   * An own-memory member discards every directed catchable signal.
    */
   const raiseProcessWide = (sig: number): number => {
-    if (!isJobControlSignal(sig)) return 0
+    if (member || !isJobControlSignal(sig)) return 0
     host.service.kill(host.pid, sig)
     host.afterJobControlAction()
     return 0
@@ -410,10 +401,14 @@ export function createManagedSignalBackend(
       checkedSignalNumber(sig)
       const parsed = parseSignalMode(sig, mode)
       if (!parsed) return -ProcessErrno.INVAL
+      if (member && parsed.baseMode !== RuntimeSignalMode.RAISE) {
+        if (parsed.baseMode !== RuntimeSignalMode.QUERY) return -ProcessErrno.INVAL
+        return host.service.signalDisposition?.(host.pid, sig, parsed.baseMode) ?? -ENOSYS
+      }
       if (parsed.baseMode === RuntimeSignalMode.QUERY) {
         return signalDisposition(host.signalView.signals.signalState, sig)
       }
-      if (processWide && parsed.baseMode === RuntimeSignalMode.RAISE && catchable(sig))
+      if (processWide && parsed.baseMode === RuntimeSignalMode.RAISE && isCatchableSignal(sig))
         return raiseProcessWide(sig)
       if (!host.inChildMode() && isJobControlSignal(sig)) {
         return jobControlSignal(sig, parsed.baseMode)
@@ -470,7 +465,6 @@ export function createManagedSignalBackend(
 
   const signalMaskImport = (how: number, setPtr: number, oldPtr: number): number =>
     host.runResult(() => {
-      if (host.threadMember) return -ENOSYS
       host.checkFatal()
       const noDispatch = (how & RuntimeSigmaskFlags.NO_DISPATCH) !== 0
       const baseHow = how & ~RuntimeSigmaskFlags.NO_DISPATCH
@@ -496,7 +490,6 @@ export function createManagedSignalBackend(
 
   const claimSignal = (infoPtr: number): number =>
     host.runResult(() => {
-      if (host.threadMember) return -ENOSYS
       if (processWide) return -ProcessErrno.INVAL
       // Validate output span before consuming any signal.
       host.view(infoPtr, RAW_SIGINFO_BYTES)
@@ -528,7 +521,6 @@ export function createManagedSignalBackend(
 
   const sigsuspend = (maskPtr: number, maskLen: number): number =>
     host.runResult(() => {
-      if (host.threadMember) return -ENOSYS
       if (processWide) return -ProcessErrno.INVAL
       const len = maskLen >>> 0
       if (len !== 0 && len !== SIGSET_BYTES) return -ProcessErrno.INVAL
@@ -594,7 +586,7 @@ export function createManagedSignalBackend(
         dataViewSetBigUint64(
           host.view(ptr, SIGSET_BYTES),
           0,
-          blockedPendingSignals(host.signalView.signals.signalState),
+          member ? 0n : blockedPendingSignals(host.signalView.signals.signalState),
           true,
         )
         return 0

@@ -25,6 +25,8 @@ export const programToolSources = [
   "wasm-format.ts",
   "program-optimize.ts",
   "program-derivation.ts",
+  "program-preparation.ts",
+  "wasm-function-imports.ts",
   "program-symbols.ts",
 ] as const
 

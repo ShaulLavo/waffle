@@ -516,7 +516,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     expect(wasi.descriptors.get(3)?.preopen).toBe("/")
   })
 
-  test("R1-F1: createRuntime() exec forwards requested cwd to stageSuccessor", async () => {
+  test("R1-F1: createRuntime() exec forwards requested cwd to reserveSuccessor", async () => {
     const KernelWorker = kernelWorkerClass()
     const guestWorkers: {
       request?: RuntimeWorkerRequest

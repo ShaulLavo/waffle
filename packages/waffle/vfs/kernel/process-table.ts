@@ -1,3 +1,4 @@
+import type { KernelSystemInfo } from "../../core/filesystem.js"
 import {
   openRequestedWasiRights,
   RIGHTS_ALL,
@@ -25,6 +26,7 @@ import {
   OfdResourceKind,
 } from "./ofd.js"
 import type { FifoPipes, FifoTable } from "./fifo.js"
+import { ExecReservation, type ExecSelection, type ExecSnapshot } from "./exec-successor.js"
 import type { EndpointHoldHooks } from "./endpoint-holds.js"
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js"
 import {
@@ -47,6 +49,7 @@ import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-
 import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js"
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
 
+const KERNEL_RELEASE = "6.12.0"
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 const ROOT_BYTES = new Uint8Array([0x2f])
 const DOT_BYTES = new Uint8Array([0x2e])
@@ -75,6 +78,8 @@ export interface FsContext {
   alive: boolean
   /** Hidden from procfs until `publishProcess`: a spawn or exec successor that can still fail. */
   staged?: boolean
+  /** Present until a reserved exec context has been populated or rolled back. */
+  exec?: ExecReservation
   /** Host port whose `spawnFds` created this record; cleared when a lane adopts it. */
   pendingPort?: number
 }
@@ -275,6 +280,8 @@ export class FsContextTable {
   private readonly endpointHolds: EndpointHoldHooks | undefined
   private readonly fifoPipes: (() => FifoPipes | undefined) | undefined
   private readonly clock: KernelClock
+  /** Boot facts shared by the libc requests and every procfs mount. */
+  readonly systemInfo: KernelSystemInfo
   /** The FIFOs open now, across every process: loaded on the first FIFO open. */
   private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
@@ -293,6 +300,10 @@ export class FsContextTable {
     this.onContextInherited = options?.onContextInherited
     this.onContextRetired = options?.onContextRetired
     this.clock = options?.clock ?? workerClock
+    this.systemInfo = {
+      cpus: navigator.hardwareConcurrency,
+      release: KERNEL_RELEASE,
+    }
   }
   /** The FIFOs open now, across every process. The table loads on the first FIFO open. */
   fifos(): Promise<FifoTable> {
@@ -385,11 +396,75 @@ export class FsContextTable {
     return proc
   }
 
+  /** Admit an exec without copying slots. The attached successor stays private until publish. */
+  async reserveExec(
+    sourceContext: number,
+    childContext: number,
+    selection: ExecSelection,
+    port: number,
+    image?: ImageRecord,
+  ): Promise<readonly number[]> {
+    this.admitImage(image)
+    const source = this.requireProcess(sourceContext)
+    this.assertUnusedContext(childContext)
+    this.assertContextAvailable(childContext)
+    const exec = new ExecReservation(source, selection)
+    const child = this.createStaged(
+      {
+        context: childContext,
+        ...inheritedLineage(source),
+        caller: source.caller,
+        image: image ?? source.image,
+      },
+      undefined,
+      sourceContext,
+    )
+    child.fds.setStaged(true)
+    child.exec = exec
+    child.pendingPort = port
+    try {
+      // Relative executable lookup uses this retained directory while admission is pending.
+      if (source.cwdRef) child.cwdRef = this.engine.cloneRetainedDirectory(source.cwdRef)
+      await exec.reserve(child)
+      if (!child.alive) throw new VfsErrnoError(Errno.ESRCH, "Exec reservation retired")
+      return exec.targets
+    } catch (error) {
+      await this.retireContext(childContext)
+      throw error
+    }
+  }
+
+  /** Consume one reservation. Read slots, credentials and cwd together, before the first wait. */
+  async populateExec(context: number): Promise<ExecSnapshot | undefined> {
+    const child = this.requireProcess(context)
+    const exec = child.exec
+    if (!exec || child.pendingPort !== undefined || !exec.source.alive)
+      throw new VfsErrnoError(Errno.ESRCH, "No attached exec reservation")
+    const source = exec.source
+    const slots = exec.populate(child.fds)
+    child.fds.finishExecHolds()
+    if (!slots) {
+      child.exec = undefined
+      return
+    }
+    child.caller = cloneCaller(source.caller, context)
+    const previous = child.cwdRef
+    child.cwdRef = source.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined
+    child.cwdGeneration++
+    await Promise.all([
+      source.fds.inheritHolds(child.fds, child.taskPid),
+      this.releaseCwdSnapshot(previous),
+    ])
+    const stagedCwd = await this.reconstructCwd(context)
+    child.exec = undefined
+    return { slots, stagedCwd }
+  }
+
   /**
-   * Spawn and exec successors: clone the listed fds of a live source into a new staged record
+   * Spawn: clone the listed fds of a live source into a new staged record
    * pending under `port`, each at its `targets` entry (`0..n-1` when absent). A spawned child
-   * runs for `task`; without one the record is the source's exec successor and keeps its task
-   * and start time. The record runs `image`, or the source's without one. Every entry is checked
+   * runs for `task` with a new start time. The record runs `image`, or the source's without one.
+   * Every entry is checked
    * before any is retained, so a refused request retains nothing and leaves no record. A held pipe
    * end gets the record's own ring reference (`inheritHolds`); a refused reference retires the
    * record. Resolves to the child fds, in request order.
@@ -408,7 +483,7 @@ export class FsContextTable {
     const source = this.requireProcess(sourceContext)
     this.assertUnusedContext(childContext)
     this.assertContextAvailable(childContext)
-    const lineage = lineageOf(childContext, task, source)
+    const lineage = spawnLineage(childContext, task)
     const table = source.fds.cloneSelected(fds, {
       lockOwnerPid: lineage.lockOwner,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
@@ -448,6 +523,7 @@ export class FsContextTable {
     source: FsContext,
     child: FsContext,
     keep?: readonly number[],
+    fork = false,
   ): Promise<void> {
     try {
       await source.fds.inheritHolds(child.fds, child.taskPid, keep)
@@ -456,16 +532,14 @@ export class FsContextTable {
       }
     } catch (err) {
       child.fds.retireHolds()
-      await this.retireContext(child.context).catch(() => {})
-      throw err
+      return rejectStage(err, this.retireContext(child.context), fork)
     }
   }
 
   /**
    * The record a spawned lane attaches to. `adopt` takes a live pending record as it is; `create`
    * makes a staged one only when the context has no record at all, not even a tombstone. A
-   * created record runs for `task`, or without one is its source's exec successor and keeps the
-   * source's task, lock owner and start time. It runs `image`, or the source's without one.
+   * created record is a new process. An exec always adopts its reserved context.
    */
   claimSpawned(
     context: number,
@@ -490,7 +564,7 @@ export class FsContextTable {
       return this.createStaged(
         {
           context,
-          ...lineageOf(context, task, source),
+          ...spawnLineage(context, task),
           caller: { ...caller, umask },
           image: image ?? source?.image,
           cwdRef: childCwd,
@@ -525,12 +599,11 @@ export class FsContextTable {
         }
       }
     }
-    const lineage = lineageOf(
-      req.childContext,
-      req.sameTask ? undefined : (req.task ?? NO_TASK_BINDING),
-      parent,
-    )
-    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner)
+    const lineage = req.sameTask
+      ? inheritedLineage(parent)
+      : spawnLineage(req.childContext, req.task)
+    const fork = isPrivateForkStage(req)
+    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner, fork)
     childFds.setStaged(true)
     let childCwd: RetainedDirRef | undefined
     let staged: FsContext
@@ -549,11 +622,10 @@ export class FsContextTable {
       )
       staged.pendingPort = req.port
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
-      void childFds.retireContext().catch(() => {})
-      throw err
+      const cleanup = joinReleases([this.releaseCwdSnapshot(childCwd), childFds.retireContext()])
+      return rejectStage(err, cleanup, fork)
     }
-    await this.inheritHolds(parent, staged, stagedEndpointFds(req))
+    await this.inheritHolds(parent, staged, fork ? undefined : stagedEndpointFds(req), fork)
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
@@ -594,8 +666,7 @@ export class FsContextTable {
         ...(stagedCwd === undefined ? {} : { stagedCwd }),
       }
     } catch (err) {
-      await this.retireContext(staged.context).catch(() => {})
-      throw err
+      return rejectStage(err, this.retireContext(staged.context), fork)
     }
   }
 
@@ -988,7 +1059,7 @@ export class FsContextTable {
   /** Make a live staged record visible. A record that already exited stays gone. */
   publishProcess(context: number): void {
     const proc = this.processes.get(context)
-    if (!proc?.alive || !proc.staged) return
+    if (!proc?.alive || !proc.staged || proc.exec) return
     proc.staged = false
     proc.fds.commitStaged()
   }
@@ -1420,13 +1491,18 @@ export class FsContextTable {
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
     const pending = this.exiting.get(proc)
-    if (pending || !proc.alive) return pending ?? Promise.resolve()
+    if (pending) return pending
+    if (!proc.alive) return this.retiringByKey.get(proc.contextKey) ?? Promise.resolve()
     const { promise, resolve, reject } = Promise.withResolvers<void>()
-    const tracked = promise.finally(() => {
-      this.exiting.delete(proc)
-      if (this.retiringByKey.get(proc.contextKey) === tracked) {
+    // A failed stage reply may be followed by rollback by key. Keep failed cleanup
+    // joinable on the tombstone so the second caller cannot mistake it for success.
+    const tracked = promise.finally(() => this.exiting.delete(proc))
+    const forget = () => {
+      if (this.retiringByKey.get(proc.contextKey) === tracked)
         this.retiringByKey.delete(proc.contextKey)
-      }
+    }
+    void tracked.then(forget, () => {
+      if (!proc.staged) forget()
     })
     this.exiting.set(proc, tracked)
     this.retiringByKey.set(proc.contextKey, tracked)
@@ -1442,6 +1518,7 @@ export class FsContextTable {
     const { context } = proc
     for (const listener of Array.from(this.leavingListeners)) listener(proc)
     proc.alive = false
+    proc.exec = undefined
     for (const listener of Array.from(this.contextReleaseListeners)) {
       listener(proc.contextKey)
     }
@@ -1486,7 +1563,7 @@ export class FsContextTable {
 
   async exitAll(): Promise<void> {
     const exits = Array.from(this.processes.keys(), (context) => this.exitProcess(context))
-    await Promise.all(exits.concat(Array.from(this.exiting.values())))
+    await joinReleases(exits.concat(Array.from(this.exiting.values())))
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
@@ -1515,6 +1592,23 @@ export class FsContextTable {
   }
 }
 
+async function joinReleases(releases: readonly Promise<void>[]): Promise<void> {
+  const settled = await Promise.allSettled(releases)
+  const failed = settled.find((result) => result.status === "rejected")
+  if (failed) throw failed.reason
+}
+
+/** Spawn reports the operation's errno. A fork cannot report a recoverable error
+ * without proof of rollback. Failed retirements stay joinable by context key. */
+async function rejectStage(error: unknown, cleanup: Promise<void>, fork: boolean): Promise<never> {
+  try {
+    await cleanup
+  } catch (failure) {
+    if (fork) throw failure
+  }
+  throw error
+}
+
 /** The task a context runs for, the owner of its POSIX locks, and a kept start time. */
 interface Lineage {
   readonly task: TaskBinding
@@ -1530,18 +1624,9 @@ function inheritedLineage(source: FsContext): Lineage {
   return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid, started: source.started }
 }
 
-/**
- * A new context runs for `task` when it names one; without one it is `source`'s exec successor,
- * and with neither it runs for no task.
- */
-function lineageOf(
-  context: number,
-  task: TaskBinding | undefined,
-  source: FsContext | undefined,
-): Lineage {
-  if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) }
-  if (source) return inheritedLineage(source)
-  return { task: NO_TASK_BINDING, lockOwner: lockOwnerOf(context, NO_TASK) }
+/** A spawn starts a new process, including when the caller has no owner task. */
+function spawnLineage(context: number, task: TaskBinding = NO_TASK_BINDING): Lineage {
+  return { task, lockOwner: lockOwnerOf(context, task.taskPid) }
 }
 
 /** The task a context runs for, as its exec successor inherits it. */
@@ -1552,6 +1637,20 @@ function taskOf(proc: FsContext): TaskBinding {
 /** The context a bigint context key names; a key no context can have names none. */
 function contextOfKey(key: bigint): number {
   return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
+}
+
+/** Only a new task keeping its whole table and close-on-exec flags continues the same image. */
+function isPrivateForkStage(req: StageContextRequest): boolean {
+  return (
+    req.dropCloexec === false &&
+    !req.sameTask &&
+    req.task !== undefined &&
+    req.image === undefined &&
+    !req.actions?.length &&
+    !req.preopens?.length &&
+    req.sourceFds === undefined &&
+    req.endpointFds === undefined
+  )
 }
 
 /** The fds whose held pipe ends a staged child keeps by slot (`StageContextRequest.endpointFds`). */
@@ -1566,8 +1665,9 @@ function cloneStageFds(
   parentFds: ProcessFdTable,
   req: StageContextRequest,
   lockOwnerPid: number,
+  keepReservations: boolean,
 ): ProcessFdTable {
-  const options = { lockOwnerPid }
+  const options = { lockOwnerPid, keepReservations }
   if (req.sourceFds === undefined) return parentFds.cloneForFork(options)
   if (req.heldFds) return parentFds.cloneHeld(req.sourceFds, options)
   return parentFds.cloneSelectedExact(req.sourceFds, options)

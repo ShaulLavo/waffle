@@ -286,7 +286,10 @@ function terminalReleases(owner: TtyOwner) {
 }
 
 /** What lane B's image carries besides its owner area (`RelayLaneOptions`). */
-export type TtyLaneOptions = Pick<RelayLaneOptions, "bootstrapClaim" | "releaseGate">
+export interface TtyLaneOptions extends Pick<RelayLaneOptions, "bootstrapClaim" | "releaseGate"> {
+  /** Share the process owner's registry with a real pipe created by the test. */
+  readonly registry?: PipePublicationRegistry
+}
 
 export async function withTtyLanes(
   run: (lanes: TtyLanes) => Promise<void>,
@@ -294,6 +297,9 @@ export async function withTtyLanes(
 ): Promise<void> {
   const owner = new TtyOwner()
   const process = createWorkerProcessTransport({ capacity: 4 })
+  const registry =
+    options.registry ?? new PipePublicationRegistry({ processCapacity: 4, cellsPerProcess: 4 })
+  registry.registerProcess(process.pid)
   const shared = {
     table: allocateTtyTable(),
     doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES),
@@ -336,7 +342,7 @@ export async function withTtyLanes(
     pid: process.pid,
     contextKey: 0,
     identity: process.identity,
-    pipeRegistry: new PipePublicationRegistry({ processCapacity: 4, cellsPerProcess: 4 }).handle(),
+    pipeRegistry: registry.handle(),
     ttyTable: shared.table,
     vfsAllocator: new SharedArrayBuffer(8),
   })

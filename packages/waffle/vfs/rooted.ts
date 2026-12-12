@@ -1392,7 +1392,7 @@ class BoundedReaddirIterator implements AsyncIterator<readonly DirectoryEntry[]>
     checkInodeAccess(this.caller, target.inode, ACCESS_READ, this.mount.flags)
     this.dirInode = target.inode.ino
     this.host.retainMountRef(this.mount.id)
-    this.mount.driver.retainOpen(this.dirInode)
+    this.mount.driver.retainOpen(this.dirInode, target.inode)
     this.retained = true
   }
 

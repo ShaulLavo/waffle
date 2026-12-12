@@ -1,9 +1,10 @@
 // POSIX descriptor, wait and advisory lock checks for the shared libc's
 // process surface. Built natively and against the patched wasi-libc sysroot
-// with waffle-process.o and waffle-locks.o; both builds print the same lines
+// with the command profile, process and lock objects. Both builds print the same lines
 // (libc-process.expected).
 // Only spawning and exec differ between the two.
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -801,37 +802,55 @@ static void case_self_kill(void) {
   check(sigaction(SIGUSR1, &old, NULL) == 0, "restore SIGUSR1");
 }
 
-#ifdef __wasi__
-/** Reads up to `size - 1` bytes of `path` into `text` and ends it with a NUL. */
-static ssize_t read_text(const char *path, char *text, size_t size) {
-  int fd = open(path, O_RDONLY);
-  if (fd < 0)
-    return -1;
-  size_t used = 0;
-  ssize_t got;
-  while (used < size - 1 && (got = read(fd, text + used, size - 1 - used)) > 0)
-    used += (size_t)got;
-  close(fd);
-  text[used] = '\0';
-  return (ssize_t)used;
+/** Count Linux's processor records and per-CPU stat rows, including files larger than a page. */
+static long cpu_rows(const char *path, const char *prefix) {
+  FILE *file = fopen(path, "r");
+  check(file != NULL, path);
+  long count = 0;
+  char *line = NULL;
+  size_t capacity = 0;
+  size_t length = strlen(prefix);
+  while (getline(&line, &capacity, file) >= 0) {
+    if (strncmp(line, prefix, length) != 0 || !isdigit((unsigned char)line[length]))
+      continue;
+    char *end;
+    long cpu = strtol(line + length, &end, 10);
+    check(cpu == count && (*end == ' ' || *end == '\n'), "numbered CPU row");
+    count++;
+  }
+  free(line);
+  check(feof(file) && !ferror(file), "CPU rows complete");
+  fclose(file);
+  return count;
 }
 
-/** `/proc` reports the release and CPU count libc reports, so `uname -r` and `nproc` agree with it. */
-static void check_proc_agrees_with_libc(void) {
+static void case_system_info(void) {
   struct utsname name;
   check(uname(&name) == 0, "uname");
-  char release[sizeof name.release + 2];
-  check(read_text("/proc/sys/kernel/osrelease", release, sizeof release) > 0, "read osrelease");
-  release[strcspn(release, "\n")] = '\0';
-  check(strcmp(release, name.release) == 0, "osrelease is uname's release");
-  char cpuinfo[4096];
-  check(read_text("/proc/cpuinfo", cpuinfo, sizeof cpuinfo) > 0, "read cpuinfo");
-  long processors = 0;
-  for (const char *line = cpuinfo; (line = strstr(line, "processor\t:")) != NULL; line++)
-    processors++;
-  check(processors == sysconf(_SC_NPROCESSORS_ONLN), "cpuinfo lists sysconf's CPU count");
+  FILE *file = fopen("/proc/sys/kernel/osrelease", "r");
+  check(file != NULL, "open osrelease");
+  char release[sizeof name.release + 1];
+  check(fgets(release, sizeof release, file) != NULL, "read osrelease");
+  check(fgetc(file) == EOF && !ferror(file), "one osrelease line");
+  fclose(file);
+  size_t length = strcspn(release, "\n");
+  check(length > 0 && release[length] == '\n', "terminated release");
+  release[length] = '\0';
+  check(strcmp(name.release, release) == 0, "uname release");
+  say("uname -r matches /proc/sys/kernel/osrelease\n");
+
+  long online = sysconf(_SC_NPROCESSORS_ONLN);
+  check(online > 0 && online == sysconf(_SC_NPROCESSORS_CONF), "sysconf CPU counts");
+  check(cpu_rows("/proc/cpuinfo", "processor\t: ") == online, "cpuinfo processors");
+  check(cpu_rows("/proc/stat", "cpu") == online, "stat CPUs");
+#ifdef __wasi__
+  const char *expected = getenv("WAFFLE_TEST_CPUS");
+  check(expected && online == strtol(expected, NULL, 10), "host CPU count");
+#endif
+  say("sysconf online and configured CPUs match processor and cpuN rows\n");
 }
 
+#ifdef __wasi__
 // Waffle's documented limits. Linux accepts these calls, so they print nothing and are not
 // compared with native output; a mismatch fails the run through check().
 static void check_waffle_limits(void) {
@@ -853,7 +872,6 @@ static void check_waffle_limits(void) {
   check(kill(-1, 0) == -1 && errno == ENOSYS, "kill(-1, 0) is ENOSYS");
   errno = 0;
   check(kill(-1, SIGUSR1) == -1 && errno == ENOSYS, "kill(-1, SIGUSR1) is ENOSYS");
-  check_proc_agrees_with_libc();
 }
 #endif
 
@@ -879,6 +897,7 @@ int main(int argc, char **argv) {
   case_flock();
   case_lock_errors();
   case_self_kill();
+  case_system_info();
 #ifdef __wasi__
   check_waffle_limits();
 #endif

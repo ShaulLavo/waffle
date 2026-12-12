@@ -98,8 +98,16 @@ last snapshot, since a closed page may exit before sending an update.
 - A failed listening hook rolls back the reservation and preview registration
   through the stopped hook. Caller request accessors are read before admission;
   revocation from an accessor or hook cannot create a new listener or connection.
+- Closing a raw preview connection stops new writes immediately. Loopback TCP sends the
+  queued bytes in order before EOF, waiting for the server to read if its receive window
+  fills. Disposing the client or rejecting a pending receipt interrupts that wait. A final
+  HTTP response can end an upload early, even when the server stops reading the request.
 - Shutdown sends EOF in one direction; replies can still travel in the other.
-  Full close makes later peer writes fail. Bytes already written precede EOF.
+  After a clean TCP close the first nonempty peer write succeeds and draws a reset. Later
+  writes fail with `EPIPE`. Normal HTTP completion and orderly WebSocket close use this path.
+  Cancelling a virtual fetch, rejecting a receipt or disposing the client resets the connection.
+  The server sees `ECONNRESET` once, or `EPIPE` if it received FIN first. A partial send still
+  returns the number of bytes accepted.
 - Closing a listener resets queued accepts, which read `ECONNRESET` as in Linux, but does not
   close accepted sockets.
   Closing an accepted socket does not stop its listener.

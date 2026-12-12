@@ -30,7 +30,6 @@ import {
   readDeterministicTarGz,
   readDeterministicTarGzEntries,
   reconstructFromSourceArchive,
-  REQUIRED_WASM_BUILD_TOOLS,
   sourceArchiveFilename,
   wasmBuildToolsAt,
   verifyCorrespondingSourceArchive,
@@ -39,7 +38,8 @@ import {
   type CorrespondingSourceReceipt,
   type TarEntry,
 } from "./program-source-archive.ts"
-import { preparedReference, wafflifyPreparation } from "./program-wafflify.ts"
+import { preparedReference } from "./program-preparation.ts"
+import { wafflifyPreparation } from "./program-wafflify.ts"
 
 const repository = resolve(import.meta.dirname, "..")
 let scratch = ""
@@ -104,6 +104,18 @@ function resealSourceArchive(
       manifestSha256: sha256(manifestBytes),
     },
   }
+}
+
+function withoutBuildInput(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  receipt: CorrespondingSourceReceipt,
+  path: string,
+) {
+  const stripped = new Map(entries)
+  expect(stripped.delete(`repo/${path}`)).toBe(true)
+  const buildInputs = manifest.buildInputs.filter((item) => item.path !== path)
+  return resealSourceArchive(stripped, { ...manifest, buildInputs }, receipt)
 }
 
 describe("content-addressed corresponding source archive", () => {
@@ -1848,6 +1860,8 @@ describe("content-addressed corresponding source archive", () => {
       return existsSync(full) && statSync(full).isFile() ? readFileSync(full) : undefined
     }).files
     for (const path of [
+      "tools/program-preparation.ts",
+      "tools/wasm-function-imports.ts",
       "tools/runtime-source.ts",
       "packages/waffle/interrupt/prepared.ts",
       "packages/waffle/interrupt/rewriter-internal.ts",
@@ -1868,7 +1882,8 @@ describe("content-addressed corresponding source archive", () => {
       `${JSON.stringify(manifest, null, 2)}\n`,
     )
     writeFileSync(resolve(repo, "packages/sample/LICENSE"), "MIT\n")
-    const canonical = "export const SharedValue = 42;\n"
+    const canonical = 'export { SharedValue } from "./fixture-value.ts"\n'
+    writeFileSync(resolve(repo, "tools/fixture-value.ts"), "export const SharedValue = 42\n")
     writeFileSync(resolve(repo, "packages/waffle/memory/wasm-format.ts"), canonical)
     symlinkSync("../packages/waffle/memory/wasm-format.ts", resolve(repo, "tools/wasm-format.ts"))
     writeFileSync(
@@ -1912,10 +1927,15 @@ describe("content-addressed corresponding source archive", () => {
       assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const archive = resolve(outDir, receipt.filename)
-    verifyCorrespondingSourceArchive(archive, "@waffle-os/sample", receipt, [], spdx, {
-      repoRoot: repo,
-      sourceDirectory: "packages/sample",
-    })
+    const context = { repoRoot: repo, sourceDirectory: "packages/sample" }
+    const verified = verifyCorrespondingSourceArchive(
+      archive,
+      manifest.name,
+      receipt,
+      [],
+      spdx,
+      context,
+    )
     const parsed = readDeterministicTarGzEntries(readFileSync(archive), "linked-tool-archive")
     expect(parsed.files.get("repo/tools/wasm-format.ts")?.toString("utf8")).toBe(canonical)
     const extracted = resolve(scratch, "linked-tool-extracted")
@@ -1926,12 +1946,26 @@ describe("content-addressed corresponding source archive", () => {
     }
     const loaded = await import(resolve(extracted, "repo/tools/program-optimize.ts"))
     expect(loaded.optimized).toBe(42)
+
+    const forged = withoutBuildInput(parsed.files, verified, receipt, "tools/fixture-value.ts")
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        forged.outer,
+        manifest.name,
+        forged.receipt,
+        [],
+        spdx,
+        context,
+      ),
+    ).toThrow("omits tracked file tools/fixture-value.ts")
   })
 
-  test("archiving a historical commit hashes transformer files from sourceCommit, not working tree", () => {
+  test("Wasm archives follow tool imports and hash transformer files at the source commit", () => {
     const repo = resolve(scratch, "historical-transformer-repo")
     mkdirSync(resolve(repo, "packages/sample"), { recursive: true })
-    mkdirSync(resolve(repo, "tools"), { recursive: true })
+    for (const path of wasmBuildToolsAt(repository)) {
+      cpSync(resolve(repository, path), resolve(repo, path), { dereference: true })
+    }
     writeFileSync(
       resolve(repo, "packages/sample/package.json"),
       `${JSON.stringify({ name: "@waffle-os/sample", version: "0.0.0", license: "MIT" }, null, 2)}\n`,
@@ -1940,6 +1974,9 @@ describe("content-addressed corresponding source archive", () => {
     writeFileSync(resolve(repo, "tools/program-derivation.ts"), "// derivation\n")
     writeFileSync(resolve(repo, "tools/program-build-tools.ts"), "// historical build-tools v1\n")
     writeFileSync(resolve(repo, "tools/program-optimize.ts"), "// historical optimize v1\n")
+    writeFileSync(resolve(repo, "tools/fixture-sibling.ts"), 'export * from "./fixture-leaf.ts"\n')
+    writeFileSync(resolve(repo, "tools/fixture-leaf.ts"), "export const value = 42\n")
+    writeFileSync(resolve(repo, "tools/unrelated.ts"), "export const unused = true\n")
     execFileSync("git", ["init", "-q"], { cwd: repo })
     execFileSync("git", ["config", "user.name", "Waffle Test"], { cwd: repo })
     execFileSync("git", ["config", "user.email", "test@waffle.invalid"], { cwd: repo })
@@ -1950,13 +1987,19 @@ describe("content-addressed corresponding source archive", () => {
 
     // Advance HEAD and working tree so transformer files differ from historicalCommit.
     writeFileSync(resolve(repo, "tools/program-build-tools.ts"), "// newer build-tools v2\n")
-    writeFileSync(resolve(repo, "tools/program-optimize.ts"), "// newer optimize v2\n")
+    writeFileSync(resolve(repo, "tools/program-optimize.ts"), 'import "./fixture-sibling.ts"\n')
     execFileSync("git", ["add", "."], { cwd: repo })
     execFileSync("git", ["commit", "-q", "-m", "newer commit"], { cwd: repo })
+    const newerCommit = git(repo, ["rev-parse", "HEAD"])
+    writeFileSync(resolve(repo, "tools/fixture-sibling.ts"), 'import "./unrelated.ts"\n')
 
     const packed = resolve(scratch, "historical-sample-packed")
     mkdirSync(packed, { recursive: true })
     writeFileSync(resolve(packed, "LICENSE"), "MIT\n")
+    const wasm = Buffer.from("0061736d01000000", "hex")
+    writeFileSync(resolve(packed, "guest.wasm"), wasm)
+    writeFileSync(resolve(packed, "THIRD_PARTY_NOTICES.txt"), wasiLibcNotices())
+    const artifacts = [{ path: "guest.wasm", bytes: wasm.length, sha256: sha256(wasm) }]
     const pkgManifest = JSON.parse(
       readFileSync(resolve(repo, "packages/sample/package.json"), "utf8"),
     )
@@ -1967,29 +2010,29 @@ describe("content-addressed corresponding source archive", () => {
       sourceRoot: resolve(repo, "packages/sample"),
       packedRoot: packed,
       manifest: pkgManifest,
-      artifacts: [],
+      artifacts,
       inBaseClosure: false,
       allowCopyleftFamilies: new Set(),
     })
     const outDir = resolve(scratch, "historical-transformer-out")
-    const receipt = buildCorrespondingSourceArchive({
+    const options = {
       repoRoot: repo,
       packageName: "@waffle-os/sample",
       sourceDirectory: "packages/sample",
-      sourceCommit: historicalCommit,
       sourceTree: historicalTree,
       packedRoot: packed,
       manifest: pkgManifest,
       spdx,
-      artifacts: [],
+      artifacts,
       destinationDir: outDir,
       assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
-    })
+    }
+    const receipt = buildCorrespondingSourceArchive({ ...options, sourceCommit: historicalCommit })
     const verified = verifyCorrespondingSourceArchive(
       resolve(outDir, receipt.filename),
       "@waffle-os/sample",
       receipt,
-      [],
+      artifacts,
       spdx,
       { repoRoot: repo, sourceDirectory: "packages/sample" },
     )
@@ -1999,6 +2042,31 @@ describe("content-addressed corresponding source archive", () => {
     expect(verified.toolchain.transformer.optimizerSourceSha256).toBe(
       sha256("// historical optimize v1\n"),
     )
+    expect(verified.buildInputs.map((item) => item.path)).not.toContain("tools/fixture-sibling.ts")
+
+    const newer = buildCorrespondingSourceArchive({ ...options, sourceCommit: newerCommit })
+    const bytes = readFileSync(resolve(outDir, newer.filename))
+    const current = verifyCorrespondingSourceBytes(
+      bytes,
+      options.packageName,
+      newer,
+      artifacts,
+      spdx,
+    )
+    const entries = readDeterministicTarGz(bytes)
+    expect(entries.has("repo/tools/unrelated.ts")).toBe(false)
+    for (const path of ["tools/fixture-sibling.ts", "tools/fixture-leaf.ts"]) {
+      const forged = withoutBuildInput(entries, current, newer, path)
+      expect(() =>
+        verifyCorrespondingSourceBytes(
+          forged.outer,
+          options.packageName,
+          forged.receipt,
+          artifacts,
+          spdx,
+        ),
+      ).toThrow(`missing required Wasm build input ${path}`)
+    }
   })
 
   test("corresponding source verification rejects bogus Cargo/repo/tools license refs and duplicate components", async () => {
@@ -2643,7 +2711,7 @@ describe("content-addressed corresponding source archive", () => {
       inputs.workspace,
       crateFiles,
     )
-    for (const rel of copied) {
+    for (const rel of new Set(copied)) {
       mkdirSync(resolve(repo, rel, ".."), { recursive: true })
       cpSync(resolve(repository, rel), resolve(repo, rel), { dereference: true })
     }
@@ -2652,7 +2720,8 @@ describe("content-addressed corresponding source archive", () => {
     cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(pkgDir, "LICENSE"))
     writeFileSync(
       resolve(pkgDir, "scripts/prepare.ts"),
-      'export { preparedReference, wafflifyPreparation } from "../../../tools/program-wafflify.ts";\n',
+      'export { preparedReference } from "../../../tools/program-preparation.ts";\n' +
+        'export { wafflifyPreparation } from "../../../tools/program-wafflify.ts";\n',
     )
     writeFileSync(resolve(pkgDir, "src/guest.wasm"), cappedWasiFixture)
     const pkgManifest = {
@@ -2753,6 +2822,7 @@ describe("content-addressed corresponding source archive", () => {
         verifyCorrespondingSourceBytes(outer, pkgManifest.name, forgedReceipt, artifacts, spdx)
     }
     expect(verifyWithout("tools/program-wafflify.ts")).toThrow(/missing the preparing step/)
+    expect(verifyWithout("tools/program-preparation.ts")).toThrow("tools/program-preparation.ts")
     for (const path of [
       "tools/runtime-source.ts",
       "packages/waffle/memory/declarations.ts",
