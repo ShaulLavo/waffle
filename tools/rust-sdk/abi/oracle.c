@@ -11,6 +11,8 @@
 #include <sys/file.h>
 #include <sys/uio.h>
 #include <sys/ioctl.h>
+#include <termios.h>
+#include <pty.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>

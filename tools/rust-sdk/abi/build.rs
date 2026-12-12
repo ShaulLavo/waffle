@@ -151,6 +151,7 @@ fn main() {
         "waffle/net.rs",
         "waffle/process.rs",
         "waffle/spawn.rs",
+        "waffle/terminal.rs",
     ] {
         let path = root.join(file);
         println!("cargo:rerun-if-changed={}", path.display());
