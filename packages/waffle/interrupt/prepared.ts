@@ -7,7 +7,7 @@ import { ContinuationAbi } from "./continuation-abi.js"
 import type { FunctionRun } from "./functions.js"
 
 /** Revision of the tool's output this runtime loads (`wafflify::REVISION`). */
-export const WAFFLIFY_REVISION = 4
+export const WAFFLIFY_REVISION = 5
 
 /** Size and SHA-256 of a module's bytes. */
 interface PreparedIdentity {
