@@ -203,18 +203,19 @@ test(
         const staging = new ExecStaging(sharedFs, new WorkerPipeBroker(), { discard: () => codec })
         const transport = createWorkerProcessTransport({ pid: SOURCE_PID, job: 1, cwd: "/" })
         const successor = { ...transport, bindings: described.bindings, exactDescriptors: true }
-        const staged = await staging.stage(
+        const staged = await staging.reserve(
           successor,
           { ...transport, data: { filesystem: source } },
           described.resources,
           () => true,
         )
+        await staged.populate()
         staging.publish(successor)
         const image = await launchedLane(
           lanes,
           (successor.data as { readonly filesystem: VfsIdentity }).filesystem,
-          described.bindings,
-          staged.resources,
+          successor.bindings,
+          successor.resources,
         )
         // The source's own close leaves the successor's reference: its close is the last.
         expect(await binder.run(RelayLaneOp.CLOSE, write)).toEqual({ errno: SUCCESS })

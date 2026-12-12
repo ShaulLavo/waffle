@@ -28,6 +28,8 @@ const flags = [
   `--target=${target}`,
   "-std=c11",
   "-O2",
+  // Clang otherwise runs wasm-opt when it finds it on PATH, changing the pinned WASI imports.
+  "--no-wasm-opt",
   "-g0",
   "-Wall",
   "-Wextra",

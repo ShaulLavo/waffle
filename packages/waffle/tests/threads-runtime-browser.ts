@@ -1,9 +1,10 @@
+import { checkMovedNote, cwdHandshake } from "./threads-runtime-cwd.js"
 import { generatedRuntimeThreadModule } from "./threads-runtime-modules.js"
 import { createThreadRuntime } from "./threads-runtime-host.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import type { SharedGuestSnapshot } from "../memory/reservations.js"
 import { Signal, type ProcessExit } from "../proc/types.js"
-import type { RunningCommand } from "../proc/start-command.js"
+import type { RunningCommand, SpawnCommandOptions } from "../proc/start-command.js"
 import {
   expectedRuntimeExit,
   expectedRuntimeOutput,
@@ -164,7 +165,9 @@ export async function runThreadsRuntime(
     )
     // A stdin nothing writes: a thread reading it blocks until the process ends.
     const stdin = selected === "fatal-exit" ? new ReadableStream<Uint8Array>() : "closed"
-    const command = runtime.spawn(EXECUTABLE, [selected], { stdin })
+    const options: SpawnCommandOptions =
+      selected === "pair" ? await cwdHandshake(runtime.filesystem) : { stdin }
+    const command = runtime.spawn(EXECUTABLE, [selected], options)
     if (selected === "kill-start")
       images.onThreadBootstrap = () => void command.signal(Signal.SIGKILL)
     const driving = driver(selected, images, command)
@@ -182,6 +185,7 @@ export async function runThreadsRuntime(
     let regression = driven
     const output = decoder.decode(result.stdout.bytes)
     checkExit(selected, result.exit, output, decoder.decode(result.stderr.bytes), errors)
+    if (selected === "pair") await checkMovedNote(runtime.filesystem)
     regression = (await afterExit(selected, images, runtime)) ?? regression
     await until(
       () => backings()[0]?.phase === "awaiting-collection",
@@ -192,6 +196,8 @@ export async function runThreadsRuntime(
     const sharedGuests = backings()
     check(sharedGuests.length === 1, `expected one process backing, saw ${sharedGuests.length}`)
     checkBacking(sharedGuests[0], stock)
+    if (selected === "kill-start" && !local)
+      check(images.lifetimeReportMs.length === 1, "missing thread lifetime report at kill-start")
     check(images.memories.size === 1, "images mapped different native memories")
     check(
       Array.from(images.tids.keys()).every((worker) => images.stopped.has(worker)),
@@ -214,6 +220,7 @@ export async function runThreadsRuntime(
       workers: images.created.length,
       stopped: images.created.filter((worker) => images.stopped.has(worker)).length,
       threadImages: images.threadImages,
+      lifetimeReportMs: images.lifetimeReportMs,
       started: images.started.size,
       returned: images.returned.size,
       sharedGuests,

@@ -449,7 +449,7 @@ for (const delivered of [false, true]) {
       const connection = JSON.parse(decode(announcement.payload)).conn
       expect(
         records.filter((record) => record.handle === connection).map((record) => record.kind),
-      ).toEqual([Kind.Data, Kind.End])
+      ).toEqual(delivered ? [Kind.Data, Kind.End] : [Kind.End])
       expect(records.filter((record) => record.handle === 2)).toEqual([])
       expect(Reflect.get(helper, "fetches").size).toBe(0)
     } finally {

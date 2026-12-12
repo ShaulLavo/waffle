@@ -32,7 +32,7 @@ import type {
   PipeReservation,
 } from "../pipes.js"
 import type { SharedPipe } from "../pipe/shared-pipe.js"
-import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js"
+import type { SpawnSignalInit } from "../signals.js"
 import { spawnError } from "../start-failure.js"
 import {
   type CommandPrograms,
@@ -1436,10 +1436,7 @@ function commit(
       slot: reserved.slot,
       pid: reserved.pid,
     })
-    if (prepared.processKind === "thread") {
-      copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState)
-    }
-    const logicalPid = prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid
+    const logicalPid = childRow.processIdentity.pid
     addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow)
     if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
       image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`)

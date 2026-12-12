@@ -1,3 +1,4 @@
+import type { ExecSelection } from "../vfs/kernel/exec-successor.js"
 import { KernelEndpointLedger } from "../vfs/worker/kernel-endpoint-ledger.js"
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
 import {
@@ -102,6 +103,7 @@ import type {
   SpawnLane,
   SpawnedFilesystem,
   StagedSuccessor,
+  ReservedSuccessor,
 } from "./process-broker/contracts.js"
 import {
   createModuleWorker,
@@ -301,7 +303,7 @@ export class SharedFilesystem {
   private readonly opfsIo: PageOpfsIo | undefined
   private readonly kernelWorker: Worker
   private readonly activeWatches = new Set<() => void>()
-  /** Primary lanes attached through `connect` or `stageSuccessor`, keyed by lane id. */
+  /** Primary lanes attached through `connect` or `reserveSuccessor`, keyed by lane id. */
   private readonly lanes = new Map<number, VfsIdentity>()
   /** Per-lane 4-byte park word holds and owner-loss listeners. */
   private readonly parks = new SharedFsParkRegistry()
@@ -904,20 +906,14 @@ export class SharedFilesystem {
     return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, image)
   }
 
-  /**
-   * Exec admission: mint the successor's identity with a lane from this page's reservation,
-   * clone the kept kernel fds into its staged record, and attach its lane. The lane belongs to
-   * the page, not the source image. A failure undoes every step before it rejects.
-   */
-  async stageSuccessor(
+  /** Charge the lane, reserve the context and attach before any irreversible exec work. */
+  async reserveSuccessor(
     source: VfsIdentity,
-    keptFds: readonly number[],
+    selection: ExecSelection,
     cwd?: string,
-    keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
-    targets?: readonly number[],
     image?: ImageRecord,
-  ): Promise<StagedSuccessor> {
+  ): Promise<ReservedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       park?.release()
       throw new FilesystemError(11, "Filesystem is revoked or disposed")
@@ -946,26 +942,19 @@ export class SharedFilesystem {
         channel.port1.close()
         park?.release()
       }
-      // Tracked like a reap, so `drain` joins it; the lane stays ours until the kernel confirms.
-      await this.released(
-        this.track(
-          this.kernelReleasing(identity.contextKey, this.host.exitProcess(identity.contextKey)),
-        ),
-      )
+      // A rejected reservation created nothing or retired its own record. In particular,
+      // EEXIST must never exit the live process whose key collided with the request.
+      if (attaching) await this.exitSpawned(identity.contextKey)
       this.lanes.delete(identity.laneId)
       if (unclaimed) this.spareLane(identity)
     }
     try {
-      const kernelFds = keptFds.length
-        ? await this.host.spawnFds(
-            source.contextKey,
-            identity.contextKey,
-            keptFds,
-            keptIncarnations,
-            targets,
-            image,
-          )
-        : []
+      const kernelFds = await this.host.reserveExec(
+        source.contextKey,
+        identity.contextKey,
+        selection,
+        image,
+      )
       attaching = true
       const attachGeneration = beginLaneAttach(identity.sab)
       const parkSab = this.postingPark(identity.contextKey, identity.laneId, park)
@@ -975,7 +964,7 @@ export class SharedFilesystem {
         identity.contextKey,
         identity.sab,
         channel.port1,
-        keptFds.length ? "adopt" : "create",
+        "adopt",
         source.contextKey,
         source.caller,
         attachGeneration,
@@ -991,6 +980,7 @@ export class SharedFilesystem {
       return {
         identity,
         kernelFds,
+        populate: () => this.host.populateExec(identity.contextKey),
         ...(attached !== undefined ? { stagedCwd: attached.stagedCwd } : {}),
         publish,
         rollback,
@@ -1076,7 +1066,7 @@ export class SharedFilesystem {
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
       const publish = () =>
         void this.track(this.host.publishProcess(identity.contextKey)).catch(() => {})
-      return { identity, kernelFds: [], publish, rollback }
+      return { identity, publish, rollback }
     } catch (error) {
       const refusal = isVfsErrnoError(error)
         ? new FilesystemError(fsErrno(error), error.message)

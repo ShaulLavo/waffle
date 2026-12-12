@@ -572,8 +572,8 @@ export interface FilesystemDriver {
    */
   closeDescription?(inode: InodeId, access: DescriptionAccess): void | Promise<void>
 
-  /** Retain/release open references so unlinked open files stay alive as orphans. */
-  retainOpen(inode: InodeId): void
+  /** Pin an inode. A walk supplies its record, which can be visible only to that caller. */
+  retainOpen(inode: InodeId, record?: InodeRecord): void
   /** Atomically retain an open reference unless the inode is actively being reclaimed. */
   tryRetainOpen?(inode: InodeId): boolean
   releaseOpen(inode: InodeId): void

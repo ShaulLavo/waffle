@@ -1337,6 +1337,39 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
       expect(timers.activeProcessCount).toBe(0)
     }
 
+    // A surviving member keeps the timers alive but cannot take their notifications.
+    {
+      const { env, timers, row, logicalPid, threadRow, clock, tid, fatalEvents } =
+        spawnSiblingWithTimer()
+      const id = timers.timerCreate(
+        logicalPid,
+        TimerClock.MONOTONIC,
+        TimerNotify.SIGNAL,
+        Signal.SIGUSR1,
+        0,
+        0,
+      )
+      timers.timerSettime(
+        logicalPid,
+        id,
+        0,
+        { intervalSec: 0n, intervalNsec: 0, valueSec: 1n, valueNsec: 0 },
+        0n,
+      )
+      timers.itimerSet(logicalPid, ItimerWhich.REAL, {
+        intervalSec: 0n,
+        intervalUsec: 0n,
+        valueSec: 1n,
+        valueUsec: 0n,
+      })
+      claimOutcome(row.signals.outcome, { kind: "exited", code: 0 })
+      serveChildConfirmed(env.image.root, env.root.slot, env.root.pid, false)
+      clock.advanceMs(1000)
+      expect(fatalEvents).toEqual([])
+      expect(readOutcome(threadRow.signals.outcome)).toBeNull()
+      expect(timers.timerGettime(logicalPid, tid).valueSec).toBe(4n)
+    }
+
     // Case B: row-local fatal signal on thread while leader survives keeps timer alive.
     {
       const { env, timers, row, logicalPid, threadPid, threadRow, tid } = spawnSiblingWithTimer()

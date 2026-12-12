@@ -118,7 +118,7 @@ export type AuthorityRequest =
       readonly type: "spawnFds"
       readonly sourceContext: number
       readonly childContext: number
-      /** Absent: the child is the source's exec successor and keeps its task. */
+      /** The newly spawned process runs for this task, if any. */
       readonly task?: TaskBinding
       readonly fds: readonly number[]
       readonly expectedIncarnations?: readonly number[]

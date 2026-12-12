@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import { FilesystemError } from "../core/filesystem.js"
 import { ESTALE as WASI_ESTALE } from "../core/control/errno.js"
-import { createExecutableLeaseHandle, ExecutableRegistry } from "../proc/registry.js"
+import {
+  type AdapterExecution,
+  createExecutableLeaseHandle,
+  ExecutableRegistry,
+  ExecutionKind,
+} from "../proc/registry.js"
 import { compileLeasedWasm } from "../runtime/program-definition.js"
 import { exportWorkspaceArchive } from "../vfs/archive/export.js"
 import { replaceWholeFileIfMatches } from "../vfs/worker/conditional-write.js"
@@ -166,9 +171,8 @@ function execRegistry(engine: VfsEngine, onLeaseRelease: () => void = () => unde
   return new ExecutableRegistry({
     bindings: createEngineExecutableRegistry(engine).bindings,
     rawWasmAdapter: "waffle-preview1",
-    rawWasmExecution: Object.freeze({
-      kind: "guest",
-      threads: "refuse",
+    rawWasmExecution: Object.freeze<AdapterExecution>({
+      kind: ExecutionKind.GUEST,
       launch: () => {
         throw new Error("not launched by this test")
       },
