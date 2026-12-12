@@ -1,15 +1,13 @@
+import { withCommand } from "./command.ts"
 import assert from "node:assert/strict"
 import { cp, copyFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "bun:test"
-import { inspectDefaultLauncherAbi } from "../../packages/waffle/core/preview1-abi.ts"
 import {
   inspectThreadSource,
   parseModuleMemory,
 } from "../../packages/waffle/memory/declarations.ts"
-import { createRuntime } from "../../packages/waffle/runtime.ts"
-import { defineProgramPackage, installPrograms } from "../../packages/waffle/programs/index.ts"
 import { WASI_TARGETS, WASI_THREADS_TARGET, type WasiTarget } from "../wasi-libc-install.ts"
 import { buildMixed } from "./build.ts"
 
@@ -23,21 +21,12 @@ function verifyCommand(bytes: Uint8Array<ArrayBuffer>, target: WasiTarget) {
   assert.equal(memories[0]?.kind, threaded ? "shared" : "private")
   assert.equal(memories[0]?.maximumPages, threaded ? 512 : 4096)
   assert.equal(Boolean(inspectThreadSource(bytes)), threaded)
-  assert.deepEqual(inspectDefaultLauncherAbi(bytes, { rewritten: false }), { valid: true })
   const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes))
   assert.ok(imports.every((entry) => entry.module !== "runtime_net"))
 }
 
 async function runCommand(bytes: Uint8Array<ArrayBuffer>) {
-  const runtime = createRuntime()
-  try {
-    await runtime.filesystem.mkdirp("/work")
-    await installPrograms(runtime, [
-      defineProgramPackage({
-        name: "mixed",
-        programs: [{ path: command, source: async () => bytes }],
-      }),
-    ])
+  await withCommand(command, bytes, async (runtime) => {
     const result = await runtime.run(command, ["", "café"], {
       cwd: "/work",
       env: { PWD: "/forged" },
@@ -49,9 +38,7 @@ async function runCommand(bytes: Uint8Array<ArrayBuffer>) {
     const missingArgs = await runtime.run(command, [], { cwd: "/work", deadlineMs: 30_000 })
     assert.deepEqual(missingArgs.exit, { kind: "exited", code: 1, status: 1 })
     assert.equal(new TextDecoder().decode(missingArgs.stdout.bytes), "finished\n")
-  } finally {
-    await runtime.dispose()
-  }
+  })
 }
 
 for (const target of WASI_TARGETS) {

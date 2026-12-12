@@ -6,7 +6,7 @@ import {
   WasmValType,
 } from "./wasm-format.ts"
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts"
-import { pages, type WasmPages } from "./platform.js"
+import { pages, THREAD_MAX_MEMORY_PAGES, type WasmPages } from "./platform.js"
 import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js"
 
 export { decodeWasmLimits, type WasmLimits }
@@ -274,7 +274,7 @@ export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration |
     fail()
   const declaration = importedMemory!.declaration
   if (declaration.kind !== "shared") return fail()
-  const maximum = pages(Math.min(512, declaration.maximumPages))
+  const maximum = pages(Math.min(THREAD_MAX_MEMORY_PAGES, declaration.maximumPages))
   if (declaration.initialPages > maximum) fail()
   return Object.freeze({
     initialPages: declaration.initialPages,
