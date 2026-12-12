@@ -278,6 +278,11 @@ known, `exe`. `/proc` reads
 the process owner's rows directly, so a process appears as soon as its row is live and leaves when
 its parent reaps it.
 
+Between `fork()` and `exec` or exit, a child can read `/proc/self` and its own `/proc/<pid>`
+files. The child inherits its parent's process group and session. Other processes cannot look
+up the reserved pid. It joins the directory listing when the process owner publishes it at
+exec or exit.
+
 `status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
 the process's row. The state is one of:
 

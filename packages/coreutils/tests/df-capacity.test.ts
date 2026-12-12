@@ -39,9 +39,14 @@ test("df prerequisite: preview1 reports file size and preopen metadata, not capa
     const view = new DataView(memory.buffer)
     assert.equal(view.getUint8(80), 3)
     assert.equal(view.getUint32(132, true), 1)
-    const path = fs.resolve(fs.preopen("/"), "owned/input")
+    const authority = fs.preopen("/")
+    const path = fs.resolve(authority, "owned/input")
     assert.ok(typeof path !== "number" && path.node !== undefined)
-    const fd = openInode(wasi.descriptors, fs, path.node, "file", 0, 0, RIGHT_FD_FILESTAT_GET, 0n)
+    const fd = openInode(wasi.descriptors, fs, path.node, "file", 0, 0, {
+      authority,
+      base: RIGHT_FD_FILESTAT_GET,
+      inheriting: 0n,
+    })
     assert.ok(fd >= 0)
     assert.equal(fd_filestat_get(fd, 192), 0)
     assert.equal(view.getUint8(208), 4)

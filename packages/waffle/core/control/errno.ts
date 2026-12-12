@@ -15,6 +15,7 @@ export const EBADF = 8
 export const EBUSY = 10
 export const ECANCELED = 11
 export const ECHILD = 12
+export const ECONNABORTED = 13
 export const ECONNREFUSED = 14
 export const ECONNRESET = 15
 export const EDEADLK = 16
