@@ -9,5 +9,11 @@ pty-master-gone ERR|HUP
 pipe-open none
 pipe-reader-gone ERR
 pipe-writer-gone HUP
+pselect-except-hup EINTR
+select-quiet-read-except-hup EINTR
+select-except-closed EBADF
+pselect-mixed 1 read=1 except=0
+ppoll-mixed 4 none IN OUT HUP NVAL none
+poll-pri 1 HUP
 regular-file none
 closed-descriptor NVAL

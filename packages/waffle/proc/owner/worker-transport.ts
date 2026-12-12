@@ -1,6 +1,7 @@
 import type {
   Descriptor,
   DescriptorTable,
+  DescriptorRights,
   OpenDescription,
   Stream,
 } from "../../core/descriptors.js"
@@ -30,12 +31,9 @@ import {
   type ProcessKind,
 } from "../types.js"
 
-export interface WorkerDescriptorBinding {
+export interface WorkerDescriptorBinding extends DescriptorRights {
   fd: number
   reference: number
-  rightsBase: bigint
-  rightsInheriting: bigint
-  preopen?: string
 }
 
 /** A token owns one retained process endpoint, not a second reference on deserialization.

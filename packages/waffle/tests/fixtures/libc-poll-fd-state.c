@@ -1,6 +1,6 @@
 // A pollfd whose events are 0 waits only for an error, a hangup or a closed descriptor, and a
-// descriptor that is just readable or writable never wakes it. Natively this is Linux's poll;
-// as a Waffle command it is poll_oneoff's FD_STATE subscription (docs/host-abi.md#poll-state).
+// descriptor that is just readable or writable never wakes it. Both builds call libc. Waffle also
+// checks the raw FD_STATE event against the same result (docs/host-abi.md#poll-state).
 // Both builds must print fixtures/libc-poll-fd-state.expected.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -9,20 +9,19 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pty.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #ifdef __wasi__
 #include <wasi/api.h>
 #endif
 
-// The states reported whatever a pollfd asked for, by name.
-#define STATE_ERR 1
-#define STATE_HUP 2
-#define STATE_NVAL 4
 // How long a quiet descriptor is watched to show it does not wake the wait; it bounds nothing.
 #define QUIET_MS 50
 // A cap that only bounds a hang: a state that should fire does so at once.
@@ -45,7 +44,7 @@ static void fail(const char *what) {
 #define MARKED_NVAL 0x2000
 
 // The states that ended the wait on fd, or 0 when the wait ran out.
-static int wait_state(int fd, int timeout_ms) {
+static int raw_state(int fd, int timeout_ms) {
   __wasi_subscription_t subscriptions[2] = {
       {.userdata = FD_USERDATA, .u.tag = EVENTTYPE_FD_STATE, .u.u.fd_read.file_descriptor = fd},
       {.userdata = CLOCK_USERDATA,
@@ -73,33 +72,36 @@ static int wait_state(int fd, int timeout_ms) {
   __wasi_eventrwflags_t flags = event->fd_readwrite.flags;
   if ((flags & REVENTS) == 0) fail("unmarked FD_STATE event");
   int state = 0;
-  if (flags & MARKED_ERR) state |= STATE_ERR;
-  if (flags & MARKED_HUP) state |= STATE_HUP;
-  if (flags & MARKED_NVAL) state |= STATE_NVAL;
+  if (flags & MARKED_ERR) state |= POLLERR;
+  if (flags & MARKED_HUP) state |= POLLHUP;
+  if (flags & MARKED_NVAL) state |= POLLNVAL;
   if (!state) fail("FD_STATE fired without ERR, HUP or NVAL");
-  return state;
-}
-#else
-static int wait_state(int fd, int timeout_ms) {
-  struct pollfd entry = {.fd = fd, .events = 0};
-  int ready = poll(&entry, 1, timeout_ms);
-  if (ready < 0) fail("poll");
-  if (ready == 0) return 0;
-  int state = 0;
-  if (entry.revents & POLLERR) state |= STATE_ERR;
-  if (entry.revents & POLLHUP) state |= STATE_HUP;
-  if (entry.revents & POLLNVAL) state |= STATE_NVAL;
   return state;
 }
 #endif
 
+static void print_events(short events) {
+  if (events & ~(POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL)) fail("unexpected revents");
+  char names[32] = "";
+  if (events & POLLIN) strcat(names, "|IN");
+  if (events & POLLOUT) strcat(names, "|OUT");
+  if (events & POLLERR) strcat(names, "|ERR");
+  if (events & POLLHUP) strcat(names, "|HUP");
+  if (events & POLLNVAL) strcat(names, "|NVAL");
+  printf(" %s", events == 0 ? "none" : names + 1);
+}
+
 static void state_line(const char *label, int fd, int timeout_ms) {
-  int state = wait_state(fd, timeout_ms);
-  char names[16] = "";
-  if (state & STATE_ERR) strcat(names, "|ERR");
-  if (state & STATE_HUP) strcat(names, "|HUP");
-  if (state & STATE_NVAL) strcat(names, "|NVAL");
-  printf("%s %s\n", label, state == 0 ? "none" : names + 1);
+  struct pollfd entry = {.fd = fd, .events = 0};
+  int ready = poll(&entry, 1, timeout_ms);
+  if (ready < 0) fail("poll");
+  if (ready != (entry.revents != 0)) fail("poll count");
+#ifdef __wasi__
+  if (raw_state(fd, timeout_ms) != entry.revents) fail("FD_STATE disagrees with poll");
+#endif
+  printf("%s", label);
+  print_events(entry.revents);
+  putchar('\n');
 }
 
 // A connected loopback pair: *client connected to the returned accepted socket.
@@ -164,6 +166,101 @@ static void socket_rows(void) {
   close(client);
 }
 
+static volatile sig_atomic_t caught_alarm;
+
+static void on_alarm(int signal) { caught_alarm = 1; }
+
+// A periodic signal also interrupts a wait if its first tick arrives before
+// the call. Assert the outcome, independent of how long the wait took.
+static void interrupted_select(int hung_up, int quiet) {
+  struct sigaction action = {.sa_handler = on_alarm};
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGALRM, &action, NULL) != 0) fail("sigaction");
+  struct itimerval timer = {.it_interval = {.tv_usec = 50000}};
+  timer.it_value = timer.it_interval;
+  if (setitimer(ITIMER_REAL, &timer, NULL) != 0) fail("setitimer");
+
+  fd_set except, reads;
+  FD_ZERO(&except);
+  FD_SET(hung_up, &except);
+  int result = pselect(hung_up + 1, NULL, NULL, &except, NULL, NULL);
+  if (result != -1 || errno != EINTR || !caught_alarm) fail("except-only pselect");
+  puts("pselect-except-hup EINTR");
+
+  FD_ZERO(&except);
+  FD_SET(hung_up, &except);
+  FD_ZERO(&reads);
+  FD_SET(quiet, &reads);
+  int highest = quiet > hung_up ? quiet : hung_up;
+  struct timeval limit = {.tv_sec = HANG_MS / 1000};
+  caught_alarm = 0;
+  result = select(highest + 1, &reads, NULL, &except, &limit);
+  if (result != -1 || errno != EINTR || !caught_alarm) fail("mixed select");
+  puts("select-quiet-read-except-hup EINTR");
+
+  struct itimerval disarmed = {0};
+  if (setitimer(ITIMER_REAL, &disarmed, NULL) != 0) fail("disarm");
+  // Keep the handler installed in case a final tick was queued before disarm.
+}
+
+static void select_rows(int hung_up, int readable, int closed) {
+  fd_set except, reads;
+  FD_ZERO(&except);
+  FD_SET(closed, &except);
+  struct timeval zero = {0};
+  if (select(closed + 1, NULL, NULL, &except, &zero) != -1 || errno != EBADF)
+    fail("invalid exception fd");
+  puts("select-except-closed EBADF");
+
+  FD_ZERO(&except);
+  FD_SET(hung_up, &except);
+  FD_SET(readable, &except);
+  FD_ZERO(&reads);
+  FD_SET(readable, &reads);
+  int highest = readable > hung_up ? readable : hung_up;
+  struct timespec now = {0};
+  int ready = pselect(highest + 1, &reads, NULL, &except, &now, NULL);
+  if (ready < 0) fail("mixed pselect");
+  printf("pselect-mixed %d read=%d except=%d\n", ready, !!FD_ISSET(readable, &reads),
+         FD_ISSET(hung_up, &except) || FD_ISSET(readable, &except));
+}
+
+// The same readable pipe is muted in one entry and watched in another.
+// A closed descriptor and a hangup count separately, even with a zero timeout.
+static void mixed_rows(int hung_up) {
+  int ends[2];
+  if (pipe(ends) != 0) fail("pipe");
+  interrupted_select(hung_up, ends[0]);
+  if (write(ends[1], "x", 1) != 1) fail("pipe write");
+  int closed = dup(ends[0]);
+  if (closed < 0 || close(closed) != 0) fail("closed fd");
+  select_rows(hung_up, ends[0], closed);
+  struct pollfd entries[] = {
+      {.fd = ends[0], .events = 0},
+      {.fd = ends[0], .events = POLLIN},
+      {.fd = ends[1], .events = POLLOUT},
+      {.fd = hung_up, .events = 0},
+      {.fd = closed, .events = POLLPRI},
+      {.fd = -1, .revents = POLLERR},
+  };
+  struct timespec zero = {0};
+  size_t count = sizeof entries / sizeof entries[0];
+  int ready = ppoll(entries, count, &zero, NULL);
+  if (ready < 0) fail("mixed ppoll");
+  printf("ppoll-mixed %d", ready);
+  for (size_t i = 0; i < count; i++) print_events(entries[i].revents);
+  putchar('\n');
+
+  struct pollfd pri = {.fd = hung_up, .events = POLLPRI};
+  ready = poll(&pri, 1, 0);
+  if (ready < 0) fail("POLLPRI");
+  printf("poll-pri %d", ready);
+  print_events(pri.revents);
+  putchar('\n');
+  close(ends[0]);
+  close(ends[1]);
+}
+
 static void descriptor_rows(void) {
   int master, slave;
   if (openpty(&master, &slave, NULL, NULL, NULL) != 0) fail("openpty");
@@ -182,6 +279,7 @@ static void descriptor_rows(void) {
   if (pipe(ends) != 0) fail("pipe");
   close(ends[1]);
   state_line("pipe-writer-gone", ends[0], HANG_MS);
+  mixed_rows(ends[0]);
   close(ends[0]);
 
   int file = open("libc-poll-fd-state.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);

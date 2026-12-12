@@ -40,7 +40,7 @@ interface LaneParkEntry {
   readonly hold: ParkHoldHandle
 }
 
-/** Tracks per-lane 4-byte park word holds and owner-loss listeners for `SharedFilesystem`. */
+/** Tracks per-lane park lane holds and owner-loss listeners for `SharedFilesystem`. */
 export class SharedFsParkRegistry {
   private readonly laneParks = new Map<number, LaneParkEntry>()
   private readonly retainedParks = new Set<LaneParkEntry>()

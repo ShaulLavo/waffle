@@ -36,7 +36,7 @@ export const SLOTS_USED = 3
 /** Int32 cells of one process's signal state, stored in `ProcessRow.SIGNAL_STATE`. */
 export const SIGNAL_STATE_WORDS = 65
 
-/** Word indexes of a process row. Word 0 is the row token; every other word is a tagged cell. */
+/** Word indexes of a process row. Word 0 is the row token. SLOT_USER_TICKS outlives the PID. */
 export const ProcessRow = objectFreeze({
   PARENT: 1,
   JOB: 2,
@@ -136,7 +136,12 @@ export const NO_CONTEXT = 0
 export const PROCESS_MEMORY_PAGES = PROCESS_ID + 15
 /** One plus the controlling PTY slot. The zero value on publication means no terminal. */
 export const PROCESS_CTTY = PROCESS_MEMORY_PAGES + 1
-export const PROCESS_WORDS = PROCESS_CTTY + 1
+/** User ticks for this process and its reaped children. */
+export const PROCESS_USER_TICKS = PROCESS_CTTY + 1
+export const PROCESS_CHILD_TICKS = PROCESS_USER_TICKS + 1
+/** Machine accounting for this slot across *all* occupants. Never cleared on reuse. */
+export const SLOT_USER_TICKS = PROCESS_CHILD_TICKS + 1
+export const PROCESS_WORDS = SLOT_USER_TICKS + 1
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({

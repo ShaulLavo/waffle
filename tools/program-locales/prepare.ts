@@ -14,6 +14,7 @@ import {
 import { basename, dirname, relative, resolve } from "node:path"
 import { patchBuildScript, sha256, sourceIdentity } from "./patch.ts"
 import { selectCatalogs } from "./selection.ts"
+import type { WasiTarget } from "../wasi-libc-install.ts"
 
 interface CargoPackage {
   id: string
@@ -336,11 +337,11 @@ function generatedKeys(source: string) {
   return keys
 }
 
-export function recordProgramLocaleBuild(env: NodeJS.ProcessEnv) {
+export function recordProgramLocaleBuild(env: NodeJS.ProcessEnv, target: WasiTarget) {
   const inputs = env.WAFFLE_PROGRAM_LOCALE_INPUTS
   assert.ok(inputs, "Missing selected locale inputs")
   assert.ok(env.CARGO_TARGET_DIR, "Missing producer target")
-  const build = resolve(env.CARGO_TARGET_DIR, "wasm32-wasip1/release/build")
+  const build = resolve(env.CARGO_TARGET_DIR, target, "release/build")
   const generated = readdirSync(build)
     .filter((name) => name.startsWith("uucore-"))
     .flatMap((name) => {
@@ -368,11 +369,12 @@ export function finishProgramLocaleBuild(
   env: NodeJS.ProcessEnv,
   stableTarget: string,
   program: string,
+  target: WasiTarget,
 ) {
-  const generated = recordProgramLocaleBuild(env)
+  const generated = recordProgramLocaleBuild(env, target)
   assert.ok(env.CARGO_TARGET_DIR)
-  const source = resolve(env.CARGO_TARGET_DIR, "wasm32-wasip1/release", `${program}.wasm`)
-  const destination = resolve(stableTarget, "wasm32-wasip1/release", `${program}.wasm`)
+  const source = resolve(env.CARGO_TARGET_DIR, target, "release", `${program}.wasm`)
+  const destination = resolve(stableTarget, target, "release", `${program}.wasm`)
   mkdirSync(dirname(destination), { recursive: true })
   copyFileSync(source, destination)
   assert.ok(env.WAFFLE_PROGRAM_LOCALE_INPUTS)

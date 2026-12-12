@@ -6,6 +6,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __wasi__
+#include <stdlib.h>
+#include <sys/utsname.h>
 #include <wasi/api.h>
 #endif
 #include <netdb.h>
@@ -93,7 +95,22 @@ static void spawn_restricted(void) {
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+// Only the second pthread runs this check. The host supplies independent procfs readings.
+static void check_system_info(void) {
+  const char *cpus = getenv("WAFFLE_TEST_CPUS");
+  const char *release = getenv("WAFFLE_TEST_RELEASE");
+  assert(cpus && release);
+  long expected = strtol(cpus, NULL, 10);
+  assert(expected > 0);
+  assert(sysconf(_SC_NPROCESSORS_CONF) == expected);
+  assert(sysconf(_SC_NPROCESSORS_ONLN) == expected);
+  struct utsname info;
+  assert(uname(&info) == 0);
+  assert(strcmp(info.release, release) == 0);
+}
+
 static void follow_cwd(void) {
+  check_system_info();
   expect_cwd("/before");
   read_note(AT_FDCWD, "note");
   assert(write(STDERR_FILENO, "R", 1) == 1);

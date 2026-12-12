@@ -4,13 +4,9 @@ import {
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js"
-import { controlLoad, controlStore } from "../control.js"
-import {
-  directoryState,
-  isCollectedProcess,
-  peekDirectoryProcess,
-  wakeDirectory,
-} from "../directory.js"
+import { bindRootContext, imageUsage, publishControllingTty } from "./procfs.js"
+import { controlLoad } from "../control.js"
+import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
 import { attachPipePublicationRegistry } from "../pipes.js"
@@ -145,35 +141,6 @@ export interface OwnerPage {
   postMessage(message: OwnerPageMessage): void
   /** Optional host error sink when a fault notice cannot be posted; defaults to uncaught microtask throw. */
   reportError?(error: unknown): void
-}
-
-function publishControllingTty(
-  directory: SharedArrayBuffer,
-  pid: number,
-  slot: number | undefined,
-): void {
-  const row = peekDirectoryProcess(directory, pid)
-  if (!row) return
-  try {
-    controlStore(row.controllingTty, 0, slot === undefined ? 0 : slot + 1)
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error
-  }
-}
-
-/** The root's row names the filesystem context its image runs in, as a spawn's row does. */
-function bindRootContext(
-  directory: SharedArrayBuffer,
-  slot: number,
-  pid: number,
-  contextKey: number,
-): void {
-  try {
-    controlStore(directoryState({ directory, slot, pid }).context, 0, contextKey)
-  } catch (error) {
-    // A root that is already gone has nothing to show.
-    if (!isCollectedProcess(error)) throw error
-  }
 }
 
 /**
@@ -473,6 +440,7 @@ export class ProcessOwnerService {
         }
         // The page's request is unchecked: only the literal `true` asks to retire the row.
         const retire: unknown = message.retire
+        this.sampleProcessUsage(root, message.pid)
         const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true)
         this.postPageMessage({
           type: OwnerPageType.PROCESS_CONFIRMED,
@@ -484,6 +452,13 @@ export class ProcessOwnerService {
         })
         return
       }
+    }
+  }
+
+  /** A final report can outrun the doorbell. Sample every image before its row is collectible. */
+  private sampleProcessUsage(root: OwnerRoot, pid: number): void {
+    for (const image of this.images.values()) {
+      if (image.root === root && image.handle.pid === pid) image.lane.sampleUsage?.()
     }
   }
 
@@ -566,6 +541,7 @@ export class ProcessOwnerService {
     }
     // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
     // has its permit decided in this turn, after the member joined any job stop in progress.
+    if (row && message.parkLane) lane.sampleUsage = imageUsage(image.handle, message.parkLane)
     if (message.parkLane)
       root.threads?.registerMain({
         key: message.key,
@@ -611,6 +587,7 @@ export class ProcessOwnerService {
       park,
       retired: false,
     }
+    lane.sampleUsage = imageUsage(main.handle, message.parkLane)
     addImagePark(main.root, main.handle.pid, park)
     this.images.set(message.key, image)
     this.received.set(message.key, 0)
@@ -897,6 +874,8 @@ export class ProcessOwnerService {
     const image = this.images.get(key)
     if (image?.retired) return
     if (image) {
+      image.lane.sampleUsage?.()
+      image.lane.sampleUsage = undefined
       image.retired = true
       image.root.threads?.retire(key)
       this.threadSpawns?.retired(key)
