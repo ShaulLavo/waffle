@@ -39,6 +39,7 @@ function testFiles(args: readonly string[], cwd: string): string[] {
       continue
     }
     if (/^--(?:parallel=\d+|reporter=junit)$/.test(arg)) continue
+    if (arg === "--update-timings" || /^--timings=[^\s]+$/.test(arg)) continue
     if (arg.startsWith("-")) unsupported(arg)
     const path = pathFrom(cwd, arg)
     const before = files.length

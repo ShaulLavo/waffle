@@ -294,6 +294,7 @@ test("shell syntax and forwarded test arguments cannot hide a family", () => {
     `echo x | ${echoTest} &`,
     `node "$GITHUB_WORKSPACE/${file}"`,
     `bun run programs:tools -- ${file}`,
+    `bun run programs:tools -- --timings=.build/timings.json --update-timings ${file}`,
     "bun test ./packages/coreutils/tests",
   ])
     expect(launchedFiles(command, "."), command).toContain(file)
