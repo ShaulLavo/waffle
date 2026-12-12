@@ -90,8 +90,10 @@ test("a thread image reports SOCKET_DGRAM for a UDP socket its process inherited
       kernelFd,
       slotIncarnation,
     }))
-    const { resources } = await staging.stage(successor, source, exported, () => true)
+    const reserved = await staging.reserve(successor, source, exported, () => true)
     staged = true
+    await reserved.populate()
+    const { resources } = successor
     expect(resources).toEqual([
       { kind: "socket", kernelFd: expect.any(Number) },
       { kind: "socket", kernelFd: expect.any(Number) },

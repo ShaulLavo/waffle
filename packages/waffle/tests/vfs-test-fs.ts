@@ -19,7 +19,8 @@ import {
 import { VfsGuestClient, type GuestClientOptions } from "../vfs/transport/guest-client.js"
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js"
 import { VfsWasiFileSystem, type VfsWasiFileSystemOptions } from "../vfs/wasi/adapter.js"
-import type { StagedSuccessor } from "../browser/process-broker/contracts.js"
+import type { ExecSelection, ExecSnapshot } from "../vfs/kernel/exec-successor.js"
+import type { ReservedSuccessor } from "../browser/process-broker/contracts.js"
 
 const utf8Encoder = new TextEncoder()
 const DEFAULT_UID = 1000
@@ -420,7 +421,7 @@ function ask<T>(message: Record<string, unknown>, transfer: Transferable[]): Pro
 }
 
 /**
- * Exec staging against the test filesystem Worker, as `SharedFilesystem.stageSuccessor` does
+ * Exec staging against the test filesystem Worker, as `SharedFilesystem.reserveSuccessor` does
  * against the kernel worker: the successor's lane is attached before its image connects, and the
  * returned connection is the one that image's `connect` must hand out. With `task` the record is
  * a spawned child running for that task instead, with locks of its own.
@@ -431,8 +432,20 @@ export async function stageTestVfsSuccessor(
   cwd?: string,
   park?: SharedArrayBuffer,
   task?: TaskBinding,
+) {
+  const result = await reserveTestVfsSuccessor(source, { fds: keptFds }, cwd, park, task)
+  if (!task) await result.staged.populate()
+  return result
+}
+
+export async function reserveTestVfsSuccessor(
+  source: VfsIdentity,
+  selection: ExecSelection,
+  cwd?: string,
+  park?: SharedArrayBuffer,
+  task?: TaskBinding,
 ): Promise<{
-  readonly staged: StagedSuccessor
+  readonly staged: ReservedSuccessor
   readonly connection: { readonly client: VfsConnection; dispose(): void }
 }> {
   const instanceId = Atomics.load(new Int32Array(source.revocations[0]!), 1)
@@ -443,7 +456,7 @@ export async function stageTestVfsSuccessor(
       type: "stage-successor",
       instanceId,
       sourceContext: source.contextKey,
-      keptFds,
+      selection,
       ...(task ? { task } : {}),
       laneId: identity.laneId,
       context: identity.contextKey,
@@ -474,7 +487,12 @@ export async function stageTestVfsSuccessor(
     startedInstances.delete(instanceId)
     sharedWorker?.postMessage({ type: "dispose-instance", instanceId })
   }
-  const staged: StagedSuccessor = {
+  const staged: ReservedSuccessor = {
+    populate: () =>
+      ask<ExecSnapshot | undefined>(
+        { type: "populate-exec", instanceId, context: identity.contextKey },
+        [],
+      ),
     identity,
     kernelFds: answer.kernelFds ?? [],
     ...(answer.stagedCwd !== undefined ? { stagedCwd: answer.stagedCwd } : {}),

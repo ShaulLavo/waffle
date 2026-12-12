@@ -322,7 +322,8 @@ async function createLockFixture() {
    */
   const clone = async (parent: GuestWorkerHandle, fd: number) => {
     const described = await parent.call<FilesystemKernelFdToken>({ op: "export", fd })
-    const staged = await filesystem.stageSuccessor(parent.identity, [described.kernelFd])
+    const staged = await filesystem.reserveSuccessor(parent.identity, { fds: [described.kernelFd] })
+    await staged.populate()
     const token: FilesystemKernelFdToken = { ...described, kernelFd: staged.kernelFds[0]! }
     return { staged, token }
   }

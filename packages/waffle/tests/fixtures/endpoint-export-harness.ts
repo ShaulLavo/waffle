@@ -137,14 +137,15 @@ export async function stageExec(
     bindings: [{ fd: SUCCESSOR_FD, reference: 0, rightsBase, rightsInheriting: 0n }],
   }
   const described = { kind: ResourceKind.ENDPOINT, kernelFd: CHILD_FD }
-  const staged = await staging.stage(
+  const staged = await staging.reserve(
     successor,
     { ...transport, data: { filesystem: source } },
     [described],
     () => true,
   )
+  await staged.populate()
   // The token now names the successor's own clone of the slot.
-  const token = staged.resources[0] as { readonly kind: string; readonly kernelFd: number }
+  const token = successor.resources[0] as { readonly kind: string; readonly kernelFd: number }
   expect(token.kind).toBe(ResourceKind.ENDPOINT)
   const identity = (successor.data as { readonly filesystem: VfsIdentity }).filesystem
   return { staging, successor, identity, slot: token.kernelFd }

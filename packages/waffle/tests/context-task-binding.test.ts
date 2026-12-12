@@ -1,3 +1,4 @@
+import { MAX_OPEN_FDS_PER_PROCESS } from "../vfs/kernel/ofd.js"
 import { afterEach, expect, test } from "bun:test"
 import { Errno } from "../vfs/errno.js"
 import { slotTableByteLength } from "../vfs/kernel/index.js"
@@ -62,7 +63,7 @@ async function attachSpawned(
   mode: "adopt" | "create",
 ) {
   const sab = makeLaneSab(env.supervisor.ownerEpoch)
-  const slotTable = new SharedArrayBuffer(slotTableByteLength(64))
+  const slotTable = new SharedArrayBuffer(slotTableByteLength(MAX_OPEN_FDS_PER_PROCESS))
   const channel = new MessageChannel()
   await env.spawns.handle(
     {
@@ -79,6 +80,8 @@ async function attachSpawned(
     },
     0,
   )
+  if (env.processTable.requireProcess(context).exec)
+    await env.spawns.handle({ id: 0, type: "populateExec", context }, 0)
   await env.spawns.handle({ id: 0, type: "publishProcess", context }, 0)
   return new VfsGuestClient({
     laneId,
@@ -224,7 +227,7 @@ test("a public handle and a task with the same number are separate POSIX lock ow
   }
 })
 
-const EXEC_ROUTES = ["page port", "authority lane", "page attach"] as const
+const EXEC_ROUTES = ["page port", "exact table", "authority lane", "empty exec"] as const
 // An embedder identity's locks belong to its context, and its exec successor keeps them too.
 const PREDECESSORS = [
   { label: "a task's", task: { taskPid: 31 }, lockPid: 31 },
@@ -232,9 +235,19 @@ const PREDECESSORS = [
 ] as const
 
 /** Stage `62` as `60`'s exec successor over `route`; no request names a task. */
-async function stageSuccessor(env: KernelEnv, route: (typeof EXEC_ROUTES)[number], fd: number) {
-  if (route === "page port") {
-    await env.spawns.handle({ type: "spawnFds", sourceContext: 60, childContext: 62, fds: [fd] }, 0)
+async function reserveSuccessor(env: KernelEnv, route: (typeof EXEC_ROUTES)[number], fd: number) {
+  if (route === "page port" || route === "exact table") {
+    await env.spawns.handle(
+      {
+        id: 0,
+        type: "reserveExec",
+        sourceContext: 60,
+        childContext: 62,
+        fds: [fd],
+        ...(route === "exact table" ? { streams: [] } : {}),
+      },
+      0,
+    )
     return attachSpawned(env, 900, 62, 60, "adopt")
   }
   if (route === "authority lane") {
@@ -242,7 +255,8 @@ async function stageSuccessor(env: KernelEnv, route: (typeof EXEC_ROUTES)[number
     await auth.kernel.stageContext({ parentContext: 60, childContext: 62, sameTask: true })
     return attachSpawned(env, 900, 62, 60, "adopt")
   }
-  return attachSpawned(env, 900, 62, 60, "create")
+  await env.processTable.reserveExec(60, 62, { fds: [] }, 0)
+  return attachSpawned(env, 900, 62, 60, "adopt")
 }
 
 for (const route of EXEC_ROUTES)
@@ -256,7 +270,7 @@ for (const route of EXEC_ROUTES)
       await predecessor.client.fcntlLock(fd, { ...RANGE, start: 0n })
       expect(await lockPid(observer.client, observerFd, 0n)).toBe(predecessorKind.lockPid)
 
-      const successor = await stageSuccessor(env, route, fd)
+      const successor = await reserveSuccessor(env, route, fd)
       try {
         expect(taskOf(env, 62)).toEqual(taskOf(env, 60))
         // The predecessor's context retires only after the successor runs.

@@ -113,7 +113,7 @@ const FILESYSTEM_METHODS = [
   "quiesce",
   "releaseLanes",
   "exposeProcess",
-  "stageSuccessor",
+  "reserveSuccessor",
   "publishImage",
   "initProcessCwd",
   "setProcessDirectory",
