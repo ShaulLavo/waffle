@@ -1113,16 +1113,17 @@ fn outline_body(
     let mut using_default = false;
     for _ in 0..OUTLINE_ATTEMPTS {
         let outline = outline::select(ir, &frame, &measure, target, budget.limit == 0);
-        if outline.regions.is_empty() {
-            let Some(next) = budget
-                .after_no_cut(plain, &chosen.0, &best)
-                .filter(|_| !using_default)
-            else {
-                break;
-            };
+        let no_cut = outline.regions.is_empty();
+        if no_cut
+            && !using_default
+            && let Some(next) = budget.after_no_cut(plain, &chosen.0, &best)
+        {
             target = next;
             using_default = true;
             continue;
+        }
+        if no_cut {
+            break;
         }
         let body = emit(plain, &outline, &[], false)?.body;
         let mut cost = OutlineCost::new(&body);

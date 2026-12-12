@@ -69,7 +69,8 @@ impl<'f> Frame<'f> {
     }
 
     /// local.set and local.get have equal widths. Only a returning region passes results
-    /// back. A site can propagate capture from its caller even without a return exit.
+    /// back. Budget for capture in the original caller. If this stub is later grouped,
+    /// it can branch to the enclosing region's capture block instead of padding results.
     pub(super) fn stub_bytes(&self, exits: Exits, sites: u32) -> usize {
         let results = if exits & ROOT != 0 {
             self.result_loads
