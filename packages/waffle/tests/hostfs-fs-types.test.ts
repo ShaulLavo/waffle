@@ -45,6 +45,6 @@ test("ctime is trusted only on local disk filesystems", () => {
   const clean = Object.entries(FsMagic)
     .filter(([, type]) => hasCleanCtime(type))
     .map(([name]) => name)
-    .sort()
+    .toSorted()
   expect(clean).toEqual(["BCACHEFS", "BTRFS", "EXT4", "F2FS", "OVERLAY", "TMPFS", "XFS", "ZFS"])
 })

@@ -44,7 +44,6 @@ import {
   processPollWait,
   socketImporter,
   workerSignalProbe,
-  OutputStream,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js"
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js"
@@ -177,7 +176,7 @@ import { parkLaneStopAck } from "../core/control/park-lane.ts"
 
 import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js"
 import { NodeKinds } from "../core/node-kinds.js"
-import { WorkerMessageType } from "./worker/message-types.js"
+import { OutputStream, WorkerMessageType } from "./worker/message-types.js"
 import {
   describeWorkerError,
   workerCompletionMessage,

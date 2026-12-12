@@ -1773,24 +1773,20 @@ export class ProcessOwnerHost {
 
 /** A queued message that belongs to `root`, one of its images, or one of its pipes. */
 function namesRoot(message: OwnerControlMessage, root: number): boolean {
-  switch (message.type) {
-    case OwnerControlType.ROOT:
-      return message.key === root
-    case OwnerControlType.IMAGE:
-    case OwnerControlType.PIPE_REGISTER:
-    case OwnerControlType.PIPE_RETIRE:
-    case OwnerControlType.EXEC_COMMIT:
-    case OwnerControlType.SIGNAL_PID:
-    case OwnerControlType.SIGNAL_JOB:
-    case OwnerControlType.SIGNAL_TARGETS:
-    case OwnerControlType.TTY_RETAIN_TRANSFER:
-    case OwnerControlType.TTY_RELEASE_TRANSFER:
-    case OwnerControlType.TTY_SESSION_LEADER_EXIT:
-    case OwnerControlType.TTY_PROCESS_EXIT:
-      return message.root === root
-    default:
-      return false
-  }
+  const { type } = message
+  if (type === OwnerControlType.ROOT) return message.key === root
+  const image = type === OwnerControlType.IMAGE || type === OwnerControlType.EXEC_COMMIT
+  const pipe = type === OwnerControlType.PIPE_REGISTER || type === OwnerControlType.PIPE_RETIRE
+  const signal =
+    type === OwnerControlType.SIGNAL_PID ||
+    type === OwnerControlType.SIGNAL_JOB ||
+    type === OwnerControlType.SIGNAL_TARGETS
+  const tty =
+    type === OwnerControlType.TTY_RETAIN_TRANSFER ||
+    type === OwnerControlType.TTY_RELEASE_TRANSFER ||
+    type === OwnerControlType.TTY_SESSION_LEADER_EXIT ||
+    type === OwnerControlType.TTY_PROCESS_EXIT
+  return (image || pipe || signal || tty) && message.root === root
 }
 
 /** An image registration: a process image's, or a thread image's under its main image. */

@@ -101,7 +101,8 @@ export async function namesIn(dir: Rooted): Promise<string[]> {
   for await (const page of dir.readdir(".")) {
     for (const entry of page) out.push(dec.decode(entry.name))
   }
-  return out.sort()
+  out.sort()
+  return out
 }
 
 /** The sorted names in a directory, by guest path. */

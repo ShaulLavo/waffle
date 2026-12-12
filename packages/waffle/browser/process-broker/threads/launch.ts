@@ -10,7 +10,8 @@ import type { WorkerPipeBroker } from "../../../proc/worker-pipes.js"
 import type { RuntimeHostIdentity } from "../../process-context.js"
 import { processStartRecord } from "../../process-start.js"
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../../worker/contracts.js"
-import { WorkerMessageType } from "../../worker/message-types.js"
+import { OutputStream, WorkerMessageType } from "../../worker/message-types.js"
+import { WorkerLifetimeType } from "../../../core/worker-exit-lock.js"
 import { claimBootstrapCapabilities } from "../bootstrap-claims.js"
 import type { ProcessFilesystem } from "../contracts.js"
 import type { ProcessOwnerChannel } from "../process-owner.js"
@@ -294,7 +295,14 @@ function threadMessage(
     case WorkerMessageType.CLEANUP_ERROR:
       host.processEnded(main, data)
       return
-    default:
+    // WorkerImage observes lifetime and startup. Siblings share the process outcome,
+    // cannot replace it and deliver output through the terminal buffer.
+    case WorkerLifetimeType.REPORT:
+    case WorkerMessageType.PHASE:
+    case WorkerMessageType.DEFAULT_SIGNAL:
+    case WorkerMessageType.REPLACED:
+    case OutputStream.STDOUT:
+    case OutputStream.STDERR:
       return
   }
 }
