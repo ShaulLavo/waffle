@@ -3,6 +3,7 @@ import {
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
+  type KernelSystemInfo,
   type LockWaitControl,
   type RetainIntent,
   type WatchBatch,
@@ -20,7 +21,7 @@ import {
   LOCK_UN,
 } from "../../core/wasi/lock-commands.js"
 import { atomicsLoad, atomicsStore } from "../../proc/intrinsics/core.js"
-import { isCanonicalPath } from "../../core/path-bytes.js"
+import { decodePathBytes, isCanonicalPath } from "../../core/path-bytes.js"
 import { ExecutionUnwind } from "../../core/unwind.js"
 import { EBADF } from "../../core/control/errno.js"
 import type { SlotDescription } from "../kernel/ofd.js"
@@ -66,6 +67,17 @@ export async function wasiErrors<T>(operation: Promise<T>): Promise<T> {
   } catch (err) {
     if (err instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(err.errno))
     throw err
+  }
+}
+
+/** The result word and payload of one kernel query supply both libc system calls. */
+export function querySystemInfo(client: VfsGuestClient): KernelSystemInfo | number {
+  try {
+    const reply = client.invokeSync(VfsOpcode.SYSTEM_INFO, 0, 0n, 0n, 0n)
+    if (reply.errno !== 0) return posixToWasiErrno(reply.errno)
+    return { cpus: Number(reply.res), release: decodePathBytes(reply.payload) }
+  } catch (err) {
+    return wasiErrnoFromError(err)
   }
 }
 

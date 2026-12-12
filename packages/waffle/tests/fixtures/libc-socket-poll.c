@@ -1,7 +1,7 @@
 // poll(2) on TCP loopback, Unix stream and UDP sockets through each shutdown, a full send
 // buffer, a peer's close or reset, a listener's close and a refusal, printing every revents bit
-// by name, with the reads and sends that follow a reset and the empty sends and writes once sends
-// are shut. Built natively and as
+// by name, with the reads and sends that follow a reset and the empty sends, writes and writevs
+// once sends are shut. Built natively and as
 // a Waffle command; both must print fixtures/libc-socket-poll.expected, Linux's tcp_poll,
 // unix_poll and datagram_poll.
 #define _GNU_SOURCE
@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -99,6 +100,14 @@ static void empty_write_line(const char *label, int fd) {
   int before = sigpipes;
   errno = 0;
   ssize_t count = write(fd, "", 0);
+  empty_line(label, count, sigpipes - before);
+}
+// Linux's writev returns 0 for no bytes without reaching the socket, whatever its state.
+static void empty_writev_line(const char *label, int fd) {
+  int before = sigpipes;
+  struct iovec none = {.iov_base = "", .iov_len = 0};
+  errno = 0;
+  ssize_t count = writev(fd, &none, 1);
   empty_line(label, count, sigpipes - before);
 }
 
@@ -436,6 +445,7 @@ static void empty_rows(void) {
   if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR");
   empty_send_line("empty-shut-wr", client, 0);
   empty_write_line("empty-shut-wr-write", client);
+  empty_writev_line("empty-shut-wr-writev", client);
   close(client);
   close(peer);
 
@@ -454,12 +464,14 @@ static void empty_rows(void) {
   empty_send_line("empty-reset-again", client, 0);
   empty_send_line("empty-reset-nosignal", client, MSG_NOSIGNAL);
   empty_write_line("empty-reset-write", client);
+  empty_writev_line("empty-reset-writev", client);
   close(client);
 
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
   close(pair[1]);
   empty_send_line("unix-empty-closed-peer", pair[0], 0);
+  empty_writev_line("unix-empty-closed-peer-writev", pair[0]);
   close(pair[0]);
 
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");

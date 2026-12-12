@@ -1,4 +1,4 @@
-import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js"
+import { mountDefaultEphemeral, PROCFS_OPTIONS } from "./fixtures/ephemeral-mounts.js"
 import { concatBytes } from "../vfs/bytes.js"
 import { describe, expect, test } from "bun:test"
 import {
@@ -16,12 +16,7 @@ import {
 } from "../vfs/index.js"
 import { ACCESS_EXEC, checkInodeAccess } from "../vfs/permissions.js"
 import { ROOT_CALLER } from "../vfs/types.js"
-import { workerClock } from "../vfs/kernel/kernel-clock.js"
-import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
 import { expectErrno, readAllBytes } from "./support/driver-conformance.js"
-
-/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
-const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
 const NOT_UTF8 = Uint8Array.of(0xff)

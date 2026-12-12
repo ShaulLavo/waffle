@@ -915,7 +915,11 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === DriverKind.PROCFS
           ? new ProcfsDriver(this.procfs, {
-              system: kernelProcfsSystem(workerClock, config.memoryBytes),
+              system: kernelProcfsSystem(
+                workerClock,
+                this.processTable.systemInfo,
+                config.memoryBytes,
+              ),
             })
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
