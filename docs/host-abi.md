@@ -1899,9 +1899,10 @@ side, while full close closes the write side gracefully and cancels reads.
 ### Loopback TCP close
 
 Shared hosts pass a four-byte `read` cell with `tcp-connect` and `tcp-accept`. The guest's control
-grant pays for it. Both requests wait for the helper to register the cell before the guest can
-read. The guest publishes the number of bytes it read before returning each read. The helper
-compares that count with the bytes it delivered, even if the guest exits before the last
+grant admits the read cell and its separate 12-byte reply together. A refusal consumes no
+grant bytes and publishes neither buffer. Both requests wait for the helper to register the cell
+before the guest can read. The guest publishes its byte count before each read returns. The
+helper compares that count with the bytes it delivered, even if the guest exits before the last
 `tcp-read` credit reaches the helper.
 
 Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller than a full turn.
@@ -1999,8 +2000,11 @@ For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an a
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
 socket descriptor. Errors leave the output and pending accept unchanged. Exhausting the control grant while
-registering an accept returns `NOMEM`. Listener read, write and
-shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
+registering an accept returns `NOMEM`. A refused write reply returns `NOMEM` unless the call
+already sent bytes, in which case it returns the count. A refused readiness reply reports
+`NOMEM` and only `POLLERR` on the event, including for `FD_STATE`. Neither refusal changes the
+socket's shutdown or pending error state. Listener read, write and shutdown return `NOTCONN`,
+errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close

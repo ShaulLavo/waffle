@@ -1,13 +1,23 @@
 import { expect, test } from "bun:test"
 import { NetHelper, NetNamespace } from "../browser/net/helper.js"
+import { TcpReplyCell } from "../browser/net/net-constants.js"
+import {
+  EVENTTYPE_FD_WRITE,
+  EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_STATE,
+} from "../core/wasi/constants.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
+import { pollEventFlags } from "../core/wasi/poll-state.js"
 import { NetHost } from "../browser/net/host.js"
 import { NetRequestType, type NetRequest, READ_COUNT_BYTES } from "../browser/net/protocol.js"
 import { createRing, RingReader } from "../browser/net/ring.js"
 import { attachPreview1Sockets } from "../browser/preview1-socket.js"
 import { ECONNRESET, EIO, ENOMEM, EPIPE, SUCCESS } from "../core/control/errno.js"
+import { ProcessError, ProcessErrno } from "../core/control/errors.js"
 import { Wasi } from "../core/wasi.js"
 import {
   CONTROL_GRANT_STATE_BYTES,
+  consumedControlBytes,
   createSharedControlAllocator,
   installSharedControlAllocator,
 } from "../memory/control.js"
@@ -18,6 +28,8 @@ const module = guestModule("wasi_snapshot_preview1", [
   { name: "sock_accept", parameters: ["i32", "i32", "i32"] },
   { name: "sock_shutdown", parameters: ["i32", "i32"] },
   { name: "sock_send", parameters: ["i32", "i32", "i32", "i32", "i32"] },
+  { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
+  { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
   { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
 ])
 const LISTENER = 3
@@ -26,7 +38,7 @@ const SENTINEL = 0xabcdef
 const address = { host: "127.0.0.1", port: 32168 }
 const payload = new Uint8Array([42])
 
-async function fixture() {
+async function fixture(resetOnSecondWrite = false) {
   const ns = await NetNamespace.create()
   const ring = createRing()
   const reader = new RingReader(ring)
@@ -42,7 +54,8 @@ async function fixture() {
   let clientFd = 0
   // Close between the two iovecs, inside the same syscall and before the reset can be published.
   channel.port2.postMessage = (message: NetRequest) => {
-    if (message.type === NetRequestType.TCP_WRITE && ++writes === 2) client.close(clientFd)
+    if (resetOnSecondWrite && message.type === NetRequestType.TCP_WRITE && ++writes === 2)
+      client.close(clientFd)
     owner.handle(message)
   }
   const sockets = attachPreview1Sockets(
@@ -106,6 +119,20 @@ async function fixture() {
       read: (fd: number) => guestFunction(instance, "fd_read")(fd, 0, 1, OUT),
       send: (fd: number, n = 1) => guestFunction(instance, "sock_send")(fd, 0, n, 0, OUT),
       shutdown: (fd: number, how: number) => guestFunction(instance, "sock_shutdown")(fd, how),
+      write: (fd: number, n = 1) => guestFunction(instance, "fd_write")(fd, 0, n, OUT),
+      poll(fd: number, interest: number = EVENTTYPE_FD_WRITE) {
+        const input = 512
+        const event = 640
+        view.setUint8(input + 8, interest)
+        view.setUint32(input + 16, fd, true)
+        const errno = guestFunction(instance, "poll_oneoff")(input, event, 1, OUT)
+        return {
+          errno,
+          count: count(),
+          error: view.getUint16(event + 8, true),
+          flags: view.getUint16(event + 24, true),
+        }
+      },
       async deliver() {
         const before = reader.generation()
         expect(client.write(clientFd, payload)).toBe(1)
@@ -168,7 +195,7 @@ test("an unexpected accept failure retains the WASI I/O error mapping", async ()
 })
 
 test("sock_send returns partial progress and leaves the reset for the next call", async () => {
-  const f = await fixture()
+  const f = await fixture(true)
   try {
     expect(f.accept()).toBe(SUCCESS)
     const fd = f.count()
@@ -199,6 +226,154 @@ test.each([SHUT_RD, SHUT_WR])("a pending reset precedes local shutdown %i", asyn
     expect(f.read(fd)).toBe(SUCCESS)
     expect(f.count()).toBe(0)
     expect(f.send(fd)).toBe(EPIPE)
+  } finally {
+    f.close()
+  }
+})
+
+const REPLY_BYTES = (TcpReplyCell.Value + 1) * Int32Array.BYTES_PER_ELEMENT
+
+function withGrant(limit: number, run: () => void) {
+  const grant = {
+    kind: "bounded" as const,
+    limit,
+    state: new SharedArrayBuffer(CONTROL_GRANT_STATE_BYTES),
+  }
+  const restore = installSharedControlAllocator(createSharedControlAllocator(grant, () => {}))
+  try {
+    run()
+    return consumedControlBytes(grant)
+  } finally {
+    restore()
+  }
+}
+
+test("retrying a refused accept consumes no part of a control grant", async () => {
+  const f = await fixture()
+  try {
+    await f.deliver()
+    const consumed = withGrant(REPLY_BYTES, () => {
+      for (let i = 0; i < 3; i++) {
+        expect(f.accept()).toBe(ENOMEM)
+        expect(f.count()).toBe(SENTINEL)
+      }
+    })
+    expect(consumed).toBe(0)
+    expect(f.accept()).toBe(SUCCESS)
+    expect(f.read(f.count())).toBe(SUCCESS)
+    expect(f.byte()).toBe(payload[0]!)
+  } finally {
+    f.close()
+  }
+})
+
+test.each(["write", "send"] as const)(
+  "%s reports NOMEM on reply refusal without shutting down",
+  async (operation) => {
+    const f = await fixture()
+    try {
+      expect(f.accept()).toBe(SUCCESS)
+      const fd = f.count()
+      withGrant(0, () => {
+        expect(f[operation](fd)).toBe(ENOMEM)
+        expect(f.count()).toBe(fd)
+      })
+      expect(f[operation](fd)).toBe(SUCCESS)
+      expect(f.count()).toBe(1)
+    } finally {
+      f.close()
+    }
+  },
+)
+
+test("a grant refusal on the second write vector preserves the first byte", async () => {
+  const f = await fixture()
+  try {
+    expect(f.accept()).toBe(SUCCESS)
+    const fd = f.count()
+    const consumed = withGrant(REPLY_BYTES, () => {
+      expect(f.write(fd, 2)).toBe(SUCCESS)
+      expect(f.count()).toBe(1)
+    })
+    expect(consumed).toBe(REPLY_BYTES)
+    expect(f.send(fd)).toBe(SUCCESS)
+  } finally {
+    f.close()
+  }
+})
+
+test.each([EVENTTYPE_FD_READ, EVENTTYPE_FD_WRITE, EVENTTYPE_FD_STATE])(
+  "poll reports a refused readiness control on event %i without changing the socket",
+  async (interest) => {
+    const f = await fixture()
+    try {
+      expect(f.accept()).toBe(SUCCESS)
+      const fd = f.count()
+      await f.deliver()
+      withGrant(0, () => {
+        expect(f.poll(fd, interest)).toEqual({
+          errno: SUCCESS,
+          count: 1,
+          error: ENOMEM,
+          flags: pollEventFlags(false, PollEvent.POLLERR),
+        })
+      })
+      expect(f.poll(fd)).toEqual({
+        errno: SUCCESS,
+        count: 1,
+        error: SUCCESS,
+        flags: pollEventFlags(false, PollEvent.POLLIN | PollEvent.POLLOUT),
+      })
+      expect(f.read(fd)).toBe(SUCCESS)
+      expect(f.byte()).toBe(payload[0]!)
+    } finally {
+      f.close()
+    }
+  },
+)
+
+test("state-only poll with an exhausted grant preserves a pending reset", async () => {
+  const f = await fixture()
+  try {
+    expect(f.accept()).toBe(SUCCESS)
+    const fd = f.count()
+    expect(f.send(fd)).toBe(SUCCESS)
+    await f.reset()
+    withGrant(0, () => {
+      expect(f.poll(fd, EVENTTYPE_FD_STATE)).toEqual({
+        errno: SUCCESS,
+        count: 1,
+        error: ECONNRESET,
+        flags: pollEventFlags(
+          true,
+          PollEvent.POLLIN | PollEvent.POLLOUT | PollEvent.POLLERR | PollEvent.POLLHUP,
+        ),
+      })
+      expect(f.read(fd)).toBe(ECONNRESET)
+      expect(f.read(fd)).toBe(SUCCESS)
+      expect(f.count()).toBe(0)
+      expect(f.send(fd)).toBe(EPIPE)
+    })
+  } finally {
+    f.close()
+  }
+})
+
+test("write and readiness keep the WASI exception path for other process errors", async () => {
+  const f = await fixture()
+  try {
+    expect(f.accept()).toBe(SUCCESS)
+    const fd = f.count()
+    const restore = installSharedControlAllocator(() => {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid grant")
+    })
+    try {
+      expect(f.write(fd)).toBe(EIO)
+      expect(f.poll(fd).errno).toBe(EIO)
+    } finally {
+      restore()
+    }
+    expect(f.write(fd)).toBe(SUCCESS)
   } finally {
     f.close()
   }

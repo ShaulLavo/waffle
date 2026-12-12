@@ -1,4 +1,4 @@
-import { allocateSharedControl } from "../../memory/control.js"
+import { allocateSharedControl, allocateSharedControlPair } from "../../memory/control.js"
 import {
   afterMicrotask,
   afterNativePromise,
@@ -118,6 +118,7 @@ type Handle = FetchHandle | LookupHandle | ListenerHandle | ConnHandle
 
 /** Largest write accepted per call; the helper buffers it. */
 const MAX_WRITE = 1 << 20
+const REPLY_BYTES = (TcpReplyCell.Value + 1) * Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** Linux fails a write after local SHUT_WR with EPIPE and leaves the receive direction open. */
 const WRITE_AFTER_SHUTDOWN: NetError = {
   name: "Error",
@@ -819,8 +820,11 @@ export class NetHost {
     }
   }
 
-  private call(request: TcpCommand, transfer: Transferable[] = []): [number, number] {
-    const reply = allocateSharedControl(12)
+  private call(
+    request: TcpCommand,
+    transfer: Transferable[] = [],
+    reply = allocateSharedControl(REPLY_BYTES),
+  ): [number, number] {
     const cells = new Int32ArrayConstructor(reply)
     this.send({ ...request, reply }, transfer)
     while (atomicsLoad(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
@@ -842,15 +846,19 @@ export class NetHost {
   }
 
   private connectShared(target: Omit<PeerAddr, "port">, port: number): number {
+    const { first: read, second: reply } = allocateSharedControlPair(READ_COUNT_BYTES, REPLY_BYTES)
     const id = this.nextHandle++
-    const read = allocateSharedControl(READ_COUNT_BYTES)
-    const [status, local] = this.call({
-      type: NetRequestType.TCP_CONNECT,
-      id,
-      host: target.address,
-      port,
-      read,
-    })
+    const [status, local] = this.call(
+      {
+        type: NetRequestType.TCP_CONNECT,
+        id,
+        host: target.address,
+        port,
+        read,
+      },
+      [],
+      reply,
+    )
     if (status < 0) return this.fail(this.tcpError(status))
     mapSet(this.handles, id, {
       kind: "conn",
@@ -892,8 +900,11 @@ export class NetHost {
     // An allocation failure leaves the connection available to the next accept.
     const type = NetRequestType.TCP_ACCEPT
     if (this.options.shared && state.pipe === null && state.local.family !== UNIX_FAMILY) {
-      const read = allocateSharedControl(READ_COUNT_BYTES)
-      const [status] = this.call({ type, id: conn, listener, read })
+      const { first: read, second: reply } = allocateSharedControlPair(
+        READ_COUNT_BYTES,
+        REPLY_BYTES,
+      )
+      const [status] = this.call({ type, id: conn, listener, read }, [], reply)
       if (status < 0) return this.fail(this.tcpError(status))
       state.readCount = new Int32ArrayConstructor(read)
     } else this.send({ type, id: conn, listener })
