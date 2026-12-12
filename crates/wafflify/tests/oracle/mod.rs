@@ -120,12 +120,15 @@ pub enum Suspends {
 pub struct Engines {
     pub reference: Engine,
     pub transformed: Engine,
+    /// Both engines use the same entry arguments, including on a fresh instance or a retry.
+    entry_args: Option<&'static [i32]>,
 }
 
 pub fn engine() -> Engines {
     Engines {
         reference: configured(REFERENCE_STACK),
         transformed: configured(TRANSFORMED_STACK),
+        entry_args: None,
     }
 }
 
@@ -657,14 +660,17 @@ impl Run {
             .expect("memory export")
     }
 
-    /// Calls `_start` with zero arguments and renders its results.
-    fn start(&mut self) -> Result<Vec<String>, End> {
+    /// Calls `_start` with the fixture arguments or typed zeros and renders its results.
+    fn start(&mut self, args: Option<&[i32]>) -> Result<Vec<String>, End> {
         let start = self
             .instance
             .get_func(&mut self.store, abi::ROOT_EXPORT)
             .expect("_start");
         let ty = start.ty(&self.store);
-        let params: Vec<Val> = ty.params().map(|ty| zero(&ty)).collect();
+        let params: Vec<Val> = match args {
+            Some(values) => values.iter().copied().map(Val::I32).collect(),
+            None => ty.params().map(|ty| zero(&ty)).collect(),
+        };
         let mut results: Vec<Val> = ty.results().map(|ty| zero(&ty)).collect();
         let Err(error) = start.call(&mut self.store, &params, &mut results) else {
             return Ok(results.iter().map(render).collect());
@@ -846,7 +852,7 @@ fn run_reference(engines: &Engines, module: &Module, plan: Plan) -> Outcome {
     if run.store.data().reached() {
         return run.finish(End::Reached, Captures::default());
     }
-    let end = match run.start() {
+    let end = match run.start(engines.entry_args) {
         Ok(results) => End::Returned(results),
         Err(end) => end,
     };
@@ -876,14 +882,14 @@ fn run_transformed(
         Err(error) => return Outcome::failed(&error),
     };
     let mut captures = Captures::default();
-    let end = drive(engine, module, &mut run, &mut captures, resume);
+    let end = drive(engines, module, &mut run, &mut captures, resume);
     captures.final_mode = run.mode();
     run.finish(end, captures)
 }
 
 /// Calls `_start`, and resumes every capture, until the run ends.
 fn drive(
-    engine: &Engine,
+    engines: &Engines,
     module: &Module,
     run: &mut Run,
     captures: &mut Captures,
@@ -893,7 +899,7 @@ fn drive(
         return End::Reached;
     }
     loop {
-        let results = match run.start() {
+        let results = match run.start(engines.entry_args) {
             Ok(results) => results,
             Err(end) => return end,
         };
@@ -921,7 +927,7 @@ fn drive(
             return End::Reached;
         }
         if resume == Resume::FreshInstance {
-            *run = run.fork(engine, module);
+            *run = run.fork(&engines.transformed, module);
         }
         if let Err(end) = run.rewind(base) {
             return end;
@@ -1155,6 +1161,7 @@ impl Comparer<'_> {
         let engines = Engines {
             reference: self.engines.reference.clone(),
             transformed: configured(budget.stack),
+            entry_args: self.engines.entry_args,
         };
         let output = Module::new(&engines.transformed, self.output).expect("transformed module");
         let plan = (self.plan.clone(), budget.fuel);
@@ -1344,7 +1351,15 @@ pub fn fuel_retries_allowed(options: &wafflify::TransformOptions) -> u32 {
 /// run, and that no run needed more fuel retries than its option set allows. Returns the
 /// reference outcome and the fork count.
 pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
-    let engine = engine();
+    round_trip_with_args(wasm, None)
+}
+
+/// Exercise a parameterized root through the same reference and both rewind paths.
+pub fn round_trip_with_args(wasm: &[u8], args: Option<&'static [i32]>) -> (Outcome, u32) {
+    let engine = Engines {
+        entry_args: args,
+        ..engine()
+    };
     let expected = reference(&engine, wasm);
     let mut forks = 0;
     for options in all_options() {
