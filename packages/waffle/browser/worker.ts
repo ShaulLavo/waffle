@@ -1,3 +1,4 @@
+import { memoryPublisher } from "../proc/directory/memory-pages.js"
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
 import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
@@ -935,7 +936,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const sharedOutcome = initialProcessOutcome(req, executor, acquire)
     outcome = sharedOutcome || isolated ? outcomeWord(sharedOutcome) : null
     if (observation && outcome) validateObservationOutcome(observation, outcome)
-    if (req.memoryObservation) memorySampler = createWorkerMemorySampler(req.memoryObservation)
+    if (req.memoryObservation) {
+      const publish = req.runtimeProcess ? memoryPublisher(req.runtimeProcess) : undefined
+      memorySampler = createWorkerMemorySampler(req.memoryObservation, publish)
+    }
   }
   const adoptRuntimeState = (runtime: typeof import("../proc/worker-client.js") | null) => {
     const runtimeState = req.runtimeProcess

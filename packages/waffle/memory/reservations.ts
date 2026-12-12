@@ -10,8 +10,8 @@ import { AliasAdmission, AliasPhase } from "./shared-guest-phases.js"
 import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js"
 export { SharedMemoryAdmissionError, type SharedMemoryRefusal } from "./shared-memory-refusal.js"
 import type { MemoryDeclaration } from "./declarations.js"
+import { PAGE_BYTES } from "./wasm-pages.js"
 import {
-  PAGE_BYTES,
   chargeBytes,
   shapeBytes,
   type AllocationShape,
@@ -22,7 +22,7 @@ import {
   type ReservationShape,
   type RuntimeBufferLabel,
 } from "./charges.js"
-export { PAGE_BYTES } from "./charges.js"
+export { PAGE_BYTES }
 import { SharedGuestBackings, type SharedGuestAliasRecord } from "./shared-guest-backings.js"
 import {
   ChargeState,
