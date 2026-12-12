@@ -8,6 +8,7 @@ import {
   resolveNonFileAliasRights,
   type AliasRightsPair,
 } from "../../core/rights.js"
+import type { VfsOpenFile } from "../ofd.js"
 import type { VfsEngine } from "../engine.js"
 import {
   stepMountDotDot,
@@ -846,7 +847,8 @@ async function reopenStagedFdAlias(
 export async function openInStagedNamespace(
   ctx: StagedOpenContext,
   action: StagedOpenAction,
-): Promise<StagedOpenResult> {
+  allowFifo: boolean,
+): Promise<StagedOpenResult | { readonly fifo: VfsOpenFile }> {
   // Linux's build_open_flags refuses O_CREAT | O_DIRECTORY before any lookup, as path_open does.
   if (action.options.create && action.options.directory) {
     throw new VfsErrnoError(Errno.EINVAL, "O_CREAT with O_DIRECTORY")
@@ -910,10 +912,11 @@ export async function openInStagedNamespace(
   }
   const file = await ctx.engine.openPath(
     encodePathBytes(outcome.path),
-    action.options,
+    allowFifo ? { ...action.options, fifo: true } : action.options,
     ctx.caller,
     outcome.dir,
   )
+  if (file.fifo) return { fifo: file }
   let isDir = false
   try {
     isDir = (await file.stat()).kind === NodeKinds.DIRECTORY

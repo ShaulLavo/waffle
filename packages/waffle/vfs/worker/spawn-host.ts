@@ -95,26 +95,11 @@ export class SpawnHost {
           req.targets,
           req.image,
         )
-      case "stageContext":
-        return table.stageContext({
-          parentContext: req.parentContext,
-          parentContextKey: req.parentContextKey,
-          childContext: req.childContext,
-          task: req.task,
-          sameTask: req.sameTask,
-          dropCloexec: req.dropCloexec,
-          actions: req.actions,
-          preopens: req.preopens,
-          ...(req.sourceFds !== undefined ? { sourceFds: req.sourceFds } : {}),
-          ...(req.heldFds ? { heldFds: true } : {}),
-          ...(req.endpointFds !== undefined ? { endpointFds: req.endpointFds } : {}),
-          ...(req.guestFds !== undefined ? { guestFds: req.guestFds } : {}),
-          ...(req.hasMachineId ? { hasMachineId: true } : {}),
-          ...(req.includeCwd !== undefined ? { includeCwd: req.includeCwd } : {}),
-          ...(req.expectedGrants !== undefined ? { expectedGrants: req.expectedGrants } : {}),
-          ...(req.image === undefined ? {} : { image: req.image }),
-          port: tag,
-        })
+      case "stageContext": {
+        const { completions, ...request } = req
+        const stage = { ...request, port: tag }
+        return completions ? completions.start(stage) : table.stageContext(stage)
+      }
       case "retireContext":
         if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey)
         if (req.context !== undefined) return table.retireContext(req.context)

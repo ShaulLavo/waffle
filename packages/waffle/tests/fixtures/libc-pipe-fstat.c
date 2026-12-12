@@ -1,5 +1,6 @@
 // Compare anonymous pipe metadata and a child's inherited FIFO stdin with Linux.
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -33,7 +34,7 @@ static pid_t spawn_reader(char *self, char *mode, int ends[2]) {
 
 static const char payload[] = "fifo-stdin";
 
-static void read_fifo(void) {
+static void read_fifo(const char *label) {
   char data[sizeof payload - 1];
   size_t used = 0;
   while (used < sizeof data) {
@@ -43,7 +44,7 @@ static void read_fifo(void) {
   }
   check(memcmp(data, payload, sizeof data) == 0, "FIFO payload");
   check(read(STDIN_FILENO, data, 1) == 0, "FIFO EOF");
-  say("named FIFO stdin: payload and EOF\n");
+  say("%s: payload and EOF\n", label);
 }
 
 static void fifo_stdin(char *self) {
@@ -67,13 +68,69 @@ static void fifo_stdin(char *self) {
         "wait FIFO child");
 }
 
+// The first action releases the writer. Neither end can open until its peer arrives.
+static const char fifo_path[] = "staged.fifo";
+static const char before[] = "before-open";
+static const char after[] = "after-open";
+
+static void late_writer(void) {
+  struct stat st;
+  while (stat(before, &st) != 0) {
+    check(errno == ENOENT, "wait for first file action");
+    usleep(1000);
+  }
+  check(stat(after, &st) == -1 && errno == ENOENT, "later action ran before writer");
+  int fd = open(fifo_path, O_WRONLY);
+  check(fd >= 0, "late FIFO writer");
+  check(write(fd, payload, sizeof payload - 1) == sizeof payload - 1, "late write");
+  check(close(fd) == 0, "late close");
+}
+
+static void staged_stdin(char *self) {
+  check(mkfifo(fifo_path, 0600) == 0, "staged mkfifo");
+  posix_spawn_file_actions_t actions;
+  check(posix_spawn_file_actions_init(&actions) == 0, "staged actions");
+  int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+  check(posix_spawn_file_actions_addopen(&actions, 6, before, flags, 0600) == 0,
+        "before FIFO");
+  check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, fifo_path, O_RDONLY, 0) == 0,
+        "FIFO action");
+  check(posix_spawn_file_actions_addopen(&actions, 7, after, flags, 0600) == 0,
+        "after FIFO");
+
+  pid_t writer, reader;
+  char *send[] = {self, "writer", NULL};
+  char *receive[] = {self, "staged", NULL};
+  check(posix_spawn(&writer, self, NULL, NULL, send, environ) == 0, "spawn writer");
+  int rc = posix_spawn(&reader, self, &actions, NULL, receive, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (rc) kill(writer, SIGKILL);
+  int status;
+  check(waitpid(writer, &status, 0) == writer, "reap writer");
+  if (rc) errno = rc;
+  check(rc == 0, "spawn FIFO reader");
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "writer exit");
+  check(waitpid(reader, &status, 0) == reader && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "reader exit");
+  check(unlink(before) == 0 && unlink(after) == 0 && unlink(fifo_path) == 0,
+        "ordered file actions");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "child") == 0) {
     report("child-stdin", 0);
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "fifo") == 0) {
-    read_fifo();
+    read_fifo("named FIFO stdin");
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "writer") == 0) {
+    late_writer();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "staged") == 0) {
+    read_fifo("staged FIFO stdin");
     return 0;
   }
   int ends[2];
@@ -88,5 +145,6 @@ int main(int argc, char **argv) {
   check(waitpid(child, &status, 0) == child, "waitpid");
   say("child exited=%d code=%d\n", WIFEXITED(status), WEXITSTATUS(status));
   fifo_stdin(argv[0]);
+  staged_stdin(argv[0]);
   return 0;
 }

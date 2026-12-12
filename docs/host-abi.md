@@ -788,6 +788,10 @@ applies its explicit `cwd` and descriptor bindings.
   `O_CREAT` of a name ending in `/` is `-EISDIR` once its parents resolve. Empty pathnames
   in `open` or `chdir` fail with `-ENOENT` at action execution time. Leaving a named preopen
   behind an empty slot `>= 3` returns `-EINVAL`.
+  A FIFO open uses the same partner and nonblocking rules as `path_open`. Later actions wait
+  for it to finish. A failed spawn leaves earlier filesystem changes such as newly created
+  files in place. Once the owner claims the spawn, handled signals and job stops wait until
+  it settles. Retiring the caller cancels the pending spawn without repeating any actions.
 - `searchPath`: optional colon-delimited `PATH` string (rejected on `exec` and rejected with
   `-EINVAL` when `executable` contains `/`) instructing executable admission to resolve a bare
   `executable` name against `searchPath` at the child's final retained working directory after
@@ -858,7 +862,9 @@ group's sole launched member. Reserved or retained members and unresolved same-d
 spawn or adapter acquisitions cause precommit `-ENOTSUP`. The owner orders this check
 against concurrent spawn intents and closes the group to later joins in one synchronous
 transition, after target lookup and before signal reset. It never cancels an earlier join
-or waits for a child to finish to make the caller eligible.
+or waits for a child to finish to make the caller eligible. Unlike Linux, Waffle can refuse
+such a replacement for the entire time an unrelated sibling in the same root waits for a
+FIFO in a spawn action. Other roots can still replace their images.
 
 The host target retains the exact program and launcher registration through lookup and
 source stop. Guest JSON, environment, module contents, paths and adapter names supply no
@@ -2401,8 +2407,9 @@ signal ends a waiting open with `EINTR`, or restarts it when every handler is `S
 job stop stops the process while its open waits. Exec, spawn and fork carry the end by its kernel
 slot, as one open file description. The descriptor is a pipe end: `fd_filestat_get` reports the
 FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
-description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
-open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not
+description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate.
+Only `path_open` and spawn file actions can open a FIFO by name. Making the backing pipe
+requires a page that serves pipes. Other open paths return `ENOTSUP`. As on Linux, `O_TRUNC` does not
 truncate a FIFO, and truncating one by name fails with `EINVAL` before any permission check,
 without opening it. A read-only mount never refuses a FIFO open with `EROFS`, because, as on
 Linux, it refuses writes to files, directories and links only.

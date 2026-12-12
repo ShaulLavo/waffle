@@ -1,4 +1,5 @@
-import { LaneKernel } from "../../proc/owner/kernel-lane.js"
+import type { FifoPipes } from "../../vfs/kernel/fifo.js"
+import { LaneKernel, type KernelLaneStep } from "../../proc/owner/kernel-lane.js"
 import { VfsEngine } from "../../vfs/engine.js"
 import type { EndpointHoldHooks } from "../../vfs/kernel/endpoint-holds.js"
 import type { VfsLockManager } from "../../vfs/locks.js"
@@ -21,7 +22,11 @@ export function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
  * the filesystem side of owner spawn, fork and exec without the page or the owner Worker.
  */
 export async function createKernelEnv(
-  options: { readonly locks?: VfsLockManager; readonly endpointHolds?: EndpointHoldHooks } = {},
+  options: {
+    readonly fifoPipes?: FifoPipes
+    readonly locks?: VfsLockManager
+    readonly endpointHolds?: EndpointHoldHooks
+  } = {},
 ) {
   const engine = new VfsEngine(options)
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) })
@@ -29,6 +34,7 @@ export async function createKernelEnv(
   const processTable = new FsContextTable(engine, {
     pinRegistry,
     endpointHolds: options.endpointHolds,
+    fifoPipes: () => options.fifoPipes,
   })
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 })
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
@@ -79,15 +85,28 @@ export async function createKernelEnv(
     return { laneId, sab, client, slotTable: st, slotCells: new Int32Array(st) }
   }
 
-  const attachAuthority = async (): Promise<{
+  const attachAuthority = async (
+    barrier?: (step: KernelLaneStep) => Promise<void> | void,
+  ): Promise<{
     readonly laneId: number
     readonly kernel: LaneKernel
     readonly sab: SharedArrayBuffer
   }> => {
     const laneId = nextLaneId++
     const sab = makeLaneSab(supervisor.ownerEpoch)
-    await spawns.handle({ id: 0, type: "attachAuthorityLane", laneId, sab }, 0)
-    const kernel = new LaneKernel(sab, supervisor.ownerEpoch)
+    const channel = barrier ? new MessageChannel() : undefined
+    if (channel) ports.push(channel.port1, channel.port2)
+    await spawns.handle(
+      { id: 0, type: "attachAuthorityLane", laneId, sab, doorbellPort: channel?.port1 },
+      0,
+    )
+    const kernel = new LaneKernel(
+      sab,
+      supervisor.ownerEpoch,
+      barrier,
+      channel ? null : undefined,
+      channel?.port2,
+    )
     laneKernels.push(kernel)
     return { laneId, kernel, sab }
   }

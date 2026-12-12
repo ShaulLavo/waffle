@@ -1,3 +1,4 @@
+import type { StageCompletions } from "../kernel/stage-completions.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { CallerContext, OpenOptions } from "../types.js"
 import type { AuthorityServer } from "./authority-lane.js"
@@ -63,6 +64,7 @@ export interface AttachedLaneState {
   readonly park: Int32Array | undefined
   /** Set on an authority lane: it has no process binding and may only run authority opcodes. */
   readonly authority: AuthorityServer | undefined
+  stages?: StageCompletions
   readonly baseContext: number
   readonly baseGeneration: bigint
   readonly baseContextKey: bigint

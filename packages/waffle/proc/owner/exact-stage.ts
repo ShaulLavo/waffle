@@ -436,6 +436,7 @@ function applyExactOpen(
   if (denied) return denied
   const rootInheriting = root!.rightsInheriting ?? 0n
   const requestedWasi = openRequestedWasiRights(action.options.access, rootInheriting)
+  const rights = openKernelRightsFor(action.options.access, rootInheriting)
   const existing = state.table.get(action.targetFd)
   const reuseInPlace = canReuseTargetKernelFd(state, existing)
   const targetKernelFd = reuseInPlace
@@ -448,8 +449,12 @@ function applyExactOpen(
     ...action,
     targetFd: targetKernelFd,
     rootFd: root!.kernelFd,
-    rights: openKernelRightsFor(action.options.access, rootInheriting),
-    wasiRightsBase: requestedWasi.base,
+    rights: action.rights === undefined ? rights : rights & action.rights,
+    // The guest binding must not advertise an operation denied by the explicit slot mask.
+    wasiRightsBase:
+      action.rights === undefined
+        ? requestedWasi.base
+        : requestedWasi.base & kernelRightsToWasiMask(action.rights),
     wasiRightsInheriting: requestedWasi.inheriting,
     // OPEN needs both numbers to close the guest binding and any reused slot before lookup.
     guestFd: action.targetFd,

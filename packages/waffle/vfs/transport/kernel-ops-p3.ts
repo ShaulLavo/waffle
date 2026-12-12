@@ -1,3 +1,4 @@
+import { installFifo } from "../kernel/fifo-install.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import { authorizeOpenGrant, type OpenGrantRequest, type SlotGrant } from "../kernel/grant.js"
 import {
@@ -174,57 +175,23 @@ async function finishFifoOpen(
   file: VfsOpenFile,
   slot: FdSlotReservation,
 ): Promise<void> {
-  const fd = await commitFifoOpen(host, call, options, file, slot)
   const { req, proc } = call
-  host.finishOk(BigInt(fd), describesOpen(req.flags) ? describeOpened(host, proc, fd) : 0)
-}
-
-/** The FIFO open code and the kernel's FIFO table, loaded on the first FIFO open. */
-async function loadFifos(host: Phase2DispatchHost) {
-  const [open, table] = await Promise.all([
-    import("./kernel-fifo-open.js"),
-    host.processTable.fifos(),
-  ])
-  return { ...open, table }
-}
-
-async function commitFifoOpen(
-  host: Phase2DispatchHost,
-  call: OpenAtCall,
-  options: OpenOptions,
-  file: VfsOpenFile,
-  slot: FdSlotReservation,
-): Promise<number> {
-  let grant: SlotGrant | undefined
-  let fifos: Awaited<ReturnType<typeof loadFifos>>
-  try {
-    grant = call.authorize?.()
-    // FIFO opens are rare: their code loads on the first one.
-    fifos = await loadFifos(host)
-  } catch (error) {
-    await file.close({ skipPosixRelease: true }).catch(() => {})
-    throw error
-  }
-  const { openFifoDescription, fifoInstallOptions, table } = fifos
-  const nonBlock = (call.req.flags & OpenFlagBit.NONBLOCK) !== 0
-  const ofd = await openFifoDescription({
-    table,
+  const fd = await installFifo(host.processTable, {
     file,
     options,
     context: call.context,
-    nonBlock,
+    nonBlock: (req.flags & OpenFlagBit.NONBLOCK) !== 0,
+    cloexec: (req.flags & OpenFlagBit.CLOEXEC) !== 0,
     signal: call.signal,
+    authorize: call.authorize,
+    commit(ofd, install) {
+      if (!host.canAdmit() || !proc.alive) {
+        throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat")
+      }
+      return slot.commit(ofd, install)
+    },
   })
-  try {
-    if (!host.canAdmit() || !call.proc.alive) {
-      throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat")
-    }
-    const cloexec = (call.req.flags & OpenFlagBit.CLOEXEC) !== 0
-    return slot.commit(ofd, fifoInstallOptions(ofd, grant, cloexec))
-  } catch (error) {
-    await ofd.drop().catch(() => {})
-    throw error
-  }
+  host.finishOk(BigInt(fd), describesOpen(req.flags) ? describeOpened(host, proc, fd) : 0)
 }
 
 /**

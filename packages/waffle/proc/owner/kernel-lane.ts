@@ -7,6 +7,7 @@ import type {
 } from "../../vfs/kernel/process-table.js"
 import {
   decodeStageContextReply,
+  decodeReadyStages,
   encodeSpawnFdsFrame,
   encodeStageContextPayload,
 } from "../../vfs/transport/authority-lane.js"
@@ -26,6 +27,8 @@ import {
   LaneState,
   SpawnFdsFlagBit,
   StageContextFlagBit,
+  ReplyFlagBit,
+  WORD_REPLY_FLAGS,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
   WORD_ARG1_HI,
@@ -68,7 +71,7 @@ import {
   PromiseConstructor,
   Uint8ArrayConstructor,
 } from "../intrinsics.js"
-import { ProcessError } from "../types.js"
+import { ProcessErrno, ProcessError } from "../types.js"
 import { SequenceWait, WakeTick } from "./wake.js"
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
@@ -145,6 +148,7 @@ type Reply =
       readonly res: bigint
       readonly fds: number[]
       readonly bytes: Uint8Array
+      readonly flags?: number
     }
   | { readonly kind: typeof ReplyKind.lost; readonly published: boolean }
 
@@ -175,7 +179,19 @@ export class LaneKernel {
   })
   /** The reply sequence's untimed wait; dropped with the lane's view. */
   private sequence: SequenceWait | undefined
-  private wakeReply: (() => void) | undefined
+  private readonly listeners = new Set<() => void>()
+  private watching?: number
+  private unwatch?: () => void
+  private readonly wake = () => {
+    for (const finish of this.listeners) finish()
+  }
+  private readonly stages = new Map<
+    bigint,
+    ReturnType<typeof PromiseConstructor.withResolvers<StageContextResult>>
+  >()
+  private collecting = false
+  private rescan = false
+  private wakeCollector?: () => void
 
   constructor(
     sab: SharedArrayBuffer,
@@ -189,9 +205,7 @@ export class LaneKernel {
     this.payloadBytes = new Uint8ArrayConstructor(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES)
     this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ)
     if (this.port) {
-      this.port.onmessage = () => {
-        this.wakeReply?.()
-      }
+      this.port.onmessage = this.wake
     }
   }
 
@@ -228,12 +242,31 @@ export class LaneKernel {
 
   /** Stage a full successor context with ordered `posix_spawn` file actions and implicit preopens (I6). */
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
-    return this.turn(async () => {
+    return this.sendStage(options)
+  }
+
+  get hasPendingStages(): boolean {
+    return this.stages.size > 0
+  }
+
+  /** Register the key in the stage turn, but never keep that turn while waiting for the peer. */
+  stageSpawnContext(
+    options: LaneStageContextOptions,
+    pending: (key: bigint) => AbortSignal,
+  ): Promise<StageContextResult> {
+    return this.sendStage(options, pending)
+  }
+
+  private async sendStage(
+    options: LaneStageContextOptions,
+    pending?: (key: bigint) => AbortSignal,
+  ): Promise<StageContextResult> {
+    const stage = await this.turn(async () => {
       const arg0 = options.parentContextKey ?? BigInt(options.parentContext ?? 0)
       const flags = stageContextFlags(options)
       const payload = stageContextFrame(() => this.payloadScratch(), options)
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
-        flags,
+        flags: pending ? flags | StageContextFlagBit.MAY_PEND : flags,
         arg0,
         arg1: BigInt(options.childContext),
         arg2: packTaskBinding(options.task),
@@ -241,15 +274,99 @@ export class LaneKernel {
         readReply: ReplyRead.BYTES,
       })
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published)
-      if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed")
-      const decoded = decodeStageContextReply(reply.bytes)
-      return {
-        childContextKey: reply.res,
-        preopenFds: decoded.preopenFds,
-        vfsEntries: decoded.vfsEntries,
-        ...(decoded.stagedCwd === undefined ? {} : { stagedCwd: decoded.stagedCwd }),
+      if (pending && ((reply.flags ?? 0) & ReplyFlagBit.STAGE_PENDING) !== 0) {
+        return { wait: this.registerStage(reply.res, pending(reply.res)) }
       }
+      return stageResult(reply)
     })
+    return "wait" in stage ? stage.wait : stage
+  }
+
+  private registerStage(key: bigint, signal: AbortSignal): Promise<StageContextResult> {
+    const stages = this.stages
+    const waiter = PromiseConstructor.withResolvers<StageContextResult>()
+    const cancel = () => {
+      stages.delete(key)
+      waiter.reject(new ProcessError(ProcessErrno.SRCH, "Spawning image retired"))
+      if (!stages.size) this.wakeCollector?.()
+    }
+    if (signal.aborted) {
+      cancel()
+      return waiter.promise
+    }
+    stages.set(key, waiter)
+    signal.addEventListener("abort", cancel, { once: true })
+    this.rescan = true
+    this.wakeCollector?.()
+    if (!this.collecting) void this.collectStages()
+    return waiter.promise.finally(() => signal.removeEventListener("abort", cancel))
+  }
+
+  /** One scanner per attachment. Only a real change after our empty reply can start another scan. */
+  private async collectStages(): Promise<void> {
+    const stages = this.stages
+    this.collecting = true
+    try {
+      while (stages.size) {
+        this.rescan = false
+        const reply = await this.turn(() =>
+          this.call(AuthorityOpcode.STAGED_READY, {
+            flags: 0,
+            arg0: 0n,
+            arg1: 0n,
+            arg2: 0n,
+            readReply: ReplyRead.BYTES,
+          }),
+        )
+        if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(true)
+        if (reply.errno) throw kernelError(reply.errno, "STAGED_READY failed")
+        const ready = decodeReadyStages(reply.bytes)
+        for (const key of ready) await this.collectOne(key)
+        if (!ready.length && !this.rescan && stages.size)
+          await this.waitForStages(Number(reply.res) | 0)
+      }
+    } catch (error) {
+      for (const waiter of stages.values()) waiter.reject(error)
+      stages.clear()
+    } finally {
+      this.collecting = false
+    }
+  }
+
+  private async collectOne(key: bigint): Promise<void> {
+    const stages = this.stages
+    const waiter = stages.get(key)
+    if (!waiter) return
+    try {
+      const reply = await this.turn(() =>
+        this.call(AuthorityOpcode.COLLECT_STAGED, {
+          flags: 0,
+          arg0: key,
+          arg1: 0n,
+          arg2: 0n,
+          readReply: ReplyRead.BYTES,
+        }),
+      )
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(true)
+      waiter.resolve(stageResult(reply))
+    } catch (error) {
+      waiter.reject(error)
+    } finally {
+      stages.delete(key)
+    }
+  }
+
+  private async waitForStages(observed: number): Promise<void> {
+    // DONE is visible just before the kernel advances WAIT_SEQ. If we got there first,
+    // let that increment arrive too. A delayed port kick must not trigger an empty scan.
+    const before = (observed - 1) | 0
+    while (this.stages.size && !this.rescan && !this.isLost()) {
+      const current = atomicsLoad(this.ctrl!, WORD_WAIT_SEQ)
+      if (current !== observed && current !== before) break
+      await this.waitReply(this.ctrl!, this.sequence!, current, true)
+      this.wakeCollector = undefined
+    }
+    if (this.isLost()) throw new KernelLaneLost(true)
   }
 
   /**
@@ -336,7 +453,7 @@ export class LaneKernel {
   notifyOwnerLost(): void {
     this.lost = true
     this.sequence?.disarm()
-    this.wakeReply?.()
+    this.wake()
   }
 
   /**
@@ -347,7 +464,7 @@ export class LaneKernel {
     this.lost = true
     // A call parked on the reply rechecks now, sees the loss and lets its view go.
     this.sequence?.disarm()
-    this.wakeReply?.()
+    this.wake()
     if (this.port) {
       this.port.onmessage = null
       closePort(this.port)
@@ -447,6 +564,7 @@ export class LaneKernel {
             res,
             fds: NO_FDS,
             bytes: len > 0 ? payloadBytes.slice(0, len) : NO_BYTES,
+            flags: atomicsLoad(ctrl, WORD_REPLY_FLAGS),
           }
         }
         const count = ((frameLen >>> 0) / Int32ArrayConstructor.BYTES_PER_ELEMENT) | 0
@@ -470,34 +588,44 @@ export class LaneKernel {
     }
   }
 
-  private waitReply(ctrl: Int32Array, sequence: SequenceWait, seq: number): Promise<void> {
+  private waitReply(
+    ctrl: Int32Array,
+    sequence: SequenceWait,
+    seq: number,
+    collector = false,
+  ): Promise<void> {
+    if (this.watching !== undefined && this.watching !== seq) this.wake()
     const waiter = PromiseConstructor.withResolvers<void>()
-    let settled = false
-    const cleanups: (() => void)[] = []
+    let unsubscribe: (() => void) | undefined
     const finish = () => {
-      if (settled) return
-      settled = true
-      if (this.wakeReply === finish) this.wakeReply = undefined
-      atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.DISARMED)
-      for (let i = 0; i < cleanups.length; i++) cleanups[i]!()
+      if (!this.listeners.delete(finish)) return
+      if (this.listeners.size === 0) {
+        this.unwatch?.()
+        this.unwatch = undefined
+        this.watching = undefined
+        atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.DISARMED)
+      }
+      unsubscribe?.()
       waiter.resolve()
     }
-    this.wakeReply = finish
+    this.listeners.add(finish)
+    if (collector) this.wakeCollector = finish
     atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.ARMED)
     if (this.isLost() || atomicsLoad(ctrl, WORD_WAIT_SEQ) !== seq) {
-      finish()
+      this.wake()
       return waiter.promise
     }
-    const watchCancel = sequence.watch(seq, finish)
-    if (!watchCancel) {
-      finish()
-      return waiter.promise
-    }
-    cleanups.push(watchCancel)
-    const tickCancel = this.tick?.subscribe(finish)
-    if (tickCancel) cleanups.push(tickCancel)
+    this.watching = seq
+    this.unwatch ??= sequence.watch(seq, this.wake)
+    if (!this.unwatch) this.wake()
+    else if (!collector) unsubscribe = this.tick?.subscribe(finish)
     return waiter.promise
   }
+}
+
+function stageResult(reply: Extract<Reply, { kind: typeof ReplyKind.done }>): StageContextResult {
+  if (reply.errno) throw kernelError(reply.errno, "STAGE_CONTEXT failed")
+  return { childContextKey: reply.res, ...decodeStageContextReply(reply.bytes) }
 }
 
 function storeU64(ctrl: Int32Array, lo: number, hi: number, value: bigint): void {

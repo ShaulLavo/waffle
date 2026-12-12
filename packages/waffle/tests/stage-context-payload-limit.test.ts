@@ -1,3 +1,5 @@
+import { ENXIO } from "../core/control/errno.js"
+import { OpenAccess } from "../core/open-access.js"
 import { afterEach, expect, test } from "bun:test"
 import { ProcessErrno } from "../core/control/errors.js"
 import type { StageFileAction } from "../vfs/kernel/process-table.js"
@@ -26,15 +28,15 @@ function encodedBytes(actions: readonly StageFileAction[]): number {
 
 /**
  * No-op `dup2` actions and one `chdir("/")` whose run of slashes pads the payload to exactly
- * `LANE_PAYLOAD_BYTES + over` bytes.
+ * `bytes + over` bytes.
  */
-function actionsOfSize(fd: number, over: number): StageFileAction[] {
+function actionsOfSize(fd: number, over: number, bytes = LANE_PAYLOAD_BYTES): StageFileAction[] {
   const keep: StageFileAction = { kind: "dup2", oldFd: fd, newFd: fd }
   const chdir = (slashes: number): StageFileAction => ({ kind: "chdir", path: "/".repeat(slashes) })
   const perKeep = encodedBytes([keep]) - encodedBytes([])
-  const count = Math.floor((LANE_PAYLOAD_BYTES - encodedBytes([chdir(1)])) / perKeep)
+  const count = Math.floor((bytes - encodedBytes([chdir(1)])) / perKeep)
   const keeps: StageFileAction[] = Array.from({ length: count }, () => keep)
-  const padding = LANE_PAYLOAD_BYTES - encodedBytes(keeps.concat(chdir(1)))
+  const padding = bytes - encodedBytes(keeps.concat(chdir(1)))
   return keeps.concat(chdir(1 + padding + over))
 }
 
@@ -62,4 +64,31 @@ test("file actions one byte past the lane payload fail E2BIG and stage nothing",
   expect(encodedBytes(fits)).toBe(LANE_PAYLOAD_BYTES)
   await stage(fits)
   expect(env.processTable.requireProcess(CHILD).fds.get(fd)).toBeDefined()
+})
+
+test("a 60,046-byte stage still reaches the FIFO action without spending payload on suspension", async () => {
+  const env = await createKernelEnv()
+  envs.push(env)
+  const parent = env.attachGuest(caller)
+  await env.engine.createFifoNode(new TextEncoder().encode("/p"), caller, undefined, false, 0o666)
+  const fd = await parent.client.open("/", { access: OpenAccess.READ, directory: true })
+  const { kernel } = await env.attachAuthority()
+  const fifo: StageFileAction = {
+    kind: "open",
+    targetFd: fd + 1,
+    path: "/p",
+    options: { access: OpenAccess.WRITE },
+    cloexec: false,
+    nonBlock: true,
+  }
+  const bytes = 60_046
+  const prefix = actionsOfSize(fd, 0, bytes - (encodedBytes([fifo]) - encodedBytes([])))
+  const actions = prefix.concat(fifo)
+  expect(encodedBytes(actions)).toBe(bytes)
+  const stage = kernel.stageSpawnContext(
+    { parentContext: PARENT, childContext: CHILD, task: { taskPid: 9 }, actions },
+    () => new AbortController().signal,
+  )
+  await expect(stage).rejects.toMatchObject({ errno: ENXIO })
+  expect(env.processTable.getProcess(CHILD)).toBeUndefined()
 })
