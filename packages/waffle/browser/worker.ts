@@ -1,3 +1,4 @@
+import { memoryPublisher } from "../proc/directory/memory-pages.js"
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
 import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
@@ -44,7 +45,6 @@ import {
   processPollWait,
   socketImporter,
   workerSignalProbe,
-  OutputStream,
   type ExecDescriptorHandoff,
 } from "./worker/process-bindings.js"
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js"
@@ -105,7 +105,7 @@ import {
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js"
 import { type Wasi, WasiExit, type Stream } from "../core/index.js"
-import { installRuntimeTerminals, type TerminalOutputWriter } from "./terminal-output.js"
+import type { TerminalOutputWriter } from "./terminal-output.js"
 import {
   closeDiscardedStdio,
   disposeProcessDescriptors,
@@ -169,7 +169,6 @@ import {
   typedArrayLength,
   reflectApply,
   SetConstructor,
-  isInstance,
 } from "../proc/intrinsics.ts"
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
@@ -177,7 +176,7 @@ import { parkLaneStopAck } from "../core/control/park-lane.ts"
 
 import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js"
 import { NodeKinds } from "../core/node-kinds.js"
-import { WorkerMessageType } from "./worker/message-types.js"
+import { OutputStream, WorkerMessageType } from "./worker/message-types.js"
 import {
   describeWorkerError,
   workerCompletionMessage,
@@ -284,10 +283,11 @@ function startupControl(connection: NotificationConnection | undefined, fs: File
  * fetch round trip each. Each group is still awaited where it is first used, so a failure keeps
  * its original place in startup, and never surfaces as an unhandled rejection in the meantime.
  */
-function loadProcessModules(runtimeProcess: unknown) {
-  if (!runtimeProcess) return null
+function loadProcessModules(req: RuntimeWorkerRequest) {
+  if (!req.runtimeProcess) return null
   const client = import("../proc/worker-client.js")
   const host = Promise.all([
+    req.sharedMemory ? import("../proc/tty/relayed.js") : undefined,
     import("../proc/filesystem-codec.js"),
     import("../proc/worker-pipes.js"),
     import("../proc/abi.js"),
@@ -935,7 +935,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const sharedOutcome = initialProcessOutcome(req, executor, acquire)
     outcome = sharedOutcome || isolated ? outcomeWord(sharedOutcome) : null
     if (observation && outcome) validateObservationOutcome(observation, outcome)
-    if (req.memoryObservation) memorySampler = createWorkerMemorySampler(req.memoryObservation)
+    if (req.memoryObservation) {
+      const publish = req.runtimeProcess ? memoryPublisher(req.runtimeProcess) : undefined
+      memorySampler = createWorkerMemorySampler(req.memoryObservation, publish)
+    }
   }
   const adoptRuntimeState = (runtime: typeof import("../proc/worker-client.js") | null) => {
     const runtimeState = req.runtimeProcess
@@ -1045,7 +1048,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   try {
     initializeObservation()
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive)
-    const processModules = loadProcessModules(req.runtimeProcess)
+    const processModules = loadProcessModules(req)
     const supervisedWaits = loadSupervisedWaits(req)
     const runtime = processModules ? await processModules.client : null
     startStep(memorySampler, "runtime-loaded")
@@ -1264,9 +1267,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       wasi.descriptors,
       relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
     )
-    // An image of a threaded process reaches the root's page destinations another image bound
-    // through its own terminal output.
-    if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
       netImports,
@@ -1293,12 +1293,15 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     const bindingsContext: WorkerBindingsContext<R> = { ...context, wasi }
     if (req.runtimeProcess) {
+      const ttyTransport = () => runtimeProcess!.ttyTransport()
       const [
+        ttyRelay,
         { createFilesystemDescriptorCodec },
         { WorkerPipeHost },
         { ProcessABI, ProcessSignalExit },
-        { createRuntimeTerminalCodec },
+        { createRuntimeTerminalCodec, installRuntimeTerminals },
       ] = await processModules!.host
+      if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
       startStep(memorySampler, "modules-loaded")
       processSignalExit = ProcessSignalExit
       const clientOptions = processBindingOptions(
@@ -1323,7 +1326,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           onThreadSpawn: () => {
             hasSpawnedThread = true
           },
-          ttyTransport: () => runtimeProcess!.ttyTransport(),
+          ttyTransport,
           importSocket: socketImporter(kernelSockets),
           processOwner: req.processOwner,
           signalClaim,
@@ -1340,6 +1343,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       )
       const descriptors = clientOptions.descriptors
       runtimeProcess = acquire(() => new runtime!.WorkerProcessClient(clientOptions))
+      // Main and sibling images reach each other's PTYs through their own owner request lane.
+      ttyRelay?.installRelayedTerminals(descriptors, ttyTransport)
       // Record original default-terminal destinations before the hook moves/closes any fd.
       startStep(memorySampler, "installing-bindings")
       executor.beforeBindings?.(bindingsContext)
@@ -1354,7 +1359,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         memory: () => boundMemory,
         descriptors,
         checkActive,
-        stopped: (error) => isInstance(error, WasiExit) || isInstance(error, RuntimeWorkerSignal),
       })
       process = new ProcessABI({
         memory: () => {

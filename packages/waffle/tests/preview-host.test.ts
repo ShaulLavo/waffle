@@ -433,6 +433,59 @@ test("revocation after a pending body read resolves cannot strand an exchange aw
   expect(messages).toEqual(["accepted", "head", "error"])
 })
 
+// How long a test waits for an exchange that should close before calling it hung.
+const HANG_MS = 10_000
+
+test("a server reset while the consumer holds body credit ends the exchange with its error", async () => {
+  const f = fixture()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const host = await f.router.bindHost({ port: 3137 })
+  let notify = () => {}
+  const data = new Promise<void>((resolve) => {
+    notify = resolve
+  })
+  const messages: unknown[] = []
+  const exchange: import("../browser/preview-host").PreviewHostExchange = {
+    onmessage: null,
+    close() {},
+    postMessage(message) {
+      messages.push(message.type === "error" ? message : message.type)
+      if (message.type === "data") notify()
+    },
+  }
+  try {
+    const completed = host.dispatch(
+      {
+        type: "http",
+        authorization: host.authorization,
+        url: origin,
+        method: "GET",
+        headers: [],
+        body: null,
+      },
+      exchange,
+    )
+    void f.peer?.data(encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nye"))
+    // The consumer never pulls again: the relay waits for credit when the server resets.
+    await data
+    f.peer?.error("the server reset the connection")
+    const hang = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve("hang"), HANG_MS)
+    })
+    expect(await Promise.race([completed.then(() => "closed"), hang])).toBe("closed")
+    expect(messages).toEqual([
+      "accepted",
+      "head",
+      "data",
+      { type: "error", message: "the server reset the connection" },
+    ])
+    expect(exchange.onmessage).toBeNull()
+  } finally {
+    clearTimeout(timer)
+    host.close()
+  }
+})
+
 for (const protocol of ["http:", "https:"]) {
   test(`${protocol} relay fetch rejects a matching-origin blob before connecting`, async () => {
     const f = fixture("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")

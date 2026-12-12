@@ -109,21 +109,28 @@ test(
         errno: ENOTSUP,
         written: 0,
       })
+      for (const op of [RelayLaneOp.SPAWN, RelayLaneOp.EXEC])
+        expect(await b.run<ProcessAttempt>(op, fd, { legacy: true })).toEqual({
+          errno: ENOTSUP,
+          posted: 0,
+        })
     })
   },
   TEST_CAP_MS,
 )
 
 test(
-  "B's exact spawn and exec refuse a relayed terminal with NOTSUP",
+  "B's exact spawn and exec carry A's named page destinations",
   async () => {
     await withRelayLanes(async (lanes) => {
       const { b } = lanes
       launcherStdio(lanes)
       await b.run(RelayLaneOp.READINESS, 1)
-      const refused = { errno: ENOTSUP, posted: 0 } satisfies ProcessAttempt
-      expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, 1)).toEqual(refused)
-      expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, 1)).toEqual(refused)
+      const spawn = await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, 1)
+      const exec = await b.run<ProcessAttempt>(RelayLaneOp.EXEC, 1)
+      expect(spawn.errno).toBe(0)
+      expect(exec).toMatchObject({ errno: 0, posted: 1 })
+      expect(exec.resources?.filter((kind) => kind === "web-terminal")).toHaveLength(STDIO.length)
     })
   },
   TEST_CAP_MS,

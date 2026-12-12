@@ -1,3 +1,4 @@
+pread: generated, empty and regular files match
 openat reads: 6 "nested"
 exclusive create of an existing file: -1 EEXIST
 directory open of a file: -1 ENOTDIR

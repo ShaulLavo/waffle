@@ -103,7 +103,7 @@ import {
   serveChildConfirmed,
 } from "./sigchld.js"
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js"
-import { OwnerThreadSpawns, type ThreadLaunchPayload } from "./thread-spawns.ts"
+import type { OwnerThreadSpawns, ThreadLaunchPayload } from "./thread-spawns.ts"
 import { OwnerThreads, refuseStartPermit } from "./threads.js"
 
 /** Refuse an image or thread the owner cannot admit: fail its start permit, close its kick port. */
@@ -491,7 +491,7 @@ export class ProcessOwnerService {
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false
   private faulted = false
-  private readonly threadSpawns = new OwnerThreadSpawns()
+  private threadSpawns?: OwnerThreadSpawns
 
   constructor(
     private readonly page: OwnerPage,
@@ -665,10 +665,10 @@ export class ProcessOwnerService {
         this.admitThread(message)
         return
       case OwnerControlType.THREAD_READY:
-        this.threadSpawns.ready(message.key)
+        this.threadSpawns?.ready(message.key)
         return
       case OwnerControlType.THREAD_FAILED:
-        this.threadSpawns.failed(message.ticket)
+        this.threadSpawns?.failed(message.ticket)
         return
       case OwnerControlType.RETIRE_IMAGE:
         this.retire(message.key)
@@ -856,7 +856,7 @@ export class ProcessOwnerService {
     const main = this.images.get(message.mainImage)
     const threads = main?.root.threads
     const row = main && !main.retired ? this.liveRow(main) : undefined
-    if (!main || !row || !threads || !this.doorbell) {
+    if (!main || !row || !threads || !this.doorbell || !this.threadSpawns) {
       refuseImage(message)
       return
     }
@@ -1165,7 +1165,7 @@ export class ProcessOwnerService {
     if (image) {
       image.retired = true
       image.root.threads?.retire(key)
-      this.threadSpawns.retired(key)
+      this.threadSpawns?.retired(key)
       clearImagePark(image, true)
     }
     this.doorbell?.delete(key)
@@ -1507,9 +1507,15 @@ export class ProcessOwnerService {
    * `thread-spawn`: reserve a thread id in the caller's epoch and ask the page for its image. The
    * caller's reply waits for the image's start report (`THREAD_READY`) or its failure.
    */
-  private threadSpawn(image: OwnerImage, startArg: number): Promise<number> {
+  private async threadSpawn(image: OwnerImage, startArg: number): Promise<number> {
     const threads = image.root.threads
     if (!threads) throw new ProcessError(ProcessErrno.NOTSUP, "the process runs no thread set")
+    if (!this.threadSpawns) {
+      const { OwnerThreadSpawns } = await import("./thread-spawns.ts")
+      // A concurrent first spawn may already have issued tickets. Keep that same table.
+      this.threadSpawns ??= new OwnerThreadSpawns()
+      if (!this.isImageCurrent(image)) return -ProcessErrno.SRCH
+    }
     checkSignalCaller(image)
     const { payload, result } = this.threadSpawns.begin(threads, image, startArg)
     if (!this.postPageMessage({ type: OwnerPageType.THREAD_LAUNCH, payload }))

@@ -22,6 +22,9 @@ export interface ForkToolRunner {
   readonly verifyForkArtifacts: () => Promise<void>
 }
 
+/** Native oracles whose Wasm commands require the fork profile and SjLj. */
+export const forkProcFixtures: readonly string[] = ["libc-fork-proc", "libc-fork-self"]
+
 const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-s2q-O0.wasm",
   "libc-fork-s2q-O2.wasm",
@@ -35,16 +38,19 @@ const forkVerifiedArtifacts: readonly string[] = [
   "s2b-sigpipe.wasm",
   "libc-fork-udp.wasm",
   "libc-egress.wasm",
-]
+].concat(forkProcFixtures.map((name) => `${name}.wasm`))
 
-export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
-  "libc-fork-wrapper-O2.wasm",
-  "libc-fork-wrapper-Oz-lto-opt.wasm",
-  "libc-fork-legacy.wasm",
-  "libc-fork-bad-join.wasm",
-  "libc-fork-bad-helper-boundary.wasm",
-  "libc-fork-bad-eh-alloca.wasm",
-])
+export const forkCachedArtifacts = forkVerifiedArtifacts.concat(
+  forkProcFixtures.map((name) => `${name}-native`),
+  [
+    "libc-fork-wrapper-O2.wasm",
+    "libc-fork-wrapper-Oz-lto-opt.wasm",
+    "libc-fork-legacy.wasm",
+    "libc-fork-bad-join.wasm",
+    "libc-fork-bad-helper-boundary.wasm",
+    "libc-fork-bad-eh-alloca.wasm",
+  ],
+)
 
 export function optimizeForkArtifact(
   source: string,
@@ -150,18 +156,20 @@ export async function buildForkFixtures(
   await buildS2qVariant("O2", ["-O2"])
   await buildS2qVariant("Oz-lto", ["-Oz", "-flto"])
 
-  await ctx.run(
-    [clang].concat(
-      target,
-      strictFork,
-      wasiSjljCompileFlags,
-      ["-O2", join(ctx.repo, "tests/fixtures/libc-fork-start-command.c")],
-      [commandCwdObject, processObject, locksObject, forkObject],
-      wasiSjljLinkFlags,
-      linkMem,
-      ["-o", join(ctx.root, "libc-fork-start-command.wasm")],
-    ),
-  )
+  for (const fixture of ["libc-fork-start-command"].concat(forkProcFixtures)) {
+    await ctx.run(
+      [clang].concat(
+        target,
+        strictFork,
+        wasiSjljCompileFlags,
+        ["-O2", join(ctx.repo, `tests/fixtures/${fixture}.c`)],
+        [commandCwdObject, processObject, locksObject, forkObject],
+        wasiSjljLinkFlags,
+        linkMem,
+        ["-o", join(ctx.root, `${fixture}.wasm`)],
+      ),
+    )
+  }
 
   // Strict ISO C11 single-site fork probe: proves -std=c11 -Wpedantic -Werror cleanliness
   // and exercises Layer 3 verification when wasm-opt inlines __waffle_fork into a single caller.

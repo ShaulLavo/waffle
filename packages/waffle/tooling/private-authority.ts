@@ -235,6 +235,7 @@ export const enforcedModules = [
   "proc/control.ts",
   "proc/directory.ts",
   "proc/directory/admission.ts",
+  "proc/directory/memory-pages.ts",
   "proc/directory/state.ts",
   "proc/directory/arbiter.ts",
   "proc/directory/procfs-rows.ts",

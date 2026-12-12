@@ -1,0 +1,13 @@
+unix-muted-unread none
+unix-peer-closed HUP
+unix-reset ERR|HUP
+tcp-muted-unread none
+tcp-peer-fin none
+tcp-reset ERR|HUP
+pty-slave-open none
+pty-master-gone ERR|HUP
+pipe-open none
+pipe-reader-gone ERR
+pipe-writer-gone HUP
+regular-file none
+closed-descriptor NVAL

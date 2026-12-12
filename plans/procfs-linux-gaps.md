@@ -33,16 +33,6 @@ but `exit_files` has released its descriptor table. Waffle's `readDirectory` cal
 `requireProcess`, which refuses every zombie entry except the pid directory and `status`. Fix:
 list a zombie's open `fd` directory as empty, and keep `ENOENT` after the reap, as Linux does.
 
-## Memory counters are zeros
-
-`stat`'s `vsize` and `rss` and all seven `statm` fields are 0, so `ps` and `top` show no memory
-for any process. A guest's linear memory lives in its process Worker and the page's reservation
-ledger, which the filesystem kernel never sees. gVisor reports 0 for counters its sentry cannot
-know, in the same way (`pkg/sentry/fsimpl/proc/task_files.go`). Fix: the owner writes a process's
-memory size, in pages, into a word of its directory row whenever the memory grows, and `stat` and
-`statm` read it as `size` and `resident`. A growth is rare and already crosses the owner, so the
-write adds no hot-path work.
-
 ## Writing `comm` fails `EROFS`
 
 Linux's `comm_write` (`base.c`) renames a task only when the writer is in its thread group
@@ -88,15 +78,6 @@ group (`get_nr_threads`). The process directory already has a row per thread, pu
 process's id with the thread kind, but `/proc` reads only each process's leader row. Fix: count a
 process's thread rows in the same capture that finds its leader, and add `/proc/<pid>/task/` once
 `/proc` lists threads.
-
-## A fork child that exits without exec shows its parent's start time
-
-A child that forks and exits without `exec`, such as a shell's `( exit 3 ) &`, is published as a
-zombie naming its parent image's context (`serveForkExit` in `proc/owner/fork.ts`). Its own
-context, stamped when it forked, has already left. `/proc` therefore shows the parent's start time,
-name and ids for the zombie's whole life, where Linux shows the time it forked. Fix: keep the fork
-child's context's identity when it leaves (`ProcfsSource.keepLeaving`), and name that context in
-the zombie's row. The test that pins today's value is in `tests/procfs-rows.test.ts`.
 
 ## `meminfo` reports the budget, not what is charged
 

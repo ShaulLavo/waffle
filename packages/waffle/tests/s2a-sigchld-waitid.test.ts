@@ -234,7 +234,7 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     expect(env.image.root.spawnStartReceipts.size).toBe(0)
   }, 30_000)
 
-  test("observeStart receipts survive auto-reap (0 and -ECANCELED) under 550+ burst auto-reaps, zero leak across 4,200 release-before-auto-reap spawns, and exact 4,096 backpressure cap", () => {
+  test("observeStart receipts retain started and cancelled outcomes across a burst of auto-reaps", () => {
     const env = makeS2a2OwnerEnv({ capacity: 32 })
     expect(
       serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.IGNORE).result,
@@ -291,8 +291,15 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     expect(readSpawnStartReceipt(env.image.root, env.root.pid, childB.pid)).toBe(
       -ProcessErrno.CHILD,
     )
+    expect(env.image.root.spawnStartReceipts.size).toBe(0)
+  })
 
-    // Release-before-auto-reap loop (>4,096 spawns): proves auto-reap NEVER recreates a released entry!
+  // Cross the receipt limit with real child lifecycles. The bound catches hangs under CPU contention.
+  test("observeStart receipts released before auto-reap stay absent beyond the parent limit", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 32 })
+    expect(
+      serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.IGNORE).result,
+    ).toBe(0)
     for (let i = 0; i < MAX_UNRELEASED_START_RECEIPTS + 150; i++) {
       const child = spawnChildRow(env, { observeStart: true })
       markStarted(child.state.signals.outcome)
@@ -303,10 +310,12 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
       expect(serveChildConfirmed(env.image.root, child.handle.slot, child.pid).autoReaped).toBe(
         true,
       )
+      expect(env.image.root.spawnStartReceipts.size).toBe(0)
     }
-    expect(env.image.root.spawnStartReceipts.size).toBe(0)
+  }, 30_000)
 
-    // Exact 4,096 cap with -EAGAIN backpressure (zero lossy eviction).
+  test("observeStart receipts reject one over the parent limit until a slot is released", () => {
+    const env = makeS2a2OwnerEnv({ capacity: 32 })
     for (let i = 1; i <= MAX_UNRELEASED_START_RECEIPTS; i++) {
       reserveSpawnStartReceipt(env.image.root, env.root.pid, 100_000 + i)
     }

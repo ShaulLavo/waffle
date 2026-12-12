@@ -1006,8 +1006,14 @@ export class WorkerProcessClient {
    */
   threadSpawn(startArg: number): number {
     if (!this.options.processOwner) return -ProcessErrno.NOTSUP
-    this.admit()
-    return this.runOwnerBlocking(encodeOwnerThreadSpawn(startArg))
+    // A stopped sibling cannot finish its start section. Acknowledge the stop while
+    // waiting for that same spawn reply, so the caller joins the stop quorum too.
+    return runOwnerFrameBlocking(
+      this.forkLaneContext(true),
+      encodeOwnerThreadSpawn(startArg),
+      undefined,
+      this.options.parkIfStopped,
+    )
   }
   killJob(job: number, signal: number): void {
     const sig = checkedKillSignal(signal)
