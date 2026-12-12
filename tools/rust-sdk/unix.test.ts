@@ -1,15 +1,17 @@
 import { withCommand } from "./command.ts"
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "bun:test"
+import { BrowserProcessBroker } from "../../packages/waffle/browser/process-broker.ts"
+import { ErrnoName } from "../../packages/waffle/core/control/errno-name.ts"
 import { Signal } from "../../packages/waffle/proc/types.ts"
-import { runOwned } from "../../packages/waffle/scripts/owned-command.ts"
 import { runCommandCwdIntegration } from "../../packages/waffle/tests/fixtures/command-cwd-integration.ts"
+import { loadWafflifyPreparation, stripWasmNames } from "../program-build-tools.ts"
 import { DEFAULT_WASI_TARGET } from "../wasi-libc-install.ts"
-import { commandToolchain, verifyLink } from "./build.ts"
-import { stageLibrary } from "./library.ts"
+import { testSockets } from "./sockets.ts"
+import { profiles, stdCommands } from "./std.ts"
 
 const args = ["", "café"]
 const options = { cwd: "/work", env: { PWD: "/forged" } }
@@ -54,41 +56,65 @@ async function testStartup(guestBytes: Uint8Array<ArrayBuffer>) {
   expect(inherited.output).toBe("inherited\nwaffle fd3 ok\n")
 }
 
-async function verifyPrivateStd(directory: string) {
-  const { cargo, rustc } = await stageLibrary(directory)
-  const { spec, stem, env, map, lib } = await commandToolchain(
-    directory,
-    DEFAULT_WASI_TARGET,
-    process.env.WAFFLE_DEV_SYSROOT,
-  )
-  const build = [
-    cargo,
-    "-Zjson-target-spec",
-    "-Zbuild-std=std,panic_abort",
-    "-Zbuild-std-features=",
-    "build",
-    "--locked",
-    "--target",
-    spec,
-  ]
-  const project = { cwd: join(import.meta.dir, "unix"), env: { ...env, RUSTC: rustc } }
-  for (const profile of ["debug", "release"]) {
-    await runOwned(profile === "debug" ? build : build.concat("--release"), project)
-    const symbols = await verifyLink(map, lib)
-    assert.ok(symbols.includes(`${lib}/waffle-process.o:(__waffle_fill_stdio)`))
-    const bytes = new Uint8Array(
-      await readFile(join(directory, "target", stem, profile, "waffle-unix.wasm")),
-    )
-    for (const entry of WebAssembly.Module.imports(new WebAssembly.Module(bytes))) {
-      assert.ok(!["runtime_net", "env", "wasi"].includes(entry.module), entry.name)
-      assert.doesNotMatch(entry.name, /_Unwind_|__wbindgen/)
-    }
-    await testPrivateCommand(bytes)
-    await testStartup(bytes)
+function verifyPrivateImports(bytes: Uint8Array<ArrayBuffer>) {
+  for (const entry of WebAssembly.Module.imports(new WebAssembly.Module(bytes))) {
+    assert.ok(!["runtime_net", "env", "wasi"].includes(entry.module), entry.name)
+    assert.doesNotMatch(entry.name, /_Unwind_|__wbindgen/)
   }
 }
 
-test("private Unix std runs locked same-file and walkdir in debug and fat LTO", async () => {
+async function testProcesses(bytes: Uint8Array<ArrayBuffer>) {
+  const path = "/bin/test-command"
+  const diagnostics: unknown[] = []
+  await withCommand(
+    path,
+    bytes,
+    async (runtime) => {
+      await runtime.filesystem.mkdirp("/work/child")
+      const run = await runtime.run(path, [], {
+        cwd: "/work",
+        env: { PATH: "/bin" },
+        deadlineMs: 90_000,
+      })
+      expect(new TextDecoder().decode(run.stderr.bytes)).toBe("")
+      expect(run.exit).toMatchObject(ok)
+      expect(new TextDecoder().decode(run.stdout.bytes)).toBe("process ok\n")
+    },
+    {
+      processHost: (options) =>
+        new BrowserProcessBroker({ ...options, onError: (error) => diagnostics.push(error) }),
+    },
+  )
+  // Failed admission is observable on both sides of the host-to-WASI errno translation.
+  expect(diagnostics).toMatchObject([
+    { code: ErrnoName.ENOENT },
+    { code: ErrnoName.EACCES },
+    { code: ErrnoName.ENOEXEC },
+  ])
+}
+
+async function verifyPrivateStd(directory: string) {
+  const build = await stdCommands(directory, DEFAULT_WASI_TARGET)
+  const preparation = await loadWafflifyPreparation()
+  for (const profile of profiles) {
+    const bytes = await build({ project: "unix", bin: "waffle-unix", profile })
+    verifyPrivateImports(bytes)
+    await testPrivateCommand(bytes)
+    await testStartup(bytes)
+    const processBytes = await build({ project: "process", bin: "process", profile, libc: true })
+    verifyPrivateImports(processBytes)
+    if (profile === "release") {
+      for (const raw of [bytes, processBytes]) {
+        const prepared = preparation.prepare(stripWasmNames(raw))
+        verifyPrivateImports(new Uint8Array(prepared.bytes))
+      }
+    }
+    await testProcesses(processBytes)
+    await testSockets(await build({ project: "unix", bin: "sockets", profile }))
+  }
+}
+
+test("private Unix std runs locked same-file, walkdir, subprocesses and sockets in debug and fat LTO", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-std-"))
   try {
     await verifyPrivateStd(scratch)
