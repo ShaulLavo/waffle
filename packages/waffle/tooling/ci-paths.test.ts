@@ -16,6 +16,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { NODE_HOST_CASES, NODE_HOST_LIBC_FIXTURES } from "../tests/node-host/cases.ts"
+import "../scripts/wafflify-ci.test.ts"
 import { workerOracleFixtureArgs } from "./test-wasi-libc.ts"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1575,11 +1576,19 @@ test("network producer publishes one exact-key artifact that every parallel cons
   )
 })
 
-test("wafflify builds and tests its native and wasm32 forms in one path-filtered job", () => {
+test("wafflify checks both targets and compares the shared module with the native CLI", () => {
   for (const path of [
     "crates/wafflify/src/lib.rs",
     "crates/wafflify/tests/admit.rs",
     "crates/wafflify-cli/src/main.rs",
+    "crates/wafflify-wasm/src/lib.rs",
+    "crates/wafflify-wasm/Cargo.toml",
+    ".github/actions/wafflify-wasm/action.yml",
+    ".github/workflows/release.yml",
+    "packages/waffle/prepare.ts",
+    "packages/waffle/tests/wafflify.test.ts",
+    "tools/wafflify-wasm.test.ts",
+    "tools/program-wafflify.ts",
     "crates/Cargo.toml",
     "crates/Cargo.lock",
     "rust-toolchain.toml",
@@ -1588,6 +1597,16 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "packages/waffle/memory/declarations.ts",
   ])
     expect(selected("wafflify", path), path).toBe(true)
+  const producer = importClosure(["packages/waffle/scripts/build-wafflify.ts"])
+  for (const path of producer) expect(selected("wafflify", path), path).toBe(true)
+  const parity = importClosure(["tools/wafflify-wasm.test.ts"])
+  for (const path of parity.filter((path) => path.startsWith("packages/waffle/tests/")))
+    expect(selected("wafflify", path), path).toBe(true)
+  // The corresponding-source archive carries every member of the preparation workspace.
+  for (const filter of Object.keys(filters)) {
+    if (!selected(filter, "crates/wafflify-cli/src/main.rs")) continue
+    expect(selected(filter, "crates/wafflify-wasm/src/lib.rs"), filter).toBe(true)
+  }
   // The differential test runs the TypeScript rewriter the interrupt pass ports: the oracle and
   // every module it imports, directly or not.
   const oracle = importClosure(["packages/waffle/tests/fixtures/interrupt-oracle.ts"])
@@ -1620,10 +1639,14 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "cargo fmt --all -- --check",
     "cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings",
     "cargo test --locked -p wafflify -p wafflify-cli",
-    "cargo build --locked --release -p wafflify --target wasm32-unknown-unknown",
+    "cargo clippy --locked -p wafflify -p wafflify-wasm --target wasm32-unknown-unknown -- -D warnings",
   ])
     expect(commands).toContain(command)
-  // No other job builds the wafflify crates.
+  expect(commands).not.toMatch(/cargo (?:rustc|build)\b/)
+  const parityCommand =
+    'WAFFLIFY_EXECUTABLE="$PWD/crates/target/debug/wafflify" bun test tools/wafflify-wasm.test.ts'
+  expect(commands.indexOf(parityCommand)).toBeGreaterThan(commands.indexOf("cargo test"))
+  // The runtime consumers do not build Wafflify Wasm.
   for (const [label, steps] of [
     ["core", coreSteps],
     ["programs", programsSteps],
@@ -2889,7 +2912,7 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
   // cache is empty or evicted (binary-cache cache-hit != 'true').
   const evalCondition = (
     expr: unknown,
-    state: { relay: boolean; binaryHit: boolean; networkHit: boolean },
+    state: { relay: boolean; binaryHit: boolean; networkHit: boolean; wafflifyHit?: boolean },
   ): boolean => {
     if (expr === undefined) return true
     if (typeof expr !== "string") throw new Error(`unexpected artifacts condition: ${typeof expr}`)
@@ -2898,6 +2921,9 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
       "steps.select.outputs.relay == 'true'": state.relay,
       "steps.binary-cache.outputs.cache-hit != 'true'": !state.binaryHit,
       "steps.network-artifact.outputs.cache-hit != 'true'": !state.networkHit,
+      "steps.wafflify-artifact.outputs.cache-hit != 'true'": state.wafflifyHit === false,
+      "steps.network-artifact.outputs.cache-hit != 'true' || steps.wafflify-artifact.outputs.cache-hit != 'true'":
+        !state.networkHit || state.wafflifyHit === false,
       "success() && env.CI_RELEASE_CACHE_INITIAL != ''": false,
     }
     if (text in vars) return vars[text]!
@@ -2912,6 +2938,16 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
     )
       return !state.networkHit || (state.relay && !state.binaryHit)
     throw new Error(`unexpected artifacts condition: ${text}`)
+  }
+  for (const networkHit of [true, false]) {
+    const active = artifactSteps.filter((step) =>
+      evalCondition(step.if, { relay: false, binaryHit: true, networkHit, wafflifyHit: false }),
+    )
+    expect(active.filter((step) => step.uses === "dtolnay/rust-toolchain@stable")).toHaveLength(1)
+    expect(
+      active.filter((step) => step.name === "Build Wafflify Wasm on a cache miss"),
+    ).toHaveLength(1)
+    expect(active.some((step) => step.uses === "./.github/actions/setup-tools")).toBe(!networkHit)
   }
   for (const networkHit of [true, false])
     for (const binaryHit of [true, false]) {
@@ -2931,6 +2967,10 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
           "paths",
           "select",
           "network-artifact",
+          "wafflify-key",
+          "wafflify-artifact",
+          "Verify Wafflify Wasm before upload",
+          "Upload Wafflify Wasm",
           "Upload the shared network artifact",
         ])
       } else {
