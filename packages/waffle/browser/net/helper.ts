@@ -115,9 +115,18 @@ export interface PreviewConnection {
 }
 
 /** A connection whose `cancel` ends it without sending what was written but not sent yet. */
-interface CancellableConnection extends PreviewConnection {
+interface CancellableConnection {
+  write(bytes: Uint8Array): void
+  close(options: { drain: boolean }): void
   cancel(): void
 }
+
+const PreviewState = {
+  Open: "open",
+  Draining: "draining",
+  Closed: "closed",
+} as const
+type PreviewState = (typeof PreviewState)[keyof typeof PreviewState]
 
 export interface ConnectionSink {
   /** Completion releases receive credit; an omitted receipt means synchronous consumption. */
@@ -407,7 +416,8 @@ export class NetHelper {
       end: () => {
         if (finished) return
         finished = true
-        connection?.close()
+        // An early final response can leave the upload blocked on a server that stopped reading.
+        connection?.close({ drain: false })
         end()
       },
       error: (message) => {
@@ -481,7 +491,10 @@ export class NetHelper {
   ): PreviewConnection | null {
     const connection = this.openConnection(port, sink, host, expected)
     if (!connection) return null
-    return { write: (bytes) => connection.write(bytes), close: () => connection.close() }
+    return {
+      write: (bytes) => connection.write(bytes),
+      close: () => connection.close({ drain: true }),
+    }
   }
 
   /** `connect`, plus a `cancel` that drops the bytes not yet sent before the end. */
@@ -562,25 +575,30 @@ export class NetHelper {
   ): CancellableConnection | null {
     let socket: LoopbackSocket | undefined
     const id = this.nextConn++
-    let live = true
+    let sending: Promise<void> | undefined
+    let state: PreviewState = PreviewState.Open
     const close = (reset: boolean) => {
-      if (!live) return
-      live = false
+      if (state === PreviewState.Closed) return
+      state = PreviewState.Closed
+      sending = undefined
       this.connections.delete(id)
       const current = socket
       socket = undefined
       current?.close(reset)
     }
     const fail = (message: string) => {
-      if (!live) return
+      if (state === PreviewState.Closed) return
       close(true)
       sink.error(message)
+    }
+    const end = () => {
+      if (state === PreviewState.Open) sink.end()
     }
     const connected = this.namespace.connect(
       port,
       {
         data: (bytes) => {
-          const receipt = sink.data(bytes)
+          const receipt = state === PreviewState.Open ? sink.data(bytes) : undefined
           if (!receipt) socket?.consumed(bytes.length)
           else
             void receipt.then(
@@ -588,7 +606,7 @@ export class NetHelper {
               (error: unknown) => fail(String(error)),
             )
         },
-        end: () => sink.end(),
+        end,
         reset: () => fail("the network stopped"),
         // A server that resets sends no end: the request fails in its place.
         peerClosed: (reset) => {
@@ -598,23 +616,38 @@ export class NetHelper {
       host,
     )
     if (typeof connected === "number") return null
-    if (!live || this.disposed) {
+    if (state !== PreviewState.Open || this.disposed) {
       connected.socket.close(true)
       return null
     }
     socket = connected.socket
     // The preview client has one owner. Disposal withdraws its sink through fail().
-    this.connections.set(id, { data: () => {}, end: () => sink.end(), error: fail })
-    const ownedSocket = socket
-    let sending = Promise.resolve()
+    this.connections.set(id, { data: () => {}, end, error: fail })
+    const live = () => state !== PreviewState.Closed && !this.disposed
+    const write = (bytes: Uint8Array) => {
+      if (state !== PreviewState.Open || this.disposed) return
+      const owned = new Uint8Array(bytes)
+      const next = (sending ?? Promise.resolve()).then(() => {
+        if (socket) return this.sendSocket(socket, owned, live, fail)
+      })
+      sending = next
+      void next.then(
+        () => {
+          // A later write owns the drain, or cancellation already detached the socket.
+          if (sending !== next) return
+          sending = undefined
+          if (state === PreviewState.Draining) close(false)
+        },
+        (error: unknown) => fail(String(error)),
+      )
+    }
     return {
-      write: (bytes) => {
-        const owned = bytes.slice()
-        sending = sending.then(() =>
-          this.sendSocket(ownedSocket, owned, () => live && !this.disposed, fail),
-        )
+      write,
+      close: ({ drain }) => {
+        if (state !== PreviewState.Open) return
+        if (drain && sending) state = PreviewState.Draining
+        else close(false)
       },
-      close: () => close(false),
       cancel: () => close(true),
     }
   }
