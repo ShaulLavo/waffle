@@ -1899,10 +1899,9 @@ side, while full close closes the write side gracefully and cancels reads.
 ### Loopback TCP close
 
 Shared hosts pass a four-byte `read` cell with `tcp-connect` and `tcp-accept`. The guest's control
-grant admits the read cell and its separate 12-byte reply together. A refusal consumes no
-grant bytes and publishes neither buffer. Both requests wait for the helper to register the cell
-before the guest can read. The guest publishes its byte count before each read returns. The
-helper compares that count with the bytes it delivered, even if the guest exits before the last
+grant pays for it. Both requests wait for the helper to register the cell before the guest can
+read. The guest publishes the number of bytes it read before returning each read. The helper
+compares that count with the bytes it delivered, even if the guest exits before the last
 `tcp-read` credit reaches the helper.
 
 Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller than a full turn.
@@ -1967,8 +1966,13 @@ interface Preview1NetworkConnection {
 ```
 
 The ring is Waffle's single-producer helper response ring. The port carries existing `NetRequest`
-messages to that helper, including synchronous reply cells. The descriptor-only `tcp-ready`
-request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
+messages to that helper. Each shared host reserves a private 12-byte reply cell from its
+control grant before guest entry. TCP and Unix calls use it one at a time. The host clears the
+completion word before sending and reads the result only after the helper completes the call.
+A Unix path request may complete asynchronously. A nested call cannot reuse the cell while
+the sender is active or a reply is outstanding. Standalone hosts allocate no reply cell.
+
+The descriptor-only `tcp-ready` request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
 1 for writable or 0 for blocked, and value 0. Existing `tcp-write` reply bytes are unchanged. No function, helper instance, stream,
 relay endpoint, token or credential is part of this payload. The generic bootstrap dynamically
 loads the descriptor adapter only when socket bindings exist, reserves their exact numbers before
@@ -1999,12 +2003,10 @@ For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an a
 `BADF`, errno 8. The adapter's `HOST_CALL_FD` special case in `sock_send` stays first and unchanged.
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
-socket descriptor. Errors leave the output and pending accept unchanged. Exhausting the control grant while
-registering an accept returns `NOMEM`. A refused write reply returns `NOMEM` unless the call
-already sent bytes, in which case it returns the count. A refused readiness reply reports
-`NOMEM` and only `POLLERR` on the event, including for `FD_STATE`. Neither refusal changes the
-socket's shutdown or pending error state. Listener read, write and shutdown return `NOTCONN`,
-errno 53, or the original bind error. Non-loopback listen returns
+socket descriptor. Errors leave the output and pending accept unchanged. Each accepted TCP
+connection needs four grant bytes for its read count. Refusal returns `NOMEM` without charging
+the grant. Polling and writing on an established socket consume no additional reply bytes.
+Listener read, write and shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close

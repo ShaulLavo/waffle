@@ -2,4 +2,4 @@
 "@waffle-os/runtime": patch
 ---
 
-Preview 1 socket writes now report `NOMEM` when the control grant is exhausted and preserve bytes already sent. A failed readiness check reports the error on its poll event. A refused loopback TCP connect or accept allocation leaves the grant unchanged, even across retries.
+Shared network hosts now reserve one 12-byte reply cell at startup. Repeated writes and readiness checks no longer exhaust a guest's control grant. A loopback TCP accept can succeed with just four bytes left for the connection's read count.

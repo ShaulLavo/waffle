@@ -35,12 +35,6 @@ function errorCode(value: unknown): string | undefined {
   return typeof value.code === "string" ? value.code : undefined
 }
 
-/** Preserve unexpected failures for the normal WASI exception boundary. */
-function controlRefusal(error: unknown): number {
-  if (isInstance(error, ProcessError) && error.errno === ProcessErrno.NOMEM) return error.errno
-  throw error
-}
-
 /** One descriptor description. Duplicated fds share this handle, flags and close lifetime. */
 class SocketStream implements Stream {
   readonly kind = "socket"
@@ -72,18 +66,7 @@ class SocketStream implements Stream {
         poll: socketPollState({ readable: true, writable: true, hangup: true, error: true }),
         error: this.initialError,
       }
-    let state
-    try {
-      state = this.host.socketState(this.handle)
-    } catch (error) {
-      return {
-        readable: false,
-        writable: false,
-        hangup: false,
-        nbytes: 0,
-        error: controlRefusal(error),
-      }
-    }
+    const state = this.host.socketState(this.handle)
     const error = state.error ? errno(state.error) : undefined
     // A handle the host no longer knows is a closed descriptor, not a socket error.
     if (error === EBADF) return { ...state, error }
@@ -166,19 +149,12 @@ class SocketStream implements Stream {
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]!
       if (!typedArrayLength(chunk)) continue
-      const count = this.writeOne(chunk, total)
+      const count = this.result(this.host.write(this.handle, chunk, total))
       if (count < 0) return total || count
       total += count
       if (count < typedArrayLength(chunk)) break
     }
-    return total || this.writeOne(empty, 0)
-  }
-  private writeOne(chunk: Uint8Array, total: number): number {
-    try {
-      return this.result(this.host.write(this.handle, chunk, total))
-    } catch (error) {
-      return -controlRefusal(error)
-    }
+    return total || this.result(this.host.write(this.handle, empty))
   }
   write(chunks: readonly Uint8Array[]): number {
     return this.io(() => this.tryWrite(chunks), true)
@@ -231,7 +207,9 @@ class ListenerStream extends SocketStream {
           if (result === AGAIN) return -EAGAIN
           return result === BADF ? -EBADF : result
         } catch (error) {
-          return -controlRefusal(error)
+          if (isInstance(error, ProcessError) && error.errno === ProcessErrno.NOMEM)
+            return -error.errno
+          throw error
         }
       },
       !(this.fdflags & 4),

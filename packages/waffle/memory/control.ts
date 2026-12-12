@@ -1,4 +1,3 @@
-import { controlPair, type ControlPair } from "./allocator.ts"
 import { ProcessError, ProcessErrno } from "../core/control/errors.ts"
 import {
   BigInt64ArrayConstructor,
@@ -6,7 +5,6 @@ import {
   atomicsCompareExchange,
   atomicsAdd,
   BigIntConstructor,
-  objectDefineProperty,
 } from "../proc/intrinsics/core.ts"
 import {
   SharedArrayBufferConstructor,
@@ -41,58 +39,22 @@ export function createSharedControlAllocator(
     sharedArrayBufferByteLength(grant.state) !== CONTROL_GRANT_STATE_BYTES
   )
     throw new ProcessError(ProcessErrno.INVAL, "Invalid shared control grant")
-  const allocate = (length: number) => {
-    validateLength(length)
+  return (length) => {
+    if (!validInteger(length) || length < 0)
+      throw new ProcessError(ProcessErrno.INVAL, "Invalid shared control allocation")
     if (grant.kind === "bounded") claim(grant, length)
     const buffer = construct(grant, length)
     // A failure publishing an already allocated buffer is not a reclamation receipt.
     receipt(buffer)
     return buffer
   }
-  // Keep the pair operation on the same allocator, with no mutable prototype dispatch.
-  const pair = {
-    __proto__: null,
-    value: (first: number, second: number) => allocatePair(grant, receipt, first, second),
-  }
-  objectDefineProperty(allocate, controlPair, pair)
-  return allocate
 }
-
-function validateLength(length: number): void {
-  if (!validInteger(length) || length < 0)
-    throw new ProcessError(ProcessErrno.INVAL, "Invalid shared control allocation")
-}
-
-function allocatePair(
-  grant: SharedControlGrant,
-  receipt: (buffer: SharedArrayBuffer) => void,
-  firstLength: number,
-  secondLength: number,
-): ControlPair {
-  validateLength(firstLength)
-  validateLength(secondLength)
-  const total = firstLength + secondLength
-  validateLength(total)
-  if (grant.kind === "bounded") claim(grant, total)
-  const first = construct(grant, firstLength, total)
-  let second: SharedArrayBuffer
-  try {
-    second = construct(grant, secondLength)
-  } finally {
-    // Even a failed second construction leaves a real first backing. Publication failures
-    // never refund a constructed control.
-    receipt(first)
-  }
-  receipt(second)
-  return { first, second }
-}
-
-function construct(grant: SharedControlGrant, length: number, unbuilt = length): SharedArrayBuffer {
+function construct(grant: SharedControlGrant, length: number): SharedArrayBuffer {
   try {
     return new SharedArrayBufferConstructor(length)
   } catch (error) {
     if (grant.kind === "bounded")
-      atomicsAdd(new BigInt64ArrayConstructor(grant.state), 0, -BigIntConstructor(unbuilt))
+      atomicsAdd(new BigInt64ArrayConstructor(grant.state), 0, -BigIntConstructor(length))
     throw error
   }
 }
@@ -103,11 +65,7 @@ export function consumedControlBytes(grant: SharedControlGrant): number {
     : 0
 }
 
-export {
-  allocateSharedControl,
-  allocateSharedControlPair,
-  installSharedControlAllocator,
-} from "./allocator.ts"
+export { allocateSharedControl, installSharedControlAllocator } from "./allocator.ts"
 
 const HostMemory = WebAssembly.Memory
 /** The real two-page host-program WASI scratch memory shares the bounded control quota. */

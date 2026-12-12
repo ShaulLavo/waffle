@@ -1,4 +1,4 @@
-import { allocateSharedControl, allocateSharedControlPair } from "../../memory/control.js"
+import { allocateSharedControl } from "../../memory/control.js"
 import {
   afterMicrotask,
   afterNativePromise,
@@ -162,6 +162,8 @@ function takePendingError(h: ConnHandle, error: NetError): NetError {
 
 export class NetHost {
   private ring: RingReader
+  /** One synchronous call at a time. Only the helper publishes completion. */
+  #reply?: { buffer: SharedArrayBuffer; cells: Int32Array; active: boolean }
   private handles = new MapConstructor<number, Handle>()
   private readonly listenerPorts = new Set<number>()
   /** Lowest free standalone listener port, or 65536 when exhausted. */
@@ -184,9 +186,15 @@ export class NetHost {
     sab: SharedArrayBuffer,
     private send: (msg: NetRequest, transfer?: Transferable[]) => void,
     private writeFile?: (path: string, bytes: Uint8Array) => void,
-    private options: { shared?: boolean } = {},
+    options: { shared?: boolean } = {},
   ) {
     this.ring = new RingReader(sab)
+    if (options.shared) {
+      const buffer = allocateSharedControl(REPLY_BYTES)
+      const cells = new Int32ArrayConstructor(buffer)
+      atomicsStore(cells, TcpReplyCell.Done, TcpReplyDone.Ready)
+      this.#reply = { buffer, cells, active: false }
+    }
     this.seenGeneration = this.ring.generation()
   }
 
@@ -396,7 +404,7 @@ export class NetHost {
       const chunk = this.take(h, cap)
       if (h.kind === FETCH) this.send({ type: NetRequestType.ACK, id: handle, bytes: chunk.length })
       else if (h.pipe !== null) this.news()
-      else if (this.options.shared) {
+      else if (this.#reply) {
         this.returnCredit(handle, h, chunk.length)
       }
       return chunk
@@ -427,7 +435,7 @@ export class NetHost {
     const n = Math.min(bytes.length, MAX_WRITE)
     if (n === 0) return 0
     const data = new Uint8Array(bytes.subarray(0, n))
-    if (h.pipe === null && this.options.shared) {
+    if (h.pipe === null && this.#reply) {
       const [written] = this.call({ type: NetRequestType.TCP_WRITE, id: handle, data }, [
         data.buffer,
       ])
@@ -486,7 +494,7 @@ export class NetHost {
       const peer = this.connection(socket.pipe)
       return !peer || peer.chunks.reduce((size, chunk) => size + chunk.length, 0) < MAX_WRITE
     }
-    if (!this.options.shared) return true
+    if (!this.#reply) return true
     return this.call({ type: NetRequestType.TCP_READY, id: handle })[0] !== 0
   }
 
@@ -509,7 +517,7 @@ export class NetHost {
     h.readEnded = true
     const bytes = h.chunks.reduce((size, chunk) => size + chunk.length, 0)
     h.chunks = []
-    if (bytes && this.options.shared) this.returnCredit(handle, h, bytes)
+    if (bytes && this.#reply) this.returnCredit(handle, h, bytes)
     this.news()
     return OK
   }
@@ -521,7 +529,7 @@ export class NetHost {
     h.writeEnded = true
     if (h.pipe === null)
       this.send({
-        type: this.options.shared ? NetRequestType.SHUTDOWN : NetRequestType.CLOSE,
+        type: this.#reply ? NetRequestType.SHUTDOWN : NetRequestType.CLOSE,
         id: handle,
       })
     else {
@@ -546,7 +554,7 @@ export class NetHost {
     if (!h) return BADF
     mapDelete(this.handles, handle)
     if (h.kind === "listener") {
-      if (h.local.family !== "Unix" && !this.options.shared) this.releasePort(h.local.port)
+      if (h.local.family !== "Unix" && !this.#reply) this.releasePort(h.local.port)
       for (const conn of h.pending) this.closeUnaccepted(conn)
       if (h.local.family === "Unix" && !this.disposed) return this.closePath(handle, h.local)
     }
@@ -564,7 +572,7 @@ export class NetHost {
   listenPath(path: string, options?: { readonly unlinkOnClose?: boolean }): number {
     if (this.disposed) return BADF
     const unlinkOnClose = options?.unlinkOnClose ?? true
-    if (!this.options.shared) return this.unixUnsupported("listen", path)
+    if (!this.#reply) return this.unixUnsupported("listen", path)
     const id = this.nextHandle++
     const [status, errno] = this.call({
       type: NetRequestType.UNIX_LISTEN,
@@ -584,7 +592,7 @@ export class NetHost {
 
   connectPath(path: string): number {
     if (this.disposed) return BADF
-    if (!this.options.shared) return this.unixUnsupported("connect", path)
+    if (!this.#reply) return this.unixUnsupported("connect", path)
     const id = this.nextHandle++
     const [status, errno] = this.call({ type: NetRequestType.UNIX_CONNECT, id, path })
     if (status < 0) return this.fail(this.unixError("connect", errno, path))
@@ -638,7 +646,7 @@ export class NetHost {
     }
     if (!Number.isInteger(port) || port < 0 || port > 65535)
       return this.fail({ name: "RangeError", message: `port out of range: ${port}` })
-    if (this.options.shared) return this.listenShared(host, port, address)
+    if (this.#reply) return this.listenShared(host, port, address)
     if (port === 0) port = this.nextEphemeralPort
     if (port > 65535)
       return this.fail({ name: "RangeError", message: `port out of range: ${port}` })
@@ -681,7 +689,7 @@ export class NetHost {
     const address = tcpAddress(host)
     if (address) {
       const target = loopbackAddress(address)
-      if (this.options.shared) return this.connectShared(target, port)
+      if (this.#reply) return this.connectShared(target, port)
       const state = this.localListener(port)
       const accepted =
         state && state.local.family !== UNIX_FAMILY && acceptedAddress(state.local, target)
@@ -694,7 +702,7 @@ export class NetHost {
       }
       return this.connectPipe(port, target, state, accepted)
     }
-    if (!this.options.shared) {
+    if (!this.#reply) {
       this.lastError = {
         name: "Error",
         message: `connect ${host}:${port}: TCP connections are not available in the browser`,
@@ -789,6 +797,7 @@ export class NetHost {
     mapClear(this.handles)
     mapClear(this.unaccepted)
     this.listenerPorts.clear()
+    this.#reply = undefined
     this.fileWrite = null
     this.ring.wake()
     if (failures.length === 1) throw failures[0]
@@ -820,16 +829,28 @@ export class NetHost {
     }
   }
 
-  private call(
-    request: TcpCommand,
-    transfer: Transferable[] = [],
-    reply = allocateSharedControl(REPLY_BYTES),
-  ): [number, number] {
-    const cells = new Int32ArrayConstructor(reply)
-    this.send({ ...request, reply }, transfer)
-    while (atomicsLoad(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
-      atomicsWait(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
-    return [atomicsLoad(cells, TcpReplyCell.Status), atomicsLoad(cells, TcpReplyCell.Value)]
+  private call(request: TcpCommand, transfer: Transferable[] = []): [number, number] {
+    const reply = this.#reply
+    // A synchronous sender can call back even after it has published Done. A sender that
+    // throws after dispatch may leave a Unix reply outstanding until a later turn.
+    if (
+      !reply ||
+      reply.active ||
+      atomicsLoad(reply.cells, TcpReplyCell.Done) !== TcpReplyDone.Ready
+    )
+      throw new Error("Network reply is still in use")
+    const { cells, buffer } = reply
+    reply.active = true
+    try {
+      atomicsStore(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
+      this.send({ ...request, reply: buffer }, transfer)
+      if (this.disposed) throw new Error("network host is disposed")
+      while (atomicsLoad(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
+        atomicsWait(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
+      return [atomicsLoad(cells, TcpReplyCell.Status), atomicsLoad(cells, TcpReplyCell.Value)]
+    } finally {
+      reply.active = false
+    }
   }
 
   private listenShared(host: string, port: number, address: Omit<PeerAddr, "port">): number {
@@ -846,19 +867,15 @@ export class NetHost {
   }
 
   private connectShared(target: Omit<PeerAddr, "port">, port: number): number {
-    const { first: read, second: reply } = allocateSharedControlPair(READ_COUNT_BYTES, REPLY_BYTES)
+    const read = allocateSharedControl(READ_COUNT_BYTES)
     const id = this.nextHandle++
-    const [status, local] = this.call(
-      {
-        type: NetRequestType.TCP_CONNECT,
-        id,
-        host: target.address,
-        port,
-        read,
-      },
-      [],
-      reply,
-    )
+    const [status, local] = this.call({
+      type: NetRequestType.TCP_CONNECT,
+      id,
+      host: target.address,
+      port,
+      read,
+    })
     if (status < 0) return this.fail(this.tcpError(status))
     mapSet(this.handles, id, {
       kind: "conn",
@@ -899,12 +916,9 @@ export class NetHost {
     }
     // An allocation failure leaves the connection available to the next accept.
     const type = NetRequestType.TCP_ACCEPT
-    if (this.options.shared && state.pipe === null && state.local.family !== UNIX_FAMILY) {
-      const { first: read, second: reply } = allocateSharedControlPair(
-        READ_COUNT_BYTES,
-        REPLY_BYTES,
-      )
-      const [status] = this.call({ type, id: conn, listener, read }, [], reply)
+    if (this.#reply && state.pipe === null && state.local.family !== UNIX_FAMILY) {
+      const read = allocateSharedControl(READ_COUNT_BYTES)
+      const [status] = this.call({ type, id: conn, listener, read })
       if (status < 0) return this.fail(this.tcpError(status))
       state.readCount = new Int32ArrayConstructor(read)
     } else this.send({ type, id: conn, listener })

@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 import { NetHelper, NetNamespace } from "../browser/net/helper.js"
 import { ProcessError } from "../core/control/errors.js"
-import { TcpReplyCell } from "../browser/net/net-constants.js"
 import { NetHost } from "../browser/net/host.js"
 import {
   AGAIN,
@@ -318,14 +317,10 @@ test("literal writable ring event releases credit and revocation drops queued pu
   }
 })
 
-// Neither side can publish a partially admitted connection. Exact admission still produces
-// two separate receipts and leaves the existing read and reply buffers unchanged.
-test("shared TCP setup admits both controls before connect and accept", async () => {
+test("connect and accept admit only a read count and keep the same child on refusal", async () => {
   const namespace = await NetNamespace.create()
   const server = peer(namespace)
   const client = peer(namespace)
-  const replyBytes = (TcpReplyCell.Value + 1) * Int32Array.BYTES_PER_ELEMENT
-  const pairBytes = READ_COUNT_BYTES + replyBytes
   const received: SharedArrayBuffer[] = []
   function admit(limit: number, run: () => number) {
     const grant = {
@@ -340,33 +335,26 @@ test("shared TCP setup admits both controls before connect and accept", async ()
       return run()
     } finally {
       restore()
-      expect(consumedControlBytes(grant)).toBe(limit === pairBytes ? pairBytes : 0)
+      expect(consumedControlBytes(grant)).toBe(limit === READ_COUNT_BYTES ? limit : 0)
     }
   }
   try {
     const listener = server.host.listen("localhost", 0)
     const connect = () => client.host.connect("localhost", server.host.localPort(listener))
-    expect(() => admit(pairBytes - 1, connect)).toThrow(ProcessError)
+    expect(() => admit(READ_COUNT_BYTES - 1, connect)).toThrow(ProcessError)
     expect(received).toEqual([])
     expect(client.requests).toEqual([])
-    const conn = admit(pairBytes, connect)
-    expect(conn).toBeGreaterThan(0)
+    expect(admit(READ_COUNT_BYTES, connect)).toBe(1)
     await published(server.ring, 1)
     const accept = () => server.host.accept(listener)
     const before = server.requests.length
-    expect(() => admit(pairBytes - 1, accept)).toThrow(ProcessError)
+    expect(() => admit(READ_COUNT_BYTES - 1, accept)).toThrow(ProcessError)
     expect(server.requests).toHaveLength(before)
+    expect(received).toHaveLength(1)
+    expect(admit(READ_COUNT_BYTES, accept)).toBeGreaterThan(0)
     expect(received).toHaveLength(2)
-    expect(admit(pairBytes, accept)).toBeGreaterThan(0)
-    expect(received.map((buffer) => buffer.byteLength)).toEqual([
-      READ_COUNT_BYTES,
-      replyBytes,
-      READ_COUNT_BYTES,
-      replyBytes,
-    ])
     expect(received[0]).toBe(client.counters[0])
-    expect(received[2]).toBe(server.counters[0])
-    expect(new Set(received).size).toBe(4)
+    expect(received[1]).toBe(server.counters[0])
   } finally {
     server.close()
     client.close()
