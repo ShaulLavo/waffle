@@ -56,19 +56,21 @@ function hostTest(title: string, body: (path: string) => Promise<void>): void {
   })
 }
 
-function descriptorTargets(): string[] {
+function scratchDescriptorTargets(root: string): string[] {
   const targets: string[] = []
   const directory = "/proc/self/fd"
   for (const fd of readdirSync(directory)) {
     try {
-      targets.push(readlinkSync(join(directory, fd)))
+      const target = readlinkSync(join(directory, fd))
+      if (target === root || target.startsWith(`${root}/`)) targets.push(target)
     } catch (error) {
       // A descriptor can close between readdir and readlink, including readdir's own.
       if (error instanceof Error && "code" in error && error.code === "ENOENT") continue
       throw error
     }
   }
-  return targets.sort()
+  targets.sort()
+  return targets
 }
 
 async function lookupIno(
@@ -105,13 +107,13 @@ hostTest("lookups past a full record table leak no host descriptors", async (pat
     }
     // The root and the one held handle of d0.
     expect(await driver.hostDescriptorCount()).toBe(before + 1)
-    expect(descriptorTargets()).toEqual([root, join(root, "d0")])
+    expect(scratchDescriptorTargets(root)).toEqual([root, join(root, "d0")])
     expect((await driver.getattr(ROOT_CALLER, last)).kind).toBe("directory")
   } finally {
     await driver.release()
   }
   expect(await driver.hostDescriptorCount()).toBe(0)
-  expect(descriptorTargets()).toEqual([])
+  expect(scratchDescriptorTargets(root)).toEqual([])
 })
 
 hostTest("lookups keep the record table at its cap", async (path) => {
