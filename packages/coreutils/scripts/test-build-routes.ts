@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { selectCatalogs, usesProgramCatalogs } from "../../../tools/program-locales/selection.ts"
-import { execFileSync } from "node:child_process"
+import type { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { test } from "node:test"

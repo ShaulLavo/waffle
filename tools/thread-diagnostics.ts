@@ -47,7 +47,9 @@ function siblings(records: readonly OperationImage[], baseline: number) {
     return image.tid
   })
   assert.equal(new Set(tids).size, tids.length, "a thread id was recorded twice")
-  return tids.filter((tid) => tid !== MAIN_THREAD_ID).sort((a, b) => a - b)
+  const secondary = tids.filter((tid) => tid !== MAIN_THREAD_ID)
+  secondary.sort((a, b) => a - b)
+  return secondary
 }
 
 export function departedThreads(runtime: Runtime, baseline: number) {

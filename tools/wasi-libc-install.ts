@@ -337,10 +337,9 @@ function publishDirectoryNoReplace(
       stdio: "pipe",
     })
   } catch (error) {
+    const output = error instanceof Error && "stderr" in error ? error.stderr : undefined
     const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String((error as { stderr?: unknown }).stderr ?? "").trim()
-        : ""
+      typeof output === "string" || Buffer.isBuffer(output) ? output.toString().trim() : ""
     if (/^(EEXIST|ENOTEMPTY)\b/.test(stderr)) {
       throw new Error(`Sysroot output path already exists: ${destination}`, { cause: error })
     }

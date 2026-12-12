@@ -519,7 +519,7 @@ test("explicit sysroot override verifies recipes, routes canonical overrides thr
 })
 
 test("unreceipted output is neither reused nor deleted", () => {
-  fixture((root, recipe) => {
+  fixture((_root, recipe) => {
     const config = wasiBuildConfiguration(recipe)
     mkdirSync(config.sysroot, { recursive: true })
     writeFileSync(resolve(config.sysroot, "owner-data"), "preserve")

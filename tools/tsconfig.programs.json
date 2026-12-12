@@ -13,8 +13,7 @@
     "skipLibCheck": true,
     "paths": {
       "@waffle-os/coreutils": ["../packages/coreutils/src/index.ts"],
-      "waffle": ["../packages/waffle/index.ts"],
-      "#prepared/*": ["./prepared-module.d.ts"]
+      "waffle": ["../packages/waffle/index.ts"]
     }
   },
   "include": [
@@ -22,6 +21,13 @@
     "program-locales/**/*.ts",
     "../packages/base/src",
     "../packages/coreutils/src/index.ts",
+    "../packages/coreutils/scripts/artifacts.ts",
+    "../packages/coreutils/scripts/build-config.ts",
+    "../packages/coreutils/scripts/build-family.ts",
+    "../packages/coreutils/scripts/build-remaining.ts",
+    "../packages/coreutils/scripts/build.ts",
+    "../packages/coreutils/scripts/programs.ts",
+    "../packages/coreutils/scripts/test-build-routes.ts",
     "../packages/coreutils/scripts/notices.ts",
     "../packages/coreutils/scripts/build-clear.ts",
     "../packages/coreutils/scripts/clear-source.test.ts",

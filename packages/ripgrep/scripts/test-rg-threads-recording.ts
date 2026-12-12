@@ -28,7 +28,7 @@ test("the native file list is the generated tree without ignored and hidden file
       (path) => !path.endsWith(".log") && !path.split("/").some((part) => part.startsWith(".")),
     )
     .map((path) => `./${path}`)
-    .sort()
+  visible.sort()
   assert.deepEqual(listed.sortedLines, visible)
 })
 

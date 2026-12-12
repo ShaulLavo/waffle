@@ -97,11 +97,11 @@ export type RgThreadRecording = NativeRecording<
   RgThreadObservation
 >
 
-export const sortedLines = (output: string) =>
-  output
-    .split("\n")
-    .filter((entry) => entry.length > 0)
-    .sort()
+export function sortedLines(output: string) {
+  const lines = output.split("\n").filter((entry) => entry.length > 0)
+  lines.sort()
+  return lines
+}
 
 const savedRecording = () =>
   JSON.parse(readFileSync(rgThreadRecordingPath, "utf8")) as RgThreadRecording
