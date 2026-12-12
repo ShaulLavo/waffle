@@ -3110,7 +3110,11 @@ test("CI keeps reporting advisory, scopes report artifacts per attempt, and keep
     "wafflify",
     "gate",
   ])
-  expect(publishReport.if).toBe("always()")
+  expect(workflow.concurrency).toEqual({
+    group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+  })
+  expect(publishReport.if).toBe("${{ !cancelled() || github.event_name != 'pull_request' }}")
   expect(publishReport["continue-on-error"]).toBe(true)
   expect(publishReport["timeout-minutes"]).toBe(5)
   expect(record(publishReport.permissions)).toEqual({

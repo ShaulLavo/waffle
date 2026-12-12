@@ -3638,7 +3638,9 @@ jobs:
   publish-report:
     name: Publish CI report
     needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, wafflify, gate]
-    if: always()
+    # A cancelled PR still owns its concurrency group until the advisory job finishes.
+    # Keep the required gate unconditional and report ordinary failures.
+    if: ${{ !cancelled() || github.event_name != 'pull_request' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
