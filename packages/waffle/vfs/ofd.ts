@@ -623,11 +623,15 @@ function renderFor(
   shared: SharedOfdState,
   caller: CallerContext,
   offset: bigint,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> | undefined {
   const driver = shared.mount.driver
   const renderFile = driver.renderFile
   if (!renderFile) return undefined
-  return renderedCopy(shared, offset, () => renderFile.call(driver, caller, shared.inode))
+  // The current read can come from a different thread than the one that opened the file.
+  return renderedCopy(shared, offset, () =>
+    renderFile.call(driver, signal ? { ...caller, signal } : caller, shared.inode),
+  )
 }
 
 /**
@@ -743,7 +747,7 @@ async function streamFromOfdLoop(
 ): Promise<number> {
   const available = computeAvailableBytes(rev, startOffset, maxBytes)
   if (available === 0) return 0
-  const readChunk = await framedChunkReader(shared, caller, rev, startOffset)
+  const readChunk = await framedChunkReader(shared, caller, rev, startOffset, signal)
   const scratch = new Uint8Array(Math.min(chunkSize, available))
   let totalSent = 0
   let curOffset = startOffset
@@ -776,9 +780,10 @@ async function framedChunkReader(
   caller: CallerContext,
   rev: ContentRoot | undefined,
   startOffset: bigint,
+  signal: AbortSignal | undefined,
 ): Promise<(into: Uint8Array, offset: bigint) => Promise<number> | number> {
   if (rev) return (into, offset) => readFromRevision(shared.mount.driver, rev, into, offset)
-  const rendered = renderFor(shared, caller, startOffset)
+  const rendered = renderFor(shared, caller, startOffset, signal)
   if (!rendered) {
     return (into, offset) => shared.mount.driver.readRange(caller, shared.inode, offset, into)
   }

@@ -188,9 +188,13 @@ export class OwnerThreads {
     const row = liveRow(set.handle)
     if (!row || !epochOpen(row, reservation.epoch))
       throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads")
+    const task = laneWord(admission.parkLane, ParkLaneWord.SECONDARY_TASK)
+    if (!task) throw new ProcessError(ProcessErrno.INVAL, "missing thread park lane")
     const id = this.gate.allocateTaskId()
     const image = this.#add(set, reservation.tid, reservation.epoch, admission)
     try {
+      // Keep this tag even after unpublication. A retiring lane never becomes a main image.
+      atomicsStore(task, 0, id)
       const ids = row.threadIds
       for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
         if (!ids.compareExchangeCommitted(index, NO_THREAD, id)) continue

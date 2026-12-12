@@ -96,6 +96,12 @@ async function expectMembership(pid: number, images: number) {
   return tids
 }
 
+async function expectState(path: string, state: string) {
+  const stat = await readText(`${path}/stat`)
+  expect(stat.at(stat.lastIndexOf(")") + 2)).toBe(state[0]!)
+  expect(await readText(`${path}/status`)).toContain(`State:\t${state}\n`)
+}
+
 async function expectTasks(pid: number, running: number, images: number) {
   const tasks = images + COMMAND_ROOT_TASKS
   expect((await readText("/proc/loadavg")).split(" ")[3]).toBe(`${running}/${tasks}`)
@@ -122,12 +128,19 @@ test(
       await eventually(() => workers.word(MAIN_BUSY), 1)
       await eventually(() => workers.word(THREAD_BUSY), 1)
       const siblings = await expectTasks(pid, 2, 2)
+      const path = `/proc/${pid}`
+      const sibling = siblings.find((id) => id !== String(pid))
+      await expectState(path, "R (running)")
       workers.signal(PARK_MAIN)
       await eventually(() => registration(workers, false)?.address, RELEASE_MAIN)
       expect(await expectTasks(pid, 1, 2)).toEqual(siblings)
+      await expectState(path, "S (sleeping)")
+      await expectState(`${path}/task/${pid}`, "S (sleeping)")
+      await expectState(`${path}/task/${sibling}`, "R (running)")
       workers.signal(PARK_THREAD)
       await eventually(() => registration(workers, true)?.address, ALLOW_GROWTH)
       expect(await expectTasks(pid, 0, 2)).toEqual(siblings)
+      await expectState(`${path}/task/${sibling}`, "S (sleeping)")
       const parked = registration(workers, false)
       expect(parked?.address).toBe(RELEASE_MAIN)
       const tid = workers.word(TID)
@@ -151,6 +164,7 @@ test(
       await eventually(() => workers.retired(tid), true)
       expect(await expectTasks(pid, 0, 1)).toEqual(leader)
       expect(registration(workers, false)).toEqual(parked)
+      await expectState(path, "S (sleeping)")
       workers.signal(RELEASE_MAIN)
       expect((await program.settled(command)).exit).toEqual({ kind: "exited", code: 0, status: 0 })
       expect(workers.images.size).toBe(2)

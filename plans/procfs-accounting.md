@@ -91,7 +91,7 @@ contributes a runnable task. Use this one count for load, the current running fr
 Hold a real network reply, release it into a busy loop and hold a ring wait. Check the three
 load outputs on a controlled clock and verify stale and duplicate mappings cannot increase
 them. Measure the existing doorbell scan cost on a paired pipe workload before changing any
-wake policy. The earlier state-letter gap for blocked tasks remains separate.
+wake policy. See [Task state in procfs](procfs-task-state.md) for individual waits.
 
 ## Terminal state between exit and reap
 

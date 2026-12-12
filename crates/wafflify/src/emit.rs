@@ -1042,9 +1042,36 @@ fn renumber(body: &mut Patched, base: u32) {
     }
 }
 
-/// A normal or resume body over `budget`, outlined: its regions are appended to `outlined`.
-/// When a body is still over the budget by the emitted sizes, outlining runs again with a
-/// smaller budget, and the attempt with the smallest largest body wins.
+/// Field order ranks attempts that miss the requested limit. A smaller maximum can
+/// otherwise trade one body over the optimizing cutoff for many such regions.
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct OutlineCost {
+    over_cutoff: usize,
+    total: u64,
+    largest: usize,
+}
+
+impl OutlineCost {
+    fn new(body: &Patched) -> Self {
+        let mut cost = Self::default();
+        cost.include(body);
+        cost
+    }
+
+    fn include(&mut self, body: &Patched) {
+        let bytes = body.sized();
+        self.over_cutoff += usize::from(crate::transform::over_cutoff(bytes));
+        self.total += bytes as u64;
+        self.largest = self.largest.max(bytes);
+    }
+
+    fn beats(&self, fallback: &Self, limit: usize) -> bool {
+        self.largest <= limit || self < fallback
+    }
+}
+
+/// Keep the first attempt that fits the original limit. Retry with smaller budgets
+/// on a miss, keeping the plain body in contention alongside the outlined attempts.
 fn outline_body(
     emit: &mut Emit<'_>,
     plain: Body,
@@ -1054,14 +1081,15 @@ fn outline_body(
 ) -> Result<Patched, RuntimeError> {
     let none = Outline::default();
     let first = emit(plain, &none, &[], true)?;
-    let mut best = (first.body.sized(), first.body, Vec::new());
-    let Some(measure) = first.measure.filter(|_| best.0 > budget.limit) else {
-        return Ok(best.1);
+    let mut best = OutlineCost::new(&first.body);
+    let Some(measure) = first.measure.filter(|_| best.largest > budget.limit) else {
+        return Ok(first.body);
     };
     debug_assert!(
-        measure.nests(ir, best.0),
+        measure.nests(ir, best.largest),
         "the measured arms don't nest in the emitted body"
     );
+    let mut chosen = (first.body, Vec::new());
     let mut target = budget.past_entry();
     for _ in 0..OUTLINE_ATTEMPTS {
         let outline = outline::select(ir, frame, &measure, target);
@@ -1069,27 +1097,28 @@ fn outline_body(
             break;
         }
         let body = emit(plain, &outline, &[], false)?.body;
-        let mut largest = body.sized();
+        let mut cost = OutlineCost::new(&body);
         let mut regions = Vec::new();
         for (index, region) in outline.regions.iter().enumerate() {
             let region_body = emit(plain.region(index as u32), &outline, &[], false)?.body;
-            largest = largest.max(region_body.sized());
+            cost.include(&region_body);
             regions.push(Outlined {
                 params: Vec::from(values),
                 results: region.results(values, &ir.results),
                 body: region_body,
             });
         }
-        if largest < best.0 {
-            best = (largest, body, regions);
+        if cost.beats(&best, budget.limit) {
+            best = cost;
+            chosen = (body, regions);
         }
         let smaller = target * 3 / 4;
-        if best.0 <= budget.limit || smaller == target {
+        if best.largest <= budget.limit || smaller == target {
             break;
         }
         target = smaller;
     }
-    let (_, mut body, mut regions) = best;
+    let (mut body, mut regions) = chosen;
     let base = outlined.len() as u32;
     renumber(&mut body, base);
     for region in &mut regions {
@@ -1913,7 +1942,46 @@ impl Emitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::compact_wins;
+    use super::{OutlineCost, Patched, compact_wins};
+    use wasm_encoder::Function;
+
+    const CUTOFF: usize = crate::OPTIMIZING_TIER_MAX_BODY_BYTES as usize;
+
+    fn cost(sizes: &[usize]) -> OutlineCost {
+        let mut cost = OutlineCost::default();
+        for &size in sizes {
+            let mut body = Patched::plain(Function::new([]));
+            body.grown = size - body.body.byte_len();
+            cost.include(&body);
+        }
+        cost
+    }
+
+    #[test]
+    fn outline_cost_counts_instrumentation_once_on_both_sides_of_the_cutoff() {
+        let attempt = cost(&[CUTOFF, CUTOFF + 1]);
+        assert_eq!(attempt.over_cutoff, 1);
+        assert_eq!(attempt.total, (2 * CUTOFF + 1) as u64);
+        assert_eq!(attempt.largest, CUTOFF + 1);
+    }
+
+    #[test]
+    fn the_requested_limit_takes_priority_even_above_the_cutoff() {
+        let plain = cost(&[CUTOFF + 2]);
+        let split = cost(&[CUTOFF + 1, CUTOFF + 1]);
+        assert!(split.beats(&plain, CUTOFF + 1));
+        assert!(!split.beats(&plain, CUTOFF));
+        assert!(cost(&[3 * CUTOFF]).beats(&split, CUTOFF));
+    }
+
+    #[test]
+    fn equal_cutoff_counts_favor_total_bytes_then_largest_then_the_first_attempt() {
+        let limit = 30;
+        let first = cost(&[60, 40]);
+        assert!(!cost(&[51, 50]).beats(&first, limit));
+        assert!(cost(&[51, 49]).beats(&first, limit));
+        assert!(!cost(&[40, 60]).beats(&first, limit));
+    }
 
     /// The compact form must fit the limit, which it may reach, and be strictly smaller: a tie
     /// keeps the per-site form, whose captures need no branch.
