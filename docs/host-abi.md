@@ -1986,7 +1986,7 @@ until it. Kind 7 is `-EINVAL` in a process that is not a group member.
 
 The network helper performs injected `fetch` operations and writes responses to a shared ring. The host side exposes nonblocking handles and preview HTTP framing. Preview routing and service-worker registration are consumer policies; Waffle exports the routing and protocol services without choosing a URL scope.
 
-Shared hosts also carry pathname and abstract Unix stream sockets through `listenPath` and `connectPath`. Their wire requests are `unix-listen`, `unix-connect` and the acknowledged `unix-close`, answered in the same 12-byte reply cell with a WASI errno on failure. Socket nodes report Preview1 filetype 6 (`SOCKET_STREAM`). See [Unix-domain stream sockets](unix-sockets.md).
+Shared hosts also carry pathname and abstract Unix stream sockets through `listenPath` and `connectPath`. The helper acknowledges `unix-listen`, `unix-connect`, `unix-shutdown-read` and `unix-close` through the same 12-byte reply cell. Socket nodes report Preview1 filetype 6 (`SOCKET_STREAM`). See [Unix-domain stream sockets](unix-sockets.md).
 
 ### Outbound connector
 
@@ -2021,9 +2021,9 @@ bytes can then let the sender run through any number of turns without hiding an 
 
 On a Unix stream, `SHUT_RD` waits for the helper to stop the peer's writes
 (`unix-shutdown-read`). Later writes fail with `EPIPE` and add no unread bytes.
-The reverse direction stays open. Closing with unread bytes resets the peer. Its writes fail with `EPIPE` and
-leave `ECONNRESET` for one read after any queued bytes. Later reads return EOF. A fully drained
-close goes straight to EOF after the queued bytes.
+The reverse direction stays open. Closing with unread bytes resets the peer. Its writes fail
+with `EPIPE` and leave `ECONNRESET` for one read after any queued bytes. Later reads return EOF.
+A fully drained close goes straight to EOF after the queued bytes.
 
 ### Loopback TCP close
 

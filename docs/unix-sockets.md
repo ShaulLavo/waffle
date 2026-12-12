@@ -99,7 +99,8 @@ every other name follows the pathname rules above, so a NUL anywhere else is `EI
 - Each direction holds at most 1 MiB that the reader has not consumed. A full direction returns
   `AGAIN`, and the writer's ring gets a writable event when the reader consumes. Ring records are at
   most 64 KiB.
-- `shutdown` ends one direction after the bytes already written; the other direction still flows.
+- `shutdown` ends writes after the bytes already sent. `shutdownRead` makes the peer's next write
+  fail with `EPIPE`. In both cases the reverse direction stays open.
 - After a full close the peer reads the bytes already delivered, then EOF. Its next write fails
   with `EPIPE`. When the closing end left received bytes unread, the peer reads `ECONNRESET` once
   before EOF, as in Linux.
