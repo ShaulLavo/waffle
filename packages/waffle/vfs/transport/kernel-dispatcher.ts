@@ -26,6 +26,7 @@ import {
   ScratchByteBudget,
   callersEqual,
   cloneCaller,
+  decodeWriteCount,
   idleLane,
   executionCounts,
   interruptRequest,
@@ -1176,16 +1177,16 @@ export class VfsKernelDispatcher {
     let acceptedFrames = 0
 
     const pull = async (dst?: Uint8Array): Promise<Uint8Array | undefined> => {
-      if (remaining <= 0) return undefined
       if (firstChunk !== undefined) {
         const chunk = firstChunk
         firstChunk = undefined
-        if (signal.aborted) return undefined
+        // Only a declared empty write can deliver an empty first frame.
+        if (signal.aborted || (remaining > 0 && chunk.byteLength === 0)) return undefined
         remaining -= chunk.byteLength
         acceptedFrames++
         return chunk
       }
-      if (signal.aborted) return undefined
+      if (remaining <= 0 || signal.aborted) return undefined
       const target = dst && dst.byteLength > 0 ? dst : fallbackScratch
       const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal, target)
       if (!next || next.byteLength === 0) return undefined
@@ -1213,16 +1214,9 @@ export class VfsKernelDispatcher {
     signal: AbortSignal,
     entry: ProcessFdEntry,
   ): Promise<void> {
-    const totalExpected = Number(req.arg2)
-    if (!Number.isSafeInteger(totalExpected) || totalExpected < 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count")
-    }
     const ofd = entry.ofd
-    const append = req.opcode === VfsOpcode.APPEND_FD
-    if (append && ofd.resource.kind !== OfdResourceKind.VFS) {
-      throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor")
-    }
-    if (totalExpected === 0 && !append) {
+    const totalExpected = decodeWriteCount(req, ofd.resource.kind === OfdResourceKind.VFS)
+    if (totalExpected === undefined) {
       this.finishOk(state, 0n, 0)
       return
     }

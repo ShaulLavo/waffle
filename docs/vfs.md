@@ -346,16 +346,16 @@ For a process with a controlling terminal, `stat` reports the device number of
 controlling terminal these fields read 0 and -1.
 
 A process can rename itself by writing to `/proc/self/comm` or `/proc/<pid>/comm`. Each
-nonempty write sets the name in `comm`, `stat` and `status` to the first 15 bytes or up to the
+write sets the name in `comm`, `stat` and `status` to the first 15 bytes or up to the
 first NUL, whichever comes first. A trailing newline counts as part of the name.
-The write returns the full byte count. Truncating the file, including opening with
-`O_TRUNC`, leaves the name intact. An empty guest write returns 0 and leaves the name
-unchanged. On Linux an empty write to your own `comm` clears it.
-The kernel checks the writer on each nonempty write. Writing another process's `comm` fails
+The write returns the full byte count. `write(fd, "", 0)` clears the name and returns 0.
+Reading `comm` then gives just a newline. Truncating the file, opening it with `O_TRUNC`
+or calling `writev` with only empty vectors leaves the name intact.
+The kernel checks the writer on every write. Writing another process's `comm` fails
 with `EINVAL` even on an inherited descriptor. After reap, a write on a held descriptor
 fails with `ESRCH`. Every other entry stays read-only.
 
-Waffle shares one name across a process and its threads. A nonempty write to any live
+Waffle shares one name across a process and its threads. A write to any live
 member’s `/proc/<pid>/task/<tid>/comm` renames the whole process and changes every
 member’s `comm`, `stat` and `status` view. Linux changes only the named thread. Writing
 a non-leader’s name on Linux leaves the process name unchanged.

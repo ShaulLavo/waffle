@@ -53,22 +53,3 @@ The procfs state-reporting work still needs to distinguish an ordinary interrupt
 a running task in per-process `stat` and `status`. The job-control state does not track those
 waits. The kernel can already observe a guest's park lane for load accounting. A state change
 needs tests for shared thread groups, wake, exit and rerender during a read.
-
-## Empty writes to `comm`
-
-Status: **Approved**. Owner: procfs.
-
-Three native Linux 7.2 runs of `write(fd, "", 0)` on `comm` cleared the caller's own name
-and returned 0. The same call on another live process's descriptor failed with `EINVAL`
-and, after reap, with `ESRCH`. A read after clearing returns just the newline. By contrast,
-`truncate` and `ftruncate` at zero or a positive size leave the name and reported size
-unchanged. These are separate operations.
-
-The guest currently returns 0 without changing the name or checking the writer. Follow a
-single empty iovec through `Wasi.writeOut` in `core/wasi.ts`, `VfsGuestClient.writevSync`
-and `writev` in `vfs/transport/guest-client.ts`, the zero-count paths in `handleWrite` and
-`writeVfsOfd` in `vfs/transport/kernel-dispatcher.ts`, and the count guard in
-`ProcfsDriver.writeControl`. Preserve the difference between an empty write and an interrupted
-transfer that delivered no frames. Keep the existing behavior of ordinary files, pipes,
-sockets and append writes. Add the three cases to `tests/fixtures/procfs-comm.c` and its
-expected output so Linux and the fork guest run the same checks.

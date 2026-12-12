@@ -301,6 +301,21 @@ test("persistent exclusive creation does not hydrate an existing cold file", asy
   }
 })
 
+test("an empty write preserves a stored file and its cursor, including with O_APPEND", async () => {
+  const k = await kernelFixture()
+  const lane = k.lane(40)
+  for (const append of [false, true]) {
+    const fd = await lane.open("/stored", { access: "write", create: true, append })
+    await lane.write(fd, encode("seed"))
+    await lane.seek(fd, 1n, "set")
+    const before = await lane.fstat(fd)
+    expect(await lane.write(fd, new Uint8Array())).toBe(0)
+    expect(await lane.fstat(fd)).toEqual(before)
+    expect(await lane.seek(fd, 0n, "current")).toBe(1n)
+    await lane.closeFd(fd)
+  }
+})
+
 test("serialized append requests choose EOF with their writes and return each writer's own end offset", async () => {
   const k = await kernelFixture()
   const first = k.lane(40)

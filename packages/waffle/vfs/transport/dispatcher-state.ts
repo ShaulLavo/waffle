@@ -134,6 +134,21 @@ export function callersEqual(a: CallerContext, b: CallerContext): boolean {
   return true
 }
 
+/** An absent count means the dispatcher can reply immediately without starting a transfer. */
+export function decodeWriteCount(req: RequestSnapshot, vfs: boolean): number | undefined {
+  const count = Number(req.arg2)
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count")
+  }
+  if (req.opcode === VfsOpcode.APPEND_FD) {
+    if (!vfs) throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor")
+    return count
+  }
+  // A plain empty write can change a control file. Positioned and stream I/O keep their no-op.
+  if (count === 0 && (!vfs || req.opcode === VfsOpcode.PWRITE)) return undefined
+  return count
+}
+
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
   if ((flags & OpenFlagBit.SEARCH) !== 0) return OpenAccess.SEARCH
   const r = (flags & OpenFlagBit.READ) !== 0

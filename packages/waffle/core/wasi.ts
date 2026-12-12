@@ -1020,7 +1020,9 @@ export class Wasi {
         break
       }
     }
-    if (empty) return 0
+    // libc sends write(..., 0) as one empty vector. A control file can act on it
+    // even though there are no bytes to place at EOF on an append descriptor.
+    if (empty) return count === 1 && at === null ? this.opts.fs.write(file.handle, chunks) : 0
     if (at !== null) return this.opts.fs.write(file.handle, chunks, at)
     const liveFlags = this.opts.fs.getFileFlags?.(file.handle)
     const isAppend = liveFlags !== undefined ? (liveFlags & FDFLAG_APPEND) !== 0 : file.append
