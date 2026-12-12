@@ -280,8 +280,10 @@ its parent reaps it.
 
 Between `fork()` and `exec` or exit, a child can read `/proc/self` and its own `/proc/<pid>`
 files. The child inherits its parent's process group and session. Other processes cannot look
-up the reserved pid. It joins the directory listing when the process owner publishes it at
-exec or exit.
+up the reserved pid. Until `exec` or exit, the child runs in the parent's execution image.
+That image's clock still charges the parent for unparked time. The child's `utime` and
+`cutime` read zero during this interval. The child joins the directory listing at `exec` or
+exit. After `exec`, its own image reports CPU time starting from zero.
 
 `status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
 the process's row. The state is one of:

@@ -169,7 +169,15 @@ export class ProcfsSource implements ProcfsHooks {
     if (fork && (anchor.context !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE))
       return undefined
     const row = fork
-      ? { ...anchor, pid: fork.child.taskPid, ppid: anchor.pid, context: fork.child.context }
+      ? {
+          ...anchor,
+          pid: fork.child.taskPid,
+          ppid: anchor.pid,
+          context: fork.child.context,
+          // The child borrows the parent's execution image until exec, never its CPU history.
+          userTicks: 0,
+          childTicks: 0,
+        }
       : anchor
     const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
     if (!view) return undefined
