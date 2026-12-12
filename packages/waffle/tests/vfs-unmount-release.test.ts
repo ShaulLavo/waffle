@@ -46,3 +46,30 @@ test("a driver release that never finishes holds back no other mutation", async 
   expect(ids).not.toContain(mounted.id)
   await root.close()
 })
+
+test("a stuck final commit frees the queue and leaves the mount open for retry", async () => {
+  const engine = new VfsEngine()
+  await engine.mount({ at: "/", driver: new TmpfsDriver() })
+  const root = await engine.openRoot("/")
+  const driver = new TmpfsDriver()
+  const mounted = await engine.mount({ at: "/disk", driver, createMountPoint: true })
+  const started = Promise.withResolvers<void>()
+  const unmount = engine.unmount(mounted.id, {
+    commitTimeoutMs: 0,
+    beforeDriverRelease: () => {
+      started.resolve()
+      return new Promise<void>(() => undefined)
+    },
+  })
+  const failed = expectErrno(unmount, Errno.EIO)
+  await started.promise
+  await root.mkdir("other")
+  await failed
+  expect(engine.getDriverForMount(mounted.id)).toBe(driver)
+  const reopened = await engine.openRoot("/disk")
+  await reopened.mkdir("after")
+  await reopened.close()
+  await engine.unmount(mounted.id, { beforeDriverRelease: async () => {} })
+  expect(engine.getDriverForMount(mounted.id)).toBeUndefined()
+  await root.close()
+})
