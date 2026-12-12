@@ -126,6 +126,7 @@ export class OwnerRequestLane {
   readonly scratch: Uint8Array
   readonly scratchView: DataView
   private reservedFinal = false
+  private finishFor?: number
   constructor(
     readonly area: OwnerRequestArea,
     doorbell: SharedArrayBuffer,
@@ -191,14 +192,29 @@ export class OwnerRequestLane {
     ringOwnerDoorbell(this.doorbell, this.kickPort)
     return id
   }
+  /** A continuation yields its Worker between the two requests. Nobody else can use this id. */
+  reserveFinish(id: number): void {
+    if (this.result(id) !== 0) throw new ProcessError(ProcessErrno.INVAL, "fork was not admitted")
+    this.finishFor = id
+  }
+
+  publishFinish(reserveId: number, length: number): number {
+    if (this.finishFor !== reserveId || this.nextId !== reserveId + 1)
+      throw new ProcessError(ProcessErrno.INVAL, "fork finish does not match its reservation")
+    this.finishFor = undefined
+    return this.publishFixed(length, true)
+  }
+
   /** Throws unless `FORK_RESERVE` can publish and still leave `OWNER_MAX_REQUEST_ID` free. */
   checkForkReserveIdle(): void {
-    this.checkIdle(false)
     if (this.nextId > OWNER_MAX_REQUEST_ID - 1)
       throw new ProcessError(ProcessErrno.AGAIN, "owner request ids leave no final fork slot")
+    this.checkIdle(false)
   }
   /** Throws unless the next `publish` can succeed: the lane is idle and ids remain. */
   checkIdle(allowReservedFinalId = false): void {
+    if (this.finishFor !== undefined)
+      throw new ProcessError(ProcessErrno.AGAIN, "owner request id reserved for fork finish")
     const phase = Number(atomicsLoad(this.state, 0) & 0xffn)
     if (
       phase === OwnerLanePhase.PENDING ||

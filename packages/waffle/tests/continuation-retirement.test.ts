@@ -1,8 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
 import { EAGAIN } from "../core/control/errno.js"
-import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
-import { PipeDirection } from "../core/slot-kind.js"
-import { PipeController } from "../proc/pipes.js"
 import {
   abortDirectoryFork,
   directoryState,
@@ -18,45 +15,20 @@ import {
 } from "../proc/owner/spawn.js"
 import { IdentityCounter } from "../vfs/transport/lane-layout.js"
 import { JobLifetime, ProcessErrno } from "../proc/types.js"
-import { Errno, VfsErrnoError } from "../vfs/errno.js"
-import { HeldEndpointKind, type EndpointHoldHooks } from "../vfs/kernel/endpoint-holds.js"
 import { StageActionKind } from "../vfs/kernel/stage-action-kind.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { VfsOwnerLostError } from "../vfs/transport/index.js"
-import { ROOT_CALLER, type CallerContext, type InodeId } from "../vfs/types.js"
-import { KernelEndpointHolds } from "../vfs/worker/kernel-endpoint-holds.js"
-import { PageRequests } from "../vfs/worker/page-request.js"
-import { PipeRingEventType, type KernelEventSink } from "../vfs/worker/protocol.js"
+import type { CallerContext, InodeId } from "../vfs/types.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.js"
 import { FORK_TASK } from "./fixtures/continuation-stage.js"
 import { tryReadStream } from "./fixtures/relay-lanes.js"
-import { createKernelEnv } from "./helpers/authority-kernel-env.js"
 
-const PARENT = 21
+import { pipeFixture, PARENT } from "./fixtures/continuation-pipe.js"
 const CHILD = 22
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
 })
-
-function servedPipe() {
-  const pipe = new PipeController({ capacity: 64 })
-  const reader = pipe.retain(PARENT, PipeDirection.READ)
-  const writer = pipe.retain(PARENT, PipeDirection.WRITE)
-  const faults: string[] = []
-  const emit: KernelEventSink = (event) => {
-    if (event.type === PipeRingEventType.REQUEST) page.answered(event.request, pipe.sharedHandle())
-    if (event.type === PipeRingEventType.FAULT) faults.push(event.message)
-  }
-  const page = new PageRequests(() => emit)
-  const relay = new KernelEndpointHolds(
-    () => emit,
-    () => true,
-    page,
-  )
-  relay.serve()
-  return { pipe, reader, writer, faults, relay, page }
-}
 
 function startStage(kernel: LaneKernel, results: string[]) {
   const { root, image, pipes, identities } = makeS2a2OwnerEnv({
@@ -129,104 +101,8 @@ function startStage(kernel: LaneKernel, results: string[]) {
   return { stage, rollback }
 }
 
-async function pipeFixture(options: { late?: boolean; rejectRelease?: boolean }) {
-  const { pipe, reader, writer, faults, relay, page } = servedPipe()
-  const held = Promise.withResolvers<void>()
-  const retiring = Promise.withResolvers<void>()
-  const proceed = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  const parentReleased = Promise.withResolvers<void>()
-  const acquired: bigint[] = []
-  const retired: bigint[] = []
-  const hooks: EndpointHoldHooks = {
-    holdsEndpoints: () => true,
-    ended: (id) => relay.ended(id),
-    async inherit(source, pid, holdId) {
-      if (source.direction === PipeDirection.READ)
-        throw new VfsErrnoError(Errno.EAGAIN, "refused reader")
-      const ring = await relay.inherit(source, pid, holdId)
-      acquired.push(holdId)
-      held.resolve()
-      if (options.late) await proceed.promise
-      return ring
-    },
-    async retire(end) {
-      if (end.kind !== HeldEndpointKind.PIPE_RING) return relay.retire(end)
-      if (end.ring.pid === PARENT) {
-        await relay.retire(end)
-        parentReleased.resolve()
-        return
-      }
-      retired.push(end.holdId)
-      await end.unpinned
-      retiring.resolve()
-      await release.promise
-      return relay.retire(end)
-    },
-  }
-  const env = await createKernelEnv({ endpointHolds: hooks })
-  cleanup.push(async () => {
-    proceed.resolve()
-    release.resolve()
-    pipe.revoke(FORK_TASK.taskPid)
-    reader.close()
-    pipe.revoke(PARENT)
-    page.stop()
-    if (options.rejectRelease) {
-      await expect(env.dispose()).rejects.toThrow("not served to the kernel")
-      return
-    }
-    await env.dispose()
-  })
-  const table = env.processTable
-  const caller = { ...ROOT_CALLER, contextKey: PARENT }
-  const parent = env.attachGuest(caller).client
-  const { kernel } = await env.attachAuthority()
-  const source = table.requireProcess(PARENT).fds
-  const [read, write] = source.installPipe({
-    cloexec: true,
-    readBase: RIGHT_FD_READ,
-    writeBase: RIGHT_FD_WRITE,
-    rings: [
-      { ring: reader.kernelEndpoint.ring!, installer: PARENT },
-      { ring: writer.kernelEndpoint.ring!, installer: PARENT },
-    ],
-  })
-  writer.kernelEndpoint.hold!()
-  const alias = source.dup(write)
-  // The writer and its alias precede the refused reader in the clone.
-  const moved = source.dup(read)
-  source.close(read)
-  const slots = parent.listSlots()
-  async function afterHold() {
-    await held.promise
-    if (!options.rejectRelease) return
-    relay.ended(acquired[0]!)
-    page.stop()
-  }
-  return {
-    env,
-    afterHold,
-    table,
-    kernel,
-    acquired,
-    retired,
-    faults,
-    parent,
-    slots,
-    reader,
-    parentReleased: parentReleased.promise,
-    moved,
-    write,
-    alias,
-    proceed: proceed.resolve,
-    retiring: retiring.promise,
-    release: release.resolve,
-  }
-}
-
 async function rollbackFixture(options: { late?: boolean; rejectRelease?: boolean } = {}) {
-  const f = await pipeFixture(options)
+  const f = await pipeFixture(cleanup, options)
   const results: string[] = []
   const attempt = startStage(f.kernel, results)
   await f.afterHold()
@@ -278,7 +154,7 @@ for (const late of [false, true]) {
 
 for (const action of [false, true]) {
   test(`spawn keeps the ${action ? "file action" : "pipe inheritance"} errno when rollback fails`, async () => {
-    const f = await pipeFixture({ rejectRelease: true })
+    const f = await pipeFixture(cleanup, { rejectRelease: true })
     const stage = action
       ? f.kernel.stageContext({
           parentContext: PARENT,
