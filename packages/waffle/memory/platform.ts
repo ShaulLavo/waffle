@@ -14,6 +14,9 @@ export function pages(value: number): WasmPages {
   if (value > 65_536) throw new RangeError("pages exceed wasm32 memory")
   return integer(value, "pages") as WasmPages
 }
+/** Maximum memory admitted for one supervised threaded command, including its stacks. */
+export const THREAD_MAX_MEMORY_PAGES = pages(512)
+
 export interface CountedKinds {
   readonly fixedBuffer: boolean
   readonly sharedMemory: boolean
