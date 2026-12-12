@@ -66,6 +66,29 @@ test("schema scratch follows an explicit portable root", () => {
   }
 })
 
+// The formatter case runs a real config sync first. Only the selected shim's
+// startup marker should trigger cancellation. A budget expiry must fail the test.
+async function checkStalledCommand(
+  run: SubprocessBudget,
+  started: string,
+  env: NodeJS.ProcessEnv,
+  error: string,
+) {
+  const stop = new AbortController()
+  const result = run.operation(15_000, async (deadline) => {
+    const timer = setInterval(() => {
+      if (!deadline.aborted && existsSync(started)) stop.abort()
+    }, 10)
+    try {
+      await generate(root, true, { signal: AbortSignal.any([deadline, stop.signal]), env })
+    } finally {
+      clearInterval(timer)
+    }
+  })
+  await expect(result).rejects.toThrow(error)
+  expect(stop.signal.aborted, `missing startup marker: ${started}`).toBe(true)
+}
+
 function copyInputs(path: string): void {
   for (const file of Object.keys(gpuStreamSources)) {
     mkdirSync(resolve(path, file, ".."), { recursive: true })
@@ -95,6 +118,7 @@ describe("pinned C schema and generator", () => {
   }, 75_000)
 
   test("a stalled config sync or formatter stops at the caller's signal", async () => {
+    const run = budget.child("stalled commands", 25_000)
     const shims = scratch()
     // `standards sync` runs under node; the formatter runs under bun.
     const stages = [
@@ -110,13 +134,10 @@ describe("pinned C schema and generator", () => {
           mode: 0o755,
         })
         const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` }
-        await expect(
-          generate(root, true, { signal: AbortSignal.timeout(1_000), env }),
-        ).rejects.toThrow(error)
-        expect(existsSync(started), `${tool} shim ran`).toBe(true)
+        await checkStalledCommand(run, started, env, error)
       }
     } finally {
-      rmSync(shims, { recursive: true, force: true })
+      await run.removeScratch(shims)
     }
   }, 30_000)
 
