@@ -1,4 +1,11 @@
-import { OWNER_DOORBELL_BYTES } from "../../proc/owner/lane.js"
+import { PARK_LANE_BYTES } from "../../core/control/park-lane.js"
+import { controlLoad } from "../../proc/control.js"
+import { directoryState } from "../../proc/directory.js"
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+} from "../../proc/owner/lane.js"
 import { OwnerControlType } from "../../proc/owner/message-types.js"
 import {
   ProcessOwnerService,
@@ -6,7 +13,11 @@ import {
   type OwnerPageMessage,
 } from "../../proc/owner/service.js"
 import { PipePublicationRegistry } from "../../proc/pipe/registry.js"
-import { createWorkerProcessTransport } from "../../proc/worker-client.js"
+import {
+  createWorkerProcessTransport,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js"
+import type { CallerContext } from "../../vfs/types.js"
 
 /**
  * An owner service with its doorbell and a session leader's root, recording every page message it
@@ -40,5 +51,24 @@ export function mountOwnerRoot(
     pipeRegistry: pipes.handle(),
     vfsAllocator,
   })
-  return { doorbell, leader, pages, service, vfsAllocator, pipes }
+  /** Register `process`'s launched main image as `key` and return the image's request lane. */
+  const register = (key: number, process: WorkerProcessTransport, caller: CallerContext) => {
+    const area = allocateOwnerRequestArea()
+    service.handle({
+      type: OwnerControlType.IMAGE,
+      key,
+      root: root.key,
+      directory: process.directory,
+      slot: process.slot,
+      pid: process.pid,
+      generation: controlLoad(directoryState(process).imageAdmission, 0),
+      contextKey: caller.contextKey,
+      caller,
+      lane: area.lane,
+      body: area.body,
+      parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
+    })
+    return new OwnerRequestLane(area, doorbell)
+  }
+  return { doorbell, leader, pages, service, vfsAllocator, pipes, register }
 }

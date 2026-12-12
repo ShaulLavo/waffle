@@ -76,6 +76,13 @@ export interface ThreadAdmission {
   readonly parkLane: SharedArrayBuffer
 }
 
+/** An image asking about its own thread set: its owner key and the row incarnation it runs in. */
+export interface ThreadCaller {
+  readonly key: number
+  readonly handle: DirectoryHandle
+  readonly generation: number
+}
+
 /** The root assigns public task ids and owns the process's job-stop state. */
 export interface ThreadGate {
   allocateTaskId(): number
@@ -114,6 +121,12 @@ function epochOpen(row: DirectoryProcess | undefined, epoch: number): boolean {
     return false
   }
 }
+
+function sameRow(a: DirectoryHandle, b: DirectoryHandle): boolean {
+  return a.directory === b.directory && a.slot === b.slot && a.pid === b.pid
+}
+
+const noBinding = () => new ProcessError(ProcessErrno.SRCH, "no live thread with that local ID")
 
 function writePermit(image: ThreadImage, state: number, phase: ThreadImagePhase): void {
   image.phase = phase
@@ -206,6 +219,25 @@ export class OwnerThreads {
       this.imageStopped(image.key)
       throw error
     }
+  }
+
+  /**
+   * The public task ID of local thread `selector` in `caller`'s current thread set, as of this
+   * owner turn. The caller and the target must both be granted, unretired images of the set's
+   * current epoch, and the row must still admit that epoch (an exit or exec seal closes it). A
+   * job stop keeps a granted binding. The main image answers with its row's execution ID and a
+   * secondary with the task ID it still publishes. Reads only; throws `SRCH`.
+   */
+  publicTaskId(caller: ThreadCaller, selector: number): number {
+    const set = this.#byKey.get(caller.key)
+    if (!set || !sameRow(set.handle, caller.handle) || set.epoch !== caller.generation)
+      throw noBinding()
+    const row = liveRow(set.handle)
+    if (!row || !epochOpen(row, set.epoch)) throw noBinding()
+    if (this.#boundTask(set, set.images.get(caller.key), row) === undefined) throw noBinding()
+    const id = this.#boundTask(set, this.#local(set, selector), row)
+    if (id === undefined) throw noBinding()
+    return id
   }
 
   /** Drop a reservation no image will bind; its thread id is not reused. */
@@ -359,6 +391,28 @@ export class OwnerThreads {
     } catch (error) {
       if (!isCollectedProcess(error)) throw error
     }
+  }
+
+  /** The current epoch's image with local ID `tid`. An epoch issues each local ID once. */
+  #local(set: ProcessThreadSet, tid: number): ThreadImage | undefined {
+    for (const image of set.images.values())
+      if (image.tid === tid && image.epoch === set.epoch) return image
+    return undefined
+  }
+
+  /** The public task of a granted, unretired image of the set's current epoch, if it has one. */
+  #boundTask(
+    set: ProcessThreadSet,
+    image: ThreadImage | undefined,
+    row: DirectoryProcess,
+  ): number | undefined {
+    if (!image || image.retired || image.epoch !== set.epoch) return undefined
+    if (image.phase !== ThreadImagePhase.GRANTED) return undefined
+    if (image.tid === MAIN_THREAD_ID)
+      return set.mainImage === image.key ? set.handle.pid : undefined
+    const task = image.task
+    if (!task || row.threadIds.load(task.index) !== task.id) return undefined
+    return task.id
   }
 
   #set(

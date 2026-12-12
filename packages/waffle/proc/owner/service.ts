@@ -9,6 +9,7 @@ import {
 import { bindRootContext, imageUsage, publishControllingTty } from "./procfs.js"
 import { controlLoad } from "../control.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
+import { MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
 import { attachPipePublicationRegistry } from "../pipes.js"
@@ -1056,6 +1057,10 @@ export class ProcessOwnerService {
           emitRefused = false
           result = await this.threadSpawn(image, frame.startArg)
           break
+        case OwnerRequestKind.THREAD_ID_OF:
+          emitRefused = false
+          result = this.threadIdOf(image, frame.selector)
+          break
         case OwnerRequestKind.CONTINUATION_RESERVE:
         case OwnerRequestKind.CONTINUATION_FINISH: {
           const reserving = frame.kind === OwnerRequestKind.CONTINUATION_RESERVE
@@ -1317,6 +1322,18 @@ export class ProcessOwnerService {
     if (!this.postPageMessage({ type: OwnerPageType.THREAD_LAUNCH, payload }))
       throw new OwnerFaulted()
     return result
+  }
+
+  /**
+   * `thread_id_of`: the public task of a local thread in the caller's current thread set, in this
+   * turn. It reads only: no wait on the target, sweep, reservation or permit change.
+   */
+  private threadIdOf(image: OwnerImage, selector: number): number {
+    const threads = image.root.threads
+    if (!threads) return -ENOSYS
+    if (selector < MAIN_THREAD_ID || selector >= THREAD_ID_LIMIT) return -ProcessErrno.INVAL
+    if (!this.isImageCurrent(image)) return -ProcessErrno.SRCH
+    return threads.publicTaskId(image, selector)
   }
 
   private async claimedForkExec(

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import type { RuntimeWorkerRequest } from "../browser/worker/contracts.js"
 import { readStartProgress } from "../browser/worker/memory.js"
-import { EAGAIN, ENOSYS } from "../core/control/errno.js"
+import { EAGAIN, EINVAL, ENOSYS, ESRCH } from "../core/control/errno.js"
 import { MAIN_IMAGE, ParkLaneWord, PermitState } from "../core/control/park-lane.js"
 import { RunState } from "../proc/directory/admission.js"
 import { PID_MAX } from "../proc/identity.js"
@@ -330,6 +330,182 @@ test(
       (if (i32.ne (call $exit (i32.const 0)) (i32.const 1)) (then unreachable))
       (if (i32.ne (local.get $child) (call $restore)) (then unreachable))
       (if (i32.ne (local.get $parent) (call $task)) (then unreachable))))`,
+    )
+    const command = await launch.program.start(source, { filesystem: { storage: "memory" } })
+    expect((await command.result).exit).toMatchObject({ kind: "exited", code: 0 })
+  },
+  TEST_CAP_MS,
+)
+
+const peerImports = `${imports}
+  (import "runtime_proc" "thread_id_of" (func $peer (param i32) (result i32)))`
+// Each image asks for local thread 2 in its start section. Only a granted local 2 answers.
+const peerStart = `
+  (global $initial (mut i32) (i32.const 0))
+  (global $early (mut i32) (i32.const 0))
+  (func $init
+    (global.set $initial (call $task))
+    (global.set $early (call $peer (i32.const 2))))
+  (start $init)`
+/** libc's private lock value for its initial pthread, normalized before the call. */
+const LIBC_MAIN_SENTINEL = 0x3fffffff
+const peer = (slot: number, selector: number | string) =>
+  keep(slot, `(call $peer ${typeof selector === "number" ? `(i32.const ${selector})` : selector})`)
+
+test(
+  "thread_id_of resolves local selectors in the caller's own set from start, entry and main",
+  async () => {
+    const LOOKUPS = 20
+    const AFTER = 32
+    const THREAD = 40
+    const DONE_AFTER = 136
+    const main = [
+      keep(LOOKUPS, "(global.get $early)"),
+      peer(LOOKUPS + 1, 1),
+      peer(LOOKUPS + 2, 0),
+      peer(LOOKUPS + 3, LIBC_MAIN_SENTINEL),
+      peer(LOOKUPS + 4, -1),
+      spawn,
+      // The creator asks before the child's C code can run.
+      peer(LOOKUPS + 5, 2),
+      peer(LOOKUPS + 6, 3),
+      set(MAIN_READY),
+      awaitWord(RETURN),
+      peer(AFTER, 2),
+      peer(AFTER + 1, 1),
+      set(DONE_AFTER),
+    ].join("\n")
+    const thread = [
+      keep(THREAD, "(global.get $early)"),
+      keep(THREAD + 1, "(call $task)"),
+      peer(THREAD + 2, 1),
+      peer(THREAD + 3, "(local.get $tid)"),
+      keep(THREAD + 4, "(local.get $tid)"),
+      set(READY),
+      awaitWord(GO),
+    ].join("\n")
+    const source = await threaded(main, thread, peerImports, peerStart)
+    const command = await launch.start(source)
+    const pid = launch.main!.runtimeProcess!.pid
+    await eventually(() => launch.images.word(MAIN_READY), 1)
+    await eventually(() => launch.images.word(READY), 1)
+    const child = read(THREAD + 1)
+    expect(child).toBeGreaterThan(pid)
+    expect(read(SPAWN)).toBe(2)
+    expect(Array.from({ length: 7 }, (_, i) => read(LOOKUPS + i))).toEqual([
+      -ESRCH,
+      pid,
+      -EINVAL,
+      -EINVAL,
+      -EINVAL,
+      child,
+      -ESRCH,
+    ])
+    expect(Array.from({ length: 5 }, (_, i) => read(THREAD + i))).toEqual([
+      child,
+      child,
+      pid,
+      child,
+      2,
+    ])
+    expect(await tasks(pid)).toEqual([pid, child])
+    launch.images.signal(GO)
+    await eventually(() => launch.images.retired(2), true)
+    launch.images.signal(RETURN)
+    await eventually(() => launch.images.word(DONE_AFTER), 1)
+    expect([read(AFTER), read(AFTER + 1)]).toEqual([-ESRCH, pid])
+    expect((await launch.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "a typed row resolves its own local numbers to its execution row and its secondary",
+  async () => {
+    const path = "/bin/member"
+    const request = JSON.stringify({
+      executable: path,
+      argv: [path],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+      processKind: "thread",
+    })
+    const parent = await compileWat(
+      "typed-parent",
+      `(module
+    (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
+    (import "runtime_proc" "job_of" (func $job (param i32) (result i32)))
+    (import "runtime_proc" "wait_job" (func $wait (param i32 i32 i32) (result i32)))
+    (import "runtime_proc" "thread_id_of" (func $peer (param i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start") (local $member i32)
+      ${bytes(0, request)}
+      ;; The leader has no secondary, so its local 2 names nothing even though the member does.
+      (if (i32.ne (call $peer (i32.const 2)) (i32.const ${-ESRCH})) (then unreachable))
+      (local.set $member (call $spawn (i32.const 0) (i32.const ${request.length})))
+      (if (i32.le_s (local.get $member) (i32.const 0)) (then unreachable))
+      (if (call $wait (call $job (local.get $member)) (i32.const 0) (i32.const 0))
+        (then unreachable))
+      (if (i32.ne (call $peer (i32.const 2)) (i32.const ${-ESRCH})) (then unreachable))))`,
+    )
+    const LOOKUPS = 20
+    const member = await threaded(
+      [
+        keep(LOOKUPS, "(call $task)"),
+        keep(LOOKUPS + 1, "(call $group)"),
+        spawn,
+        peer(LOOKUPS + 2, 1),
+        peer(LOOKUPS + 3, 2),
+        set(MAIN_READY),
+        awaitWord(RETURN),
+      ].join("\n"),
+      `${keep(LOOKUPS + 4, "(call $task)")} ${peer(LOOKUPS + 5, 1)} ${set(READY)} ${awaitWord(GO)}`,
+      peerImports,
+      peerStart,
+    )
+    launch.images.install()
+    const command = await launch.program.start(parent, { filesystem: { storage: "memory" } }, [
+      { path, source: async () => member },
+    ])
+    await eventually(() => launch.images.memories.size, 1)
+    await eventually(() => launch.images.word(MAIN_READY), 1)
+    await eventually(() => launch.images.word(READY), 1)
+    const row = read(LOOKUPS)
+    const group = read(LOOKUPS + 1)
+    const child = read(LOOKUPS + 4)
+    expect(row).not.toBe(group)
+    expect([read(LOOKUPS + 2), read(LOOKUPS + 3), read(LOOKUPS + 5)]).toEqual([row, child, row])
+    expect(await tasks(group)).toEqual([group, row, child])
+    launch.images.signal(GO)
+    await eventually(() => launch.images.retired(2), true)
+    launch.images.signal(RETURN)
+    expect((await launch.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "a borrowed fork child cannot resolve the parent's threads",
+  async () => {
+    const source = await compileWat(
+      "fork-peer",
+      `(module
+    ${peerImports}
+    (import "runtime_proc" "fork_begin" (func $begin (result i32)))
+    (import "runtime_proc" "fork_exit" (func $exit (param i32) (result i32)))
+    (import "runtime_proc" "fork_restore" (func $restore (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start") (local $parent i32)
+      (local.set $parent (call $task))
+      (if (i32.ne (call $peer (i32.const 1)) (local.get $parent)) (then unreachable))
+      (if (call $begin) (then unreachable))
+      (if (i32.ne (call $peer (i32.const 1)) (i32.const ${-ENOSYS})) (then unreachable))
+      (if (i32.ne (call $peer (i32.const 0)) (i32.const ${-ENOSYS})) (then unreachable))
+      (if (i32.ne (call $exit (i32.const 0)) (i32.const 1)) (then unreachable))
+      (drop (call $restore))
+      (if (i32.ne (call $peer (i32.const 1)) (local.get $parent)) (then unreachable))))`,
     )
     const command = await launch.program.start(source, { filesystem: { storage: "memory" } })
     expect((await command.result).exit).toMatchObject({ kind: "exited", code: 0 })
