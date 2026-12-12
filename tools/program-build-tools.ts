@@ -16,7 +16,14 @@ import {
 } from "node:fs"
 import { basename, dirname, resolve } from "node:path"
 import { assertSeparateSource, optimizeProgram } from "./program-optimize.ts"
-import { WasmImportModule, WasmJsKind } from "./wasm-format.ts"
+import {
+  WASM_MEMORY_NAME,
+  WasiThreads,
+  WasmImportKind,
+  WasmImportModule,
+  WasmJsKind,
+  WasmSection,
+} from "./wasm-format.ts"
 import {
   programBytesIdentity,
   transformationProvenance,
@@ -37,6 +44,7 @@ import {
   hasSysrootOutputs,
   parseWasiTarget,
   readWasiLibcPin,
+  WASI_THREADS_TARGET,
   wasiSysrootOutputs,
   type WasiLibcPin,
   type WasiTarget,
@@ -54,8 +62,17 @@ import {
 
 type Environment = NodeJS.ProcessEnv
 const helper = fileURLToPath(import.meta.url)
-/** The target Waffle programs build for; fixtures may request the threads sysroot instead. */
+/** The target Waffle programs build for unless a recipe names the threads sysroot. */
 export const wasiTarget = DEFAULT_WASI_TARGET
+export { WASI_THREADS_TARGET }
+
+/** Every program links `--max-memory` at 256 MiB. */
+export const PROGRAM_MAX_MEMORY_BYTES = 268_435_456
+const WASM_PAGE_BYTES = 65_536
+const PROGRAM_MAX_MEMORY_PAGES = PROGRAM_MAX_MEMORY_BYTES / WASM_PAGE_BYTES
+
+/** Limits flag bits of a memory type: core's maximum bit and the threads proposal's shared bit. */
+const MemoryLimitsFlag = { HasMaximum: 1, Shared: 2 } as const
 
 export interface WasiBuildRecipe {
   /** Shared workspace root, used for the common sysroot cache and build subprocess. */
@@ -97,6 +114,12 @@ export interface WasiGuestVerification {
    *   Waffle's libc profile ({@link waffleLibcProfileImports}).
    */
   readonly commandCwd?: CommandCwdVerification
+  /**
+   * The triple the guest was linked for; defaults to {@link wasiTarget}. A `wasm32-wasip1` guest
+   * defines its one unshared capped memory. A `wasm32-wasip1-threads` guest imports one shared
+   * capped `env.memory`, defines none, imports `wasi.thread-spawn` and exports `wasi_thread_start`.
+   */
+  readonly target?: WasiTarget
   /**
    * Function imports, as `module.name`, that the artifact's contract needs in the final link.
    * The linker strips hooks a program never calls, so only the artifact can say which must stay.
@@ -198,7 +221,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     "-C",
     `link-arg=--sysroot=${sysroot}`,
     "-C",
-    "link-arg=-Wl,--max-memory=268435456",
+    `link-arg=-Wl,--max-memory=${PROGRAM_MAX_MEMORY_BYTES}`,
   ]
     .concat(options.commandCwd ? ["-C", `link-arg=${commandCwdObject}`] : [])
     .concat(options.sockets ? ["-C", `link-arg=${socketsObject}`] : [])
@@ -449,23 +472,35 @@ export function wasiCargoEnvironment(
 ): Environment {
   const env = recipeEnvironment(recipe)
   const config = wasiBuildConfiguration(recipe, options)
-  assert.equal(config.target, wasiTarget, `Cargo program builds link the ${wasiTarget} sysroot`)
+  const names = cargoTargetVariables(config.target)
   const result: Environment = {
     ...env,
     WASI_SDK_PATH: config.sdk,
     CARGO_TARGET_DIR: resolve(recipe.root, targetDirectory),
-    CARGO_TARGET_WASM32_WASIP1_LINKER: config.linker,
+    [names.linker]: config.linker,
     // This takes precedence over RUSTFLAGS and target config. Both native and
     // archived-source callers must receive exactly the same final link recipe.
     CARGO_ENCODED_RUSTFLAGS: config.rustflags.join("\x1f"),
-    CC_wasm32_wasip1: config.linker,
-    CFLAGS_wasm32_wasip1: [`--target=${wasiTarget}`, `--sysroot=${config.sysroot}`]
+    [names.cc]: config.linker,
+    [names.cflags]: [`--target=${config.target}`, `--sysroot=${config.sysroot}`]
       .concat(config.cFlags)
       .join(" "),
   }
   delete result.RUSTFLAGS
-  delete result.CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS
+  delete result[names.rustflags]
   return result
+}
+
+/** Cargo's and the `cc` crate's per-target variable names for one pinned WASI triple. */
+export function cargoTargetVariables(target: WasiTarget) {
+  const cargo = target.toUpperCase().replaceAll("-", "_")
+  const cc = target.replaceAll("-", "_")
+  return {
+    linker: `CARGO_TARGET_${cargo}_LINKER`,
+    rustflags: `CARGO_TARGET_${cargo}_RUSTFLAGS`,
+    cc: `CC_${cc}`,
+    cflags: `CFLAGS_${cc}`,
+  } as const
 }
 
 class Reader {
@@ -801,22 +836,119 @@ function verifyMissingScanner(
   }
 }
 
-function verifyCappedMemory(path: string, bytes: Uint8Array) {
+interface MemoryLimits {
+  readonly flags: number
+  readonly maximum: number | undefined
+}
+
+function readLimits(reader: Reader): MemoryLimits {
+  const flags = reader.integer()
+  reader.integer() // Minimum.
+  const maximum = flags & MemoryLimitsFlag.HasMaximum ? reader.integer() : undefined
+  return { flags, maximum }
+}
+
+/** Skip one import descriptor; return its limits when it imports a memory. */
+function readImportDescriptor(reader: Reader): MemoryLimits | undefined {
+  const kind = reader.integer()
+  if (kind === WasmImportKind.Memory) return readLimits(reader)
+  if (kind === WasmImportKind.Table) {
+    reader.integer() // Reference type.
+    readLimits(reader)
+    return undefined
+  }
+  reader.integer() // Function type, global value type or tag attribute.
+  if (kind !== WasmImportKind.Function) reader.integer() // Global mutability or tag type.
+  return undefined
+}
+
+function importedMemoryLimits(section: Reader): MemoryLimits[] {
+  const memories: MemoryLimits[] = []
+  const count = section.integer()
+  for (let index = 0; index < count; index++) {
+    section.slice(section.integer()) // Module name.
+    section.slice(section.integer()) // Field name.
+    const limits = readImportDescriptor(section)
+    if (limits) memories.push(limits)
+  }
+  return memories
+}
+
+function definedMemoryLimits(section: Reader): MemoryLimits[] {
+  return Array.from({ length: section.integer() }, () => readLimits(section))
+}
+
+function memoryLimits(bytes: Uint8Array) {
   const reader = new Reader(bytes)
   reader.slice(8) // Magic/version were already validated by WebAssembly.Module.
-  let cappedMemory = false
+  let imported: MemoryLimits[] = []
+  let defined: MemoryLimits[] = []
   while (reader.offset < bytes.length) {
     const kind = reader.integer()
     const section = new Reader(reader.slice(reader.integer()))
-    if (kind !== 5) continue
-    assert.equal(section.integer(), 1, `${path}: expected one guest memory`)
-    const flags = section.integer()
-    assert.equal(flags, 1, `${path}: guest memory must declare an unshared maximum`)
-    section.integer() // Minimum pages.
-    assert.equal(section.integer(), 4096, `${path}: guest memory cap changed`)
-    cappedMemory = true
+    if (kind === WasmSection.Import) imported = importedMemoryLimits(section)
+    if (kind === WasmSection.Memory) defined = definedMemoryLimits(section)
   }
-  assert.ok(cappedMemory, `${path}: no capped guest memory found`)
+  return { imported, defined }
+}
+
+function verifyCappedMemory(path: string, bytes: Uint8Array) {
+  const { imported, defined } = memoryLimits(bytes)
+  // Guests own their only memory; a host-provided memory escapes the cap checked here.
+  assert.equal(imported.length, 0, `${path}: guest memory must not be imported`)
+  const [memory] = defined
+  assert.ok(memory, `${path}: no capped guest memory found`)
+  assert.equal(defined.length, 1, `${path}: expected one guest memory`)
+  assert.equal(
+    memory.flags,
+    MemoryLimitsFlag.HasMaximum,
+    `${path}: guest memory must declare an unshared maximum`,
+  )
+  assert.equal(memory.maximum, PROGRAM_MAX_MEMORY_PAGES, `${path}: guest memory cap changed`)
+}
+
+/** The wasi-threads shape the default launcher admits, with the program memory cap. */
+function verifyThreadedMemory(path: string, bytes: Uint8Array, module: WebAssembly.Module) {
+  const { imported, defined } = memoryLimits(bytes)
+  assert.equal(defined.length, 0, `${path}: threaded guest must not define a memory`)
+  const memories = WebAssembly.Module.imports(module).filter(
+    (entry) => entry.kind === WasmJsKind.Memory,
+  )
+  assert.deepEqual(
+    memories.map((entry) => `${entry.module}.${entry.name}`),
+    [`${WasmImportModule.Env}.${WASM_MEMORY_NAME}`],
+    `${path}: threaded guest must import one env.memory`,
+  )
+  const [memory] = imported
+  assert.ok(memory, `${path}: threaded guest must import one env.memory`)
+  assert.equal(
+    memory.flags,
+    MemoryLimitsFlag.HasMaximum | MemoryLimitsFlag.Shared,
+    `${path}: threaded guest memory must be shared with a maximum`,
+  )
+  assert.equal(memory.maximum, PROGRAM_MAX_MEMORY_PAGES, `${path}: guest memory cap changed`)
+  assert.ok(
+    WebAssembly.Module.imports(module).some(
+      (entry) => entry.module === WasiThreads.Module && entry.name === WasiThreads.Spawn,
+    ),
+    `${path}: threaded guest must import ${WasiThreads.Module}.${WasiThreads.Spawn}`,
+  )
+  assert.ok(
+    WebAssembly.Module.exports(module).some(
+      (entry) => entry.kind === WasmJsKind.Function && entry.name === WasiThreads.Start,
+    ),
+    `${path}: threaded guest must export ${WasiThreads.Start}`,
+  )
+}
+
+function verifyProgramMemory(
+  path: string,
+  bytes: Uint8Array,
+  module: WebAssembly.Module,
+  target: WasiTarget,
+) {
+  if (target === WASI_THREADS_TARGET) verifyThreadedMemory(path, bytes, module)
+  else verifyCappedMemory(path, bytes)
 }
 
 function disassembleSymbol(path: string, sdk: string, symbol: string): string {
@@ -1104,12 +1236,8 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const module = new WebAssembly.Module(bytes)
   assertNoRetiredRuntimeFsImports(path, module)
   const imports = WebAssembly.Module.imports(module)
-  // Guests own their only memory. The defined-memory section below cannot
-  // account for additional host-provided memories, even when it is capped.
-  assert.ok(
-    !imports.some((entry) => entry.kind === WasmJsKind.Memory),
-    `${path}: guest memory must not be imported`,
-  )
+  const target = options.target ?? wasiTarget
+  verifyProgramMemory(path, bytes, module, target)
   const names = functionNames(module)
   // close() keeps libc's weak no-op __wasilibc_populate_preopens when nothing links the real
   // scanner. Every real scanner imports fd_prestat_get, so without it no code scans.
@@ -1128,10 +1256,10 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   verifyRuntimeProc(path, module, names, runtimeProc)
   verifyRuntimeNet(path, module, options.runtimeNet)
   verifyForkProfile(path, bytes, module, options.forkProfile)
-  verifyCappedMemory(path, bytes)
   const cwdSummary = commandCwdSummary(options.commandCwd)
+  const memory = target === WASI_THREADS_TARGET ? "shared 256 MiB cap" : "256 MiB cap"
   process.stdout.write(
-    `Verified ${hasScanner ? "patched preopen scanner" : "no retained libc filesystem code"}${cwdSummary} and 256 MiB cap: ${path}\n`,
+    `Verified ${hasScanner ? "patched preopen scanner" : "no retained libc filesystem code"}${cwdSummary} and ${memory}: ${path}\n`,
   )
 }
 

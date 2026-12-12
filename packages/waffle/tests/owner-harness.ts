@@ -122,7 +122,6 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       options.attachSpawned ??
       (async (_template: VfsIdentity, child: { contextKey: number }): Promise<StagedSuccessor> => ({
         identity: { contextKey: child.contextKey, caller } as VfsIdentity,
-        kernelFds: [],
         publish() {},
         rollback: async () => {},
       })),

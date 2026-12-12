@@ -139,9 +139,11 @@ export interface ProcessRecord {
   waiters: Set<(result: ProcessExit) => void>
 }
 export interface ProcessReplacement {
+  releaseImage?: () => Promise<void> | void
   admission?: { rollback(): void }
   readonly image: ProcessImage
-  readonly request: Readonly<SpawnRequest>
+  request: Readonly<SpawnRequest>
+  populate(): Promise<string | null | undefined>
   readonly descriptors: DescriptorTable
   state:
     | { phase: "resolving" | "launching" | "done" | "cancelled" }

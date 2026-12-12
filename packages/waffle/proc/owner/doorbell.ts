@@ -78,6 +78,16 @@ export class OwnerDoorbell {
     this.wake = new SequenceWait(this.seq, OWNER_DOORBELL_SEQ)
   }
 
+  /**
+   * A refused image can still be receiving its bootstrap. Closing the peer now can strand
+   * Firefox in MessagePort entanglement during terminate(). Keep only the port, with no
+   * handler or request lane. The page retires even a refused image after settling its post.
+   */
+  holdRefusedKick(key: number, port: MessagePort): void {
+    if (this.stopped) closePort(port)
+    else this.kickPorts.set(key, port)
+  }
+
   /** Scan this image as soon as it is registered: it may have published already. */
   add(key: number, lane: OwnerLaneView, kickPort?: MessagePort): void {
     if (this.stopped) {

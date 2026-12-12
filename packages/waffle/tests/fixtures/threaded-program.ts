@@ -50,15 +50,18 @@ export class ThreadedProgram {
     return runtime
   }
 
+  /** The page can still hold other runtimes' backings while their collection is pending. */
+  backings() {
+    return this.runtime.sharedMemory
+      .snapshot()
+      .sharedGuests.filter(({ id }) => !this.#earlier.has(id))
+  }
+
   /** The command's result once its process's shared backing retired. */
   async settled(command: ThreadedCommand): Promise<Awaited<ThreadedCommand["result"]>> {
     const result = await command.result
-    const runtime = this.runtime
     const retired = () =>
-      runtime.sharedMemory
-        .snapshot()
-        .sharedGuests.filter(({ id }) => !this.#earlier.has(id))
-        .every((backing) => backing.phase === "awaiting-collection")
+      this.backings().every((backing) => backing.phase === "awaiting-collection")
     await eventually(retired, true)
     return result
   }

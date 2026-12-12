@@ -350,7 +350,6 @@ test("a spawned child inherits the parent's mask with default dispositions", () 
 })
 
 function processABI(
-  threadMember: boolean,
   signalClaim: SignalClaim = SignalClaim.MAIN,
   kill?: (pid: number, signal: number) => void,
 ) {
@@ -367,7 +366,6 @@ function processABI(
     fs: new TestVfs(),
     pid: 1,
     signals,
-    threadMember,
     signalClaim,
     service: {
       cwd: unused,
@@ -388,7 +386,7 @@ function processABI(
 }
 
 test("runtime_proc.signal mode 5 reads the kernel disposition", () => {
-  const f = processABI(false)
+  const f = processABI()
   try {
     expect(f.abi.imports.signal!(15, 5)).toBe(DEFAULT)
     setSignalDisposition(f.signals.signalState, 15, IGNORE)
@@ -405,13 +403,15 @@ test("runtime_proc.signal mode 5 reads the kernel disposition", () => {
   }
 })
 
-test("signal_mask answers ENOSYS on a typed-thread member's row and leaves the mask alone", () => {
-  const member = processABI(true)
-  const leader = processABI(false)
+test("a member always blocks catchable signals and cannot write the leader mask", () => {
+  const member = processABI(SignalClaim.MEMBER)
+  const leader = processABI()
   try {
     member.words[1] = set(2)
-    expect(member.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(-52)
-    expect(member.abi.imports.signal_mask!(BLOCK, 0, 16)).toBe(-52)
+    expect(member.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(0)
+    expect(member.abi.imports.signal_mask!(BLOCK, 0, 16)).toBe(0)
+    expect(member.words[2]).toBe(CATCHABLE_SIGNALS_MASK)
+    expect(member.abi.imports.signal_mask!(UNBLOCK, 8, 16)).toBe(EINVAL)
     expect(signalMask(member.signals.signalState)).toBe(0n)
     leader.words[1] = set(2)
     expect(leader.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(0)
@@ -432,7 +432,7 @@ const MASK_OUT = 16
 const SIGINFO_OUT = 64
 
 test("a thread image's mask blocks every catchable signal and cannot unblock one", () => {
-  const thread = processABI(false, SignalClaim.PROCESS_WIDE)
+  const thread = processABI(SignalClaim.PROCESS_WIDE)
   try {
     const mask = (how: number, value?: bigint) => {
       if (value !== undefined) thread.words[MASK_IN / 8] = value
@@ -452,30 +452,33 @@ test("a thread image's mask blocks every catchable signal and cannot unblock one
   }
 })
 
-test("a thread image raises, claims and waits for no catchable signal", () => {
-  const thread = processABI(false, SignalClaim.PROCESS_WIDE)
-  const main = processABI(false)
-  try {
-    for (const f of [thread, main])
-      setSignalDisposition(f.signals.signalState, SIGUSR1, HANDLE, f.signals.interrupt)
-    expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)
-    expect(controlLoad(thread.signals.signalState, SIGUSR1) & SIGNAL_PENDING).toBe(0)
-    // A signal sent to the process stays pending for its main image.
-    for (const f of [thread, main]) requestSignal(f.signals, SIGUSR1)
-    expect(thread.abi.imports.interrupted!()).toBe(0)
-    expect(thread.abi.imports.claim_signal!(SIGINFO_OUT)).toBe(EINVAL)
-    expect(thread.abi.imports.sigsuspend!(0, 0)).toBe(EINVAL)
-    expect(signalPending(thread.signals)).toBe(true)
-    expect(main.abi.imports.interrupted!()).toBe(SIGUSR1)
-  } finally {
-    thread.descriptors.dispose()
-    main.descriptors.dispose()
-  }
-})
+test.each([SignalClaim.PROCESS_WIDE, SignalClaim.MEMBER])(
+  "%s raises, claims and waits for no catchable signal",
+  (claim) => {
+    const thread = processABI(claim)
+    const main = processABI()
+    try {
+      for (const f of [thread, main])
+        setSignalDisposition(f.signals.signalState, SIGUSR1, HANDLE, f.signals.interrupt)
+      expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)
+      expect(controlLoad(thread.signals.signalState, SIGUSR1) & SIGNAL_PENDING).toBe(0)
+      // A signal sent to the process stays pending for its main image.
+      for (const f of [thread, main]) requestSignal(f.signals, SIGUSR1)
+      expect(thread.abi.imports.interrupted!()).toBe(0)
+      expect(thread.abi.imports.claim_signal!(SIGINFO_OUT)).toBe(EINVAL)
+      expect(thread.abi.imports.sigsuspend!(0, 0)).toBe(EINVAL)
+      expect(signalPending(thread.signals)).toBe(true)
+      expect(main.abi.imports.interrupted!()).toBe(SIGUSR1)
+    } finally {
+      thread.descriptors.dispose()
+      main.descriptors.dispose()
+    }
+  },
+)
 
 test("a thread image sends a raised job-control signal to its whole process", () => {
   const sent: number[][] = []
-  const thread = processABI(false, SignalClaim.PROCESS_WIDE, (pid, signal) => {
+  const thread = processABI(SignalClaim.PROCESS_WIDE, (pid, signal) => {
     sent.push([pid, signal])
   })
   try {

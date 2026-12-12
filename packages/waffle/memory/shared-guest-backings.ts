@@ -93,7 +93,11 @@ export class SharedGuestBackings {
     )
       throw new RangeError("Incompatible shared guest memory limits")
     for (const existing of this.sharedGuests.values())
-      if (existing.runtime === runtime && sameBackingOwner(existing.owner, owner))
+      if (
+        existing.runtime === runtime &&
+        sameBackingOwner(existing.owner, owner) &&
+        !unlaunchedRollback(existing)
+      )
         throw new Error("Shared guest process incarnation already owns a backing")
     const shape: SharedGuestMemoryShape = { kind: "shared-guest", ...plan }
     const memory = this.ledger.construct(runtime, shape, plan)
@@ -397,4 +401,14 @@ function assertSharedGuestImagesStopping(record: SharedGuestRecord): void {
       `Shared guest images fence before every image stopped: an alias is still ${alias.phase}`,
     )
   }
+}
+
+/** An exec that never launched can retry the same generation. Its old backing and receipts
+ * remain distinct and fully charged until collection. A live or exposed image keeps its claim. */
+function unlaunchedRollback(record: SharedGuestRecord): boolean {
+  if (record.phase !== ChargeState.AwaitingCollection) return false
+  for (const alias of record.aliases.values()) {
+    if (alias.phase !== AliasPhase.Aborted) return false
+  }
+  return true
 }

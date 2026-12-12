@@ -322,7 +322,7 @@ export class BrowserProcessBroker {
       transferCleanup: (transport, cleanup) => this.commands.trackTransfer(transport, cleanup),
       retireRejected: (transport) => this.retireRejectedCommand(transport),
       canExec: (transport) => this.images.canExec(transport),
-      stageExec: (...exec) => staging.stage(...exec),
+      reserveExec: (...exec) => staging.reserve(...exec),
       publishExec: (transport) => staging.publish(transport),
       discardExec: (transport) => staging.discard(transport),
       confirmProcess: (handle, retire) => this.owners.confirmProcess(handle, retire),
@@ -536,6 +536,7 @@ export class BrowserProcessBroker {
           quiesce: (pid) => this.retirementFence(pid),
           retire: (pid) => this.retireProcess(pid),
           stopImage: (pid, generation, active) => this.stopImage(pid, generation, active),
+          reserveReplacement: (...args) => this.images.reserveReplacement(...args),
           commitReplacement: (pid, generation, resolved) =>
             this.images.commitReplacement(pid, generation, resolved),
           commitExec: (pid, generation) => this.owners.commitExec(pid, generation),

@@ -217,7 +217,7 @@ function scenarios(): Record<string, string> {
     (i32.store (i32.const 52) (call $exec ${execBad.ref("valid")}))
     (call $write_all (i32.const 1) (i32.const 48) (i32.const 8))
     (call $read_all (i32.const 0) (i32.const 60) (i32.const 1))
-    (drop (call $kill (local.get $t) (i32.const ${SIGTERM})))
+    (drop (call $kill (local.get $t) (i32.const ${SIGKILL})))
     (drop (call $wait (local.get $t)))
     (call $exit (i32.const 9))`,
       "(local $t i32)",

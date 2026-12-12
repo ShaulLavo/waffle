@@ -101,6 +101,11 @@
         "path": "locales/en-US.ftl",
         "sha256": "344ba912c04381beb335b49750d9185761cb0fc3dfc145f9b23749af7af42657"
       },
+      "dd/en-US.ftl": {
+        "package": "uu_dd",
+        "path": "locales/en-US.ftl",
+        "sha256": "2e5566c2e9a8200e8ccb4deb85e7783a218fd7327800c67afadd7a9c002c01f1"
+      },
       "b2sum/en-US.ftl": {
         "package": "uu_b2sum",
         "path": "locales/en-US.ftl",

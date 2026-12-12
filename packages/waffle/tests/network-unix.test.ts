@@ -440,8 +440,11 @@ test("literal unix-* requests and reply cells", async () => {
   const client = guest(network)
   const listener = await server.call("listenPath", "/w.sock")
   const conn = await client.call("connectPath", "/w.sock")
+  // Snapshot each completed reply before another call can reuse its backing.
+  expect(await client.replies[0]).toEqual([1, 0, 0])
   expect(await client.call("connectPath", "/missing")).toBe(ERROR)
   await server.accept(listener)
+  expect(await server.replies[0]).toEqual([1, 0, 0])
   expect(await server.call("close", listener)).toBe(OK)
   expect(
     server.requests.filter((r) => String((r as { type: string }).type).startsWith("unix")),
