@@ -305,15 +305,15 @@ opened before exit reads empty from then on, as Linux's does once the image is g
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. The process leader's Preview 1 worker reports its linear
-memory on bind and observes growth at the next host call boundary. A typed thread may have its
-own memory, so its diagnostic samples do not change the leader's size. The dedicated WASI
-threads launcher has no memory sampler and reports zero pages. The sampler publishes a change
+or fork, and an `exec` keeps it. Preview 1 reports linear memory size on bind and observes
+growth at the next host call. WASI threads share one linear memory, so any thread can publish
+its new size while the leader sleeps. A typed thread with a separate process row can have
+private memory. Its samples leave the leader's size unchanged. The sampler publishes each change
 with one atomic update tagged with the PID and image generation. After 32,767 images of the
 same PID, memory reporting stops and the count reads zero. Exec still works. A failed exec
-keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this size in 64 KiB pages
-as an estimate of `rss`, since browsers do not report physical residency. `statm` reports the same
-page count for size and resident. Its other five fields are zero, as in
+keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this
+size in 64 KiB pages to estimate `rss`, since browsers do not report physical residency.
+`statm` uses that page count for size and resident. Its other five fields are zero, as in
 [gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
 An image with no memory sample and a zombie report zero pages.
 
@@ -358,14 +358,15 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
-every state of its process. While the process lives or is a zombie, the entry is owned by the
-process. After reap, a held entry keeps its kind and mode and reports root
-ownership and size 0, so `SEEK_END` on `cmdline` returns 0.
+with `ESRCH`. A live lookup or stat refreshes the inode owner. A file or link held across reap
+keeps that owner and its mode. The pid
+directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
+still reports size 0, so `SEEK_END` returns 0.
 
-An `exe` link reports size 0. An open descriptor's `fd/N` link reports size 64 and mode
-0500 for read, 0300 for write or 0700 for both. Neither size measures the target.
-After close, a held descriptor link reports size 0. Reading either held link fails with
+An `exe` link reports size 0. A descriptor's `fd/N` link reports size 64 and mode
+0500 for read, 0300 for write, 0700 for both or 0000 for search only. Neither size
+measures the target. A held descriptor link keeps its size even after the descriptor
+closes or the process is reaped. Reading either held link fails with
 `ENOENT` for a zombie and `EACCES` after reap, following Linux 6.18. Linux 7.2 returns
 `ENOENT` in both cases. A fresh path lookup after reap fails with `ENOENT`.
 

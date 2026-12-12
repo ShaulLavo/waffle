@@ -130,7 +130,12 @@ test(
       const transport = createWorkerProcessTransport({ pid: CHILD_PID, job: 1, cwd: "/" })
       const malformed = { kind: ResourceKind.ENDPOINT, kernelFd: -1 }
       const refusal = await staging
-        .stage(transport, { ...transport, data: { filesystem: identity } }, [malformed], () => true)
+        .reserve(
+          transport,
+          { ...transport, data: { filesystem: identity } },
+          [malformed],
+          () => true,
+        )
         .catch((error: unknown) => error)
       expect(refusal).toMatchObject({ errno: ProcessErrno.INVAL })
       expect(transport.data).toBeUndefined()
@@ -222,6 +227,31 @@ test(
         controller.revoke(CHILD_PID)
         await eventually(() => tryReadA(a, read), 0)
       } finally {
+        await child.release()
+      }
+    })
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "the exec snapshot returns a reserved ring when a sibling closes its last slot",
+  async () => {
+    await withRelayLanes(async (lanes) => {
+      const { a, sharedFs } = lanes
+      const { read, write, child } = await parentAndChild(lanes)
+      const closeChild = await importingLane(lanes, child.identity, child.slot, CHILD_FD)
+      const successor = await sharedFs.reserveSuccessor(child.identity, { fds: [], streams: [] })
+      try {
+        expect(a.call("fd_close", write)).toBe(0)
+        expect(await closed(closeChild, CHILD_FD)).toEqual({ errno: 0 })
+        // Admission holds the last reference until the snapshot observes the close.
+        expect(tryReadA(a, read)).toBe(-EAGAIN)
+        const snapshot = await successor.populate()
+        expect(snapshot?.slots).toEqual([])
+        await eventually(() => tryReadA(a, read), 0)
+      } finally {
+        await successor.rollback()
         await child.release()
       }
     })

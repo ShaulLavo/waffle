@@ -1139,15 +1139,14 @@ test("guest self-delivery checks exact image slot, successive signals deliver cl
   rootClient.kill(root.pid, Signal.SIGUSR1)
   expect(takeSignal(workerProcessState(root).signals.signalState)).toBe(Signal.SIGUSR1)
 
-  // A typed-thread member has its own slot, so killing it from the leader goes through the owner
-  // (never misclassified as same-image self-delivery), and two successive signals deliver cleanly.
+  // A directed signal to a member is neither a fatal default nor a delivery to its leader.
   const threadChild = reserveOwnerChild(root, { job: 0, processKind: "thread" })
   pipeRegistry.registerProcess(threadChild.pid)
   const threadSignals = workerProcessState(threadChild).signals
-  setSignalDisposition(threadSignals.signalState, Signal.SIGUSR1, SignalDisposition.HANDLE)
   await rootClient.killAsync(threadChild.pid, Signal.SIGUSR1)
-  expect(takeSignal(threadSignals.signalState)).toBe(Signal.SIGUSR1)
   expect(readOutcome(threadSignals.outcome)).toBeNull()
+  expect(takeSignal(threadSignals.signalState)).toBe(0)
+  expect(takeSignal(workerProcessState(root).signals.signalState)).toBe(0)
 
   // Cross-image handled SIGTERM followed by direct SIGKILL (two successive signals).
   const childSignals = workerProcessState(child).signals

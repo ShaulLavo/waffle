@@ -185,9 +185,9 @@ test("a process starts once: a fork child and a spawned task take the clock, an 
   })
   expect(table.getProcess(5)?.started).toBe(200)
   now = 300
-  // Without a task, the staged record is the source's exec successor: the same process.
+  // Exec reserves another context for the same process.
   // Staging is synchronous; each spawn's settlement is awaited after its record is checked.
-  const successor = table.spawnProcess(1, 3, [], 1)
+  const successor = table.reserveExec(1, 3, { fds: [] }, 0)
   expect(table.getProcess(3)?.started).toBe(100)
   await successor
   const task = table.spawnProcess(1, 4, [], 1, { taskPid: 4 })

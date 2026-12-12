@@ -167,7 +167,7 @@ async function fixture(
     revoke?: (identity: Parameters<typeof revokeFilesystem>[0]) => void
     quiesce?: (identity: Parameters<typeof revokeFilesystem>[0]) => void | Promise<void>
     /** Runs while the page stages an exec successor; a throw refuses the staging. */
-    stageSuccessor?: (successor: StagedFixture) => void | Promise<void>
+    reserveSuccessor?: (successor: StagedFixture) => void | Promise<void>
     construct?: () => void
     launch?: (
       context: ProcessContext,
@@ -300,7 +300,7 @@ async function fixture(
         async quiesce(identity) {
           await options.quiesce?.(identity)
         },
-        async stageSuccessor(_source, keptFds) {
+        async reserveSuccessor(_source, { fds: keptFds }) {
           const successor: StagedFixture = {
             identity: createFilesystemIdentity(),
             kept: keptFds.slice(),
@@ -313,13 +313,14 @@ async function fixture(
             revokeFilesystem(successor.identity)
           }
           try {
-            await options.stageSuccessor?.(successor)
+            await options.reserveSuccessor?.(successor)
           } catch (error) {
             await rollback()
             throw error
           }
           return {
             identity: successor.identity,
+            populate: async () => undefined,
             kernelFds: Array.from(keptFds, (_fd, index) => 100 + index),
             publish: () => {
               successor.published++
@@ -1027,7 +1028,7 @@ for (const failure of ["refused", "killed", "lookup"] as const)
     const waiting = deferred()
     const staging = deferred()
     const f = await fixture({
-      async stageSuccessor() {
+      async reserveSuccessor() {
         staging.resolve()
         if (failure === "refused") throw new ProcessError(ProcessErrno.NOMEM, "no lane")
         if (failure === "killed") await waiting.promise
