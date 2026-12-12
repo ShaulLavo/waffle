@@ -67,5 +67,5 @@ test("a program's name cannot forge a status line: a newline and a backslash pri
 test("only the page publishes a resolved image: the borrowed filesystem does not carry it", () => {
   const runtime = makeRuntime()
   expect("publishImage" in runtime.filesystem).toBe(false)
-  expect("stageSuccessor" in runtime.filesystem).toBe(false)
+  expect("reserveSuccessor" in runtime.filesystem).toBe(false)
 })

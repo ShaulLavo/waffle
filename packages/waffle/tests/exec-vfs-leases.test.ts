@@ -883,6 +883,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   const badFds = new DescriptorTable()
   cleanups.push(() => badFds.dispose())
   execSupervisor.beginReplacement(callerPid, {
+    populate: async () => undefined,
     request: {
       executable: "/tmp/bad-sig.wasm",
       argv: ["/tmp/bad-sig.wasm"],
@@ -913,6 +914,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   const okFds = new DescriptorTable()
   cleanups.push(() => okFds.dispose())
   execSupervisor.beginReplacement(callerPid, {
+    populate: async () => undefined,
     request: {
       executable: "/tmp/ok-after-bad.wasm",
       argv: ["/tmp/ok-after-bad.wasm"],

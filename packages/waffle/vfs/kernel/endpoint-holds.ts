@@ -182,6 +182,11 @@ export class EndpointHolds<D extends HeldDescription> {
     this.retire(description, endpoint)
   }
 
+  /** Drop reservations that no slot in the final exec snapshot uses. */
+  releaseUnused(): void {
+    for (const description of this.held.keys()) this.unbound(description)
+  }
+
   /**
    * The context retired (an exec predecessor, or a staged exec successor rolled back while its pid
    * lives on): release every held ring once unpinned. Its terminal holds go with the epoch in the
