@@ -2,4 +2,4 @@
 "@waffle-os/runtime": patch
 ---
 
-A process fence that fails while the process broker suspends is reported to `onError` once. The supervisor's retirement reports it, and suspension no longer reports the same failure again.
+The browser process broker now reports each failed process fence to `onError` once during suspension, including when the supervisor is still loading or the process owner has failed. Disposal still rejects with the failure.

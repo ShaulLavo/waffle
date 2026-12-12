@@ -511,6 +511,9 @@ export class BrowserProcessBroker {
     )
   }
   ready(): Promise<ProcessSupervisor> {
+    // A new supervisor could claim fences that suspension has already reported.
+    if (this.suspended && !this.activation)
+      return Promise.reject(new Error("Process broker is disposed"))
     return (this.activation ??= (this.options.activate?.() ?? import("../proc/index.js")).then(
       (proc) => {
         const supervisor = (this.supervisor = new proc.ProcessSupervisor({
@@ -1071,6 +1074,16 @@ export class BrowserProcessBroker {
     const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem
     if (identity) this.options.filesystem.publishImage?.(identity, argv, exePath)
   }
+  private reportSuspendedFence(fence: Promise<void>, error: unknown): void {
+    this.owners.noteFenceFailure(error)
+    const report = () => {
+      if (!this.retirementFences.has(fence)) this.report(error)
+    }
+    // A pending activation can still attach reserved roots and retire them. Decide who
+    // reports only once it settles, including when the supervisor could not load.
+    if (this.activation) void this.activation.then(report, report)
+    else report()
+  }
   private retirementFence(pid: number): void | Promise<void> {
     const fence = this.quiesceProcess(pid)
     if (fence) this.retirementFences.add(fence)
@@ -1241,9 +1254,7 @@ export class BrowserProcessBroker {
       pids,
       (pid) => this.quiesceProcess(pid),
       this.fences,
-      (fence, error) => {
-        if (!this.retirementFences.has(fence)) this.report(error)
-      },
+      (fence, error) => this.reportSuspendedFence(fence, error),
     )
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()]
