@@ -167,11 +167,13 @@ while the underlying behavior persists.
   [Fast-exit runner](../packages/waffle/tests/fast-exit-browser-runner.ts).
 - **Cost.** None for a guest that starts. A process that ends before its Worker reported stops
   without running its guest, as it would after handling the claimed outcome.
-- **Open gap.** A thread image revokes its attachments before its Worker stops
-  ([thread launch](../packages/waffle/browser/process-broker/threads/launch.ts)); whether an
-  unstarted thread image follows this rule is not yet tested. A started Worker whose port is
-  still entangling through a busy page was not reproduced; closing then would need a message
-  round trip on the port to prove.
+- **Sibling startup.** A posted sibling can still be loading its script when the process stops.
+  Firefox 159 reproduced a failed stop when the second script response took 1.35 seconds.
+  The one-second guest unwind timer had already expired, so the page ended the Worker before
+  it could report its lifetime. Filesystem quiescence and the [thread stop](../packages/waffle/browser/process-broker/threads/launch.ts)
+  now share one wait of up to ten seconds for that report. A refused start keeps the owner
+  port open until retirement. If the report never arrives, the broker still retires an
+  unclaimed bootstrap and keeps the memory charged without proof of exit.
 - **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
   Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.
 
