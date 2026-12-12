@@ -305,6 +305,10 @@ The size of `fd` counts open descriptors, so it falls to zero on exit. After rea
 `fstat` on the held `fd` directory fails with `ENOENT`. A `cmdline`
 opened before exit reads empty from then on, as Linux's does once the image is gone.
 
+An unreaped child that did not lead its session keeps its terminal number and foreground
+group in `stat`. A session detach or hangup clears both fields. Reattaching or reusing
+the same terminal leaves the zombie detached.
+
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
