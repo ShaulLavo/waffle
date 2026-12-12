@@ -9,6 +9,7 @@ import type { ProcfsHooks, ProcfsLookup } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
 import type { FsContext, FsContextTable } from "./process-table.js"
+import { COMM_BYTES } from "./image-record.js"
 import { NO_TASK } from "./task-binding.js"
 
 type ProcRows = typeof import("../../proc/directory/procfs-rows.js")
@@ -39,6 +40,15 @@ interface RowView {
   readonly borrowed: boolean
 }
 
+/** A task's files and the group information that accompanies them in this capture. */
+interface TaskView {
+  readonly row: ProcTaskGroup
+  readonly leader: RowView
+  readonly task: RowView
+  readonly lane: ReturnType<ExecutionActivity["secondary"]>
+  readonly state: ProcRow["state"]
+}
+
 /**
  * `/proc`'s view: the process owner's rows say which processes exist, how they relate and what
  * state they are in; the filesystem context each row names supplies the image and descriptors.
@@ -60,7 +70,10 @@ export class ProcfsSource implements ProcfsHooks {
     private readonly left = new Map<number, ProcIdentity>(),
     private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
     clock: KernelClock = workerClock,
-    private readonly activity?: Pick<ExecutionActivity, "counts" | "taskParked">,
+    private readonly activity?: Pick<
+      ExecutionActivity,
+      "counts" | "taskParked" | "secondary" | "writer"
+    >,
   ) {
     this.load = new ProcLoad(clock, () => this.taskCounts().running)
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
@@ -137,39 +150,81 @@ export class ProcfsSource implements ProcfsHooks {
   }
 
   selfPid(caller: CallerContext): number | undefined {
-    const proc = this.contexts.getProcess(caller.contextKey)
-    return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
+    const context = this.contexts.getProcess(caller.contextKey)
+    if (!context || context.taskPid === NO_TASK) return undefined
+    return this.capture(context.taskPid, { caller }, ({ row, task }) =>
+      task.context === context && !task.borrowed ? row.pid : undefined,
+    )
   }
 
-  setComm(caller: CallerContext, pid: number, bytes: Uint8Array, task?: boolean): void {
-    const target = this.getProcess(pid, { caller, task })
-    if (!target) throw new VfsErrnoError(Errno.ESRCH, "Process was reaped")
+  setComm(caller: CallerContext, tid: number, bytes: Uint8Array, expectedImage?: bigint): void {
     const writer = this.contexts.getProcess(caller.contextKey)
-    if (writer?.taskPid !== target.pid) {
+    // Validate the writer inside the target capture so membership is rechecked after both
+    // contexts have been read. No await separates the final check from replacement.
+    const capture = this.capture(tid, { caller }, (target) => ({
+      target,
+      group: this.selfPid(caller),
+      secondary: caller.signal
+        ? this.activity?.writer(caller.contextKey, caller.signal)
+        : MAIN_IMAGE,
+    }))
+    if (!capture) throw new VfsErrnoError(Errno.ESRCH, "Task has exited")
+    const { target, group, secondary } = capture
+    if (!writer || !target.row.tids.includes(writer.taskPid))
       throw new VfsErrnoError(Errno.EINVAL, "Cannot rename another process")
-    }
-    if (target.zombie || target.image !== writer.contextKey) {
+    const writerId = secondary === MAIN_IMAGE ? writer.taskPid : secondary
+    const { task, lane, row } = target
+    const context = task.context
+    if (
+      group !== row.pid ||
+      writerId === undefined ||
+      !row.tids.includes(writerId) ||
+      !context ||
+      task.borrowed ||
+      row.state === this.rows!.ProcState.ZOMBIE ||
+      (expectedImage !== undefined && context.contextKey !== expectedImage)
+    )
       throw new VfsErrnoError(Errno.ESRCH, "Process image has exited")
+    const prefix = bytes.subarray(0, COMM_BYTES)
+    const nul = prefix.indexOf(0)
+    const comm = prefix.slice(0, nul < 0 ? prefix.length : nul)
+    if (lane) {
+      lane.comm = comm
+      return
     }
-    this.contexts.setComm(writer.context, bytes)
+    if (context.taskPid !== tid) throw new VfsErrnoError(Errno.ESRCH, "Task image has exited")
+    this.contexts.setComm(context.context, comm)
+  }
+
+  private readonly visible = (context: number, row: number, tid: number): boolean => {
+    if (this.contexts.getProcess(context)?.taskPid !== row) return false
+    return row === tid || this.activity?.secondary(context, tid) !== undefined
   }
 
   getProcess(pid: number, lookup: ProcfsLookup = {}): ProcfsProcessSnapshot | undefined {
+    return this.capture(pid, lookup, this.render)
+  }
+
+  /** All projections, including self and control writes, use the same validated membership. */
+  private capture<T>(
+    pid: number,
+    lookup: ProcfsLookup,
+    read: (task: TaskView, rows: ProcRows, directory: SharedArrayBuffer) => T,
+  ): T | undefined {
     const rows = this.rows
     if (!rows) return undefined
-    const { caller, task } = lookup
+    const { caller } = lookup
     const fork = caller && this.contexts.activeForkCaller(caller.contextKey, pid)
     const anchor = fork?.parent.taskPid ?? pid
-    // The private child is its own sole task. Only a published tid needs a group lookup.
-    const member = task === true && !fork
     for (const directory of this.directories.values()) {
       for (let attempt = 0; ; attempt++) {
-        const row = rows.captureProcRow(directory, anchor, member)
+        const row = rows.captureProcRow(directory, anchor, this.visible)
         if (!row) break
         const state = this.taskState(rows, row, lookup, fork?.child)
-        const snapshot = this.render(rows, directory, row, fork, state)
+        const view = this.select(rows, directory, row, fork, state)
+        const snapshot = view && read(view, rows, directory)
         const current = this.taskState(rows, row, lookup, fork?.child)
-        if (state === current && rows.procRowCurrent(directory, row)) return snapshot
+        if (state === current && rows.procRowCurrent(directory, row, this.visible)) return snapshot
         if (attempt + 1 === MAX_CAPTURE_ATTEMPTS)
           throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
       }
@@ -195,23 +250,29 @@ export class ProcfsSource implements ProcfsHooks {
   }
 
   /**
-   * One synchronous render from a row capture and the view it names, or none while the row has
+   * Select the current task from a row capture and the view it names, or none while the row has
    * nothing to show. It never waits: a child the page has not attached yet shows its parent.
    */
-  private render(
+  private select(
     rows: ProcRows,
     directory: SharedArrayBuffer,
     anchor: ProcTaskGroup,
     fork: ReturnType<FsContextTable["activeForkCaller"]>,
     state: ProcRow["state"],
-  ): ProcfsProcessSnapshot | undefined {
+  ): TaskView | undefined {
     // The child inherits membership and run state, but has its own image and descriptors.
-    if (fork && (anchor.context !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE))
+    if (
+      fork &&
+      (anchor.taskContext !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE)
+    )
       return undefined
     const row = fork
       ? {
           ...anchor,
           pid: fork.child.taskPid,
+          taskRow: fork.child.taskPid,
+          taskContext: fork.child.context,
+          tid: fork.child.taskPid,
           tids: [fork.child.taskPid],
           ppid: anchor.pid,
           context: fork.child.context,
@@ -222,8 +283,23 @@ export class ProcfsSource implements ProcfsHooks {
       : anchor
     const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
     if (!view) return undefined
+    const task = fork || anchor.taskRow === anchor.pid ? view : this.typedView(anchor)
+    if (!task) return undefined
+    const lane =
+      anchor.tid === anchor.taskRow
+        ? undefined
+        : this.activity?.secondary(anchor.taskContext, anchor.tid)
+    if (anchor.tid !== anchor.taskRow && !lane) return undefined
+    return { row, leader: view, task, lane, state }
+  }
+
+  private readonly render = (
+    { row, leader, task, lane, state }: TaskView,
+    rows: ProcRows,
+    directory: SharedArrayBuffer,
+  ): ProcfsProcessSnapshot => {
     const zombie = row.state === rows.ProcState.ZOMBIE
-    const { context, identity } = view
+    const { context, identity } = task
     const image = context?.image
     return {
       pid: row.pid,
@@ -235,18 +311,18 @@ export class ProcfsSource implements ProcfsHooks {
       userTicks: row.userTicks,
       childTicks: row.childTicks,
       memoryPages: zombie ? 0 : row.memoryPages,
-      terminal: this.terminal(rows, directory, row, view),
+      terminal: this.terminal(rows, directory, row, leader),
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,
-      image: BigInt(view.version),
-      comm: identity?.comm ?? EMPTY_BYTES,
+      image: BigInt(task.version),
+      comm: lane?.comm ?? identity?.comm ?? EMPTY_BYTES,
       started: identity?.started ?? 0,
       cmdline: image?.cmdline ?? EMPTY_BYTES,
       ...(image?.exePath ? { exePath: image.exePath } : {}),
       // A borrowed view names its parent's program, never its parent's descriptors.
       fds:
-        context && !zombie && !view.borrowed
+        context && !zombie && !task.borrowed
           ? context.fds.listEntries().map((entry) => ({
               fd: entry.fd,
               access: entry.ofd.access,
@@ -254,6 +330,12 @@ export class ProcfsSource implements ProcfsHooks {
             }))
           : [],
     }
+  }
+
+  private typedView(row: ProcTaskGroup): RowView | undefined {
+    const context = this.contexts.getProcess(row.taskContext)
+    if (context?.taskPid !== row.taskRow) return undefined
+    return { context, identity: identityOf(context), version: row.taskContext, borrowed: false }
   }
 
   /**

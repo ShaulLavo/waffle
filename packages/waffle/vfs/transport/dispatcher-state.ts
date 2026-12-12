@@ -70,6 +70,8 @@ export interface AttachedLaneState {
   processGeneration: bigint
   activeContextKey: bigint
   readonly attachGeneration: number
+  /** Only a managed secondary has a name here. Renames replace these immutable bytes. */
+  comm?: Uint8Array
   lastIncarnation: number
   activeIncarnation: number
   active: boolean

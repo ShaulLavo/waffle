@@ -230,7 +230,7 @@ test("a private fork child lists only its own task and validates the parent row"
     if (context === CHILD_CONTEXT && ++reads === 2) rows.setMembership(rows.root, 6, 4)
     return get(context)
   }
-  expect(source.getProcess(CHILD, { caller: child.caller, task: true })).toMatchObject({
+  expect(source.getProcess(CHILD, { caller: child.caller })).toMatchObject({
     pid: CHILD,
     ppid: PARENT,
     tids: [CHILD],

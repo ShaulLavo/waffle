@@ -9,6 +9,8 @@ export interface ThreadLaunchPayload {
   readonly ticket: number
   /** The epoch's main image: the thread shares its process, credentials and TTY holder. */
   readonly mainImage: number
+  /** Authenticated requester, including a secondary spawning from its start section. */
+  readonly creator: number
   readonly pid: number
   readonly tid: number
   /** The guest's `wasi_thread_start` argument, passed through unread. */
@@ -68,6 +70,7 @@ export class OwnerThreadSpawns {
     const payload = {
       ticket,
       mainImage: caller.holder,
+      creator: caller.key,
       pid: reservation.pid,
       tid: reservation.tid,
       startArg,

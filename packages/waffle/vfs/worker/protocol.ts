@@ -1,3 +1,4 @@
+import type { CreatorLane } from "../transport/lane-layout.js"
 import type { ExecSelection } from "../kernel/exec-successor.js"
 import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js"
 import type { LastRefDrop } from "../kernel/ofd.js"
@@ -304,6 +305,7 @@ export type KernelWorkerRequest =
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.ATTACH_LANE
+      readonly creator?: CreatorLane
       readonly laneId: number
       readonly context: number
       readonly sab: SharedArrayBuffer

@@ -163,11 +163,16 @@ test("a root is not shown until the owner binds its context", async () => {
 test("a thread's row is not a process: /proc lists only its process's pid", async () => {
   const k = await kernel()
   const tid = CHILD + 1
-  k.rows.thread(k.child, tid)
+  const thread = k.rows.thread(k.child, tid)
   const names = await procListing(k)
   expect(names).toContain(String(CHILD))
   expect(names).not.toContain(String(tid))
-  expect(await k.errno({ type: "stat", path: `/proc/${tid}` })).toBe(Errno.ENOENT)
+  const lookup = () => k.errno({ type: "stat", path: `/proc/${tid}` })
+  expect(await lookup()).toBe(Errno.ENOENT)
+  const member = k.table.createProcess({ context: 23, task: { taskPid: tid } })
+  k.rows.bindContext(thread, member.context)
+  expect(await lookup()).toBeUndefined()
+  expect(await procListing(k)).not.toContain(String(tid))
 })
 
 test("a read after reap fails ESRCH, while a path lookup of the gone pid fails ENOENT", async () => {

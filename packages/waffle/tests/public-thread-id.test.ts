@@ -292,6 +292,10 @@ test(
     expect(values(LEADER)).toEqual([row, row, group, row])
     expect(values(CHILD)).toEqual([child, child, group, row])
     expect(await tasks(group)).toEqual([group, row, child])
+    const fs = launch.program.runtime.filesystem
+    expect(await fs.readText(`/proc/${group}/comm`)).toBe("threaded\n")
+    expect(await fs.readText(`/proc/${row}/comm`)).toBe("member\n")
+    expect(await fs.readText(`/proc/${row}/task/${child}/comm`)).toBe("member\n")
     launch.images.signal(GO)
     await eventually(() => launch.images.retired(read(SPAWN)), true)
     expect(await tasks(group)).toEqual([group, row])

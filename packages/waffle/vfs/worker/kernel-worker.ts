@@ -516,6 +516,7 @@ export class VfsKernelWorkerHost {
           const opts = {
             caller,
             generation: req.generation,
+            creator: req.creator,
             ...(req.slotTable ? { slotTable: req.slotTable } : {}),
             ...(req.park ? { park: req.park } : {}),
           }

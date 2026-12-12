@@ -158,7 +158,8 @@ The caller cannot choose another process to join. Parent or leader collection le
 every admitted pair unchanged; this is creation ancestry, without dynamic reparenting.
 
 `runtime_proc.thread_id: () -> i32` returns the caller's public task ID T. Its task
-directory is `/proc/P/task/T`. A process leader has T = P = E and keeps that ID across
+files are available through both `/proc/P/task/T` and `/proc/T`. A listing of `/proc` shows
+only process leaders. A process leader has T = P = E and keeps that ID across
 exec. For the main image of a `processKind: "thread"` row, T = E and P identifies
 the group leader. Each shared secondary gets its own positive T, even when it runs
 under a thread row. It shares that row's E and P. Signal and wait targets stay unchanged.

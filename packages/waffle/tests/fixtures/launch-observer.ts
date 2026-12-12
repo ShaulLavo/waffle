@@ -31,7 +31,7 @@ export class LaunchObserver {
   sibling?: RuntimeWorkerRequest
   #resume: (() => void) | undefined
   #restore?: () => void
-  #attachment?: { generation: number }
+  #attachment?: { generation: number; creator?: { generation: number } }
 
   async start(source: Uint8Array<ArrayBuffer>, gate?: Gate) {
     this.images.intercept = (message, send) => {
@@ -72,6 +72,13 @@ export class LaunchObserver {
 
   held() {
     return this.#resume !== undefined
+  }
+
+  invalidateCreator() {
+    const creator = this.#attachment?.creator
+    if (!creator) throw new Error("no held creator")
+    creator.generation++
+    this.release()
   }
 
   /** Deliver the next generation instead of the one the sibling was given. */

@@ -267,6 +267,7 @@ describe("owner thread-spawn", () => {
     const owner = mountOwner()
     const { id, payload } = await owner.spawn(owner.main)
     expect(payload).toMatchObject({
+      creator: MAIN_IMAGE,
       mainImage: MAIN_IMAGE,
       pid: owner.child.pid,
       tid: 2,
@@ -297,7 +298,12 @@ describe("owner thread-spawn", () => {
     const image = owner.admit(first.payload!, THREAD_IMAGE)
     const thread = new OwnerRequestLane(image.area, owner.doorbell)
     const { payload } = await owner.spawn(thread)
-    expect(payload).toMatchObject({ mainImage: MAIN_IMAGE, pid: owner.child.pid, tid: 3 })
+    expect(payload).toMatchObject({
+      mainImage: MAIN_IMAGE,
+      creator: THREAD_IMAGE,
+      pid: owner.child.pid,
+      tid: 3,
+    })
   })
 
   test("a failed launch drops its reservation, so the thread ids it held return", async () => {

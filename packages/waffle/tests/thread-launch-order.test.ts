@@ -163,9 +163,12 @@ test(
   TEST_CAP_MS,
 )
 
-test(
-  "a superseded filesystem attachment refuses only that sibling before guest entry",
-  async () => {
+test.each([
+  { reason: "a superseded attachment", release: () => launch.supersedeAttachment() },
+  { reason: "a stale creator", release: () => launch.invalidateCreator() },
+])(
+  "$reason refuses only that sibling before guest entry",
+  async ({ release }) => {
     const source = await threaded(
       [set(MAIN_READY), keep(0, "(call $thread_spawn (i32.const 0))"), set(READY)].join("\n"),
       set(ENTERED),
@@ -173,7 +176,7 @@ test(
       `(func $init (if ${loaded(MAIN_READY)} (then ${set(STARTED)}))) (start $init)`,
     )
     const command = await heldAttachment(source)
-    launch.supersedeAttachment()
+    release()
     expect((await launch.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
     expect([word(answer(0)), word(READY)]).toEqual([-EAGAIN, 1])
     expectNoEntry()
