@@ -2473,7 +2473,7 @@ jobs:
           GIT_WASI_CHECK_ARTIFACTS=1 node --test packages/git-wasi/tests/source.test.ts
           bun run --cwd packages/git-wasi typecheck
           node tools/program-package.ts pack packages/git-wasi
-          GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts
+          GIT_WASI_CHECK_ARTIFACTS=1 bun test --parallel=2 packages/git-wasi/tests/git-foreground-wasi.test.ts packages/git-wasi/tests/git-local-wasi.test.ts
 
       # findutils xargs and coreutils echo (direct same-runner handoff without artifact round-trip)
       - name: Compute exact-input findutils staged cache key

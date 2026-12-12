@@ -1873,15 +1873,22 @@ test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-chec
   expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
     "node tools/program-package.ts pack packages/git-wasi",
   )
-  expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
-    "GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts",
+  const gitTests = ["tests/git-foreground-wasi.test.ts", "tests/git-local-wasi.test.ts"]
+  const gitTestPaths = gitTests.map((file) => `packages/git-wasi/${file}`)
+  for (const path of gitTestPaths) expect(existsSync(join(repoRoot, path)), path).toBe(true)
+  expect(String(programsSteps[gitWasiVerify]?.run).trim().split("\n").at(-1)).toBe(
+    `GIT_WASI_CHECK_ARTIFACTS=1 bun test --parallel=2 ${gitTestPaths.join(" ")}`,
   )
-  const gitWasiPaths = [
+  const gitPackage = JSON.parse(
+    readFileSync(join(repoRoot, "packages/git-wasi/package.json"), "utf8"),
+  )
+  expect(gitPackage.scripts["test:wasi"]).toBe(`bun test --parallel=2 ${gitTests.join(" ")}`)
+  const gitWasiPaths = gitTestPaths.concat([
     "packages/git-wasi/src/index.ts",
     "packages/git-wasi/scripts/build-git-wasi.ts",
     "packages/git-wasi/tests/harness.ts",
     "packages/git-wasi/tests/fixtures/hook.c",
-  ]
+  ])
   for (const path of gitWasiPaths) {
     const filterEnv: Record<string, string> = {}
     for (const key of Object.keys(filters)) {
@@ -1904,13 +1911,11 @@ test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-chec
     expect(selected("git_wasi", path), path).toBe(true)
   }
   expect(selected("git_wasi", "packages/tar/src/index.ts")).toBe(false)
-  expect(
-    String(
-      JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")).scripts[
-        "programs:source"
-      ],
-    ),
-  ).not.toContain("packages/git-wasi")
+  const rootScripts = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).scripts
+  expect(rootScripts["programs:source"]).not.toContain("packages/git-wasi")
+  expect(rootScripts["programs:git-wasi"]).toEndWith(
+    "GIT_WASI_CHECK_ARTIFACTS=1 bun run --cwd packages/git-wasi test:wasi",
+  )
 })
 
 test("leaf filters stay isolated from unrelated packages", () => {
