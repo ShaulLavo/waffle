@@ -68,6 +68,15 @@ The wildcard declaration in `tools/prepared-module.d.ts` gives each `#prepared/*
 own module name and a `prepared` export of type `PreparedReceipt`. After a family is built,
 `bun run programs:check-prepared` checks its generated modules without the stub.
 
+### Replay a property test
+
+Tests import fast-check from `@shaulavo/standards/dist/fast-check.js`. Run the failing file with
+the same lockfile, for example `bun test packages/waffle/tests/pipe-pages.test.ts`. Each property
+has a fixed seed. To jump to the reduced case, temporarily set `seed` and `path` in that test's
+`fc.assert` options to the values in the failure report and add `endOnFailure: true`. Keep the
+generator and its other options unchanged. Once you understand the failure, save the case as
+a regression test and remove the replay options.
+
 ## Run the browser suites
 
 Serve Safari and iOS performance runs over HTTPS or a loopback HTTP origin. Plaintext HTTP

@@ -1,3 +1,4 @@
+import { GPU_COMMAND_HEADER_BYTES } from "../browser/display/generated/graphics-layout.js"
 import { serviceAccess } from "./fixtures/gpu/service-access.js"
 import { describe, expect, test } from "bun:test"
 import { GPU_LIMITS, GPU_TERMINAL, ServiceCredit } from "../browser/gpu/protocol.ts"
@@ -17,6 +18,37 @@ import {
   send,
   workerRequest,
 } from "./fixtures/gpu/core-fixture.ts"
+
+function checkPayloadBitFlips(): void {
+  const original = command("instance.request_adapter", {
+    result: handle(2),
+    token: 1,
+    receiver: ROOT,
+    options: null,
+  })
+  const good = rig(new RecordingTarget())
+  try {
+    for (let bit = GPU_COMMAND_HEADER_BYTES * 8; bit < original.length * 8; bit++) {
+      const bytes = original.slice()
+      const at = Math.floor(bit / 8)
+      bytes[at] = bytes[at]! ^ (1 << (bit % 8))
+      checkMutation(bytes)
+      expect(good.connection.state.kind, `changed bit ${bit}`).toBe("ready")
+    }
+  } finally {
+    good.connection.close()
+  }
+}
+
+function checkMutation(bytes: Uint8Array): void {
+  const isolated = rig(new RecordingTarget())
+  try {
+    send(isolated.connection, bytes)
+  } finally {
+    isolated.connection.close()
+  }
+  expect(isolated.credit.used).toBe(0)
+}
 
 function write(ring: RecordRing, bytes: Uint8Array): void {
   const acquired = ring.tryAcquireWriter()
@@ -227,33 +259,7 @@ describe("logical GPU transport over the real RecordRing", () => {
       expect(credit.used).toBe(0)
     }
   })
-  test("seeded mutations never escape the decoder or terminate a different connection", () => {
-    let seed = 0x71a4c3d2
-    const good = rig(new RecordingTarget())
-    try {
-      for (let index = 0; index < 100; index++) {
-        const isolated = rig(new RecordingTarget())
-        const bytes = command("instance.request_adapter", {
-          result: handle(2),
-          token: 1,
-          receiver: ROOT,
-          options: null,
-        })
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-        const at = 8 + (seed % (bytes.length - 8))
-        bytes[at] = (bytes[at] ?? 0) ^ (1 << (seed % 8))
-        try {
-          expect(() => send(isolated.connection, bytes)).not.toThrow()
-        } finally {
-          isolated.connection.close()
-        }
-        expect(isolated.credit.used).toBe(0)
-        expect(good.connection.state.kind).toBe("ready")
-      }
-    } finally {
-      good.connection.close()
-    }
-  })
+  test("every single payload bit flip stays isolated to its connection", checkPayloadBitFlips)
   test("physically terminating an append worker never steals its held logical publication lease", async () => {
     const backing = new SharedArrayBuffer(64 + 128)
     const commands = new RecordRing(backing, 8)
