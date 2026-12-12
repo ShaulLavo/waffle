@@ -124,3 +124,59 @@ test.each([
     }
   },
 )
+
+// Linux's closed-peer rows in libc-socket-poll.expected. A FIN permits sending. Once the
+// peer has closed completely, the first nonempty send draws a reset after the FIN.
+test.each([false, true])(
+  "clean TCP close accepts one write (FIN observed: %s)",
+  async (observed) => {
+    const f = await pair()
+    const { server, client, fd } = f
+    try {
+      const accepted = await f.accept()
+      await ready(() => server.socketState(accepted).readable)
+      expect(server.read(accepted, 1)).toEqual(request)
+      expect(server.close(accepted)).toBe(OK)
+      if (observed) {
+        await ready(() => client.socketState(fd).readable)
+        expect(client.socketState(fd)).toMatchObject({
+          writable: true,
+          hangup: false,
+          error: undefined,
+        })
+        expect(client.read(fd, 1)).toBe(0)
+      }
+      expect(client.write(fd, new Uint8Array())).toBe(0)
+      expect(client.write(fd, reply)).toBe(reply.length)
+      if (!observed) expectFailure(client, fd, client.write(fd, request), pipe)
+      await ready(() => client.socketState(fd).hangup)
+      expect(client.read(fd, 1)).toBe(0)
+      expect(client.socketState(fd).error).toBe(observed ? pipe : undefined)
+      expectFailure(client, fd, client.write(fd, request), pipe)
+      expect(client.socketState(fd).error).toBeUndefined()
+      expect(client.read(fd, 1)).toBe(0)
+    } finally {
+      f.close()
+    }
+  },
+)
+
+test("a TCP half-close leaves the peer able to read more than one write", async () => {
+  const f = await pair()
+  const { server, client, fd } = f
+  try {
+    const accepted = await f.accept()
+    await ready(() => server.socketState(accepted).readable)
+    expect(server.read(accepted, 1)).toEqual(request)
+    expect(server.shutdown(accepted)).toBe(OK)
+    await ready(() => client.socketState(fd).readable)
+    expect(client.write(fd, request)).toBe(1)
+    expect(client.write(fd, reply)).toBe(reply.length)
+    await ready(() => server.socketState(accepted).nbytes === 1 + reply.length)
+    expect(server.read(accepted, 1)).toEqual(request)
+    expect(server.read(accepted, reply.length)).toEqual(reply)
+    expect(client.socketState(fd)).toMatchObject({ hangup: false, error: undefined })
+  } finally {
+    f.close()
+  }
+})

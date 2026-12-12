@@ -54,6 +54,7 @@ interface SpawnSocketWorkerOptions {
   readonly imageKey?: number
   readonly parkSab?: SharedArrayBuffer
   readonly waitStats?: SharedArrayBuffer
+  readonly pollGate?: Int32Array<SharedArrayBuffer>
 }
 
 export interface NetTestHarness {
@@ -198,6 +199,7 @@ export async function createNetHarness(opts?: {
       socketLane: { lane: laneSab, port: ch.port2 },
       ...(wOpts?.parkSab ? { park: wOpts.parkSab } : {}),
       ...(wOpts?.waitStats ? { waitStats: wOpts.waitStats } : {}),
+      ...(wOpts?.pollGate ? { pollGate: wOpts.pollGate } : {}),
       ...(sigFixture ? { signals: sigFixture.init } : {}),
       ...(wOpts?.restartPolicy ? { restartPolicy: wOpts.restartPolicy } : {}),
       ...(wOpts?.memoryPages ? { memoryPages: wOpts.memoryPages } : {}),

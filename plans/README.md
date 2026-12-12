@@ -46,10 +46,6 @@ flag, a cheaper lane round trip and broker-registered pipe ids.
 Approved, scheduled later (2026-12-11): [Toolchain path defaults](toolchain-path-defaults.md), replacing
 the fixed wasi-sdk, wasmtime, wasm-opt and sccache paths with resolvers that name their variable.
 
-Approved, ready: [Thread fixture proofs](thread-fixture-proofs.md), the working-directory,
-attenuated-preopen and reserved-operand proofs the linked thread fixtures still owe, and the iOS
-exit proof of a thread killed at its start.
-
 Approved, scheduled later (owner, 2026-12-03): [Library adoption](library-adoption.md), terminal behavior from `line-discipline` and a disk image import and export tool. It also records the packet networking, Preview 2 and source-line ideas, and why `tcpip.js` was rejected.
 
 Idea: [UDP over WebTransport datagrams](udp-over-webtransport.md), deferred until a real-time UDP program needs it.
