@@ -2241,6 +2241,26 @@ test("suspension reports a failed fence that no retirement takes", async () => {
   expect(reported).toEqual([failure])
 })
 
+test("a late kill cannot delay the report of a suspended root's failure", async () => {
+  const proc = await import("../proc/index.js")
+  const activation = Promise.withResolvers<typeof proc>()
+  const { broker, reported } = fenceBroker(() => activation.promise)
+  const fence = Promise.withResolvers<void>()
+  const failure = new Error("suspended root fence failed")
+  const pid = broker.reserveRoot({}, { quiesce: () => fence.promise })
+  const disposed = broker.dispose()
+  const killing = broker.kill(pid, 15)
+  fence.reject(failure)
+  try {
+    await expect(bounded(disposed)).rejects.toBe(failure)
+    expect(reported).toEqual([failure])
+  } finally {
+    activation.resolve(proc)
+    await killing
+  }
+  expect(reported).toEqual([failure])
+})
+
 test("a supervisor activated after suspension reports the root's failed fence once", async () => {
   const proc = await import("../proc/index.js")
   const activation = Promise.withResolvers<typeof proc>()

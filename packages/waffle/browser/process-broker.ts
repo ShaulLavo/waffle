@@ -1074,14 +1074,18 @@ export class BrowserProcessBroker {
     const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem
     if (identity) this.options.filesystem.publishImage?.(identity, argv, exePath)
   }
-  private reportSuspendedFence(fence: Promise<void>, error: unknown): void {
+  private reportSuspendedFence(
+    activation: Promise<ProcessSupervisor> | undefined,
+    fence: Promise<void>,
+    error: unknown,
+  ): void {
     this.owners.noteFenceFailure(error)
     const report = () => {
       if (!this.retirementFences.has(fence)) this.report(error)
     }
     // A pending activation can still attach reserved roots and retire them. Decide who
     // reports only once it settles, including when the supervisor could not load.
-    if (this.activation) void this.activation.then(report, report)
+    if (activation) void activation.then(report, report)
     else report()
   }
   private retirementFence(pid: number): void | Promise<void> {
@@ -1224,6 +1228,8 @@ export class BrowserProcessBroker {
   }
   suspend(): void {
     if (this.suspended) return this.owners.retryStop()
+    // Only an activation begun before suspension can attach these roots.
+    const activation = this.activation
     this.suspended = true
     this.forkPrecommit.dispose()
     this.accesses.dispose()
@@ -1254,7 +1260,7 @@ export class BrowserProcessBroker {
       pids,
       (pid) => this.quiesceProcess(pid),
       this.fences,
-      (fence, error) => this.reportSuspendedFence(fence, error),
+      (fence, error) => this.reportSuspendedFence(activation, fence, error),
     )
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()]
