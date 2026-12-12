@@ -41,7 +41,7 @@ import {
   registerOwnerWithThreadPark,
   type ThreadParkManager,
 } from "./park.js"
-import { revokeMainAttachments } from "./main-revocation.js"
+import { lostImageReleases, revokeMainAttachments } from "./main-revocation.js"
 import { WorkerImage } from "../worker-image.js"
 import type { ReadyWorkerPool } from "../worker-pool.js"
 import { ProcessThreadImages, type BuiltThreadImage } from "./images.js"
@@ -161,15 +161,7 @@ async function buildThreadImage(
       claim,
       main.context.outcome,
       host.pipes,
-      {
-        releasesLost: () =>
-          host.images.report(
-            new Error(
-              `thread ${payload.tid} of process ${payload.pid} stopped inside its lane's releases; ` +
-                "their ring references wait for the process's endpoint revocation at exit",
-            ),
-          ),
-      },
+      { releasesLost: () => lostImageReleases(host.images, main, payload.tid) },
     ),
     threadPark,
     memory,

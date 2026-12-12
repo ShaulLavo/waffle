@@ -1,8 +1,20 @@
 import { MAIN_THREAD_ID } from "../../../proc/directory/arbiter.js"
+import type { ImageHost, RuntimeChild } from "../image-records.js"
 import type { ThreadAttachmentEpoch } from "./attachments.js"
 
 /** The initial thread of a process image, the only thread attached in a non-threaded image. */
 export const MAIN_THREAD = Object.freeze({ tid: MAIN_THREAD_ID })
+
+/** A lost ring release needs PID revocation. Exec cannot carry that debt into a new image. */
+export function lostImageReleases(host: ImageHost, child: RuntimeChild, tid: number): void {
+  const pid = child.context.pid
+  if (child.replacing) host.signalStop(pid)
+  host.report(
+    new Error(
+      `thread ${tid} of process ${pid} stopped inside its lane's releases. Process exit releases the remaining pipe references.`,
+    ),
+  )
+}
 
 /** The revocation state a process image keeps for its main thread's attachments. */
 export interface MainRevocationState {

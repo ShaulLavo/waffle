@@ -1,6 +1,6 @@
 import { OwnerRequestLane } from "../proc/owner/lane.js"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.js"
-import { claimBootstrap } from "../core/control/bootstrap-claim.js"
+import { claimBootstrap, enterClaimedReleases } from "../core/control/bootstrap-claim.js"
 import { SlotKind } from "../core/slot-kind.js"
 import { readArbiter, ArbiterState } from "../proc/directory/arbiter.js"
 import { controlLoad } from "../proc/control.js"
@@ -2490,4 +2490,24 @@ test("explicit exec keeps locks through remapped files and releases locks for om
   expect(await rival.fcntlGetLock(rivalOmitted, lock)).toBeUndefined()
   next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
   await main.exit
+})
+
+test("exec cannot pass a lost release to a new image, but positive Worker exits still retire the backing", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const record = f.supervisor.table.require(main.pid)
+  const claim = new Int32Array(f.workers[1]!.request.filesystem.bootstrapClaim!)
+  expect(enterClaimedReleases(claim)).toBe(true)
+  const { completion } = f.exec(main, new DescriptorTable(), request("next"))
+  await until(() => record.result !== null || record.image.generation === 2, "lost release outcome")
+  expect(record.result).toMatchObject({ kind: "signaled", code: 9 })
+  await main.exit
+  await record.stopping?.complete
+  expect(readExecCompletion(completion)).toBeNull()
+  expect(f.workers).toHaveLength(0)
+  expect(f.diagnostics.map(String).join()).toContain("stopped inside its lane's releases")
+  await until(
+    () => f.reservations.snapshot().sharedGuests[0]?.fence === "passed",
+    "alias witnesses",
+  )
 })
