@@ -111,13 +111,13 @@ test(
     const command = await launch.start(source, Gate.ADMISSION)
     const pid = launch.main!.runtimeProcess!.pid
     expect(values(LEADER)).toEqual([pid, pid, pid, pid])
-    // Hold owner admission until the Worker has installed its bindings with no task tag yet.
+    // The sibling parks for its permit before installing bindings or reading its task ID.
+    const lane = new Int32Array(launch.sibling!.parkLane!)
+    await eventually(() => Atomics.notify(lane, ParkLaneWord.PARK, 1), 1)
     const sample = new BigInt64Array(launch.sibling!.memoryObservation!)
-    await eventually(() => readStartProgress(Atomics.load(sample, 0))?.step, "bindings-installed")
+    expect(readStartProgress(Atomics.load(sample, 0))?.step).toBe("runtime-loaded")
     expect(launch.permit).toBe(PermitState.PENDING)
-    expect(
-      Atomics.load(new Int32Array(launch.sibling!.parkLane!), ParkLaneWord.SECONDARY_TASK),
-    ).toBe(MAIN_IMAGE)
+    expect(Atomics.load(lane, ParkLaneWord.SECONDARY_TASK)).toBe(MAIN_IMAGE)
     launch.release()
     await eventually(() => launch.images.word(NESTED_READY), 1)
     await eventually(() => launch.images.word(MAIN_READY), 1)

@@ -225,7 +225,7 @@ function startPermitted(
   checkFatal: () => void,
   secondaryTask: SecondaryTask | undefined,
 ): boolean {
-  if (req.threadEntry && (!secondaryTask || !req.parkLane || !req.processOwner))
+  if (req.threadEntry && (!req.runtimeProcess || !req.parkLane || !req.processOwner))
     throw new Error("secondary thread requires a process and an owner start permit")
   if (!req.parkLane || !req.processOwner) return true
   const stopped = () => {
@@ -456,6 +456,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   postToHost({ type: WorkerMessageType.PHASE, name: "worker-start", duration: 0 })
   const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost)
   let started = false
+  let siblingGranted = false
   const recording = operations ? await captureOperations(operations) : undefined
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined
   const fs = new FilesystemClient(req.filesystem, threadPark, {
@@ -502,7 +503,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   }
   const jobStop = createJobStopController(
     req.processOwner?.doorbell,
-    () => started,
+    () => started || siblingGranted,
     checkFatal,
     req.processOwner?.kick,
   )
@@ -790,7 +791,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     )
   }
   /**
-   * A secondary thread image that returned, or failed before its permit's grant, ends alone: it
+   * A secondary thread image that returned, or failed before it could run guest code, ends alone: it
    * forgets the process's descriptors without closing them and releases only its own lanes.
    */
   const finishThreadImage = (result: WorkerResult): void => {
@@ -982,6 +983,15 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     return { runtimeState, interrupt }
   }
   const executorStartupOptions = (context: WorkerSetupContext<R>) => {
+    if (req.threadEntry) {
+      // A granted sibling owes a stop acknowledgement even while waiting for its lane.
+      // Keep a lost attachment local to this image until guest code can actually run.
+      if (!startPermitted(req, context.runtimeState, checkFatal, undefined))
+        return finish({ threadReturned: true })
+      siblingGranted = true
+      if (!fs.client.settleAttachSync({ checkActive })) return finish({ threadReturned: true })
+      checkActive()
+    }
     executor.setup?.(context)
     if (done) return
     const env = executor.env?.(req) ?? req.env
@@ -1180,7 +1190,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       setSnapshotBytes: (bytes) => memorySampler?.setExtraBytes(bytes),
       onForkRestore: () => signalDispatcher?.resetCritical(),
     })
-    // Thread failures count from the grant, but CPU accounting starts only at guest entry.
+    // Thread CPU accounting starts at guest entry, after filesystem attachment and admission.
     const startClock = () => {
       if (req.parkLane && req.processOwner)
         stopClock = startWorkerClock(
@@ -1431,9 +1441,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     await installWorkerLibcProfile(wasi, req.module, checkActive)
     inherited = wasi.descriptors.inheritable()
-    // The last step before guest code: bootstrap above overlaps the owner's permit decision.
-    if (!startPermitted(req, runtimeState, checkFatal, secondaryTask)) return
-    // From its grant a thread image's failure is its process's outcome, as any image's is.
+    // Recheck the sibling's stop and epoch after attachment, before a Wasm start section.
+    if (!startPermitted(req, runtimeState, checkActive, secondaryTask)) return
+    // From here a thread image's failure is its process's outcome, as any image's is.
     started = req.threadEntry !== undefined
     /** Run the guest: a thread image enters `wasi_thread_start`, a main image its command. */
     const runGuest = async (
