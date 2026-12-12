@@ -251,6 +251,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -301,6 +302,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -372,6 +374,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -424,6 +427,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -473,6 +477,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -583,6 +588,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -643,6 +649,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -706,6 +713,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -751,6 +759,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -794,6 +803,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -924,6 +934,7 @@ jobs:
               - "tools/ci-*.ts"
               - "tools/program-build-tools.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -3058,7 +3069,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: packages/python/assets
-          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/core/open-access.ts', 'packages/waffle/core/rights.ts', 'packages/waffle/core/wasi/lock-commands.ts', 'packages/waffle/core/wasi/preview1-flags.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/admission.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'packages/waffle/vfs/errno.ts', 'packages/waffle/vfs/locks.ts', 'packages/waffle/core/interrupt-profile.ts', 'packages/waffle/core/preview1-abi.ts', 'packages/waffle/core/wasi/preview1-abi-summary.ts', 'packages/waffle/interrupt/prepared.ts', 'packages/waffle/interrupt/rewriter-internal.ts', 'packages/waffle/memory/declarations.ts', 'packages/waffle/memory/limits.ts', 'packages/waffle/memory/platform.ts', 'packages/waffle/memory/shared-memory-refusal.ts', 'tools/program-wafflify.ts', 'tools/runtime-source.ts', 'tools/wasm-function-imports.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/program-wasi-lock-table.ts', 'tools/program-wasi-locks.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
+          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/core/open-access.ts', 'packages/waffle/core/rights.ts', 'packages/waffle/core/wasi/lock-commands.ts', 'packages/waffle/core/wasi/preview1-flags.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/admission.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'packages/waffle/vfs/errno.ts', 'packages/waffle/vfs/locks.ts', 'packages/waffle/core/interrupt-profile.ts', 'packages/waffle/core/preview1-abi.ts', 'packages/waffle/core/wasi/preview1-abi-summary.ts', 'packages/waffle/interrupt/prepared.ts', 'packages/waffle/interrupt/rewriter-internal.ts', 'packages/waffle/memory/declarations.ts', 'packages/waffle/memory/limits.ts', 'packages/waffle/memory/platform.ts', 'packages/waffle/memory/shared-memory-refusal.ts', 'tools/program-preparation.ts', 'tools/program-wafflify.ts', 'tools/runtime-source.ts', 'tools/wasm-function-imports.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/program-wasi-lock-table.ts', 'tools/program-wasi-locks.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
       - uses: actions/cache@v4
         id: sdk
         if: needs.artifacts.outputs.need_browser_wasi_sdk == 'true' || (needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true')

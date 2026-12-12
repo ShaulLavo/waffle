@@ -15,12 +15,8 @@ import { basename, dirname, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 import { brotliDecompressSync, gunzipSync } from "node:zlib"
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
-import {
-  preparedModuleSuffix,
-  preparedReceiptOf,
-  preparedReference,
-  wafflifyPreparation,
-} from "./program-wafflify.ts"
+import { preparedModuleSuffix, preparedReference } from "./program-preparation.ts"
+import { preparedReceiptOf, wafflifyPreparation } from "./program-wafflify.ts"
 import { assertNoRetiredRuntimeFsImports, stripWasmNames } from "./program-build-tools.ts"
 import { programSymbolsReference } from "./program-symbols.ts"
 import type { PreparedReceipt } from "../packages/waffle/interrupt/prepared.ts"

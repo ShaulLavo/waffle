@@ -27,15 +27,14 @@ import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixt
 import { loadWafflifyPreparation, stagedProgramFiles, stageProgram } from "./program-build-tools.ts"
 import { validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
+import { preparedReference, type WafflifyProcessOperation } from "./program-preparation.ts"
 import {
   assertPreparedRevisions,
   preparedImportsOf,
   preparedReceiptOf,
-  preparedReference,
   wafflifyCacheIdentity,
   wafflifyExecutable,
   wafflifyPreparation,
-  type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
 
 // Build the native CLI before any test runs; see `wafflifyExecutable`.

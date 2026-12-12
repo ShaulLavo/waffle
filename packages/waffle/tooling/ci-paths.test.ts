@@ -1557,6 +1557,33 @@ test("network producer publishes one exact-key artifact that every parallel cons
   )
 })
 
+test("a preparation-only change selects exactly the same families as the native step", () => {
+  const preparation = "tools/program-preparation.ts"
+  const native = "tools/program-wafflify.ts"
+  const families = [
+    "coreutils",
+    "checksums",
+    "sed",
+    "findutils",
+    "search",
+    "diffutils",
+    "jq",
+    "awk",
+    "tar",
+    "git_wasi",
+    "python_browser",
+  ]
+  for (const family of families) {
+    expect(selected(family, native), family).toBe(true)
+    expect(selected(family, preparation), family).toBe(true)
+  }
+  // The import reader also belongs to both drivers. Do not select unrelated jobs.
+  for (const filter of Object.keys(filters))
+    expect(selected(filter, preparation), filter).toBe(
+      selected(filter, "tools/wasm-function-imports.ts"),
+    )
+})
+
 test("wafflify checks both targets and compares the shared module with the native CLI", () => {
   for (const path of [
     "crates/wafflify/src/lib.rs",
@@ -3555,6 +3582,7 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
     "tools/program-wasi-command.ts",
   ])
   expect(closure).toContain("packages/python/scripts/build-python.ts")
+  expect(closure).toContain("tools/program-preparation.ts")
   expect(closure).toContain("packages/waffle/memory/wasm-format.ts")
   expect(closure).toContain("packages/waffle/proc/control.ts")
   expect(closure).not.toContain("tools/wasm-format.ts")

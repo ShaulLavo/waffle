@@ -18,13 +18,6 @@ import {
 } from "./program-preparation.ts"
 import { installRuntimeSourceResolution } from "./runtime-source.ts"
 
-export {
-  preparedModuleSuffix,
-  preparedReference,
-  wafflifyProcessOperation,
-  type WafflifyProcessOperation,
-} from "./program-preparation.ts"
-
 const require = createRequire(import.meta.url)
 
 export interface RuntimeSource {
