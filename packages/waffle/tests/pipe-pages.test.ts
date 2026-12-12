@@ -1,3 +1,4 @@
+import * as fc from "@shaulavo/standards/dist/fast-check.js"
 import { afterEach, expect, test } from "bun:test"
 import {
   PipeController,
@@ -7,25 +8,31 @@ import {
   type PipeEndpoint,
 } from "../proc/pipes.js"
 
+const PIPE_BUF = 4096
 const controllers: PipeController[] = []
-afterEach(() => {
+function disposeControllers(): void {
   for (const controller of controllers.splice(0)) controller.dispose()
-})
+}
+afterEach(disposeControllers)
 function controller(options: ConstructorParameters<typeof PipeController>[0] = {}) {
   const pipe = new PipeController({ relay: "manual", ...options })
   controllers.push(pipe)
   return pipe
 }
-/** Deterministic xorshift, so a failure reproduces from its seed. */
-function random(seed: number) {
-  let state = seed >>> 0 || 1
-  return (limit: number) => {
-    state ^= state << 13
-    state ^= state >>> 17
-    state ^= state << 5
-    return (state >>> 0) % limit
-  }
+// Large histories exercise repeated page reuse. Allow shrinking all the way to one action.
+function traffic<T>(
+  action: fc.Arbitrary<T>,
+  maxLength: number,
+  check: (steps: readonly T[]) => void,
+): void {
+  const steps = fc.array(action, { maxLength, size: "max" })
+  fc.assert(fc.property(steps, check).afterEach(disposeControllers), {
+    seed: 8,
+    numRuns: 2,
+    unbiased: true,
+  })
 }
+
 /** Each byte names its writer (top two bits) and that writer's byte counter (low six). */
 class Streams {
   private readonly written: number[]
@@ -43,10 +50,19 @@ class Streams {
   wrote(writer: number, count: number): void {
     this.written[writer]! += count
   }
+  write(endpoint: PipeEndpoint, writer: number, length: number, atomic = PIPE_BUF): void {
+    const count = endpoint.tryWrite([this.payload(writer, length)])
+    if (count === -PipeErrno.AGAIN) return
+    if (count <= 0 || count > length || (length <= atomic && count !== length))
+      throw new Error(`writer ${writer} accepted ${count} of ${length} bytes`)
+    this.wrote(writer, count)
+  }
   /** One read returns bytes of exactly one write, in that writer's order. */
   check(bytes: Uint8Array): void {
     const writer = bytes[0]! >> 6
     let counter = this.read[writer]!
+    if (writer >= this.written.length || counter + bytes.length > this.written[writer]!)
+      throw new Error(`read beyond writer ${writer}'s accepted bytes`)
     for (let index = 0; index < bytes.length; index++, counter++) {
       if (bytes[index] === ((writer << 6) | (counter & 63))) continue
       throw new Error(`byte ${index} of a ${bytes.length}-byte read is ${bytes[index]}`)
@@ -57,7 +73,7 @@ class Streams {
     return this.written.reduce((total, count, writer) => total + count - this.read[writer]!, 0)
   }
 }
-function drain(reader: PipeEndpoint, streams: Streams, pipe?: PipeController): void {
+function drain(reader: PipeEndpoint, streams: Streams): void {
   const buffer = new Uint8Array(70000)
   for (let idle = 0; streams.pending > 0 && idle < 8;) {
     const count = reader.tryRead([buffer])
@@ -67,7 +83,6 @@ function drain(reader: PipeEndpoint, streams: Streams, pipe?: PipeController): v
       continue
     }
     expect(count).toBe(-PipeErrno.AGAIN)
-    pipe?.pumpRelay()
     idle++
   }
   expect(streams.pending).toBe(0)
@@ -86,21 +101,26 @@ test("a default pipe reserves about a tenth of its former 2.5 MiB, whatever its 
 })
 
 test("small and large writes return every shared page once drained", () => {
-  const pipe = controller()
-  const reader = pipe.retain(1, "read"),
-    writer = pipe.retain(2, "write")
-  const streams = new Streams(1)
-  const next = random(7)
-  for (let step = 0; step < 3000; step++) {
-    const length = 1 + next(step % 3 === 0 ? 70000 : 300)
-    const count = writer.tryWrite([streams.payload(0, length)])
-    if (count > 0) streams.wrote(0, count)
-    else expect(count).toBe(-PipeErrno.AGAIN)
-    if (next(4) === 0) drain(reader, streams)
-  }
-  drain(reader, streams)
-  // An idle writer may keep the one partly used page it wrote last, but a reserved one.
-  expect(pipeSharedPagesInUse(reader.handle())).toEqual({ bytes: 0, records: 0 })
+  const action = fc.record({
+    length: fc.oneof(
+      { weight: 2, arbitrary: fc.integer({ min: 1, max: 300 }) },
+      { weight: 1, arbitrary: fc.integer({ min: 1, max: 70000 }) },
+    ),
+    flush: fc.integer({ min: 0, max: 3 }).map((value) => value === 0),
+  })
+  traffic(action, 6000, (steps) => {
+    const pipe = controller()
+    const reader = pipe.retain(1, "read"),
+      writer = pipe.retain(2, "write")
+    const streams = new Streams(1)
+    for (const { length, flush } of steps) {
+      streams.write(writer, 0, length)
+      if (flush) drain(reader, streams)
+    }
+    drain(reader, streams)
+    // An idle writer may keep the one partly used page it wrote last, but a reserved one.
+    expect(pipeSharedPagesInUse(reader.handle())).toEqual({ bytes: 0, records: 0 })
+  })
 })
 
 test("a writer can always write PIPE_BUF bytes while others hold every shared page", () => {
@@ -179,51 +199,67 @@ test("relay deliveries progress while writers hold every shared page they may ta
   expect(streams.pending).toBe(0)
 })
 
-for (const capacity of [8, 64, 4096, 8192, 65536]) {
-  test(`random multi-writer traffic keeps every write whole and ordered (capacity ${capacity})`, () => {
-    const pipe = controller({ capacity, maxWriters: 4, maxReaders: 2 })
-    const reader = pipe.retain(1, "read")
-    const writers = [2, 3, 4].map((pid) => pipe.retain(pid, "write"))
-    const streams = new Streams(3)
-    const next = random(capacity)
-    const atomic = Math.min(4096, capacity)
-    const buffer = new Uint8Array(capacity * 2)
-    for (let step = 0; step < 6000; step++) {
-      const writer = next(3)
-      const length = 1 + next(next(5) === 0 ? capacity * 2 : Math.max(2, capacity >> 3))
-      const count = writers[writer]!.tryWrite([streams.payload(writer, length)])
-      if (length <= atomic) expect([length, -PipeErrno.AGAIN]).toContain(count)
-      if (count > 0) streams.wrote(writer, count)
-      const read = reader.tryRead([buffer.subarray(0, 1 + next(buffer.length))])
-      if (read > 0) streams.check(buffer.subarray(0, read))
-    }
-    drain(reader, streams)
-    for (const [index, writer] of writers.entries()) {
-      // A write into an empty ring returns any partly used shared page first.
-      expect(writer.tryWrite([streams.payload(index, 1)])).toBe(1)
-      streams.wrote(index, 1)
-    }
-    drain(reader, streams)
-    expect(pipeSharedPagesInUse(reader.handle())).toEqual({ bytes: 0, records: 0 })
-  })
-}
+test.each([8, 64, 4096, 8192, 65536])(
+  "multi-writer traffic keeps every write whole and ordered (capacity %i)",
+  (capacity) => {
+    const action = fc.record({
+      writer: fc.integer({ min: 0, max: 2 }),
+      length: fc.oneof(
+        { weight: 4, arbitrary: fc.integer({ min: 1, max: Math.max(2, capacity >> 3) }) },
+        { weight: 1, arbitrary: fc.integer({ min: 1, max: capacity * 2 }) },
+      ),
+      readSize: fc.integer({ min: 1, max: capacity * 2 }),
+    })
+    traffic(action, 12000, (steps) => {
+      const pipe = controller({ capacity, maxWriters: 4, maxReaders: 2 })
+      const reader = pipe.retain(1, "read")
+      const writers = [2, 3, 4].map((pid) => pipe.retain(pid, "write"))
+      const streams = new Streams(3)
+      const atomic = Math.min(PIPE_BUF, capacity)
+      const buffer = new Uint8Array(capacity * 2)
+      for (const { writer, length, readSize } of steps) {
+        streams.write(writers[writer]!, writer, length, atomic)
+        const read = reader.tryRead([buffer.subarray(0, readSize)])
+        if (read > 0) streams.check(buffer.subarray(0, read))
+      }
+      drain(reader, streams)
+      for (const [index, writer] of writers.entries()) {
+        // A write into an empty ring returns any partly used shared page first.
+        expect(writer.tryWrite([streams.payload(index, 1)])).toBe(1)
+        streams.wrote(index, 1)
+      }
+      drain(reader, streams)
+      expect(pipeSharedPagesInUse(reader.handle())).toEqual({ bytes: 0, records: 0 })
+    })
+  },
+)
 
-test("random relay traffic delivers every byte exactly once and in order", () => {
-  const pipe = controller({ capacity: 8192 })
-  const readers = [pipe.retain(1, "read")]
-  readers.push(readers[0]!.forProcess(2), readers[0]!.forProcess(3))
-  expect(pipe.mode).toBe("relay")
-  const writer = pipe.retain(4, "write")
-  const streams = new Streams(1)
-  const next = random(99)
-  for (let step = 0; step < 4000; step++) {
-    const count = writer.tryWrite([streams.payload(0, 1 + next(3000))])
-    if (count > 0) streams.wrote(0, count)
-    const buffer = new Uint8Array(1 + next(5000))
-    const read = readers[next(3)]!.tryRead([buffer])
-    if (read > 0) streams.check(buffer.subarray(0, read))
-    if (next(2)) pipe.pumpRelay()
-  }
+test("relay traffic delivers every byte exactly once and in order", () => {
+  const action = fc.record({
+    length: fc.integer({ min: 1, max: 3000 }),
+    readSize: fc.integer({ min: 1, max: 5000 }),
+    reader: fc.integer({ min: 0, max: 2 }),
+    pump: fc.boolean(),
+  })
+  traffic(action, 8000, (steps) => {
+    const pipe = controller({ capacity: 8192 })
+    const readers = [pipe.retain(1, "read")]
+    readers.push(readers[0]!.forProcess(2), readers[0]!.forProcess(3))
+    expect(pipe.mode).toBe("relay")
+    const writer = pipe.retain(4, "write")
+    const streams = new Streams(1)
+    for (const { length, readSize, reader, pump } of steps) {
+      streams.write(writer, 0, length)
+      const buffer = new Uint8Array(readSize)
+      const read = readers[reader]!.tryRead([buffer])
+      if (read > 0) streams.check(buffer.subarray(0, read))
+      if (pump) pipe.pumpRelay()
+    }
+    drainRelay(pipe, readers, streams)
+  })
+})
+
+function drainRelay(pipe: PipeController, readers: readonly PipeEndpoint[], streams: Streams) {
   for (let round = 0; round < 500 && streams.pending > 0; round++) {
     for (const reader of readers) {
       const buffer = new Uint8Array(4096)
@@ -233,4 +269,4 @@ test("random relay traffic delivers every byte exactly once and in order", () =>
     pipe.pumpRelay()
   }
   expect(streams.pending).toBe(0)
-})
+}

@@ -1,3 +1,4 @@
+import * as fc from "@shaulavo/standards/dist/fast-check.js"
 import { afterEach, expect, test } from "bun:test"
 import { TestVfs } from "./vfs-test-fs.js"
 import {
@@ -46,6 +47,25 @@ test("every two-byte input has a lossless round trip", () => {
     if (writePathBytes(path, output) !== 2 || output[0] !== bytes[0] || output[1] !== bytes[1])
       throw new Error(`path byte round trip failed for ${pair.toString(16)}`)
   }
+})
+
+test("arbitrary path bytes round-trip and bounded writes preserve exactly the prefix", () => {
+  const bytes = fc.uint8Array({ maxLength: 256, size: "max" })
+  fc.assert(
+    fc.property(bytes, fc.integer({ min: 0, max: 256 }), (input, capacity) => {
+      const path = decodePathBytes(input)
+      expect(isCanonicalPath(path)).toBe(true)
+      expect(pathByteLength(path)).toBe(input.length)
+      expect(encodePathBytes(path)).toEqual(input)
+      const output = new Uint8Array(capacity).fill(0xa5)
+      const prefix = input.subarray(0, capacity)
+      const expected = output.slice()
+      expected.set(prefix)
+      expect(writePathBytes(path, output)).toBe(prefix.length)
+      expect(output).toEqual(expected)
+    }),
+    { seed: 0xb17e, numRuns: 256 },
+  )
 })
 
 test("filesystem string ingress rejects alternate escape spellings before mutating", () => {
