@@ -2,15 +2,15 @@ import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { EAGAIN, EINTR, ENOMEM, ENOSYS } from "../core/control/errno.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import { ResourceKind } from "../proc/owner/resource-kind.js"
-import { PARK_LANE_BYTES, PermitState } from "../core/control/park-lane.js"
+import { PARK_LANE_BYTES, parkLaneUserTicks, PermitState } from "../core/control/park-lane.js"
 import { waitIdDirectory } from "../proc/abi/waitid.js"
 import { controlLoad } from "../proc/control.js"
-import { directoryGroupMembers } from "../proc/directory.js"
+import { directoryGroupMembers, returnDirectoryProcess } from "../proc/directory.js"
 import { RunState } from "../proc/directory/admission.js"
-import { readOutcome } from "../proc/outcome.js"
-import { allocateOwnerRequestArea } from "../proc/owner/lane.js"
+import { claimOutcome, readOutcome } from "../proc/outcome.js"
+import { allocateOwnerRequestArea, OwnerRequestLane } from "../proc/owner/lane.js"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
-import { encodeOwnerSetpgid } from "../proc/owner/request-codec.js"
+import { encodeOwnerReleaseStartStatus, encodeOwnerSetpgid } from "../proc/owner/request-codec.js"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.js"
 import {
   wakeParkWord,
@@ -133,6 +133,58 @@ test("hidden: a staged image cannot be found, waited on, signalled, or run", asy
   expect(directoryGroupMembers(directory, pgid).map((row) => row.pid)).toContain(pid)
   expect(permit(attempt.child)).toBe(PermitState.GRANTED)
 })
+
+for (const retireFirst of [false, true]) {
+  test(`a restored child's last CPU sample reaches waitid through ${retireFirst ? "retirement" : "confirmation"}`, async () => {
+    const f = await continuationOwner(cleanup)
+    const { ready, attempt, id } = await f.restoring()
+    const { pid } = attempt.reservation
+    const ticks = parkLaneUserTicks(attempt.child.parkLane)
+    const lane = new OwnerRequestLane(attempt.child, f.doorbell)
+    ready()
+    expect(await result(f.main.lane, id)).toBe(pid)
+    expect(f.procfs.getProcess(pid)?.userTicks).toBe(0)
+    Atomics.store(ticks, 0, 7)
+    expect(await result(lane, lane.publish(encodeOwnerReleaseStartStatus(pid)))).toBe(0)
+    expect(f.procfs.getProcess(pid)?.userTicks).toBe(7)
+
+    // The final report outruns the next scan. Whichever message arrives first must sample it.
+    const child = f.lookup(pid)!
+    claimOutcome(child.signals.outcome, { kind: ProcessExitKind.EXITED, code: 0 })
+    const retire = () =>
+      f.service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: attempt.child.key })
+    Atomics.store(ticks, 0, 13)
+    if (retireFirst) {
+      retire()
+      Atomics.store(ticks, 0, 21)
+    }
+    f.service.handle({
+      type: OwnerControlType.CONFIRM_PROCESS,
+      root: f.rootKey,
+      id,
+      slot: child.slot,
+      pid,
+    })
+    expect(controlLoad(child.userTicks)).toBe(13)
+    if (!retireFirst) retire()
+    const wait = (options: number) =>
+      waitIdDirectory(
+        f.leader.directory,
+        f.leader.pid,
+        WaitIdType.P_PID,
+        pid,
+        options,
+        () => 0,
+        () => {},
+      )
+    expect(wait(WaitIdOptions.WEXITED | WaitIdOptions.WNOWAIT)?.pid).toBe(pid)
+    expect(controlLoad(f.main.row.childTicks)).toBe(0)
+    expect(wait(WaitIdOptions.WEXITED)?.pid).toBe(pid)
+    expect(controlLoad(f.main.row.childTicks)).toBe(13)
+    returnDirectoryProcess({ directory: f.leader.directory, slot: child.slot, pid })
+    expect(f.procfs.cpuTicks(1)).toEqual([13])
+  })
+}
 
 test("parallel: replay is refused and interleaved parents receive their own finish results", async () => {
   const f = await continuationOwner(cleanup)
