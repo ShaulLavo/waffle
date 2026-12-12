@@ -31,16 +31,23 @@ const END = 0x0b
 const IOVEC = 0
 const TEXT = 16
 
-/** A WASI Preview1 program that writes `text` to stdout once and returns. */
-export function greetingWasm(text: string): Uint8Array<ArrayBuffer> {
+/** A WASI Preview1 program that writes `text` once, then returns or spins until interrupted. */
+export function greetingWasm(
+  text: string,
+  options: { fixedMemory?: boolean; spin?: boolean } = {},
+): Uint8Array<ArrayBuffer> {
   const bytes = Array.from(new TextEncoder().encode(text))
   const fdWrite = 0
   const body = [0x00]
     .concat(i32Const(IOVEC), i32Const(TEXT), I32_STORE)
     .concat(i32Const(IOVEC + 4), i32Const(bytes.length), I32_STORE)
     .concat(i32Const(1), i32Const(IOVEC), i32Const(1), i32Const(IOVEC + 8))
-    .concat([CALL, fdWrite, DROP, END])
+    .concat([CALL, fdWrite, DROP])
+  // A pure CPU backedge after the guest has signaled readiness.
+  if (options.spin) body.push(0x03, 0x40, 0x0c, 0, END)
+  body.push(END)
   return assembleWasmModule({
+    fixedMemory: options.fixedMemory,
     types: [
       [0x60, 4, I32, I32, I32, I32, 1, I32],
       [0x60, 0, 0],

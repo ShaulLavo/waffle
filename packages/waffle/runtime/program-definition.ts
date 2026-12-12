@@ -1,4 +1,5 @@
 import { InterruptProfile } from "../core/interrupt-profile.js"
+import type { WafflifyBinding } from "../interrupt/loader-internal.js"
 import type { PreparedReceipt } from "../interrupt/prepared.js"
 
 export type { PreparedReceipt }
@@ -69,7 +70,9 @@ export function createProgramDefinitions({
   assertLive,
   adapters,
   hasPath,
+  compiler,
 }: {
+  readonly compiler?: WafflifyBinding
   readonly assertLive: () => void
   readonly adapters: ReadonlyMap<string, AdapterExecution>
   readonly hasPath: (path: string) => boolean
@@ -135,6 +138,7 @@ export function createProgramDefinitions({
             return threaded ? InterruptProfile.Supervised : InterruptProfile.Ordinary
           },
           { alreadyOwned: typeof ownedSource !== "function", prepared },
+          compiler,
         )
         if (threaded) declareThreadModule(compiled, threaded)
         assertLive()
@@ -250,6 +254,7 @@ export function createProgramDefinitions({
 export async function compileLeasedWasm(
   lease: ExecutableLeaseHandle,
   assertLive: () => void,
+  compiler?: WafflifyBinding,
 ): Promise<WebAssembly.Module> {
   assertLive()
   lease.retain()
@@ -286,6 +291,7 @@ export async function compileLeasedWasm(
         return threadDecl ? InterruptProfile.Supervised : InterruptProfile.Ordinary
       },
       { reusable: lease.reusable !== false },
+      compiler,
     )
     if (threadDecl) declareThreadModule(compiled, threadDecl)
     assertLive()

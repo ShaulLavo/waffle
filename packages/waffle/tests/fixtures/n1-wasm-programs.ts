@@ -43,13 +43,14 @@ export function assembleWasmModule(spec: {
   readonly startTypeIndex: number
   readonly startFuncIndex: number
   readonly body: readonly number[]
+  readonly fixedMemory?: boolean
   readonly dataSegments?: readonly (readonly number[])[]
 }): Uint8Array<ArrayBuffer> {
   const sections = [
     wasmSection(1, wasmVec(spec.types)),
     wasmSection(2, wasmVec(spec.imports)),
     wasmSection(3, wasmVec([[spec.startTypeIndex]])),
-    wasmSection(5, [1, 0, 1]),
+    wasmSection(5, spec.fixedMemory ? [1, 1, 1, 1] : [1, 0, 1]),
     wasmSection(
       7,
       wasmVec([

@@ -1,4 +1,5 @@
 import { WAFFLIFY_ASSETS } from "../tooling/program-tools-package.js"
+import { runtimeHostSources } from "./runtime-host-sources.js"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { existsSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -196,27 +197,34 @@ async function harness<T>(page: Page, call: keyof AdmittedHarness, argument?: un
 
 const toolPath = "/" + WAFFLIFY_ASSETS.module
 
-async function compareReloads(page: Page, observedStreams: StreamObservation[]) {
+async function compareReloads(
+  page: Page,
+  observedStreams: StreamObservation[],
+  method: "compareBackends" | "compareLaunchers",
+) {
   let requests = 0
   page.on("request", (request) => {
     if (new URL(request.url()).pathname === toolPath) requests++
   })
   const orders = []
-  type Comparison = Awaited<ReturnType<AdmittedHarness["compareBackends"]>>
+  type Comparison = Awaited<ReturnType<AdmittedHarness[typeof method]>>
   for (const rustFirst of [false, true]) {
     await harness(page, "clearProfiles")
     await page.reload()
     const before = requests
-    const cold = await harness<Comparison>(page, "compareBackends", { rustFirst, prime: true })
+    const cold = await harness<Comparison>(page, method, { rustFirst, prime: true })
     check(requests === before + 1, "cold comparison must fetch one tool")
     const streams = observedStreams.length
     await page.reload()
-    const warm = await harness<Comparison>(page, "compareBackends", { rustFirst, prime: false })
+    const warm = await harness<Comparison>(page, method, { rustFirst, prime: false })
     check(requests === before + 1, "reload fetched the Wasm driver")
     const streamed = observedStreams.length - streams
     check(streamed === 6, "expected three streaming hits per backend")
-    for (const [index, arm] of warm.results.entries())
-      check(arm.nonce !== cold.results[index]!.nonce, "stored a diagnostic nonce")
+    for (const [index, arm] of warm.results.entries()) {
+      const previous = cold.results[index]!
+      if ("nonce" in arm)
+        check("nonce" in previous && arm.nonce !== previous.nonce, "stored a diagnostic nonce")
+    }
     orders.push({ rustFirst, cold, warm, streamed, requests: requests - before })
   }
   return orders
@@ -268,7 +276,9 @@ async function runEngine(name: Engine, url: string) {
   const structuredCloneReadAfterBrowserRestart = await harness(page, "readModuleControl")
   const restarted = await run(true)
   check(admits(restarted.stages) === 0, "persistent bytes lost across browser restart")
-  const reloads = await compareReloads(page, observedStreams)
+  const reloads = await compareReloads(page, observedStreams, "compareBackends")
+  const launcherReloads = await compareReloads(page, observedStreams, "compareLaunchers")
+  const refusedToolBytes = await harness<number>(page, "coldControl")
   await closeContext()
   return {
     browser,
@@ -279,6 +289,8 @@ async function runEngine(name: Engine, url: string) {
     structuredCloneWrite,
     structuredCloneReadAfterBrowserRestart,
     reloads,
+    launcherReloads,
+    refusedToolBytes,
     restarted,
     traces,
     observedStreams,
@@ -294,8 +306,7 @@ try {
     entrypoints: [
       resolve(import.meta.dir, "interrupt-admitted-browser.ts"),
       resolve(import.meta.dir, "fixtures/interrupt-browser-worker.ts"),
-      resolve(import.meta.dir, "../browser/fs-worker.ts"),
-    ],
+    ].concat(Object.values(runtimeHostSources)),
     outdir: scratch,
     target: "browser",
     naming: "[name].js",
@@ -304,8 +315,8 @@ try {
   const bundles: Record<string, string> = {
     "/main.js": "interrupt-admitted-browser.js",
     "/interrupt-browser-worker.js": "interrupt-browser-worker.js",
-    "/fs-worker.js": "fs-worker.js",
   }
+  for (const path of Object.keys(runtimeHostSources)) bundles["/" + path] = path
   server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,

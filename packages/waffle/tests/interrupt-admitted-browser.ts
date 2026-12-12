@@ -1,4 +1,7 @@
 import { InterruptProfile } from "../core/interrupt-profile.js"
+import { realmAdmittedStore } from "../interrupt/loader-internal.js"
+import { launchArm, refusedColdTool } from "./wafflify-launch-fixture.js"
+import { runtimeHostEntries } from "./runtime-host-entries.js"
 import { WafflifyCacheFixture } from "./wafflify-cache-fixture.js"
 import {
   admittedModuleDiagnostics,
@@ -8,7 +11,6 @@ import {
 import {
   ADMITTED_CACHE_PREFIX,
   ADMITTED_DIGEST_HEADER,
-  CacheStorageAdmittedStore,
   RECEIPT_HEADER,
   admittedKey,
   interruptTransformId,
@@ -176,16 +178,50 @@ async function storedReceiptSizes() {
   return receiptBytes
 }
 
+const stages = (name: string) => performance.getEntriesByName("waffle:program:" + name)
+
+async function checkCompilation(prime: boolean) {
+  if (prime) await until(() => stages("store-put").length === 3, "admitted writes")
+  const admissions = stages("admit").length
+  const hits = stages("store-verify").filter(
+    (s) => s instanceof PerformanceMeasure && s.detail?.result === "hit",
+  ).length
+  check(admissions === (prime ? 3 : 0) && hits === (prime ? 0 : 3), "wrong backend cache path")
+  return { admissions, hits }
+}
+
+const workers = {
+  fs: "/" + runtimeHostEntries.fs,
+  preview1: "/" + runtimeHostEntries.preview1,
+  processOwner: "/" + runtimeHostEntries.processOwner,
+  notification: "/" + runtimeHostEntries.notification,
+}
+
+async function compareLaunchers({ rustFirst, prime }: { rustFirst: boolean; prime: boolean }) {
+  const results = []
+  for (const rust of [rustFirst, !rustFirst]) {
+    performance.clearMeasures()
+    const launched = await launchArm(rust, prime, workers)
+    const counts = await checkCompilation(prime)
+    const toolAdmissions = stages("admit").filter(
+      (entry) => entry instanceof PerformanceMeasure && entry.detail?.source === "wafflify",
+    ).length
+    check(toolAdmissions === (rust && prime ? 3 : 0), "unexpected launcher backend")
+    results.push({ ...launched, ...counts, toolAdmissions })
+  }
+  return { results }
+}
+
 /** Both caches share the page's one store queue. Reload creates the whole pair afresh. */
 async function compareBackends({ rustFirst, prime }: { rustFirst: boolean; prime: boolean }) {
   const greeting = await source()
-  const store = new CacheStorageAdmittedStore(caches, location.origin)
+  const store = realmAdmittedStore()
+  check(store, "missing realm store")
   const probe = new WafflifyCacheFixture(store)
   const ts = new InterruptModuleCache(4, store)
   const rust = probe.cache()
   const loop = interruptLoopFixture()
   const results = []
-  const stages = (name: string) => performance.getEntriesByName("waffle:program:" + name)
   try {
     for (const cache of rustFirst ? [rust, ts] : [ts, rust]) {
       performance.clearMeasures()
@@ -198,12 +234,7 @@ async function compareBackends({ rustFirst, prime }: { rustFirst: boolean; prime
         WebAssembly.Module.imports(thread).some((i) => i.name === "__waffle_wait32"),
         "wrong thread profile",
       )
-      if (prime) await until(() => stages("store-put").length === 3, "admitted writes")
-      const admissions = stages("admit").length
-      const hits = stages("store-verify").filter(
-        (s) => s instanceof PerformanceMeasure && s.detail?.result === "hit",
-      ).length
-      check(admissions === (prime ? 3 : 0) && hits === (prime ? 0 : 3), "wrong backend cache path")
+      const { admissions, hits } = await checkCompilation(prime)
       const named = await cache.compile(greeting, InterruptProfile.Ordinary, {
         symbolDiagnostics: true,
       })
@@ -233,6 +264,8 @@ async function compareBackends({ rustFirst, prime }: { rustFirst: boolean; prime
 /** @browserEntry */
 export const admittedHarness = {
   compareBackends,
+  compareLaunchers,
+  coldControl: () => refusedColdTool(workers),
   async clearProfiles() {
     await clear()
     await caches.delete(
