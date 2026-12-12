@@ -308,7 +308,9 @@ A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
 
 `stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
 A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
-Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit. A `cmdline`
+Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit.
+The size of `fd` counts open descriptors, so it falls to zero on exit. After reap,
+`fstat` on the held `fd` directory fails with `ENOENT`. A `cmdline`
 opened before exit reads empty from then on, as Linux's does once the image is gone.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
@@ -406,7 +408,10 @@ no read position beside the file offset.
 As on Linux, a `/proc/<pid>` file reports size 0: it has no length until it is rendered. Readers
 read to end of file, and a whole-file read returns the render, bounded by its own length rather
 than the reported size. `lseek` with `SEEK_END` follows Linux per file: `status`, a `seq_file`
-there, fails with `EINVAL`, while `cmdline` and the directories seek from their size of 0.
+there, fails with `EINVAL`, while `cmdline` and the directories seek from zero.
+The `fd` directory uses zero as its seek origin even when `stat` reports a descriptor
+count or the process has been reaped. Other files use their reported size unless they
+are sequence files, which reject `SEEK_END`.
 
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its
