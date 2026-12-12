@@ -29,6 +29,7 @@ import { validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
 import {
   assertPreparedRevisions,
+  cargoExecutable,
   preparedImportsOf,
   preparedReceiptOf,
   preparedReference,
@@ -226,6 +227,50 @@ test("the step loads the runtime's source under Node, as the family builds run i
     revision: WAFFLIFY_REVISION,
     interruptRevision: INTERRUPT_REWRITER_REVISION,
   })
+})
+
+/** A test that builds the CLI cold in a fresh target directory. */
+const coldBuild = { timeout: 30 * 60_000 }
+
+test("staging runs the CLI where Cargo built it under a custom CARGO_TARGET_DIR", coldBuild, () => {
+  scratch((directory) => {
+    const target = resolve(directory, "target")
+    const script = `const { wafflifyExecutable, wafflifyPreparation } = await import(${JSON.stringify(
+      new URL("./program-wafflify.ts", import.meta.url).href,
+    )}); const { cappedWasiFixture } = await import(${JSON.stringify(
+      new URL("../packages/python/scripts/wasi-artifact-fixture.ts", import.meta.url).href,
+    )}); wafflifyPreparation.prepare(cappedWasiFixture); console.log(wafflifyExecutable());`
+    // Build instead of using a prebuilt CLI, so Cargo's own target directory is exercised.
+    const inherited = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => name !== "WAFFLIFY_EXECUTABLE"),
+    )
+    const output = execFileSync(process.execPath, ["--eval", script], {
+      encoding: "utf8",
+      env: { ...inherited, CARGO_TARGET_DIR: target },
+      stdio: ["ignore", "pipe", "inherit"],
+    })
+    const executable = output.trim().split("\n").at(-1)!
+    assert.equal(relative(target, executable).startsWith(".."), false, executable)
+    assert.ok(existsSync(executable), executable)
+  })
+})
+
+test("the CLI's path comes from Cargo's artifact message, not a fixed target directory", () => {
+  const messages = [
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "wafflify-core" },
+      executable: null,
+    }),
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "wafflify" },
+      executable: "/t/release/wafflify",
+    }),
+    JSON.stringify({ reason: "build-finished", success: true }),
+  ].join("\n")
+  assert.equal(cargoExecutable(messages, "wafflify"), "/t/release/wafflify")
+  assert.throws(() => cargoExecutable(messages, "absent"), /no executable for absent/)
 })
 
 const repository = resolve(import.meta.dirname, "..")
