@@ -28,8 +28,7 @@ import type {
   VfsConnection as FilesystemConnection,
 } from "../../vfs/runtime-bridge.js"
 import type { HostProgramContext } from "./host-program.js"
-import type { WorkerMessageType } from "./message-types.js"
-import type { OutputStream } from "./process-bindings.js"
+import type { OutputStream, WorkerMessageType } from "./message-types.js"
 
 // The runtime Worker's request, its messages to the page, and the executor contract a guest
 // policy implements. browser/worker.ts re-exports them with the bootstrap that runs them.

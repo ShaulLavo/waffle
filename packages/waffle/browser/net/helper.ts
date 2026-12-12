@@ -30,7 +30,10 @@ import {
   OK,
   TCP_PENDING,
   type SocketAddr,
+  READ_COUNT_BYTES,
+  advanceReadCount,
   type TcpRequest,
+  UNIX_FAMILY,
 } from "./protocol.js"
 import { HttpMethod } from "./net-constants.js"
 import {
@@ -44,7 +47,7 @@ import {
 } from "./unix-paths.js"
 import { EBADF, ECANCELED, ECONNREFUSED, ENOBUFS, ENOTCAPABLE } from "./unix-status.js"
 import { RingWriter } from "./ring.js"
-import { TCP_INVALID, TCP_REFUSED } from "./tcp-status.js"
+import { TCP_INVALID, TCP_REFUSED, TCP_RESET } from "./tcp-status.js"
 import type { NetConnect } from "./outbound.js"
 import { OutboundSocket, ringOutboundSink } from "./outbound-socket.js"
 import {
@@ -184,6 +187,13 @@ export class NetHelper {
   private nextConn = CONN_BASE
   private disposed = false
   private sockets = new Map<number, LoopbackSocket>()
+  /**
+   * Each loopback TCP connection's bytes put on the ring and the guest's shared read count. A
+   * close with the two apart resets the peer, as Linux's `tcp_close` does for received bytes never
+   * read. Unix connections have no entry: their reset needs the host's write to fail EPIPE and
+   * leave ECONNRESET for the read, which it does not yet.
+   */
+  private reads = new Map<number, ReadAccount>()
   private outbound = new Map<number, OutboundSocket>()
   private pending = new Map<number, Set<number>>()
   private pathListeners = new Map<number, PathBinding>()
@@ -231,9 +241,8 @@ export class NetHelper {
         if (!this.claimed(req.id)) this.listen(req.id, req.port, req.host)
         return
       case NetRequestType.TCP_ACCEPT:
-        if (this.pending.get(req.listener)?.delete(req.id)) {
+        if (this.pending.get(req.listener)?.delete(req.id))
           this.pathBacklog.get(req.listener)?.wake(1)
-        }
         return
       case NetRequestType.TCP_READ:
         this.sockets.get(req.id)?.consumed(req.bytes)
@@ -256,7 +265,8 @@ export class NetHelper {
     this.disposed = true
     this.ring.dispose()
     this.namespace.release(this)
-    const sockets = Array.from(this.sockets.values())
+    // A worker that exits with a connection open closes it as its last close would.
+    const sockets = Array.from(this.sockets, ([id, socket]) => this.retireSocket(id, socket))
     const outbound = Array.from(this.outbound.values())
     const fetches = Array.from(this.fetches.values())
     const connections = Array.from(this.connections.values())
@@ -267,7 +277,6 @@ export class NetHelper {
     this.abstractListeners.clear()
     this.pathBacklog.clear()
     this.pathOperations.clear()
-    this.sockets.clear()
     this.outbound.clear()
     this.pending.clear()
     this.fetches.clear()
@@ -285,7 +294,7 @@ export class NetHelper {
         failures.push(error)
       }
     }
-    for (const socket of sockets) attempt(() => socket.close())
+    for (const { socket, reset } of sockets) attempt(() => socket.close(reset))
     for (const socket of outbound) attempt(() => socket.reset())
     for (const job of fetches) {
       attempt(() => job.controller.abort())
@@ -572,6 +581,10 @@ export class NetHelper {
         },
         end: () => sink.end(),
         reset: () => sink.error("the network stopped"),
+        // A server that resets sends no end: the request fails in its place.
+        peerClosed: (reset) => {
+          if (reset) sink.error("the server reset the connection")
+        },
       },
       host,
     )
@@ -658,10 +671,11 @@ export class NetHelper {
     return ERROR
   }
 
-  private socketSink(id: number) {
+  private socketSink(id: number, account?: ReadAccount) {
     let sending = Promise.resolve()
     return {
       data: (bytes: Uint8Array) => {
+        if (account) account.delivered = advanceReadCount(account.delivered, bytes.byteLength)
         sending = sending.then(() => this.writeChunks(id, bytes))
       },
       end: () => {
@@ -690,9 +704,12 @@ export class NetHelper {
   ): void {
     const conn = this.nextConn++
     this.sockets.set(conn, socket)
-    this.pending.get(listener)?.add(conn)
+    const backlog = this.pending.get(listener)
+    const account = peer.family === UNIX_FAMILY ? undefined : { delivered: 0, backlog }
+    if (account) this.reads.set(conn, account)
+    backlog?.add(conn)
     void this.ring.write(listener, Kind.Conn, json({ conn, peer, local } satisfies NewConn))
-    socket.receive(this.socketSink(conn))
+    socket.receive(this.socketSink(conn, account))
   }
 
   private tcp(req: TcpRequest): void {
@@ -901,18 +918,36 @@ export class NetHelper {
 
   /** Peers the listener announced but the guest never accepted are reset, as in Linux. */
   private endPending(listener: number): void {
-    for (const conn of this.pending.get(listener) ?? []) this.resetPending(conn)
+    const backlog = this.pending.get(listener)
+    if (!backlog) return
     this.pending.delete(listener)
+    for (const conn of backlog) this.close(conn, backlog)
   }
 
-  private resetPending(conn: number): void {
-    const socket = this.sockets.get(conn)
-    if (!socket) return this.close(conn)
-    this.sockets.delete(conn)
-    socket.close(true)
+  private writeStream(id: number, data: Uint8Array): number {
+    const socket = this.sockets.get(id)
+    if (socket) {
+      // Only TCP takes a reset on send. A Unix send still fails with EPIPE.
+      if (socket.resetBeforeFin && this.reads.has(id)) return TCP_RESET
+      return socket.write(data)
+    }
+    const outbound = this.outbound.get(id)
+    if (outbound) return outbound.write(data)
+    const sink = this.connections.get(id)
+    if (!sink) return ERROR
+    sink.data(data)
+    return data.length
   }
 
   private executeTcp(req: Exclude<TcpRequest, UnixRequest>): [number, number] {
+    if (req.type === NetRequestType.TCP_ACCEPT) {
+      const account = this.reads.get(req.id)
+      const read = readCountCell(req.read)
+      if (!account || !read || !this.pending.get(req.listener)?.delete(req.id))
+        return [TCP_INVALID, 0]
+      account.read = read
+      return [OK, 0]
+    }
     if (req.type === NetRequestType.TCP_READY) {
       const socket = this.sockets.get(req.id) ?? this.outbound.get(req.id)
       if (socket) return [Number(socket.writableNow()), 0]
@@ -923,23 +958,16 @@ export class NetHelper {
       const port = this.listen(req.id, req.port, req.host, true)
       return [port < 0 ? port : 0, port]
     }
-    if (req.type === NetRequestType.TCP_WRITE) {
-      const socket = this.sockets.get(req.id)
-      if (socket) return [socket.write(req.data), 0]
-      const outbound = this.outbound.get(req.id)
-      if (outbound) return [outbound.write(req.data), 0]
-      const sink = this.connections.get(req.id)
-      if (!sink) return [ERROR, 0]
-      sink.data(req.data)
-      return [req.data.length, 0]
-    }
+    if (req.type === NetRequestType.TCP_WRITE) return [this.writeStream(req.id, req.data), 0]
     if (!this.live()) return [ERROR, 0]
     const loopback = tcpAddress(req.host)
     if (loopback) {
-      const connected = this.namespace.connect(req.port, this.socketSink(req.id), req.host)
+      const account = { delivered: 0, read: readCountCell(req.read) }
+      const connected = this.namespace.connect(req.port, this.socketSink(req.id, account), req.host)
       if (typeof connected === "number")
         return [connected === BACKLOG_FULL ? TCP_REFUSED : connected, 0]
       this.sockets.set(req.id, connected.socket)
+      this.reads.set(req.id, account)
       return [0, connected.port]
     }
     if (!this.connectRequest) return [UNSUPPORTED, 0]
@@ -1220,7 +1248,17 @@ export class NetHelper {
 
   // ---------- listeners and connections ----------
 
-  private close(id: number): void {
+  /** Detach before callbacks. A listener owns each child until accept removes it from the set. */
+  private retireSocket(id: number, socket: LoopbackSocket, backlog?: Set<number>) {
+    const account = this.reads.get(id)
+    this.sockets.delete(id)
+    this.reads.delete(id)
+    if ((backlog ?? account?.backlog)?.delete(id)) return { socket, reset: true }
+    const read = account?.read ? Atomics.load(account.read, 0) : 0
+    return { socket, reset: account !== undefined && account.delivered !== read }
+  }
+
+  private close(id: number, backlog?: Set<number>): void {
     const lookup = this.lookups.get(id)
     if (lookup) {
       this.lookups.delete(id)
@@ -1231,8 +1269,8 @@ export class NetHelper {
     if (this.closePath(id) || this.closeAbstract(id)) return
     const socket = this.sockets.get(id)
     if (socket) {
-      this.sockets.delete(id)
-      socket.close()
+      const { reset } = this.retireSocket(id, socket, backlog)
+      socket.close(reset)
       return
     }
     const outbound = this.outbound.get(id)
@@ -1293,6 +1331,20 @@ function snapshotSink(sink: PreviewSink): PreviewSink {
   }
 }
 
+/** A loopback TCP connection's bytes put on the ring, and the guest's shared count of read ones. */
+interface ReadAccount {
+  /** The listener's actual pending set. Registration removes the child from it. */
+  readonly backlog?: Set<number>
+  delivered: number
+  read?: Int32Array
+}
+
+/** The read count a request names. Anything else reads as nothing read, so a close resets. */
+function readCountCell(value: unknown): Int32Array | undefined {
+  if (!(value instanceof SharedArrayBuffer) || value.byteLength < READ_COUNT_BYTES) return
+  return new Int32Array(value, 0, 1)
+}
+
 /** Read caller accessors once, before the final admission check or any allocation. */
 function snapshotRequest(req: NetRequest): NetRequest {
   const type = req.type,
@@ -1306,7 +1358,7 @@ function snapshotRequest(req: NetRequest): NetRequest {
     case NetRequestType.TCP_LISTEN:
       return { type, id, reply: req.reply, port: req.port, host: req.host }
     case NetRequestType.TCP_CONNECT:
-      return { type, id, reply: req.reply, port: req.port, host: req.host }
+      return { type, id, reply: req.reply, port: req.port, host: req.host, read: req.read }
     case NetRequestType.TCP_WRITE:
       return { type, id, reply: req.reply, data: req.data }
     case NetRequestType.TCP_READY:
@@ -1335,6 +1387,8 @@ function snapshotRequest(req: NetRequest): NetRequest {
     case NetRequestType.WRITE:
       return { type, id, data: req.data }
     case NetRequestType.TCP_ACCEPT:
+      if ("reply" in req)
+        return { type, id, listener: req.listener, read: req.read, reply: req.reply }
       return { type, id, listener: req.listener }
     case NetRequestType.ACK:
     case NetRequestType.TCP_READ:

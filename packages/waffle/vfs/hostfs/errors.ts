@@ -58,3 +58,14 @@ export async function hostCall<T>(call: Promise<T>): Promise<T> {
     throw toVfsError(error)
   }
 }
+
+/** Whether `error` is the guest errno `errno`. */
+export function isErrno(error: unknown, errno: number): boolean {
+  return isVfsErrnoError(error) && error.errno === errno
+}
+
+/** An inode whose names no longer lead to it. */
+export function changedOnHost(): VfsErrnoError {
+  // Reported as removed, so the VFS walks the path again and finds what is there now.
+  return new VfsErrnoError(Errno.ENOENT, "The host entry changed")
+}

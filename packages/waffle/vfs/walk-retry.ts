@@ -14,7 +14,7 @@ class VanishedInodeError extends VfsErrnoError {
 }
 
 /** Each retry needs a rename or unlink to land inside a microtask-sized gap, so a few suffice. */
-const WALK_ATTEMPTS = 8
+export const WALK_ATTEMPTS = 8
 
 /** Run a walk-then-use `attempt`, walking again while its inode vanishes before use. */
 export async function retryVanishedInode<T>(attempt: () => Promise<T>): Promise<T> {
@@ -27,13 +27,31 @@ export async function retryVanishedInode<T>(attempt: () => Promise<T>): Promise<
   }
 }
 
+/**
+ * Run `attempt` once more if it failed with `ESTALE`: a revision it read changed under it, as a
+ * host directory mount reports. The second failure is the caller's.
+ */
+export async function retryStaleRevision<T>(attempt: () => Promise<T>): Promise<T> {
+  try {
+    return await attempt()
+  } catch (err) {
+    if (err instanceof VanishedInodeError) throw err
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) throw err
+    return attempt()
+  }
+}
+
+/** `err` from the first call on a walked inode, with ENOENT reported as a vanished inode. */
+export function vanishedIfGone(err: unknown): unknown {
+  return isVfsErrnoError(err) && err.errno === Errno.ENOENT ? new VanishedInodeError() : err
+}
+
 /** Await the first call on a walked inode, reporting its ENOENT as a vanished inode. */
 export async function useWalkedInode<T>(call: Promise<T>): Promise<T> {
   try {
     return await call
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new VanishedInodeError()
-    throw err
+    throw vanishedIfGone(err)
   }
 }
 

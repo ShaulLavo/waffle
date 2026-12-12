@@ -10,6 +10,11 @@ import { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
 import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js"
 import { OpenDescription } from "../../core/descriptors.js"
 import { ExecutionUnwind } from "../../core/unwind.js"
+import type {
+  EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_STATE,
+  EVENTTYPE_FD_WRITE,
+} from "../../core/wasi/constants.js"
 import { Wasi } from "../../core/wasi.js"
 import { ProcessABI } from "../../proc/abi.js"
 import { controlLoad, controlWait, type ControlCells } from "../../proc/control.js"
@@ -170,7 +175,10 @@ export type SocketWorkerCommandBody =
   | {
       readonly op: "wasiPollOneoff"
       readonly fd: number
-      readonly eventType: 1 | 2
+      readonly eventType:
+        | typeof EVENTTYPE_FD_READ
+        | typeof EVENTTYPE_FD_WRITE
+        | typeof EVENTTYPE_FD_STATE
       readonly timeoutNs?: string
     }
   | {

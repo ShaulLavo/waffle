@@ -3,6 +3,9 @@ import { pageRootClient } from "./fixtures/page-root-client.js"
 import type { WorkerProcessClient } from "../proc/worker-client.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
+/** @browserEntry Playwright runs the sibling kill through this bundle to share the page ledger. */
+export { runThreadsRuntime } from "./threads-runtime-browser.js"
+
 export interface FastExitOptions {
   readonly runs: number
   /** Guests started together in each batch. */

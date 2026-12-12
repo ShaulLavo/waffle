@@ -1,3 +1,4 @@
+import { ProcessError, ProcessErrno } from "../core/control/errors.js"
 import { EAGAIN, EBADF, EHOSTUNREACH, EIO, ENOTSUP, EPIPE } from "../core/control/errno.js"
 import { socketPollState } from "../core/wasi/poll-state.js"
 import { wasiErrnoFromCode } from "../core/control/errno-names.js"
@@ -17,6 +18,7 @@ import { NetHost } from "./net/host.js"
 import { AGAIN, BADF, type NetRequest } from "./net/protocol.js"
 import type { Preview1NetworkConnection } from "./preview1-network-types.js"
 import {
+  isInstance,
   reflectApply,
   typedArrayLength,
   typedArraySet,
@@ -39,8 +41,7 @@ class SocketStream implements Stream {
   readonly suppressSigpipe = true
   fdflags = 0
   protected closed = false
-  private writeEnded = false
-  private writeFailed = false
+  private reportedOpenFailure = false
   constructor(
     protected readonly host: NetHost,
     protected readonly handle: number,
@@ -75,7 +76,10 @@ class SocketStream implements Stream {
     if (result >= 0) return result
     if (result === AGAIN) return -EAGAIN
     if (result === BADF) return -EBADF
-    return -errno(this.host.socketState(this.handle).error)
+    // The host reports a reset once, so its error, not the readiness, names what failed.
+    const detail = this.host.error(0)
+    if (typeof detail === "number") return -EBADF
+    return -errno(errorCode(JSON.parse(detail)))
   }
   protected io(operation: () => number, blocking: boolean): number {
     for (;;) {
@@ -87,7 +91,7 @@ class SocketStream implements Stream {
       this.wait(word, observed)
     }
   }
-  tryRead(chunks: readonly Uint8Array[]): number {
+  tryRead(chunks: readonly Uint8Array[], copied = 0): number {
     if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     let total = 0
@@ -95,7 +99,7 @@ class SocketStream implements Stream {
       const chunk = chunks[i]!
       const length = typedArrayLength(chunk)
       if (!length) continue
-      const data = this.host.read(this.handle, length)
+      const data = this.host.read(this.handle, length, copied + total)
       if (typeof data === "number") return total || this.result(data)
       typedArraySet(chunk, data)
       total += typedArrayLength(data)
@@ -117,47 +121,40 @@ class SocketStream implements Stream {
     if (!waitall) return this.io(() => this.tryRead(chunks), blocking)
     let total = 0
     for (let i = 0; i < chunks.length; i++) {
-      const count = this.readAll(chunks[i]!, blocking)
+      const count = this.readAll(chunks[i]!, blocking, total)
       if (count < 0) return total || count
       total += count
       if (count < typedArrayLength(chunks[i]!)) break
     }
     return total
   }
-  private readAll(chunk: Uint8Array, blocking: boolean): number {
+  /** Fill `chunk` after the call already copied `copied` bytes into earlier chunks. */
+  private readAll(chunk: Uint8Array, blocking: boolean, copied: number): number {
     let total = 0
     while (total < typedArrayLength(chunk)) {
       const remaining = typedArraySubarray(chunk, total)
-      const count = this.io(() => this.tryRead([remaining]), blocking)
+      const count = this.io(() => this.tryRead([remaining], copied + total), blocking)
       if (count <= 0) return total || count
       total += count
     }
     return total
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
-    if (this.closed || this.writeEnded || this.writeFailed) return -EPIPE
+    if (this.closed || this.reportedOpenFailure) return -EPIPE
     if (this.initialError) {
-      this.writeFailed = true
+      this.reportedOpenFailure = true
       return -this.initialError
     }
     let total = 0
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]!
       if (!typedArrayLength(chunk)) continue
-      const count = this.writeOne(chunk)
-      if (count < 0) return total || this.reportWrite(count)
+      const count = this.result(this.host.write(this.handle, chunk, total))
+      if (count < 0) return total || count
       total += count
       if (count < typedArrayLength(chunk)) break
     }
-    if (total === 0) return this.reportWrite(this.writeOne(empty))
-    return total
-  }
-  private writeOne(chunk: Uint8Array): number {
-    return this.result(this.host.write(this.handle, chunk))
-  }
-  private reportWrite(result: number): number {
-    if (result < 0 && result !== -EAGAIN) this.writeFailed = true
-    return result
+    return total || this.result(this.host.write(this.handle, empty))
   }
   write(chunks: readonly Uint8Array[]): number {
     return this.io(() => this.tryWrite(chunks), true)
@@ -167,10 +164,7 @@ class SocketStream implements Stream {
     if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     if (how & 1) this.host.shutdownRead(this.handle)
-    if (how & 2) {
-      this.writeEnded = true
-      this.host.shutdown(this.handle)
-    }
+    if (how & 2) this.host.shutdown(this.handle)
     return 0
   }
   close(): void {
@@ -208,9 +202,15 @@ class ListenerStream extends SocketStream {
     if (this.initialError) return -this.initialError
     const handle = this.io(
       () => {
-        const result = this.host.accept(this.handle)
-        if (result === AGAIN) return -EAGAIN
-        return result === BADF ? -EBADF : result
+        try {
+          const result = this.host.accept(this.handle)
+          if (result === AGAIN) return -EAGAIN
+          return result === BADF ? -EBADF : result
+        } catch (error) {
+          if (isInstance(error, ProcessError) && error.errno === ProcessErrno.NOMEM)
+            return -error.errno
+          throw error
+        }
       },
       !(this.fdflags & 4),
     )

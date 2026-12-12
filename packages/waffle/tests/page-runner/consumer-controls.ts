@@ -30,21 +30,16 @@ type Request = { databaseName: string; encoded: string }
 const id = "consumer: default",
   labels = ["chunk", "worker", "finally"]
 function checkResult(_id: string, result: unknown): void {
-  if (
-    !result ||
-    typeof result !== "object" ||
-    !("ok" in result) ||
-    result.ok !== true ||
-    !("checks" in result) ||
-    !Array.isArray(result.checks) ||
-    result.checks.length !== labels.length ||
-    result.checks.some((value, index) => value !== labels[index]) ||
-    !("errors" in result) ||
-    !Array.isArray(result.errors) ||
-    result.errors.length ||
-    !("settled" in result) ||
-    result.settled !== true
-  )
+  if (!result || typeof result !== "object") throw new Error("Wrong settled consumer result")
+  const okResult = "ok" in result && result.ok === true
+  const everyLabelChecked =
+    "checks" in result &&
+    Array.isArray(result.checks) &&
+    result.checks.length === labels.length &&
+    result.checks.every((value, index) => value === labels[index])
+  const noErrors = "errors" in result && Array.isArray(result.errors) && result.errors.length === 0
+  const settled = "settled" in result && result.settled === true
+  if (!okResult || !everyLabelChecked || !noErrors || !settled)
     throw new Error("Wrong settled consumer result")
 }
 export async function controlAssets(

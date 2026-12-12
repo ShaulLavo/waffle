@@ -15,7 +15,7 @@ import { runtimeHostEntries } from "./runtime-host-entries.js"
 const NativeWorker = globalThis.Worker
 
 /** A runtime for a threaded-program page; local runs load the Worker sources directly. */
-export function createThreadRuntime(local: boolean, errors: string[]) {
+export function createThreadRuntime(local: boolean, errors: string[], beforeQuiesce?: () => void) {
   return createRuntime({
     sharedMemory: declareSharedMemoryPlatform({
       kind: "bounded",
@@ -41,7 +41,17 @@ export function createThreadRuntime(local: boolean, errors: string[]) {
       storage: "memory",
     },
     processHost: (options) =>
-      new BrowserProcessBroker({ ...options, onError: (error) => errors.push(String(error)) }),
+      new BrowserProcessBroker({
+        ...options,
+        filesystem: {
+          ...options.filesystem,
+          quiesce(identity) {
+            beforeQuiesce?.()
+            return options.filesystem.quiesce(identity)
+          },
+        },
+        onError: (error) => errors.push(String(error)),
+      }),
   })
 }
 
