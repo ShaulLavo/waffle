@@ -92,3 +92,15 @@ Hold a real network reply, release it into a busy loop and hold a ring wait. Che
 load outputs on a controlled clock and verify stale and duplicate mappings cannot increase
 them. Measure the existing doorbell scan cost on a paired pipe workload before changing any
 wake policy. The earlier state-letter gap for blocked tasks remains separate.
+
+## Terminal state between exit and reap
+
+Linux keeps a non-leader's terminal in `signal->tty` through zombie state
+([array.c](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/fs/proc/array.c)).
+Three Linux runs with `waitid(WNOWAIT)` showed the inherited slave and foreground group until
+session detach or master hangup. Reattaching the same session to the same slot left the zombie
+detached. The existing controlling-terminal controller already tracks numeric associations.
+Keep those for published zombies so detach can clear them, and drop all descriptor holds and
+waiters as before. Procfs can use the live session leader's devfs mapping after the child's own
+context leaves. It must never retain a terminal handle, mapping or filesystem lane for a zombie.
+Test live inheritance, exit, detach, hangup and reuse with a spawned guest. Reap removes the row.

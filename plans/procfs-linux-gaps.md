@@ -41,13 +41,6 @@ reports nothing about a CPU but the count, so each block holds only its `process
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
 
-## A non-leader loses its controlling terminal on exit
-
-Linux keeps an unreaped child's terminal and foreground group until session detach, hangup
-or reap. Waffle clears the association at exit, so `ps` shows `?` for the zombie. Keep the
-numeric association through zombie state without holding a descriptor or filesystem lane.
-Check that reattaching or reusing the same terminal leaves a detached zombie detached.
-
 ## Replace `@waffle-os/procps` with upstream procps-ng built for Waffle, reading `/proc`
 
 Unassigned follow-up. The current `packages/procps` host commands read a copied process snapshot.
