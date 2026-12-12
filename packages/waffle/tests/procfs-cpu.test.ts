@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { startWorkerClock } from "../browser/worker/job-stop.js"
 import { controlStore, OWNER_DOORBELL_BYTES } from "../core/control/cells.js"
 import { PARK_LANE_BYTES, parkLaneUserTicks } from "../core/control/park-lane.js"
+import { clockTicks } from "../core/control/clock-ticks.js"
 import { waitIdDirectory } from "../proc/abi/waitid.js"
 import {
   confirmDirectoryProcess,
@@ -95,6 +96,7 @@ test("one process retains each thread's final sample through exec without double
   main(5)
   thread(7)
   thread(7)
+  thread(3) // A late, older sample must not roll back the total.
   expect(procRowCurrent(root.directory, before)).toBe(false)
   expect(capture().userTicks).toBe(12)
   controlStore(directoryState(root).imageAdmission, 0, -1)
@@ -105,31 +107,44 @@ test("one process retains each thread's final sample through exec without double
   expect(capture().userTicks).toBe(15)
 })
 
+function waitForExit(
+  parent: Parameters<typeof imageUsage>[0],
+  pid: number,
+  options: number = WaitIdOptions.WEXITED,
+) {
+  return waitIdDirectory(
+    parent.directory,
+    parent.pid,
+    WaitIdType.P_PID,
+    pid,
+    options,
+    () => 1,
+    () => {},
+  )
+}
+
 test("only the winning consuming wait joins a zombie and its reaped descendants", () => {
   const rows = procRows(1, 1)
   const child = rows.add(2, 2)
-  const join = (flags: number) =>
-    waitIdDirectory(
-      rows.directory,
-      1,
-      WaitIdType.P_PID,
-      2,
-      flags,
-      () => 1,
-      () => {},
-    )
+  const state = directoryState(child)
+  const grandchild = reserveDirectoryProcess(child, 3, 2, state.job, 1, state.jobSlot)
   const parent = () => captureProcRow(rows.directory, 1)!
   image(child)(31)
-  controlStore(directoryState(child).childTicks, 0, 17)
+  image(grandchild)(17)
+  rows.exit(grandchild)
+  confirmDirectoryProcess(grandchild)
+  expect(waitForExit(child, 3)?.pid).toBe(3)
+  expect(captureProcRow(rows.directory, 2)?.childTicks).toBe(17)
   rows.exit(child)
   confirmDirectoryProcess(child)
   const before = parent()
-  expect(join(WaitIdOptions.WEXITED | WaitIdOptions.WNOWAIT)?.pid).toBe(2)
+  expect(before.childTicks).toBe(0)
+  expect(waitForExit(rows.root, 2, WaitIdOptions.WEXITED | WaitIdOptions.WNOWAIT)?.pid).toBe(2)
   expect(parent().childTicks).toBe(0)
-  expect(join(WaitIdOptions.WEXITED)?.pid).toBe(2)
+  expect(waitForExit(rows.root, 2)?.pid).toBe(2)
   expect(procRowCurrent(rows.directory, before)).toBe(false)
   expect(parent().childTicks).toBe(48)
-  expect(() => join(WaitIdOptions.WEXITED)).toThrow()
+  expect(() => waitForExit(rows.root, 2)).toThrow()
   expect(parent().childTicks).toBe(48)
 })
 
@@ -142,12 +157,17 @@ test("automatic reaping and orphan cleanup do not credit another process", () =>
   const parent = rows.add(3, 3)
   const state = directoryState(parent)
   const orphan = reserveDirectoryProcess(parent, 4, 3, state.job, 1, state.jobSlot)
+  image(parent)(5)
   image(orphan)(19)
   rows.exit(parent)
-  rows.reap(parent)
+  confirmDirectoryProcess(parent)
   rows.exit(orphan)
   confirmDirectoryProcess(orphan)
+  expect(captureProcRow(rows.directory, 4)).toBeUndefined()
+  expect(captureProcRow(rows.directory, 3)?.childTicks).toBe(0)
   expect(captureProcRow(rows.directory, 1)?.childTicks).toBe(0)
+  expect(waitForExit(rows.root, 3)?.pid).toBe(3)
+  expect(captureProcRow(rows.directory, 1)?.childTicks).toBe(5)
 })
 
 test("machine ticks survive reap, slot reuse and root removal while late samples are ignored", async () => {
@@ -175,19 +195,40 @@ test("machine ticks survive reap, slot reuse and root removal while late samples
   expect(source.cpuTicks(1)).toEqual([21])
 })
 
-test("stat uses the same 100 Hz ticks for a task and its machine", async () => {
+test("machine totals include both live and reaped CPU time once, in the same 100 Hz ticks", async () => {
   const { call, table } = await procfsKernelHost(cleanup)
   table.createProcess({ context: 1, task: { taskPid: 1 } })
+  table.createProcess({ context: 2, task: { taskPid: 2 } })
   const rows = await mapProcRows(call, 1)
   const text = kernelText(call)
-  image(rows.root)(37)
-  controlStore(directoryState(rows.root).childTicks, 0, 18)
-  const line = await text("/proc/1/stat")
-  const rest = line.slice(line.lastIndexOf(")") + 2).split(" ")
-  expect(rest.slice(11, 15)).toEqual(["37", "0", "18", "0"])
-  const machine = (await text("/proc/stat")).split("\n")
-  expect(machine[0]).toStartWith("cpu  37 0 0 ")
-  expect(machine[1]).toStartWith("cpu0 37 0 0 ")
+  const taskTimes = async (pid: number) => {
+    const line = await text(`/proc/${pid}/stat`)
+    return line
+      .slice(line.lastIndexOf(")") + 2)
+      .split(" ")
+      .slice(11, 15)
+      .map(Number)
+  }
+  const checkMachine = async () => {
+    const machine = (await text("/proc/stat")).split("\n")
+    expect(machine[0]).toStartWith("cpu  118 0 0 ")
+    const cpus = machine.filter((line) => /^cpu\d+ /.test(line))
+    expect(cpus.reduce((sum, line) => sum + Number(line.split(" ")[1]), 0)).toBe(118)
+  }
+  const child = rows.add(2, 2)
+  image(rows.root)(clockTicks(1000))
+  image(child)(clockTicks(180))
+  expect(await taskTimes(1)).toEqual([100, 0, 0, 0])
+  expect(await taskTimes(2)).toEqual([18, 0, 0, 0])
+  await checkMachine()
+  rows.exit(child)
+  confirmDirectoryProcess(child)
+  expect(await taskTimes(2)).toEqual([18, 0, 0, 0])
+  expect(await taskTimes(1)).toEqual([100, 0, 0, 0])
+  await checkMachine()
+  expect(waitForExit(rows.root, 2)?.pid).toBe(2)
+  expect(await taskTimes(1)).toEqual([100, 0, 18, 0])
+  await checkMachine()
 })
 
 test("load samples runnable rows once per kernel period and decays while idle", () => {
