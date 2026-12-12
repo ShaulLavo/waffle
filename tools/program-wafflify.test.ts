@@ -79,16 +79,15 @@ function staged(directory: string, input: Uint8Array, emitSymbols = false) {
   return { receipt, output, bytes: readFileSync(output), optimized, strip, step: prepared }
 }
 
-function commandToolchain(sysroot?: string) {
+function commandToolchain() {
   const recipe = { root: repository, waffle: resolve(repository, "packages/waffle") }
-  if (sysroot) return wasiBuildConfiguration({ ...recipe, sysroot })
   const [command, args] = wasiSysrootCommand(recipe)
   execFileSync(command, args)
   return wasiBuildConfiguration(recipe)
 }
 
 function signalFixture(directory: string) {
-  const { linker, sysroot, target } = commandToolchain(process.env.WAFFLE_DEV_SYSROOT)
+  const { linker, sysroot, target } = commandToolchain()
   const object = resolve(directory, "tee-signal.o")
   const output = resolve(directory, "tee-signal.wasm")
   const fixture = resolve(import.meta.dirname, "fixtures/tee-signal")
