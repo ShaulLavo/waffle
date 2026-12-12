@@ -60,6 +60,25 @@ test("task lists its leader and siblings, with the group's count and each task's
   await absent("/proc/15")
 })
 
+test("a published sibling climbs to its leader's task directory until exit", async () => {
+  const { rows, leader, engine } = await group()
+  const sibling = rows.thread(leader, TID)
+  const path = encodeBytePath(`${TASK}/${TID}`)
+  const cwd = await engine.retainDirectory(path)
+  cleanup.push(() => engine.releaseRetainedDirectory(cwd))
+  expect(await engine.reconstructRetainedDirPath(cwd)).toEqual(path)
+  const parent = await engine.retainDirectory(encodeBytePath(".."), ROOT_CALLER, cwd)
+  cleanup.push(() => engine.releaseRetainedDirectory(parent))
+  expect(await engine.reconstructRetainedDirPath(parent)).toEqual(encodeBytePath(TASK))
+  const driver = engine.wasiOpsHost().getMount(cwd.mountId)!.driver
+  expect(await driver.getDirectoryParent(cwd.dirIno)).toEqual({
+    parent: parent.dirIno,
+    name: encodeBytePath(String(TID)),
+  })
+  rows.exit(sibling)
+  await expect(driver.getDirectoryParent(cwd.dirIno)).rejects.toMatchObject({ errno: Errno.ENOENT })
+})
+
 test("an exited thread leaves task immediately and an open file never follows a reused slot", async () => {
   const { rows, leader, engine, list, absent } = await group()
   const thread = rows.thread(leader, TID)

@@ -34,19 +34,39 @@ static void check_private_fd(pid_t parent) {
   check(close(fd) == 0, "close child descriptor");
 }
 
+static void check_task_cwd(void) {
+  int pid = (int)getpid();
+  char path[64], cwd[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d", pid);
+  check(chdir(path) == 0, "enter task directory");
+  snprintf(path, sizeof path, "/proc/%d/task/%d", pid, pid);
+  check(getcwd(cwd, sizeof cwd) && strcmp(cwd, path) == 0, "canonical task directory");
+  int fd = open("status", O_RDONLY);
+  check(fd >= 0 && close(fd) == 0, "open relative task status");
+  check(chdir("..") == 0, "climb to task group");
+  snprintf(path, sizeof path, "/proc/%d/task", pid);
+  check(getcwd(cwd, sizeof cwd) && strcmp(cwd, path) == 0, "canonical task group");
+}
+
 int main(void) {
+  check(chdir("/") == 0, "start at root");
   pid_t parent = getpid();
   pid_t child = fork();
   if (child == 0) {
     check_self(parent);
     check_private_fd(parent);
+    check_task_cwd();
     _exit(3);
   }
   check(child > 0, "fork");
   int status;
   check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 3,
         "reap fork child");
+  char cwd[64];
+  check(getcwd(cwd, sizeof cwd) && strcmp(cwd, "/") == 0, "parent cwd unchanged");
   check_self(getppid());
+  check_task_cwd();
+  say("fork child and parent can walk their task directories\n");
   say("fork child and parent each read their own stat\n");
   return 0;
 }
