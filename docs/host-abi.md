@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
@@ -81,6 +81,11 @@ a receipt.
 A symbol sidecar binds to a module whose diagnostics carry its source hash, through the function
 map. That holds for both paths: a module rewritten at load time maps its definitions past the
 imports the rewriter added.
+
+For programs prepared with the continuation fork profile, `runtime_proc.fork_reserve() -> i32`
+and `runtime_proc.fork_resume() -> i32` both return `-ENOSYS` until the kernel implements the
+fork transaction. On refusal, libc returns `-1` from `fork()` and sets `errno` to `ENOSYS`
+without suspending the caller.
 
 ## WASI clocks
 
@@ -278,8 +283,11 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
-  open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
-  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  open, as a FIN does: its next write succeeds and draws the reset. A TCP send on a socket that
+  never connected, bound and listening ones included, fails with `EPIPE` after any pending error,
+  as `sk_stream_wait_connect` does, where a Unix stream send fails with `ENOTCONN`. A fresh or
+  unconnected socket, neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after
+  a refused connect.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not

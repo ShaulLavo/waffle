@@ -1,15 +1,17 @@
 import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js"
 import type { DescriptorTable } from "../../core/descriptors.js"
 import { PipeDirection } from "../../core/slot-kind.js"
+import { ExecutionUnwind } from "../../core/unwind.js"
 import { PipeEndpoint } from "../../proc/pipes.js"
 import { controlWait } from "../../proc/control.js"
+import { errorInstance } from "../../proc/start-diagnostic.js"
 import {
   DataViewConstructor,
   dataViewGetUint32,
   isInstance,
   wasmMemoryBuffer,
 } from "../../proc/intrinsics.js"
-import type { ResultName } from "./cells.js"
+import { Result, type ResultCode } from "./cells.js"
 import type { OperationWriter } from "./writer.js"
 
 export { createOperationWriters } from "./writer.js"
@@ -17,9 +19,9 @@ export { createOperationWriters } from "./writer.js"
 type Poll = (...args: number[]) => number
 const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE
 
-function pollResult(result: number): ResultName {
-  if (result === 1) return "completed"
-  return result === 0 ? "signalPending" : "pollError"
+function pollResult(result: number): ResultCode {
+  if (result === 1) return Result.completed
+  return result === 0 ? Result.signalPending : Result.pollError
 }
 
 function qualifyingPipe(
@@ -50,19 +52,9 @@ export function observePipePoll(options: {
   readonly memory: () => WebAssembly.Memory | undefined
   readonly descriptors: DescriptorTable
   readonly checkActive: () => void
-  readonly stopped: (error: unknown) => boolean
 }) {
-  const { writer, entered, memory, descriptors, checkActive, stopped } = options
+  const { writer, entered, memory, descriptors, checkActive } = options
   let qualified = false
-  let guardStopped = false
-  function guard(): void {
-    try {
-      checkActive()
-    } catch (error) {
-      guardStopped = stopped(error)
-      throw error
-    }
-  }
   function pollObserved(
     poll: Poll,
     ptr: number,
@@ -73,13 +65,13 @@ export function observePipePoll(options: {
     if (count !== 1 || timeout !== -1 || !entered() || !qualifyingPipe(memory(), descriptors, ptr))
       return poll(ptr, count, timeout, out)
     qualified = true
-    guardStopped = false
     try {
       const result = poll(ptr, count, timeout, out)
       writer.settle(pollResult(result))
       return result
     } catch (error) {
-      writer.settle(guardStopped ? "processStop" : "pollError")
+      // A fatal signal can reach the poll rescan after the wait guard has returned.
+      writer.settle(errorInstance(error, ExecutionUnwind) ? Result.processStop : Result.pollError)
       throw error
     } finally {
       qualified = false
@@ -87,10 +79,10 @@ export function observePipePoll(options: {
   }
   return {
     wait(ms: number, word: Int32Array, expected: number): void {
-      guard()
+      checkActive()
       if (qualified) writer.begin()
       controlWait(word, 0, expected, ms)
-      guard()
+      checkActive()
     },
     wrap(poll: Poll): Poll {
       return (ptr, count, timeout, out) => pollObserved(poll, ptr!, count!, timeout!, out!)

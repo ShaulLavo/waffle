@@ -1,0 +1,114 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import {
+  compilePythonWasi,
+  familyRecipe,
+  stagePythonPayload,
+  withPythonWorkspace,
+  type PythonExecute,
+} from "../../packages/python/scripts/build-python.ts"
+import { wasiBuildConfiguration, wasiSysrootCommand } from "../program-build-tools.ts"
+import { optimizeProgram, programCOptimizationFlags } from "../program-optimize.ts"
+
+import { gates, intrinsic, suspend } from "./guest.ts"
+
+export const program = { Dash: "dash", Python: "python" } as const
+export type Program = (typeof program)[keyof typeof program]
+
+const dashUrl = "https://deb.debian.org/debian/pool/main/d/dash/dash_0.5.12.orig.tar.gz"
+const dashDigest = "6a474ac46e8b0b32916c4c60df694c82058d3297d8b385b74508030ca4a8f28a"
+const forkFlag = "-D_WAFFLE_CONTINUATION_FORK"
+
+function forkObject() {
+  const { processObject } = wasiBuildConfiguration(familyRecipe)
+  return resolve(dirname(processObject), "waffle-continuation-fork.o")
+}
+
+// Only the WASI configure step needs to see fork. The family's normal build
+// interpreter, pybuilddir generation, startup audit and inventory checks still run.
+const buildPython: PythonExecute = (command, args, options) => {
+  const host = args.indexOf("--host-runner")
+  if (host < 0) return execFileSync(command, args, options)
+  const runner = `${process.execPath} --disable-warning=ExperimentalWarning ${resolve(import.meta.dirname, "guest.ts")} {CHECKOUT} {ARGV0}`
+  const env = {
+    ...options.env,
+    CFLAGS: `${options.env.CFLAGS} ${forkFlag}`,
+    LDFLAGS: `${options.env.LDFLAGS} ${forkObject()}`,
+  }
+  return execFileSync(command, args.with(host + 1, runner), { ...options, env })
+}
+
+async function buildDash(work: string) {
+  const cwd = resolve(work, "dash")
+  mkdirSync(cwd)
+  const response = await fetch(dashUrl)
+  assert.ok(response.ok, `dash download failed: ${response.status}`)
+  const archive = Buffer.from(await response.arrayBuffer())
+  assert.equal(createHash("sha256").update(archive).digest("hex"), dashDigest)
+  execFileSync("tar", ["-xz", "--strip-components=1"], { cwd, input: archive })
+  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true })
+  const emulated = ["signal", "process-clocks", "getpid", "mman"]
+  const flags = config.cFlags.concat(
+    programCOptimizationFlags,
+    forkFlag,
+    emulated.map((lib) => `-D_WASI_EMULATED_${lib.toUpperCase().replace("-", "_")}`),
+  )
+  const env = {
+    ...process.env,
+    CC: `${config.linker} --target=${config.target} --sysroot=${config.sysroot}`,
+    CFLAGS: flags.join(" "),
+    LDFLAGS: config.cLinkFlags
+      .concat(
+        config.processObject,
+        forkObject(),
+        "-Wl,--max-memory=268435456",
+        "-Wl,-z,stack-size=8388608",
+        emulated.map((lib) => `-lwasi-emulated-${lib}`),
+      )
+      .join(" "),
+  }
+  execFileSync("./configure", [`--host=${config.target}`], { cwd, env, stdio: "inherit" })
+  const make = (...args: string[]) => execFileSync("make", args, { cwd, stdio: "inherit" })
+  make("-C", "src", "builtins.def", "CFLAGS=-O2")
+  make("-C", "src", "builtins.h")
+  // A fork-free script must never wait for children. Keep the missing wait3
+  // declaration local to the fixture and trap if the shell tries to use it.
+  const header = resolve(work, "wait.h")
+  writeFileSync(
+    header,
+    `struct rusage; __attribute__((import_module("${gates}"), import_name("wait3"))) int wait3(int *,int,struct rusage *);\n`,
+  )
+  make("-j2", `CFLAGS=${env.CFLAGS} -Dvfork=fork -include ${header} -D_PATH_TTY=\\\"/dev/tty\\\"`)
+  return resolve(cwd, "src/dash")
+}
+
+async function compile(work: string, output: string, name: Program) {
+  if (name === program.Dash) {
+    const [command, args] = wasiSysrootCommand(familyRecipe)
+    execFileSync(command, args, { stdio: "inherit" })
+    return buildDash(work)
+  }
+  const { guest, initialLib, host } = await compilePythonWasi(work, { execute: buildPython })
+  stagePythonPayload(initialLib, host, output)
+  return guest
+}
+
+export async function buildInputs(output: string, name: Program) {
+  await withPythonWorkspace(output, async (work) => {
+    const source = await compile(work, output, name)
+    optimizeProgram({
+      source,
+      destination: resolve(output, `${name}.wasm`),
+      verify(file) {
+        const imports = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(file)))
+        assert.ok(
+          imports.some((entry) => entry.module === intrinsic && entry.name === suspend),
+          `${name} did not link the continuation fork object`,
+        )
+      },
+    })
+  })
+}

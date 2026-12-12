@@ -107,17 +107,21 @@ function blockedProof(
     throw new Error("Blocked completion lacks an empty reply ring and held native result")
 }
 function retiredProof(victim: Record<string, unknown>, mode: Mode, late: boolean) {
+  const readerRetired =
+    victim.state === "terminal" &&
+    victim.retiredAck === true &&
+    victim.readerDisposed === true &&
+    victim.partial === false
+  const resourcesReleased =
+    victim.devices === 0 &&
+    victim.pending === 0 &&
+    victim.payloadBytes === 0 &&
+    victim.replayBusy === false &&
+    victim.presenter === false &&
+    victim.frame === false
   if (
-    victim.state !== "terminal" ||
-    victim.retiredAck !== true ||
-    victim.readerDisposed !== true ||
-    victim.partial !== false ||
-    victim.devices !== 0 ||
-    victim.pending !== 0 ||
-    victim.payloadBytes !== 0 ||
-    victim.replayBusy !== false ||
-    victim.presenter !== false ||
-    victim.frame !== false ||
+    !readerRetired ||
+    !resourcesReleased ||
     number(record(victim.commands).terminal) === 0 ||
     number(record(victim.replies).terminal) === 0
   )
@@ -184,20 +188,25 @@ function validatePhases(result: Record<string, unknown>, mode: Mode) {
   for (let index = 0; index < phases.length; index++) {
     const phase = phases[index]!,
       service = record(phase.service)
-    if (
+    const phaseMismatch =
       phase.name !== phaseNames[index] ||
       (index >= 2 && phase.pid !== phases[2]!.pid) ||
-      phase.peerPid !== phases[0]!.peerPid ||
+      phase.peerPid !== phases[0]!.peerPid
+    const serviceUncorrelated =
       service.realm !== live.realm ||
       typeof service.realm !== "string" ||
       !service.realm ||
       service.armed !== index >= 1 ||
       service.token !== result.token ||
-      service.mode !== mode ||
+      service.mode !== mode
+    const responseReused =
+      typeof service.responseId !== "string" || responses.has(service.responseId)
+    if (
+      phaseMismatch ||
+      serviceUncorrelated ||
       number(service.serial) <= serial ||
       number(service.at) <= at ||
-      typeof service.responseId !== "string" ||
-      responses.has(service.responseId)
+      responseReused
     )
       throw new Error("Stale or uncorrelated ownership snapshot")
     serial = number(service.serial)

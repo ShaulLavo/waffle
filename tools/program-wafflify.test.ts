@@ -13,8 +13,12 @@ import {
 } from "node:fs"
 import { dirname, relative, resolve } from "node:path"
 import { test } from "node:test"
+import { createRuntime } from "@waffle-os/runtime"
+import { defineProgramPackage, installPrograms } from "@waffle-os/runtime/programs"
+import { ENOSYS } from "../packages/waffle/core/control/errno.ts"
 import { InterruptProfile } from "../packages/waffle/core/interrupt-profile.ts"
-import { WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
+import { FORK_PROFILE, WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
+import { rewriteInterrupts } from "../packages/waffle/interrupt/rewriter.ts"
 import { INTERRUPT_REWRITER_REVISION } from "../packages/waffle/interrupt/rewriter-internal.ts"
 import {
   WASM_FATAL_IMPORT,
@@ -24,30 +28,35 @@ import {
 } from "../packages/waffle/memory/wasm-format.ts"
 import { guestModule } from "../packages/waffle/tests/threads-guest-module.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
-import { stagedProgramFiles, stageProgram } from "./program-build-tools.ts"
+import {
+  stagedProgramFiles,
+  stageProgram,
+  wasiBuildConfiguration,
+  wasiSysrootCommand,
+} from "./program-build-tools.ts"
 import { validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
 import {
   assertPreparedRevisions,
+  cargoExecutable,
   preparedImportsOf,
   preparedReceiptOf,
   preparedReference,
   wafflifyCacheIdentity,
+  wafflifyExecutable,
   wafflifyPreparation,
   type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
 
-/** The first staging run in a process builds the native CLI unless `WAFFLIFY_EXECUTABLE` names
- * one, and a cold checkout's release build outlasts Bun's five-second default. Any staging test
- * may run first, so each gets a hang cap that covers the build. */
-const staging = { timeout: 300_000 }
+// Build the native CLI before any test runs; see `wafflifyExecutable`.
+wafflifyExecutable()
 
-function scratch(run: (directory: string) => void) {
+function scratch<T>(run: (directory: string) => T): T {
   const parent = resolve(import.meta.dirname, "../.build")
   mkdirSync(parent, { recursive: true })
   const directory = mkdtempSync(resolve(parent, "wafflify-step-"))
   try {
-    run(directory)
+    return run(directory)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -69,7 +78,66 @@ function staged(directory: string, input: Uint8Array, emitSymbols = false) {
   return { receipt, output, bytes: readFileSync(output), optimized, strip, step: prepared }
 }
 
-test("staging prepares the stripped program and publishes its receipt module", staging, () => {
+// Link the actual libc implementation. A refused fork never reaches resume, so call that
+// import separately after saving errno to check both host refusals.
+function forkFixture(directory: string) {
+  const recipe = { root: repository, waffle: resolve(repository, "packages/waffle") }
+  const [command, args] = wasiSysrootCommand(recipe)
+  execFileSync(command, args)
+  const { linker, sysroot, target } = wasiBuildConfiguration(recipe)
+  const output = resolve(directory, "fork.wasm")
+  execFileSync(
+    linker,
+    [
+      `--target=${target}`,
+      `--sysroot=${sysroot}`,
+      "-D_WAFFLE_CONTINUATION_FORK",
+      "-Wl,--max-memory=268435456",
+      resolve(sysroot, "lib", target, "waffle-continuation-fork.o"),
+      "-o",
+      output,
+      "-x",
+      "c",
+      "-",
+    ],
+    {
+      input: `#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+__attribute__((import_module("runtime_proc"), import_name("fork_resume")))
+extern int __waffle_rp_fork_resume(void);
+int main(void) {
+  errno = 0;
+  pid_t result = fork();
+  int error = errno;
+  printf("%d %d %d\\n", (int)result, error, __waffle_rp_fork_resume());
+  return 0;
+}`,
+    },
+  )
+  const source = readFileSync(output)
+  assert.doesNotThrow(() => rewriteInterrupts(source))
+  return staged(directory, source)
+}
+
+// A cold build downloads and verifies the pinned sysroot before linking the guest.
+test("a prepared continuation fork returns -1 with ENOSYS", { timeout: 300_000 }, async () => {
+  const { bytes, step } = scratch(forkFixture)
+  assert.equal(step.receipt.fork, FORK_PROFILE)
+  const program = { path: "/bin/fork", source: async () => bytes, prepared: step.receipt }
+  const runtime = createRuntime()
+  try {
+    await installPrograms(runtime, [defineProgramPackage({ name: "fork", programs: [program] })])
+    const result = await runtime.spawn(program.path, []).result
+    assert.ok(result.exit?.kind === "exited")
+    assert.equal(result.exit.code, 0)
+    assert.equal(new TextDecoder().decode(result.stdout.bytes), `-1 ${ENOSYS} ${-ENOSYS}\n`)
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test("staging prepares the stripped program and publishes its receipt module", () => {
   scratch((directory) => {
     const { receipt, output, bytes, strip, step } = staged(directory, cappedWasiFixture)
     assert.equal(step.operation, wafflifyPreparation.kind)
@@ -101,7 +169,7 @@ test("staging prepares the stripped program and publishes its receipt module", s
   })
 })
 
-test("the step's validator refuses another tool, rewriter, receipt or profile", staging, () => {
+test("the step's validator refuses another tool, rewriter, receipt or profile", () => {
   scratch((directory) => {
     const { receipt, bytes, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const zero = { bytes: 8, sha256: "0".repeat(64) }
@@ -162,7 +230,7 @@ test("the step's validator refuses another tool, rewriter, receipt or profile", 
   })
 })
 
-test("a prepared program's symbols bind through the receipt's function map", staging, () => {
+test("a prepared program's symbols bind through the receipt's function map", () => {
   scratch((directory) => {
     const names = ["_start", "outer", "inner_trap"]
     const { receipt, output, bytes } = staged(directory, namedWasiFixture(names), true)
@@ -191,7 +259,7 @@ test("a prepared program's symbols bind through the receipt's function map", sta
   })
 })
 
-test("release refuses a packed program prepared under another wafflify revision", staging, () => {
+test("release refuses a packed program prepared under another wafflify revision", () => {
   scratch((directory) => {
     const { receipt, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const derivation = resolve(directory, "dist/program-program.json")
@@ -227,6 +295,50 @@ test("the step loads the runtime's source under Node, as the family builds run i
     revision: WAFFLIFY_REVISION,
     interruptRevision: INTERRUPT_REWRITER_REVISION,
   })
+})
+
+/** A test that builds the CLI cold in a fresh target directory. */
+const coldBuild = { timeout: 30 * 60_000 }
+
+test("staging runs the CLI where Cargo built it under a custom CARGO_TARGET_DIR", coldBuild, () => {
+  scratch((directory) => {
+    const target = resolve(directory, "target")
+    const script = `const { wafflifyExecutable, wafflifyPreparation } = await import(${JSON.stringify(
+      new URL("./program-wafflify.ts", import.meta.url).href,
+    )}); const { cappedWasiFixture } = await import(${JSON.stringify(
+      new URL("../packages/python/scripts/wasi-artifact-fixture.ts", import.meta.url).href,
+    )}); wafflifyPreparation.prepare(cappedWasiFixture); console.log(wafflifyExecutable());`
+    // Build instead of using a prebuilt CLI, so Cargo's own target directory is exercised.
+    const inherited = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => name !== "WAFFLIFY_EXECUTABLE"),
+    )
+    const output = execFileSync(process.execPath, ["--eval", script], {
+      encoding: "utf8",
+      env: { ...inherited, CARGO_TARGET_DIR: target },
+      stdio: ["ignore", "pipe", "inherit"],
+    })
+    const executable = output.trim().split("\n").at(-1)!
+    assert.equal(relative(target, executable).startsWith(".."), false, executable)
+    assert.ok(existsSync(executable), executable)
+  })
+})
+
+test("the CLI's path comes from Cargo's artifact message, not a fixed target directory", () => {
+  const messages = [
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "wafflify-core" },
+      executable: null,
+    }),
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "wafflify" },
+      executable: "/t/release/wafflify",
+    }),
+    JSON.stringify({ reason: "build-finished", success: true }),
+  ].join("\n")
+  assert.equal(cargoExecutable(messages, "wafflify"), "/t/release/wafflify")
+  assert.throws(() => cargoExecutable(messages, "absent"), /no executable for absent/)
 })
 
 const repository = resolve(import.meta.dirname, "..")
