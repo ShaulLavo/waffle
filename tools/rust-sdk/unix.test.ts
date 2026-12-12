@@ -95,7 +95,6 @@ async function testProcesses(bytes: Uint8Array<ArrayBuffer>) {
 
 async function verifyPrivateStd(directory: string) {
   const build = await stdCommands(directory, DEFAULT_WASI_TARGET)
-  const preparation = await loadWafflifyPreparation()
   for (const profile of profiles) {
     const bytes = await build({ project: "unix", bin: "waffle-unix", profile })
     verifyPrivateImports(bytes)
@@ -103,14 +102,14 @@ async function verifyPrivateStd(directory: string) {
     await testStartup(bytes)
     const processBytes = await build({ project: "process", bin: "process", profile, libc: true })
     verifyPrivateImports(processBytes)
-    if (profile === "release") {
-      for (const raw of [bytes, processBytes]) {
-        const prepared = preparation.prepare(stripWasmNames(raw))
-        verifyPrivateImports(new Uint8Array(prepared.bytes))
-      }
-    }
     await testProcesses(processBytes)
     await testSockets(await build({ project: "unix", bin: "sockets", profile }))
+    if (profile !== "release") continue
+    const preparation = await loadWafflifyPreparation()
+    for (const raw of [bytes, processBytes]) {
+      const prepared = preparation.prepare(stripWasmNames(raw))
+      verifyPrivateImports(new Uint8Array(prepared.bytes))
+    }
   }
 }
 

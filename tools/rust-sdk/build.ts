@@ -13,7 +13,15 @@ import { RUST_NIGHTLY, writeWaffleTarget } from "./target.ts"
 const root = resolve(import.meta.dir, "../..")
 const waffle = join(root, "packages/waffle")
 
-export async function commandToolchain(directory: string, target: WasiTarget, local?: string) {
+export function commandToolchain(directory: string, target: WasiTarget) {
+  const local =
+    target === WASI_THREADS_TARGET
+      ? process.env.WAFFLE_DEV_THREADS_SYSROOT
+      : process.env.WAFFLE_DEV_SYSROOT
+  return configureToolchain(directory, target, local)
+}
+
+async function configureToolchain(directory: string, target: WasiTarget, local?: string) {
   const installed = local
     ? localFixtureSysroot(target, local)
     : await pinnedFixtureSysroot(target, undefined)
@@ -59,7 +67,7 @@ export async function commandToolchain(directory: string, target: WasiTarget, lo
 }
 
 export async function buildMixed(directory: string, target: WasiTarget, cwd: string) {
-  const { spec, stem, env, map, lib } = await commandToolchain(directory, target)
+  const { spec, stem, env, map, lib } = await configureToolchain(directory, target)
   await runOwned(
     [
       "rustup",

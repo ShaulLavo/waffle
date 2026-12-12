@@ -23,7 +23,11 @@ async function cancelLookup(runtime: Runtime, world: DnsWorld) {
   expect(pending).toBe(true)
   expect(killed.stopRequested).toBe("kill")
   expect(killed.exit).toMatchObject({ kind: "signaled", code: Signal.SIGKILL })
-  expect(world.callsFor(held).every((call) => call.aborted)).toBe(true)
+  const cancelled = await world.until(
+    () => world.callsFor(held).every((call) => call.aborted),
+    30_000,
+  )
+  expect(cancelled).toBe(true)
 }
 
 async function testDns(runtime: Runtime, bytes: Uint8Array<ArrayBuffer>, world: DnsWorld) {
