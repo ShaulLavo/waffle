@@ -25,6 +25,9 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js"
+import { installFifo } from "./fifo-install.js"
+import type { StageContinuation } from "./stage-completions.js"
+import type { VfsOpenFile } from "../ofd.js"
 import type { FifoPipes, FifoTable } from "./fifo.js"
 import { ExecReservation, type ExecSelection, type ExecSnapshot } from "./exec-successor.js"
 import type { EndpointHoldHooks } from "./endpoint-holds.js"
@@ -78,6 +81,8 @@ export interface FsContext {
   alive: boolean
   /** Hidden from procfs until `publishProcess`: a spawn or exec successor that can still fail. */
   staged?: boolean
+  /** The action loop continues outside its authority turn. Cleared only on collection. */
+  continuation?: StageContinuation
   /** Present until a reserved exec context has been populated or rolled back. */
   exec?: ExecReservation
   /** Host port whose `spawnFds` created this record; cleared when a lane adopts it. */
@@ -220,7 +225,11 @@ interface ForkChildRecord {
   readonly borrowedSlotTable: SharedSlotTableWriter | undefined
 }
 
+type SuspendStage = (child: FsContext, parent: FsContext) => AbortSignal
+
 interface StageRunState {
+  readonly parent: FsContext
+  readonly suspend?: SuspendStage
   readonly guestFds: Map<number, StageGuestFdSpec>
   readonly virtualOfds: Map<bigint, StagedVirtualOfdMeta>
   readonly wasiRightsByKfd: Map<number, AliasRightsPair>
@@ -551,7 +560,7 @@ export class FsContextTable {
   ): FsContext {
     const proc = this.processes.get(context)
     if (mode === "adopt") {
-      if (proc?.alive && proc.pendingPort !== undefined) return proc
+      if (proc?.alive && proc.pendingPort !== undefined && !proc.continuation) return proc
       throw new VfsErrnoError(Errno.ESRCH, `No such context ${context}`)
     }
     this.assertUnusedContext(context)
@@ -585,7 +594,10 @@ export class FsContextTable {
    * drop `FD_CLOEXEC` descriptors before placing implicit runtime-managed preopens in ascending
    * fd order, and leave the parent untouched on failure (zero parent POSIX lock release).
    */
-  async stageContext(req: StageContextRequest): Promise<StageContextResult> {
+  async stageContext(
+    req: StageContextRequest,
+    suspend?: SuspendStage,
+  ): Promise<StageContextResult> {
     this.admitImage(req.image)
     const parent = this.resolveStageParent(req)
     this.assertUnusedContext(req.childContext)
@@ -627,6 +639,8 @@ export class FsContextTable {
     }
     await this.inheritHolds(parent, staged, fork ? undefined : stagedEndpointFds(req), fork)
     const runState: StageRunState = {
+      parent,
+      suspend,
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
       wasiRightsByKfd: new Map(),
@@ -666,6 +680,8 @@ export class FsContextTable {
         ...(stagedCwd === undefined ? {} : { stagedCwd }),
       }
     } catch (err) {
+      // A suspended action cannot join its own release. Its attachment retires it on settlement.
+      if (staged.continuation) throw err
       return rejectStage(err, this.retireContext(staged.context), fork)
     }
   }
@@ -690,7 +706,7 @@ export class FsContextTable {
     action: StageFileAction,
     runState: StageRunState,
   ): Promise<void> {
-    if (!staged.alive) {
+    if (!staged.alive || staged.continuation?.cancel.signal.aborted) {
       throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.context} is not active`)
     }
     switch (action.kind) {
@@ -795,12 +811,17 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`)
     }
     this.requireStageRootAuthority(staged, action.rootFd)
+    const rootCap =
+      action.rootFd === undefined
+        ? RIGHTS_ALL | RIGHTS_SET_MODE
+        : staged.fds.require(action.rootFd).grant.inheriting
     // Every staged open closes its kernel target before lookup. Only exact
     // actions also have a guest number to hide from aliases such as /dev/fd/N.
     if (action.guestFd !== undefined) runState.guestFds.delete(action.guestFd)
     staged.fds.closeIfCurrent(action.targetFd)
     runState.wasiRightsByKfd.delete(action.targetFd)
     const requestedRights = action.rights ?? openRightsForAccess(action.options.access)
+    const allowFifo = runState.suspend !== undefined
     const defaultWasi = openRequestedWasiRights(action.options.access, RIGHTS_ALL | RIGHTS_SET_MODE)
     const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base
     const wasiRightsInheriting = action.wasiRightsInheriting ?? defaultWasi.inheriting
@@ -831,16 +852,25 @@ export class FsContextTable {
             wasiRightsBase,
             wasiRightsInheriting,
           },
+          allowFifo,
         ),
       )
+      if ("fifo" in opened)
+        return this.installStageFifo(staged, runState, action, opened.fifo, rootCap)
       ofd = opened.ofd
       rights = opened.rights
       retain = opened.retain
       finalWasiRights = { base: opened.wasiRightsBase, inheriting: opened.wasiRightsInheriting }
     } else {
       const file = await this.withCwdRef(staged.context, (cwd) =>
-        this.engine.openPath(encodeBytePath(action.path), action.options, staged.caller, cwd),
+        this.engine.openPath(
+          encodeBytePath(action.path),
+          allowFifo ? { ...action.options, fifo: true } : action.options,
+          staged.caller,
+          cwd,
+        ),
       )
+      if (file.fifo) return this.installStageFifo(staged, runState, action, file, rootCap)
       ofd = new CanonicalOfd(
         { kind: "vfs", file },
         {
@@ -863,20 +893,69 @@ export class FsContextTable {
       })
       if (finalWasiRights) runState.wasiRightsByKfd.set(action.targetFd, finalWasiRights)
       else runState.wasiRightsByKfd.delete(action.targetFd)
-      if (action.guestFd !== undefined) {
-        const guestRights = finalWasiRights ?? { base: wasiRightsBase, inheriting: 0n }
-        runState.guestFds.set(action.guestFd, {
-          guestFd: action.guestFd,
-          flags: StageGuestFdFlag.IS_VFS,
-          ref: action.targetFd,
-          rightsBase: guestRights.base,
-          rightsInheriting: guestRights.inheriting,
-        })
-      }
+      this.bindStageGuestFd(
+        runState,
+        action,
+        finalWasiRights ?? { base: wasiRightsBase, inheriting: 0n },
+      )
     } catch (err) {
       if (!retain) await ofd.drop().catch(() => {})
       throw err
     }
+  }
+
+  private bindStageGuestFd(
+    state: StageRunState,
+    action: Extract<StageFileAction, { readonly kind: "open" }>,
+    grant: AliasRightsPair,
+  ): void {
+    if (action.guestFd === undefined) return
+    state.guestFds.set(action.guestFd, {
+      guestFd: action.guestFd,
+      flags: StageGuestFdFlag.IS_VFS,
+      ref: action.targetFd,
+      rightsBase: grant.base,
+      rightsInheriting: grant.inheriting,
+    })
+  }
+
+  private async installStageFifo(
+    staged: FsContext,
+    state: StageRunState,
+    action: Extract<StageFileAction, { readonly kind: "open" }>,
+    file: VfsOpenFile,
+    rootCap: bigint,
+  ): Promise<void> {
+    const { parent } = state
+    let signal: AbortSignal
+    try {
+      signal = staged.continuation?.cancel.signal ?? state.suspend!(staged, parent)
+    } catch (error) {
+      await file.close({ skipPosixRelease: true }).catch(() => {})
+      throw error
+    }
+    const requested = openRequestedWasiRights(action.options.access, rootCap)
+    const rights = action.rights ?? openRightsForAccess(action.options.access)
+    const base = rights === 0n ? 0n : requested.base & (action.wasiRightsBase ?? requested.base)
+    const fd = await installFifo(this, {
+      file,
+      context: parent.context,
+      options: action.options,
+      nonBlock: action.nonBlock,
+      cloexec: action.cloexec,
+      signal,
+      authorize: () => ({ base, inheriting: 0n }),
+      commit(ofd, options) {
+        if (!staged.alive || !parent.alive) throw new VfsErrnoError(Errno.ESRCH)
+        return staged.fds.installAt(action.targetFd, ofd, {
+          ...options,
+          rights: options.rights! & rights,
+        })
+      },
+    })
+    const { grant } = staged.fds.require(fd)
+    state.wasiRightsByKfd.set(fd, grant)
+    this.bindStageGuestFd(state, action, grant)
   }
 
   private async installStagePreopens(
@@ -1064,7 +1143,7 @@ export class FsContextTable {
   /** Make a live staged record visible. A record that already exited stays gone. */
   publishProcess(context: number): void {
     const proc = this.processes.get(context)
-    if (!proc?.alive || !proc.staged || proc.exec) return
+    if (!proc?.alive || !proc.staged || proc.exec || proc.continuation) return
     proc.staged = false
     proc.fds.commitStaged()
   }
@@ -1529,6 +1608,11 @@ export class FsContextTable {
     const { context } = proc
     for (const listener of Array.from(this.leavingListeners)) listener(proc)
     proc.alive = false
+    if (proc.continuation) {
+      proc.continuation.cancel.abort()
+      await proc.continuation.task.catch(() => {})
+      proc.continuation = undefined
+    }
     proc.exec = undefined
     for (const listener of Array.from(this.contextReleaseListeners)) {
       listener(proc.contextKey)

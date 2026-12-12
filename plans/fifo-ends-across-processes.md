@@ -47,11 +47,14 @@ the parent writes the payload and closes the last writer. The child checks the b
 The page records the endpoint passively and the child’s filesystem lane serves it. The same
 `libc-pipe-fstat.c` fixture runs on Linux, Node and the three browser engines.
 
+The same fixture also spawns a child with an `addopen` action for FIFO stdin. A writer starts
+opening the FIFO only after the first file action creates a marker. It checks that the action
+after the FIFO open has not run yet. The child reads the payload and EOF. Neither end was open
+before the spawn began.
+
 Still open:
 
 - `cat < fifo` in bash reads a writer's bytes, and `exec 3<fifo; child` reads through fd 3.
-- A spawn file action that opens a FIFO (`posix_spawn_file_actions_addopen`) parks until a writer
-  arrives, as Linux's does in the child.
 
 ## 4. Tests deferred from FIFO open
 

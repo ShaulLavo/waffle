@@ -218,6 +218,7 @@ export class ProcessOwnerService {
 
   /** The realm is ending (a test's in-process owner): stop scanning lanes. */
   stop(): void {
+    this.cancelSpawns()
     this.continuations?.dispose()
     this.doorbell?.stop()
     this.doorbell = undefined
@@ -656,6 +657,11 @@ export class ProcessOwnerService {
   private reconcileRootLifecycles(root: OwnerRoot): void {
     reconcileOwnerGroupLifecycles(root, (outcome) => this.postSignalNotice(root.key, outcome))
     this.continuations?.reconcile(root)
+    if (!this.kernel?.hasPendingStages) return
+    for (const image of this.images.values()) {
+      if (image.root !== root || !image.spawnCancel) continue
+      if (!this.isImageCurrent(image)) image.spawnCancel.abort()
+    }
   }
 
   private resolveLiveImageRow(imageKey: number): ReturnType<typeof directoryState> | undefined {
@@ -749,7 +755,10 @@ export class ProcessOwnerService {
    */
   private releaseRoot(key: number): void {
     const root = this.roots.get(key)
-    if (root) this.continuations?.dispose(root)
+    if (root) {
+      this.cancelSpawns(root)
+      this.continuations?.dispose(root)
+    }
     root?.pipeDirectory.clear()
     root?.ttys.dispose()
     root?.timers?.dispose()
@@ -900,6 +909,14 @@ export class ProcessOwnerService {
     return this.roots.get(root.key) === root
   }
 
+  private cancelSpawns(root?: OwnerRoot): void {
+    for (const image of this.images.values()) {
+      if (root && image.root !== root) continue
+      const cancel = (image.spawnCancel ??= new AbortController())
+      cancel.abort()
+    }
+  }
+
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key)
@@ -909,6 +926,7 @@ export class ProcessOwnerService {
       image.lane.sampleUsage?.()
       image.lane.sampleUsage = undefined
       image.retired = true
+      image.spawnCancel?.abort()
       image.root.threads?.retire(key)
       this.threadSpawns?.retired(key)
       clearImagePark(image, true)
@@ -1416,6 +1434,7 @@ export class ProcessOwnerService {
   private faultOwner(error: unknown): void {
     if (this.faulted) return
     this.faulted = true
+    this.cancelSpawns()
     this.continuations?.dispose()
     this.doorbell?.stop()
     this.tick?.stop()

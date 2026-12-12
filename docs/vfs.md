@@ -185,9 +185,17 @@ bytes after that. The pipe stays charged to the root that made it: an end held i
 the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
 lives. Exec, spawn and fork carry a FIFO end by its kernel slot. Every copy refers to the one open
 file description, which holds the end's place in the reader and writer counts, so the other side
-sees end of file or `EPIPE` only when the last copy in any process closes. Every other open
-path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
-FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
+sees end of file or `EPIPE` only when the last copy in any process closes.
+
+A `posix_spawn` file action can open a FIFO. The kernel resolves the name once, so renaming or
+unlinking the FIFO while the action waits cannot redirect the open. The child owns the new end.
+If the FIFO needs a new pipe, the page charges it to the spawning process's root. The kernel
+keeps the unfinished child private and frees the owner's filesystem lane for other spawns and
+exits. A second spawn can therefore open the other end. If a later action fails, the kernel
+closes the child's ends before it reports the error.
+
+`O_EMPTY_PATH` and the page's own file calls still refuse a FIFO with `ENOTSUP`. A runtime
+whose page serves no pipes cannot create the backing pipe and returns `ENOTSUP` too.
 
 A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
 shares only its open description's offset. The lane that opens the file posts the offset's 8-byte

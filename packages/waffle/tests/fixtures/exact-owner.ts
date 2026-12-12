@@ -1,3 +1,4 @@
+import type { FifoPipes } from "../../vfs/kernel/fifo.js"
 import { RIGHTS_ALL } from "../../core/rights.js"
 import { ProcessIdentityAllocator } from "../../proc/identity.js"
 import {
@@ -32,13 +33,18 @@ export function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
 }
 
 export async function createExactOwnerHarness(options?: {
+  readonly fifoPipes?: FifoPipes
+  readonly onMessage?: (message: OwnerPageMessage) => void
   readonly machineId?: string
   readonly caller?: CallerContext
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void
 }) {
   const pinRegistry = new PinWordRegistry()
   const engine = new VfsEngine()
-  const processTable = new FsContextTable(engine, { pinRegistry })
+  const processTable = new FsContextTable(engine, {
+    pinRegistry,
+    fifoPipes: () => options?.fifoPipes,
+  })
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 })
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     useWaitAsyncDoorbell: true,
@@ -95,6 +101,7 @@ export async function createExactOwnerHarness(options?: {
   const owner = new ProcessOwnerService(
     {
       postMessage: (message: OwnerPageMessage) => {
+        options?.onMessage?.(message)
         if (message.type === "launch" && message.payload.kind === "spawn")
           payloads.push(message.payload)
         if (message.type === "fault") errors.push(message.message)

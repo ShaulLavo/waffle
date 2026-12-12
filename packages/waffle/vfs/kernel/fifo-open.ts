@@ -3,11 +3,11 @@
 // arrives when the rules say so, and hands back the end the new description holds.
 import { OpenAccess } from "../../core/open-access.js"
 import { Errno, VfsErrnoError } from "../errno.js"
-import type { FifoAccess, FifoEnd, FifoTable } from "../kernel/fifo.js"
-import { pipeEndpointId } from "../kernel/endpoint-resource.js"
-import { UNRESTRICTED_GRANT, type SlotGrant } from "../kernel/grant.js"
-import { CanonicalOfd, endpointInstallOptions, type SlotInstallOptions } from "../kernel/ofd.js"
-import { OfdResourceKind } from "../kernel/ofd-resource-kind.js"
+import type { FifoAccess, FifoEnd, FifoTable } from "./fifo.js"
+import { pipeEndpointId } from "./endpoint-resource.js"
+import { UNRESTRICTED_GRANT, type SlotGrant } from "./grant.js"
+import { CanonicalOfd, endpointInstallOptions, type SlotInstallOptions } from "./ofd.js"
+import { OfdResourceKind } from "./ofd-resource-kind.js"
 import type { VfsOpenFile } from "../ofd.js"
 import type { OpenOptions } from "../types.js"
 

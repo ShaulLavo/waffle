@@ -163,6 +163,8 @@ export interface OwnerImage {
   /** Per-lane park word woken on owner signal delivery and image retirement, cleared before `image-settled`. */
   park?: Int32Array
   retired: boolean
+  /** Shared by the spawns this image has waiting for a FIFO, created on first use. */
+  spawnCancel?: AbortController
   /**
    * A shared secondary's own signal mask, present only for a thread of a process row. Set from
    * its creator's mask at admission and changed only by the thread's own `signal_mask` calls.
@@ -282,6 +284,7 @@ const fail = (errno: number, message: string) => new ProcessError(errno, message
 export interface PreparedStage {
   cloned?: number[]
   staged?: StageContextResult
+  pendingKey?: bigint
   exactPlan?: ExactStagePlan
 }
 
@@ -348,16 +351,24 @@ export async function runStagePhase(
     )
     out.exactPlan = exactPlan
     if (forkChild !== undefined || exactPlan.needsKernelStage || host.kernel !== undefined) {
-      out.staged = await stageKernelContext(image, prepared, forkChild, cwdStaged, host.kernel, {
-        dropCloexec: options?.dropCloexec,
-        actions: exactPlan.kernelActions,
-        sourceFds: exactPlan.sourceKernelFds,
-        guestFds: exactPlan.initialGuestFds,
-      })
+      out.staged = await stageKernelContext(
+        image,
+        prepared,
+        forkChild,
+        cwdStaged,
+        host.kernel,
+        out,
+        {
+          dropCloexec: options?.dropCloexec,
+          actions: exactPlan.kernelActions,
+          sourceFds: exactPlan.sourceKernelFds,
+          guestFds: exactPlan.initialGuestFds,
+        },
+      )
     }
     if (exactPlan.deferredError) throw exactPlan.deferredError
   } else if (usesLegacyStageContext(prepared, forkChild)) {
-    out.staged = await stageKernelContext(image, prepared, forkChild, cwdStaged, host.kernel, {
+    out.staged = await stageKernelContext(image, prepared, forkChild, cwdStaged, host.kernel, out, {
       actions: prepared.stageActions,
       heldFds: forkChild === undefined ? stageHeldFds(prepared) : undefined,
     })
@@ -370,9 +381,9 @@ export async function runStagePhase(
 }
 
 /**
- * The owner's spawn: a prepare turn that nothing outside the owner can observe, at most one
- * SPAWN_FDS wait, and a commit turn that rechecks and then publishes the child in the
- * directory. Resolves to the child pid or a negative errno. Every failure path releases what
+ * Each claimed request keeps its image, generation and source id here across staging. A FIFO
+ * frees the authority turn but leaves the request claimed, so earlier actions cannot replay.
+ * Commit rechecks the image before publication. Every failure path releases what
  * it took, and the stamp unit last, once that release has settled.
  */
 export async function serveSpawn(
@@ -400,13 +411,16 @@ export async function serveSpawn(
     await runStagePhase(image, prepared, undefined, cwdStaged, host, stage)
   } catch (error) {
     const mayHold =
-      stage.cloned !== undefined || stage.staged !== undefined || kernelMayHoldClone(error)
+      stage.cloned !== undefined ||
+      stage.staged !== undefined ||
+      stage.pendingKey !== undefined ||
+      kernelMayHoldClone(error)
     await rollback(
       prepared,
       directory,
       mayHold,
-      stage.staged?.childContextKey,
-      false,
+      stage.staged?.childContextKey ?? stage.pendingKey,
+      stage.pendingKey !== undefined,
       undefined,
       host,
     )
@@ -430,7 +444,7 @@ export async function serveSpawn(
       directory,
       cloned !== undefined || staged !== undefined,
       staged?.childContextKey,
-      false,
+      stage.pendingKey !== undefined,
       armedRollback,
       host,
     )
@@ -495,6 +509,7 @@ function stageKernelContext(
   forkChild: OwnerActiveChildContext | undefined,
   includeCwd: boolean,
   kernel: LaneKernel | undefined,
+  out: PreparedStage,
   options: Pick<
     LaneStageContextOptions,
     "actions" | "sourceFds" | "guestFds" | "heldFds" | "dropCloexec"
@@ -518,7 +533,7 @@ function stageKernelContext(
     })
   }
   const { actions, sourceFds, guestFds, heldFds } = options
-  return kernel.stageContext({
+  const stage: LaneStageContextOptions = {
     ...(forkChild
       ? { parentContextKey: forkChild.childContextKey }
       : { parentContext: image.contextKey }),
@@ -536,6 +551,12 @@ function stageKernelContext(
     includeCwd,
     ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
     image: requestedImage(prepared.request.executable, prepared.request.argv),
+  }
+  if (forkChild || !actions?.length) return kernel.stageContext(stage)
+  return kernel.stageSpawnContext(stage, (key) => {
+    out.pendingKey = key
+    checkSource(image)
+    return (image.spawnCancel ??= new AbortController()).signal
   })
 }
 
@@ -647,12 +668,12 @@ async function rollback(
   directory: SharedArrayBuffer,
   cloned: boolean,
   stagedContextKey: bigint | undefined,
-  sameTask: boolean,
+  retireContext: boolean,
   armed: ArmedRowRollback | undefined,
   host: OwnerSpawnHost,
 ): Promise<void> {
   try {
-    await releasePreparedResources(prepared, cloned, stagedContextKey, sameTask, host)
+    await releasePreparedResources(prepared, cloned, stagedContextKey, retireContext, host)
   } finally {
     if (armed) {
       // Post-arming failure: settle STAMP_WITNESS strictly before freeing the phase-2 row.
@@ -666,7 +687,8 @@ async function rollback(
 
 /** The requester, its image and its job destination may all have changed since the last turn. */
 export function checkSource(image: OwnerImage): ReturnType<typeof directoryState> {
-  if (image.retired) throw fail(ProcessErrno.SRCH, "spawning image has retired")
+  if (image.retired || image.spawnCancel?.signal.aborted)
+    throw fail(ProcessErrno.SRCH, "spawning image has retired")
   const state = directoryState(image.handle)
   checkLiveParent(image, state)
   return state
@@ -1167,7 +1189,7 @@ function finalizeBindingEntry(
       live.resource !== ResourceKind.ENDPOINT)
   )
     return undefined
-  const mask = kernelRightsToWasiMask(live.rights, live.resource)
+  const mask = live.wasiRightsBase ?? kernelRightsToWasiMask(live.rights, live.resource)
   if (!state.needsStagedResource && state.existing) {
     if (replacedKernelFds.has(state.kernelFd)) return undefined
     return {

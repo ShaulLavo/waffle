@@ -436,6 +436,7 @@ function applyExactOpen(
   if (denied) return denied
   const rootInheriting = root!.rightsInheriting ?? 0n
   const requestedWasi = openRequestedWasiRights(action.options.access, rootInheriting)
+  const rights = openKernelRightsFor(action.options.access, rootInheriting)
   const existing = state.table.get(action.targetFd)
   const reuseInPlace = canReuseTargetKernelFd(state, existing)
   const targetKernelFd = reuseInPlace
@@ -448,7 +449,7 @@ function applyExactOpen(
     ...action,
     targetFd: targetKernelFd,
     rootFd: root!.kernelFd,
-    rights: openKernelRightsFor(action.options.access, rootInheriting),
+    rights: action.rights === undefined ? rights : rights & action.rights,
     wasiRightsBase: requestedWasi.base,
     wasiRightsInheriting: requestedWasi.inheriting,
     // OPEN needs both numbers to close the guest binding and any reused slot before lookup.

@@ -405,6 +405,10 @@ export const AuthorityOpcode = {
    * `slotTableSab` and rebinding `parentLaneId` iff still bound to `childContextKey`.
    */
   FORK_EXIT_CHILD: 0x105,
+  /** Ready child keys on this attachment as u64s. The result is the published wait sequence. */
+  STAGED_READY: 0x106,
+  /** Consume one completed spawn stage by child context key in arg0. */
+  COLLECT_STAGED: 0x107,
 } as const
 // Frozen in place for the same reason as VfsOpcode.
 objectFreeze(AuthorityOpcode)
@@ -428,6 +432,8 @@ export const StageContextFlagBit = objectFreeze({
   WITH_IMAGE: 1 << 9,
   /** The payload lists the fds whose held pipe ends the child keeps by slot (`endpointFds`). */
   WITH_ENDPOINT_FDS: 1 << 10,
+  /** Only spawn can release its turn while an open waits for a FIFO partner. */
+  MAY_PEND: 1 << 11,
 } as const)
 
 export const SpawnFdsFlagBit = objectFreeze({
@@ -646,6 +652,8 @@ export const ReplyFlagBit = objectFreeze({
    * verdict byte does, and the verdicts count only while the lane's claim succeeded.
    */
   RELEASE_HERE: 1 << 2,
+  /** STAGE_CONTEXT returned a child key to collect in a later authority turn. */
+  STAGE_PENDING: 1 << 3,
 } as const)
 
 export const ProbeFlagBit = objectFreeze({

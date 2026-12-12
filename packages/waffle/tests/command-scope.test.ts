@@ -1,3 +1,4 @@
+import { withFifoAdmission } from "./fixtures/staged-fifo.js"
 import { expect, test } from "bun:test"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { DescriptorTable } from "../core/descriptors.js"
@@ -521,6 +522,23 @@ test("a refused attach whose exit fails stays a cleanup failure and never confir
     expect(f.calls).toEqual([])
   } finally {
     release()
+    await f.close()
+  }
+})
+
+test("command stop waits for a blocked FIFO action to give back its admission", async () => {
+  const f = await fixture()
+  try {
+    await withFifoAdmission(f.root, async (release) => {
+      f.broker.stopCommandRoot(f.root)
+      expect(f.broker.checkCommandCleanup(f.root, true)).toBe(false)
+      await release()
+      await until(() => f.broker.checkCommandCleanup(f.root, true))
+    })
+    await f.broker.retireCommandRoot(f.root)
+    expect(Array.from(f.supervisor.table.values())).toEqual([])
+    expect(f.calls).toEqual([])
+  } finally {
     await f.close()
   }
 })

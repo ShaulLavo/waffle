@@ -1,4 +1,5 @@
-import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js"
+import { StageCompletions } from "../kernel/stage-completions.js"
+import { type AuthorityServer, dispatchAuthorityFrame } from "./authority-lane.js"
 import { KickFlag, atomicsWaitAsync } from "../../proc/intrinsics/host.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
 import { openFusedFirstChunk, readFusedChunk, type FusedOpening } from "./fused-read-file.js"
@@ -427,6 +428,9 @@ export class VfsKernelDispatcher {
       throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing")
     }
     const state = idleLane(view, port, serve, AUTHORITY_CONTEXT, -1n, 0n)
+    state.stages = new StageCompletions(this.processTable, () =>
+      wakeLaneWaiters(view.ctrl, undefined, port),
+    )
     this.attached.set(view.laneId, state)
     if (port) {
       port.onmessage = () => {
@@ -637,6 +641,9 @@ export class VfsKernelDispatcher {
     while (this.inFlightPromises.size > 0) {
       await Promise.allSettled(Array.from(this.inFlightPromises))
     }
+    // A takeover or shutdown must also join work that left its request to wait for a FIFO.
+    if (!this.admissionSealed) return
+    await Promise.all(Array.from(this.attached.values(), (lane) => lane.stages?.interruptPending()))
   }
 
   close(): Promise<void> {
@@ -709,6 +716,7 @@ export class VfsKernelDispatcher {
       this.trackRetiringTask(state.view.laneId, state.activeTask)
     }
     state.detached = true
+    state.stages?.close()
     if (this.attached.get(state.view.laneId) === state) this.attached.delete(state.view.laneId)
     if (this.pendingAttach.get(state.view.laneId) === state) {
       this.pendingAttach.delete(state.view.laneId)
@@ -931,7 +939,11 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    if (state.authority) return this.handleAuthority(state, state.authority, req)
+    if (state.authority) {
+      return dispatchAuthorityFrame(state, req, (res, bytes, flags) =>
+        this.finishOk(state, res, bytes, flags),
+      )
+    }
     if (req.opcode >= AuthorityOpcode.SPAWN_FDS) {
       throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may run authority opcodes")
     }
@@ -992,17 +1004,6 @@ export class VfsKernelDispatcher {
         }
       }
     }
-  }
-
-  /** The authority lane's two requests; anything else is refused with EBADF. */
-  private async handleAuthority(
-    state: AttachedLaneState,
-    serve: AuthorityServer,
-    req: RequestSnapshot,
-  ): Promise<void> {
-    const reply = new Int32Array(state.view.sab, state.view.payload.byteOffset)
-    const { res, replyBytes } = await serveAuthorityFrame(serve, req, reply, state.view.payload)
-    this.finishOk(state, res, replyBytes)
   }
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {

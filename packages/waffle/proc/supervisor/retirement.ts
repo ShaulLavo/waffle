@@ -1,7 +1,9 @@
+import { atomicsWaitAsync } from "../intrinsics/host.js"
 import { controlLoad } from "../control.js"
 import {
   directoryHasProcessSibling,
   directoryLogicalMembers,
+  directoryWake,
   idleDirectoryAdmission,
   isCollectedProcess,
   wakeDirectory,
@@ -153,6 +155,7 @@ export class ProcessRetirement {
   private readonly startListeners = new Map<number, Set<() => void>>()
   /** Per-process cleanup fences registered before exit publication (e.g. failed admission rollback). */
   private readonly processQuiescence = new Map<number, Promise<void>>()
+  private readonly fatalWatches = new Map<SharedArrayBuffer, Int32Array>()
   /** Process-wide fatal signal for each retired logical PID, kept across row collection and slot
    * reuse until consumers retire and directory admission is idle. */
   private readonly fatalLogicalSignals = new Map<
@@ -301,6 +304,8 @@ export class ProcessRetirement {
     this.jobListeners.clear()
     this.startListeners.clear()
     this.fatalLogicalSignals.clear()
+    for (const wake of this.fatalWatches.values()) Atomics.notify(wake, 0)
+    this.fatalWatches.clear()
   }
   notifyStart(pid: number): void {
     const listeners = this.startListeners.get(pid)
@@ -884,10 +889,25 @@ export class ProcessRetirement {
     if (this.fatalLogicalSignals.size === 0) return
     for (const [logicalPid, entry] of Array.from(this.fatalLogicalSignals)) {
       if (this.hasLogicalConsumer(logicalPid)) continue
-      if (entry.directory && idleDirectoryAdmission(entry.directory) === undefined) continue
+      if (entry.directory && this.awaitingAdmission(entry.directory)) continue
       this.fatalLogicalSignals.delete(logicalPid)
     }
   }
+  /** A spawn may roll back without publishing a row or prompting another broker pump. */
+  private awaitingAdmission(directory: SharedArrayBuffer): boolean {
+    const wake = directoryWake(directory)
+    const seen = Atomics.load(wake, 0)
+    if (idleDirectoryAdmission(directory) !== undefined) return false
+    if (this.fatalWatches.has(directory)) return true
+    this.fatalWatches.set(directory, wake)
+    void Promise.resolve(atomicsWaitAsync(wake, 0, seen).value).then(() => {
+      if (this.fatalWatches.get(directory) !== wake) return
+      this.fatalWatches.delete(directory)
+      this.pruneFatalLogicalSignals()
+    })
+    return true
+  }
+
   private releaseRetiredConsumer(record: ProcessRecord): void {
     if (record.retirement?.kind !== "complete") return
     const consumers = this.consumers.get(record.job)
