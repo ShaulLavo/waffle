@@ -6,7 +6,12 @@ import {
 } from "../../core/worker-exit-lock.js"
 import type { CallerContext } from "../../vfs/types.js"
 import { controlLoad, controlStore } from "../control.js"
-import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
+import {
+  directoryState,
+  isCollectedProcess,
+  peekDirectoryProcess,
+  wakeDirectory,
+} from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
 import {
@@ -444,12 +449,20 @@ export interface OwnerPage {
   reportError?(error: unknown): void
 }
 
-/**
- * The process owner's realm-independent state: adopted roots, registered images and the
- * kernel's authority lane. Each message is one turn; a spawn yields only around its kernel call.
- * A launch that cannot be posted to the page is a fault: the owner reports it and serves
- * nothing more, and the page terminates it.
- */
+function publishControllingTty(
+  directory: SharedArrayBuffer,
+  pid: number,
+  slot: number | undefined,
+): void {
+  const row = peekDirectoryProcess(directory, pid)
+  if (!row) return
+  try {
+    controlStore(row.controllingTty, 0, slot === undefined ? 0 : slot + 1)
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error
+  }
+}
+
 /** The root's row names the filesystem context its image runs in, as a spawn's row does. */
 function bindRootContext(
   directory: SharedArrayBuffer,
@@ -465,6 +478,12 @@ function bindRootContext(
   }
 }
 
+/**
+ * The process owner's realm-independent state: adopted roots, registered images and the
+ * kernel's authority lane. Each message is one turn; a spawn yields only around its kernel call.
+ * A launch that cannot be posted to the page is a fault: the owner reports it and serves
+ * nothing more, and the page terminates it.
+ */
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>()
   private readonly images = new Map<number, OwnerImage>()
@@ -601,6 +620,7 @@ export class ProcessOwnerService {
           allocateTransferId: () => this.nextTtyTransferId++,
           resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
           onSlotNotify: () => wakeRootTtyWaiters(this.roots.get(message.key)),
+          onControllingTty: (pid, slot) => publishControllingTty(message.directory, pid, slot),
         })
         const root: OwnerRoot = {
           key: message.key,

@@ -318,9 +318,9 @@ page count for size and resident. Its other five fields are zero, as in
 An image with no memory sample and a zombie report zero pages.
 
 `stat` reports CPU times and page faults as 0. Each process counts as one
-thread. A process's controlling terminal and its foreground group live in the process layer's
-TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
-`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
+thread. For a process with a controlling terminal, `stat` reports the device number of
+`/dev/pts/N` as `tty_nr` and the terminal's foreground process group as `tpgid`. Without a
+controlling terminal these fields read 0 and -1. `comm` has Linux's mode 0644,
 but `/proc` is read-only, so writing it fails with `EROFS`.
 
 The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,

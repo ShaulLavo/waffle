@@ -17,18 +17,6 @@ process open its own `comm` for writing, route the write to the owner, which cut
 and sets the image record's `comm` as `PR_SET_NAME` would, and fail `EINVAL` for any other
 process's.
 
-## `stat` reports no controlling terminal
-
-`stat`'s `tty_nr` is 0 and `tpgid` is -1 for every process, so `ps` shows `?` in its `TTY`
-column, and `ps -t pts/0` and `pgrep -t pts/0` find nothing. Linux's `do_task_stat` (`array.c`)
-prints the terminal's device number and its foreground group. Waffle has both: the TTY controller
-(`proc/tty/controller.ts`) keeps each process's controlling terminal and each terminal's foreground
-group, and devfs names a terminal's device number (`ptsDeviceNumber`). The controller lives with
-the process owner, and the filesystem kernel cannot read it. Fix: the owner writes the controlling
-terminal's slot into a word of the process's directory row when it changes, and the controller
-writes each terminal's foreground group into its slot of the TTY table, which the kernel already
-maps for devfs. `stat` reads both.
-
 ## CPU times are zeros
 
 `stat`'s `utime`, `stime`, `cutime` and `cstime` are 0, and so are the page-fault counters, so
@@ -86,3 +74,17 @@ Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU
 reports nothing about a CPU but the count, so each block holds only its `processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
+
+## A non-leader loses its controlling terminal on exit
+
+Linux keeps an unreaped child's terminal and foreground group until session detach, hangup
+or reap. Waffle clears the association at exit, so `ps` shows `?` for the zombie. Keep the
+numeric association through zombie state without holding a descriptor or filesystem lane.
+Check that reattaching or reusing the same terminal leaves a detached zombie detached.
+
+## Replace `@waffle-os/procps` with upstream procps-ng built for Waffle, reading `/proc`
+
+Unassigned follow-up. The current `packages/procps` host commands read a copied process snapshot.
+They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that package with upstream
+procps-ng running as a guest. Check its output against the Linux commands, including
+`ps -t pts/0` after acquiring and detaching a controlling terminal.
