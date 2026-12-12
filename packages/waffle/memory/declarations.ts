@@ -1,3 +1,4 @@
+import { THREAD_MAX_MEMORY_PAGES } from "./wasm-pages.ts"
 import {
   WASM_MEMORY_NAME,
   WasmCustomSection,
@@ -274,7 +275,7 @@ export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration |
     fail()
   const declaration = importedMemory!.declaration
   if (declaration.kind !== "shared") return fail()
-  const maximum = pages(Math.min(512, declaration.maximumPages))
+  const maximum = pages(Math.min(THREAD_MAX_MEMORY_PAGES, declaration.maximumPages))
   if (declaration.initialPages > maximum) fail()
   return Object.freeze({
     initialPages: declaration.initialPages,

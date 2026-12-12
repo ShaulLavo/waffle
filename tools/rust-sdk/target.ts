@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process"
 import { mkdir, writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { Ajv2020 } from "ajv/dist/2020.js"
-import { PAGE_BYTES } from "../../packages/waffle/memory/wasm-pages.ts"
+import { PAGE_BYTES, THREAD_MAX_MEMORY_PAGES } from "../../packages/waffle/memory/wasm-pages.ts"
 import { PROGRAM_MAX_MEMORY_BYTES } from "../program-build-tools.ts"
 import { DEFAULT_WASI_TARGET, WASI_THREADS_TARGET, type WasiTarget } from "../wasi-libc-install.ts"
 
@@ -10,7 +10,10 @@ export const RUST_NIGHTLY = "nightly-2026-09-15"
 
 const profiles = {
   [DEFAULT_WASI_TARGET]: { stem: "wasm32-unknown-waffle", maxBytes: PROGRAM_MAX_MEMORY_BYTES },
-  [WASI_THREADS_TARGET]: { stem: "wasm32-unknown-waffle-threads", maxBytes: 512 * PAGE_BYTES },
+  [WASI_THREADS_TARGET]: {
+    stem: "wasm32-unknown-waffle-threads",
+    maxBytes: THREAD_MAX_MEMORY_PAGES * PAGE_BYTES,
+  },
 } as const
 
 function rustcJson(...args: string[]): Record<string, unknown> {

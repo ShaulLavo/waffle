@@ -470,13 +470,25 @@ export function wasiCargoEnvironment(
   targetDirectory: string,
   options: WasiBuildOptions = {},
 ): Environment {
-  const env = recipeEnvironment(recipe)
-  const config = wasiBuildConfiguration(recipe, options)
-  const names = cargoTargetVariables(config.target)
+  return cargoCommandEnvironment(
+    recipeEnvironment(recipe),
+    resolve(recipe.root, targetDirectory),
+    wasiBuildConfiguration(recipe, options),
+  )
+}
+
+/** Scope the driver and C build flags to the guest even when Rust and Clang use different triples. */
+export function cargoCommandEnvironment(
+  env: Environment,
+  targetDirectory: string,
+  config: ReturnType<typeof wasiBuildConfiguration>,
+  rustTarget: string = config.target,
+): Environment {
+  const names = cargoTargetVariables(rustTarget)
   const result: Environment = {
     ...env,
     WASI_SDK_PATH: config.sdk,
-    CARGO_TARGET_DIR: resolve(recipe.root, targetDirectory),
+    CARGO_TARGET_DIR: targetDirectory,
     [names.linker]: config.linker,
     // This takes precedence over RUSTFLAGS and target config. Both native and
     // archived-source callers must receive exactly the same final link recipe.
@@ -486,6 +498,7 @@ export function wasiCargoEnvironment(
       .concat(config.cFlags)
       .join(" "),
   }
+  if (rustTarget !== config.target) result[names.ar] = resolve(config.sdk, "bin/llvm-ar")
   delete result.RUSTFLAGS
   delete result[names.rustflags]
   return result
