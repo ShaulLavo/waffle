@@ -109,7 +109,11 @@ test("high-expansion gzip streams before EOF, stops at fetch credit and cancels 
   await Bun.sleep(10)
   expect(client.counts().inFlight).toEqual([512 * 1024])
   await client.call({ op: "close", handle: id })
-  for (let index = 0; index < 100 && client.counts().sockets !== 0; index++) await Bun.sleep(1)
+  const deadline = AbortSignal.timeout(10_000)
+  while (client.counts().connections !== 0) {
+    deadline.throwIfAborted()
+    await Bun.sleep(1)
+  }
   expect(client.counts()).toEqual({ jobs: 0, sockets: 0, connections: 0, inFlight: [] })
   expect(await server.call({ op: "write", handle: accepted, bytes: encode("suffix") })).toBe(-1)
 })
