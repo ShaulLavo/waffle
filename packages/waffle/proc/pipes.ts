@@ -177,9 +177,16 @@ function ringSome(rings: readonly Ring[], predicate: (ring: Ring) => boolean): b
   for (let index = 0; index < rings.length; index++) if (predicate(rings[index]!)) return true
   return false
 }
-function ringEvery(rings: readonly Ring[], predicate: (ring: Ring) => boolean): boolean {
-  for (let index = 0; index < rings.length; index++) if (!predicate(rings[index]!)) return false
-  return true
+function openWriter(ring: Ring): boolean {
+  return ring.owner !== RING_UNOWNED && !ring.closed
+}
+function availableBytes(rings: readonly Ring[]): number {
+  let total = 0
+  for (let index = 0; index < rings.length; index++) {
+    const ring = rings[index]!
+    if (ring.owner !== RING_UNOWNED) total += ring.available
+  }
+  return total
 }
 function ringReduce(
   rings: readonly Ring[],
@@ -239,6 +246,7 @@ export class PipeState {
   private readonly bootstrap?: Int32Array
   private readonly reservationOwner: number
   private lastReader = 0
+  private lastWriter?: Ring
   readonly checkActive?: () => void
   readonly interrupted?: () => boolean
   readonly sharedDirectoryWake: boolean
@@ -444,7 +452,11 @@ export class PipeState {
   }
   eof(): boolean {
     const generation = atomicsLoad(this.control, PipeControl.GENERATION)
-    if (!ringEvery(this.writers, (ring) => ring.owner === 0 || ring.closed)) return false
+    const writer = ringFind(this.writers, openWriter)
+    if (writer) {
+      this.lastWriter = writer
+      return false
+    }
     // A child can reserve or reopen an earlier, already-scanned slot
     // before its parent closes a later slot. Validate the admission epoch so those two
     // observations cannot manufacture EOF while a reserved writer is still alive.
@@ -457,11 +469,7 @@ export class PipeState {
     return true
   }
   queued(): number {
-    return ringReduce(
-      this.writers,
-      0,
-      (total, ring) => total + (ring.owner !== 0 ? ring.available : 0),
-    )
+    return availableBytes(this.writers)
   }
   /** Bytes in writer rings, staged by the relay and in delivery rings. Readers must validate
    * the handoff generation because only the supervisor knows when these bytes are moving. */
@@ -469,13 +477,15 @@ export class PipeState {
     return (
       this.queued() +
       Math.max(0, atomicsLoad(this.control, PipeControl.STAGED)) +
-      ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
+      availableBytes(this.readers)
     )
   }
   /** A reader can see the last close before the supervisor stops delivery. Check writers first
    * so a final write cannot follow the byte count. A reopen or a move between rings invalidates
    * the observation. A nonblocking read must never wait for the supervisor to finish a move. */
   relayDrained(): boolean {
+    // Remember only where to look. A slot may close or change hands between a read and a poll.
+    if (this.lastWriter && openWriter(this.lastWriter)) return false
     const handoff = atomicsLoad(this.handoff, 0)
     if (handoff & 1) return false
     const generation = atomicsLoad(this.control, PipeControl.GENERATION)

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { PipeDirection } from "../core/slot-kind.js"
 import { PipeControl } from "../proc/pipe/control.js"
 import { SharedPipe } from "../proc/pipe/shared-pipe.js"
-import { PipeErrno, pipeRingOffset, type PipeController, type PipeEndpoint } from "../proc/pipes.js"
+import { PipeController, PipeErrno, pipeRingOffset, type PipeEndpoint } from "../proc/pipes.js"
 import { PipeRealm, plainRealm } from "./fixtures/pipe-interleave.ts"
 
 const controllers: PipeController[] = []
@@ -81,6 +81,30 @@ test("an unbound writer reservation keeps a relayed reader waiting", () => {
   expect(reader.tryRead([new Uint8Array(1)])).toBe(again)
   expect(reader.readiness()).toMatchObject({ readable: false, hangup: false, nbytes: 0 })
   kernel.release(reservation)
+  expectDrained(reader)
+})
+
+test("reads and polls recheck the writer slot across last close and reuse", () => {
+  const pipe = new PipeController({ relay: "manual", maxWriters: 2 })
+  controllers.push(pipe)
+  const reader = pipe.retain(1, PipeDirection.READ)
+  pipe.retain(2, PipeDirection.READ).close()
+  const first = pipe.retain(2, PipeDirection.WRITE)
+  const second = pipe.retain(3, PipeDirection.WRITE)
+  const output = new Uint8Array(1)
+  expect(pipe.mode).toBe("relay")
+  expect(reader.tryRead([output])).toBe(again)
+  first.close()
+  expect(reader.readiness()).toMatchObject({ readable: false, hangup: false, nbytes: 0 })
+  second.close()
+  expect(reader.tryRead([output])).toBe(0)
+
+  const next = pipe.retain(5, PipeDirection.WRITE)
+  expect(next.handle().slot).toBe(second.handle().slot)
+  expect(next.handle().incarnation).toBeGreaterThan(second.handle().incarnation)
+  expect(reader.readiness()).toMatchObject({ readable: false, hangup: false, nbytes: 0 })
+  next.close()
+  expect(reader.tryRead([output])).toBe(0)
   expectDrained(reader)
 })
 
