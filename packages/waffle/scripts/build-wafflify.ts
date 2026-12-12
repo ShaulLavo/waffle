@@ -19,7 +19,7 @@ function inputHash(root: string): string {
     "packages/waffle/scripts/build-wafflify.ts",
     "packages/waffle/tooling/program-tools-package.ts",
     "packages/waffle/memory/wafflify-limits.ts",
-    "packages/waffle/memory/charges.ts",
+    "packages/waffle/memory/wasm-pages.ts",
   ]
   for (const member of ["wafflify", "wafflify-cli", "wafflify-wasm"]) {
     const directory = `crates/${member}`

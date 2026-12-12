@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { InterruptProfile } from "../packages/waffle/core/interrupt-profile.ts"
 import { loadWafflify } from "../packages/waffle/interrupt/wafflify.ts"
+import { WasmForkImport, WasmImportModule, WasmOp } from "../packages/waffle/memory/wasm-format.ts"
 import {
   assembleWasmModule,
   I32,
@@ -21,12 +22,25 @@ const cli = wafflifyExecutable()
 const fork = assembleWasmModule({
   types: [
     [0x60, 2, I32, I32, 1, I32],
+    [0x60, 0, 1, I32],
     [0x60, 0, 0],
   ],
-  imports: [wasmName("wafflify").concat(wasmName("suspend"), [0, 0])],
-  startTypeIndex: 1,
-  startFuncIndex: 1,
-  body: [0].concat(i32Const(1024), i32Const(65536), [0x10, 0, 0x1a, 0x0b]),
+  imports: [
+    wasmName("wafflify").concat(wasmName("suspend"), [0, 0]),
+    wasmName(WasmImportModule.RuntimeProc).concat(wasmName(WasmForkImport.Reserve), [0, 1]),
+    wasmName(WasmImportModule.RuntimeProc).concat(wasmName(WasmForkImport.Resume), [0, 1]),
+  ],
+  startTypeIndex: 2,
+  startFuncIndex: 3,
+  body: [0, WasmOp.Call, 1, WasmOp.Drop].concat(i32Const(1024), i32Const(65536), [
+    WasmOp.Call,
+    0,
+    WasmOp.Drop,
+    WasmOp.Call,
+    2,
+    WasmOp.Drop,
+    WasmOp.End,
+  ]),
 })
 
 const cases = [
