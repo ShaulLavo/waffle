@@ -54,20 +54,19 @@ function aggregates(value: unknown): value is FairnessSnapshot["records"] {
     numbers(qualificationRecord(item), ["count", "totalMs", "maxMs"]),
   )
 }
+function arrayOf<T>(value: unknown, entry: (item: unknown) => item is T): value is T[] {
+  return Array.isArray(value) && value.every(entry)
+}
 function snapshot(value: unknown): value is FairnessSnapshot {
   const item = qualificationRecord(value)
   return (
     numbers(item, ["at", "epoch"]) &&
     typeof item.armed === "boolean" &&
     typeof item.overflow === "boolean" &&
-    Array.isArray(item.slices) &&
-    item.slices.every(slice) &&
-    Array.isArray(item.blobs) &&
-    item.blobs.every(blob) &&
-    Array.isArray(item.presents) &&
-    item.presents.every(present) &&
-    Array.isArray(item.queue) &&
-    item.queue.every(queue) &&
+    arrayOf(item.slices, slice) &&
+    arrayOf(item.blobs, blob) &&
+    arrayOf(item.presents, present) &&
+    arrayOf(item.queue, queue) &&
     aggregates(item.records) &&
     aggregates(item.native)
   )

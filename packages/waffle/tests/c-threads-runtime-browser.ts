@@ -167,14 +167,14 @@ export async function runCThreadsRuntime(
       memories: images.memories.size,
       tids: Array.from(images.tids.values()),
     }
-    const passed =
-      result.exit?.kind === "exited" &&
-      result.exit.code === 0 &&
-      output === "c-threads-ok\n" &&
+    const cleanExit =
+      result.exit?.kind === "exited" && result.exit.code === 0 && output === "c-threads-ok\n"
+    const everyChildThreadReturned =
       workers.threadImages === expectedChildren &&
       workers.started === expectedChildren &&
       workers.returned === expectedChildren &&
-      workers.tids.every((tid) => tid !== 1) &&
+      workers.tids.every((tid) => tid !== 1)
+    const sharedGuestAwaitingCollection =
       workers.memories === 1 &&
       sharedGuests.length === 1 &&
       sharedGuests.every(
@@ -187,13 +187,18 @@ export async function runCThreadsRuntime(
           item.fence === "passed" &&
           item.aliases.retained === 0 &&
           item.aliases.transferred === 0,
-      ) &&
-      workers.stopped === workers.workers &&
-      runtime.disposed &&
-      debt.passed &&
-      errors.length === 0 &&
+      )
+    const cleanTeardown =
+      workers.stopped === workers.workers && runtime.disposed && debt.passed && errors.length === 0
+    const sameDocumentControl =
       control.documentNonce === documentIdentity.nonce &&
       control.url === (globalThis.location?.href ?? "Bun")
+    const passed =
+      cleanExit &&
+      everyChildThreadReturned &&
+      sharedGuestAwaitingCollection &&
+      cleanTeardown &&
+      sameDocumentControl
     return {
       passed,
       selected,
