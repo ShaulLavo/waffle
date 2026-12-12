@@ -322,7 +322,7 @@ export class SharedMemoryLedger {
     this.sharedGuests = new SharedGuestBackings({
       isOpen: (runtime) => this.runtimes.has(runtime),
       construct: (runtime, shape, plan) =>
-        this.construct(runtime, "guest-memory", shape, null, () => this.allocateSharedGuest(plan)),
+        this.construct(runtime, "guest-memory", shape, () => this.allocateSharedGuest(plan)),
       holderOf: (value) => this.values.get(value),
       registerReceipt: (holder, target) => this.registerReceipt(holder, target),
     })
@@ -360,12 +360,8 @@ export class SharedMemoryLedger {
       sizing,
       groups: {
         control: (length) =>
-          this.construct(
-            runtime,
-            "control",
-            { kind: "fixed-buffer", length: bytes(length) },
-            null,
-            () => this.allocations.buffer({ kind: "fixed-buffer", length: bytes(length) }),
+          this.construct(runtime, "control", { kind: "fixed-buffer", length: bytes(length) }, () =>
+            this.allocations.buffer({ kind: "fixed-buffer", length: bytes(length) }),
           ),
         create: (shape, headroom) => this.group(runtime, idle, shape, headroom),
         retire: (backing, unmapped) => this.retireGroup(idle, backing, unmapped),
@@ -374,7 +370,7 @@ export class SharedMemoryLedger {
       },
       sharedGuests: { create: (input) => this.sharedGuests.create(runtime, input) },
       buffer: (label, shape) =>
-        this.construct(runtime, label, shape, null, () => this.allocations.buffer(shape)),
+        this.construct(runtime, label, shape, () => this.allocations.buffer(shape)),
       dataCapacity: (root, amount) => this.promiseCapacity(runtime, root, amount),
       ownsBuffer: (label, buffer) => {
         const holder = this.values.get(buffer)
@@ -557,23 +553,18 @@ export class SharedMemoryLedger {
     runtime: symbol,
     label: HolderLabel,
     shape: AllocationShape,
-    headroom: Headroom | null,
     create: () => T,
   ): T {
     const charged = chargeBytes(this.platform, shape)
-    const reserve = () => {
-      this.release(headroom)
-      this.capacity(charged)
-      return this.record(
-        runtime,
-        label,
-        shape,
-        shapeBytes(shape),
-        charged,
-        label === "memory-group" ? "pooled" : "runtime",
-      )
-    }
-    const provisional = headroom ? this.holders.transfer(reserve) : reserve()
+    this.capacity(charged)
+    const provisional = this.record(
+      runtime,
+      label,
+      shape,
+      shapeBytes(shape),
+      charged,
+      label === "memory-group" ? "pooled" : "runtime",
+    )
     let constructed = false
     try {
       const value = create()
@@ -619,9 +610,12 @@ export class SharedMemoryLedger {
       if (holder) holder.state = ChargeState.Live
       return previous
     }
-    const memory = this.construct(runtime, "memory-group", shape, headroom, () =>
-      this.allocations.memory(shape),
-    )
+    // Admission sees the provisional backing. Publish only after it succeeds or rolls back.
+    const create = () => {
+      this.release(headroom)
+      return this.construct(runtime, "memory-group", shape, () => this.allocations.memory(shape))
+    }
+    const memory = headroom ? this.holders.transfer(create) : create()
     return shape.kind === "fixed"
       ? { kind: "fixed", memory, pages: shape.pages, exposed: false }
       : { kind: "growable", memory, maximumPages: shape.maximumPages, exposed: false }
@@ -819,7 +813,7 @@ export class SharedMemoryLedger {
     )
     let state: SharedArrayBuffer
     try {
-      state = this.construct(runtime, "control", stateShape, null, () =>
+      state = this.construct(runtime, "control", stateShape, () =>
         this.allocations.buffer(stateShape),
       )
     } catch (error) {

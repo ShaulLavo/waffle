@@ -117,7 +117,10 @@ export class FilesystemBuffers {
     readonly unsubscribe: () => void
   }
 
-  constructor(private readonly reservations: RuntimeReservations | undefined) {
+  constructor(
+    private readonly reservations: RuntimeReservations | undefined,
+    private readonly exposeOnDelivery: boolean,
+  ) {
     if (!reservations) return
     const subscribe = reservationUpdates(reservations)
     if (!subscribe) return
@@ -145,12 +148,12 @@ export class FilesystemBuffers {
     return { memoryBytes, reservedBytes: this.publication.view }
   }
 
-  releaseKernelMemory(exposed: boolean): void {
+  releaseKernelMemory(sent: boolean): void {
     const publication = this.publication
     if (!publication) return
     publication.unsubscribe()
     this.publication = undefined
-    if (exposed) publication.charge.expose()
+    if (sent && this.exposeOnDelivery) publication.charge.expose()
     else publication.charge.release()
   }
 

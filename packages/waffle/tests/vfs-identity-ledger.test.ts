@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
-import { SharedFilesystem } from "../browser/shared-fs.js"
+import { SharedFilesystem } from "../adapter/host.js"
+import { runtimeKernelWorker } from "../browser/shared-fs.js"
 import {
   SharedMemoryAdmissionError,
   SharedMemoryLedger,
@@ -52,12 +53,17 @@ function withheldLedger(budgetBytes: number) {
   return { reservations: ledger.openRuntime(platform), collect }
 }
 
+function kernelSource(worker: object, embedder: boolean) {
+  const factory = () => worker as unknown as Worker
+  return embedder ? factory : runtimeKernelWorker(factory)
+}
+
 async function boundedFilesystem(embedderKernel = false) {
   const { reservations, collect } = withheldLedger(64 * 1024 * 1024)
   const Kernel = kernelWorkerClass()
   const kernel = new Kernel()
   const fs = new SharedFilesystem(
-    { storage: "memory", worker: () => kernel as unknown as Worker },
+    { storage: "memory", worker: kernelSource(kernel, embedderKernel) },
     undefined,
     reservations,
     embedderKernel,
@@ -84,7 +90,7 @@ const WORD_BYTES = BigUint64Array.BYTES_PER_ELEMENT
 test("meminfo refunds a cancelled handshake with finalization withheld", async () => {
   const { reservations } = withheldLedger(64 * 1024 ** 2)
   cleanups.push(() => reservations.dispose())
-  const buffers = new FilesystemBuffers(reservations)
+  const buffers = new FilesystemBuffers(reservations, true)
   const posts: string[] = []
   const worker = {
     postMessage(message: { type: string }) {
@@ -121,7 +127,7 @@ function refusingKernel(definite: boolean, embedder: boolean) {
   }
   if (definite) registerSendOrThrowPost(worker.postMessage)
   const fs = new SharedFilesystem(
-    { worker: () => worker as unknown as Worker },
+    { worker: kernelSource(worker, embedder) },
     undefined,
     reservations,
     embedder,
@@ -169,7 +175,7 @@ for (const embedder of [true, false]) {
       counter = config.reservedBytes
     }
     const fs = new SharedFilesystem(
-      { worker: () => worker as unknown as Worker },
+      { worker: kernelSource(worker, embedder) },
       undefined,
       reservations,
       embedder,
@@ -205,6 +211,52 @@ for (const embedder of [true, false]) {
   })
 }
 
+for (const [source, throws, owned] of [
+  ["embedder", false, false],
+  ["throwing embedder", true, false],
+  ["runtime", false, true],
+  ["throwing runtime", true, true],
+] as const) {
+  test(`meminfo public filesystem charges the retained init view by source (${source})`, async () => {
+    const { reservations, collect } = withheldLedger(64 * 1024 ** 2)
+    cleanups.push(() => reservations.dispose())
+    const Kernel = kernelWorkerClass()
+    const kernel = new Kernel()
+    let retained: SharedArrayBuffer | undefined
+    const post = kernel.postMessage.bind(kernel)
+    kernel.postMessage = (message) => {
+      if (message.type !== "init") return post(message)
+      const config: OwnedKernelInit = message.config
+      retained = config.reservedBytes?.buffer
+      if (throws) throw new Error("captured init")
+      post(message)
+    }
+    const factory = () => kernel as unknown as Worker
+    const worker = owned ? runtimeKernelWorker(factory) : factory
+    let reads = 0
+    const options = {
+      get worker() {
+        reads++
+        return worker
+      },
+    }
+    const fs = new SharedFilesystem(options, undefined, reservations)
+    cleanups.push(() => fs.dispose())
+    const before = reservations.snapshot().reservedBytes
+    if (throws) await expect(fs.ready()).rejects.toThrow("captured init")
+    else await fs.ready()
+    expect(reads).toBe(1)
+    if (!retained) throw new Error("Expected the owned init view")
+    const charge = reservations.charge("control", retained)!
+    await fs.dispose()
+    expect(charge.charged).toBe(!owned)
+    expect(before - reservations.snapshot().reservedBytes).toBe(owned ? WORD_BYTES : 0)
+    collect(retained)
+    expect(charge.charged).toBe(false)
+    expect(before - reservations.snapshot().reservedBytes).toBe(WORD_BYTES)
+  })
+}
+
 test("meminfo allocates a word only for a bounded ledger-issued handle", () => {
   const platform = declareSharedMemoryPlatform({ kind: "unbounded" })
   const ledger = new SharedMemoryLedger(platform)
@@ -221,10 +273,10 @@ test("meminfo allocates a word only for a bounded ledger-issued handle", () => {
     () => second.dispose(),
   )
   const adapter = { ...second }
-  expect(new FilesystemBuffers(first).kernelMemory()).toEqual({})
-  expect(new FilesystemBuffers(adapter).kernelMemory()).toEqual({ memoryBytes: 1024 })
+  expect(new FilesystemBuffers(first, false).kernelMemory()).toEqual({})
+  expect(new FilesystemBuffers(adapter, false).kernelMemory()).toEqual({ memoryBytes: 1024 })
   expect(ledger.snapshot().holders).toEqual([])
-  const owned = new FilesystemBuffers(second)
+  const owned = new FilesystemBuffers(second, false)
   expect(owned.kernelMemory().reservedBytes?.byteLength).toBe(WORD_BYTES)
   expect(ledger.snapshot().reservedBytes).toBe(0)
   expect(ledger.snapshot().holders.map((h) => h.declaredBytes)).toEqual([WORD_BYTES])
@@ -235,8 +287,8 @@ test("meminfo allocates a word only for a bounded ledger-issued handle", () => {
 test("meminfo subscriptions belong to individual filesystems sharing one handle", () => {
   const { reservations } = withheldLedger(64 * 1024 ** 2)
   cleanups.push(() => reservations.dispose())
-  const first = new FilesystemBuffers(reservations)
-  const second = new FilesystemBuffers(reservations)
+  const first = new FilesystemBuffers(reservations, false)
+  const second = new FilesystemBuffers(reservations, false)
   const a = first.kernelMemory().reservedBytes!
   const b = second.kernelMemory().reservedBytes!
   expect(a.buffer).not.toBe(b.buffer)

@@ -281,6 +281,30 @@ test("meminfo refunds headroom once when native construction fails", () => {
   owner.dispose()
 })
 
+test("meminfo failed resized construction keeps provisional admission private", () => {
+  const platform = bounded(2 * PAGE_BYTES)
+  let provisional: number | undefined
+  const ledger = new SharedMemoryLedger(platform, {
+    ...allocations,
+    memory() {
+      provisional = ledger.snapshot().reservedBytes
+      expect(owner.check(plan()).kind).toBe("refused")
+      throw new RangeError("resized native refusal")
+    },
+  })
+  const owner = ledger.openRuntime(platform)
+  const changes = observeCharges(owner)
+  const ticket = owner.admit({ ...plan(0), group: { create: owner.sizing.groupShape(1) } })
+  expect(() => owner.groups.create(owner.sizing.groupShape(2), ticket.group)).toThrow(
+    SharedMemoryAdmissionError,
+  )
+  ticket.abort()
+  expect(provisional).toBe(2 * PAGE_BYTES)
+  expect(ledger.snapshot().reservedBytes).toBe(0)
+  expect(changes).toEqual([0, PAGE_BYTES, 0])
+  owner.dispose()
+})
+
 test("meminfo keeps the consumed part of a control grant charged throughout settlement", () => {
   const platform = bounded()
   const owner = new SharedMemoryLedger(platform).openRuntime(platform)

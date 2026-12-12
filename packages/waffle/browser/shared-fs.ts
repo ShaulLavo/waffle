@@ -393,6 +393,7 @@ export class SharedFilesystem {
     )
     // Read once, before any Worker exists: a getter that throws then owns nothing to stop.
     const ownershipSignal = ownership?.signal
+    const workerSource = options.worker
     this.reservations = reservations
     this.allocateLane = reservations
       ? () =>
@@ -420,7 +421,9 @@ export class SharedFilesystem {
     // and return what was charged: nothing received it.
     let opfsIo: PageOpfsIo | undefined
     let mounts: ReturnType<typeof kernelMounts>
-    const buffers = new FilesystemBuffers(reservations)
+    // The init view goes directly to this source, even for callers outside createRuntime
+    // that never hand out process lanes. Classify the same source we actually start.
+    const buffers = new FilesystemBuffers(reservations, isEmbedderKernel(workerSource))
     this.filesystemBuffers = buffers
     try {
       this.allocator = createIdentityAllocator(buffers.allocator("control"))
@@ -430,7 +433,7 @@ export class SharedFilesystem {
       // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
       opfsIo =
         storage === StorageBackend.OPFS && !options.mounts
-          ? deriveOpfsWorker(options.worker)
+          ? deriveOpfsWorker(workerSource)
           : undefined
       mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount)
     } catch (error) {
@@ -440,7 +443,7 @@ export class SharedFilesystem {
     this.opfsIo = opfsIo
     let worker: Worker
     try {
-      worker = createModuleWorker(serviceWorkerSource(RuntimeService.Filesystem, options.worker))
+      worker = createModuleWorker(serviceWorkerSource(RuntimeService.Filesystem, workerSource))
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
       opfsIo?.mount.opfsPort.close()
@@ -1551,7 +1554,7 @@ export class SharedFilesystem {
 
   private finishKernelStop(): void {
     this.kernelStopped = true
-    this.filesystemBuffers.releaseKernelMemory(this.embedderKernel)
+    this.filesystemBuffers.releaseKernelMemory(kernelInitSent(this.host))
     this.kernelRetirement.resolve()
     this.spareLanes.length = 0
     this.spareSlotTables.length = 0

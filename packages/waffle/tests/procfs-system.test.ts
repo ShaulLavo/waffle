@@ -470,6 +470,64 @@ test("meminfo honors the public host adapter's budget without a private counter"
   )
 })
 
+const memoryMounts = [
+  { at: "/", type: "tmpfs" },
+  { at: "/proc", type: "procfs" },
+] as const
+
+test("meminfo owned client delivers the live counter to its kernel", async () => {
+  const worker = new Worker(new URL("../browser/fs-worker.ts", import.meta.url), { type: "module" })
+  cleanup.push(() => worker.terminate())
+  const reservedBytes = new BigUint64Array(new SharedArrayBuffer(BigUint64Array.BYTES_PER_ELEMENT))
+  const config: OwnedKernelInit = { mounts: memoryMounts, memoryBytes: smallBudget, reservedBytes }
+  const { client, ready } = VfsWorkerHostClient.createForOwner(config, worker)
+  await ready
+  cleanup.push(() => client.dispose())
+  for (const charge of [4097, 0]) {
+    Atomics.store(reservedBytes, 0, BigInt(charge))
+    expect(memoryFields(await client.readFile("/proc/meminfo"))).toEqual(
+      expectedFields(smallBudget, charge),
+    )
+  }
+})
+
+for (const method of ["create", "open"] as const) {
+  test(`meminfo public ${method} ignores extra config fields including a working counter`, async () => {
+    const reservedBytes = new BigUint64Array(
+      new SharedArrayBuffer(BigUint64Array.BYTES_PER_ELEMENT),
+    )
+    Atomics.store(reservedBytes, 0, BigInt(smallBudget))
+    const client = await publicMemoryClient(method, reservedBytes)
+    const read = async () => memoryFields(await client.readFile("/proc/meminfo"))
+    const initial = await read()
+    Atomics.store(reservedBytes, 0, 0n)
+    const expected = expectedFields(smallBudget, 0)
+    expect([initial, await read()]).toEqual([expected, expected])
+  })
+
+  test(`meminfo public ${method} ignores a malformed extra config field`, async () => {
+    const client = await publicMemoryClient(method, "unrelated metadata")
+    expect(memoryFields(await client.readFile("/proc/meminfo"))).toEqual(
+      expectedFields(smallBudget, 0),
+    )
+  })
+}
+
+async function publicMemoryClient(method: "create" | "open", reservedBytes: unknown) {
+  const worker = new Worker(new URL("../browser/fs-worker.ts", import.meta.url), { type: "module" })
+  cleanup.push(() => worker.terminate())
+  const config = { mounts: memoryMounts, memoryBytes: smallBudget, reservedBytes }
+  if (method === "open") {
+    const client = await VfsWorkerHostClient.open(config, { worker })
+    cleanup.push(() => client.dispose())
+    return client
+  }
+  const { client, ready } = VfsWorkerHostClient.create(config, { worker })
+  await ready
+  cleanup.push(() => client.dispose())
+  return client
+}
+
 test("meminfo rejects invalid budgets and counters outside a single fixed shared word", async () => {
   const length = BigUint64Array.BYTES_PER_ELEMENT
   const view = (size: number) => new BigUint64Array(new SharedArrayBuffer(size))

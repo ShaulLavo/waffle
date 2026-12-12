@@ -586,7 +586,17 @@ export class VfsWorkerHostClient {
     config: KernelWorkerInitConfig,
     options: { readonly worker: Worker },
   ): StartedKernelClient {
-    return VfsWorkerHostClient.start(config, options.worker, false, undefined)
+    // A structural config may carry unrelated properties, including the owned counter's key.
+    const init: KernelWorkerInitConfig = {
+      mounts: config.mounts,
+      devfsBootTimeNs: config.devfsBootTimeNs,
+      onBusy: config.onBusy,
+      reloadGraceMs: config.reloadGraceMs,
+      tmpfsBytes: config.tmpfsBytes,
+      memoryBytes: config.memoryBytes,
+      releaseTimeoutMs: config.releaseTimeoutMs,
+    }
+    return VfsWorkerHostClient.start(init, options.worker, false, undefined)
   }
 
   /**
