@@ -11,7 +11,7 @@ import {
 } from "../interrupt/admitted-store.js"
 import { INTERRUPT_REWRITER_REVISION } from "../interrupt/rewriter-internal.js"
 import { rewriteInterrupts } from "../interrupt/rewriter.js"
-import { emptyWasm } from "./interrupt-admitted-fixture.js"
+import { emptyWasm, ordinarySource } from "./interrupt-admitted-fixture.js"
 import { MemoryCacheStorage } from "./interrupt-cache-storage-fixture.js"
 
 const origin = "https://example.test"
@@ -21,7 +21,9 @@ test("identity binds revision, current rewrite options and resource limits", () 
   const id = interruptTransformId()
   expect(id).toContain(`interrupt-r${INTERRUPT_REWRITER_REVISION}-countdown-4096`)
   for (const limit of Object.values(ADMITTED_STORE_LIMITS)) expect(id).toContain(String(limit))
-  expect(admittedKey(origin, hash)).toBe(`${origin}/__waffle/admitted/${id}/${hash}.wasm`)
+  expect(admittedKey(origin, ordinarySource(hash))).toBe(
+    `${origin}/__waffle/admitted/${id}/${hash}.wasm`,
+  )
   expect(interruptTransformId({ ...ADMITTED_STORE_LIMITS, maxEntries: 1 })).not.toBe(id)
 })
 
@@ -29,8 +31,8 @@ test("stored bodies have exactly identity encoding, size and admitted digest hea
   const storage = new MemoryCacheStorage()
   const store = new CacheStorageAdmittedStore(storage, origin)
   const bytes = rewriteInterrupts(emptyWasm())
-  await store.put(hash, bytes)
-  const entry = (await store.open(hash))!
+  await store.put(ordinarySource(hash), bytes)
+  const entry = (await store.open(ordinarySource(hash)))!
   expect(Array.from(entry.response.headers.keys()).toSorted()).toEqual([
     "content-length",
     "content-type",
@@ -47,7 +49,7 @@ test("obsolete cleanup touches only the exact admitted cache prefix", async () =
   for (const name of ["waffle-admitted:other", "waffle-admitted-ish", "http-assets"])
     await storage.open(name)
   const store = new CacheStorageAdmittedStore(storage, origin)
-  await store.open(hash)
+  await store.open(ordinarySource(hash))
   expect(await storage.keys()).toEqual([
     "waffle-admitted-ish",
     "http-assets",
@@ -58,7 +60,7 @@ test("obsolete cleanup touches only the exact admitted cache prefix", async () =
 test("malformed metadata is removed instead of becoming a hit", async () => {
   const storage = new MemoryCacheStorage()
   const store = new CacheStorageAdmittedStore(storage, origin)
-  await store.open(hash)
+  await store.open(ordinarySource(hash))
   const cache = await storage.open(ADMITTED_CACHE_PREFIX + interruptTransformId())
   const good = {
     "content-type": "application/wasm",
@@ -74,9 +76,12 @@ test("malformed metadata is removed instead of becoming a hit", async () => {
     { ...good, [ADMITTED_DIGEST_HEADER]: "not-a-digest" },
   ]
   for (const headers of invalidHeaders) {
-    await cache.put(admittedKey(origin, hash), new Response(emptyWasm(), { headers }))
-    expect(await store.open(hash)).toBeUndefined()
-    expect(await cache.match(admittedKey(origin, hash))).toBeUndefined()
+    await cache.put(
+      admittedKey(origin, ordinarySource(hash)),
+      new Response(emptyWasm(), { headers }),
+    )
+    expect(await store.open(ordinarySource(hash))).toBeUndefined()
+    expect(await cache.match(admittedKey(origin, ordinarySource(hash)))).toBeUndefined()
   }
 })
 
@@ -84,28 +89,30 @@ test("entry and byte capacity evict FIFO, and oversized writes do not store", as
   const storage = new MemoryCacheStorage()
   const limits = { maxEntries: 2, maxEntryBytes: 8, maxTotalBytes: 12 }
   const store = new CacheStorageAdmittedStore(storage, origin, limits)
-  await store.put("oversize", new Uint8Array(9))
+  await store.put(ordinarySource("oversize"), new Uint8Array(9))
   expect(await storage.keys()).toEqual([])
-  await store.put("a", new Uint8Array(4))
-  await store.put("b", new Uint8Array(4))
-  await store.put("c", new Uint8Array(4))
-  expect(await store.open("a")).toBeUndefined()
-  expect(await store.open("b")).toBeDefined()
-  await store.put("d", new Uint8Array(8))
-  expect(await store.open("b")).toBeUndefined()
-  expect(await store.open("c")).toBeDefined()
-  await store.put("e", new Uint8Array(8))
-  expect(await store.open("c")).toBeUndefined()
-  expect(await store.open("d")).toBeUndefined()
-  expect(await store.open("e")).toBeDefined()
+  await store.put(ordinarySource("a"), new Uint8Array(4))
+  await store.put(ordinarySource("b"), new Uint8Array(4))
+  await store.put(ordinarySource("c"), new Uint8Array(4))
+  expect(await store.open(ordinarySource("a"))).toBeUndefined()
+  expect(await store.open(ordinarySource("b"))).toBeDefined()
+  await store.put(ordinarySource("d"), new Uint8Array(8))
+  expect(await store.open(ordinarySource("b"))).toBeUndefined()
+  expect(await store.open(ordinarySource("c"))).toBeDefined()
+  await store.put(ordinarySource("e"), new Uint8Array(8))
+  expect(await store.open(ordinarySource("c"))).toBeUndefined()
+  expect(await store.open(ordinarySource("d"))).toBeUndefined()
+  expect(await store.open(ordinarySource("e"))).toBeDefined()
 })
 
 test("the thirty-third production put evicts only the oldest key", async () => {
   const store = new CacheStorageAdmittedStore(new MemoryCacheStorage(), origin)
-  await Promise.all(Array.from({ length: 33 }, (_, i) => store.put(String(i), emptyWasm())))
-  expect(await store.open("0")).toBeUndefined()
-  expect(await store.open("1")).toBeDefined()
-  expect(await store.open("32")).toBeDefined()
+  await Promise.all(
+    Array.from({ length: 33 }, (_, i) => store.put(ordinarySource(String(i)), emptyWasm())),
+  )
+  expect(await store.open(ordinarySource("0"))).toBeUndefined()
+  expect(await store.open(ordinarySource("1"))).toBeDefined()
+  expect(await store.open(ordinarySource("32"))).toBeDefined()
 })
 
 test("storage errors are visible and a later operation can recover", async () => {
@@ -116,13 +123,13 @@ test("storage errors are visible and a later operation can recover", async () =>
   }
   const store = new CacheStorageAdmittedStore(storage, origin)
   performance.clearMeasures()
-  expect(await store.open(hash)).toBeUndefined()
-  await store.put(hash, emptyWasm())
-  await store.evict(hash)
+  expect(await store.open(ordinarySource(hash))).toBeUndefined()
+  await store.put(ordinarySource(hash), emptyWasm())
+  await store.evict(ordinarySource(hash))
   expect(performance.getEntriesByName("waffle:program:store-error")).toHaveLength(3)
   storage.open = open
-  await store.put(hash, emptyWasm())
-  expect(await store.open(hash)).toBeDefined()
+  await store.put(ordinarySource(hash), emptyWasm())
+  expect(await store.open(ordinarySource(hash))).toBeDefined()
 })
 
 test("unavailable streaming, caches and non-http origins preserve admission-only mode", () => {
@@ -161,7 +168,7 @@ test("eviction reserves mutation order before a later repair", async () => {
   const storage = new MemoryCacheStorage()
   const store = new CacheStorageAdmittedStore(storage, origin)
   const admitted = rewriteInterrupts(emptyWasm())
-  await store.put(hash, admitted)
+  await store.put(ordinarySource(hash), admitted)
   const digest = await crypto.subtle.digest("SHA-256", admitted)
   const hashing = spyOn(crypto.subtle, "digest").mockResolvedValue(digest)
   const cache = await storage.open(ADMITTED_CACHE_PREFIX + interruptTransformId())
@@ -174,9 +181,9 @@ test("eviction reserves mutation order before a later repair", async () => {
     return remove(key)
   })
   const writing = spyOn(cache, "put")
-  const removal = store.evict(hash)
+  const removal = store.evict(ordinarySource(hash))
   await entered.promise
-  const repair = store.put(hash, admitted)
+  const repair = store.put(ordinarySource(hash), admitted)
   try {
     // Drain resolved storage and digest jobs while deletion remains deliberately held.
     await new Promise<void>((resolve) => setImmediate(resolve))
@@ -184,7 +191,7 @@ test("eviction reserves mutation order before a later repair", async () => {
     release.resolve()
     await Promise.all([removal, repair])
     expect(writing).toHaveBeenCalledTimes(1)
-    expect(await store.open(hash)).toBeDefined()
+    expect(await store.open(ordinarySource(hash))).toBeDefined()
   } finally {
     release.resolve()
     await Promise.all([removal, repair])

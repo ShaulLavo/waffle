@@ -12,7 +12,12 @@ import {
   type AdmittedModuleStore,
 } from "../interrupt/admitted-store.js"
 import { rewriteInterrupts } from "../interrupt/rewriter.js"
-import { MemoryAdmittedStore, emptyWasm, tickWasm } from "./interrupt-admitted-fixture.js"
+import {
+  MemoryAdmittedStore,
+  ordinarySource,
+  emptyWasm,
+  tickWasm,
+} from "./interrupt-admitted-fixture.js"
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js"
 import { MemoryCacheStorage } from "./interrupt-cache-storage-fixture.js"
 import { hostileErrorField } from "./fixtures/hostile-error.js"
@@ -48,8 +53,8 @@ test("misses write admitted empty and loop modules without awaiting persistence"
     await store.stored
     expect(isInstrumented(module)).toBe(true)
     expect(store.puts).toBe(1)
-    const entry = store.entries.get(await sha256Hex(source))!
-    expect(isInstrumented(await WebAssembly.compile(entry.bytes))).toBe(true)
+    const entry = (await store.open(ordinarySource(await sha256Hex(source))))!
+    expect(isInstrumented(await WebAssembly.compile(await entry.response.arrayBuffer()))).toBe(true)
   }
   const held: AdmittedModuleStore = {
     open: async () => undefined,
@@ -127,7 +132,7 @@ test("a hit keeps countdown and fatal binding fresh per instance", async () => {
 
 async function rejectedEntry(bytes: Uint8Array<ArrayBuffer>, digest: string) {
   const store = new MemoryAdmittedStore()
-  store.entries.set(await sha256Hex(emptyWasm()), { bytes, digest })
+  await store.seed(await sha256Hex(emptyWasm()), bytes, digest)
   const validate = validations()
   expect(isInstrumented(await new InterruptModuleCache(16, store).compile(emptyWasm()))).toBe(true)
   expect(validate).toHaveBeenCalledTimes(2)
@@ -226,10 +231,10 @@ test("failed diagnostic clocks preserve valid compilation, invalid source and st
   await expect(new InterruptModuleCache().compile(new Uint8Array([0]))).rejects.toThrow(
     "Cannot instrument",
   )
-  await store.put("valid", rewriteInterrupts(emptyWasm()))
-  expect(await store.open("valid")).toBeDefined()
-  await store.evict("valid")
-  expect(await store.open("valid")).toBeUndefined()
+  await store.put(ordinarySource("valid"), rewriteInterrupts(emptyWasm()))
+  expect(await store.open(ordinarySource("valid"))).toBeDefined()
+  await store.evict(ordinarySource("valid"))
+  expect(await store.open(ordinarySource("valid"))).toBeUndefined()
   expect(() => cacheStorageAdmittedStore()).not.toThrow()
 })
 
@@ -285,7 +290,7 @@ test("a delayed eviction precedes its repair without blocking valid module publi
   const admitted = rewriteInterrupts(source)
   const cache = await storage.open(ADMITTED_CACHE_PREFIX + interruptTransformId())
   await cache.put(
-    admittedKey(origin, hash),
+    admittedKey(origin, ordinarySource(hash)),
     new Response(admitted, {
       headers: {
         "content-type": "application/wasm",
@@ -316,7 +321,7 @@ test("a delayed eviction precedes its repair without blocking valid module publi
     expect(writes).toHaveLength(1)
     release.resolve()
     await Promise.all(writes)
-    const repaired = await store.open(hash)
+    const repaired = await store.open(ordinarySource(hash))
     expect(repaired?.admittedSha256).toBe(await sha256Hex(admitted))
   } finally {
     release.resolve()

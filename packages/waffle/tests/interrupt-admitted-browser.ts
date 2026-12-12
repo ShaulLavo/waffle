@@ -1,7 +1,15 @@
-import { compileInterruptible } from "../interrupt/loader.js"
+import { InterruptProfile } from "../core/interrupt-profile.js"
+import { WafflifyCacheFixture } from "./wafflify-cache-fixture.js"
+import {
+  admittedModuleDiagnostics,
+  InterruptModuleCache,
+  compileInterruptible,
+} from "../interrupt/loader.js"
 import {
   ADMITTED_CACHE_PREFIX,
   ADMITTED_DIGEST_HEADER,
+  CacheStorageAdmittedStore,
+  RECEIPT_HEADER,
   admittedKey,
   interruptTransformId,
   programStage,
@@ -11,7 +19,11 @@ import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js"
 import { cancellation } from "./interrupt-browser.js"
 import { cleanInterruptWorkers, runWasiWorker, until } from "./interrupt-browser-control.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { ADMITTED_PROGRAM_PATH, ADMITTED_PROGRAM_TEXT } from "./interrupt-admitted-fixture.js"
+import {
+  ADMITTED_PROGRAM_PATH,
+  ADMITTED_PROGRAM_TEXT,
+  ordinarySource,
+} from "./interrupt-admitted-fixture.js"
 
 const PROGRAM_TIMEOUT_MS = 30_000
 
@@ -90,7 +102,7 @@ async function clear() {
 
 async function tamper(kind: "raw" | "digest" | "malformed") {
   const bytes = await source()
-  const key = admittedKey(location.origin, await sha256Hex(bytes))
+  const key = admittedKey(location.origin, ordinarySource(await sha256Hex(bytes)))
   const cache = await caches.open(ADMITTED_CACHE_PREFIX + interruptTransformId())
   const body = kind === "malformed" ? new Uint8Array([0, 1]) : bytes
   const digest = kind === "digest" ? "0".repeat(64) : await sha256Hex(body)
@@ -150,8 +162,83 @@ async function readModuleControl() {
   }
 }
 
+async function storedReceiptSizes() {
+  const receiptBytes = []
+  for (const profile of [InterruptProfile.Ordinary, InterruptProfile.Supervised]) {
+    const bucket = await caches.open(
+      ADMITTED_CACHE_PREFIX + interruptTransformId(undefined, profile),
+    )
+    for (const key of await bucket.keys()) {
+      const header = (await bucket.match(key))?.headers.get(RECEIPT_HEADER)
+      if (header) receiptBytes.push(header.length)
+    }
+  }
+  return receiptBytes
+}
+
+/** Both caches share the page's one store queue. Reload creates the whole pair afresh. */
+async function compareBackends({ rustFirst, prime }: { rustFirst: boolean; prime: boolean }) {
+  const greeting = await source()
+  const store = new CacheStorageAdmittedStore(caches, location.origin)
+  const probe = new WafflifyCacheFixture(store)
+  const ts = new InterruptModuleCache(4, store)
+  const rust = probe.cache()
+  const loop = interruptLoopFixture()
+  const results = []
+  const stages = (name: string) => performance.getEntriesByName("waffle:program:" + name)
+  try {
+    for (const cache of rustFirst ? [rust, ts] : [ts, rust]) {
+      performance.clearMeasures()
+      const first = await cache.compile(greeting)
+      check((await cache.compile(greeting)) === first, "same-page reuse lost")
+      const output = await runProgram(first)
+      const cpu = await cache.compile(loop)
+      const thread = await cache.compile(loop, InterruptProfile.Supervised)
+      check(
+        WebAssembly.Module.imports(thread).some((i) => i.name === "__waffle_wait32"),
+        "wrong thread profile",
+      )
+      if (prime) await until(() => stages("store-put").length === 3, "admitted writes")
+      const admissions = stages("admit").length
+      const hits = stages("store-verify").filter(
+        (s) => s instanceof PerformanceMeasure && s.detail?.result === "hit",
+      ).length
+      check(admissions === (prime ? 3 : 0) && hits === (prime ? 0 : 3), "wrong backend cache path")
+      const named = await cache.compile(greeting, InterruptProfile.Ordinary, {
+        symbolDiagnostics: true,
+      })
+      const nonce = admittedModuleDiagnostics(named)?.nonce
+      check(nonce && stages("admit").length === admissions, "diagnostic cache missed")
+      const interrupted = await cancellation(cpu, "tight-backedge", 2, 0)
+      results.push({
+        rust: cache === rust,
+        admissions,
+        hits,
+        nonce,
+        output: output.stdout,
+        status: interrupted.status,
+      })
+    }
+    check(probe.calls === (prime ? 3 : 0), "unexpected Wafflify reservation")
+    check(probe.reservations.snapshot().reservedBytes === 0, "Wafflify reservation survived")
+    const receiptBytes = await storedReceiptSizes()
+    check(receiptBytes.length === 3, "missing persisted receipts")
+    return { results, receiptBytes, reservations: probe.calls }
+  } finally {
+    probe.reservations.dispose()
+    await cleanInterruptWorkers()
+  }
+}
+
 /** @browserEntry */
 export const admittedHarness = {
+  compareBackends,
+  async clearProfiles() {
+    await clear()
+    await caches.delete(
+      ADMITTED_CACHE_PREFIX + interruptTransformId(undefined, InterruptProfile.Supervised),
+    )
+  },
   load,
   clear,
   tamper,

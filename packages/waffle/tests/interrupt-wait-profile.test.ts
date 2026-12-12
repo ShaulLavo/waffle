@@ -28,10 +28,10 @@ function persistent() {
   const backing = new CacheStorageAdmittedStore(storage, "https://example.test")
   const writes: Promise<void>[] = []
   const store: AdmittedModuleStore = {
-    open: (hash, profile) => backing.open(hash, profile),
-    evict: (hash, profile) => backing.evict(hash, profile),
-    put(hash, bytes, profile) {
-      const pending = backing.put(hash, bytes, profile)
+    open: (source) => backing.open(source),
+    evict: (source) => backing.evict(source),
+    put(source, bytes, receipt) {
+      const pending = backing.put(source, bytes, receipt)
       writes.push(pending)
       return pending
     },
@@ -58,8 +58,8 @@ test("source, compiled and persisted identities distinguish supervised waits fro
   expect(interruptTransformId()).not.toBe(
     interruptTransformId(ADMITTED_STORE_LIMITS, "supervised-thread"),
   )
-  expect(admittedKey("https://example.test", hash)).not.toBe(
-    admittedKey("https://example.test", hash, ADMITTED_STORE_LIMITS, "supervised-thread"),
+  expect(admittedKey("https://example.test", { hash, profile: "ordinary" })).not.toBe(
+    admittedKey("https://example.test", { hash, profile: "supervised-thread" }),
   )
   expect(names(await new InterruptModuleCache(16, data.store).compile(source))).toEqual(ordinary)
   expect(
@@ -71,8 +71,11 @@ test("persisted bytes with the wrong profile are rejected even with a valid body
   const source = interruptLoopFixture()
   const hash = await sha256Hex(source)
   const data = persistent()
-  await data.backing.put(hash, rewriteInterrupts(source, { profile: "supervised-thread" }))
-  await data.backing.put(hash, rewriteInterrupts(source), "supervised-thread")
+  await data.backing.put(
+    { hash, profile: "ordinary" },
+    rewriteInterrupts(source, { profile: "supervised-thread" }),
+  )
+  await data.backing.put({ hash, profile: "supervised-thread" }, rewriteInterrupts(source))
   const cache = new InterruptModuleCache(16, data.store)
   expect(names(await cache.compile(source))).toEqual(ordinary)
   expect(names(await cache.compile(source, "supervised-thread"))).toEqual(supervised)

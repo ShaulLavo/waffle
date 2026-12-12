@@ -23,11 +23,19 @@ import {
   programTime,
   sha256Hex,
   storeError,
+  storedReceipt,
+  type AdmittedSource,
   type AdmittedEntry,
   type AdmittedModuleStore,
 } from "./admitted-store.js"
 
 export { admittedModuleDiagnostics }
+
+const CompileSource = {
+  Store: "store",
+  Prepared: "prepared",
+  Wafflify: "wafflify",
+} as const
 
 export interface InterruptCompileOptions {
   /** Opt-in: append an ephemeral CSPRNG subsection-0 module name and record admission facts. */
@@ -35,7 +43,7 @@ export interface InterruptCompileOptions {
 }
 
 export interface InterruptModuleCacheOptions extends InterruptCompileOptions {
-  /** Opt in to Wafflify with an isolated cache until the persistent store changes revision. */
+  /** Opt into Wafflify. Only the packaged driver can share persistent storage. */
   readonly wafflify?: WafflifyPage
 }
 
@@ -103,7 +111,8 @@ interface RetainedModule {
 
 /** Process-independent producers and bounded completed retention.
  * Instances get fresh countdown globals and imports.
- * Registries retain resolved modules separately for their lifetime. Persistence holds bytes only.
+ * Registries retain resolved modules separately for their lifetime.
+ * Persistence holds unnamed bytes and, for Wafflify, their receipt.
  */
 export class InterruptModuleCache {
   private readonly active = new Map<string, ActiveCompilation>()
@@ -135,7 +144,10 @@ export class InterruptModuleCache {
       if (!Number.isSafeInteger(value) || value < 1)
         throw new RangeError("interrupt module cache limits must be positive integers")
     this.symbolDiagnostics = Boolean(options.symbolDiagnostics)
-    this.wafflify = options.wafflify
+    const driver = options.wafflify
+    if (driver) this.wafflify = { reservations: driver.reservations, url: driver.url }
+    // A custom driver can emit different bytes at the same tool revision.
+    if (this.wafflify?.url !== undefined) this.store = null
   }
 
   get revisionIndexSize(): number {
@@ -426,7 +438,7 @@ export class InterruptModuleCache {
   ): Promise<WebAssembly.Module> {
     try {
       const module = prepared
-        ? await loadPrepared(hash, bytes, profile, diagnostics, prepared)
+        ? await loadPrepared(bytes, diagnostics, prepared, CompileSource.Prepared)
         : await this.load(hash, bytes, profile, diagnostics)
       this.retain(key, module, bytes.byteLength)
       return module
@@ -479,20 +491,28 @@ export class InterruptModuleCache {
     diagnostics: boolean,
   ): Promise<WebAssembly.Module> {
     try {
+      const source = { hash, profile, wafflify: Boolean(this.wafflify) }
+      const reused = await this.reuse(source, bytes.length, diagnostics)
+      if (reused) return reused
+      const admitStart = programTime()
       if (this.wafflify) {
         const { pageWafflify } = await import("./wafflify.js")
         this.processWasm ??= pageWafflify(this.wafflify)
         const result = await this.processWasm(bytes, profile)
+        programStage("admit", admitStart, { bytes: bytes.length, source: CompileSource.Wafflify })
         const { receipt } = result
-        if (receipt.source.sha256 !== hash || receipt.source.bytes !== bytes.length)
-          throw new ExecutableFormatError("Wafflify receipt does not match the source")
+        checkSource(receipt, source, bytes.length)
         const digest = await sha256Hex(result.bytes)
         checkPrepared(receipt, digest, result.bytes, profile)
-        return await loadPrepared(digest, result.bytes, profile, diagnostics, receipt)
+        const module = await loadPrepared(
+          result.bytes,
+          diagnostics,
+          receipt,
+          CompileSource.Wafflify,
+        )
+        void this.persist(source, result.bytes, receipt)
+        return module
       }
-      const reused = await this.reuse(hash, profile, diagnostics)
-      if (reused) return reused
-      const admitStart = programTime()
       const admitted = rewriteInterruptsOwned(bytes, {
         profile,
         interval: INTERRUPT_INTERVAL,
@@ -510,7 +530,7 @@ export class InterruptModuleCache {
         const admittedSha256 = await sha256Hex(admitted)
         recordRewriteDiagnostics(module, hash, admittedSha256, admitted, profile, nonce)
       }
-      void this.persist(hash, admitted, profile)
+      void this.persist(source, admitted)
       return module
     } catch (error) {
       if (error instanceof WebAssembly.CompileError)
@@ -519,42 +539,42 @@ export class InterruptModuleCache {
     }
   }
 
-  private async evict(hash: string, profile: InterruptRewriteProfile): Promise<void> {
+  private async evict(source: AdmittedSource): Promise<void> {
     const start = programTime()
     try {
-      await this.store?.evict(hash, profile)
+      await this.store?.evict(source)
     } catch (error) {
       storeError("evict", start, error)
     }
   }
 
   private async persist(
-    hash: string,
+    source: AdmittedSource,
     admitted: Uint8Array<ArrayBuffer>,
-    profile: InterruptRewriteProfile,
+    receipt?: PreparedReceipt,
   ): Promise<void> {
     if (!this.store) return
     const start = programTime()
     try {
-      await this.store.put(hash, admitted, profile)
+      await this.store.put(source, admitted, receipt)
     } catch (error) {
       storeError("put", start, error, admitted.length)
     }
   }
 
   private async reuse(
-    hash: string,
-    profile: InterruptRewriteProfile,
+    source: AdmittedSource,
+    length: number,
     diagnostics: boolean,
   ): Promise<WebAssembly.Module | undefined> {
     if (!this.store) return undefined
     const start = programTime()
     try {
-      const entry = await this.store.open(hash, profile)
+      const entry = await this.store.open(source)
       programStage("store-open", start, { bytes: 0, result: entry ? "hit" : "miss" })
       if (!entry) return undefined
-      const module = await reuseEntry(entry, hash, profile, diagnostics)
-      if (!module) void this.evict(hash, profile)
+      const module = await reuseEntry(entry, source, length, diagnostics)
+      if (!module) void this.evict(source)
       return module
     } catch (error) {
       storeError("reuse", start, error)
@@ -667,6 +687,11 @@ function recordRewriteDiagnostics(
   return true
 }
 
+function checkSource(receipt: PreparedReceipt, source: AdmittedSource, length: number): void {
+  if (receipt.source.sha256 !== source.hash || receipt.source.bytes !== length)
+    throw new ExecutableFormatError("Wafflify receipt does not match the source")
+}
+
 /** The bytes and their profile must be the ones the receipt describes. */
 function checkPrepared(
   receipt: PreparedReceipt,
@@ -699,11 +724,10 @@ function preparedKind(receipt: PreparedReceipt): string {
  * cross-reload store are skipped: the fork profile is checked against the module, and every fact
  * the rewrite path records is recorded. Any mismatch is ENOEXEC. */
 async function loadPrepared(
-  hash: string,
   bytes: Uint8Array<ArrayBuffer>,
-  profile: InterruptRewriteProfile,
   diagnostics: boolean,
   receipt: PreparedReceipt,
+  source: typeof CompileSource.Prepared | typeof CompileSource.Wafflify,
 ): Promise<WebAssembly.Module> {
   const nonce = diagnostics ? randomModuleNonce() : undefined
   const compileInput = nonce ? appendModuleNameSection(bytes, nonce) : bytes
@@ -716,7 +740,17 @@ async function loadPrepared(
       throw new ExecutableFormatError(error.message, { cause: error })
     throw error
   }
-  programStage("compile", compileStart, { bytes: compileInput.length, source: "prepared" })
+  programStage("compile", compileStart, { bytes: compileInput.length, source })
+  return finishPrepared(module, bytes, receipt, nonce)
+}
+
+function finishPrepared(
+  module: WebAssembly.Module,
+  bytes: Uint8Array<ArrayBuffer>,
+  receipt: PreparedReceipt,
+  nonce?: string,
+): WebAssembly.Module {
+  const { profile } = receipt
   if (!hasRequiredImports(module, profile))
     throw new ExecutableFormatError(
       `Prepared program lacks the interrupt imports of the ${profile} profile`,
@@ -732,7 +766,7 @@ async function loadPrepared(
   if (nonce)
     recordAdmittedModuleDiagnostics(module, {
       sourceSha256: receipt.source.sha256,
-      admittedSha256: hash,
+      admittedSha256: receipt.output.sha256,
       profile,
       functions: receipt.functions,
       nonce,
@@ -740,105 +774,106 @@ async function loadPrepared(
   return module
 }
 
+/** Validate the unnamed bytes on the clone while the engine streams the original. */
+async function readStored(
+  entry: AdmittedEntry,
+  source: AdmittedSource,
+  length: number,
+  response: Response,
+) {
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  const digest = await sha256Hex(bytes)
+  if (digest !== entry.admittedSha256) throw new Error("Corrupt admitted bytes")
+  if (!source.wafflify) return { bytes }
+  if (bytes.length !== Number(response.headers.get("content-length")))
+    throw new Error("Incorrect stored Wafflify output length")
+  const receipt = await storedReceipt(response)
+  checkSource(receipt, source, length)
+  checkPrepared(receipt, digest, bytes, source.profile)
+  return { bytes, receipt }
+}
+
 async function reuseEntry(
   entry: AdmittedEntry,
-  sourceSha256: string,
-  profile: InterruptRewriteProfile,
+  source: AdmittedSource,
+  length: number,
   diagnostics: boolean,
 ): Promise<WebAssembly.Module | undefined> {
   const start = programTime()
+  let accepted = false
+  let size = 0
   try {
-    if (diagnostics) return await compileDiagnosticEntry(entry, sourceSha256, start, profile)
-    return await compileEntry(entry, start, profile)
+    const nonce = diagnostics ? randomModuleNonce() : undefined
+    const { module, bytes, receipt } = await compileEntry(entry, source, length, nonce)
+    size = bytes.length
+    if (receipt) finishPrepared(module, bytes, receipt, nonce)
+    else {
+      if (!hasRequiredImports(module, source.profile)) return undefined
+      if (
+        nonce &&
+        !recordRewriteDiagnostics(
+          module,
+          source.hash,
+          entry.admittedSha256,
+          bytes,
+          source.profile,
+          nonce,
+        )
+      )
+        return undefined
+      declareModuleMemory(module, bytes)
+      recordDefaultLauncherAbi(module, bytes, true)
+    }
+    accepted = true
+    return module
   } catch (error) {
     storeError("verify", start, error)
-    programStage("store-verify", start, { bytes: 0, result: "rejected" })
     return undefined
+  } finally {
+    programStage("store-verify", start, {
+      bytes: size,
+      result: accepted ? "hit" : "rejected",
+    })
   }
-}
-
-async function compileDiagnosticEntry(
-  entry: AdmittedEntry,
-  sourceSha256: string,
-  start: number | undefined,
-  profile: InterruptRewriteProfile,
-): Promise<WebAssembly.Module | undefined> {
-  const bytes = new Uint8Array(await entry.response.arrayBuffer())
-  const actualDigest = await sha256Hex(bytes)
-  if (actualDigest !== entry.admittedSha256) {
-    programStage("store-verify", start, { bytes: bytes.byteLength, result: "rejected" })
-    return undefined
-  }
-  const nonce = randomModuleNonce()
-  const named = appendModuleNameSection(bytes, nonce)
-  const compileStart = programTime()
-  const module = await WebAssembly.compile(named)
-  programStage("compile", compileStart, { bytes: named.byteLength, source: "store" })
-  const ok =
-    hasRequiredImports(module, profile) &&
-    recordRewriteDiagnostics(module, sourceSha256, actualDigest, bytes, profile, nonce)
-  if (ok) {
-    declareModuleMemory(module, bytes)
-    recordDefaultLauncherAbi(module, bytes, true)
-  }
-  programStage("store-verify", start, {
-    bytes: bytes.byteLength,
-    result: ok ? "hit" : "rejected",
-  })
-  return ok ? module : undefined
 }
 
 async function compileStored(response: Response): Promise<WebAssembly.Module> {
   const start = programTime()
   try {
     return await WebAssembly.compileStreaming(response)
+  } catch (error) {
+    storeError("compile-stored", start, error)
+    throw error
   } finally {
     programStage("compile", start, {
       bytes: Number(response.headers.get("content-length")),
-      source: "store",
+      source: CompileSource.Store,
     })
   }
 }
 
 async function compileEntry(
   entry: AdmittedEntry,
-  start: number | undefined,
-  profile: InterruptRewriteProfile,
-): Promise<WebAssembly.Module | undefined> {
-  const copy = entry.response.clone()
-  const results = await Promise.allSettled([
-    compileStored(entry.response),
-    copy.arrayBuffer().then(async (body) => {
-      const bytes = new Uint8Array(body)
-      return { bytes, digest: await sha256Hex(bytes) }
-    }),
-  ])
-  const compiled = results[0],
-    digest = results[1]
-  if (compiled.status === "rejected") storeError("compile-stored", start, compiled.reason)
-  if (digest.status === "rejected") storeError("verify", start, digest.reason)
-  const module = verified(compiled, digest, entry.admittedSha256, profile)
-  if (module && digest.status === "fulfilled") {
-    declareModuleMemory(module, digest.value.bytes)
-    recordDefaultLauncherAbi(module, digest.value.bytes, true)
+  source: AdmittedSource,
+  length: number,
+  nonce?: string,
+) {
+  if (nonce) {
+    const stored = await readStored(entry, source, length, entry.response)
+    const named = appendModuleNameSection(stored.bytes, nonce)
+    const start = programTime()
+    const module = await WebAssembly.compile(named)
+    programStage("compile", start, { bytes: named.byteLength, source: CompileSource.Store })
+    return { ...stored, module }
   }
-  programStage("store-verify", start, {
-    bytes: Number(copy.headers.get("content-length")),
-    result: module ? "hit" : "rejected",
-  })
-  return module
-}
-
-function verified(
-  compiled: PromiseSettledResult<WebAssembly.Module>,
-  digest: PromiseSettledResult<{ bytes: Uint8Array; digest: string }>,
-  expected: string,
-  profile: InterruptRewriteProfile,
-): WebAssembly.Module | undefined {
-  if (compiled.status !== "fulfilled" || digest.status !== "fulfilled") return undefined
-  if (digest.value.digest !== expected) return undefined
-  if (!hasRequiredImports(compiled.value, profile)) return undefined
-  return compiled.value
+  const copy = entry.response.clone()
+  const [compiled, verified] = await Promise.allSettled([
+    compileStored(entry.response),
+    readStored(entry, source, length, copy),
+  ])
+  if (compiled.status === "rejected") throw compiled.reason
+  if (verified.status === "rejected") throw verified.reason
+  return { ...verified.value, module: compiled.value }
 }
 
 let modules: InterruptModuleCache | undefined

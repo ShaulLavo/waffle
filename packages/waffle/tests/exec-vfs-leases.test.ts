@@ -17,11 +17,7 @@ import { Wasi } from "../core/wasi.js"
 import { installLibcProfile } from "../core/wasi/libc-profile.js"
 import { InterruptModuleCache } from "../interrupt/loader-internal.js"
 import { rewriteInterrupts } from "../interrupt/rewriter.js"
-import {
-  sha256Hex,
-  type AdmittedEntry,
-  type AdmittedModuleStore,
-} from "../interrupt/admitted-store.js"
+import { MemoryAdmittedStore } from "./interrupt-admitted-fixture.js"
 import { ForkPrecommitCache } from "../browser/process-broker/fork-precommit.js"
 import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js"
 import { ProcessABI } from "../proc/abi.js"
@@ -961,55 +957,27 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   // 7. CacheStorage reuse() attaches static ABI summary (rewritten: true) for BOTH
   //    a cached wrong-signature recognized import (rejected) AND a valid Preview 1 module (accepted),
   //    proving reuse() hit the store without falling back to fresh compile (0 new `put()` calls).
-  const storeEntries = new Map<string, { bytes: Uint8Array<ArrayBuffer>; admittedSha256: string }>()
-  let written = Promise.withResolvers<void>()
-  let openHits = 0
-  let putCalls = 0
-  const fakeStore: AdmittedModuleStore = {
-    async open(sourceSha256, profile = "ordinary"): Promise<AdmittedEntry | undefined> {
-      const saved = storeEntries.get(`${profile}:${sourceSha256}`)
-      if (!saved) return undefined
-      openHits++
-      return {
-        admittedSha256: saved.admittedSha256,
-        response: new Response(saved.bytes.slice(), {
-          headers: { "content-type": "application/wasm" },
-        }),
-      }
-    },
-    async put(sourceSha256, admitted, profile = "ordinary") {
-      putCalls++
-      storeEntries.set(`${profile}:${sourceSha256}`, {
-        bytes: admitted.slice(),
-        admittedSha256: await sha256Hex(admitted),
-      })
-      written.resolve()
-    },
-    async evict(sourceSha256, profile = "ordinary") {
-      storeEntries.delete(`${profile}:${sourceSha256}`)
-    },
-  }
+  const fakeStore = new MemoryAdmittedStore()
   const cache1 = new InterruptModuleCache(8, fakeStore)
   await cache1.compile(badSig, "ordinary")
-  await written.promise
-  expect(storeEntries.size).toBe(1)
-  expect(putCalls).toBe(1)
+  await fakeStore.stored
+  expect(await (await fakeStore.bucket()).keys()).toHaveLength(1)
+  expect(fakeStore.puts).toBe(1)
   const cache2 = new InterruptModuleCache(8, fakeStore)
   const reusedBadSig = await cache2.compile(badSig, "ordinary")
-  expect(openHits).toBe(1)
-  expect(putCalls).toBe(1) // MUST NOT fall back to fresh compile!
+  expect(fakeStore.hits).toBe(1)
+  expect(fakeStore.puts).toBe(1) // MUST NOT fall back to fresh compile!
   expect(reusedBadSig).toBeInstanceOf(WebAssembly.Module)
   expect(defaultLauncherAbiSummary(reusedBadSig)?.valid).toBe(false)
 
-  written = Promise.withResolvers<void>()
   const validSource = wasiCat()
   await cache1.compile(validSource, "ordinary")
-  await written.promise
-  expect(storeEntries.size).toBe(2)
-  expect(putCalls).toBe(2)
+  await fakeStore.stored
+  expect(await (await fakeStore.bucket()).keys()).toHaveLength(2)
+  expect(fakeStore.puts).toBe(2)
   const reusedValid = await cache2.compile(validSource, "ordinary")
-  expect(openHits).toBe(2)
-  expect(putCalls).toBe(2) // MUST NOT fall back to fresh compile!
+  expect(fakeStore.hits).toBe(2)
+  expect(fakeStore.puts).toBe(2) // MUST NOT fall back to fresh compile!
   expect(reusedValid).toBeInstanceOf(WebAssembly.Module)
   expect(defaultLauncherAbiSummary(reusedValid)?.valid).toBe(true)
   expect(inspectDefaultLauncherAbi(validSource, { rewritten: false }).valid).toBe(true)
