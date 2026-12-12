@@ -174,6 +174,9 @@ while the underlying behavior persists.
   now share one wait of up to ten seconds for that report. A refused start keeps the owner
   port open until retirement. If the report never arrives, the broker still retires an
   unclaimed bootstrap and keeps the memory charged without proof of exit.
+- **Open gap.** We have not reproduced a started Worker still connecting its port through
+  a busy page. A message round trip on the port would establish that it had connected before
+  the peer closed.
 - **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
   Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.
 
