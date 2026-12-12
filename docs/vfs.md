@@ -387,9 +387,9 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`. A live lookup or stat refreshes the inode owner. A file or link held across reap
-keeps that owner and its mode. The pid
-directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
+with `ESRCH`. A live lookup or stat refreshes the inode owner. A file, link or `task` directory held
+across reap keeps that owner and its mode. The `task` directory has two links once all threads
+are gone. The pid directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
 still reports size 0, so `SEEK_END` returns 0.
 
 An `exe` link reports size 0. A descriptor's `fd/N` link reports size 64 and mode

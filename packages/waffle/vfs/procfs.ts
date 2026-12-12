@@ -242,7 +242,7 @@ export class ProcfsDriver implements FilesystemDriver {
   /** Every entry's timestamps: the kernel's boot, on the clock `/proc` counts time with. */
   private readonly bootTimeNs: bigint
   private readonly dirCursors = new RetainedDirCursorTable()
-  // Only open files and links need an owner past reap. Never retain the row or descriptor table.
+  // Keep the last owner of open files, links and task lists, never a row or descriptor table.
   private readonly held = new Map<InodeId, { uid: number; gid: number; refs: number }>()
   private readonly system: ProcfsSystem
   /** The highest last pid reported, so `loadavg` and `stat` never report a lower one. */
@@ -293,7 +293,7 @@ export class ProcfsDriver implements FilesystemDriver {
     const proc = this.hooks.getProcess(binding.pid, { task: binding.task, caller: context })
     const shape = ENTRY_SHAPES[binding.tag]
     // Of Waffle's pid entries, only the pid directory uses Linux's pid_getattr root fallback.
-    // The fd directory needs a task. Files and links keep their last observed owner.
+    // The fd directory needs a task. Files, links and the task list keep their last owner.
     if (proc) return this.liveRecord(inode, binding.tag, proc)
     const owner = this.held.get(inode)
     if (owner) return this.shapedRecord(inode, shape, owner.uid, owner.gid, GONE_VERSION)
@@ -429,7 +429,9 @@ export class ProcfsDriver implements FilesystemDriver {
   releaseRevision(): void {}
   retainOpen(inode: InodeId, record?: InodeRecord): void {
     const binding = decodeProcIno(inode)
-    if (!binding || ENTRY_SHAPES[binding.tag].kind === NodeKinds.DIRECTORY) return
+    if (!binding) return
+    const { tag } = binding
+    if (tag !== TASK_DIRECTORY && ENTRY_SHAPES[tag].kind === NodeKinds.DIRECTORY) return
     const owner = this.held.get(inode)
     if (owner) {
       owner.refs++

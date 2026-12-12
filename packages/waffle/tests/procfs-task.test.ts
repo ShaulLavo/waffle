@@ -80,6 +80,28 @@ test("an exited thread leaves task immediately and an open file never follows a 
   await absent(`${TASK}/16`)
 })
 
+test("a held task directory keeps its owner and two links after reap", async () => {
+  const { rows, leader, table, engine, absent } = await group()
+  const owner = { uid: 501, gid: 502 }
+  table.setCaller(PID, { ...ROOT_CALLER, ...owner })
+  const tasks = await engine.openPath(
+    encodeBytePath(TASK),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  )
+  cleanup.push(() => tasks.close())
+  rows.exit(leader)
+  expect(await tasks.stat()).toMatchObject({ ...owner, nlink: 3n })
+  rows.reap(leader)
+  await absent(TASK)
+  expect(await tasks.stat()).toMatchObject({ ...owner, nlink: 2n, size: 0n })
+  const driver = engine.wasiOpsHost().getMount(tasks.mountId)!.driver
+  await tasks.close()
+  await expect(driver.getattr(ROOT_CALLER, tasks.inode)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  })
+})
+
 test("a held task file retains its refreshed owner while the task directory loses a link", async () => {
   const { rows, leader, table, engine, absent } = await group()
   const thread = rows.thread(leader, TID)
