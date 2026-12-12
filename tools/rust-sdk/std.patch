@@ -1,0 +1,816 @@
+diff --git a/backtrace/src/backtrace/mod.rs b/backtrace/src/backtrace/mod.rs
+index 2a36214..26909fd 100644
+--- a/backtrace/src/backtrace/mod.rs
++++ b/backtrace/src/backtrace/mod.rs
+@@ -174,7 +174,7 @@ cfg_if::cfg_if! {
+         any(
+             all(
+                 unix,
+-                not(target_os = "emscripten"),
++                not(any(target_os = "emscripten", target_os = "waffle")),
+                 not(all(target_os = "ios", target_arch = "arm")),
+             ),
+             all(
+diff --git a/backtrace/src/symbolize/mod.rs b/backtrace/src/symbolize/mod.rs
+index d221ce8..2a24852 100644
+--- a/backtrace/src/symbolize/mod.rs
++++ b/backtrace/src/symbolize/mod.rs
+@@ -440,7 +440,7 @@ cfg_if::cfg_if! {
+     } else if #[cfg(all(
+         any(unix, all(windows, target_env = "gnu")),
+         not(target_vendor = "uwp"),
+-        not(target_os = "emscripten"),
++        not(any(target_os = "emscripten", target_os = "waffle")),
+         any(not(backtrace_in_libstd), feature = "backtrace"),
+     ))] {
+         mod gimli;
+diff --git a/std/src/os/fd/owned.rs b/std/src/os/fd/owned.rs
+index 87a8e20..3728519 100644
+--- a/std/src/os/fd/owned.rs
++++ b/std/src/os/fd/owned.rs
+@@ -13,7 +13,7 @@ use crate::fs;
+ use crate::marker::PhantomData;
+ use crate::mem::ManuallyDrop;
+ #[cfg(not(any(
+-    all(target_arch = "wasm32", not(target_os = "emscripten")),
++    all(target_arch = "wasm32", not(any(target_os = "emscripten", target_os = "waffle"))),
+     target_env = "sgx",
+     target_os = "hermit",
+     target_os = "trusty",
+@@ -105,7 +105,7 @@ impl BorrowedFd<'_> {
+     /// Creates a new `OwnedFd` instance that shares the same underlying file
+     /// description as the existing `BorrowedFd` instance.
+     #[cfg(not(any(
+-        all(target_arch = "wasm32", not(target_os = "emscripten")),
++        all(target_arch = "wasm32", not(any(target_os = "emscripten", target_os = "waffle"))),
+         target_os = "hermit",
+         target_os = "trusty",
+         target_os = "motor"
+@@ -133,7 +133,7 @@ impl BorrowedFd<'_> {
+     /// Creates a new `OwnedFd` instance that shares the same underlying file
+     /// description as the existing `BorrowedFd` instance.
+     #[cfg(any(
+-        all(target_arch = "wasm32", not(target_os = "emscripten")),
++        all(target_arch = "wasm32", not(any(target_os = "emscripten", target_os = "waffle"))),
+         target_os = "hermit",
+         target_os = "trusty"
+     ))]
+diff --git a/std/src/os/mod.rs b/std/src/os/mod.rs
+index 8068f92..3521480 100644
+--- a/std/src/os/mod.rs
++++ b/std/src/os/mod.rs
+@@ -16,7 +16,7 @@ pub mod raw;
+ #[cfg(doc)]
+ cfg_select! {
+     any(
+-        all(target_arch = "wasm32", not(target_os = "wasi")),
++        all(target_arch = "wasm32", not(any(target_os = "wasi", target_os = "waffle"))),
+         all(target_vendor = "fortanix", target_env = "sgx")
+     ) => {
+         #[unstable(issue = "none", feature = "std_internals")]
+diff --git a/std/src/os/net/mod.rs b/std/src/os/net/mod.rs
+index 47e69b3..f1ac4f8 100644
+--- a/std/src/os/net/mod.rs
++++ b/std/src/os/net/mod.rs
+@@ -5,7 +5,7 @@
+ #[cfg(not(all(
+     doc,
+     any(
+-        all(target_arch = "wasm32", not(target_os = "wasi")),
++        all(target_arch = "wasm32", not(any(target_os = "wasi", target_os = "waffle"))),
+         all(target_vendor = "fortanix", target_env = "sgx")
+     )
+ )))]
+diff --git a/std/src/os/unix/fs.rs b/std/src/os/unix/fs.rs
+index b93f942..8cbb1f9 100644
+--- a/std/src/os/unix/fs.rs
++++ b/std/src/os/unix/fs.rs
+@@ -1224,7 +1224,7 @@ pub fn lchown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io:
+ /// }
+ /// ```
+ #[stable(feature = "unix_chroot", since = "1.56.0")]
+-#[cfg(not(target_os = "fuchsia"))]
++#[cfg(not(any(target_os = "fuchsia", target_os = "waffle")))]
+ pub fn chroot<P: AsRef<Path>>(dir: P) -> io::Result<()> {
+     sys::fs::chroot(dir.as_ref())
+ }
+diff --git a/std/src/os/unix/io/mod.rs b/std/src/os/unix/io/mod.rs
+index 4afb8ff..aa5e92e 100644
+--- a/std/src/os/unix/io/mod.rs
++++ b/std/src/os/unix/io/mod.rs
+@@ -216,7 +216,7 @@ fn replace_stdio_fd(this: BorrowedFd<'_>, other: OwnedFd) -> io::Result<()> {
+                 .map(|_| ())
+         }
+         not(any(
+-            all(target_arch = "wasm32", not(target_os = "emscripten")),
++            all(target_arch = "wasm32", not(any(target_os = "emscripten", target_os = "waffle"))),
+             target_os = "hermit",
+             target_os = "trusty",
+             target_os = "motor"
+diff --git a/std/src/os/unix/mod.rs b/std/src/os/unix/mod.rs
+index 436062c..0a73407 100644
+--- a/std/src/os/unix/mod.rs
++++ b/std/src/os/unix/mod.rs
+@@ -33,10 +33,14 @@
+ #![doc(cfg(unix))]
+
+ // Use linux as the default platform when documenting on other platforms like Windows
+-#[cfg(doc)]
++#[cfg(all(doc, not(target_os = "waffle")))]
+ use crate::os::linux as platform;
+
+-#[cfg(not(doc))]
++#[cfg(target_os = "waffle")]
++#[path = "waffle.rs"]
++mod platform;
++
++#[cfg(not(any(doc, target_os = "waffle")))]
+ mod platform {
+     #[cfg(target_os = "aix")]
+     pub use crate::os::aix::*;
+diff --git a/std/src/os/unix/waffle.rs b/std/src/os/unix/waffle.rs
+new file mode 100644
+index 0000000..b7510b8
+--- /dev/null
++++ b/std/src/os/unix/waffle.rs
+@@ -0,0 +1,8 @@
++// The Unix accessors use libc's nested timespec fields on both targets.
++#[path = "../nuttx/fs.rs"]
++pub mod fs;
++
++pub mod raw {
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub use libc::{blkcnt_t, blksize_t, dev_t, ino_t, mode_t, nlink_t, off_t, pthread_t, time_t};
++}
+diff --git a/std/src/sys/args/unix.rs b/std/src/sys/args/unix.rs
+index 197931d..da97638 100644
+--- a/std/src/sys/args/unix.rs
++++ b/std/src/sys/args/unix.rs
+@@ -72,6 +72,7 @@ pub fn args() -> Args {
+     target_os = "solaris",
+     target_os = "illumos",
+     target_os = "emscripten",
++    target_os = "waffle",
+     target_os = "haiku",
+     target_os = "hermit",
+     target_os = "l4re",
+diff --git a/std/src/sys/env_consts.rs b/std/src/sys/env_consts.rs
+index b14160c..c8a1b2a 100644
+--- a/std/src/sys/env_consts.rs
++++ b/std/src/sys/env_consts.rs
+@@ -378,7 +378,18 @@ pub mod os {
+     pub const EXE_EXTENSION: &str = "";
+ }
+
+-#[cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "linux"))))]
++#[cfg(target_os = "waffle")]
++pub mod os {
++    pub const FAMILY: &str = "unix";
++    pub const OS: &str = "waffle";
++    pub const DLL_PREFIX: &str = "";
++    pub const DLL_SUFFIX: &str = ".wasm";
++    pub const DLL_EXTENSION: &str = "wasm";
++    pub const EXE_SUFFIX: &str = ".wasm";
++    pub const EXE_EXTENSION: &str = "wasm";
++}
++
++#[cfg(all(target_family = "wasm", not(unix)))]
+ pub mod os {
+     pub const FAMILY: &str = "";
+     pub const OS: &str = "";
+diff --git a/std/src/sys/fd/unix.rs b/std/src/sys/fd/unix.rs
+index aa84f6b..97dd6ea 100644
+--- a/std/src/sys/fd/unix.rs
++++ b/std/src/sys/fd/unix.rs
+@@ -87,6 +87,7 @@ const READ_LIMIT: usize = if cfg!(target_vendor = "apple") {
+     target_os = "openbsd",
+     target_vendor = "apple",
+     target_os = "cygwin",
++    target_os = "waffle",
+ ))]
+ const fn max_iov() -> usize {
+     libc::IOV_MAX as usize
+@@ -119,6 +120,7 @@ const fn max_iov() -> usize {
+     target_os = "vita",
+     target_vendor = "apple",
+     target_os = "cygwin",
++    target_os = "waffle",
+ )))]
+ const fn max_iov() -> usize {
+     16 // The minimum value required by POSIX.
+@@ -235,6 +237,7 @@ impl FileDesc {
+         target_os = "aix",
+         target_os = "dragonfly", // DragonFly 1.5
+         target_os = "emscripten",
++        target_os = "waffle",
+         target_os = "freebsd",
+         target_os = "fuchsia",
+         target_os = "hurd",
+@@ -261,6 +264,7 @@ impl FileDesc {
+         target_os = "android",
+         target_os = "dragonfly",
+         target_os = "emscripten",
++        target_os = "waffle",
+         target_os = "freebsd",
+         target_os = "fuchsia",
+         target_os = "hurd",
+@@ -431,6 +435,7 @@ impl FileDesc {
+         target_os = "aix",
+         target_os = "dragonfly", // DragonFly 1.5
+         target_os = "emscripten",
++        target_os = "waffle",
+         target_os = "freebsd",
+         target_os = "fuchsia",
+         target_os = "hurd",
+@@ -457,6 +462,7 @@ impl FileDesc {
+         target_os = "android",
+         target_os = "dragonfly",
+         target_os = "emscripten",
++        target_os = "waffle",
+         target_os = "freebsd",
+         target_os = "fuchsia",
+         target_os = "hurd",
+@@ -567,6 +573,7 @@ impl FileDesc {
+         target_os = "solaris",
+         target_os = "illumos",
+         target_os = "emscripten",
++        target_os = "waffle",
+         target_os = "fuchsia",
+         target_os = "l4re",
+         target_os = "linux",
+@@ -592,6 +599,7 @@ impl FileDesc {
+         target_os = "solaris",
+         target_os = "illumos",
+         target_os = "emscripten",
++        target_os = "waffle",
+         target_os = "fuchsia",
+         target_os = "l4re",
+         target_os = "linux",
+diff --git a/std/src/sys/fs/mod.rs b/std/src/sys/fs/mod.rs
+index b2666eb..6fcdfd8 100644
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -11,7 +11,7 @@ cfg_select! {
+         use unix as imp;
+         #[cfg(any(target_os = "linux", target_os = "android"))]
+         pub(super) use unix::CachedFileMetadata;
+-        #[cfg(not(any(target_os = "fuchsia", target_os = "wasi")))]
++        #[cfg(not(any(target_os = "fuchsia", target_os = "wasi", target_os = "waffle")))]
+         pub use unix::chroot;
+         #[cfg(not(target_os = "wasi"))]
+         pub(crate) use unix::debug_assert_fd_is_open;
+diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
+index 613397e..29632d7 100644
+--- a/std/src/sys/fs/unix.rs
++++ b/std/src/sys/fs/unix.rs
+@@ -14,10 +14,16 @@ use libc::c_char;
+     target_os = "fuchsia",
+     target_os = "hurd",
+     target_os = "illumos",
++    target_os = "waffle",
+     target_vendor = "apple",
+ ))]
+ use libc::dirfd;
+-#[cfg(any(target_os = "fuchsia", target_os = "illumos", target_vendor = "apple"))]
++#[cfg(any(
++    target_os = "fuchsia",
++    target_os = "illumos",
++    target_os = "waffle",
++    target_vendor = "apple",
++))]
+ use libc::fstatat as fstatat64;
+ #[cfg(any(all(target_os = "linux", not(target_env = "musl")), target_os = "hurd"))]
+ use libc::fstatat64;
+@@ -574,6 +580,7 @@ impl FileAttr {
+         target_os = "hurd",
+         target_os = "rtems",
+         target_os = "nuttx",
++        target_os = "waffle",
+     )))]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+         #[cfg(target_pointer_width = "32")]
+@@ -600,6 +607,7 @@ impl FileAttr {
+         target_os = "horizon",
+         target_os = "hurd",
+         target_os = "nuttx",
++        target_os = "waffle",
+         all(target_os = "vxworks", not(vxworks_lt_25_09))
+     ))]
+     pub fn modified(&self) -> io::Result<SystemTime> {
+@@ -614,6 +622,7 @@ impl FileAttr {
+         target_os = "hurd",
+         target_os = "rtems",
+         target_os = "nuttx",
++        target_os = "waffle",
+     )))]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+         #[cfg(target_pointer_width = "32")]
+@@ -640,6 +649,7 @@ impl FileAttr {
+         target_os = "horizon",
+         target_os = "hurd",
+         target_os = "nuttx",
++        target_os = "waffle",
+         all(target_os = "vxworks", not(vxworks_lt_25_09))
+     ))]
+     pub fn accessed(&self) -> io::Result<SystemTime> {
+@@ -1023,6 +1033,7 @@ impl DirEntry {
+             target_os = "fuchsia",
+             target_os = "hurd",
+             target_os = "illumos",
++            target_os = "waffle",
+             target_vendor = "apple",
+         ),
+         not(miri) // no dirfd on Miri
+@@ -1054,6 +1065,7 @@ impl DirEntry {
+             target_os = "fuchsia",
+             target_os = "hurd",
+             target_os = "illumos",
++            target_os = "waffle",
+             target_vendor = "apple",
+         )),
+         miri // no dirfd on Miri
+@@ -1333,6 +1345,7 @@ impl File {
+                 target_os = "illumos",
+                 target_os = "aix",
+                 target_os = "android",
++                target_os = "waffle",
+                 target_vendor = "apple",
+             ) => {
+                 cvt(unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_EX) })?;
+@@ -1355,6 +1368,7 @@ impl File {
+                 target_os = "illumos",
+                 target_os = "aix",
+                 target_os = "android",
++                target_os = "waffle",
+                 target_vendor = "apple",
+             ) => {
+                 cvt(unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_SH) })?;
+@@ -1377,6 +1391,7 @@ impl File {
+                 target_os = "illumos",
+                 target_os = "aix",
+                 target_os = "android",
++                target_os = "waffle",
+                 target_vendor = "apple",
+             ) => {
+                 let result =
+@@ -1411,6 +1426,7 @@ impl File {
+                 target_os = "illumos",
+                 target_os = "aix",
+                 target_os = "android",
++                target_os = "waffle",
+                 target_vendor = "apple",
+             ) => {
+                 let result =
+@@ -1445,6 +1461,7 @@ impl File {
+                 target_os = "illumos",
+                 target_os = "aix",
+                 target_os = "android",
++                target_os = "waffle",
+                 target_vendor = "apple",
+             ) => {
+                 cvt(unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_UN) })?;
+@@ -2393,7 +2410,12 @@ pub fn lchown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+     Err(io::const_error!(io::ErrorKind::Unsupported, "lchown not supported by vxworks"))
+ }
+
+-#[cfg(not(any(target_os = "fuchsia", target_os = "vxworks", target_os = "wasi")))]
++#[cfg(not(any(
++    target_os = "fuchsia",
++    target_os = "vxworks",
++    target_os = "wasi",
++    target_os = "waffle",
++)))]
+ pub fn chroot(dir: &Path) -> io::Result<()> {
+     run_path_with_cstr(dir, &|dir| cvt(unsafe { libc::chroot(dir.as_ptr()) }).map(|_| ()))
+ }
+diff --git a/std/src/sys/io/error/unix.rs b/std/src/sys/io/error/unix.rs
+index 5f60abf..6f296c8 100644
+--- a/std/src/sys/io/error/unix.rs
++++ b/std/src/sys/io/error/unix.rs
+@@ -14,6 +14,7 @@ unsafe extern "C" {
+         any(
+             target_os = "linux",
+             target_os = "emscripten",
++            target_os = "waffle",
+             target_os = "fuchsia",
+             target_os = "l4re",
+             target_os = "hurd",
+diff --git a/std/src/sys/net/connection/socket/mod.rs b/std/src/sys/net/connection/socket/mod.rs
+index 4e5de02..4538479 100644
+--- a/std/src/sys/net/connection/socket/mod.rs
++++ b/std/src/sys/net/connection/socket/mod.rs
+@@ -76,6 +76,7 @@ cfg_select! {
+         target_os = "nto",
+         target_os = "qnx",
+         target_os = "cygwin",
++        target_os = "waffle",
+     ) => {
+         use libc::MSG_NOSIGNAL;
+     }
+diff --git a/std/src/sys/net/connection/socket/unix.rs b/std/src/sys/net/connection/socket/unix.rs
+index 15e9dc2..06c9c47 100644
+--- a/std/src/sys/net/connection/socket/unix.rs
++++ b/std/src/sys/net/connection/socket/unix.rs
+@@ -75,6 +75,7 @@ impl Socket {
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
++                target_os = "waffle",
+                 target_os = "nto",
+                 target_os = "qnx",
+                 target_os = "solaris",
+@@ -128,6 +129,7 @@ impl Socket {
+                     target_os = "netbsd",
+                     target_os = "openbsd",
+                     target_os = "cygwin",
++                    target_os = "waffle",
+                     target_os = "nto",
+                     target_os = "qnx",
+                 ) => {
+@@ -263,6 +265,7 @@ impl Socket {
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
++                target_os = "waffle",
+             ) => unsafe {
+                 let fd =
+                     cvt_r(|| libc::accept4(self.as_raw_fd(), storage, len, libc::SOCK_CLOEXEC))?;
+diff --git a/std/src/sys/pal/unix/mod.rs b/std/src/sys/pal/unix/mod.rs
+index e4a1879..1bfeffa 100644
+--- a/std/src/sys/pal/unix/mod.rs
++++ b/std/src/sys/pal/unix/mod.rs
+@@ -76,6 +76,7 @@ pub unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
+         // fast path with a single syscall for systems with poll()
+         #[cfg(not(any(
+             target_os = "emscripten",
++            target_os = "waffle",
+             target_os = "fuchsia",
+             target_os = "vxworks",
+             target_os = "redox",
+diff --git a/std/src/sys/pal/unix/sync/mod.rs b/std/src/sys/pal/unix/sync/mod.rs
+index b430ff5..3498e35 100644
+--- a/std/src/sys/pal/unix/sync/mod.rs
++++ b/std/src/sys/pal/unix/sync/mod.rs
+@@ -6,6 +6,7 @@
+     target_os = "openbsd",
+     target_os = "dragonfly",
+     target_os = "fuchsia",
++    target_os = "waffle",
+ )))]
+ #![forbid(unsafe_op_in_unsafe_fn)]
+
+diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
+index e023451..64d9c5c 100644
+--- a/std/src/sys/paths/unix.rs
++++ b/std/src/sys/paths/unix.rs
+@@ -270,7 +270,8 @@ pub fn current_exe() -> io::Result<PathBuf> {
+     target_os = "hurd",
+     target_os = "android",
+     target_os = "nuttx",
+-    target_os = "emscripten"
++    target_os = "emscripten",
++    target_os = "waffle"
+ ))]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     match crate::fs::read_link("/proc/self/exe") {
+diff --git a/std/src/sys/pipe/unix.rs b/std/src/sys/pipe/unix.rs
+index 86397ec..de853a7 100644
+--- a/std/src/sys/pipe/unix.rs
++++ b/std/src/sys/pipe/unix.rs
+@@ -22,7 +22,8 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+             target_os = "netbsd",
+             target_os = "openbsd",
+             target_os = "cygwin",
+-            target_os = "redox"
++            target_os = "redox",
++            target_os = "waffle"
+         ) => unsafe {
+             cvt(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;
+             Ok((Pipe::from_raw_fd(fds[0]), Pipe::from_raw_fd(fds[1])))
+diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
+index aa47fcb..1dccc15 100644
+--- a/std/src/sys/process/unix/unix.rs
++++ b/std/src/sys/process/unix/unix.rs
+@@ -5,6 +5,7 @@ use libc::{c_int, pid_t};
+ #[cfg(not(any(
+     target_os = "vxworks",
+     target_os = "l4re",
++    target_os = "waffle",
+     target_os = "tvos",
+     target_os = "watchos",
+ )))]
+@@ -17,7 +18,9 @@ use crate::process::StdioPipes;
+ use crate::sys::cvt;
+ #[cfg(target_os = "linux")]
+ use crate::sys::process::PidFd;
+-use crate::{fmt, mem, sys};
++use crate::{fmt, sys};
++#[cfg(not(target_os = "waffle"))]
++use crate::mem;
+
+ cfg_select! {
+     any(target_os = "nto", target_os = "qnx") => {
+@@ -57,8 +60,6 @@ impl Command {
+         default: Stdio,
+         needs_stdin: bool,
+     ) -> io::Result<(Process, StdioPipes)> {
+-        const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
+-
+         let envp = self.capture_env();
+
+         if self.saw_nul() {
+@@ -74,6 +75,22 @@ impl Command {
+             return Ok((ret, ours));
+         }
+
++        #[cfg(target_os = "waffle")]
++        return Err(Error::UNSUPPORTED_PLATFORM);
++
++        #[cfg(not(target_os = "waffle"))]
++        self.spawn_with_fork(ours, theirs, envp)
++    }
++
++    #[cfg(not(target_os = "waffle"))]
++    fn spawn_with_fork(
++        &mut self,
++        ours: StdioPipes,
++        theirs: ChildPipes,
++        envp: Option<CStringArray>,
++    ) -> io::Result<(Process, StdioPipes)> {
++        const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
++
+         #[cfg(target_os = "linux")]
+         let (input, output) = sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
+
+@@ -185,6 +202,7 @@ impl Command {
+     // in the child, and Ok((child_pid, -1)) in the parent.
+     #[cfg(not(any(
+         target_os = "watchos",
++        target_os = "waffle",
+         target_os = "tvos",
+         target_os = "nto",
+         target_os = "qnx"
+@@ -233,6 +251,18 @@ impl Command {
+             return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
+         }
+
++        #[cfg(target_os = "waffle")]
++        if self.get_uid().is_some()
++            || self.get_gid().is_some()
++            || self.get_groups().is_some()
++            || self.get_chroot().is_some()
++            || !self.get_closures().is_empty()
++            || self.get_pgroup().is_some()
++            || self.get_setsid()
++        {
++            return Error::UNSUPPORTED_PLATFORM;
++        }
++
+         match self.setup_io(default, true) {
+             Ok((_, theirs)) => {
+                 unsafe {
+@@ -297,7 +327,7 @@ impl Command {
+             cvt_r(|| libc::dup2(fd, libc::STDERR_FILENO))?;
+         }
+
+-        #[cfg(not(target_os = "l4re"))]
++        #[cfg(not(any(target_os = "l4re", target_os = "waffle")))]
+         {
+             if let Some(_g) = self.get_groups() {
+                 //FIXME: Redox kernel does not support setgroups yet
+@@ -330,6 +360,7 @@ impl Command {
+                 cvt(libc::setuid(u as uid_t))?;
+             }
+         }
++        #[cfg(not(target_os = "waffle"))]
+         if let Some(chroot) = self.get_chroot() {
+             #[cfg(not(target_os = "fuchsia"))]
+             cvt(libc::chroot(chroot.as_ptr()))?;
+@@ -432,6 +463,7 @@ impl Command {
+         target_os = "qnx",
+         target_vendor = "apple",
+         target_os = "cygwin",
++        target_os = "waffle",
+     )))]
+     fn posix_spawn(
+         &mut self,
+@@ -452,6 +484,7 @@ impl Command {
+         target_os = "qnx",
+         target_vendor = "apple",
+         target_os = "cygwin",
++        target_os = "waffle",
+     ))]
+     fn posix_spawn(
+         &mut self,
+@@ -468,6 +501,7 @@ impl Command {
+
+         if self.get_gid().is_some()
+             || self.get_uid().is_some()
++            || (cfg!(target_os = "waffle") && self.get_pgroup().is_some())
+             || (self.env_saw_path() && !self.program_is_path())
+             || !self.get_closures().is_empty()
+             || self.get_groups().is_some()
+@@ -612,7 +646,11 @@ impl Command {
+         /// Some platforms can set a new working directory for a spawned process in the
+         /// `posix_spawn` path. This function looks up the function pointer for adding
+         /// such an action to a `posix_spawn_file_actions_t` struct.
+-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
++        #[cfg(not(any(
++            all(target_os = "linux", target_env = "musl"),
++            target_os = "cygwin",
++            target_os = "waffle",
++        )))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             use crate::sys::weak::weak;
+
+@@ -648,7 +686,11 @@ impl Command {
+         /// of the symbol at compile time or know about it upfront.
+         ///
+         /// Cygwin doesn't support weak symbol, so just link it.
+-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
++        #[cfg(any(
++            all(target_os = "linux", target_env = "musl"),
++            target_os = "cygwin",
++            target_os = "waffle",
++        ))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             // Our minimum required musl supports this function, so we can just use it.
+             Some(libc::posix_spawn_file_actions_addchdir_np)
+diff --git a/std/src/sys/random/mod.rs b/std/src/sys/random/mod.rs
+index bc3dd50..e2c90a2 100644
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -28,7 +28,7 @@ cfg_select! {
+         mod arc4random;
+         pub use arc4random::fill_bytes;
+     }
+-    target_os = "emscripten" => {
++    any(target_os = "emscripten", target_os = "waffle") => {
+         mod getentropy;
+         pub use getentropy::fill_bytes;
+     }
+diff --git a/std/src/sys/sync/condvar/mod.rs b/std/src/sys/sync/condvar/mod.rs
+index 615781e..4a651dc 100644
+--- a/std/src/sys/sync/condvar/mod.rs
++++ b/std/src/sys/sync/condvar/mod.rs
+@@ -15,7 +15,7 @@ cfg_select! {
+         mod futex;
+         pub use futex::Condvar;
+     }
+-    any(target_family = "unix", target_os = "teeos") => {
++    any(all(target_family = "unix", not(target_os = "waffle")), target_os = "teeos") => {
+         mod pthread;
+         pub use pthread::Condvar;
+     }
+diff --git a/std/src/sys/sync/mutex/mod.rs b/std/src/sys/sync/mutex/mod.rs
+index 895ab9c..034df6f 100644
+--- a/std/src/sys/sync/mutex/mod.rs
++++ b/std/src/sys/sync/mutex/mod.rs
+@@ -18,7 +18,7 @@ cfg_select! {
+         mod fuchsia;
+         pub use fuchsia::Mutex;
+     }
+-    any(target_family = "unix", target_os = "teeos") => {
++    any(all(target_family = "unix", not(target_os = "waffle")), target_os = "teeos") => {
+         mod pthread;
+         pub use pthread::Mutex;
+     }
+diff --git a/std/src/sys/sync/once/mod.rs b/std/src/sys/sync/once/mod.rs
+index eee7edf..ef29e96 100644
+--- a/std/src/sys/sync/once/mod.rs
++++ b/std/src/sys/sync/once/mod.rs
+@@ -26,7 +26,7 @@ cfg_select! {
+     }
+     any(
+         windows,
+-        target_family = "unix",
++        all(target_family = "unix", not(target_os = "waffle")),
+         all(target_vendor = "fortanix", target_env = "sgx"),
+         target_os = "solid_asp3",
+         target_os = "xous",
+diff --git a/std/src/sys/sync/rwlock/mod.rs b/std/src/sys/sync/rwlock/mod.rs
+index 9991f29..b56c36b 100644
+--- a/std/src/sys/sync/rwlock/mod.rs
++++ b/std/src/sys/sync/rwlock/mod.rs
+@@ -16,7 +16,7 @@ cfg_select! {
+         pub use futex::RwLock;
+     }
+     any(
+-        target_family = "unix",
++        all(target_family = "unix", not(target_os = "waffle")),
+         all(target_os = "windows", target_vendor = "win7"),
+         all(target_vendor = "fortanix", target_env = "sgx"),
+         target_os = "xous",
+diff --git a/std/src/sys/sync/thread_parking/mod.rs b/std/src/sys/sync/thread_parking/mod.rs
+index f1385ef..10559c9 100644
+--- a/std/src/sys/sync/thread_parking/mod.rs
++++ b/std/src/sys/sync/thread_parking/mod.rs
+@@ -36,7 +36,7 @@ cfg_select! {
+         mod xous;
+         pub use xous::Parker;
+     }
+-    any(target_family = "unix", target_os = "teeos") => {
++    any(all(target_family = "unix", not(target_os = "waffle")), target_os = "teeos") => {
+         mod pthread;
+         pub use pthread::Parker;
+     }
+diff --git a/std/src/sys/thread/mod.rs b/std/src/sys/thread/mod.rs
+index dfbfc2b..b8a56f6 100644
+--- a/std/src/sys/thread/mod.rs
++++ b/std/src/sys/thread/mod.rs
+@@ -58,6 +58,7 @@ cfg_select! {
+             target_os = "hurd",
+             target_os = "aix",
+             target_os = "wasi",
++            target_os = "waffle",
+         )))]
+         pub use unix::set_name;
+         #[cfg(any(
+@@ -71,6 +72,7 @@ cfg_select! {
+             target_os = "hurd",
+             target_os = "vxworks",
+             target_os = "wasi",
++            target_os = "waffle",
+             target_vendor = "apple",
+             target_os = "fuchsia",
+         ))]
+@@ -88,6 +90,7 @@ cfg_select! {
+             target_os = "hurd",
+             target_os = "aix",
+             target_os = "wasi",
++            target_os = "waffle",
+         ))]
+         pub use unsupported::set_name;
+     }
+@@ -146,6 +149,7 @@ cfg_select! {
+     target_os = "hurd",
+     target_os = "vxworks",
+     target_os = "wasi",
++    target_os = "waffle",
+     target_vendor = "apple",
+     target_os = "motor",
+     target_os = "vexos",
+diff --git a/std/src/sys/thread/unix.rs b/std/src/sys/thread/unix.rs
+index b7908de..5998836 100644
+--- a/std/src/sys/thread/unix.rs
++++ b/std/src/sys/thread/unix.rs
+@@ -6,6 +6,7 @@
+     target_os = "hurd",
+     target_os = "aix",
+     target_os = "wasi",
++    target_os = "waffle",
+ )))]
+ use crate::ffi::CStr;
+ use crate::mem::{self, DropGuard, ManuallyDrop};
+@@ -26,12 +27,13 @@ use crate::time::Duration;
+ use crate::{cmp, io, ptr, sys};
+ #[cfg(not(any(
+     target_os = "l4re",
++    target_os = "waffle",
+     target_os = "vxworks",
+     target_os = "espidf",
+     target_os = "nuttx"
+ )))]
+ pub const DEFAULT_MIN_STACK_SIZE: usize = 2 * 1024 * 1024;
+-#[cfg(target_os = "l4re")]
++#[cfg(any(target_os = "l4re", target_os = "waffle"))]
+ pub const DEFAULT_MIN_STACK_SIZE: usize = 1024 * 1024;
+ #[cfg(target_os = "vxworks")]
+ pub const DEFAULT_MIN_STACK_SIZE: usize = 256 * 1024;
+@@ -155,6 +157,7 @@ impl Drop for Thread {
+
+ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
+     cfg_select! {
++        all(target_os = "waffle", not(target_has_threads)) => Ok(NonZero::<usize>::MIN),
+         any(
+             target_os = "android",
+             target_os = "emscripten",
+@@ -565,6 +568,7 @@ pub fn sleep(dur: Duration) {
+             target_os = "hurd",
+             target_os = "vxworks",
+             target_os = "wasi",
++            target_os = "waffle",
+         ) => {
+             // POSIX specifies that `nanosleep` uses CLOCK_REALTIME, but is not
+             // affected by clock adjustments. The timing of `sleep` however should
+@@ -668,6 +672,7 @@ pub fn sleep(dur: Duration) {
+     target_os = "hurd",
+     target_os = "vxworks",
+     target_os = "wasi",
++    target_os = "waffle",
+ ))]
+ pub fn sleep_until(deadline: crate::time::Instant) {
+     use crate::time::Instant;
+diff --git a/unwind/src/lib.rs b/unwind/src/lib.rs
+index 043f854..4a4b185 100644
+--- a/unwind/src/lib.rs
++++ b/unwind/src/lib.rs
+@@ -22,7 +22,7 @@ cfg_select! {
+         // These "unix" family members do not have unwinder.
+     }
+     any(
+-        unix,
++        all(unix, not(target_os = "waffle")),
+         windows,
+         target_os = "psp",
+         target_os = "solid_asp3",
