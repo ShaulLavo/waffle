@@ -1,6 +1,6 @@
 import type { Readiness } from "../../core/descriptors.js"
 import type { DescriptorControl } from "../../core/filesystem.js"
-import type { EndpointRelay, RelaySlot } from "../../core/relay/endpoint.js"
+import { RelaySlotChanged, type EndpointRelay, type RelaySlot } from "../../core/relay/endpoint.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
 import { Errno } from "../errno.js"
 import { STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js"
@@ -61,8 +61,8 @@ export function endpointRelayClient(
     slot: RelaySlot,
     count: number | bigint,
     payload?: Uint8Array,
-  ) =>
-    client.invokeSync(
+  ) => {
+    const reply = client.invokeSync(
       VfsOpcode.ENDPOINT_IO,
       op,
       BigInt(slot.fd),
@@ -70,13 +70,18 @@ export function endpointRelayClient(
       BigInt(slot.incarnation),
       payload,
     )
+    if (reply.errno === Errno.ESTALE && client.holdsDescriptor(slot.fd))
+      throw new RelaySlotChanged()
+    return reply
+  }
   return {
     slotOf(handle) {
       const binding = control.inspectHandle(handle)
       const live = binding?.snapshot
-      // A blocked call keeps its endpoint across EAGAIN, even after another lane reuses the fd.
-      if (binding && client.holdsDescriptor(binding.kernelFd)) {
-        return { fd: binding.kernelFd, incarnation: 0 }
+      // Keep the incarnation the guest materialized, even when a blocked operation's
+      // number is no longer live. The kernel compares it with the call's held entry.
+      if (binding?.grant && client.holdsDescriptor(binding.kernelFd)) {
+        return { fd: binding.kernelFd, incarnation: binding.grant.slotIncarnation }
       }
       return live && { fd: binding.kernelFd, incarnation: live.slotIncarnation }
     },

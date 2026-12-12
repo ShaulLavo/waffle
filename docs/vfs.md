@@ -158,6 +158,11 @@ A positioned read can fill the guest's inode cache only while its slot still has
 incarnation that supplied the cache key. A cooperative open keeps its temporary directory
 and file handles in the runtime band so they cannot take a held operand's number.
 
+A relayed transfer also names the slot incarnation that supplied its local view. If a
+replacement won the race to the first request, the kernel declines the stale view before
+moving any bytes or claiming a cursor. The caller looks up the new binding and checks its
+rights. A transfer that has already blocked stays on the acquired description.
+
 Each descriptor of a relayed end, a dup included, has its own grant. The kernel checks
 `fd_read` to read, `fd_write` to write and `poll_fd_readwrite` to poll. A descriptor already
 closed when the call starts fails with `EBADF`, and a grant without the right fails with

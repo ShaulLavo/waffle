@@ -74,6 +74,7 @@ export async function serveEndpointIo(
   const access = relayRight(request.flags)
   const entry = fds.require(fd, undefined, call)
   if (incarnation !== 0 && entry.slotIncarnation !== incarnation) {
+    if (call.lookup(fd)) throw new VfsErrnoError(Errno.ESTALE, "Relay selection changed")
     throw new VfsErrnoError(Errno.EBADF, "Stale relay endpoint")
   }
   fds.requireWasiRight(entry, access.right, access.anyOf)

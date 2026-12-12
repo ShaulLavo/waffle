@@ -302,8 +302,9 @@ export const VfsOpcode = {
   RESERVE_FD: 78,
   /**
    * Serve one nonblocking operation on an endpoint the calling realm cannot map: the endpoint the
-   * call holds for `arg0`, or the live slot at incarnation `arg2` when unscoped. The lane that
-   * installed it supplied the ring or shared offset. `flags` is the
+   * call holds for `arg0`, or the live slot when unscoped. If the held entry differs from
+   * incarnation `arg2`, the kernel returns `ESTALE` before transfer so the caller can select
+   * the new endpoint. The lane that installed it supplied the ring or shared offset. `flags` is the
    * `EndpointIoOp`; the slot's exact grant must hold its right: `RIGHT_FD_READ`, `RIGHT_FD_WRITE`,
    * `RIGHT_POLL_FD_READWRITE`, `RIGHT_FD_SEEK`, or for `TELL` either `RIGHT_FD_TELL` or
    * `RIGHT_FD_SEEK`. On a pipe end `READ` reads at most `arg1` bytes into the reply payload,

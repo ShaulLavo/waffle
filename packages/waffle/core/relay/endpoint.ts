@@ -1,6 +1,9 @@
 import type { Readiness } from "../descriptors.js"
 import type { FileHandle } from "../filesystem.js"
 
+/** A relay refused the materialized endpoint before moving bytes or claiming a cursor. */
+export class RelaySlotChanged extends Error {}
+
 /** The kernel slot a relayed transfer names: the kernel checks that slot's exact grant. */
 export interface RelaySlot {
   readonly fd: number

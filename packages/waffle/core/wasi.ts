@@ -1,5 +1,6 @@
 import { WasmForkImport, WasmImportModule, WasmJsKind } from "../memory/wasm-format.js"
 import { SeekWhence } from "./seek-whence.js"
+import { RelaySlotChanged } from "./relay/endpoint.js"
 import { FIRST_PREOPEN_FD } from "./fd-numbering.js"
 import {
   RIGHTS_ALL,
@@ -61,6 +62,7 @@ import {
   DescriptorTable,
   OpenDescription,
   MAX_DESCRIPTOR,
+  type Descriptor,
   type Resource,
   type Stream,
 } from "./descriptors.js"
@@ -1055,11 +1057,30 @@ export class Wasi {
     right: bigint,
     operation: (resource: Resource, ...args: Args) => number,
   ): (fd: number, ...args: Args) => number {
-    return (fd, ...args) => {
+    return (fd, ...args) => this.runDescriptorCall(fd, right, operation, args)
+  }
+
+  private runDescriptorCall<Args extends unknown[]>(
+    fd: number,
+    right: bigint,
+    operation: (resource: Resource, ...args: Args) => number,
+    args: Args,
+  ): number {
+    let stale: Descriptor | undefined
+    for (;;) {
       const entry = this.descriptors.get(fd)
-      if (!entry) return EBADF
+      if (!entry || entry === stale) return EBADF
       if ((entry.rightsBase & right) !== right) return ENOTCAPABLE
-      return this.descriptors.withGrantRight(entry, right, () => operation(entry.resource, ...args))
+      try {
+        return this.descriptors.withGrantRight(entry, right, () =>
+          operation(entry.resource, ...args),
+        )
+      } catch (error) {
+        // Only a refused relay acquisition needs a new view. After admission even a
+        // blocked transfer keeps its original description until it completes.
+        if (!(error instanceof RelaySlotChanged)) throw error
+        stale = entry
+      }
     }
   }
 
