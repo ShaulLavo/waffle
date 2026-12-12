@@ -267,4 +267,7 @@ export const WasmForkImport = Object.freeze({
   Begin: "fork_begin",
   Exit: "fork_exit",
   Restore: "fork_restore",
+  Reserve: "fork_reserve",
+  Resume: "fork_resume",
 } as const)
+export type WasmForkImport = (typeof WasmForkImport)[keyof typeof WasmForkImport]
