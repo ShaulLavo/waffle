@@ -1,5 +1,4 @@
-import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, expect, test } from "bun:test"
@@ -14,14 +13,12 @@ import type { SharedGuestSnapshot } from "../../packages/waffle/memory/reservati
 import { MAX_PROCESS_THREADS } from "../../packages/waffle/proc/directory/admission.ts"
 import { Signal } from "../../packages/waffle/proc/types.ts"
 import type { Runtime } from "../../packages/waffle/runtime.ts"
-import { runOwned } from "../../packages/waffle/scripts/owned-command.ts"
 import { useGlobalWorkerRestore } from "../../packages/waffle/tests/helpers/test-worker.ts"
 import { ThreadImageWorkers } from "../../packages/waffle/tests/threads-runtime-images.ts"
 import { until } from "../../packages/waffle/tests/threads-runtime-regression-controls.ts"
 import { WASI_THREADS_TARGET } from "../wasi-libc-install.ts"
-import { commandToolchain, verifyLink } from "./build.ts"
 import { withCommand } from "./command.ts"
-import { stageLibrary } from "./library.ts"
+import { profiles, stdCommands } from "./std.ts"
 
 useGlobalWorkerRestore(afterEach)
 
@@ -128,34 +125,9 @@ async function runCase(bytes: Uint8Array<ArrayBuffer>, mode: Case) {
 }
 
 async function checkSharedStd(directory: string) {
-  const sdk = await stageLibrary(directory)
-  const toolchain = await commandToolchain(
-    directory,
-    WASI_THREADS_TARGET,
-    process.env.WAFFLE_DEV_THREADS_SYSROOT,
-  )
-  const build = [
-    sdk.cargo,
-    "-Zjson-target-spec",
-    "-Zbuild-std=std,panic_abort",
-    "-Zbuild-std-features=",
-    "--config",
-    `patch.crates-io.libc.path=${JSON.stringify(sdk.libc)}`,
-    "build",
-    "--locked",
-    "--target",
-    toolchain.spec,
-  ]
-  const project = {
-    cwd: join(import.meta.dir, "threads"),
-    env: { ...toolchain.env, RUSTC: sdk.rustc },
-  }
-  for (const profile of ["debug", "release"]) {
-    await runOwned(profile === "debug" ? build : build.concat("--release"), project)
-    const symbols = await verifyLink(toolchain.map, toolchain.lib)
-    assert.ok(symbols.includes(":(__pthread_tsd_run_dtors)"))
-    const path = join(directory, "target", toolchain.stem, profile, "waffle-threads.wasm")
-    const bytes = new Uint8Array(await readFile(path))
+  const build = await stdCommands(directory, WASI_THREADS_TARGET)
+  for (const profile of profiles) {
+    const bytes = await build({ project: "threads", bin: "waffle-threads", profile, libc: true })
     expect(inspectThreadSource(bytes)?.sourceMaximumPages).toBe(THREAD_MAX_MEMORY_PAGES)
     for (const mode of Object.values(Case)) await runCase(bytes, mode)
   }
