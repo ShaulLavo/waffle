@@ -1835,12 +1835,12 @@ jobs:
           rm wasi-sdk.tar.gz
       - uses: ./.github/actions/program-optimizer
         if: needs.artifacts.outputs.need_optimizer == 'true'
-      - name: Cache shared Rust toolchain and Cargo downloads
+      - name: Restore shared Rust toolchain and Cargo downloads
         id: shared-rust-cache
         if: needs.artifacts.outputs.need_rust_wasip1 == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &shared-rust-cache-paths |
             ~/.rustup/toolchains
             ~/.rustup/update-hashes
             ~/.cargo/registry
@@ -1899,13 +1899,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/coreutils-staged
           key: ${{ steps.coreutils-staged-key.outputs.key }}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: checksum-cache
-        # Each post-job save sees every target. Keep Cargo outputs separate, but restore
+        # Each save sees every target. Keep Cargo outputs separate, but restore
         # the small manifests and patched sources with each recipe so Cargo sees their mtimes.
         with:
-          path: |
+          path: &checksum-cache-paths |
             .build/coreutils-checksums
             .build/program-locales/*/*.inputs
             .build/program-locales/*/sources
@@ -1921,14 +1921,17 @@ jobs:
         run: |
           node packages/coreutils/scripts/prepare-checksum-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
-      - name: Cache programs Cargo target
+      - name: Restore programs Cargo target
+        id: programs-target
         if: needs.artifacts.outputs.programs == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: target
-          key: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('packages/**/*.rs', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**') }}
+          path: &programs-target-paths target
+          key: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', '.cargo/**', 'packages/**/Cargo.toml', 'packages/**/*.rs', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - uses: ./.github/actions/rust-build-cache
+        with:
+          target-key: ${{ steps.programs-target.outputs.cache-primary-key }}
         if: needs.artifacts.outputs.programs == 'true'
       - name: Run shared program checks
         if: needs.artifacts.outputs.programs == 'true'
@@ -2107,12 +2110,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/program-staged/sed
           key: ${{ steps.sed-staged-key.outputs.key }}
-      - name: Cache sed build outputs
+      - name: Restore sed build outputs
         if: needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'
         id: sed-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &sed-cache-paths |
             .build/sed
             .build/program-locales/*/*.inputs
             .build/program-locales/*/sources
@@ -2497,12 +2500,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/program-staged/findutils
           key: ${{ steps.findutils-staged-key.outputs.key }}
-      - name: Cache xargs and echo build outputs
+      - name: Restore xargs and echo build outputs
         if: needs.artifacts.outputs.xargs_or_echo == 'true' && (steps.findutils-staged.outputs.cache-hit != 'true' || (needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'))
         id: xargs-echo-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &xargs-echo-cache-paths |
             .build/findutils
             .build/coreutils
             .build/program-locales/*/*.inputs
@@ -2578,12 +2581,12 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: bun run --cwd packages/coreutils build:echo
-      - name: Cache upstream coreutils utilities build outputs
+      - name: Restore upstream coreutils utilities build outputs
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: utilities-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &utilities-cache-paths |
             .build/coreutils-utilities
             .build/program-locales/*/*.inputs
             .build/program-locales/*/sources
@@ -2846,6 +2849,45 @@ jobs:
         with:
           path: ${{ steps.curl-native-key.outputs.directory }}
           key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
+      # PR caches belong to one merge ref. Only main can share these large intermediates
+      # across PRs. A skipped restore has no primary key. Always save under the requested
+      # key, even when a fallback supplied the build inputs.
+      - name: Save shared Rust toolchain and Cargo downloads
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.shared-rust-cache.outputs.cache-primary-key != '' && steps.shared-rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *shared-rust-cache-paths
+          key: ${{ steps.shared-rust-cache.outputs.cache-primary-key }}
+      - name: Save programs Cargo target
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.programs-target.outputs.cache-primary-key != '' && steps.programs-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *programs-target-paths
+          key: ${{ steps.programs-target.outputs.cache-primary-key }}
+      - name: Save checksum build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.checksum-cache.outputs.cache-primary-key != '' && steps.checksum-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *checksum-cache-paths
+          key: ${{ steps.checksum-cache.outputs.cache-primary-key }}
+      - name: Save sed build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sed-cache.outputs.cache-primary-key != '' && steps.sed-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *sed-cache-paths
+          key: ${{ steps.sed-cache.outputs.cache-primary-key }}
+      - name: Save xargs and echo build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.xargs-echo-cache.outputs.cache-primary-key != '' && steps.xargs-echo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *xargs-echo-cache-paths
+          key: ${{ steps.xargs-echo-cache.outputs.cache-primary-key }}
+      - name: Save upstream coreutils utilities build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.utilities-cache.outputs.cache-primary-key != '' && steps.utilities-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *utilities-cache-paths
+          key: ${{ steps.utilities-cache.outputs.cache-primary-key }}
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 

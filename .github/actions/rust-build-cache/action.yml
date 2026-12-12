@@ -1,5 +1,9 @@
 name: Rust object cache
 description: Restore compiler objects independently of Cargo build artifacts
+inputs:
+  target-key:
+    description: Primary key for the Cargo target, independent of which archive was restored
+    required: true
 runs:
   using: composite
   steps:
@@ -9,7 +13,7 @@ runs:
       id: objects
       with:
         path: ${{ runner.temp }}/sccache
-        key: rust-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+        key: rust-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}-${{ inputs.target-key }}
         restore-keys: |
           rust-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}-
           rust-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
