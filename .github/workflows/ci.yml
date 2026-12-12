@@ -78,7 +78,6 @@ jobs:
           filters: |
             relay:
               - ".github/workflows/ci.yml"
-              - ".github/workflows/threads-fixture.yml"
               - ".github/workflows/relay-image.yml"
               - ".github/workflows/release.yml"
               - ".github/actions/release-downloads/**"
@@ -107,7 +106,6 @@ jobs:
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
-              - "packages/waffle/thread/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
               - "packages/waffle/group/**"
@@ -119,8 +117,7 @@ jobs:
               - "packages/waffle/package.json"
               - "bun.lock"
               - "rust-toolchain.toml"
-              - "packages/waffle/scripts/build-thread-fixture.ts"
-              - "packages/waffle/scripts/threads-fixture-producer.test.ts"
+              - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
               - "packages/waffle/scripts/build-c-thread-fixture.ts"
               - "packages/waffle/scripts/fixture-sysroot.ts"
               - "tools/tar-gz.ts"
@@ -836,7 +833,6 @@ jobs:
               - ".github/workflows/ci.yml"
               - ".github/actions/playwright-browsers/**"
               - ".github/actions/ubuntu-main-archive/**"
-              - ".github/workflows/threads-fixture.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -858,7 +854,6 @@ jobs:
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
-              - "packages/waffle/thread/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
               - "packages/waffle/group/**"
@@ -870,8 +865,7 @@ jobs:
               - "packages/waffle/package.json"
               - "bun.lock"
               - "rust-toolchain.toml"
-              - "packages/waffle/scripts/build-thread-fixture.ts"
-              - "packages/waffle/scripts/threads-fixture-producer.test.ts"
+              - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
               - "packages/waffle/scripts/build-c-thread-fixture.ts"
               - "packages/waffle/scripts/fixture-sysroot.ts"
               - "tools/tar-gz.ts"
@@ -1112,7 +1106,6 @@ jobs:
               - "packages/waffle/memory/**"
               - "packages/waffle/link/**"
               - "packages/waffle/group/**"
-              - "packages/waffle/thread/**"
               - "packages/waffle/programs/**"
               - "packages/waffle/scripts/owned-command.ts"
               - "packages/waffle/tests/node-host/**"
@@ -2849,7 +2842,7 @@ jobs:
         if: needs.artifacts.outputs.browser == 'true'
         with:
           toolchain: "1.98.1"
-          targets: wasm32-wasip1-threads
+          targets: wasm32-wasip1, wasm32-wasip1-threads
       - uses: actions/cache/restore@v4
         id: group-fixture
         if: needs.artifacts.outputs.browser == 'true'
@@ -2878,13 +2871,20 @@ jobs:
       - name: Verify the compiled GPU guest
         if: needs.artifacts.outputs.browser == 'true'
         run: bun packages/waffle/tooling/build-gpu-fixture.ts --verify "$RUNNER_TEMP/gpu-fixture"
-      - name: Build and verify the Rust threads fixture
+      - uses: actions/cache/restore@v4
+        id: rust-sysroot-fixtures
         if: needs.artifacts.outputs.browser == 'true'
-        run: |
-          bun packages/waffle/scripts/build-thread-fixture.ts
-          bun packages/waffle/scripts/build-thread-fixture.ts --verify
+        with:
+          path: ${{ runner.temp }}/rust-sysroot-fixtures
+          key: ${{ runner.os }}-rust-sysroot-fixtures-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh', 'tools/program-build-tools.ts', 'tools/wasi-libc-install.ts', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'packages/waffle/tests/fixtures/threads.rs', 'packages/waffle/tests/fixtures/command-cwd-rust.rs') }}
+      - name: Build the Rust sysroot fixtures on cache miss
+        if: needs.artifacts.outputs.browser == 'true' && steps.rust-sysroot-fixtures.outputs.cache-hit != 'true'
+        run: bun packages/waffle/scripts/build-rust-sysroot-fixtures.ts "$RUNNER_TEMP/rust-sysroot-fixtures" >/dev/null
         env:
-          THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+      - name: Verify the Rust sysroot fixtures
+        if: needs.artifacts.outputs.browser == 'true'
+        run: bun packages/waffle/scripts/build-rust-sysroot-fixtures.ts "$RUNNER_TEMP/rust-sysroot-fixtures" --verify
       - name: Resolve the Playwright browser cache key
         id: playwright-cache
         run: |
@@ -2907,7 +2907,7 @@ jobs:
         run: |
           bun run --cwd packages/git build
           bun run --cwd packages/git test:browser:api
-      - name: Verify C pthread control debt in Chromium
+      - name: Run the C pthread fixture in Chromium
         if: needs.artifacts.outputs.browser == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
@@ -2927,7 +2927,7 @@ jobs:
           WAFFLE_BROWSER_GROUP: parallel
           GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture
           MEMORY_GROUP_FIXTURE_DIR: ${{ runner.temp }}/memory-group-fixture
-          THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
+          THREAD_FIXTURE_DIR: ${{ runner.temp }}/rust-sysroot-fixtures
           STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
       - name: Retain browser parallel failure protocol
@@ -3068,19 +3068,20 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.artifacts.outputs.browser == 'true'
-        with:
-          toolchain: "1.98.1"
-          targets: wasm32-wasip1-threads
-          components: rustfmt
-      - uses: dtolnay/rust-toolchain@stable
-        if: needs.artifacts.outputs.libc == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         with:
           toolchain: "1.98.1"
           targets: wasm32-wasip1, wasm32-wasip1-threads
+          components: rustfmt
       - uses: ./.github/actions/program-optimizer
         if: needs.artifacts.outputs.libc == 'true'
-      # Libc, memory-group, GPU and Rust threads fixtures (owned and cached by this producer job).
+      # Libc, memory-group, GPU and Rust sysroot fixtures (owned and cached by this producer job).
+      - uses: actions/cache@v4
+        id: rust-sysroot-fixtures
+        if: needs.artifacts.outputs.browser == 'true'
+        with:
+          path: ${{ runner.temp }}/rust-sysroot-fixtures
+          key: ${{ runner.os }}-rust-sysroot-fixtures-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh', 'tools/program-build-tools.ts', 'tools/wasi-libc-install.ts', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'packages/waffle/tests/fixtures/threads.rs', 'packages/waffle/tests/fixtures/command-cwd-rust.rs') }}
       - uses: actions/cache@v4
         id: group-fixture
         if: needs.artifacts.outputs.libc_or_browser == 'true'
@@ -3161,19 +3162,17 @@ jobs:
           assert all(case.find(tag) is None for case in cases for tag in ("skipped", "failure", "error")), "Compiled GPU fixture tests skipped or failed"
           print(f"Verified {len(cases)} compiled GPU fixture tests without skips")
           PYTHON
-      - name: Build the real Rust threads fixture twice and verify receipts and tamper failures
+      - name: Build the Rust sysroot fixtures once
+        if: needs.artifacts.outputs.browser == 'true' && steps.rust-sysroot-fixtures.outputs.cache-hit != 'true'
+        run: bun packages/waffle/scripts/build-rust-sysroot-fixtures.ts "$RUNNER_TEMP/rust-sysroot-fixtures" >/dev/null
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+      - name: Verify the Rust sysroot fixtures
         if: needs.artifacts.outputs.browser == 'true'
         run: |
-          bun test ./packages/waffle/scripts/threads-fixture-producer.test.ts --timeout 120000
-          rustfmt +1.98.1 --check packages/waffle/tests/fixtures/threads.rs
-        env:
-          THREAD_FIXTURE_TEST_ROOT: ${{ runner.temp }}
-          THREAD_FIXTURE_EXPORT_DIR: ${{ runner.temp }}/threads-fixture
-      - name: Verify the Rust threads fixture without a compiler
-        if: needs.artifacts.outputs.browser == 'true'
-        run: bun packages/waffle/scripts/build-thread-fixture.ts --verify
-        env:
-          THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
+          bun packages/waffle/scripts/build-rust-sysroot-fixtures.ts "$RUNNER_TEMP/rust-sysroot-fixtures" --verify
+          rustfmt +1.98.1 --edition 2021 --check packages/waffle/tests/fixtures/threads.rs
+          rustfmt +1.98.1 --edition 2024 --check packages/waffle/tests/fixtures/command-cwd-rust.rs
 
       # WebKit, isolated controls, reporter and libc checks on this runner.
       - name: Resolve the Playwright browser cache key
@@ -3219,7 +3218,7 @@ jobs:
           WAFFLE_BROWSER_GROUP: serial
           GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture
           MEMORY_GROUP_FIXTURE_DIR: ${{ runner.temp }}/memory-group-fixture
-          THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
+          THREAD_FIXTURE_DIR: ${{ runner.temp }}/rust-sysroot-fixtures
           BROWSER_CONTROLS_RESULT: ${{ runner.temp }}/browser-controls-results.json
           STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}

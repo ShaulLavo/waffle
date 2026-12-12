@@ -84,7 +84,7 @@ import {
   lazyThreadParkStagingHooks,
   reportBrokerError,
   subscribeVfsRuntimeHooks,
-} from "./process-broker/thread-park.js"
+} from "./process-broker/threads/park.js"
 
 import { NativeObservationOwner, type NativeStopHandle } from "./process-broker/native-consumers.js"
 import { ProcessControllers } from "./process-broker/process-controllers.js"
@@ -261,6 +261,7 @@ export class BrowserProcessBroker {
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
+      launchThread: (payload) => this.images.launchThread(payload),
       forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
@@ -403,6 +404,8 @@ export class BrowserProcessBroker {
       {
         suspended: () => this.suspended,
         processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
+        threadReady: (key) => this.owners.threadReady(key),
+        threadFailed: (ticket) => this.owners.threadFailed(ticket),
         retireProcessOwnerImage: (key) => {
           this.forkPrecommit.retirePending(key)
           return this.owners.host.retireImage(key)
@@ -1132,7 +1135,6 @@ export class BrowserProcessBroker {
     const transport = this.transport.get(pid)
     return buildProcessFence({
       revokeController: () => this.controllers.revoke(pid),
-      threadFence: (pending) => this.images.fenceThread(pid, controller, pending),
       adapterQuiesce: () => controller?.quiesce?.(),
       controllerFilesystemFence: () =>
         controller?.filesystem && !controller.acknowledged?.()

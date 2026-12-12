@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { Worker } from "node:worker_threads"
-import { waitAttachment } from "../browser/process-broker/thread-attachments.js"
+import { waitAttachment } from "../browser/process-broker/threads/attachments.js"
 import { InterruptProfile } from "../core/interrupt-profile.js"
 import {
   FIRST_WAIT_GENERATION,

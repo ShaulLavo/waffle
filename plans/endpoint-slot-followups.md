@@ -51,16 +51,17 @@ posted to the page; another lane builds the text itself and reads, seeks and tel
 `ENDPOINT_IO`, which the kernel runs on the cell (`core/relay/synthetic.ts`,
 `vfs/worker/cursor-relay.ts`, `browser/process-broker/served-cursors.ts`). A runtime terminal's
 slot names its destination, and another lane writes it through its own terminal output buffer
-(`installRuntimeTerminals` in `browser/terminal-output.ts`). The default launcher's stdin is a
-named destination too, read as end of file. A pseudoterminal endpoint is held by the process's
+(`installRuntimeTerminals` in `browser/runtime-terminals.ts`). Importing a token and adopting a
+slot both record the original destination and whether the guest sees it as a pipe. An exact
+spawn from another thread keeps that destination even after `dup2`. The default launcher's
+stdin is a named destination too, read as end of file. A pseudoterminal endpoint is held by the process's
 epoch in the process owner: a lane that installs it hands the kernel the hold, another lane reaches
 it through its own image's owner request area (`installRelayedTerminals` in
 `proc/tty/relayed.ts`), and the process's last close releases the hold once, from the lane that
 installed it or through the page (`vfs/worker/kernel-endpoint-holds.ts`).
 
-The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio, so
-until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
-pipe, terminal or host stream fails `ENOTSUP`. What remains:
+A sibling can pass the default launcher's stdio and a file opened by main to `posix_spawn`.
+The child and parent share the file offset. A threaded process still refuses exec.
 
 - Exec and spawn carry a relayed pipe end or FIFO end by its kernel slot (`ResourceKind.ENDPOINT`).
   The kernel clones such a slot only when it relays the end by slot (`ProcessFdTable.relaysBySlot`):
@@ -70,7 +71,7 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   reference's hold id, so the parent's close never unmaps the child's end. The child's lane adopts
   the slot through the relay (`DescriptorTable.adoptEndpoint`). A rolled-back exec successor
   releases its references. What still fails `ENOTSUP` is every unmappable endpoint: a relayed
-  terminal, a synthetic file another lane opened and a host stream. A spawned child that imported a
+  pseudoterminal, a synthetic file another thread opened and an opaque callback stream. A spawned child that imported a
   relayed end runs one lane and may fork. A Phase 1 fork child exits with its parent
   (`FsContextTable.release`), so it borrows the parent's ring references with its slot table
   (`FsContextTable.enterForkChild`), reserves none, and its close releases nothing; an ordinary fork
@@ -93,9 +94,7 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
 - Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the `Wasi` callback
   terminal stay `ENOTSUP` for good; the default launcher uses neither.
 - Every process Worker's bootstrap installs the pipe-end relay (`fs.relayedEndpoints()`) before
-  guest code runs, so a FIFO open can adopt its end. No launcher installs the synthetic-file relay
-  (`fs.relayedSyntheticFiles()`), `installRuntimeTerminals` or `installRelayedTerminals` yet,
-  since every process still runs one lane. The thread launch admits each thread image with the
+  guest code runs, so a FIFO open can adopt its end. The thread launch admits each thread image with the
   owner's `ADMIT_THREAD` and installs all four on its lane's descriptor table: the pipe-end relay
   with the process directory's wake word, the guest's own stop check and a signal probe that sees
   only process-wide work (a fatal signal, a stop, a continue, an exec's quiesce), since a thread

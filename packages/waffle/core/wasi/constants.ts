@@ -140,6 +140,12 @@ export interface WasiOptions {
    * closes descriptors. A terminal result selected earlier keeps winning.
    */
   exiting?(status: number): void
+  /**
+   * The image is one of several threads of its process. Its `proc_exit` ends the process without
+   * releasing locks or closing descriptors here: sibling threads still share them until they
+   * stop, and the kernel releases them when the process exits.
+   */
+  threaded?: boolean
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void
   /** Fatal-only check (never parks on job stop); used while a service request is live. */

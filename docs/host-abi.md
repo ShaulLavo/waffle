@@ -402,11 +402,11 @@ modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. None of the three ca
 flag, before anything else reads the request. A program that wants such a descriptor in the
 new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
 bindings in the child or successor start without the flag. The flag is set inside the call
-that creates or duplicates the binding, and a process's table has one guest thread, so no
-`spawn` or `exec` can see a binding before its flag. `path_open` takes no close-on-exec
-flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on the new descriptor straight after it.
-That is atomic in effect on the Preview 1 image route, because no guest code runs between the
-two imports. The typed thread route supplies neither `path_open` nor these three imports.
+that creates or duplicates the binding, so no `spawn` or `exec` can see a binding before its
+flag. `path_open` takes no close-on-exec flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on
+the new descriptor straight after it. That is atomic in effect in a single-threaded process,
+because no guest code runs between the two imports. In a threaded process another thread can
+spawn between them, as with `open` followed by `fcntl(FD_CLOEXEC)` on Linux.
 
 ## Inherited descriptor list
 
@@ -881,7 +881,7 @@ it is separate from guest WaitResult kind 2. These are the eight produced errors
 | EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, file on a `noexec` mount, denied ancestor search, missing launchability, or command-root policy refusal (script, host command, host adapter, non-Wasm file, or disallowed cooperative module) |
 | ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
 | ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                               |
-| ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
+| ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, or absent/noncallable `_start` or non-memory `memory` export |
 | ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
 | EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
 | EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
@@ -1451,8 +1451,8 @@ therefore asks guests to stop through the process outcome, which they poll:
   exit-time flush: that output was not all delivered. Exec replacement is the exception: the
   old image is stopped inside its exec call, which never returns into guest code once the
   replacement is committed.
-- Threaded (wasi-threads) processes stop through their thread owner instead, which neither
-  selects `SIGKILL` first nor waits for an exit report.
+- A threaded (wasi-threads) process stops each thread's Worker the same way. Its shared memory
+  stays charged until every one of those Workers has proven its exit.
 - Then the broker waits, up to about a second, for the worker to report that its guest finished
   (its `exit`, `error`, `cleanup-error` or `observation-error` message, or a worker error), and
   only then calls `terminate()`. A
@@ -2182,8 +2182,7 @@ Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the proce
 inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
 alone, and the process Worker loads the code that serves the profile only for a program that
-imports it. Threaded programs cannot import them yet (see
-[Threaded program imports](#threaded-program-imports)).
+imports it.
 
 ```text
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
@@ -2366,16 +2365,18 @@ when no root preopen is open.
 
 ## Threaded program imports
 
-A program that imports `wasi.thread-spawn` runs on the supervised thread route. Its source may
-import only `wasi.thread-spawn(i32) -> i32` and these Preview 1 functions, with their Preview 1
-signatures: `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`,
-`random_get`, `sched_yield`, `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`,
-`fd_fdstat_get`, `fd_filestat_get`, `fd_close` and `proc_exit`.
+A program that imports `wasi.thread-spawn(i32) -> i32` and a shared `env.memory` runs as a
+threaded process. Each thread is an image of that process: it maps the same shared memory and
+links the same Preview 1, libc profile and `runtime_proc` imports as the main thread. A source
+that imports `wasi.thread-spawn` more than once or with another signature, declares its own
+memory, or exports `_start` or `wasi_thread_start(i32, i32)` with another signature fails with
+`ENOEXEC`.
 
-The [libc profile imports](#libc-profile-imports) and `runtime_proc.cwd` are not among them yet.
-Spawning a threaded program that imports any other function fails with `ENOEXEC`. The error names
-the import, and its cause is a `WebAssembly.CompileError` that carries the import's `module` and
-`field`. A wrong signature for an accepted import fails with `ENOEXEC` too.
+A spawned thread takes no catchable signal, so the process's signals reach its main thread. Its
+`signal_mask` always reports every catchable signal blocked, and unblocking one returns `-28`
+(`EINVAL`), as do its `claim_signal` and `sigsuspend`. Its raise of a catchable signal is
+discarded, except that `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process.
+A write to a pipe with no reader returns `EPIPE` without raising `SIGPIPE`.
 
 ## Canonical path query
 

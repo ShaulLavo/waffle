@@ -12,7 +12,7 @@ import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/wo
 import { RollbackError } from "../rollback-error.js"
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js"
-import type { ThreadParkManager } from "./thread-park.js"
+import type { ThreadParkManager } from "./threads/park.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { slotTargets } from "../../core/fd-numbering.js"
 import type { ImageRecord } from "../../vfs/kernel/image-record.js"

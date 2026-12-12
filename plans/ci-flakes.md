@@ -190,8 +190,9 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   one-byte write on the reused descriptor did not complete in 15 s: a hang, not a slow run.
   Not reproduced on the PC (2026-11-23) with a local threads fixture and
   `--case fd-read --case fd-write`: 100 runs, 4 at once, then 60 runs, 4 at once on one CPU
-  core (slowest 9.1 s), all passed. If it recurs, capture the runtime's completion and pin
-  state for the held original operation when the cap fires.
+  core (slowest 9.1 s), all passed. The case ran on the deleted thread service; the
+  `fd-read` and `fd-write` cases now run on the default launcher, and their runner has no
+  sibling descriptor reuse step.
 - `tests/page-runner/gpu-async-controls-runner.ts --ci chromium webkit` failed with
   `host-body-failure` on main ecf82eee, run 45003278103 attempt 1, with `Wrong negative C
   assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the

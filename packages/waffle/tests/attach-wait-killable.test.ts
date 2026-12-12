@@ -170,80 +170,96 @@ test("a job stop parks the attach wait, which goes on after the continue", () =>
   })
 })
 
-test("the guest's control supervises lookups only while _start runs", () => {
-  const identity = createTestVfsIdentity()
-  const a = createKernelLane(connectTestVfsIdentity(identity), fdstatModule)
-  const connection = connectTestVfsIdentity(createSiblingVfsIdentity(identity))
-  const fs = new VfsRuntimeClient(connection.client)
-  const memory = new WebAssembly.Memory({ initial: 1 })
-  let polls = 0
-  let onPoll: (() => void) | undefined
-  // A signal is pending throughout, from before the guest starts.
-  const wasi = new Wasi({
-    args: [],
-    env: {},
-    fs,
-    preopens: {},
-    stdio: { 0: null, 1: null, 2: null },
-    namespaces: { env: { memory } },
-    checkFatal() {
-      polls++
-      onPoll?.()
+/** How a guest entry runs `body` as its guest code: the process's `_start` or a thread's entry. */
+type GuestEntry = (wasi: Wasi, memory: WebAssembly.Memory, body: () => void) => number | null
+const GUEST_ENTRIES: readonly (readonly [string, GuestEntry])[] = [
+  [
+    "_start",
+    (wasi, memory, body) =>
+      wasi.launch({ exports: { memory, _start: body } } as unknown as WebAssembly.Instance),
+  ],
+  [
+    "wasi_thread_start",
+    (wasi, memory, body) => {
+      wasi.bindMemory(memory)
+      const instance = { exports: { memory, wasi_thread_start: body } }
+      return wasi.enterThread(instance as unknown as WebAssembly.Instance, 2, 0)
     },
-    interruptPending: () => true,
-    stdout() {},
-    stderr() {},
-    sleep() {},
-  })
-  const ctrl = fs.client.view.ctrl
-  try {
-    expect(fs.client.settleAttachSync()).toBe(true)
-    // Host setup: the lookup waits for the acknowledgement without the guest's control.
-    const setup = withholdAck(ctrl, HOST_ACK_MS)
-    try {
-      expect(wasi.descriptors.get(SHARED_FD)?.preopen).toBe("/")
-    } finally {
-      setup.dispose()
-    }
-    expect(polls).toBe(0)
-    const guest = withholdAck(ctrl, WITHHELD_ACK_MS)
-    let guestFound: boolean | undefined
-    const instance = {
-      exports: {
-        memory,
-        _start() {
-          const before = polls
-          // An unopened descriptor's lookup still settles the attach first.
-          guestFound = wasi.descriptors.get(SHARED_FD + 1) !== undefined
-          if (polls === before) throw new Error("the guest's lookup waited unsupervised")
-        },
+  ],
+]
+
+test.each(GUEST_ENTRIES)(
+  "the guest's control supervises lookups only while %s runs",
+  (_name, enter) => {
+    const identity = createTestVfsIdentity()
+    const a = createKernelLane(connectTestVfsIdentity(identity), fdstatModule)
+    const connection = connectTestVfsIdentity(createSiblingVfsIdentity(identity))
+    const fs = new VfsRuntimeClient(connection.client)
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    let polls = 0
+    let onPoll: (() => void) | undefined
+    // A signal is pending throughout, from before the guest starts.
+    const wasi = new Wasi({
+      args: [],
+      env: {},
+      fs,
+      preopens: {},
+      stdio: { 0: null, 1: null, 2: null },
+      namespaces: { env: { memory } },
+      checkFatal() {
+        polls++
+        onPoll?.()
       },
-    }
-    // The control lands the acknowledgement once it polled.
-    onPoll = guest.land
+      interruptPending: () => true,
+      stdout() {},
+      stderr() {},
+      sleep() {},
+    })
+    const ctrl = fs.client.view.ctrl
     try {
-      expect(wasi.launch(instance as unknown as WebAssembly.Instance)).toBeNull()
+      expect(fs.client.settleAttachSync()).toBe(true)
+      // Host setup: the lookup waits for the acknowledgement without the guest's control.
+      const setup = withholdAck(ctrl, HOST_ACK_MS)
+      try {
+        expect(wasi.descriptors.get(SHARED_FD)?.preopen).toBe("/")
+      } finally {
+        setup.dispose()
+      }
+      expect(polls).toBe(0)
+      const guest = withholdAck(ctrl, WITHHELD_ACK_MS)
+      let guestFound: boolean | undefined
+      const body = () => {
+        const before = polls
+        // An unopened descriptor's lookup still settles the attach first.
+        guestFound = wasi.descriptors.get(SHARED_FD + 1) !== undefined
+        if (polls === before) throw new Error("the guest's lookup waited unsupervised")
+      }
+      // The control lands the acknowledgement once it polled.
+      onPoll = guest.land
+      try {
+        expect(enter(wasi, memory, body)).toBeNull()
+      } finally {
+        onPoll = undefined
+        guest.dispose()
+      }
+      expect(guestFound).toBe(false)
+      const settled = polls
+      // Host cleanup after the entry returned waits without it again.
+      const cleanup = withholdAck(ctrl, HOST_ACK_MS)
+      try {
+        expect(wasi.descriptors.get(SHARED_FD + 2)).toBeUndefined()
+      } finally {
+        cleanup.dispose()
+      }
+      expect(polls).toBe(settled)
     } finally {
-      onPoll = undefined
-      guest.dispose()
+      try {
+        wasi.descriptors.dispose()
+      } finally {
+        fs.dispose()
+        connection.dispose()
+        a.dispose()
+      }
     }
-    expect(guestFound).toBe(false)
-    const settled = polls
-    // Host cleanup after `_start` returned waits without it again.
-    const cleanup = withholdAck(ctrl, HOST_ACK_MS)
-    try {
-      expect(wasi.descriptors.get(SHARED_FD + 2)).toBeUndefined()
-    } finally {
-      cleanup.dispose()
-    }
-    expect(polls).toBe(settled)
-  } finally {
-    try {
-      wasi.descriptors.dispose()
-    } finally {
-      fs.dispose()
-      connection.dispose()
-      a.dispose()
-    }
-  }
-})
+  },
+)

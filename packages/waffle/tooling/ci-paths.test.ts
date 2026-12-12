@@ -1106,48 +1106,63 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "packages/waffle/tests/fixtures/operation-page.ts",
     "packages/waffle/tests/fixtures/operation-observer-worker.ts",
     "packages/waffle/tests/fixtures/threads.rs",
-    "packages/waffle/scripts/build-thread-fixture.ts",
+    "packages/waffle/tests/fixtures/command-cwd-rust.rs",
+    "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
     "packages/waffle/scripts/build-c-thread-fixture.ts",
     "packages/waffle/scripts/fixture-sysroot.ts",
     "packages/waffle/scripts/wasi-libc.json",
     "tools/wasi-libc-install.ts",
     "tools/tar-gz.ts",
     "tools/ci-release-download.ts",
-    "packages/waffle/scripts/threads-fixture-producer.test.ts",
-    "packages/waffle/thread/runtime-owner.ts",
+    "packages/waffle/browser/process-broker/threads/launch.ts",
     "packages/waffle/memory/reservations.ts",
     "packages/waffle/group/state.ts",
     "packages/waffle/link/code.ts",
     "packages/waffle/tests/fixtures/memory-group-member.c",
     "packages/waffle/rust-toolchain.toml",
     "rust-toolchain.toml",
-    ".github/workflows/threads-fixture.yml",
   ])
     expect(selected("browser", path), path).toBe(true)
 })
 
-test("reusable threads-fixture workflow keeps its standalone producer contract", () => {
-  const threadsWorkflow = record(
-    YAML.parse(
-      readFileSync(
-        new URL("../../../.github/workflows/threads-fixture.yml", import.meta.url),
-        "utf8",
-      ),
-    ),
+test("both browser shards run the thread runner on one Rust sysroot bundle, cached by its inputs", () => {
+  const browser = "needs.artifacts.outputs.browser == 'true'"
+  const bundle = "${{ runner.temp }}/rust-sysroot-fixtures"
+  const [producer, consumer] = [browserWebkitSteps, browserParallelSteps].map((steps) =>
+    record(steps.find((step) => step.id === "rust-sysroot-fixtures")),
   )
-  const threadsProducer = record(record(threadsWorkflow.jobs).producer)
-  if (!Array.isArray(threadsProducer.steps)) throw new Error("expected threads producer steps")
-  const threadsSteps = threadsProducer.steps.map(record)
-  const triggers = record(threadsWorkflow.on)
-  expect(Object.keys(triggers).toSorted()).toEqual(["workflow_call", "workflow_dispatch"])
-  expect(String(record(threadsWorkflow.concurrency).group)).not.toBe(
-    String(record(workflow.concurrency).group),
-  )
-  const upload = artifactStep(threadsSteps, "${{ runner.temp }}/threads-fixture")
-  expect(record(upload.with)["if-no-files-found"]).toBe("error")
-  expect(record(threadsProducer.outputs)["artifact-id"]).toBe(
-    `\${{ steps.${upload.id}.outputs.artifact-id }}`,
-  )
+  // WebKit owns the cache entry; Chromium and Firefox only restore it.
+  expect(producer?.uses).toBe("actions/cache@v4")
+  expect(consumer?.uses).toBe("actions/cache/restore@v4")
+  for (const step of [producer, consumer]) {
+    expect(step?.if).toBe(browser)
+    expect(record(step?.with).path).toBe(bundle)
+    expect(record(step?.with).key).toBe(record(producer?.with).key)
+  }
+  const key = String(record(producer?.with).key)
+  for (const input of [
+    "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
+    "packages/waffle/scripts/fixture-sysroot.ts",
+    "packages/waffle/scripts/wasi-libc.json",
+    "packages/waffle/tests/fixtures/threads.rs",
+    "packages/waffle/tests/fixtures/command-cwd-rust.rs",
+    "packages/waffle/rust-toolchain.toml",
+    "rust-toolchain.toml",
+  ])
+    expect(key, input).toContain(`'${input}'`)
+  for (const steps of [browserWebkitSteps, browserParallelSteps]) {
+    const runs = steps.filter((step) =>
+      stringField(step.run).includes("scripts/build-rust-sysroot-fixtures.ts"),
+    )
+    expect(runs.map((step) => step.if)).toEqual([
+      `${browser} && steps.rust-sysroot-fixtures.outputs.cache-hit != 'true'`,
+      browser,
+    ])
+    expect(stringField(runs[1]?.run)).toContain('"$RUNNER_TEMP/rust-sysroot-fixtures" --verify')
+    const matrix = steps.find((step) => step.id === "browser-tests")
+    expect(record(matrix?.env).THREAD_FIXTURE_DIR).toBe(bundle)
+    expect(steps.indexOf(runs[1]!)).toBeLessThan(steps.indexOf(record(matrix)))
+  }
 })
 
 const parallelProtocolPath = "${{ runner.temp }}/waffle-browser-parallel-protocol.log"
@@ -1169,7 +1184,9 @@ test("browser shards partition the complete matrix into parallel and serial grou
   expect(record(parallelTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
   )
-  expect(record(parallelTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture")
+  expect(record(parallelTest?.env).THREAD_FIXTURE_DIR).toBe(
+    "${{ runner.temp }}/rust-sysroot-fixtures",
+  )
   const parallelUpload = artifactStep(browserParallelSteps, parallelProtocolPath)
   expect(parallelUpload.if).toBe("failure() && needs.artifacts.outputs.browser == 'true'")
   expect(record(parallelUpload.with).name).toBe(
@@ -1191,7 +1208,9 @@ test("browser shards partition the complete matrix into parallel and serial grou
   expect(record(webkitTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
   )
-  expect(record(webkitTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture")
+  expect(record(webkitTest?.env).THREAD_FIXTURE_DIR).toBe(
+    "${{ runner.temp }}/rust-sysroot-fixtures",
+  )
   const result = "${{ runner.temp }}/browser-controls-results.json"
   expect(record(webkitTest?.env).BROWSER_CONTROLS_RESULT).toBe(result)
 

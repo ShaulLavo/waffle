@@ -13,13 +13,16 @@ import {
 import { programLauncher } from "../programs/preview1.js"
 import { createProgramShell } from "./fixtures/program-shell.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
-import { guestModule, wait32 } from "./threads-guest-module.js"
+import { guestModule } from "./threads-guest-module.js"
 
+/** A custom route's own startup refusal. */
 const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null } as const
+const ok = { kind: "exited", code: 0, status: 0 } as const
+/** A threaded image whose main thread returns at once. */
 const threaded = () =>
   guestModule({
     imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }],
-    initial: wait32(0),
+    initial: [],
   })
 const threadedPackage = defineProgramPackage({
   name: "threaded",
@@ -41,7 +44,7 @@ afterEach(async () => {
   tables = []
 })
 
-test("the default Preview 1 launcher's admission refuses a threaded image with ENOEXEC", async () => {
+test("the default Preview 1 launcher runs a threaded image", async () => {
   runtime = createRuntime()
   const source = threaded()
   await installPrograms(runtime, [
@@ -51,25 +54,25 @@ test("the default Preview 1 launcher's admission refuses a threaded image with E
     }),
   ])
   const { exit } = await runtime.spawn("/bin/threaded", []).result
-  expect(exit).toEqual(refused)
+  expect(exit).toEqual(ok)
 })
 
-test("a package script without a hook gets its built-in interpreter's refusal", async () => {
+test("a package script without a hook runs its threaded built-in interpreter", async () => {
   runtime = createRuntime()
   await runtime.programs.onDemand(threadedPackage)
   // Scripts run through a guest parent's exec path, as a shell runs them.
   const shell = await createProgramShell(runtime, tables)
-  expect(await shell.exec("/bin/threaded", ["threaded"])).toEqual(refused)
-  expect(await shell.exec("/bin/threaded-script", ["threaded-script"])).toEqual(refused)
+  expect(await shell.exec("/bin/threaded", ["threaded"])).toEqual(ok)
+  expect(await shell.exec("/bin/threaded-script", ["threaded-script"])).toEqual(ok)
 })
 
-test("preloading a threaded image only prepares it; execution admission refuses it", async () => {
+test("preloading a threaded image prepares it, and spawning it runs it", async () => {
   runtime = createRuntime()
   await runtime.programs.onDemand(threadedPackage)
   await runtime.programs.preload("/bin/threaded")
   expect(runtime.programs.get("/bin/threaded")?.state.kind).toBe("loaded")
   const { exit } = await runtime.spawn("/bin/threaded", []).result
-  expect(exit).toEqual(refused)
+  expect(exit).toEqual(ok)
   expect(runtime.programs.get("/bin/threaded")?.state.kind).toBe("loaded")
 })
 
@@ -137,7 +140,6 @@ test("a package script with its own launch hook keeps that route", async () => {
   expect(used).toEqual(["hook"])
 })
 
-const ok = { kind: "exited", code: 0, status: 0 } as const
 /** An ordinary interpreter and a script naming it, with the script's `launch` hook. */
 async function hookedScript(owner: Runtime, launch: ProgramLaunch) {
   await owner.programs.onDemand(

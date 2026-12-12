@@ -40,7 +40,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge
 import type { NetworkEgress } from "../net/outbound.js"
 import { RollbackError } from "../rollback-error.js"
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
-import type { ThreadParkHold } from "./thread-park.js"
+import type { ThreadParkHold } from "./threads/park.js"
 import { ResourceKind } from "../../proc/owner/resource-kind.js"
 import { requestedImage } from "../../vfs/kernel/image-record.js"
 

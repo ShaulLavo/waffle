@@ -43,7 +43,7 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
-/** An inode's Preview 1 filetype. Every reader of a stat asks here, the thread service included. */
+/** An inode's Preview 1 filetype. Every reader of a stat asks here. */
 export function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN
   if (node.kind === NodeKinds.DIRECTORY) return FT_DIR
@@ -54,16 +54,10 @@ export function filetype(node: FileStat): number {
 }
 
 /** The inode fields a Preview 1 `filestat` carries besides its filetype. */
-export type FilestatFields = Pick<
+type FilestatFields = Pick<
   FileStat,
-  "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
-> & {
-  /**
-   * Every `FileStat` has one. Optional only for the thread lane's reply (thread/protocol.ts),
-   * which carries no device number, so a thread's stat still reports 0.
-   */
-  readonly dev?: number
-}
+  "dev" | "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
+>
 
 /**
  * Whether a record describes a FIFO: a FIFO inode, or a descriptor-only pipe, whose stream type is
@@ -90,7 +84,7 @@ export function encodeFilestat(
  * Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. `dev` names
  * the node's filesystem, so two files are the same file only when both `dev` and `ino` match.
  */
-export function writeFilestat(
+function writeFilestat(
   write: FilestatWriter,
   ptr: number,
   node: FilestatFields | null,

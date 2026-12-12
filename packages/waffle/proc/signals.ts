@@ -352,6 +352,15 @@ export function setSignalDisposition(
   )
 }
 
+/** Every signal a handler or mask can take: all but `SIGKILL`, `SIGSTOP` and the unowned cells. */
+export const CATCHABLE_SIGNALS_MASK: bigint = (() => {
+  let mask = 0n
+  for (let signal = 1; signal <= 64; signal++) {
+    if (!signalCell(signal) || signal === Signal.SIGKILL || signal === Signal.SIGSTOP) continue
+    mask |= signalBit(signal)
+  }
+  return mask
+})()
 /** The process's signal mask as a 64-bit set, bit `signal - 1`, read from the cells. */
 export function signalMask(state: ControlCells): bigint {
   let mask = 0n

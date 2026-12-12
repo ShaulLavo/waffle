@@ -23,27 +23,13 @@ export const WAIT32_BYTES = Int32ArrayConstructor.BYTES_PER_ELEMENT as 4
 export const WAIT64_BYTES = BigInt64ArrayConstructor.BYTES_PER_ELEMENT as 8
 export type WaitWidth = typeof WAIT32_BYTES | typeof WAIT64_BYTES
 /** The first generation an image's waits issue, and the one they wrap back to. */
-export const FIRST_WAIT_GENERATION = 1
+const FIRST_WAIT_GENERATION = 1
 /** The last generation before the counter wraps; generations always fit the Int32 cell. */
 export const MAX_WAIT_GENERATION = 0x7fffffff
-/** Half the generation cycle: how far ahead a generation may be and still order as later. */
-const WAIT_GENERATION_WINDOW = 0x3fffffff
 
 /** The generation after `generation`: the counter wraps past the maximum and skips `0`. */
 export function nextWaitGeneration(generation: number): number {
   return generation === MAX_WAIT_GENERATION ? FIRST_WAIT_GENERATION : generation + 1
-}
-
-/**
- * Whether `later` was issued after `earlier`, across a wrap: it is at most half the cycle ahead
- * (serial number arithmetic, as RFC 1982 orders sequence numbers). Every issued generation comes
- * after `NO_WAIT_GENERATION`, and `NO_WAIT_GENERATION` comes after none.
- */
-export function waitGenerationAfter(later: number, earlier: number): boolean {
-  if (later === NO_WAIT_GENERATION) return false
-  if (earlier === NO_WAIT_GENERATION) return true
-  const ahead = (later - earlier + MAX_WAIT_GENERATION) % MAX_WAIT_GENERATION
-  return ahead > 0 && ahead <= WAIT_GENERATION_WINDOW
 }
 
 export interface WaitRegistration {
@@ -87,11 +73,16 @@ export const ParkLaneWord = objectFreeze({
 const PARK_LANE_WORDS = ParkLaneWord.STOP_ACK + 1
 export const PARK_LANE_BYTES = PARK_LANE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT
 
-/** An image's start permit: `PENDING` until an owner turn grants or revokes it. */
+/**
+ * An image's start permit: `PENDING` until an owner turn grants or revokes it. A secondary thread
+ * image moves on from `GRANTED` to `ENTERED` once the owner accepted its start report and answered
+ * its `thread-spawn` caller: only then does it enter `wasi_thread_start`.
+ */
 export const PermitState = objectFreeze({
   PENDING: 0,
   GRANTED: 1,
   REVOKED: 2,
+  ENTERED: 3,
 } as const)
 
 /** The image's job-stop acknowledgement cell in `lane`. */
@@ -125,6 +116,21 @@ export function awaitStartPermit(
     const permit = atomicsLoad(words, ParkLaneWord.PERMIT)
     if (permit === PermitState.REVOKED || stopped()) return false
     if (permit === PermitState.GRANTED) return admits()
+    atomicsWait(words, ParkLaneWord.PARK, parked)
+  }
+}
+
+/**
+ * Park a granted thread image, after its start report, until the owner lets it enter
+ * `wasi_thread_start`. Returns false when `stopped` reports the process ending first; the
+ * process's stop then ends the image.
+ */
+export function awaitThreadEnter(lane: SharedArrayBuffer, stopped: () => boolean): boolean {
+  const words = new Int32ArrayConstructor(lane, 0, ParkLaneWord.WAIT)
+  for (;;) {
+    const parked = atomicsLoad(words, ParkLaneWord.PARK)
+    if (stopped()) return false
+    if (atomicsLoad(words, ParkLaneWord.PERMIT) === PermitState.ENTERED) return true
     atomicsWait(words, ParkLaneWord.PARK, parked)
   }
 }

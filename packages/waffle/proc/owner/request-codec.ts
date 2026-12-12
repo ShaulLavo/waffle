@@ -38,6 +38,12 @@ import {
   TimerOwnerRequestKind,
   type DecodedTimerOwnerRequest,
 } from "./timer-codec.ts"
+import {
+  decodeThreadOwnerRequestFrame,
+  isThreadOwnerRequestKind,
+  ThreadOwnerRequestKind,
+  type DecodedThreadOwnerRequest,
+} from "./thread-codec.ts"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-files.js"
@@ -137,6 +143,7 @@ export const OwnerRequestKind = objectFreeze({
   TIMER_GETOVERRUN: TimerOwnerRequestKind.TIMER_GETOVERRUN,
   TIMER_DELETE: TimerOwnerRequestKind.TIMER_DELETE,
   CLAIM_TIMER_SIGNAL: TimerOwnerRequestKind.CLAIM_TIMER_SIGNAL,
+  THREAD_SPAWN: ThreadOwnerRequestKind.THREAD_SPAWN,
 } as const)
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -252,6 +259,7 @@ export type DecodedOwnerRequest =
   | { readonly kind: typeof OwnerRequestKind.START_STATUS; readonly pid: number }
   | { readonly kind: typeof OwnerRequestKind.RELEASE_START_STATUS; readonly pid: number }
   | DecodedTimerOwnerRequest
+  | DecodedThreadOwnerRequest
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn
@@ -1302,6 +1310,7 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       if (isTimerOwnerRequestKind(kind)) {
         return decodeTimerOwnerRequestFrame(kind, bytes, frameLength)
       }
+      if (isThreadOwnerRequestKind(kind)) return decodeThreadOwnerRequestFrame(bytes, frameLength)
       throw malformed()
   }
 }
