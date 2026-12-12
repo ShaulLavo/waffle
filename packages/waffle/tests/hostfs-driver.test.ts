@@ -321,7 +321,7 @@ hostTest("hard links share one inode, and an unlinked open file stays readable",
     expect(a.ino).toBe(b.ino)
     expect(a.nlink).toBe(2n)
     const links = await host.driver.getParentLinks(a.ino)
-    expect(links.links.map((link) => dec.decode(link.name)).sort()).toEqual(["a.txt", "b.txt"])
+    expect(links.links.map((link) => dec.decode(link.name)).toSorted()).toEqual(["a.txt", "b.txt"])
 
     const open = await host.engine.openPath(inHost("a.txt"), READ_OPEN)
     unlinkSync(join(path, "a.txt"))

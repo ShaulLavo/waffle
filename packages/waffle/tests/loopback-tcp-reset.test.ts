@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import {
   KernelSocketEndpoint,
-  KernelSocketTable,
+  type KernelSocketTable,
   NetDomain,
   type NetDomainValue,
   NetShutdownHow,
@@ -223,5 +223,16 @@ test("a reset on a TCP connection already shut both ways is ignored", async () =
     expect(state(client)).toBe(POLLIN | POLLOUT | POLLHUP)
     expect(client.takeSoError()).toBe(0)
     expect(drainedRead(client)).toBe(0)
+  })
+})
+
+test("a TCP socket that shut only its own writes still takes the peer's reset", async () => {
+  await withTable((table) => {
+    const { client, peer } = connectedPair(table)
+    expect(send(client).kind).toBe(SocketCallResult.Sent)
+    expect(client.shutdown(NetShutdownHow.WR)).toBe(0)
+    table.onLastRef(peer.id)
+    expect(state(client)).toBe(RESET)
+    expect(drainedRead(client)).toBe(ECONNRESET)
   })
 })

@@ -981,26 +981,6 @@ test("shared workflow inputs select the gates that consume them", () => {
     expect(selected(name, ".github/actions/setup-wasmtime/action.yml"), name).toBe(false)
   for (const name of ["awk", "diffutils", "git_wasi"])
     expect(selected(name, "tools/program-wasi-command.ts"), name).toBe(true)
-  expect(selected("findutils", ".github/workflows/findutils-xargs.yml")).toBe(true)
-  expect(selected("coreutils", ".github/workflows/findutils-xargs.yml")).toBe(true)
-  expect(selected("coreutils", ".github/workflows/coreutils-echo.yml")).toBe(true)
-  for (const name of [
-    "network",
-    "programs",
-    "diffutils",
-    "gh",
-    "jq",
-    "curl",
-    "awk",
-    "tar",
-    "git_wasi",
-    "procps",
-    "browser",
-    "libc",
-  ]) {
-    expect(selected(name, ".github/workflows/findutils-xargs.yml"), name).toBe(false)
-    expect(selected(name, ".github/workflows/coreutils-echo.yml"), name).toBe(false)
-  }
   expect(selected("programs", ".github/actions/rust-build-cache/action.yml")).toBe(true)
   expect(selected("browser", ".github/actions/rust-build-cache/action.yml")).toBe(false)
   expect(selected("network", ".github/actions/rust-build-cache/action.yml")).toBe(false)
@@ -1029,6 +1009,21 @@ test("release workflow qualifies and publishes the same main push commit", () =>
     const checkout = job.steps.map(record).find((step) => step.uses === "actions/checkout@v4")
     expect(record(checkout?.with).ref).toBe("${{ github.sha }}")
   }
+})
+
+test("release restores the network artifact under the producer's exact key and paths", () => {
+  const producer = artifactSteps.find((step) => step.id === "network-artifact")
+  const restores = Object.values(record(release.jobs)).flatMap((job) => {
+    const steps = record(job).steps
+    if (!Array.isArray(steps)) throw new Error("expected release steps")
+    return steps
+      .map(record)
+      .filter((step) => String(record(step.with ?? {}).path).includes("network.wasm"))
+  })
+  expect(restores).toHaveLength(1)
+  expect(restores[0]?.uses).toBe("actions/cache/restore@v4")
+  expect(record(restores[0]?.with).key).toBe(record(producer?.with).key)
+  expect(record(restores[0]?.with).path).toBe(record(producer?.with).path)
 })
 
 test("release waits for successful CI on its exact main push", () => {
@@ -1468,7 +1463,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   expect(allocSource).not.toMatch(/--unshallow|fetch.*--all/)
 })
 
-test("network producer shares its exact cache key with release, echo and xargs workflows", async () => {
+test("network producer publishes one exact-key artifact that every parallel consumer downloads", () => {
   for (const path of [
     "packages/waffle/Cargo.toml",
     "packages/waffle/Cargo.lock",
@@ -1559,24 +1554,6 @@ test("network producer shares its exact cache key with release, echo and xargs w
   expect(coreSteps.some((step) => stringField(step.run).includes("network-source-smoke.ts"))).toBe(
     true,
   )
-
-  for (const name of ["release", "coreutils-echo", "findutils-xargs"]) {
-    const source = await Bun.file(
-      new URL(`../../../.github/workflows/${name}.yml`, import.meta.url),
-    ).text()
-    const other = record(YAML.parse(source))
-    for (const job of Object.values(record(other.jobs))) {
-      const steps = record(job).steps
-      if (!Array.isArray(steps)) continue
-      const cache = steps
-        .map(record)
-        .find((step) => ["network", "network-artifact"].includes(String(step.id)))
-      if (!cache) continue
-      expect(record(cache.with).key).toBe(key)
-      for (const artifact of ["network.buffer.js", "network.buffer.sha256", "network.growth.json"])
-        expect(String(record(cache.with).path)).toContain(artifact)
-    }
-  }
 })
 
 test("wafflify builds and tests its native and wasm32 forms in one path-filtered job", () => {
@@ -3709,6 +3686,7 @@ test("test:libc runs the pinned libc oracle fixtures under Node after the browse
     "libc-pipe-fstat",
     "libc-descriptor-io",
     "libc-socket-poll",
+    "libc-socket-unconnected",
     "libc-sjlj",
     "s1b-signal-dispatch",
     "s2a-sigchld-waitid",

@@ -275,7 +275,7 @@ hostTest(
       countingCalls(counts),
     )
     expect(counts.size).toBe(0)
-    expect(readdirSync(path).sort()).toEqual(["source", "taken"])
+    expect(readdirSync(path).toSorted()).toEqual(["source", "taken"])
   },
 )
 
@@ -293,7 +293,7 @@ hostTest(
       },
       countingCalls(counts),
     )
-    expect(readdirSync(path).sort()).toEqual(["b", "taken"])
+    expect(readdirSync(path).toSorted()).toEqual(["b", "taken"])
     expect(readFileSync(join(path, "b"), "utf8")).toBe("A")
     expect(readFileSync(join(path, "taken"), "utf8")).toBe("T")
     expect([counts.get("link"), counts.get("unlink"), counts.get("rename")]).toEqual([
@@ -358,7 +358,7 @@ hostTest(
       (root) => rejectsWith(root.rename("a", "b", { noReplace: true }), Errno.EIO),
       calls,
     )
-    expect(readdirSync(path).sort()).toEqual(["a", "b"])
+    expect(readdirSync(path).toSorted()).toEqual(["a", "b"])
   },
   LINKS_FIRST,
 )
@@ -404,7 +404,7 @@ hostTest(
       },
       calls,
     )
-    expect(readdirSync(path).sort()).toEqual(["copy", "src"])
+    expect(readdirSync(path).toSorted()).toEqual(["copy", "src"])
   },
 )
 
@@ -455,7 +455,7 @@ hostTest("replacing a symlink leaves no other name behind", async (path) => {
     await root.replaceSymlink("link", "new")
     await rejectsWith(root.replaceSymlink("dir", "new"), Errno.EISDIR)
   })
-  expect(readdirSync(path).sort()).toEqual(["dir", "link"])
+  expect(readdirSync(path).toSorted()).toEqual(["dir", "link"])
   expect(readlinkSync(join(path, "link"))).toBe("new")
 })
 

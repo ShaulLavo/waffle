@@ -90,6 +90,7 @@ for (const delayed of [false, true])
           this.processWorker = String(url) === workerUrl
           if (this.processWorker) workers.push(this)
         }
+        // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
         override async terminate(): Promise<void> {
           if (this.processWorker && delayed) {
             stopping.resolve()
