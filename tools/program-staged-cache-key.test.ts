@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
+import { coreutilsStagedCacheKey } from "../packages/coreutils/scripts/staged-cache-key.ts"
 import {
   extractFamilyProducerRecipe,
   programStagedCacheKey,
@@ -18,7 +21,7 @@ const baseEnv: NodeJS.ProcessEnv = {
   ImageVersion: "20261201.1.0",
 }
 
-const syntheticToolchains: FamilyStagedKeyToolchains = {
+const syntheticToolchains = {
   node: { version: "v26.12.1", zlib: "1.3.1", brotli: "1.1.0", binarySha256: "node-sha" },
   bun: { version: "1.4.4", revision: "rev" },
   wasiSdk: { identity: "sdk-id", version: "34.0", treeSha256: "sdk-tree-sha" },
@@ -50,7 +53,7 @@ const syntheticToolchains: FamilyStagedKeyToolchains = {
   cmake: { command: "cmake", version: "cmake 3.31", binarySha256: "cmake-sha" },
   ninja: { command: "ninja", version: "1.13", binarySha256: "ninja-sha" },
   locales: { impl: "v1" },
-}
+} satisfies FamilyStagedKeyToolchains
 
 const syntheticFiles = [{ path: "packages/example/src/main.c", sha256: "file-sha" }]
 
@@ -70,6 +73,40 @@ test("every non-Coreutils staged family extracts its real workflow producer reci
     )
   }
 })
+
+test("changing only the shared preparation source invalidates every staged family", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "waffle-preparation-key-"))
+  try {
+    const input = "tools/program-preparation.ts"
+    mkdirSync(resolve(root, "tools"))
+    // Keep an unrelated tracked input so dropping the preparing step would yield a stale hit.
+    writeFileSync(resolve(root, "bun.lock"), "unchanged")
+    writeFileSync(resolve(root, input), readFileSync(resolve(workspaceRoot, input)))
+    execFileSync("git", ["init", "--quiet"], { cwd: root })
+    execFileSync("git", ["add", "bun.lock", input], { cwd: root })
+    const options = {
+      root,
+      env: baseEnv,
+      workflowText: realWorkflow,
+      toolchains: syntheticToolchains,
+    }
+    const coreutils = () =>
+      coreutilsStagedCacheKey({
+        ...options,
+        toolchains: { ...syntheticToolchains, clearOracle: "unchanged" },
+      })
+    const before = coreutils()
+    const keys = new Map(
+      stagedProgramFamilies.map((family) => [family, programStagedCacheKey(family, options)]),
+    )
+    writeFileSync(resolve(root, input), "// changed preparation")
+    expect(coreutils()).not.toBe(before)
+    for (const [family, key] of keys)
+      expect(programStagedCacheKey(family, options), family).not.toBe(key)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 30_000)
 
 test("family staged cache keys change when workflow recipe, toolchain, env, or tracked inputs change", () => {
   for (const family of stagedProgramFamilies) {
