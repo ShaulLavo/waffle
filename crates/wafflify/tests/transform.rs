@@ -532,7 +532,12 @@ fn only_the_command_export_uses_the_root_wrapper() {
     let output = transform(&input, &TransformOptions::default()).expect("transform");
     let exports = export_indices(&output.bytes);
     for name in ["alias", "wasi_thread_start"] {
-        assert_eq!(output.functions.source(exports[name]), Some(original[name]));
+        let index = exports[name];
+        assert!(
+            index < output.stats.copy_base,
+            "{name} must name an original body"
+        );
+        assert_eq!(output.functions.source(index), Some(original[name]));
     }
     assert_eq!(output.functions.source(exports["_start"]), None);
 }

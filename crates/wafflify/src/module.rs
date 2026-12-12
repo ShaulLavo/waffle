@@ -552,14 +552,14 @@ impl<'a> Scanner<'a> {
                 ExternalKind::Table => {
                     self.reject(Rule::ExportedTable, String::from(export.name), offset);
                 }
-                ExternalKind::Func | ExternalKind::FuncExact => {
-                    self.referenced.push(export.index);
-                    let defined = export.index >= self.imports.len() as u32;
-                    if defined && export.name == abi::ROOT_EXPORT {
-                        self.root = Some(export.index);
-                    }
-                }
+                ExternalKind::Func | ExternalKind::FuncExact => self.referenced.push(export.index),
                 _ => {}
+            }
+            if export.kind == ExternalKind::Func
+                && export.name == abi::ROOT_EXPORT
+                && export.index >= self.imports.len() as u32
+            {
+                self.root = Some(export.index);
             }
             // Imports come first, so the suspend import is known here.
             if self.suspend.is_some() && abi::PASS_EXPORTS.contains(&export.name) {
