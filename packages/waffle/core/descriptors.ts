@@ -38,6 +38,7 @@ import {
   type KernelEndpoint,
   type SlotCacheSnapshot,
   type SlotGrantView,
+  type WasiOpenRequest,
 } from "./filesystem.js"
 import { EBADF, EBUSY, EEXIST, EMFILE, ENOTSUP, ESTALE } from "./control/errno.js"
 import { NodeKinds } from "./node-kinds.js"
@@ -1333,6 +1334,15 @@ export class DescriptorTable {
     preopen?: string,
   ): number {
     return this.add(describeResource(resource, release), { rightsBase, rightsInheriting, preopen })
+  }
+  /** A kernel inode already has its OPENAT slot. Adopt its returned flags without a second
+   * write. Local bindings and streams get their first slot here. */
+  openGranted(resource: Resource, grant: WasiOpenRequest, release?: () => void): number {
+    return this.add(describeResource(resource, release), {
+      rightsBase: grant.base,
+      rightsInheriting: grant.inheriting,
+      cloexec: grant.cloexec === true && (!this.#control || isStream(resource)),
+    })
   }
   /** Bind a new stream only if the slot is vacant, including in the shared kernel table. */
   fillStream(fd: number, stream: Stream, rightsBase: bigint): number {

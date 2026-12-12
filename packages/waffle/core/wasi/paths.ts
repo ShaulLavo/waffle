@@ -25,7 +25,7 @@ import {
   type FileStat,
   type ResolvedPath,
   type TtyDeviceIdentity,
-  type WasiGrantRequest,
+  type WasiOpenRequest,
 } from "../filesystem.js"
 import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js"
 import { isInterruptPending, wasiWaitControl } from "./poll-locks.js"
@@ -57,6 +57,7 @@ import {
   guestPathname,
   LOOKUP_SYMLINK_FOLLOW,
   lookupFlags,
+  O_CLOEXEC,
   O_CREAT,
   O_DIRECTORY,
   O_EXCL,
@@ -233,7 +234,7 @@ function openTtyDevice(
   device: TtyDeviceIdentity,
   oflags: number,
   fdflags: number,
-  base: bigint,
+  grant: WasiOpenRequest,
   out: number,
   trailingSlash: boolean,
   noctty: boolean,
@@ -245,7 +246,7 @@ function openTtyDevice(
   if ((oflags & ~PREVIEW1_OFLAGS) !== 0) return EINVAL
   const opener = state.openTtyDevice
   if (!opener) return ENOSYS
-  const { amode, accessFlags } = ttyOpenAccessMode(base)
+  const { amode, accessFlags } = ttyOpenAccessMode(grant.base)
   const access = state.opts.fs.access
   if (access) {
     const checked = access.call(state.opts.fs, handle, name, amode, follow, wasiRooted(state))
@@ -259,7 +260,11 @@ function openTtyDevice(
   let fd: number | undefined
   try {
     if (fdflags !== 0) opened.fdflags = (opened.fdflags ?? 0) | fdflags
-    fd = state.descriptors.open(opened, base & RIGHTS_TTY, 0n, () => opened.close?.())
+    fd = state.descriptors.openGranted(opened, {
+      base: grant.base & RIGHTS_TTY,
+      inheriting: 0n,
+      cloexec: grant.cloexec === true,
+    })
     if (fd < 0) {
       opened.close?.()
       return -fd
@@ -281,8 +286,7 @@ function openTtyDevice(
 function openDevice(
   state: WasiState,
   fdflags: number,
-  base: bigint,
-  inheriting: bigint,
+  grant: WasiOpenRequest,
   oflags: number,
   out: number,
 ): number {
@@ -292,7 +296,7 @@ function openDevice(
   if (oflags & ~PREVIEW1_OFLAGS) return EINVAL
   return wasiWriteResult(
     state,
-    state.descriptors.open(createNullDevice(fdflags), base, inheriting),
+    state.descriptors.openGranted(createNullDevice(fdflags), grant),
     out >>> 0,
   )
 }
@@ -301,8 +305,7 @@ function openSyntheticFile(
   state: WasiState,
   file: SyntheticFileName,
   fdflags: number,
-  base: bigint,
-  inheriting: bigint,
+  grant: WasiOpenRequest,
   oflags: number,
   out: number,
 ): number {
@@ -310,12 +313,12 @@ function openSyntheticFile(
   if (oflags & O_DIRECTORY) return ENOTDIR
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST
   if (oflags & ~PREVIEW1_OFLAGS) return EINVAL
-  if ((oflags & O_TRUNC) !== 0 || (base & RIGHT_FD_WRITE) !== 0n) return EACCES
+  if ((oflags & O_TRUNC) !== 0 || (grant.base & RIGHT_FD_WRITE) !== 0n) return EACCES
   const text = syntheticFileText(file, wasiMachineId(state))
   if (text === undefined) return ENOENT
   return wasiWriteResult(
     state,
-    state.descriptors.open(createSyntheticFile(file, text, fdflags), base, inheriting),
+    state.descriptors.openGranted(createSyntheticFile(file, text, fdflags), grant),
     out >>> 0,
   )
 }
@@ -329,6 +332,7 @@ export function reopenFd(
   inheriting: bigint,
   out: number,
   intersectCapabilities = false,
+  cloexec = false,
 ): number {
   if ((out >>> 0) + 4 > state.memory.bytes().length) return 21
   const result = reopenDescriptor(
@@ -340,6 +344,7 @@ export function reopenFd(
     base,
     inheriting,
     intersectCapabilities,
+    cloexec,
   )
   return wasiWriteResult(state, result, out >>> 0)
 }
@@ -592,7 +597,8 @@ export function pathOpen(
   if (oflags & O_CREAT && oflags & O_DIRECTORY) return EINVAL
   const noctty = (oflags & O_NOCTTY) !== 0
   const write = (oflags & O_WRITE) !== 0
-  const baseOflags = oflags & ~(O_NOCTTY | O_WRITE)
+  const cloexec = (oflags & O_CLOEXEC) !== 0
+  const baseOflags = oflags & PREVIEW1_OFLAGS
   const target = resolvePathDir(state, fd)
   if (typeof target === "number") return target
   const { entry: dir, handle } = target
@@ -660,7 +666,7 @@ export function pathOpen(
       name,
       follow,
       baseOflags,
-      { base: rightsBase, inheriting: rightsInheriting, authority },
+      { base: rightsBase, inheriting: rightsInheriting, authority, cloexec },
       fdflags,
       fdOut,
       alias,
@@ -755,7 +761,7 @@ function openVirtualAlias(
   follow: boolean,
   alias: Exclude<DescriptorPath, { resolved: ResolvedPath }>,
   oflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
   fdflags: number,
   fdOut: number,
   noctty: boolean,
@@ -771,7 +777,7 @@ function openVirtualAlias(
       alias.ttyDevice,
       oflags,
       fdflags,
-      rightsBase,
+      grant,
       fdOut,
       false,
       noctty,
@@ -779,19 +785,11 @@ function openVirtualAlias(
   }
   if ("syntheticFile" in alias) {
     if (fdOut + 4 > state.memory.bytes().length) return EFAULT
-    return openSyntheticFile(
-      state,
-      alias.syntheticFile,
-      fdflags,
-      rightsBase,
-      rightsInheriting,
-      oflags,
-      fdOut,
-    )
+    return openSyntheticFile(state, alias.syntheticFile, fdflags, grant, oflags, fdOut)
   }
   if ("device" in alias) {
     if (fdOut + 4 > state.memory.bytes().length) return EFAULT
-    return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut)
+    return openDevice(state, fdflags, grant, oflags, fdOut)
   }
   const source = state.descriptors.get(alias.source)
   if (!source) return ENOENT
@@ -811,6 +809,7 @@ function openVirtualAlias(
     rightsInheriting,
     fdOut,
     true,
+    grant.cloexec,
   )
 }
 
@@ -820,7 +819,7 @@ function openResolvedPath(
   name: string,
   follow: boolean,
   oflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
   fdflags: number,
   fdOut: number,
   alias: DescriptorPath | number | undefined,
@@ -829,7 +828,6 @@ function openResolvedPath(
   write = false,
 ): number {
   if (typeof alias === "number") return alias
-  const rightsBase = grant.base
   if (alias !== undefined && !("resolved" in alias)) {
     return openVirtualAlias(
       state,
@@ -865,7 +863,7 @@ function openResolvedPath(
       stat.ttyDevice,
       oflags,
       fdflags,
-      rightsBase,
+      grant,
       fdOut,
       path.trailingSlash,
       noctty,
@@ -890,7 +888,7 @@ function openExisting(
   stat: FileStat,
   oflags: number,
   fdflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
 ): number {
   const kind = stat.kind === NodeKinds.DIRECTORY ? "directory" : "file"
   const fifoWait = stat.kind === NodeKinds.FIFO ? wasiWaitControl(state.opts) : undefined
@@ -1052,7 +1050,7 @@ function openCreatedFile(
   state: WasiState,
   path: ResolvedPath,
   oflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,
@@ -1091,7 +1089,7 @@ function createFile(
   state: WasiState,
   path: ResolvedPath,
   oflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,

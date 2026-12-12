@@ -26,6 +26,7 @@ import {
   SUCCESS,
   followsFinal,
   lookupFlags,
+  O_CLOEXEC,
   O_NOCTTY,
   O_WRITE,
   wasiReadPathname,
@@ -250,7 +251,7 @@ export function installLibcProfile(wasi: Wasi): void {
         fdOut,
         (mode >>> 0) & 0o7777,
         undefined,
-        O_NOCTTY | O_WRITE,
+        O_NOCTTY | O_WRITE | O_CLOEXEC,
       ),
     path_create_directory_mode: (fd: number, ptr: number, len: number, mode: number) =>
       wasi.createDirectory(fd, ptr, len, (mode >>> 0) & 0o7777),

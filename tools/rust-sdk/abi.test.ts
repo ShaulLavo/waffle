@@ -25,11 +25,7 @@ async function buildAbi(
   sdk: Awaited<ReturnType<typeof stageLibrary>>,
   target: WasiTarget,
 ) {
-  const local =
-    target === WASI_THREADS_TARGET
-      ? process.env.WAFFLE_DEV_THREADS_SYSROOT
-      : process.env.WAFFLE_DEV_SYSROOT
-  const { spec, stem, env, map, lib } = await commandToolchain(directory, target, local)
+  const { spec, stem, env, map, lib } = await commandToolchain(directory, target)
   const build = [
     sdk.cargo,
     "-Zjson-target-spec",

@@ -26,7 +26,7 @@ import type {
   ResolvedPath,
   RetainIntent,
   TtyDeviceIdentity,
-  WasiGrantRequest,
+  WasiOpenRequest,
 } from "./filesystem.js"
 import { releaseOriginOfd } from "./open-file.js"
 import { normalize } from "./path.js"
@@ -103,6 +103,7 @@ export function reopenDescriptor(
   base: bigint,
   inheriting = 0n,
   intersectCapabilities = false,
+  cloexec = false,
 ): number {
   const source = table.get(fd)
   if (!source) return -EBADF
@@ -123,7 +124,7 @@ export function reopenDescriptor(
     )
     if (typeof rights === "number") return rights
     const { file, text } = source.resource.virtualFile
-    return table.open(createSyntheticFile(file, text, fdflags), rights.base, rights.inheriting)
+    return table.openGranted(createSyntheticFile(file, text, fdflags), { ...rights, cloexec })
   }
   if (source.resource.kind !== NodeKinds.FILE) {
     if (oflags & O_DIRECTORY && source.resource.kind !== NodeKinds.DIRECTORY) return -ENOTDIR
@@ -134,6 +135,7 @@ export function reopenDescriptor(
     return table.addAlias(source, {
       rightsBase: rights.base,
       rightsInheriting: rights.inheriting,
+      cloexec,
     })
   }
   if (oflags & O_DIRECTORY) return -ENOTDIR
@@ -153,7 +155,7 @@ export function reopenDescriptor(
   inheriting = modeRights.inheriting
   if (oflags & O_TRUNC && !(root.rightsBase & PATH_RESIZE)) return -ENOTCAPABLE
   const authority = root.resource.kind === NodeKinds.DIRECTORY ? root.resource.handle : undefined
-  const grant = { base, inheriting, authority }
+  const grant = { base, inheriting, authority, cloexec }
   return reopenInode(table, fs, source.resource.handle, oflags, fdflags, grant)
 }
 
@@ -164,10 +166,10 @@ function reopenInode(
   sourceHandle: number,
   oflags: number,
   fdflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
 ): number {
   if (!fs.reopen) return openInode(table, fs, sourceHandle, NodeKinds.FILE, oflags, fdflags, grant)
-  const { base, inheriting } = grant
+  const { base } = grant
   const stat = fs.stat(sourceHandle)
   if (stat.kind === NodeKinds.SOCKET) return -ENXIO
   if (oflags & O_DIRECTORY) return -ENOTDIR
@@ -182,7 +184,7 @@ function reopenInode(
       append: (fdflags & FDFLAG_APPEND) !== 0,
       fdflags,
     }
-    const fd = table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource))
+    const fd = table.openGranted(resource, grant, () => releaseOriginOfd(fs, resource))
     owned = true
     return fd
   } finally {
@@ -202,11 +204,11 @@ export function openInode(
   kind: "file" | "directory",
   oflags: number,
   fdflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
   stat: FileStat = fs.stat(handle),
   fifoWait?: LockWaitControl,
 ): number {
-  const { base, inheriting } = grant
+  const { base } = grant
   if (stat.kind === NodeKinds.SOCKET) return -ENXIO
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -ENOTDIR
   if (stat.kind === NodeKinds.FIFO) {
@@ -220,7 +222,7 @@ export function openInode(
     kind === NodeKinds.DIRECTORY
       ? ({ kind, handle: owned } as const)
       : { kind, handle: owned, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags }
-  return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource))
+  return table.openGranted(resource, grant, () => releaseOriginOfd(fs, resource))
 }
 
 /**
@@ -235,7 +237,7 @@ function openFifoEnd(
   handle: number,
   truncate: boolean,
   fdflags: number,
-  grant: WasiGrantRequest,
+  grant: WasiOpenRequest,
   wait: LockWaitControl | undefined,
 ): number {
   if (!fs.openFifo) return -ENOTSUP

@@ -1153,7 +1153,8 @@ export class ProcessABI {
       resource = entry.resource
     if (resource.kind === NodeKinds.DIRECTORY) return -ISDIR
     const bytes = this.span(ptr, length)
-    if (typedArrayLength(bytes) === 0) return 0
+    // An empty socket write still sends, so it can report a pending error or raise SIGPIPE.
+    if (typedArrayLength(bytes) === 0 && (!write || resource.kind !== NodeKinds.SOCKET)) return 0
     if (resource.kind === NodeKinds.FILE) return this.fileIO(write, resource, bytes)
     const stream: NonblockingStream = resource
     if (write && stream.tryWrite) {

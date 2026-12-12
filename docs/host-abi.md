@@ -413,10 +413,10 @@ flag, before anything else reads the request. A program that wants such a descri
 new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
 bindings in the child or successor start without the flag. The flag is set inside the call
 that creates or duplicates the binding, so no `spawn` or `exec` can see a binding before its
-flag. `path_open` takes no close-on-exec flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on
-the new descriptor straight after it. That is atomic in effect in a single-threaded process,
-because no guest code runs between the two imports. In a threaded process another thread can
-spawn between them, as with `open` followed by `fcntl(FD_CLOEXEC)` on Linux.
+flag. Plain Preview 1 `path_open` takes no close-on-exec flag. A libc caller that wants the
+descriptor marked from the start uses `runtime_fs.path_open_mode` with oflags bit 64.
+A separate `fd_cloexec` call changes an existing binding. Another thread can spawn between
+two calls.
 
 ## Inherited descriptor list
 
@@ -2276,11 +2276,16 @@ operation, so no observer sees another mode and no second call needs the set-mod
 - a directory keeps a requested sticky bit, and gets set-group-ID only when its parent has it,
   together with the parent's group.
 
-`path_open_mode` also accepts two private oflags bits above Preview 1's: `O_NOCTTY` (16) and
-write intent (32), set by libc for an open with `O_WRONLY` or `O_RDWR`, because Preview 1 rights
-carry no access mode. An existing directory opened with write intent fails `EISDIR` in the same
-lookup, as Linux's `may_open` refuses it. Plain `path_open` and `path_open_cooperative` refuse
-the write-intent bit with `EINVAL`. On every open call, `O_CREAT` together with `O_DIRECTORY` fails
+`path_open_mode` accepts three private oflags bits above Preview 1's.
+
+- `O_NOCTTY` (16) prevents acquisition of a controlling terminal.
+- Write intent (32) identifies `O_WRONLY` or `O_RDWR` because Preview 1 rights carry no access mode.
+  An existing directory opened with write intent fails `EISDIR` in the same lookup.
+- Close-on-exec (64) installs the new descriptor with `FD_CLOEXEC`, including on read-only opens.
+  Reopening a descriptor alias sets the flag on the new binding independently of the source.
+
+Plain `path_open` and `path_open_cooperative` refuse the write-intent and close-on-exec bits with
+`EINVAL`. On every open call, `O_CREAT` together with `O_DIRECTORY` fails
 `EINVAL` (28) before any lookup, as Linux's `build_open_flags` does since 6.4. An existing directory
 opened with `O_CREAT` fails `EISDIR`, and with `O_EXCL` `EEXIST`, as Linux's `do_open` does.
 Both refusals also apply to a directory reached through a descriptor's name, such as `/dev/fd/N`.
@@ -2760,18 +2765,23 @@ Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYP
 `SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`; on datagram sockets `SO_BROADCAST` `6`, which reads `0` and
 refuses `1` with `EOPNOTSUPP`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`, TCP only), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
-non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. A send whose socket's
-sends are shut fails with `EPIPE` even when it is empty, as Linux checks that before the size;
-a connected socket's empty send returns 0. Broken socket writes and non-empty broken pipe writes
-through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and `runtime_net.send` without
-`MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are discarded on non-main threads
-and host diagnostic writes). An empty write on such a socket through `Wasi.fd_write`,
-`Wasi.sock_send` or `runtime_net.send` fails with `EPIPE` and raises `SIGPIPE` as well, as Linux's
-`write` on a socket reaches `sendmsg`; an empty pipe write returns 0, as `pipe_write` does for no
-bytes. `runtime_proc.write` returns 0 for any empty write before it looks at the descriptor, so it
-neither fails nor raises `SIGPIPE`. Preview 1 uses `fd_write` for both `write` and `writev`. When all vectors
-are empty, Waffle libc checks the descriptor with `fd_fdstat_get` and returns zero for a writable
-descriptor without calling `fd_write`. This preserves the different Linux results for the two calls.
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling.
+
+An empty socket write reaches the send operation through `Wasi.fd_write`, `Wasi.sock_send`,
+`runtime_proc.write` and `runtime_net.send`. It returns 0 on a healthy stream. A TCP socket that
+has never connected reports `EPIPE`, as does a stream after `SHUT_WR`. After a TCP reset, the
+first write reports any pending `ECONNRESET` without a signal. Once that error is consumed,
+even an empty write fails with `EPIPE`. An empty pipe write returns 0 even when the last reader
+has closed.
+
+On `EPIPE`, kernel socket writes and non-empty pipe writes raise `SIGPIPE` on the main thread,
+subject to the signal mask and disposition. `MSG_NOSIGNAL` suppresses the signal. Other threads
+and host diagnostic writes discard it. [Preview 1 launch sockets](#preview-1-launch-sockets)
+return the error without raising a signal.
+
+Preview 1 uses `fd_write` for both `write` and `writev`. When all vectors are empty, Waffle
+libc checks the descriptor with `fd_fdstat_get` and returns zero for a writable descriptor
+without calling `fd_write`. This preserves the different Linux results for the two calls.
 
 ### Outbound egress
 

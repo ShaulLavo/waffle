@@ -1,15 +1,16 @@
 import assert from "node:assert/strict"
 import { inspectDefaultLauncherAbi } from "../../packages/waffle/core/preview1-abi.ts"
 import { defineProgramPackage, installPrograms } from "../../packages/waffle/programs/index.ts"
-import { createRuntime, type Runtime } from "../../packages/waffle/runtime.ts"
+import { createRuntime, type Runtime, type RuntimeOptions } from "../../packages/waffle/runtime.ts"
 
 export async function withCommand(
   path: string,
   bytes: Uint8Array<ArrayBuffer>,
   exercise: (runtime: Runtime) => Promise<void>,
+  options?: RuntimeOptions,
 ) {
   assert.deepEqual(inspectDefaultLauncherAbi(bytes, { rewritten: false }), { valid: true })
-  const runtime = createRuntime()
+  const runtime = createRuntime(options)
   const ledger = runtime.sharedMemory
   const earlier = new Set(ledger.snapshot().sharedGuests.map(({ id }) => id))
   try {

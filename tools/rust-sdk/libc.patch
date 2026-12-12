@@ -1054,10 +1054,10 @@ index 0000000..4f69608
 +}
 diff --git a/src/new/waffle/spawn.rs b/src/new/waffle/spawn.rs
 new file mode 100644
-index 0000000..cedc505
+index 0000000..535b853
 --- /dev/null
 +++ b/src/new/waffle/spawn.rs
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,79 @@
 +use crate::prelude::*;
 +use crate::{
 +    mode_t,
@@ -1095,6 +1095,15 @@ index 0000000..cedc505
 +        attr: *const posix_spawnattr_t,
 +        argv: *const *mut c_char,
 +        envp: *const *mut c_char,
++    ) -> c_int;
++    pub fn __waffle_spawnp_with_path(
++        pid: *mut pid_t,
++        file: *const c_char,
++        actions: *const posix_spawn_file_actions_t,
++        attr: *const posix_spawnattr_t,
++        argv: *const *mut c_char,
++        envp: *const *mut c_char,
++        search_path: *const c_char,
 +    ) -> c_int;
 +    pub fn posix_spawnattr_init(attr: *mut posix_spawnattr_t) -> c_int;
 +    pub fn posix_spawnattr_destroy(attr: *mut posix_spawnattr_t) -> c_int;

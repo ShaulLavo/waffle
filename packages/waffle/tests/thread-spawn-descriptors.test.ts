@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import type { PackageProgram } from "../programs/index.js"
+import { EBADF } from "../core/control/errno.js"
+import { O_CLOEXEC, O_CREAT } from "../core/wasi/constants.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_FD_SEEK } from "../core/rights.js"
 import {
   GO,
@@ -217,6 +219,51 @@ test(
   "a sibling's exact spawn keeps a duplicated stderr as a pipe to the original destination",
   async () => {
     expect(await exactSpawn(DUPLICATED_STDERR)).toEqual(["", "x"])
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "exact spawn omits a sibling's marked open and inherits its unmarked neighbor",
+  async () => {
+    const check = await compileWat(
+      "check-inheritance",
+      `(module
+      (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $stat (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (func (export "_start")
+        (if (i32.ne (call $stat (i32.const ${INHERITED}) (i32.const 0)) (i32.const ${EBADF})) (then unreachable))
+        (if (call $stat (i32.const ${INHERITED + 1}) (i32.const 0)) (then unreachable))))`,
+    )
+    const parent = await threaded(
+      [
+        bytes(PATHS, "f"),
+        spawnThread(),
+        awaitWord(GO),
+        spawnAndWait(CHILD, 2, true),
+        set(DONE),
+      ].join("\n"),
+      [
+        keep(
+          0,
+          `(call $mode (i32.const ${ROOT_FD}) (i32.const 0) (i32.const ${PATHS}) (i32.const 1)
+        (i32.const ${O_CREAT | O_CLOEXEC}) (i64.const ${RIGHT_FD_READ}) (i64.const 0)
+        (i32.const 0) (i32.const ${0o600}) (i32.const ${MAIN_FD}))`,
+        ),
+        keep(1, openCreating(PATHS, 1, RIGHT_FD_READ, MAIN_FD + 4)),
+        set(GO),
+        awaitWord(DONE),
+      ].join("\n"),
+      '(import "runtime_fs" "path_open_mode" (func $mode (param i32 i32 i32 i32 i32 i64 i64 i32 i32 i32) (result i32)))',
+    )
+    const command = await guests.start(parent, [{ path: CHILD, source: async () => check }])
+    const result = await guests.program.settled(command)
+    expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
+    expect([word(MAIN_FD), word(MAIN_FD + 4)]).toEqual([INHERITED, INHERITED + 1])
+    const [marked, plain, pid, waited] = answers(4)
+    expect([marked, plain, waited]).toEqual([0, 0, 0])
+    expect(pid).toBeGreaterThan(0)
+    expect(word(CHILD_STATUS)).toBe(0)
   },
   TEST_CAP_MS,
 )
