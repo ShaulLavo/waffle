@@ -414,6 +414,34 @@ fn site_in_dead_code_is_left_alone() {
     );
 }
 
+/// Model a pthread entry with the existing private-memory root. The two setup loads
+/// must not run again after the caller has reused the argument block.
+#[test]
+fn rewind_keeps_entry_arguments_and_skips_stack_and_tls_setup() {
+    let input = program(
+        r#"(global $sp (mut i32) (i32.const 0))
+          (global $tls (mut i32) (i32.const 0))
+          (data (i32.const 64) "\10\00\00\00\20\00\00\00")
+          (func (export "_start") (param $tid i32) (param $arg i32)
+            (global.set $sp (i32.load (local.get $arg)))
+            (global.set $tls (i32.load offset=4 (local.get $arg)))
+            (call $log (local.get $tid))
+            (i64.store (local.get $arg) (i64.const 0))
+            (drop (call $fork))
+            (call $log (global.get $sp))
+            (call $log (global.get $tls))
+            (call $log (local.get $tid))
+            (call $log (local.get $arg)))"#,
+    );
+    let (result, captures) = oracle::round_trip_with_args(&input, Some(&[7, 64]));
+    assert_eq!(captures, 1);
+    assert_eq!(result.end, End::Returned(Vec::new()));
+    assert_eq!(
+        result.logs,
+        ["i32 7", "i32 16", "i32 32", "i32 7", "i32 64"]
+    );
+}
+
 #[test]
 fn root_with_results() {
     let (expected, forks) = round_trip(&program(
