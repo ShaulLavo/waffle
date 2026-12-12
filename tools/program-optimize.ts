@@ -13,7 +13,7 @@ import {
 } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { WasmCustomSection } from "./wasm-format.ts"
+import { WasmCustomSection, WasmJsKind, WasmSection, WasmValType } from "./wasm-format.ts"
 
 export const programOptimizer = {
   version: "wasm-opt version 133 (version_133)",
@@ -205,6 +205,39 @@ function retainTargetFeatures(before: ReturnType<typeof inspectInput>, output: U
   return Buffer.concat(header.concat(retained, [section]))
 }
 
+// Table limits count entries. A table of length SIG_IGN ends one slot below SIG_IGN.
+const firstSignalSentinel = 0xffff_fffe
+const table32WithMaximum = 1
+
+export function verifyCommandTables(
+  bytes: Uint8Array,
+  module: WebAssembly.Module,
+  metadata = sections(bytes),
+) {
+  assert.ok(
+    !WebAssembly.Module.imports(module).some((entry) => entry.kind === WasmJsKind.Table),
+    "Static commands must define their own tables",
+  )
+  const tables = metadata.find((section) => section.kind === WasmSection.Table)
+  if (!tables) return
+  const reader = new Reader(tables.bytes)
+  const count = reader.integer()
+  for (let index = 0; index < count; index++) {
+    const type = reader.take(1)[0]
+    assert.ok(
+      type === WasmValType.FuncRef || type === WasmValType.ExternRef,
+      "Unsupported static command table type",
+    )
+    assert.equal(
+      reader.integer(),
+      table32WithMaximum,
+      "Expected a bounded table32 for signal sentinels",
+    )
+    reader.integer() // The engine already checked that the minimum fits the maximum.
+    assert.ok(reader.integer() <= firstSignalSentinel, "Table overlaps reserved signal sentinels")
+  }
+}
+
 function inspectInput(bytes: Uint8Array<ArrayBuffer>) {
   const module = new WebAssembly.Module(bytes)
   const metadata = sections(bytes)
@@ -212,6 +245,7 @@ function inspectInput(bytes: Uint8Array<ArrayBuffer>) {
     (section) => section.name === WasmCustomSection.Linking || section.name.startsWith("reloc."),
   )
   assert.ok(!relocatable, "Relocatable objects must be linked before program optimization")
+  verifyCommandTables(bytes, module, metadata)
   targetFeatures(metadata)
   return { module, metadata }
 }

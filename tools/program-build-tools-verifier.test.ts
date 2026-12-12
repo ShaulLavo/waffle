@@ -605,7 +605,7 @@ function forkBinaryModule(options: {
     .map((name) => text("runtime_proc").concat(text(name), [0, importTypeOf(name)]))
     .concat(extraRawImports.map((entry) => Array.from(entry)))
   const imports = integer(importEntries.length).concat(...importEntries)
-  const tableSection = includeTable ? section(4, [1, 0x70, 0, 1]) : []
+  const tableSection = includeTable ? section(4, [1, 0x70, 1, 1, 1]) : []
   const globals: number[] = []
   for (let index = 0; index < mutableGlobals; index++) {
     globals.push(0x7f, 1, 0x41, 0x80, 0x80, 0x04, 0x0b) // i32.const 65536

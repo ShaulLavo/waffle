@@ -1,18 +1,11 @@
 extern crate uu_tee as upstream_tee;
 
+#[cfg(target_os = "wasi")]
+mod signal;
+
 mod uu_tee {
     #[cfg(target_os = "wasi")]
-    const SIGPIPE: i32 = 13;
-
-    #[cfg(target_os = "wasi")]
-    type SignalHandler = Option<unsafe extern "C" fn(i32)>;
-
-    #[cfg(target_os = "wasi")]
-    unsafe extern "C" {
-        fn __SIG_IGN(sig: i32);
-        fn __SIG_ERR(sig: i32);
-        fn signal(sig: i32, handler: SignalHandler) -> SignalHandler;
-    }
+    use crate::signal::{SIG_ERR, SIG_IGN, SIGPIPE, signal};
 
     pub fn uumain(args: impl uucore::Args) -> i32 {
         #[cfg(target_os = "wasi")]
@@ -45,13 +38,8 @@ mod uu_tee {
         if !has_output_error {
             return Ok(());
         }
-        // SAFETY: `SIGPIPE`, `__SIG_IGN`, and `__SIG_ERR` match Waffle's wasi-libc `<signal.h>`.
-        // `SIG_DFL` is null, so `Option<unsafe extern "C" fn(i32)>` models every valid return value.
-        let previous = unsafe { signal(SIGPIPE, Some(__SIG_IGN)) };
-        if matches!(
-            previous,
-            Some(handler) if std::ptr::fn_addr_eq(handler, __SIG_ERR as unsafe extern "C" fn(i32))
-        ) {
+        // SAFETY: Waffle's signal.h reserves SIG_IGN outside the function table.
+        if unsafe { signal(SIGPIPE, SIG_IGN) } == SIG_ERR {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())

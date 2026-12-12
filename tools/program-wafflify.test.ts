@@ -36,7 +36,7 @@ import {
   wasiBuildConfiguration,
   wasiSysrootCommand,
 } from "./program-build-tools.ts"
-import { validateProgramDerivation } from "./program-derivation.ts"
+import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
 import { preparedReference, type WafflifyProcessOperation } from "./program-preparation.ts"
 import {
@@ -79,13 +79,66 @@ function staged(directory: string, input: Uint8Array, emitSymbols = false) {
   return { receipt, output, bytes: readFileSync(output), optimized, strip, step: prepared }
 }
 
+function commandToolchain(sysroot?: string) {
+  const recipe = { root: repository, waffle: resolve(repository, "packages/waffle") }
+  if (sysroot) return wasiBuildConfiguration({ ...recipe, sysroot })
+  const [command, args] = wasiSysrootCommand(recipe)
+  execFileSync(command, args)
+  return wasiBuildConfiguration(recipe)
+}
+
+function signalFixture(directory: string) {
+  const { linker, sysroot, target } = commandToolchain(process.env.WAFFLE_DEV_SYSROOT)
+  const object = resolve(directory, "tee-signal.o")
+  const output = resolve(directory, "tee-signal.wasm")
+  const fixture = resolve(import.meta.dirname, "fixtures/tee-signal")
+  execFileSync("rustc", [
+    "--edition=2024",
+    "--crate-type=lib",
+    "--emit=obj",
+    "--target",
+    target,
+    "-O",
+    `${fixture}.rs`,
+    "-o",
+    object,
+  ])
+  execFileSync(linker, [
+    `--target=${target}`,
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wl,--max-memory=268435456",
+    `${fixture}.c`,
+    object,
+    "-o",
+    output,
+  ])
+  return staged(directory, readFileSync(output))
+}
+
+test(
+  "tee signal sentinels match signal.h and preserve a handler at slot 1",
+  { timeout: 300_000 },
+  async () => {
+    const { bytes, step } = scratch(signalFixture)
+    const program = { path: "/bin/signals", source: async () => bytes, prepared: step.receipt }
+    const runtime = createRuntime()
+    try {
+      await installPrograms(runtime, [
+        defineProgramPackage({ name: "signals", programs: [program] }),
+      ])
+      const result = await runtime.spawn(program.path, []).result
+      assert.equal(result.exit?.status, 0, new TextDecoder().decode(result.stderr.bytes))
+    } finally {
+      await runtime.dispose()
+    }
+  },
+)
+
 // Link the actual libc implementation. A refused fork never reaches resume, so call that
 // import separately after saving errno to check both host refusals.
 function forkFixture(directory: string) {
-  const recipe = { root: repository, waffle: resolve(repository, "packages/waffle") }
-  const [command, args] = wasiSysrootCommand(recipe)
-  execFileSync(command, args)
-  const { linker, sysroot, target } = wasiBuildConfiguration(recipe)
+  const { linker, sysroot, target } = commandToolchain()
   const output = resolve(directory, "fork.wasm")
   execFileSync(
     linker,
@@ -166,6 +219,43 @@ test("staging prepares the stripped program and publishes its receipt module", (
     assert.equal(
       readFileSync(output.replace(/\.wasm$/, "-prepared.ts"), "utf8"),
       preparedReference("program", step.receipt),
+    )
+  })
+})
+
+function guestWithTable(table: Buffer) {
+  const header = cappedWasiFixture.subarray(0, 8)
+  return Buffer.concat([header, table, cappedWasiFixture.subarray(header.length)])
+}
+
+const unbounded = Buffer.from([4, 4, 1, 0x70, 0, 1])
+
+test("both Wafflify backends reject an unbounded output table", async () => {
+  const wasm = await loadWafflifyPreparation()
+  for (const backend of [wafflifyPreparation, wasm]) {
+    assert.throws(() => backend.prepare(guestWithTable(unbounded)), /signal sentinels/)
+  }
+})
+
+test("matching Wafflify hashes cannot admit an unbounded final table", () => {
+  scratch((directory) => {
+    const table = Buffer.from([4, 5, 1, 0x70, 1, 1, 2])
+    const { receipt, bytes, optimized, strip, step } = staged(directory, guestWithTable(table))
+    const start = bytes.indexOf(table)
+    assert.ok(start >= 0)
+    const changed = Buffer.concat([
+      bytes.subarray(0, start),
+      unbounded,
+      bytes.subarray(start + table.length),
+    ])
+    assert.ok(WebAssembly.validate(changed))
+    const output = programBytesIdentity(changed)
+    const forged = { ...step, output, receipt: { ...step.receipt, output } }
+    const derivation = { ...receipt, output, operations: [optimized, strip, forged] }
+    assert.throws(
+      () =>
+        validateProgramDerivation(derivation, changed, undefined, undefined, wafflifyPreparation),
+      /signal sentinels/,
     )
   })
 })
