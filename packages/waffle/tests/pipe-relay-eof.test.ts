@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { PipeDirection } from "../core/slot-kind.js"
 import { PipeControl } from "../proc/pipe/control.js"
 import { SharedPipe } from "../proc/pipe/shared-pipe.js"
-import { PipeController, PipeErrno, pipeRingOffset, type PipeEndpoint } from "../proc/pipes.js"
+import { PipeErrno, pipeRingOffset, type PipeController, type PipeEndpoint } from "../proc/pipes.js"
 import { PipeRealm, plainRealm } from "./fixtures/pipe-interleave.ts"
 
 const controllers: PipeController[] = []
