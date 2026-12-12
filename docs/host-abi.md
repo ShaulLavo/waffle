@@ -1991,8 +1991,13 @@ interface Preview1NetworkConnection {
 ```
 
 The ring is Waffle's single-producer helper response ring. The port carries existing `NetRequest`
-messages to that helper, including synchronous reply cells. The descriptor-only `tcp-ready`
-request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
+messages to that helper. Each shared host reserves a private 12-byte reply cell from its
+control grant before guest entry. TCP and Unix calls use it one at a time. The host clears the
+completion word before sending and reads the result only after the helper completes the call.
+A Unix path request may complete asynchronously. A nested call cannot reuse the cell while
+the sender is active or a reply is outstanding. Standalone hosts allocate no reply cell.
+
+The descriptor-only `tcp-ready` request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
 1 for writable or 0 for blocked, and value 0. Existing `tcp-write` reply bytes are unchanged. No function, helper instance, stream,
 relay endpoint, token or credential is part of this payload. The generic bootstrap dynamically
 loads the descriptor adapter only when socket bindings exist, reserves their exact numbers before
@@ -2023,9 +2028,10 @@ For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an a
 `BADF`, errno 8. The adapter's `HOST_CALL_FD` special case in `sock_send` stays first and unchanged.
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
-socket descriptor. Errors leave the output and pending accept unchanged. Exhausting the control grant while
-registering an accept returns `NOMEM`. Listener read, write and
-shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
+socket descriptor. Errors leave the output and pending accept unchanged. Each accepted TCP
+connection needs four grant bytes for its read count. Refusal returns `NOMEM` without charging
+the grant. Polling and writing on an established socket consume no additional reply bytes.
+Listener read, write and shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close

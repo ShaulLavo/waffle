@@ -78,8 +78,6 @@ function observe(controls: ReadonlySet<ArrayBufferLike>) {
 test("accept, read and close keep shared control views out of guest builtins", async () => {
   const ring = createRing()
   const writer = new RingWriter(ring)
-  const host = new NetHost(ring, respond, undefined, { shared: true })
-  const listener = host.listen("localhost", 32173)
   const conn = 512
   const local = { address: "127.0.0.1", port: 32173, family: IpFamily.V4 }
   const peer = { ...local, port: 32174 }
@@ -88,7 +86,9 @@ test("accept, read and close keep shared control views out of guest builtins", a
   const restore = installSharedControlAllocator(
     createSharedControlAllocator({ kind: "unbounded" }, (buffer) => controls.add(buffer)),
   )
+  const host = new NetHost(ring, respond, undefined, { shared: true })
   try {
+    const listener = host.listen("localhost", 32173)
     await writer.write(
       listener,
       Kind.Conn,
@@ -100,6 +100,8 @@ test("accept, read and close keep shared control views out of guest builtins", a
       const fd = host.accept(listener)
       expect(fd).toBe(conn)
       expect(host.read(fd, 1)).toEqual(data)
+      host.socketState(fd)
+      host.write(fd, data)
       expect(host.close(fd)).toBe(OK)
       expect(controls.size).toBe(2)
       expect(hooks.accesses).toEqual([])
