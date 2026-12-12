@@ -5,6 +5,7 @@ import { ExecutableFormatError } from "../proc/start-failure.js"
 import { admittedModuleDiagnostics, recordAdmittedModuleDiagnostics } from "./diagnostics.js"
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
 import { rewriteInterruptsOwned } from "./rewriter-internal.js"
+import type { WafflifyPage, pageWafflify } from "./wafflify.js"
 import { shiftedFunctions } from "./functions.js"
 import {
   FORK_ABI_EXPORT,
@@ -32,7 +33,10 @@ export interface InterruptCompileOptions {
   readonly symbolDiagnostics?: boolean
 }
 
-export type InterruptModuleCacheOptions = InterruptCompileOptions
+export interface InterruptModuleCacheOptions extends InterruptCompileOptions {
+  /** Opt in to Wafflify with an isolated cache until the persistent store changes revision. */
+  readonly wafflify?: WafflifyPage
+}
 
 /** A VFS revision's compile options. */
 export interface RevisionCompileOptions extends InterruptCompileOptions {
@@ -111,6 +115,8 @@ export class InterruptModuleCache {
   private retainedBytes = 0
   private readonly limits: CacheLimits
   private readonly symbolDiagnostics: boolean
+  private readonly wafflify?: WafflifyPage
+  private processWasm?: ReturnType<typeof pageWafflify>
   constructor(
     private readonly capacity = 16,
     private readonly store: AdmittedModuleStore | null = null,
@@ -128,6 +134,7 @@ export class InterruptModuleCache {
       if (!Number.isSafeInteger(value) || value < 1)
         throw new RangeError("interrupt module cache limits must be positive integers")
     this.symbolDiagnostics = Boolean(options.symbolDiagnostics)
+    this.wafflify = options.wafflify
   }
 
   get revisionIndexSize(): number {
@@ -137,24 +144,12 @@ export class InterruptModuleCache {
   async compile(
     source: Uint8Array,
     profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
-    options?: InterruptCompileOptions,
+    options?: InterruptCompileOptions & { readonly prepared?: PreparedReceipt },
   ): Promise<WebAssembly.Module> {
-    const start = programTime()
-    const reservation = this.reserveActive(source.byteLength, start)
-    try {
-      const owned = new Uint8Array(source)
-      const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics
-      const { module } = await this.compileWithReservation(
-        owned,
-        profile,
-        diagnostics,
-        reservation,
-        start,
-      )
-      return module
-    } finally {
-      reservation.release()
-    }
+    return this[compileOwned](source, profile, {
+      symbolDiagnostics: options?.symbolDiagnostics,
+      prepared: options?.prepared,
+    })
   }
 
   async [compileOwned](
@@ -482,9 +477,20 @@ export class InterruptModuleCache {
     profile: InterruptRewriteProfile,
     diagnostics: boolean,
   ): Promise<WebAssembly.Module> {
-    const reused = await this.reuse(hash, profile, diagnostics)
-    if (reused) return reused
     try {
+      if (this.wafflify) {
+        const { pageWafflify } = await import("./wafflify.js")
+        this.processWasm ??= pageWafflify(this.wafflify)
+        const result = await this.processWasm(bytes, profile)
+        const { receipt } = result
+        if (receipt.source.sha256 !== hash || receipt.source.bytes !== bytes.length)
+          throw new ExecutableFormatError("Wafflify receipt does not match the source")
+        const digest = await sha256Hex(result.bytes)
+        checkPrepared(receipt, digest, result.bytes, profile)
+        return await loadPrepared(digest, result.bytes, profile, diagnostics, receipt)
+      }
+      const reused = await this.reuse(hash, profile, diagnostics)
+      if (reused) return reused
       const admitStart = programTime()
       const admitted = rewriteInterruptsOwned(bytes, {
         profile,

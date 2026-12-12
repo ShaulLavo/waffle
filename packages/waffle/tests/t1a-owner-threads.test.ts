@@ -28,7 +28,8 @@ import {
   startStatus,
 } from "../proc/outcome.ts"
 import { captureProcRow } from "../proc/directory/procfs-rows.ts"
-import { OwnerThreads, ThreadImagePhase } from "../proc/owner/threads.ts"
+import type { DirectoryHandle } from "../proc/directory.ts"
+import { OwnerThreads, ThreadImagePhase, type ThreadAdmission } from "../proc/owner/threads.ts"
 import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.ts"
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.ts"
 import { selectRowExit } from "../browser/worker/process-bindings.ts"
@@ -59,8 +60,8 @@ import {
   parkAttachment,
   ThreadAttachmentEpoch,
   type ThreadAttachmentProvider,
-} from "../browser/process-broker/thread-attachments.ts"
-import { ThreadParkHold } from "../browser/process-broker/thread-park.ts"
+} from "../browser/process-broker/threads/attachments.ts"
+import { ThreadParkHold } from "../browser/process-broker/threads/park.ts"
 import { createWorkerSignalView } from "../browser/worker/fork-controller.ts"
 import { createManagedSignalBackend, createSignalHandlers } from "../proc/abi/signal-handlers.ts"
 import { interruptWaitFixture } from "./fixtures/interrupt-wait-wasm.ts"
@@ -132,6 +133,16 @@ function lane() {
     /** The image's own job-stop acknowledgement, as its Worker writes it. */
     ack: (value: number) => Atomics.store(words, ParkLaneWord.STOP_ACK, value),
   }
+}
+
+/** Reserve a thread id and bind `admission` to it, as a spawn and its image's admission do. */
+function admitThread(
+  threads: OwnerThreads,
+  handle: DirectoryHandle,
+  epoch: number,
+  admission: ThreadAdmission,
+) {
+  return threads.bindThread(threads.reserveThread(handle, epoch), admission)
 }
 
 function owner() {
@@ -423,7 +434,7 @@ describe("T-I2: owner-granted start permits", () => {
     })
     state.stopped = true
     const sibling = lane()
-    const thread = state.threads.admitThread(p.handle, p.epoch, {
+    const thread = admitThread(state.threads, p.handle, p.epoch, {
       key: 14,
       parkLane: sibling.lane,
     })
@@ -435,7 +446,7 @@ describe("T-I2: owner-granted start permits", () => {
     state.threads.settlePermits(p.handle.pid)
     expect(sibling.permit()).toBe(PermitState.REVOKED)
     const refused = caught(() =>
-      state.threads.admitThread(p.handle, p.epoch, { key: 15, parkLane: lane().lane }),
+      admitThread(state.threads, p.handle, p.epoch, { key: 15, parkLane: lane().lane }),
     )
     expect(refused).toBeInstanceOf(ProcessError)
     expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN)
@@ -446,7 +457,7 @@ describe("T-I2: owner-granted start permits", () => {
     const { threads } = owner()
     threads.registerMain({ key: 20, handle: p.handle, generation: p.epoch, parkLane: lane().lane })
     const admit = (key: number) =>
-      threads.admitThread(p.handle, p.epoch, { key, parkLane: lane().lane })
+      admitThread(threads, p.handle, p.epoch, { key, parkLane: lane().lane })
     expect(admit(21).tid).toBe(2)
     threads.imageStopped(21)
     expect([admit(22).tid, admit(23).tid, admit(24).tid, admit(25).tid]).toEqual([3, 4, 5, 6])
@@ -460,7 +471,7 @@ describe("T-I2: owner-granted start permits", () => {
     const { threads } = owner()
     threads.registerMain({ key: 30, handle: p.handle, generation: p.epoch, parkLane: lane().lane })
     const sibling = lane()
-    threads.admitThread(p.handle, p.epoch, { key: 31, parkLane: sibling.lane })
+    admitThread(threads, p.handle, p.epoch, { key: 31, parkLane: sibling.lane })
     threads.settlePermits(p.handle.pid)
     expect(sibling.permit()).toBe(PermitState.GRANTED)
     expect(threads.ready(31, p.epoch - 1)).toBeUndefined()
@@ -490,7 +501,7 @@ describe("T-I2: owner-granted start permits", () => {
     state.stopped = false
     state.threads.settlePermits(p.handle.pid)
     state.stopped = true
-    state.threads.admitThread(p.handle, p.epoch, { key: 33, parkLane: pending.lane })
+    admitThread(state.threads, p.handle, p.epoch, { key: 33, parkLane: pending.lane })
     for (const key of [32, 33]) state.threads.retire(key)
     expect(pending.permit()).toBe(PermitState.REVOKED)
     for (const key of [32, 33]) {
@@ -774,7 +785,7 @@ describe("T-I3: per-image stop acknowledgement", () => {
     const main = lane()
     const sibling = lane()
     threads.registerMain({ key: 60, handle: p.handle, generation: p.epoch, parkLane: main.lane })
-    threads.admitThread(p.handle, p.epoch, { key: 61, parkLane: sibling.lane })
+    admitThread(threads, p.handle, p.epoch, { key: 61, parkLane: sibling.lane })
     threads.settlePermits(p.handle.pid)
     expect(sibling.permit()).toBe(PermitState.GRANTED)
     main.ack(7)
@@ -1176,7 +1187,7 @@ describe("owner retirement at the service boundary", () => {
     o.register(20)
     const { threads } = o.ownerRoot
     const handle = { directory: o.child.directory, slot: o.child.slot, pid: o.child.pid }
-    threads.admitThread(handle, o.epoch, {
+    admitThread(threads, handle, o.epoch, {
       key: 21,
       parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
     })

@@ -20,7 +20,7 @@ import { ExecutableFormatError } from "../../proc/start-failure.js"
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js"
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
 import {
-  type SignalClaim,
+  SignalClaim,
   claimedSignalPending,
   requestSignal,
   SignalAction,
@@ -59,14 +59,7 @@ import type { RuntimeProcessIdentity } from "../process-context.js"
 import type { WorkerForkController } from "./fork-controller.js"
 import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js"
 import { initialPreopens } from "./stdio.js"
-import { objectFreeze } from "../../proc/intrinsics/core.js"
-
-/** The two output streams a guest process writes to the host. */
-export const OutputStream = objectFreeze({
-  STDOUT: "stdout",
-  STDERR: "stderr",
-} as const)
-export type OutputStream = (typeof OutputStream)[keyof typeof OutputStream]
+import { OutputStream } from "./message-types.js"
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>
@@ -292,6 +285,8 @@ export function installProcessImports(
 }
 export interface RaiseSigpipeOptions {
   readonly isThreadMember: boolean
+  /** An image that takes no catchable signal discards its `SIGPIPE`; its write still fails. */
+  readonly signalClaim: SignalClaim
   readonly isDiagnosticWrite?: () => boolean
   readonly signalView: SignalView | undefined
   readonly defaultSignal: (signal: number) => void
@@ -308,6 +303,7 @@ export interface RaiseSigpipeOptions {
 export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
   return () => {
     if (options.isThreadMember || options.isDiagnosticWrite?.()) return
+    if (options.signalClaim === SignalClaim.PROCESS_WIDE) return
     const view = options.signalView
     if (!view) {
       options.defaultSignal(Signal.SIGPIPE)
@@ -548,7 +544,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     args: req.args,
     env: options.env,
     fs: options.fs,
-    preopens: initialPreopens(req.runtimeProcess),
+    preopens: initialPreopens(req.runtimeProcess, req.threadEntry !== undefined),
     reservedFds: options.reservedFds,
     stdio: options.stdio,
     stdout: (data) => {
@@ -562,6 +558,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
     ...(options.runtimeState ? { exiting: selectRowExit(options.runtimeState) } : {}),
+    threaded: req.sharedMemory !== undefined,
     checkActive,
     checkFatal: options.checkFatal,
     isJobStopped: options.isJobStopped,

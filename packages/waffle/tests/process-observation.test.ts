@@ -99,7 +99,7 @@ test("each admitted execution costs sixteen control bytes and successful churn h
 })
 
 test("directory backing includes tagged diagnostics, logical identity, image admission, the arbiter and secondary task ids at both bounds", () => {
-  const expected = (capacity: number) => 32 + capacity * (108 + START_DIAGNOSTIC_WORDS) * 8
+  const expected = (capacity: number) => 32 + capacity * (113 + START_DIAGNOSTIC_WORDS) * 8
   expect(createWorkerProcessTransport({ capacity: 1 }).directory.byteLength).toBe(expected(1))
   expect(createWorkerProcessTransport().directory.byteLength).toBe(expected(1024))
   expect(createWorkerProcessTransport({ capacity: 65536 }).directory.byteLength).toBe(

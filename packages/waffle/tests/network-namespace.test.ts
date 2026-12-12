@@ -5,6 +5,8 @@ import { AGAIN, ERROR, Kind, OK } from "../browser/net/protocol.js"
 import { CAPACITY, createRing, RingReader } from "../browser/net/ring.js"
 
 const bytes = (text: string) => new TextEncoder().encode(text)
+// Enough to read a preview request in one call.
+const REQUEST_CAP = 65_536
 function text(value: Uint8Array | number): string {
   if (typeof value === "number") throw Error(`Expected bytes, got ${value}`)
   return new TextDecoder().decode(value)
@@ -240,9 +242,12 @@ test("owner disposal removes live listeners and pending sockets without touching
     const foreign = isolated.host.listen("localhost", 32127)
     owner.helper.dispose()
     await until(
-      () => client.host.read(conn, 1),
-      (v) => v === 0,
+      () => client.host.socketState(conn),
+      (state) => state.readable,
     )
+    expect(client.host.read(conn, 1)).toBe(ERROR)
+    expect(errorCode(client.host, conn)).toBe("ECONNRESET")
+    expect(client.host.read(conn, 1)).toBe(0)
     expect(client.host.connect("localhost", 32127)).toBe(ERROR)
     expect(client.host.listen("localhost", 32127)).toBeGreaterThan(0)
     expect(isolated.host.localPort(foreign)).toBe(32127)
@@ -255,9 +260,14 @@ test("owner disposal removes live listeners and pending sockets without touching
   }
 })
 
-test.each([false, true])(
-  "preview retirement delivers one error (accepted: %s)",
-  async (accepted) => {
+const closedWithoutResponse = "error:the server closed the connection without a response"
+test.each([
+  [false, false, "error:the server reset the connection"],
+  [true, false, "error:the server reset the connection"],
+  [true, true, closedWithoutResponse],
+] as const)(
+  "preview retirement delivers one error (accepted: %s, read: %s)",
+  async (accepted, read, expected) => {
     const f = await fixture()
     try {
       const server = f.add()
@@ -277,13 +287,21 @@ test.each([false, true])(
           },
         ),
       ).toBe(true)
-      if (accepted)
-        await until(
+      // A pending child resets even before the first write. Once accepted, wait for the
+      // request so disposal observes either unread data or a full read.
+      if (accepted) {
+        const conn = await until(
           () => server.host.accept(listener),
           (id) => id > 0,
         )
+        await until(
+          () => server.host.socketState(conn).nbytes,
+          (size) => size > 0,
+        )
+        if (read) expect(text(server.host.read(conn, REQUEST_CAP))).toStartWith("GET / ")
+      }
       server.helper.dispose()
-      expect(events).toEqual(["error:the server closed the connection without a response"])
+      expect(events).toEqual([expected])
       expect(server.host.listen("localhost", 32129)).toBe(ERROR)
     } finally {
       f.close()
@@ -294,7 +312,7 @@ test.each([false, true])(
 test.each([
   ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", ["head:200", "data:ok", "end"]],
   ["INVALID\r\n\r\n", ['error:malformed status line: "INVALID"']],
-  ["", ["error:the server closed the connection without a response"]],
+  ["", [closedWithoutResponse]],
 ])("preview response has one terminal callback for %j", async (response, expected) => {
   const f = await fixture()
   try {
@@ -325,9 +343,117 @@ test.each([
       () => server.host.accept(listener),
       (id) => id > 0,
     )
+    // The server reads the whole request, so an empty response closes with a FIN.
+    await until(
+      () => server.host.read(conn, REQUEST_CAP),
+      (chunk) => typeof chunk !== "number",
+    )
     if (response) expect(server.host.write(conn, bytes(response))).toBe(response.length)
     else server.host.close(conn)
     expect(events).toEqual(expected)
+  } finally {
+    f.close()
+  }
+})
+
+test("a preview server that closes without reading the request resets it", async () => {
+  const f = await fixture()
+  try {
+    const server = f.add()
+    const listener = server.host.listen("localhost", 32129)
+    const events: string[] = []
+    const request = { method: "GET", target: "/", headers: [], body: null }
+    expect(
+      server.helper.request(32129, request, {
+        head: (head) => events.push(`head:${head.status}`),
+        data: (chunk) => {
+          events.push(`data:${text(chunk)}`)
+        },
+        end: () => events.push("end"),
+        error: (message) => events.push(`error:${message}`),
+      }),
+    ).toBe(true)
+    const conn = await until(
+      () => server.host.accept(listener),
+      (id) => id > 0,
+    )
+    // The request reaches the server's ring, and it closes without reading it, as tcp_close
+    // resets for bytes never read.
+    await until(
+      () => server.host.socketState(conn),
+      (state) => state.readable,
+    )
+    server.host.close(conn)
+    expect(events).toEqual(["error:the server reset the connection"])
+  } finally {
+    f.close()
+  }
+})
+
+/**
+ * Two ring hosts with a connection whose server sent a reply and closed with the client's request
+ * unread, which resets the client after the reply.
+ */
+async function resetConnection(f: Awaited<ReturnType<typeof fixture>>) {
+  const server = f.add().host,
+    client = f.add().host
+  const listener = server.listen("127.0.0.1", 0)
+  const conn = client.connect("127.0.0.1", server.localPort(listener))
+  const accepted = await until(
+    () => server.accept(listener),
+    (id) => id > 0,
+  )
+  expect(client.write(conn, bytes("req"))).toBe(3)
+  expect(server.write(accepted, bytes("reply"))).toBe(5)
+  await until(
+    () => server.socketState(accepted),
+    (state) => state.nbytes > 0,
+  )
+  server.close(accepted)
+  await until(
+    () => client.socketState(conn),
+    (state) => state.error !== undefined,
+  )
+  return { client, conn }
+}
+
+const errorCode = (host: NetHost, handle: number): unknown =>
+  JSON.parse(String(host.error(handle))).code
+
+// Linux's tcp_reset leaves the error pending and shuts both directions: the first read or write
+// takes ECONNRESET, reads then return the queued bytes and end, and writes fail EPIPE.
+const HUNG_UP = { readable: true, writable: true, hangup: true }
+
+test("a ring host reads the bytes before a reset, takes the reset once, then reads end of file", async () => {
+  const f = await fixture()
+  try {
+    const { client, conn } = await resetConnection(f)
+    expect(client.socketState(conn)).toMatchObject({ ...HUNG_UP, error: "ECONNRESET" })
+    expect(text(client.read(conn, 16))).toBe("reply")
+    expect(client.read(conn, 16)).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("ECONNRESET")
+    expect(client.socketState(conn)).toMatchObject({ ...HUNG_UP, error: undefined })
+    expect(client.read(conn, 16)).toBe(0)
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("EPIPE")
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("EPIPE")
+  } finally {
+    f.close()
+  }
+})
+
+test("a ring host's first write after a reset takes it, and reads still return the queued bytes", async () => {
+  const f = await fixture()
+  try {
+    const { client, conn } = await resetConnection(f)
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("ECONNRESET")
+    expect(client.socketState(conn)).toMatchObject({ ...HUNG_UP, error: undefined })
+    expect(text(client.read(conn, 16))).toBe("reply")
+    expect(client.read(conn, 16)).toBe(0)
+    expect(client.write(conn, bytes("x"))).toBe(ERROR)
+    expect(errorCode(client, conn)).toBe("EPIPE")
   } finally {
     f.close()
   }

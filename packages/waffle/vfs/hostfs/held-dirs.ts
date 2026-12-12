@@ -115,6 +115,28 @@ export class HeldDirectories {
     }
   }
 
+  /**
+   * Run `commit`, then open through `open` the descriptor that observes what it made. The
+   * descriptor's place in the budget is taken before `commit` runs, so a change that completed
+   * never fails for want of one. Opens nothing when `commit` makes nothing.
+   */
+  async openAfter<H extends HostHandle>(
+    commit: () => Promise<boolean>,
+    open: () => Promise<H>,
+  ): Promise<H | undefined> {
+    await this.reserve()
+    try {
+      if (!(await commit())) {
+        this.openDescriptors--
+        return undefined
+      }
+      return await this.openOnce(open)
+    } catch (error) {
+      this.openDescriptors--
+      throw toVfsError(error)
+    }
+  }
+
   /** Run `fn`, which opens and closes one descriptor of its own, counted against the budget. */
   async transient<T>(fn: () => Promise<T>): Promise<T> {
     await this.reserve()

@@ -25,7 +25,6 @@ export enum Fdstat {
   Flags = 2,
   RightsBase = 8,
   RightsInheriting = 16,
-  Bytes = 24,
 }
 
 /** `__wasi_prestat_t`: tag at 0, then the directory name's length. */

@@ -1,3 +1,4 @@
+import { MAX_USER_TICKS } from "../core/control/clock-ticks.js"
 import {
   type TaggedCells,
   packedControl,
@@ -23,6 +24,9 @@ import {
   PROCESS_SIGCHLD_INFO,
   NO_CONTEXT,
   PROCESS_CONTEXT,
+  SLOT_USER_TICKS,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
   ProcessRow,
   JobRow,
   RowPhase,
@@ -600,7 +604,7 @@ function clearRowWords(raw: BigInt64Array, pid: number, preserveWitness: boolean
   const zero = packedControl(pid, 0)
   const length = typedArrayLength(raw)
   for (let i = 1; i < length; i++) {
-    if (preserveWitness && i === STAMP_WITNESS) continue
+    if (i === SLOT_USER_TICKS || (preserveWitness && i === STAMP_WITNESS)) continue
     atomicsStore(raw, i, i === PROCESS_SIGCHLD_INFO ? NO_SIGCHLD_INFO : zero)
   }
 }
@@ -1244,6 +1248,39 @@ export function peekConfirmedDirectoryProcess(handle: DirectoryHandle): ProcessE
   )
   if (!valid(raw, handle.pid))
     throw new ProcessError(ProcessErrno.CHILD, "child was already collected")
+  return result
+}
+
+/**
+ * Only consuming waits join a child's CPU time. Take the counters before another helper can
+ * recycle the slot. Only the successful collector may credit the original parent. Auto-reap,
+ * orphan cleanup and non-consuming peeks never pass here.
+ */
+export function collectWaitedProcess(handle: DirectoryHandle): ProcessExit {
+  // The normal collecting CAS below validates this capture. It must remain possible to
+  // collect a confirmed process whose job has already been sealed.
+  const raw = row(handle.directory, handle.slot)
+  const own = atomicsLoad(raw, PROCESS_USER_TICKS)
+  const children = atomicsLoad(raw, PROCESS_CHILD_TICKS)
+  const parentWord = atomicsLoad(raw, PROCESS_PARENT)
+  const kind = atomicsLoad(raw, PROCESS_KIND)
+  const result = collectDirectoryProcess(handle)
+  if (kind !== packedControl(handle.pid, ProcessKindWord.LEADER)) return result
+  const joined = Number(own & 0xffffffffn) + Number(children & 0xffffffffn)
+  if (!joined) return result
+  try {
+    const parent = peekDirectoryProcess(handle.directory, Number(parentWord & 0xffffffffn))
+    if (!parent || readOutcome(parent.signals.outcome)) return result
+    const cell = parent.childTicks
+    for (;;) {
+      const before = controlLoad(cell)
+      const next = (before >>> 0) + joined
+      const capped = next > MAX_USER_TICKS ? MAX_USER_TICKS : next
+      if (controlCasCommitted(cell, 0, before, capped)) break
+    }
+  } catch (error) {
+    rethrowUnlessCollected(error)
+  }
   return result
 }
 

@@ -55,6 +55,10 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
     comm: new Uint8Array(0),
     cmdline: new Uint8Array(0),
     started: 0,
+    memoryPages: 0,
+    userTicks: 0,
+    childTicks: 0,
+    terminal: undefined,
     fds: [],
   }
 }
@@ -63,7 +67,7 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
  * `/proc` over three processes, one running, one sleeping and one a zombie, on `SYSTEM`. The
  * kernel's last pid is 0: it has staged no context, so the listed pids alone name the last one.
  */
-async function machine() {
+async function machine(ticks = Array<number>(CPUS).fill(0)) {
   const engine = new VfsEngine()
   await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
   const processes = [process(1, "R"), process(5, "S"), process(9, "Z")]
@@ -73,6 +77,12 @@ async function machine() {
       selfPid: () => 1,
       getProcess: (pid) => processes.find((proc) => proc.pid === pid),
       lastPid: () => 0,
+      cpuTicks: () => ticks,
+      loadAverages: () => "0.00 0.00 0.00",
+      taskCounts: () => ({
+        running: processes.filter((task) => task.state === "R").length,
+        tasks: processes.length,
+      }),
     },
     { system: SYSTEM },
   )
@@ -152,6 +162,20 @@ test("uptime, loadavg, stat and cpuinfo have Linux's layouts, from the kernel cl
   const cpuinfo = await m.text("/proc/cpuinfo")
   expect(cpuinfo.startsWith(linux.cpuinfo)).toBe(true)
   expect(cpuinfo).toBe("processor\t: 0\n\nprocessor\t: 1\n\n")
+})
+
+test("uptime and stat subtract active ticks without retracting idle on a delayed report", async () => {
+  const ticks = [37, 18]
+  const m = await machine(ticks)
+  expect(await m.text("/proc/uptime")).toBe("12.34 24.14\n")
+  expect((await m.text("/proc/stat")).split("\n").slice(0, 3)).toEqual([
+    "cpu  55 0 0 2413 0 0 0 0 0 0",
+    "cpu0 37 0 0 1197 0 0 0 0 0 0",
+    "cpu1 18 0 0 1216 0 0 0 0 0 0",
+  ])
+  ticks[0] = 4000
+  expect(await m.text("/proc/stat")).toStartWith("cpu  4018 0 0 2413 ")
+  expect(await m.text("/proc/uptime")).toBe("12.34 24.14\n")
 })
 
 test("a listed pid stays the last pid after its row is reaped, before the kernel stages its context", async () => {
@@ -328,20 +352,20 @@ test("reaping the highest pid leaves stat's processes and loadavg's last pid whe
   const text = kernelText(call)
   const lastPid = async () => (await text("/proc/loadavg")).trimEnd().split(" ").slice(3)
   const processes = async () => /\nprocesses (\d+)\n/.exec(await text("/proc/stat"))?.[1]
-  expect(await lastPid()).toEqual(["2/2", `${TOP}`])
+  expect(await lastPid()).toEqual(["0/2", `${TOP}`])
   expect(await processes()).toBe(`${TOP}`)
 
   rows.exit(top)
   rows.reap(top)
   await table.exitProcess(TOP)
   // Linux's `last_pid` and `total_forks` only count up; a reap lowers neither.
-  expect(await lastPid()).toEqual(["1/1", `${TOP}`])
+  expect(await lastPid()).toEqual(["0/1", `${TOP}`])
   expect(await processes()).toBe(`${TOP}`)
 
   // A process that starts and exits between two reads still counts: the kernel staged its context.
   stage(TOP + 1)
   await table.exitProcess(TOP + 1)
-  expect(await lastPid()).toEqual(["1/1", `${TOP + 1}`])
+  expect(await lastPid()).toEqual(["0/1", `${TOP + 1}`])
 
   // So does a fork child, which borrows its parent's table, and the exec successor it stages.
   const forkPid = TOP + 2
@@ -356,6 +380,6 @@ test("reaping the highest pid leaves stat's processes and loadavg's last pid whe
   })
   await table.exitForkChild(fork.childContextKey, ForkExitMode.EXEC_COMMIT)
   await table.exitProcess(forkPid + 1)
-  expect(await lastPid()).toEqual(["1/1", `${forkPid}`])
+  expect(await lastPid()).toEqual(["0/1", `${forkPid}`])
   expect(await processes()).toBe(`${forkPid}`)
 })

@@ -10,6 +10,7 @@ export const assetHeaders = {
   "Cache-Control": "no-store",
 }
 type Delivery = { kind: "counting"; count: number } | { kind: "protected" } | { kind: "denied" }
+const notLiveCase = "Asset capability is not the live exact case document"
 type Scope = {
   state: DocumentState
   doc: string
@@ -72,28 +73,27 @@ export class AssetOwner {
   }
   private admit(state: DocumentState): Scope {
     const scope = this.scopes.get(state)
-    const caseId = state.group.caseIds[0]
-    if (
-      !scope ||
-      scope.admission.kind !== "open" ||
-      state !== this.collector.active ||
-      scope.doc !== state.doc ||
-      scope.url !== state.expectedURL ||
-      state.owner.kind !== "coordinator" ||
-      state.group.role !== "case" ||
-      state.group.execution !== "host" ||
-      state.group.caseIds.length !== 1 ||
-      !caseId ||
-      this.collector.outcomes[caseId]?.status !== "running" ||
-      state.host?.kind !== "driving" ||
-      state.physical !== "live" ||
-      state.cutoff !== null ||
-      state.complete ||
-      state.retiring
-    )
-      throw new ObservationClosed("Asset capability is not the live exact case document")
+    if (!scope || scope.admission.kind !== "open") throw new ObservationClosed(notLiveCase)
+    if (!this.issuedToActive(scope, state) || !this.liveHostCase(state))
+      throw new ObservationClosed(notLiveCase)
     scope.admission.check()
     return scope
+  }
+  /** The scope was issued to the active document at its expected URL. */
+  private issuedToActive(scope: Scope, state: DocumentState): boolean {
+    if (state !== this.collector.active) return false
+    return scope.doc === state.doc && scope.url === state.expectedURL
+  }
+  /** The document coordinates one running host-driven case and is still live. */
+  private liveHostCase(state: DocumentState): boolean {
+    const group = state.group
+    if (state.owner.kind !== "coordinator" || group.role !== "case" || group.execution !== "host")
+      return false
+    const caseId = group.caseIds[0]
+    if (group.caseIds.length !== 1 || !caseId) return false
+    if (this.collector.outcomes[caseId]?.status !== "running") return false
+    if (state.host?.kind !== "driving" || state.physical !== "live") return false
+    return state.cutoff === null && !state.complete && !state.retiring
   }
   pageResponse(state: DocumentState, configuration: unknown, method: string): Response {
     const delivery = this.deliveries.get(state) ?? { kind: "counting", count: 0 }

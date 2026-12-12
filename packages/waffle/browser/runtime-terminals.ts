@@ -21,6 +21,7 @@ import {
   weakMapSet,
 } from "../proc/intrinsics.ts"
 import { hostTerminalStream, type RuntimeTerminalOutput } from "./terminal-output.js"
+import { DeviceEndpoint, deviceUnitOf, runtimeTerminalOf } from "../core/slot-kind.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { SyntheticName, SyntheticKind } from "../core/synthetic-names.js"
 import { ResourceKind } from "../proc/owner/resource-kind.js"
@@ -52,6 +53,37 @@ export function hostPipeDestination(target: TerminalTarget, stream: Stream): Str
   weakMapSet(pipeDestinations, stream, true)
   return stream
 }
+
+/** Both token import and slot adoption keep the original page destination across later transfers. */
+function destinationStream(
+  target: TerminalTarget,
+  pipe: boolean | undefined,
+  output: RuntimeTerminalOutput | undefined,
+  checkActive?: () => void,
+): Stream {
+  if (pipe)
+    return hostPipeDestination(
+      target,
+      hostTerminalStream(target, output, checkActive, NodeKinds.PIPE),
+    )
+  const stream = hostTerminalStream(target, output, checkActive)
+  weakMapSet(targets, stream, target)
+  return stream
+}
+
+/** Only a named page destination can travel. An opaque callback stays in its original realm. */
+export function installRuntimeTerminals(
+  table: DescriptorTable,
+  output: RuntimeTerminalOutput | undefined,
+  checkActive?: () => void,
+): void {
+  table.setDeviceMaterializer(DeviceEndpoint.HOST_STREAM, (slot) => {
+    const terminal = runtimeTerminalOf(deviceUnitOf(slot.endpointId))
+    if (!terminal) return undefined
+    return destinationStream(terminal.target, terminal.pipe, output, checkActive)
+  })
+}
+
 export interface RuntimeTerminalCodecOptions {
   fallback: WorkerDescriptorCodec
   /** Initial default stdio only. Existing imported provenance wins over the current fd number. */
@@ -165,14 +197,9 @@ export function createRuntimeTerminalCodec(
       }
       const token = terminalToken(value)
       if (!token) return options.fallback.import(value, pid)
-      // A pipe destination is never an interactive terminal, so it never resolves to one.
-      if (token.pipe) {
-        const stream = hostTerminalStream(token.target, options.output, options.checkActive, "pipe")
-        return new OpenDescription(hostPipeDestination(token.target, stream))
-      }
-      const stream = hostTerminalStream(token.target, options.output, options.checkActive)
-      weakMapSet(targets, stream, token.target)
-      return new OpenDescription(stream)
+      return new OpenDescription(
+        destinationStream(token.target, token.pipe, options.output, options.checkActive),
+      )
     },
     discard(value) {
       if (nullDeviceToken(value) || syntheticFileToken(value) || terminalToken(value)) return

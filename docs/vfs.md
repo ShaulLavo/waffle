@@ -280,8 +280,10 @@ its parent reaps it.
 
 Between `fork()` and `exec` or exit, a child can read `/proc/self` and its own `/proc/<pid>`
 files. The child inherits its parent's process group and session. Other processes cannot look
-up the reserved pid. It joins the directory listing when the process owner publishes it at
-exec or exit.
+up the reserved pid. Until `exec` or exit, the child runs in the parent's execution image.
+That image's clock still charges the parent for unparked time. The child's `utime` and
+`cutime` read zero during this interval. The child joins the directory listing at `exec` or
+exit. After `exec`, its own image reports CPU time starting from zero.
 
 `status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
 the process's row. The state is one of:
@@ -299,23 +301,43 @@ publishes a state only when it changes the process, not on every blocking call.
 `/proc/<pid>/task/` lists the leader under its pid and each live sibling under its task id.
 Each directory holds `comm`, `stat` and `status`. In these files the pid identifies the thread
 and `Tgid:` identifies its process. Threads share the process's name, state, credentials and
-start time. The kernel assigns every task a unique id. The number returned by
+start time. Parked threads stay in this list. Only running images contribute to the running
+count in `loadavg`. The kernel assigns every task a unique id. The number returned by
 `wasi.thread-spawn` is local to the Wasm image and can differ from the task id.
 A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
 
 `stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
 A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
-A `cmdline` opened before the exit reads empty from then on, as
-Linux's does once the image is gone.
+Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit. A `cmdline`
+opened before exit reads empty from then on, as Linux's does once the image is gone.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
-`stat` reports those fields as 0 and `statm` reports seven zeros. A process's controlling
-terminal and its foreground group live in the process layer's TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
-`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
+or fork, and an `exec` keeps it. Preview 1 reports linear memory size on bind and observes
+growth at the next host call. WASI threads share one linear memory, so any thread can publish
+its new size while the leader sleeps. A typed thread with a separate process row can have
+private memory. Its samples leave the leader's size unchanged. The sampler publishes each change
+with one atomic update tagged with the PID and image generation. After 32,767 images of the
+same PID, memory reporting stops and the count reads zero. Exec still works. A failed exec
+keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this
+size in 64 KiB pages to estimate `rss`, since browsers do not report physical residency.
+`statm` uses that page count for size and resident. Its other five fields are zero, as in
+[gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
+An image with no memory sample and a zombie report zero pages.
+
+`utime` estimates active wall time. Each executing image reports time since entry minus time
+parked in synchronous waits, in 100 ticks per second. The process adds its threads' reports and
+keeps them across `exec`. A new report arrives when the image parks or exits, so a busy loop
+can run ahead of the displayed value. The browser can also pause execution outside a wait, which
+counts toward the estimate. An asynchronous JavaScript adapter awaiting a promise after
+entry counts as active too. `cutime` includes children the process reaped by waiting, along with
+their reaped descendants. A peek or an automatic reap adds nothing. Browsers expose no separate
+kernel CPU time, so `stime` and `cstime` are always zero. Page fault counts are zero too.
+For a process with a controlling terminal, `stat` reports the device number of
+`/dev/pts/N` as `tty_nr` and the terminal's foreground process group as `tpgid`. Without a
+controlling terminal these fields read 0 and -1. `comm` has Linux's mode 0644,
 but `/proc` is read-only, so writing it fails with `EROFS`.
 
 The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
@@ -323,11 +345,19 @@ The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`
 from the following sources.
 
 - `uptime`, `stat`'s CPU lines and its `btime` use the same kernel clock as process start times,
-  so `ps` computes the same start from `btime` and a process's start ticks. Nothing measures CPU
-  use yet, so every CPU counts as idle since boot.
-- `loadavg` reports load averages of 0, and counts running and listed processes from the process
-  rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
-  has run a process for; pids are issued in order and never reused, so it never goes down.
+  so `ps` computes the same start from `btime` and a process's start ticks. Each process slot contributes
+  its active ticks to one virtual CPU, even after reap. The idle estimate subtracts those ticks
+  from that CPU's uptime. The total CPU line sums the per-CPU ticks.
+- `loadavg` samples runnable guest tasks every five seconds and reports the one-, five- and
+  fifteen-minute averages with Linux's exponential decay. A delayed sample uses the current
+  count for the elapsed intervals. The current numerator and `stat`'s `procs_running` count
+  each executing thread once. A synchronous wait, including a blocked network call, stops
+  that thread contributing to load. A guest reading these files waits for the filesystem
+  reply, so the running count can be zero even for the reader. An asynchronous adapter
+  waiting on a JavaScript promise still counts as runnable. A process with no active guest,
+  including a page-hosted command root, counts once in the denominator only. The last pid,
+  which `stat` also reports as `processes`, is the highest pid the kernel has run a process
+  for. The kernel issues pids in order and never reuses them.
 - `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
@@ -357,10 +387,14 @@ the open file and its render. To see the process again, seek back to 0 or open t
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
 with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
 every state of its process. While the process lives or is a zombie, the entry is owned by the
-process. A zombie's `cmdline`, `exe`, `fd` and `fd/N` used to fail with `ENOENT` and now stat
-too. An `fd/N` whose descriptor has closed reports size 0. Once the process is reaped, the entry
-keeps its kind and mode and reports root ownership and size 0, so `SEEK_END` on `cmdline`
-returns 0. A path lookup of a reaped pid fails with `ENOENT`.
+process. After reap, a held entry keeps its kind and mode and reports root
+ownership and size 0, so `SEEK_END` on `cmdline` returns 0.
+
+An `exe` link reports size 0. An open descriptor's `fd/N` link reports size 64 and mode
+0500 for read, 0300 for write or 0700 for both. Neither size measures the target.
+After close, a held descriptor link reports size 0. Reading either held link fails with
+`ENOENT` for a zombie and `EACCES` after reap, following Linux 6.18. Linux 7.2 returns
+`ENOENT` in both cases. A fresh path lookup after reap fails with `ENOENT`.
 
 Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
 an offset other than where the last read stopped; Waffle serves the kept render for every offset

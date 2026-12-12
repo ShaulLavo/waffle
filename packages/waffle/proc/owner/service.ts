@@ -4,16 +4,12 @@ import {
   type HoldWorkerLifetime,
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js"
-import type { CallerContext } from "../../vfs/types.js"
-import { controlLoad, controlStore } from "../control.js"
+import { bindRootContext, imageUsage, publishControllingTty } from "./procfs.js"
+import { controlLoad } from "../control.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
-import {
-  attachPipePublicationRegistry,
-  type PipePublicationRegistryHandle,
-  type PipeSharedHandle,
-} from "../pipes.js"
+import { attachPipePublicationRegistry } from "../pipes.js"
 import {
   claimedSignalPending,
   SIGNAL_BLOCKED,
@@ -23,9 +19,9 @@ import {
 } from "../signals.js"
 import { spawnError } from "../start-failure.js"
 import { callerSignalClaim, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js"
-import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js"
+import { TtyController, type TtyParkContext } from "../tty/controller.js"
 import { allocateTtyTable } from "../tty/table.js"
-import { type CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js"
+import { ProcessErrno, ProcessError, Signal } from "../types.js"
 import {
   deliverTtyGroupSignal,
   deliverTtySessionLeaderSignal,
@@ -39,6 +35,7 @@ import {
 import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js"
 import { OwnerDoorbell } from "./doorbell.js"
 import { OwnerControlType, OwnerPageType } from "./message-types.js"
+import type { ServiceControlMessage, ServicePageMessage } from "./service-messages.js"
 import { WakeTick } from "./wake.js"
 import { OwnerLaneView, type OwnerRequestCopy } from "./lane.js"
 import { decodeOwnerRequestFrame, OwnerRequestKind } from "./request-codec.js"
@@ -57,7 +54,6 @@ import {
   servePageSignalPid,
   servePageSignalTargets,
   type GuestSignalOutcome,
-  type OwnerSignalTarget,
 } from "./signals.js"
 import {
   bodyNeedsAttachment,
@@ -72,7 +68,6 @@ import {
   type ForkResumeTarget,
   type OwnerForkHost,
 } from "./fork.js"
-export type { ForkResumeTarget }
 import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./guest-tty.js"
 import {
   serveSpawn,
@@ -103,7 +98,11 @@ import {
   serveChildConfirmed,
 } from "./sigchld.js"
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js"
+import type { OwnerThreadSpawns } from "./thread-spawns.ts"
 import { OwnerThreads, refuseStartPermit } from "./threads.js"
+
+export type { ForkResumeTarget }
+export type { PipeNoticeDisposition } from "./service-messages.js"
 
 /** Refuse an image or thread the owner cannot admit: fail its start permit, close its kick port. */
 function refuseImage(message: {
@@ -140,295 +139,12 @@ const OWNER_RECHECK_MS = 250
 const WASI_EIO = 29
 const EMPTY_TTY_REPLY = new Uint8Array(0)
 
-/** Page to owner, on the owner Worker's own channel. */
+/** The owner channel also carries lifetime and fork-fence messages. */
 export type OwnerControlMessage =
   | HoldWorkerLifetime
-  | { readonly type: typeof OwnerControlType.DOORBELL; readonly doorbell: SharedArrayBuffer }
-  | {
-      readonly type: typeof OwnerControlType.KERNEL
-      readonly lane: SharedArrayBuffer
-      readonly epoch: number
-      readonly port?: MessagePort
-    }
-  | { readonly type: typeof OwnerControlType.VFS_OWNER_LOST }
-  | { readonly type: typeof OwnerControlType.KERNEL_STOPPED }
-  | {
-      readonly type: typeof OwnerControlType.ROOT
-      readonly key: number
-      readonly directory: SharedArrayBuffer
-      /** The root's own row and the filesystem context its image runs in. */
-      readonly slot: number
-      readonly pid: number
-      readonly contextKey: number
-      readonly identity: SharedArrayBuffer
-      readonly pipeRegistry: PipePublicationRegistryHandle
-      readonly vfsAllocator: SharedArrayBuffer
-      readonly machineId?: string
-      readonly ttyTable?: SharedArrayBuffer
-      readonly acknowledgeSignals?: boolean
-      readonly fenceForkContexts?: boolean
-    }
-  | { readonly type: typeof OwnerControlType.RELEASE_ROOT; readonly key: number }
-  | {
-      readonly type: typeof OwnerControlType.EXEC_COMMIT
-      readonly id: number
-      readonly root: number
-      readonly slot: number
-      readonly pid: number
-      readonly generation: number
-      /** The successor's filesystem context key, bound to the row as the exec commits. */
-      readonly contextKey: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.SIGNAL_PID
-      readonly id: number
-      readonly root: number
-      readonly pid: number
-      readonly signal: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.SIGNAL_JOB
-      readonly id: number
-      readonly root: number
-      readonly job: number
-      readonly signal: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.SIGNAL_TARGETS
-      readonly id: number
-      readonly root: number
-      readonly targets: readonly OwnerSignalTarget[]
-      readonly signal: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.SIGNAL_ACK
-      readonly id: number
-      readonly ok: boolean
-      readonly errno?: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.PIPE_REGISTER
-      readonly root: number
-      readonly pipe: PipeSharedHandle
-    }
-  | {
-      readonly type: typeof OwnerControlType.PIPE_RETIRE
-      readonly root: number
-      readonly id: string
-    }
-  | {
-      readonly type: typeof OwnerControlType.PIPE_NOTICE
-      readonly image: number
-      readonly seq: number
-      readonly disposition: PipeNoticeDisposition
-    }
-  | {
-      readonly type: typeof OwnerControlType.IMAGE
-      readonly key: number
-      readonly root: number
-      readonly directory: SharedArrayBuffer
-      readonly slot: number
-      readonly pid: number
-      readonly generation: number
-      readonly contextKey: number
-      readonly vfsLaneId?: number
-      readonly caller: CallerContext
-      readonly cgroup?: string
-      readonly hostPrograms?: CommandPrograms
-      readonly commandTransfer?: SharedArrayBuffer
-      readonly hostCommand?: boolean
-      readonly lane: SharedArrayBuffer
-      readonly body: SharedArrayBuffer
-      readonly ttyTransfers?: readonly number[]
-      readonly parkLane?: SharedArrayBuffer
-      readonly kickPort?: MessagePort
-    }
-  | {
-      /**
-       * A secondary thread of the epoch `mainImage` belongs to, with its own owner request area
-       * and park lane. It reaches the process's TTY holds through the main image's holder.
-       */
-      readonly type: typeof OwnerControlType.ADMIT_THREAD
-      readonly key: number
-      readonly mainImage: number
-      readonly lane: SharedArrayBuffer
-      readonly body: SharedArrayBuffer
-      readonly parkLane: SharedArrayBuffer
-      readonly kickPort?: MessagePort
-    }
-  | { readonly type: typeof OwnerControlType.RETIRE_IMAGE; readonly key: number }
-  | {
-      readonly type: typeof OwnerControlType.IMAGE_STOPPED
-      readonly root: number
-      readonly logicalPid: number
-      readonly pid: number
-      readonly generation: number
-      /** The stopped image; absent when the member never launched one. */
-      readonly key?: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.TTY_RETAIN_TRANSFER
-      readonly id: number
-      readonly root: number
-      readonly imageKey: number
-      readonly endpointId: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.TTY_RELEASE_TRANSFER
-      readonly root: number
-      readonly transferId: number
-    }
-  | {
-      /**
-       * The fs kernel saw the process's last slot of terminal endpoint `endpointId` close in a
-       * lane that did not release it (`EndpointHolds`): release the hold of the epoch whose
-       * images run in fs context `contextKey`. An epoch that ended released its holds already.
-       */
-      readonly type: typeof OwnerControlType.TTY_RELEASE_HOLD
-      readonly contextKey: number
-      readonly endpointId: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.TTY_SESSION_LEADER_EXIT
-      readonly root: number
-      readonly sessionId: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.TTY_PROCESS_EXIT
-      readonly root: number
-      readonly logicalPid: number
-    }
   | ForkFenceControlMessage
-  | {
-      readonly type: typeof OwnerControlType.HOST_TTY_OPEN
-      readonly id: number
-      readonly root: number
-      readonly cols: number
-      readonly rows: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.HOST_TTY_WRITE
-      readonly id: number
-      readonly root: number
-      readonly endpointId: number
-      readonly bytes: Uint8Array
-    }
-  | {
-      readonly type: typeof OwnerControlType.HOST_TTY_READ
-      readonly id: number
-      readonly root: number
-      readonly endpointId: number
-      readonly maxBytes: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.HOST_TTY_READ_CANCEL
-      readonly id: number
-      readonly root: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.HOST_TTY_RESIZE
-      readonly root: number
-      readonly endpointId: number
-      readonly cols: number
-      readonly rows: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.HOST_TTY_CLOSE
-      readonly root: number
-      readonly endpointId: number
-    }
-  | {
-      readonly type: typeof OwnerControlType.CONFIRM_PROCESS
-      readonly id: number
-      readonly root: number
-      readonly slot: number
-      readonly pid: number
-      readonly retire?: boolean
-    }
-
-/** accepted: registered, or already registered; closed: registered and retired at once. */
-export type PipeNoticeDisposition = "accepted" | "closed" | "rejected"
-
-/** Owner to page. */
-export type OwnerPageMessage =
-  | WorkerLifetimeReply
-  | { readonly type: typeof OwnerPageType.LAUNCH; readonly payload: OwnerLaunchPayload }
-  | { readonly type: typeof OwnerPageType.REFUSED; readonly key: number; readonly id: number }
-  | {
-      readonly type: typeof OwnerPageType.FORK_DISPOSED
-      readonly key: number
-      readonly pid: number
-    }
-  | { readonly type: typeof OwnerPageType.IMAGE_SETTLED; readonly key: number }
-  | { readonly type: typeof OwnerPageType.ROOT_RETIRED; readonly key: number }
-  | { readonly type: typeof OwnerPageType.PIPE_RETIRED; readonly root: number; readonly id: string }
-  | { readonly type: typeof OwnerPageType.FAULT; readonly message: string }
-  | { readonly type: typeof OwnerPageType.KERNEL_RELEASED }
-  | {
-      readonly type: typeof OwnerPageType.EXEC_COMMITTED
-      readonly id: number
-      readonly ok: boolean
-      readonly fatal: number
-      readonly errno?: number
-    }
-  | {
-      readonly type: typeof OwnerPageType.SIGNAL_RESULT
-      readonly id: number
-      readonly ok: boolean
-      readonly found: boolean
-      readonly delivered: boolean
-      readonly pids: readonly number[]
-      readonly fatalPids: readonly number[]
-      readonly errno?: number
-    }
-  | {
-      readonly type: typeof OwnerPageType.SIGNAL_NOTICE
-      readonly root: number
-      readonly pids: readonly number[]
-      readonly fatalPids: readonly number[]
-      readonly signal: number
-      readonly ack?: number
-    }
-  | {
-      readonly type: typeof OwnerPageType.TTY_TRANSFER_RETAINED
-      readonly id: number
-      readonly ok: boolean
-      readonly transfer?: TtyTransferRecord
-      readonly errno?: number
-    }
-  | ForkFencePageMessage
-  | {
-      readonly type: typeof OwnerPageType.PROCESS_CONFIRMED
-      readonly id: number
-      readonly root: number
-      readonly pid: number
-      readonly job: number
-      readonly autoReaped: boolean
-    }
-  | {
-      readonly type: typeof OwnerPageType.HOST_TTY_OPENED
-      readonly id: number
-      readonly ok: boolean
-      readonly slot?: number
-      readonly generation?: number
-      readonly endpointId?: number
-      readonly errno?: number
-    }
-  | {
-      readonly type: typeof OwnerPageType.HOST_TTY_WRITTEN
-      readonly id: number
-      readonly ok: boolean
-      readonly consumed: number
-      readonly errno?: number
-    }
-  | {
-      readonly type: typeof OwnerPageType.HOST_TTY_READ_REPLY
-      readonly id: number
-      readonly ok: boolean
-      readonly bytes?: Uint8Array
-      readonly eof?: boolean
-      readonly errno?: number
-    }
+  | ServiceControlMessage
+export type OwnerPageMessage = WorkerLifetimeReply | ForkFencePageMessage | ServicePageMessage
 
 export interface OwnerPage {
   postMessage(message: OwnerPageMessage): void
@@ -442,21 +158,6 @@ export interface OwnerPage {
  * A launch that cannot be posted to the page is a fault: the owner reports it and serves
  * nothing more, and the page terminates it.
  */
-/** The root's row names the filesystem context its image runs in, as a spawn's row does. */
-function bindRootContext(
-  directory: SharedArrayBuffer,
-  slot: number,
-  pid: number,
-  contextKey: number,
-): void {
-  try {
-    controlStore(directoryState({ directory, slot, pid }).context, 0, contextKey)
-  } catch (error) {
-    // A root that is already gone has nothing to show.
-    if (!isCollectedProcess(error)) throw error
-  }
-}
-
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>()
   private readonly images = new Map<number, OwnerImage>()
@@ -483,6 +184,7 @@ export class ProcessOwnerService {
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false
   private faulted = false
+  private threadSpawns?: OwnerThreadSpawns
 
   constructor(
     private readonly page: OwnerPage,
@@ -592,6 +294,7 @@ export class ProcessOwnerService {
           allocateTransferId: () => this.nextTtyTransferId++,
           resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
           onSlotNotify: () => wakeRootTtyWaiters(this.roots.get(message.key)),
+          onControllingTty: (pid, slot) => publishControllingTty(message.directory, pid, slot),
         })
         const root: OwnerRoot = {
           key: message.key,
@@ -655,6 +358,12 @@ export class ProcessOwnerService {
         return
       case OwnerControlType.ADMIT_THREAD:
         this.admitThread(message)
+        return
+      case OwnerControlType.THREAD_READY:
+        this.threadSpawns?.ready(message.key)
+        return
+      case OwnerControlType.THREAD_FAILED:
+        this.threadSpawns?.failed(message.ticket)
         return
       case OwnerControlType.RETIRE_IMAGE:
         this.retire(message.key)
@@ -741,6 +450,7 @@ export class ProcessOwnerService {
         }
         // The page's request is unchecked: only the literal `true` asks to retire the row.
         const retire: unknown = message.retire
+        this.sampleProcessUsage(root, message.pid)
         const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true)
         this.postPageMessage({
           type: OwnerPageType.PROCESS_CONFIRMED,
@@ -752,6 +462,13 @@ export class ProcessOwnerService {
         })
         return
       }
+    }
+  }
+
+  /** A final report can outrun the doorbell. Sample every image before its row is collectible. */
+  private sampleProcessUsage(root: OwnerRoot, pid: number): void {
+    for (const image of this.images.values()) {
+      if (image.root === root && image.handle.pid === pid) image.lane.sampleUsage?.()
     }
   }
 
@@ -818,6 +535,7 @@ export class ProcessOwnerService {
     }
     // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
     // has its permit decided in this turn, after the member joined any job stop in progress.
+    if (row && message.parkLane) lane.sampleUsage = imageUsage(image.handle, message.parkLane)
     if (message.parkLane)
       root.threads?.registerMain({
         key: message.key,
@@ -842,15 +560,13 @@ export class ProcessOwnerService {
     const main = this.images.get(message.mainImage)
     const threads = main?.root.threads
     const row = main && !main.retired ? this.liveRow(main) : undefined
-    if (!main || !row || !threads || !this.doorbell) {
+    if (!main || !row || !threads || !this.doorbell || !this.threadSpawns) {
       refuseImage(message)
       return
     }
+    const admission = { key: message.key, parkLane: message.parkLane }
     try {
-      threads.admitThread(main.handle, main.generation, {
-        key: message.key,
-        parkLane: message.parkLane,
-      })
+      this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error
       refuseImage(message)
@@ -865,6 +581,7 @@ export class ProcessOwnerService {
       park,
       retired: false,
     }
+    lane.sampleUsage = imageUsage(main.handle, message.parkLane)
     addImagePark(main.root, main.handle.pid, park)
     this.images.set(message.key, image)
     this.received.set(message.key, 0)
@@ -1151,8 +868,11 @@ export class ProcessOwnerService {
     const image = this.images.get(key)
     if (image?.retired) return
     if (image) {
+      image.lane.sampleUsage?.()
+      image.lane.sampleUsage = undefined
       image.retired = true
       image.root.threads?.retire(key)
+      this.threadSpawns?.retired(key)
       clearImagePark(image, true)
     }
     this.doorbell?.delete(key)
@@ -1297,6 +1017,10 @@ export class ProcessOwnerService {
           replyPayload = ttyReply.replyPayload
           break
         }
+        case OwnerRequestKind.THREAD_SPAWN:
+          emitRefused = false
+          result = await this.threadSpawn(image, frame.startArg)
+          break
         case OwnerRequestKind.FORK_RESERVE:
           emitRefused = false
           result = await serveForkReserve(image, this.forkHost())
@@ -1484,6 +1208,26 @@ export class ProcessOwnerService {
     const named = namedPipeIds(request)
     if (named.length) await this.fence.wait(image, lane, named)
     return this.spawn(image, request, { id })
+  }
+
+  /**
+   * `thread-spawn`: reserve a thread id in the caller's epoch and ask the page for its image. The
+   * caller's reply waits for the image's start report (`THREAD_READY`) or its failure.
+   */
+  private async threadSpawn(image: OwnerImage, startArg: number): Promise<number> {
+    const threads = image.root.threads
+    if (!threads) throw new ProcessError(ProcessErrno.NOTSUP, "the process runs no thread set")
+    if (!this.threadSpawns) {
+      const { OwnerThreadSpawns } = await import("./thread-spawns.ts")
+      // A concurrent first spawn may already have issued tickets. Keep that same table.
+      this.threadSpawns ??= new OwnerThreadSpawns()
+      if (!this.isImageCurrent(image)) return -ProcessErrno.SRCH
+    }
+    checkSignalCaller(image)
+    const { payload, result } = this.threadSpawns.begin(threads, image, startArg)
+    if (!this.postPageMessage({ type: OwnerPageType.THREAD_LAUNCH, payload }))
+      throw new OwnerFaulted()
+    return result
   }
 
   private async claimedForkExec(

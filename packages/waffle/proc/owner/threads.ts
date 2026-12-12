@@ -209,11 +209,6 @@ export class OwnerThreads {
     this.#processes.get(reservation.pid)?.reserved.delete(reservation)
   }
 
-  /** Reserve and bind in one owner turn: the page built the image before asking. */
-  admitThread(handle: DirectoryHandle, epoch: number, admission: ThreadAdmission): ThreadImage {
-    return this.bindThread(this.reserveThread(handle, epoch), admission)
-  }
-
   /** Decide every `PENDING` permit of row `pid` with `grantPermit`. */
   settlePermits(pid: number, loaded?: DirectoryProcess): void {
     const set = this.#processes.get(pid)
@@ -254,6 +249,16 @@ export class OwnerThreads {
   }
 
   /**
+   * Let a granted thread image enter `wasi_thread_start`, once its spawn caller has its thread id.
+   * Its phase stays `GRANTED`: it is still in the stop quorum and teardown's join set.
+   */
+  enter(image: ThreadImage): void {
+    if (image.phase !== ThreadImagePhase.GRANTED || !image.permit) return
+    atomicsStore(image.permit, 0, PermitState.ENTERED)
+    wakeParkWord(image.park)
+  }
+
+  /**
    * The page retired the image. A permit still pending is refused, and every park-lane view is
    * dropped before this turn returns, so the owner's settlement can report the lane unmapped. A
    * granted image keeps only its quorum entry until its stop witness.
@@ -279,6 +284,20 @@ export class OwnerThreads {
     set.images.delete(key)
     if (set.mainImage === key) set.mainImage = undefined
     if (set.images.size === 0) this.#processes.delete(set.handle.pid)
+  }
+
+  /**
+   * Whether image `key` shares its epoch with another image without a stop witness or with a
+   * reserved thread: a process with live sibling threads does not fork.
+   */
+  hasSiblings(key: number): boolean {
+    const set = this.#byKey.get(key)
+    const image = set?.images.get(key)
+    if (!set || !image) return false
+    if (set.reserved.size) return true
+    for (const other of set.images.values())
+      if (other.key !== key && other.epoch === image.epoch) return true
+    return false
   }
 
   /** Whether an image of `(pid, epoch)` is registered and has no stop witness yet. */

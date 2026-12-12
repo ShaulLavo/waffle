@@ -1,3 +1,7 @@
+import { ProcLoad } from "./proc-load.js"
+import { workerClock, type KernelClock } from "./kernel-clock.js"
+import type { TtyTableView } from "../../proc/tty/table.js"
+import type { ExecutionCounts } from "../transport/dispatcher-state.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { ProcfsHooks, ProcfsLookup } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
@@ -40,6 +44,9 @@ interface RowView {
  * Each root's process directory is mapped here read-only while the root lives.
  */
 export class ProcfsSource implements ProcfsHooks {
+  /** Final CPU counts by slot. Each retired root folds into the same bounded array. */
+  private readonly retiredTicks: number[] = []
+  private readonly load: ProcLoad
   private readonly directories = new Map<number, SharedArrayBuffer>()
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined
@@ -50,25 +57,65 @@ export class ProcfsSource implements ProcfsHooks {
   constructor(
     private readonly contexts: FsContextTable,
     private readonly left = new Map<number, ProcIdentity>(),
+    private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
+    clock: KernelClock = workerClock,
+    private readonly activity: () => ReadonlyMap<number, ExecutionCounts> = () => new Map(),
   ) {
+    this.load = new ProcLoad(clock, () => this.taskCounts().running)
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
 
   /** Map `root`'s process directory, or drop it with `null`. */
   async setDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    const previous = this.directories.get(root)
+    if (previous && previous !== directory) this.rows?.addSlotTicks(previous, this.retiredTicks)
     if (!directory) {
       this.directories.delete(root)
+      if (!this.directories.size) this.load.stop()
       return
     }
     // Mapped before the first load yields, so a drop that arrives meanwhile is never undone.
     this.directories.set(root, directory)
     this.rows ??= await import("../../proc/directory/procfs-rows.js")
+    if (this.directories.size) this.load.start()
   }
 
   /** Drop every mapping, as the kernel Worker stops. */
   clear(): void {
+    this.load.stop()
+    this.retiredTicks.length = 0
     this.directories.clear()
     this.left.clear()
+  }
+
+  cpuTicks(cpus: number): number[] {
+    const ticks = Array<number>(cpus).fill(0)
+    for (const [slot, count] of this.retiredTicks.entries()) {
+      const cpu = slot % cpus
+      ticks[cpu] = ticks[cpu]! + count
+    }
+    for (const directory of this.directories.values())
+      this.rows?.addSlotTicks(directory, ticks, cpus)
+    return ticks
+  }
+
+  loadAverages(): string {
+    return this.load.read()
+  }
+
+  taskCounts(): ExecutionCounts {
+    const totals = { running: 0, tasks: 0 }
+    if (!this.rows) return totals
+    const active = this.activity()
+    for (const directory of this.directories.values()) {
+      for (const row of this.rows.captureProcRows(directory, true)) {
+        const images =
+          row.state === this.rows.ProcState.ZOMBIE ? undefined : active.get(row.context)
+        totals.tasks += images?.tasks ?? 1
+        if (row.state === this.rows.ProcState.RUNNING) totals.running += images?.running ?? 0
+      }
+    }
+    return totals
   }
 
   listPids(): readonly number[] {
@@ -101,16 +148,14 @@ export class ProcfsSource implements ProcfsHooks {
     // The private child is its own sole task. Only a published tid needs a group lookup.
     const member = task === true && !fork
     for (const directory of this.directories.values()) {
-      let row = rows.captureProcRow(directory, anchor, member)
-      if (!row) continue
-      for (let attempt = 0; attempt < MAX_CAPTURE_ATTEMPTS; attempt++) {
+      for (let attempt = 0; ; attempt++) {
+        const row = rows.captureProcRow(directory, anchor, member)
+        if (!row) break
         const snapshot = this.render(rows, directory, row, fork)
-        const next = rows.captureProcRow(directory, row.pid)
-        if (!next || (member && !next.tids.includes(pid))) return undefined
-        if (rows.sameProcRow(row, next)) return snapshot
-        row = next
+        if (rows.procRowCurrent(directory, row)) return snapshot
+        if (attempt + 1 === MAX_CAPTURE_ATTEMPTS)
+          throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
       }
-      throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
     }
     return undefined
   }
@@ -122,7 +167,7 @@ export class ProcfsSource implements ProcfsHooks {
   private render(
     rows: ProcRows,
     directory: SharedArrayBuffer,
-    anchor: ProcRow,
+    anchor: import("../../proc/directory/procfs-rows.js").ProcTaskGroup,
     fork: ReturnType<FsContextTable["activeForkCaller"]>,
   ): ProcfsProcessSnapshot | undefined {
     // The child inherits membership and run state, but has its own image and descriptors.
@@ -135,6 +180,9 @@ export class ProcfsSource implements ProcfsHooks {
           tids: [fork.child.taskPid],
           ppid: anchor.pid,
           context: fork.child.context,
+          // The child borrows the parent's execution image until exec, never its CPU history.
+          userTicks: 0,
+          childTicks: 0,
         }
       : anchor
     const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
@@ -149,6 +197,10 @@ export class ProcfsSource implements ProcfsHooks {
       pgid: row.pgid,
       sid: row.sid,
       state: row.state,
+      userTicks: row.userTicks,
+      childTicks: row.childTicks,
+      memoryPages: zombie ? 0 : row.memoryPages,
+      terminal: zombie ? undefined : this.terminal(row, view),
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,
@@ -162,6 +214,7 @@ export class ProcfsSource implements ProcfsHooks {
         context && !zombie && !view.borrowed
           ? context.fds.listEntries().map((entry) => ({
               fd: entry.fd,
+              access: entry.ofd.access,
               label: utf8Encoder.encode(entry.ofd.label),
             }))
           : [],
@@ -196,6 +249,12 @@ export class ProcfsSource implements ProcfsHooks {
       version: parentRow.context,
       borrowed: true,
     }
+  }
+
+  private terminal(row: ProcRow, view: RowView): ProcfsProcessSnapshot["terminal"] {
+    if (row.ttySlot === undefined) return undefined
+    const group = this.ttyTables?.get(view.version)?.foregroundGroup(row.ttySlot, row.sid)
+    return group === undefined ? undefined : { slot: row.ttySlot, foreground: group }
   }
 
   private contextOf(rows: ProcRows, context: number): FsContext | undefined {

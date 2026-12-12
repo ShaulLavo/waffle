@@ -136,46 +136,10 @@ actual qualification Worker first. An observed unsupported adapter remains
 `status: "unsupported", compiledGuest: false`, not compiled acceptance.
 Playwright WebKit is not actual Safari qualification.
 
-### Run the low-level Rust threads proof
+### Run the threads fixture
 
-For the production Runtime's browser corpus and native Safari adapters, see
-[Run the Runtime thread fixture](threads-runtime-runner.md).
-
-The optional threads runner consumes an existing producer receipt and artifact. It verifies both
-against the current source before opening a browser and never invokes a compiler. Run it with
-Playwright's Chromium and Firefox. Its page server takes a free loopback port; set
-`THREAD_BROWSER_PORT` to pin one:
-
-```sh
-THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch/root \
-  bun packages/waffle/tests/threads-browser-runner.ts chromium firefox
-```
-
-Add `--case pair`, `--case repeat`, or `--case nested` to run one stock Rust mode.
-Every invocation first proves start-section wait32 and wait64 registration, delayed entry,
-canonical pipe output, real filesystem reads, and bounded child-exit controls in that engine. A child grows the shared memory while main is
-parked in wait32 or wait64. The private control route retains the captured wait buffer until its
-matching clear or real host-idle event, and terminal teardown wakes the parked address.
-The Rust modes check exact stdout and all child returns with native shared memory starting at
-17 pages and capped at 512 pages. No growable-buffer conversion or allocator patch is used.
-
-Prepare the same proof for actual desktop Safari without copying a checkout or installing a compiler:
-
-```sh
-THREAD_FIXTURE_DIR=/absolute/path/to/fixture \
-  bun packages/waffle/tests/threads-browser-runner.ts --prepare /absolute/scratch/root/threads-safari
-# Transfer that directory to a reserved Mac and start a task-owned safaridriver on port 19438.
-bun /path/to/threads-safari/runner.mjs /path/to/threads-safari http://127.0.0.1:19438 0
-```
-
-The Safari runner checks packet hashes, requires desktop Safari capabilities, and deletes only
-its own WebDriver session. Both runners own their loopback server and browser resources. Remove
-the transferred and prepared packets after saving the small reports. Native stop requests and
-host-idle receipts do not measure OS memory reclamation.
-
-This is an internal service and guest-bridge embedding, not a production threaded Runtime launcher.
-It does not qualify reservation accounting, aggregate backing lifetime, Runtime two-step kill,
-all growth-time cancellation races, or iOS. Playwright WebKit is not actual Safari evidence.
+Threaded programs run on the default launcher. For the browser corpus of the Rust and C thread
+fixtures and the native Safari adapters, see [Run the Runtime thread fixture](threads-runtime-runner.md).
 
 ### Run the local TCP relay matrix
 

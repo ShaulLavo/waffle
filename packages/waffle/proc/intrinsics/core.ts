@@ -9,7 +9,41 @@ export const atomicsAdd = Atomics.add
 export const atomicsAnd = Atomics.and
 export const atomicsExchange = Atomics.exchange
 export const atomicsNotify = Atomics.notify
-export const atomicsWait = Atomics.wait
+const nativeWait = Atomics.wait as (
+  view: Int32Array | BigInt64Array,
+  index: number,
+  expected: number | bigint,
+  timeout?: number,
+) => ReturnType<typeof Atomics.wait>
+
+interface ParkObserver {
+  park(): void
+  resume(): void
+}
+
+let parks: ParkObserver | undefined
+
+/** A guest realm executes one image. Observers see no wait arguments or private cells. */
+export function observeWorkerParks(observer: ParkObserver | undefined): void {
+  parks = observer
+}
+
+export const atomicsWait: typeof Atomics.wait = (
+  view: Int32Array | BigInt64Array,
+  index: number,
+  expected: number | bigint,
+  timeout?: number,
+) => {
+  const observer = parks
+  if (!observer) return nativeWait(view, index, expected, timeout)
+  observer.park()
+  try {
+    return nativeWait(view, index, expected, timeout)
+  } finally {
+    observer.resume()
+  }
+}
+
 export const BigInt64ArrayConstructor = BigInt64Array
 export const BigIntConstructor = BigInt
 export const bigIntAsIntN = BigInt.asIntN

@@ -1,0 +1,6 @@
+exe 777 0
+read 500 64
+write 300 64
+readwrite 700 64
+zombie ENOENT ENOENT . ..
+reaped EACCES EACCES ENOENT

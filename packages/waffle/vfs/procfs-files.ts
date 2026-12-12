@@ -1,3 +1,7 @@
+import type { OpenOptions } from "./types.js"
+import { PAGE_BYTES } from "../memory/wasm-pages.js"
+import { clockTicks } from "../core/control/clock-ticks.js"
+import { ptsDeviceNumber } from "../core/filesystem.js"
 import { concatBytes } from "./bytes.js"
 import type { ProcState } from "../proc/directory/procfs-rows.js"
 
@@ -12,7 +16,7 @@ export interface ProcfsProcessSnapshot {
   readonly pgid: number
   readonly sid: number
   readonly state: ProcState
-  /** Exited and not yet reaped. */
+  /** Exited and not yet reaped: the descriptor table is empty. */
   readonly zombie: boolean
   readonly uid: number
   readonly gid: number
@@ -23,9 +27,18 @@ export interface ProcfsProcessSnapshot {
   readonly cmdline: Uint8Array
   /** When the process started, in kernel-clock milliseconds since boot. */
   readonly started: number
+  /** Linear memory in Wasm pages. Zero for a zombie or an image with no sample. */
+  readonly memoryPages: number
+  readonly userTicks: number
+  readonly childTicks: number
+  readonly terminal: { readonly slot: number; readonly foreground: number } | undefined
   /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
   readonly exePath?: Uint8Array
-  readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
+  readonly fds: readonly {
+    readonly fd: number
+    readonly access: OpenOptions["access"]
+    readonly label: Uint8Array
+  }[]
 }
 
 const utf8Encoder = new TextEncoder()
@@ -35,9 +48,6 @@ const BYTE_BACKSLASH = 0x5c
 const BYTE_LETTER_N = 0x6e
 const NEWLINE = Uint8Array.of(BYTE_NEWLINE)
 
-/** Linux's `USER_HZ`: `stat` counts times in hundredths of a second. */
-const CLOCK_TICKS_PER_SECOND = 100
-export const MS_PER_SECOND = 1000
 /** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
 const NORMAL_PRIORITY = 20
 const NORMAL_NICE = 0
@@ -56,7 +66,7 @@ const EXIT_SIGNAL_SIGCHLD = 17
 /** Without CPU accounting, a task runs on the first CPU. */
 const FIRST_CPU = 0
 /**
- * `stat` fields a Waffle process has no source for: page faults, CPU times, code and stack
+ * `stat` fields a Waffle process has no source for: page faults, system CPU times, code and stack
  * addresses, signal masks, swap and scheduling counters. Linux prints 0 for those it hides.
  */
 const UNKNOWN = 0
@@ -100,14 +110,16 @@ export function renderStat(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8Ar
     proc.ppid,
     proc.pgid,
     proc.sid,
-    NO_TTY,
-    NO_TTY_PROCESS_GROUP,
+    proc.terminal ? Number(ptsDeviceNumber(proc.terminal.slot)) : NO_TTY,
+    proc.terminal?.foreground ?? NO_TTY_PROCESS_GROUP,
   ].concat(
-    // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
-    Array<number>(9).fill(UNKNOWN),
+    // flags, minflt, cminflt, majflt, cmajflt
+    Array<number>(5).fill(UNKNOWN),
+    // utime, stime, cutime, cstime. Active wall time has no user/kernel split.
+    [proc.userTicks, UNKNOWN, proc.childTicks, UNKNOWN],
     [NORMAL_PRIORITY, NORMAL_NICE, proc.tids.length, UNKNOWN, clockTicks(proc.started)],
-    // vsize and rss: no memory source yet.
-    [UNKNOWN, UNKNOWN],
+    // vsize in bytes, rss in the pages sysconf(_SC_PAGESIZE) reports.
+    [proc.memoryPages * PAGE_BYTES, proc.memoryPages],
   )
   const tail: readonly (number | bigint)[] = [RLIM_INFINITY].concat(
     // startcode, endcode, startstack, kstkesp, kstkeip, signal, blocked, sigignore, sigcatch
@@ -131,9 +143,10 @@ export function renderStat(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8Ar
   ])
 }
 
-/** `statm`: seven page counts, all 0 until Waffle has a source for a process's memory. */
-export function renderStatm(): Uint8Array {
-  return utf8Encoder.encode(Array<number>(7).fill(UNKNOWN).join(" ") + "\n")
+/** Like gVisor's task_files.go, statmData.Generate leaves the five unknown counts at zero. */
+export function renderStatm(proc: ProcfsProcessSnapshot): Uint8Array {
+  const pages = proc.memoryPages
+  return utf8Encoder.encode(`${pages} ${pages} 0 0 0 0 0\n`)
 }
 
 /** `comm`: the name unescaped and a newline, as Linux's `comm_show` prints it. */
@@ -141,14 +154,9 @@ export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
   return concatBytes([proc.comm, NEWLINE])
 }
 
-/** Whether `proc` is runnable: Linux's `R`, which `loadavg` and `stat` count as running. */
-export function isRunning(proc: ProcfsProcessSnapshot): boolean {
+/** The state letter used by `wchan`. Load counts executing lanes separately. */
+function isRunning(proc: ProcfsProcessSnapshot): boolean {
   return proc.state === RUNNING
-}
-
-/** Kernel-clock milliseconds in the clock ticks (`USER_HZ`) `/proc` counts times in. */
-export function clockTicks(ms: number): number {
-  return Math.floor((ms * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
 }
 
 /**

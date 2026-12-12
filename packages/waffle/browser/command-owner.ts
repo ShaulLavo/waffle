@@ -22,8 +22,6 @@ export const commandOwners = new WeakMap<Runtime, () => Promise<CommandOwner>>()
 export const trustedLaunchers = new WeakSet<GuestLauncher>()
 /** The runtime's own dispatch from a script to its registered interpreter's adapter. */
 export const runtimeInterpreterLaunchers = new WeakSet<object>()
-/** Package script launchers with no hook that run only that dispatch. */
-export const interpreterLaunchers = new WeakSet<GuestLauncher>()
 export const commandDisposals = new WeakMap<Runtime, AbortController>()
 
 /** Returns the runtime's shared disposal abort signal for commands and host terminals. */
