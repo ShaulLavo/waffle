@@ -723,6 +723,8 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", ".github/actions/program-optimizer/action.yml")).toBe(true)
   expect(selected("libc", "tools/wasi-command-startup-inventory.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/tooling/test-wasi-libc.ts")).toBe(true)
+  expect(selected("libc", "packages/waffle/tooling/libc/proc-threads.ts")).toBe(true)
+  expect(selected("libc", "packages/waffle/tooling/libc/socket-fixtures.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/scripts/build-rust-sysroot-fixtures.ts")).toBe(true)
   expect(selected("libc", "packages/waffle/scripts/fixture-sysroot.ts")).toBe(true)
   // The Rust bundle in the libc fixture cache is keyed on its thread source and toolchain pins.
@@ -791,6 +793,9 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   )
   for (const input of [
     "packages/waffle/tests/fixtures/libc-process.c",
+    "packages/waffle/tests/fixtures/libc-proc-threads.c",
+    "packages/waffle/tooling/libc/proc-threads.ts",
+    "packages/waffle/tooling/libc/socket-fixtures.ts",
     "packages/waffle/tests/fixtures/libc-cloexec-stock.c",
     "packages/waffle/tests/fixtures/libc-posix-wiring.c",
     "packages/waffle/tests/fixtures/libc-sjlj.c",
@@ -1574,6 +1579,33 @@ test("network producer publishes one exact-key artifact that every parallel cons
   expect(coreSteps.some((step) => stringField(step.run).includes("network-source-smoke.ts"))).toBe(
     true,
   )
+})
+
+test("a preparation-only change selects exactly the same families as the native step", () => {
+  const preparation = "tools/program-preparation.ts"
+  const native = "tools/program-wafflify.ts"
+  const families = [
+    "coreutils",
+    "checksums",
+    "sed",
+    "findutils",
+    "search",
+    "diffutils",
+    "jq",
+    "awk",
+    "tar",
+    "git_wasi",
+    "python_browser",
+  ]
+  for (const family of families) {
+    expect(selected(family, native), family).toBe(true)
+    expect(selected(family, preparation), family).toBe(true)
+  }
+  // The import reader also belongs to both drivers. Do not select unrelated jobs.
+  for (const filter of Object.keys(filters))
+    expect(selected(filter, preparation), filter).toBe(
+      selected(filter, "tools/wasm-function-imports.ts"),
+    )
 })
 
 test("wafflify checks both targets and compares the shared module with the native CLI", () => {
@@ -2856,6 +2888,8 @@ test("artifacts stages one relay binary for every consumer when relay inputs cha
     "if-no-files-found": "error",
   })
   // Every pattern that triggers browser, libc or relay-server must also select the relay artifact.
+  expect(selectsRelay("packages/waffle/tooling/libc/proc-threads.ts")).toBe(true)
+  expect(selectsRelay("packages/waffle/tooling/libc/socket-fixtures.ts")).toBe(true)
   const serverPatterns = filters.relay_server
   const browserPatterns = filters.browser
   const libcPatterns = filters.libc
@@ -3617,6 +3651,7 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
     "tools/program-wasi-command.ts",
   ])
   expect(closure).toContain("packages/python/scripts/build-python.ts")
+  expect(closure).toContain("tools/program-preparation.ts")
   expect(closure).toContain("packages/waffle/memory/wasm-format.ts")
   expect(closure).toContain("packages/waffle/proc/control.ts")
   expect(closure).not.toContain("tools/wasm-format.ts")

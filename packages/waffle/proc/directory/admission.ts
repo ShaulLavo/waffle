@@ -141,7 +141,11 @@ export const PROCESS_USER_TICKS = PROCESS_CTTY + 1
 export const PROCESS_CHILD_TICKS = PROCESS_USER_TICKS + 1
 /** Machine accounting for this slot across *all* occupants. Never cleared on reuse. */
 export const SLOT_USER_TICKS = PROCESS_CHILD_TICKS + 1
-export const PROCESS_WORDS = SLOT_USER_TICKS + 1
+/** Secondary images share the process row. Each has one owner-published task id. */
+export const PROCESS_THREAD_IDS = SLOT_USER_TICKS + 1
+export const MAX_PROCESS_THREADS = 4
+export const NO_THREAD = 0
+export const PROCESS_WORDS = PROCESS_THREAD_IDS + MAX_PROCESS_THREADS
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({

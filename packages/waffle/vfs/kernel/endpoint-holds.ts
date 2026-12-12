@@ -64,7 +64,7 @@ export interface EndpointHoldHooks {
   /** Whether lanes may hand the kernel their endpoints: the page serves the kernel's requests. */
   holdsEndpoints(): boolean
   /** Release a retired endpoint's reference once it is unpinned. */
-  retire(retirement: EndpointRetirement): void
+  retire(retirement: EndpointRetirement): Promise<void>
   /** The kernel no longer holds hold `holdId`'s endpoint and never releases it. */
   ended(holdId: bigint): void
   /**
@@ -179,7 +179,7 @@ export class EndpointHolds<D extends HeldDescription> {
       this.hooks.ended(endpoint.holdId)
       return
     }
-    this.retire(description, endpoint)
+    void this.retire(description, endpoint)
   }
 
   /** Drop reservations that no slot in the final exec snapshot uses. */
@@ -192,12 +192,15 @@ export class EndpointHolds<D extends HeldDescription> {
    * lives on): release every held ring once unpinned. Its terminal holds go with the epoch in the
    * process owner.
    */
-  retireAll(): void {
+  retireAll(track?: (release: Promise<void>) => void): void {
     const held = Array.from(this.held)
     this.held.clear()
     for (const [description, endpoint] of held) {
       if (endpoint.kind === HeldEndpointKind.TERMINAL) this.hooks.ended(endpoint.holdId)
-      else this.retire(description, endpoint)
+      else {
+        const release = this.retire(description, endpoint)
+        track?.(release)
+      }
     }
   }
 
@@ -210,10 +213,10 @@ export class EndpointHolds<D extends HeldDescription> {
   }
 
   private reclaim(description: HeldDescription, endpoint: HeldEndpoint): void {
-    if (!this.exited) this.retire(description, endpoint)
+    if (!this.exited) void this.retire(description, endpoint)
   }
 
-  private retire(description: HeldDescription, endpoint: HeldEndpoint): void {
-    this.hooks.retire({ ...endpoint, unpinned: description.whenUnpinned() })
+  private retire(description: HeldDescription, endpoint: HeldEndpoint): Promise<void> {
+    return this.hooks.retire({ ...endpoint, unpinned: description.whenUnpinned() })
   }
 }

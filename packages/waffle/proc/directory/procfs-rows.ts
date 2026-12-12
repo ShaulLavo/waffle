@@ -5,6 +5,9 @@
  */
 import {
   OUTCOME_TAG_MASK,
+  MAX_PROCESS_THREADS,
+  NO_THREAD,
+  PROCESS_THREAD_IDS,
   SLOT_USER_TICKS,
   ProcessKindWord,
   ProcessRow,
@@ -145,20 +148,73 @@ export function captureProcRows(directory: SharedArrayBuffer, includeThreads = f
   return rows
 }
 
-/** Capture `pid`'s anchor row, or undefined when no published process has that pid. */
-export function captureProcRow(directory: SharedArrayBuffer, pid: number): ProcRow | undefined {
-  const table = slotTable(directory, false)
-  for (let slot = 0; slot < table.used; slot++) {
-    if (!isAnchor(table, slot, pid)) continue
-    return decode(slot, pid, rowWords(table, slot))
-  }
-  return undefined
+/** A leader and its visible tasks. Raw rows used for CPU accounting stay independent. */
+export interface ProcTaskGroup extends ProcRow {
+  readonly tids: readonly number[]
 }
 
-/** Whether every word `row` captured still holds the value it read. */
-export function procRowCurrent(directory: SharedArrayBuffer, row: ProcRow): boolean {
-  const now = rowWords(slotTable(directory, false), row.slot)
-  return now.every((word, index) => word === row.words[index])
+/** One live row can host several images. A typed thread also has its own row. */
+function addTasks(table: SlotTable, slot: number, id: number, tids: number[]): void {
+  const outcome = atomicsLoad(table.words, table.base + slot * table.stride + ProcessRow.OUTCOME)
+  if ((outcome & OUTCOME_TAG_MASK) !== 0n) return
+  if (slotWord(table, slot, PROCESS_KIND, id) === ProcessKindWord.THREAD) tids.push(id)
+  for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
+    const tid = slotWord(table, slot, PROCESS_THREAD_IDS + index, id)
+    if (tid !== undefined && tid !== NO_THREAD) tids.push(tid)
+  }
+}
+
+/**
+ * Walk the used slots once. A reused low slot can hold a thread of a leader later in the
+ * table, so collect by logical pid independently of when its anchor appears.
+ */
+function taskGroups(directory: SharedArrayBuffer, onlyPid?: number): ProcTaskGroup[] {
+  const table = slotTable(directory, false)
+  const rows: ProcTaskGroup[] = []
+  const groups = new Map<number, number[]>()
+  for (let slot = 0; slot < table.used; slot++) {
+    const token = slotToken(table, slot)
+    const id = Number(token >> 32n)
+    if (id <= 0 || token !== phaseToken(id, RowPhase.LIVE)) continue
+    const pid = slotWord(table, slot, PROCESS_ID, id)
+    if (pid === undefined || (onlyPid !== undefined && onlyPid !== pid)) continue
+    let tids = groups.get(pid)
+    if (!tids) {
+      tids = [pid]
+      groups.set(pid, tids)
+    }
+    addTasks(table, slot, id, tids)
+    if (id !== pid || !isAnchor(table, slot, pid, token)) continue
+    const row = decode(slot, pid, rowWords(table, slot))
+    if (row) rows.push({ ...row, tids })
+  }
+  for (const row of rows) {
+    const tids = groups.get(row.pid)!
+    if (row.state === ProcState.ZOMBIE) tids.length = 1
+  }
+  return rows
+}
+
+/** A task inode names a globally unique tid. A top-level lookup accepts leaders only. */
+export function captureProcRow(
+  directory: SharedArrayBuffer,
+  id: number,
+  task = false,
+): ProcTaskGroup | undefined {
+  if (!task) return taskGroups(directory, id)[0]
+  return taskGroups(directory).find((row) => row.tids.includes(id))
+}
+
+/** Check membership as well as the leader. Even a new thread in a previously free slot matters. */
+export function procRowCurrent(directory: SharedArrayBuffer, row: ProcTaskGroup): boolean {
+  const now = captureProcRow(directory, row.pid)
+  if (!now) return false
+  return (
+    now.slot === row.slot &&
+    now.words.every((word, index) => word === row.words[index]) &&
+    now.tids.length === row.tids.length &&
+    now.tids.every((tid, index) => tid === row.tids[index])
+  )
 }
 
 /**

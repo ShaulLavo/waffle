@@ -77,6 +77,28 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   expect(live + zombie + reaped).toBe(expected)
 })
 
+test("a task comm follows live group membership and rejects writers outside the group", async () => {
+  const k = await fixture()
+  const tid = 55
+  const member = k.rows.thread(k.rows.root, tid)
+  const path = `/proc/${ROOT}/task/${tid}/comm`
+  const own = await k.open(k.parent.caller, path)
+  const foreign = k.table.createProcess({
+    context: CONTEXT,
+    task: { taskPid: CHILD },
+    caller: k.parent.caller,
+  })
+  k.rows.add(CHILD, CONTEXT)
+  const other = await k.open(foreign.caller, path)
+  await expect(other.write(encoder.encode("other"))).rejects.toMatchObject({ errno: Errno.EINVAL })
+  expect(await own.write(encoder.encode("renamed"))).toBe(7)
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("renamed\n")
+  expect(await k.text(path)).toBe("renamed\n")
+  k.rows.exit(member)
+  await expect(own.write(encoder.encode("stale"))).rejects.toMatchObject({ errno: Errno.ESRCH })
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("renamed\n")
+})
+
 test("a fork child's framed write changes just its own name once", async () => {
   const k = await fixture()
   const fork = k.table.enterForkChild(ROOT, k.parent.incarnation, CONTEXT, CHILD, 0)

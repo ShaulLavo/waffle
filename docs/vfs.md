@@ -273,7 +273,7 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 `/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
 and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
-directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/` and, once the program is
+directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/`, `task/` and, once the program is
 known, `exe`. `/proc` reads
 the process owner's rows directly, so a process appears as soon as its row is live and leaves when
 its parent reaps it.
@@ -296,14 +296,26 @@ the process's row. The state is one of:
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
-publishes a state only when it changes the process, not on every blocking call. `/proc` lists
-processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
-thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
-directory keeps `comm`, `stat`, `statm` and `status` until its parent reaps it. Its `fd`
-directory lists only `.` and `..`, even through a descriptor opened before exit.
+publishes a state only when it changes the process, not on every blocking call.
+
+`/proc/<pid>/task/` lists the leader under its pid and each live sibling under its task id.
+Each directory holds `comm`, `stat` and `status`. In these files the pid identifies the thread
+and `Tgid:` identifies its process. Threads share the process's name, state, credentials and
+start time. Parked threads stay in this list. Only running images contribute to the running
+count in `loadavg`. The kernel assigns every task a unique id. The number returned by
+`wasi.thread-spawn` is local to the Wasm image and can differ from the task id.
+A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
+
+`stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
+A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
+Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit.
 The size of `fd` counts open descriptors, so it falls to zero on exit. After reap,
 `fstat` on the held `fd` directory fails with `ENOENT`. A `cmdline`
 opened before exit reads empty from then on, as Linux's does once the image is gone.
+
+An unreaped child that did not lead its session keeps its terminal number and foreground
+group in `stat`. A session detach or hangup clears both fields. Reattaching or reusing
+the same terminal leaves the zombie detached.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
@@ -329,8 +341,7 @@ counts toward the estimate. An asynchronous JavaScript adapter awaiting a promis
 entry counts as active too. `cutime` includes children the process reaped by waiting, along with
 their reaped descendants. A peek or an automatic reap adds nothing. Browsers expose no separate
 kernel CPU time, so `stime` and `cstime` are always zero. Page fault counts are zero too.
-Each process counts as one
-thread. For a process with a controlling terminal, `stat` reports the device number of
+For a process with a controlling terminal, `stat` reports the device number of
 `/dev/pts/N` as `tty_nr` and the terminal's foreground process group as `tpgid`. Without a
 controlling terminal these fields read 0 and -1.
 
@@ -384,8 +395,10 @@ A pid is never reused, so each `/proc/<pid>` entry belongs to one process for it
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
 up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
 `exec`, `/proc` keeps showing the old program until the new image binds its context. A render
-captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
-renders once more from a fresh capture, so a render never mixes two states of the process.
+captures the leader and its threads together. If either the leader or the membership changed
+while the kernel built the file, the kernel takes a fresh snapshot and renders it again.
+If all eight attempts race a change, the call returns `EAGAIN` so other filesystem requests
+can run.
 
 An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
 whole file, and every later read of that open file, ranged or not, serves the same bytes until the
@@ -393,9 +406,9 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`. A live lookup or stat refreshes the inode owner. A file or link held across reap
-keeps that owner and its mode. The pid
-directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
+with `ESRCH`. A live lookup or stat refreshes the inode owner. A file, link or `task` directory held
+across reap keeps that owner and its mode. The `task` directory has two links once all threads
+are gone. The pid directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
 still reports size 0, so `SEEK_END` returns 0.
 
 An `exe` link reports size 0. A descriptor's `fd/N` link reports size 64 and mode
