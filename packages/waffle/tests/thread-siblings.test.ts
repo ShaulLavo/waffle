@@ -333,7 +333,7 @@ test("a thread starts with its creator's mask, a nested thread with its creator'
   expect(readMask(MAIN_MASK)).toBe(pipe)
 })
 
-test("a thread whose own mask is empty still never claims a signal pending for main", async () => {
+test("a signal pending for main is never claimed by its running thread, whatever its own mask", async () => {
   const command = await start(
     await threaded(
       [
@@ -355,9 +355,11 @@ test("a thread whose own mask is empty still never claims a signal pending for m
         ),
       ].join("\n"),
       [
+        // The thread starts with SIGUSR1 blocked, as main had it, and empties its own mask.
+        queryMask(THREAD_MASK),
         storeMask(NESTED_SIGSET, 0n),
         changeMask(5, SignalMaskHow.SETMASK, NESTED_SIGSET),
-        queryMask(THREAD_MASK),
+        queryMask(NESTED_EMPTY),
         set(READY),
         awaitWord(GO),
         keep(1, `(call $claim_signal (i32.const ${SIGINFO}))`),
@@ -371,48 +373,11 @@ test("a thread whose own mask is empty still never claims a signal pending for m
   const { exit } = await guests.program.settled(command)
   expect(exit).toMatchObject({ kind: "signaled", code: Signal.SIGUSR1 })
   expect(answers(6)).toEqual([0, -EINVAL, 0, 0, word(answer(4)), 0])
-  expect(readMask(THREAD_MASK)).toBe(0n)
-  // signal_pending reports the process's blocked pending signals, as before.
+  expect(readMask(THREAD_MASK)).toBe(sigbit(Signal.SIGUSR1))
+  expect(readMask(NESTED_EMPTY)).toBe(0n)
+  // signal_pending reports the process's blocked pending signals in either image.
   for (const pending of [MAIN_PENDING, THREAD_PENDING])
     expect(BigInt(word(pending) >>> 0) & sigbit(Signal.SIGUSR1)).toBe(sigbit(Signal.SIGUSR1))
-})
-
-test("a signal pending for main is never claimed by its running thread", async () => {
-  const command = await start(
-    await threaded(
-      [
-        `(i64.store (i32.const ${SIGSET}) (i64.const ${sigbit(Signal.SIGUSR1)}))`,
-        keep(
-          0,
-          `(call $signal_mask (i32.const ${SignalMaskHow.BLOCK}) (i32.const ${SIGSET}) (i32.const 0))`,
-        ),
-        spawnThread(),
-        awaitWord(READY),
-        set(MAIN_READY),
-        awaitWord(GO),
-        awaitWord(DONE),
-        keep(3, `(call $signal_pending (i32.const ${MAIN_PENDING}))`),
-        // Unblocked, the pending SIGUSR1 takes its default action and ends the process.
-        keep(
-          4,
-          `(call $signal_mask (i32.const ${SignalMaskHow.UNBLOCK}) (i32.const ${SIGSET}) (i32.const 0))`,
-        ),
-      ].join("\n"),
-      [
-        set(READY),
-        awaitWord(GO),
-        keep(1, `(call $claim_signal (i32.const ${SIGINFO}))`),
-        keep(2, `(call $signal_pending (i32.const ${THREAD_PENDING}))`),
-      ].join("\n"),
-    ),
-  )
-  await eventually(() => guests.workers.memories.size === 1 && word(MAIN_READY), 1)
-  await command.signal(Signal.SIGUSR1)
-  guests.workers.signal(GO)
-  const { exit } = await guests.program.settled(command)
-  expect(exit).toMatchObject({ kind: "signaled", code: Signal.SIGUSR1 })
-  expect(answers(4)).toEqual([0, -EINVAL, word(answer(2)), 0])
-  expect(BigInt(word(MAIN_PENDING) >>> 0) & sigbit(Signal.SIGUSR1)).toBe(sigbit(Signal.SIGUSR1))
 })
 
 test("a catchable signal a thread raises is discarded", async () => {
@@ -456,22 +421,30 @@ test("a job-control signal a thread raises acts on its process: main has it pend
 })
 
 test.each([
-  ["default", RuntimeSignalMode.DEFAULT],
-  ["ignored", RuntimeSignalMode.IGNORE],
+  ["default", RuntimeSignalMode.DEFAULT, 0n],
+  ["ignored", RuntimeSignalMode.IGNORE, 0n],
+  ["blocked", RuntimeSignalMode.DEFAULT, sigbit(Signal.SIGPIPE)],
 ])(
   "a thread's write to a pipe with no reader fails EPIPE under %s SIGPIPE, and nothing ends",
-  async (_disposition, mode) => {
+  async (_disposition, mode, mainMask) => {
     const exit = await run(
       [
         keep(0, `(call $signal (i32.const ${Signal.SIGPIPE}) (i32.const ${mode}))`),
         keep(1, `(call $pipe (i32.const ${PIPE}))`),
         keep(2, `(call $fd_close ${loaded(PIPE)})`),
         bytes(BUFFER, "x"),
+        storeMask(SIGSET, mainMask),
+        changeMask(5, SignalMaskHow.SETMASK),
         spawnThread(),
         awaitWord(DONE),
+        // A SIGPIPE raised for the write would be pending here while main blocks it.
+        keep(6, `(call $signal_pending (i32.const ${MAIN_PENDING}))`),
         `(call $proc_exit (i32.const ${MAIN_EXIT}))`,
       ].join("\n"),
       [
+        // The thread's own mask leaves SIGPIPE unblocked, whatever main blocks.
+        storeMask(NESTED_SIGSET, 0n),
+        changeMask(4, SignalMaskHow.SETMASK, NESTED_SIGSET),
         iovec(THREAD_IOV, BUFFER, 1),
         keep(
           3,
@@ -481,35 +454,10 @@ test.each([
     )
     expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
     expect(word(answer(0))).toBeGreaterThanOrEqual(0)
-    expect(answers(4).slice(1)).toEqual([0, 0, EPIPE])
+    expect(answers(7).slice(1)).toEqual([0, 0, EPIPE, 0, 0, 0])
+    expect(readMask(MAIN_PENDING)).toBe(0n)
   },
 )
-
-test("a thread whose own mask leaves SIGPIPE unblocked still gets EPIPE without SIGPIPE", async () => {
-  const exit = await run(
-    [
-      keep(0, `(call $pipe (i32.const ${PIPE}))`),
-      keep(1, `(call $fd_close ${loaded(PIPE)})`),
-      bytes(BUFFER, "x"),
-      storeMask(SIGSET, sigbit(Signal.SIGPIPE)),
-      changeMask(2, SignalMaskHow.BLOCK),
-      spawnThread(),
-      awaitWord(DONE),
-      `(call $proc_exit (i32.const ${MAIN_EXIT}))`,
-    ].join("\n"),
-    [
-      storeMask(NESTED_SIGSET, 0n),
-      changeMask(3, SignalMaskHow.SETMASK, NESTED_SIGSET),
-      iovec(THREAD_IOV, BUFFER, 1),
-      keep(
-        4,
-        `(call $fd_write ${loaded(PIPE + 4)} (i32.const ${THREAD_IOV}) (i32.const 1) (i32.const ${THREAD_COUNT}))`,
-      ),
-    ].join("\n"),
-  )
-  expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
-  expect(answers(5)).toEqual([0, 0, 0, 0, EPIPE])
-})
 
 test("a thread parked reading a pipe wakes when main writes to it", async () => {
   const exit = await run(

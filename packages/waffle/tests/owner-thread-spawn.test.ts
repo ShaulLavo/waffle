@@ -3,7 +3,9 @@ import { receiveMessageOnPort, type MessagePort as NodePort } from "node:worker_
 import { controlLoad } from "../core/control/cells.ts"
 import { ENOSYS } from "../core/control/errno.ts"
 import { PARK_LANE_BYTES, ParkLaneWord, PermitState } from "../core/control/park-lane.ts"
-import { directoryState } from "../proc/directory.ts"
+import { directoryJob, directoryState, reserveDirectoryProcess } from "../proc/directory.ts"
+import { JobLifetimeWord } from "../proc/directory/admission.ts"
+import { ProcessIdentityAllocator } from "../proc/identity.ts"
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
@@ -13,6 +15,7 @@ import {
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import {
   decodeOwnerRequestFrame,
+  encodeOwnerRequest,
   encodeOwnerSignalMask,
   OwnerRequestKind,
   writeOwnerForkReserveFixed,
@@ -20,17 +23,18 @@ import {
 import { ProcessOwnerService } from "../proc/owner/service.ts"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { ThreadLaunchPayload } from "../proc/owner/thread-spawns.ts"
-import { readOutcome } from "../proc/outcome.ts"
+import { claimOutcome, readOutcome } from "../proc/outcome.ts"
 import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
 import {
+  CATCHABLE_SIGNALS_MASK,
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
   SignalMaskHow,
   requestSignal,
   signalMask,
 } from "../proc/signals.ts"
-import { ProcessErrno, ProcessError, Signal } from "../proc/types.ts"
-import { createWorkerProcessTransport } from "../proc/worker-client.ts"
+import { JobLifetime, ProcessErrno, ProcessError, ProcessExitKind, Signal } from "../proc/types.ts"
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.ts"
 import { eventually } from "./fixtures/relay-lanes.ts"
 import { reserveOwnerChild } from "./owner-harness.ts"
 import { InProcessOwnerWorker, ownerHostOver } from "./owner-page-helpers.ts"
@@ -56,9 +60,11 @@ afterEach(() => {
 const waitUntil = (predicate: () => boolean) => eventually(predicate, true)
 
 /** The owner with a session leader and two child processes, each with a launched main image. */
-function mountOwner() {
+function mountOwner(
+  options: { readonly acknowledgeSignals?: boolean; readonly capacity?: number } = {},
+) {
   const { doorbell, leader, pages, service } = mountOwnerRoot(
-    { key: ROOT_KEY, contextKey: CALLER.contextKey },
+    { key: ROOT_KEY, contextKey: CALLER.contextKey, ...options },
     cleanup,
   )
   const register = (key: number, process: typeof leader) => {
@@ -123,7 +129,21 @@ function mountOwner() {
     await waitUntil(() => lane.result(id) !== undefined)
     return lane.result(id)
   }
-  return { service, child, main, doorbell, launches, settled, spawn, admit, result }
+  return {
+    service,
+    leader,
+    child,
+    other,
+    main,
+    doorbell,
+    pages,
+    register,
+    launches,
+    settled,
+    spawn,
+    admit,
+    result,
+  }
 }
 
 /** The receiving image has not taken its end yet. Inspect the queue without starting a handler. */
@@ -369,6 +389,10 @@ const sigset = (...signals: number[]) =>
 /** A `how` that is none of block, unblock and set. */
 const UNKNOWN_HOW = SignalMaskHow.SETMASK + 5
 const SECOND_THREAD_IMAGE = THREAD_IMAGE + 1
+const MEMBER_IMAGE = 4
+const MEMBER_THREAD_IMAGE = 20
+/** Process rows for the spawn cases: every spawned child keeps its row for the whole test. */
+const SPAWN_CAPACITY = 24
 
 /** `signal_mask` on `lane` as its image's Worker sends it; `previous` when it succeeds. */
 async function maskRequest(
@@ -380,9 +404,12 @@ async function maskRequest(
   const id = lane.publish(encodeOwnerSignalMask(how, set))
   const result = await owner.result(lane, id)
   if (result !== 0) return { result }
+  return { result, previous: maskReply(lane, id) }
+}
+
+function maskReply(lane: OwnerRequestLane, id: number): bigint {
   const reply = lane.reply(id)
-  const previous = new DataView(reply.buffer, reply.byteOffset, 8).getBigUint64(0, true)
-  return { result, previous }
+  return new DataView(reply.buffer, reply.byteOffset, 8).getBigUint64(0, true)
 }
 
 /** The mask `lane`'s image reports, read with a null set. */
@@ -403,8 +430,46 @@ async function startedThread(
   return new OwnerRequestLane(image.area, owner.doorbell)
 }
 
-// Each secondary thread has its own mask. It starts as its creator's mask at `thread-spawn`, the
-// thread alone changes it, and it never changes which signals the process takes or where.
+/**
+ * The mask a process child spawned from `lane` starts with. The owner seeds the child's row before
+ * it asks the page to launch it. `exactDescriptors` and `signalMask` are what libc's
+ * posix_spawn sends; an explicit-fd spawn sends neither.
+ */
+async function spawnedChildMask(
+  owner: ReturnType<typeof mountOwner>,
+  lane: OwnerRequestLane,
+  request: { readonly exactDescriptors?: boolean; readonly signalMask?: bigint } = {},
+) {
+  const launched = () =>
+    owner.pages.flatMap((message) =>
+      message.type === OwnerPageType.LAUNCH && message.payload.kind === "spawn"
+        ? [message.payload]
+        : [],
+    )
+  const before = launched().length
+  const id = lane.publish(
+    encodeOwnerRequest({
+      executable: "/bin/child",
+      argv: ["child"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+      bindings: [],
+      resources: [],
+      launchData: false,
+      ...request,
+    }),
+  )
+  await waitUntil(() => launched().length > before || lane.result(id) !== undefined)
+  const payload = launched()[before]
+  if (!payload) throw new Error(`spawn refused: ${lane.result(id)}`)
+  return signalMask(workerProcessState(payload.transport).signals.signalState)
+}
+
+// A shared secondary of a process row has its own signal mask. It starts as its creator's mask at
+// `thread-spawn`, the thread alone changes it, and it never changes which signals the process takes
+// or where. A shared secondary of an own-memory member keeps the member's fixed mask instead.
 describe("a secondary thread's own signal mask", () => {
   test("a thread starts with its creator's mask and changes only its own", async () => {
     const owner = mountOwner()
@@ -506,6 +571,116 @@ describe("a secondary thread's own signal mask", () => {
       pendingBlocked,
     )
     expect(readOutcome(row.signals.outcome)).toBeNull()
+  })
+
+  test("a thread's mask request never waits for another process's caller-fatal cleanup", async () => {
+    const owner = mountOwner({ acknowledgeSignals: true })
+    const thread = await startedThread(owner, owner.main, THREAD_IMAGE)
+    // An unrelated process owns a caller-fatal job and has died: the next root sweep closes the
+    // job, kills its member and waits for the page to acknowledge that kill.
+    const ids = new ProcessIdentityAllocator(owner.leader.identity)
+    const job = ids.job()
+    const member = reserveDirectoryProcess(
+      owner.other,
+      ids.pid(),
+      owner.other.pid,
+      job,
+      owner.other.pid,
+      undefined,
+      true,
+      JobLifetime.CALLER_FATAL,
+    )
+    const lifetime = directoryJob(owner.leader.directory, directoryState(member).jobSlot).lifetime
+    claimOutcome(directoryState(owner.other).signals.outcome, {
+      kind: ProcessExitKind.SIGNALED,
+      code: Signal.SIGKILL,
+    })
+    const notices = () =>
+      owner.pages.filter((message) => message.type === OwnerPageType.SIGNAL_NOTICE)
+
+    for (const [how, set] of [
+      [SignalMaskHow.BLOCK, undefined],
+      [SignalMaskHow.SETMASK, sigset(Signal.SIGUSR1)],
+    ] as const) {
+      const id = thread.publish(encodeOwnerSignalMask(how, set))
+      await waitUntil(() => thread.result(id) !== undefined || notices().length > 0)
+      expect(notices()).toEqual([])
+      expect(thread.result(id)).toBe(0)
+    }
+    expect(await maskOf(owner, thread)).toBe(sigset(Signal.SIGUSR1))
+    expect(controlLoad(lifetime)).toBe(JobLifetimeWord.CALLER_FATAL)
+    expect(readOutcome(directoryState(member).signals.outcome)).toBeNull()
+
+    // Main's mask change still sweeps first and answers after the page acknowledges the kill.
+    const id = owner.main.publish(
+      encodeOwnerSignalMask(SignalMaskHow.BLOCK, sigset(Signal.SIGUSR2)),
+    )
+    await waitUntil(() => notices().length > 0)
+    expect(controlLoad(lifetime)).toBe(JobLifetimeWord.CLOSING)
+    expect(readOutcome(directoryState(member).signals.outcome)).toMatchObject({
+      kind: ProcessExitKind.SIGNALED,
+      code: Signal.SIGKILL,
+    })
+    const notice = notices()[0]!
+    if (notice.type !== OwnerPageType.SIGNAL_NOTICE || notice.ack === undefined)
+      throw new Error("the sweep's kill notice carries no acknowledgement id")
+    expect(notice.fatalPids).toEqual([member.pid])
+    expect(owner.main.result(id)).toBeUndefined()
+    owner.service.handle({ type: OwnerControlType.SIGNAL_ACK, id: notice.ack, ok: true })
+    expect(await owner.result(owner.main, id)).toBe(0)
+    expect(maskReply(owner.main, id)).toBe(0n)
+  })
+
+  test("a spawned child takes an explicit mask first, then its caller's own mask", async () => {
+    const owner = mountOwner({ capacity: SPAWN_CAPACITY })
+    await maskRequest(owner, owner.main, SignalMaskHow.SETMASK, sigset(Signal.SIGUSR2))
+    const thread = await startedThread(owner, owner.main, THREAD_IMAGE)
+    await maskRequest(owner, thread, SignalMaskHow.SETMASK, sigset(Signal.SIGTERM))
+    expect(signalMask(directoryState(owner.child).signals.signalState)).toBe(sigset(Signal.SIGUSR2))
+    for (const exactDescriptors of [false, true]) {
+      const descriptors = exactDescriptors ? { exactDescriptors } : {}
+      expect(await spawnedChildMask(owner, thread, descriptors)).toBe(sigset(Signal.SIGTERM))
+      // An explicit mask wins, including an empty one.
+      expect(await spawnedChildMask(owner, thread, { ...descriptors, signalMask: 0n })).toBe(0n)
+      expect(
+        await spawnedChildMask(owner, thread, {
+          ...descriptors,
+          signalMask: sigset(Signal.SIGHUP, Signal.SIGKILL),
+        }),
+      ).toBe(sigset(Signal.SIGHUP))
+      // The main image still passes the process mask.
+      expect(await spawnedChildMask(owner, owner.main, descriptors)).toBe(sigset(Signal.SIGUSR2))
+    }
+  })
+
+  test("a typed member's shared secondary keeps the member's fixed mask and leader inheritance", async () => {
+    const owner = mountOwner({ capacity: SPAWN_CAPACITY })
+    const leaderMask = sigset(Signal.SIGPIPE)
+    await maskRequest(owner, owner.main, SignalMaskHow.SETMASK, leaderMask)
+    const memberLane = owner.register(
+      MEMBER_IMAGE,
+      reserveOwnerChild(owner.child, { processKind: "thread" }),
+    )
+    const thread = await startedThread(owner, memberLane, MEMBER_THREAD_IMAGE)
+    for (const lane of [memberLane, thread]) {
+      expect(await maskOf(owner, lane)).toBe(CATCHABLE_SIGNALS_MASK)
+      expect(await maskRequest(owner, lane, SignalMaskHow.BLOCK, sigset(Signal.SIGUSR1))).toEqual({
+        result: 0,
+        previous: CATCHABLE_SIGNALS_MASK,
+      })
+      for (const how of [SignalMaskHow.UNBLOCK, SignalMaskHow.SETMASK])
+        expect(await maskRequest(owner, lane, how, sigset(Signal.SIGUSR1))).toEqual({
+          result: -ProcessErrno.INVAL,
+        })
+      expect(await maskOf(owner, lane)).toBe(CATCHABLE_SIGNALS_MASK)
+      // A process child of the member, or of its thread, starts with the logical leader's mask.
+      for (const exactDescriptors of [false, true]) {
+        const descriptors = exactDescriptors ? { exactDescriptors } : {}
+        expect(await spawnedChildMask(owner, lane, descriptors)).toBe(leaderMask)
+        expect(await spawnedChildMask(owner, lane, { ...descriptors, signalMask: 0n })).toBe(0n)
+      }
+    }
+    expect(signalMask(directoryState(owner.child).signals.signalState)).toBe(leaderMask)
   })
 })
 

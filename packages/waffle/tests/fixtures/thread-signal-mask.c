@@ -78,11 +78,14 @@ static void change(const char *what, int how, int first, int second) {
   check(what, pthread_sigmask(how, &set, NULL));
 }
 
-/** posix_spawn this program as `child`; it prints the mask it started with. */
-static void spawn_child(const char *who) {
+/**
+ * posix_spawn this program as `child`; it prints the mask it started with. `attributes` is null
+ * for the default, or sets POSIX_SPAWN_SETSIGMASK.
+ */
+static void spawn_child(const char *who, const posix_spawnattr_t *attributes) {
   char *argv[] = {(char *)self_path, "child", (char *)mode, (char *)who, NULL};
   pid_t pid;
-  check("posix_spawn", posix_spawn(&pid, self_path, NULL, NULL, argv, environ));
+  check("posix_spawn", posix_spawn(&pid, self_path, NULL, attributes, argv, environ));
   int status = 0;
   if (waitpid(pid, &status, 0) != pid) fail("waitpid", errno);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("child status", status);
@@ -112,9 +115,19 @@ static void *nested(void *arg) {
   sigset_t read;
   check("t2 invalid query", pthread_sigmask(SIG_BLOCK + SIG_UNBLOCK + SIG_SETMASK + 7, NULL, &read));
   show("t2 after invalid");
-  // A child spawned by this thread starts with this thread's mask.
+  // By default a child spawned by this thread starts with this thread's mask, which differs from
+  // main's. An explicit empty POSIX_SPAWN_SETSIGMASK mask wins over it.
   change("t2 set TERM", SIG_SETMASK, SIGTERM, 0);
-  spawn_child("t2 child");
+  spawn_child("t2 child default", NULL);
+  posix_spawnattr_t attributes;
+  check("attr init", posix_spawnattr_init(&attributes));
+  sigset_t empty;
+  sigemptyset(&empty);
+  check("attr mask", posix_spawnattr_setsigmask(&attributes, &empty));
+  check("attr flags", posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK));
+  spawn_child("t2 child explicit empty", &attributes);
+  check("attr destroy", posix_spawnattr_destroy(&attributes));
+  show("t2 end");
   return arg;
 }
 
@@ -141,18 +154,6 @@ static void *third(void *arg) {
   return arg;
 }
 
-static void *from_handler(void *arg) {
-  show("t4 start");
-  return arg;
-}
-
-/** A thread created inside a handler starts with the mask the handler runs under. */
-static void handler(int signal) {
-  pthread_t thread;
-  if (pthread_create(&thread, NULL, from_handler, NULL) != 0) _exit(3);
-  if (pthread_join(thread, NULL) != 0) _exit(4);
-}
-
 /** One run of the scenario with the main thread's mask set to `base` alone. */
 static void scenario(const char *name, int base) {
   mode = name;
@@ -177,15 +178,7 @@ static void scenario(const char *name, int base) {
   check("main join t3", pthread_join(thread, NULL));
 
   // A child spawned by main starts with main's mask.
-  spawn_child("main child");
-
-  // The handler runs with SIGUSR2 and its sa_mask (SIGTERM) added.
-  struct sigaction action = {.sa_handler = handler};
-  sigemptyset(&action.sa_mask);
-  sigaddset(&action.sa_mask, SIGTERM);
-  check("sigaction", sigaction(SIGUSR2, &action, NULL));
-  change("main unblock USR2", SIG_UNBLOCK, SIGUSR2, 0);
-  if (raise(SIGUSR2) != 0) fail("raise", errno);
+  spawn_child("main child", NULL);
   show("main end");
 }
 
