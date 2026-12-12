@@ -2,7 +2,7 @@
 // preparation validator checks the instrumentation imports this way, on bytes of any backing.
 import assert from "node:assert/strict"
 
-type WasmFormat = typeof import("../packages/waffle/memory/wasm-format.ts")
+type WasmFormat = typeof import("./wasm-format.ts")
 
 export interface WasmFunctionImport {
   readonly module: string

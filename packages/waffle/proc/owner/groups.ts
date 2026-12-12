@@ -2,6 +2,7 @@ import { controlLoad, controlStore } from "../control.js"
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
+  peekDirectoryProcess,
   directoryMembershipEligible,
   directoryProcesses,
   directoryState,
@@ -311,7 +312,10 @@ export function reconcileOwnerGroupLifecycles(
     }
   }
   for (const logicalPid of root.ttys.trackedLogicalPids()) {
-    if (!liveLogicalPids.has(logicalPid)) root.ttys.onProcessExit(logicalPid)
+    if (liveLogicalPids.has(logicalPid)) continue
+    const row = peekDirectoryProcess(root.directory, logicalPid)
+    const zombie = row !== undefined && directoryMembershipEligible(row)
+    root.ttys.onProcessExit(logicalPid, zombie)
   }
   reconcileDeadLogicalProcesses(root, liveLogicalPids)
   for (const key of Array.from(root.jobControl.nonOrphanedGroups)) {

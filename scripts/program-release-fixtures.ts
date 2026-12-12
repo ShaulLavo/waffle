@@ -17,11 +17,8 @@ import { noticeFile, wasiLibcNotices } from "../tools/program-notices.ts"
 import { programBytesIdentity, transformationProvenance } from "../tools/program-derivation.ts"
 import { programSymbolsReference } from "../tools/program-symbols.ts"
 import { preparingStepInputs } from "../tools/program-source-archive.ts"
-import {
-  preparedReceiptOf,
-  preparedReference,
-  wafflifyPreparation,
-} from "../tools/program-wafflify.ts"
+import { preparedReference } from "../tools/program-preparation.ts"
+import { preparedReceiptOf, wafflifyPreparation } from "../tools/program-wafflify.ts"
 import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
 import { buildNodeModules } from "../packages/waffle/build.ts"
@@ -169,7 +166,7 @@ function buildPreparedTemplate(templateRoot: string, families: readonly string[]
       filter: (path) => !/\/(node_modules|dist|public|\.build|target|\.sources)$/.test(path),
     })
   }
-  for (const rel of sharedRepoFiles) {
+  for (const rel of new Set(sharedRepoFiles)) {
     cpSync(resolve(repository, rel), resolve(templateRoot, rel), {
       recursive: true,
       dereference: true,

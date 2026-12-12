@@ -321,7 +321,7 @@ export async function runStagePhase(
   prepared: PreparedSpawn,
   forkChild: OwnerActiveChildContext | undefined,
   cwdStaged: boolean,
-  host: OwnerSpawnHost,
+  host: Pick<OwnerSpawnHost, "kernel" | "barrier">,
   out: PreparedStage,
   options?: Pick<LaneStageContextOptions, "dropCloexec">,
 ): Promise<void> {

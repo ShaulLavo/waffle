@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { existsSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { verifyWasiGuest } from "../../../tools/program-build-tools.ts"
+import { verifyWasiGuest } from "../../../../tools/program-build-tools.ts"
 
 export interface SocketFixtureContext {
   readonly repo: string

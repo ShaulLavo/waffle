@@ -17,13 +17,12 @@ process open its own `comm` for writing, route the write to the owner, which cut
 and sets the image record's `comm` as `PR_SET_NAME` would, and fail `EINVAL` for any other
 process's.
 
-## Every process counts one thread
+## Looking up a thread by its public task id
 
-`stat`'s `num_threads` is 1, and `status` prints no `Threads:` line. Linux counts the thread
-group (`get_nr_threads`). The process directory already has a row per thread, published under the
-process's id with the thread kind, but `/proc` reads only each process's leader row. Fix: count a
-process's thread rows in the same capture that finds its leader, and add `/proc/<pid>/task/` once
-`/proc` lists threads.
+Linux exposes the calling thread's id through `gettid()` and resolves `/proc/<tid>`.
+Waffle currently exposes task ids under `/proc/<pid>/task/`. The number returned by
+`wasi.thread-spawn` is local to a Wasm image and can coincide with a different public task id.
+A future `gettid()` must return the same public id as the task directory.
 
 ## `meminfo` reports the budget, not what is charged
 
@@ -40,13 +39,6 @@ Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU
 reports nothing about a CPU but the count, so each block holds only its `processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
-
-## A non-leader loses its controlling terminal on exit
-
-Linux keeps an unreaped child's terminal and foreground group until session detach, hangup
-or reap. Waffle clears the association at exit, so `ps` shows `?` for the zombie. Keep the
-numeric association through zombie state without holding a descriptor or filesystem lane.
-Check that reattaching or reusing the same terminal leaves a detached zombie detached.
 
 ## Replace `@waffle-os/procps` with upstream procps-ng built for Waffle, reading `/proc`
 

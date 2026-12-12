@@ -71,12 +71,36 @@ function registration(workers: ThreadImageWorkers, secondary: boolean) {
 const program = new ThreadedProgram()
 // runtime.spawn adds one page-hosted command root. It has no executing guest.
 const COMMAND_ROOT_TASKS = 1
-async function expectTasks(running: number, images: number) {
+const decoder = new TextDecoder()
+const readText = async (path: string) =>
+  decoder.decode(await program.runtime.filesystem.readFile(path))
+
+/** proc(5) field 20, counting from field 3 after the final parenthesis in comm. */
+const NUM_THREADS = 20 - 3
+
+async function expectMembership(pid: number, images: number) {
+  const path = `/proc/${pid}`
+  const directory = await program.runtime.filesystem.lookup(`${path}/task`)
+  if (directory?.kind !== "dir") throw new Error("missing task directory")
+  const tids = Array.from(directory.children.keys())
+  expect(tids).toHaveLength(images)
+  expect(tids).toContain(String(pid))
+  const stat = await readText(`${path}/stat`)
+  expect(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[NUM_THREADS]).toBe(String(images))
+  expect(await readText(`${path}/status`)).toContain(`Threads:\t${images}\n`)
+  for (const tid of tids) {
+    const status = await readText(`${path}/task/${tid}/status`)
+    expect(status).toContain(`Tgid:\t${pid}\nPid:\t${tid}\n`)
+    expect(status).toContain(`Threads:\t${images}\n`)
+  }
+  return tids
+}
+
+async function expectTasks(pid: number, running: number, images: number) {
   const tasks = images + COMMAND_ROOT_TASKS
-  const read = async (path: string) =>
-    new TextDecoder().decode(await program.runtime.filesystem.readFile(path))
-  expect((await read("/proc/loadavg")).split(" ")[3]).toBe(`${running}/${tasks}`)
-  expect(await read("/proc/stat")).toContain(`\nprocs_running ${running}\n`)
+  expect((await readText("/proc/loadavg")).split(" ")[3]).toBe(`${running}/${tasks}`)
+  expect(await readText("/proc/stat")).toContain(`\nprocs_running ${running}\n`)
+  return expectMembership(pid, images)
 }
 
 afterEach(() => program.dispose())
@@ -91,22 +115,22 @@ test(
       const command = await program.start(source)
       await eventually(() => workers.memories.size, 1)
       await eventually(() => workers.word(BEFORE_SPAWN), 1)
-      await expectTasks(1, 1)
+      const pid = workers.word(PID)
+      expect(pid).toBeGreaterThan(0)
+      const leader = await expectTasks(pid, 1, 1)
       workers.signal(ALLOW_SPAWN)
       await eventually(() => workers.word(MAIN_BUSY), 1)
       await eventually(() => workers.word(THREAD_BUSY), 1)
-      await expectTasks(2, 2)
+      const siblings = await expectTasks(pid, 2, 2)
       workers.signal(PARK_MAIN)
       await eventually(() => registration(workers, false)?.address, RELEASE_MAIN)
-      await expectTasks(1, 2)
+      expect(await expectTasks(pid, 1, 2)).toEqual(siblings)
       workers.signal(PARK_THREAD)
       await eventually(() => registration(workers, true)?.address, ALLOW_GROWTH)
-      await expectTasks(0, 2)
+      expect(await expectTasks(pid, 0, 2)).toEqual(siblings)
       const parked = registration(workers, false)
       expect(parked?.address).toBe(RELEASE_MAIN)
-      const pid = workers.word(PID)
       const tid = workers.word(TID)
-      expect(pid).toBeGreaterThan(0)
       expect(workers.started.has(tid)).toBe(true)
       const read = async () => {
         const bytes = await program.runtime.filesystem.readFile(`/proc/${pid}/statm`)
@@ -118,13 +142,14 @@ test(
       await eventually(() => registration(workers, true)?.address, RELEASE_THREAD)
       expect(workers.word(PREVIOUS_SIZE)).toBe(INITIAL_PAGES)
       expect(workers.word(REPORTED_PID)).toBe(pid)
+      expect(await expectMembership(pid, 2)).toEqual(siblings)
       const grown = INITIAL_PAGES + EXTRA_PAGES
       expect(await read()).toEqual([grown, grown, 0, 0, 0, 0, 0])
       expect(registration(workers, false)).toEqual(parked)
       expect(registration(workers, true)?.address).toBe(RELEASE_THREAD)
       workers.signal(RELEASE_THREAD)
       await eventually(() => workers.retired(tid), true)
-      await expectTasks(0, 1)
+      expect(await expectTasks(pid, 0, 1)).toEqual(leader)
       expect(registration(workers, false)).toEqual(parked)
       workers.signal(RELEASE_MAIN)
       expect((await program.settled(command)).exit).toEqual({ kind: "exited", code: 0, status: 0 })

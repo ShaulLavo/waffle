@@ -116,7 +116,7 @@ test("status reports the owner's run state, and a zombie keeps only its name, st
   const listed = await k.call({ type: "lookup", path: `/proc/${CHILD}` })
   if (!listed.ok) throw new Error(listed.message)
   expect(Array.from((listed.result as { children: Map<string, unknown> }).children.keys())).toEqual(
-    ["comm", "fd", "stat", "statm", "status"],
+    ["comm", "fd", "stat", "statm", "status", "task"],
   )
   for (const name of ["cmdline", "exe"])
     expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT)
