@@ -126,6 +126,8 @@ jobs:
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "tools/wasi-libc-install.ts"
               - "tools/program-build-tools.ts"
+              - "tools/program-preparation.ts"
+              - "tools/wasm-function-imports.ts"
               - "tools/program-derivation.ts"
               - "tools/program-symbols.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
