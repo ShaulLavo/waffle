@@ -31,6 +31,13 @@ import { describeSlot, narrowSlotGrant, parkSlot } from "../vfs/transport/slot-d
 import { encodePathBytes } from "../core/path-bytes.js"
 import { OpenAccess } from "../core/open-access.js"
 import { NodeKinds } from "../core/node-kinds.js"
+import {
+  LOOKUP_SYMLINK_FOLLOW,
+  O_CLOEXEC,
+  O_CREAT,
+  O_DIRECTORY,
+  O_WRITE,
+} from "../core/wasi/constants.js"
 import { Wasi } from "../core/wasi.js"
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js"
 import {
@@ -77,6 +84,10 @@ const preview1 = guestModule("wasi_snapshot_preview1", [
 ])
 
 const profile = guestModule("runtime_fs", [
+  {
+    name: "path_open_mode",
+    parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32", "i32"],
+  },
   { name: "fd_lock", parameters: ["i32", "i32", "i32", "i32", "i64", "i64", "i32"] },
   { name: "watch_open", parameters: ["i32", "i32", "i32"] },
   { name: "chdir", parameters: ["i32", "i32"] },
@@ -206,6 +217,52 @@ function dropBeforeRequest(
     return narrowed
   }
 }
+
+test("a sibling sees close-on-exec at path_open_mode installation without a second flag call", () => {
+  const requests: number[] = []
+  withSiblingLanes(
+    (a, b) => {
+      const open = (path: string, oflags = 0, rights = RIGHT_FD_READ) => {
+        requests.length = 0
+        const errno = b.profileCall(
+          "path_open_mode",
+          3,
+          LOOKUP_SYMLINK_FOLLOW,
+          PATH_PTR,
+          putPath(b, path),
+          oflags,
+          rights,
+          0n,
+          0,
+          0o640,
+          FD_OUT,
+        )
+        expect([path, errno]).toEqual([path, 0])
+        expect(requests).not.toContain(VfsOpcode.FCNTL_FD)
+        const fd = new DataView(b.memory.buffer).getUint32(FD_OUT, true)
+        const expected = (oflags & O_CLOEXEC) !== 0
+        expect(a.fs.client.readSlot(fd)?.cloexec).toBe(expected)
+        expect(a.wasi.descriptors.closeOnExec(fd)).toBe(expected)
+        expect(b.wasi.descriptors.closeOnExec(fd)).toBe(expected)
+        return fd
+      }
+      const original = open("file")
+      const marked = open("file", O_CLOEXEC)
+      open("created", O_CLOEXEC | O_CREAT | O_WRITE, RIGHT_FD_WRITE)
+      open("file", O_CLOEXEC | O_WRITE, RIGHT_FD_WRITE)
+      open(".", O_CLOEXEC | O_DIRECTORY, RIGHT_FD_READDIR)
+      open("dev/null", O_CLOEXEC)
+      open("etc/hosts", O_CLOEXEC)
+      open(`dev/fd/${original}`, O_CLOEXEC)
+      open(`dev/fd/${marked}`)
+      expect(a.wasi.descriptors.closeOnExec(original)).toBe(false)
+      expect(a.wasi.descriptors.closeOnExec(marked)).toBe(true)
+      expect(a.wasi.descriptors.setCloexec(marked, false)).toBe(0)
+      expect(b.wasi.descriptors.closeOnExec(marked)).toBe(false)
+    },
+    { b: { profile, onRequest: (op) => requests.push(op) } },
+  )
+})
 
 test("a descriptor's number is its kernel slot for open, dup, F_DUPFD, dup2, renumber and pipe", () => {
   withLane((lane) => {
