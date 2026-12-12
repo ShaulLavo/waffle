@@ -28,7 +28,6 @@ import {
   cloneCaller,
   decodeWriteCount,
   idleLane,
-  executionCounts,
   interruptRequest,
   isValidRequestIncarnation,
   resetLaneControlForAttach,
@@ -36,6 +35,7 @@ import {
   type AttachedLaneState,
   type RequestSnapshot,
 } from "./dispatcher-state.js"
+import { ExecutionActivity } from "./execution-activity.js"
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js"
 import { serveEndpointIo, type EndpointRelayServer } from "./kernel-ops-relay.js"
 import { encodeSlotDescription } from "./slot-description.js"
@@ -748,15 +748,13 @@ export class VfsKernelDispatcher {
     state.port?.close()
   }
 
-  executionCounts() {
-    return executionCounts(
-      this.attached.values(),
-      (lane) =>
-        !lane.authority &&
-        this.canAdmit(lane) &&
-        this.processTable.isIncarnationAlive(lane.baseContext, lane.baseGeneration),
-    )
-  }
+  readonly activity = new ExecutionActivity(
+    this.attached,
+    (lane) =>
+      !lane.authority &&
+      this.canAdmit(lane) &&
+      this.processTable.isIncarnationAlive(lane.baseContext, lane.baseGeneration),
+  )
 
   private canAdmit(state: AttachedLaneState): boolean {
     return (
@@ -1411,7 +1409,7 @@ export class VfsKernelDispatcher {
     try {
       const open = () =>
         this.processTable.withCwdRef(state.context, (cwd) =>
-          this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
+          this.engine.openFusedReadStream(req.payload, maxBytes, { ...req.caller, signal }, cwd),
         )
       const opening = await openFusedFirstChunk(open)
       try {

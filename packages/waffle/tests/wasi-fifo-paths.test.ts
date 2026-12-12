@@ -21,6 +21,7 @@ import { Filestat } from "../core/wasi/filestat.js"
 import { Wasi } from "../core/wasi.js"
 import {
   LOOKUP_SYMLINK_FOLLOW,
+  O_CLOEXEC,
   O_CREAT,
   O_DIRECTORY,
   O_EXCL,
@@ -551,6 +552,13 @@ test("path_truncate of /dev/fd/N takes no descriptor, so a full table does not s
   expect(status).toBe(EMFILE)
   expect(g.truncate(`dev/fd/${file}`, 2n)).toBe(SUCCESS)
   expect(g.fs.readFile("/data")?.length).toBe(2)
+})
+
+test("the close-on-exec bit belongs only to path_open_mode", () => {
+  const g = guest()
+  expect(g.open("file", O_CLOEXEC)).toBe(EINVAL)
+  expect(g.cooperative("file", O_CLOEXEC)).toBe(EINVAL)
+  expect(g.openMode("file", O_CLOEXEC)).toBe(SUCCESS)
 })
 
 test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () => {

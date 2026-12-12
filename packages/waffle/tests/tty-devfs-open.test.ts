@@ -23,7 +23,14 @@ import {
   RIGHTS_ALL,
 } from "../core/rights.js"
 import { Wasi } from "../core/wasi.js"
-import { FT_CHAR, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY } from "../core/wasi/constants.js"
+import {
+  FT_CHAR,
+  O_CLOEXEC,
+  O_CREAT,
+  O_DIRECTORY,
+  O_EXCL,
+  O_NOCTTY,
+} from "../core/wasi/constants.js"
 import { installLibcProfile } from "../core/wasi/libc-profile.js"
 import { ProcessError } from "../proc/types.js"
 import type { TtyCaller } from "../proc/tty/caller.js"
@@ -433,6 +440,24 @@ describe("devfs TTY device-open boundary", () => {
       expect(h.openCoop("dev/pts/0").err).toBe(ENOENT)
       expect(h.p1Call("fd_close", m2.fd)).toBe(SUCCESS)
       expect(h.p1Call("fd_close", m3.fd)).toBe(SUCCESS)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("a marked terminal and its alias each keep their requested close-on-exec flag", () => {
+    const h = createHarness()
+    try {
+      const master = h.openMode("dev/ptmx", { oflags: O_NOCTTY | O_CLOEXEC })
+      expect(master.err).toBe(SUCCESS)
+      expect(h.wasi.descriptors.closeOnExec(master.fd)).toBe(true)
+      const path = `dev/fd/${master.fd}`
+      const plain = h.openMode(path, { rights: RIGHT_FD_READ })
+      const marked = h.openMode(path, { rights: RIGHT_FD_READ, oflags: O_CLOEXEC })
+      expect([plain.err, marked.err]).toEqual([SUCCESS, SUCCESS])
+      expect(h.wasi.descriptors.closeOnExec(plain.fd)).toBe(false)
+      expect(h.wasi.descriptors.closeOnExec(marked.fd)).toBe(true)
+      expect(h.wasi.descriptors.closeOnExec(master.fd)).toBe(true)
     } finally {
       h.close()
     }

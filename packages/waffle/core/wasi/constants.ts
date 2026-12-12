@@ -76,6 +76,8 @@ export const O_NOCTTY = 16
  * refuses it. Preview 1 rights carry no access mode.
  */
 export const O_WRITE = 32
+/** Private path_open_mode flag: install the binding with FD_CLOEXEC. */
+export const O_CLOEXEC = 64
 
 /** Callback opening a checked devfs TTY device identity (`ptmx`, `tty`, or `pts`), returning a
  * `Stream` on success or a positive WASI errno on failure. */

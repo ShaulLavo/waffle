@@ -286,9 +286,13 @@ interface CallingLane {
   call(name: string, ...args: (number | bigint)[]): number
 }
 
-/** The libc-profile module a lane that makes FIFOs links: `path_mkfifo` and `path_truncate`. */
+/** The libc-profile module a lane that makes, opens and truncates FIFOs links. */
 export function fifoProfile(): WebAssembly.Module {
   return guestModule("runtime_fs", [
+    {
+      name: "path_open_mode",
+      parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32", "i32"],
+    },
     { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
   ])

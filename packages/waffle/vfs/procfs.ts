@@ -60,6 +60,8 @@ const NAME_TASK = utf8Encoder.encode(TASK_DIRECTORY)
 const NAME_STATUS = utf8Encoder.encode("status")
 
 export interface ProcfsLookup {
+  /** Only stat and status renders need to sample a running task's park lane. */
+  readonly sampleState?: boolean
   readonly caller?: CallerContext
   readonly task?: boolean
 }
@@ -357,7 +359,11 @@ export class ProcfsDriver implements FilesystemDriver {
     if (system) return this.renderSystemFile(system)
     const binding = this.requireBinding(inode)
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
-    const proc = this.hooks.getProcess(binding.pid, { task: binding.task, caller: context })
+    const proc = this.hooks.getProcess(binding.pid, {
+      task: binding.task,
+      caller: context,
+      sampleState: binding.tag === "stat" || binding.tag === "status",
+    })
     if (!proc) throw new VfsErrnoError(Errno.ESRCH, "Process does not exist")
     // A file opened before the exit reads empty, as Linux's cmdline does once the image is gone.
     if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return EMPTY
@@ -730,7 +736,7 @@ export class ProcfsDriver implements FilesystemDriver {
   private materializeFile(proc: ProcfsProcessSnapshot, binding: ProcBinding): Uint8Array {
     const render = FILE_RENDERS[binding.tag]
     if (!render) throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
-    return render(proc, binding.pid)
+    return render(proc, binding.task ? binding.pid : undefined)
   }
 
   private makeRecord(
@@ -788,7 +794,7 @@ const PID_ENTRIES: readonly {
 
 /** How each generated file renders; links and directories have no render. */
 const FILE_RENDERS: Readonly<
-  Partial<Record<ProcTag, (proc: ProcfsProcessSnapshot, tid: number) => Uint8Array>>
+  Partial<Record<ProcTag, (proc: ProcfsProcessSnapshot, tid?: number) => Uint8Array>>
 > = {
   cmdline: (proc) => proc.cmdline,
   status: renderStatus,

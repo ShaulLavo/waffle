@@ -4,25 +4,31 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 #include "libc-fixture.h"
 
 static atomic_int ready;
 static atomic_int done;
 
-static void *member(void *arg) {
+static void *member(void *gate) {
+  if (gate) {
+    check(pthread_mutex_lock(gate) == 0, "lock");
+    check(pthread_mutex_unlock(gate) == 0, "unlock");
+  }
   atomic_fetch_add(&ready, 1);
-  while (!atomic_load(&done)) sched_yield();
-  return arg;
+  while (!atomic_load(&done)) {}
+  return NULL;
 }
 
-static int stat_threads(void) {
-  FILE *file = fopen("/proc/self/stat", "r");
+static int stat_threads(const char *path, char *state) {
+  FILE *file = fopen(path, "r");
   check(file != NULL, "open stat");
   char line[1024];
   check(fgets(line, sizeof line, file) != NULL, "read stat");
   check(fclose(file) == 0, "close stat");
   char *end = strrchr(line, ')');
-  check(end != NULL, "stat comm");
+  check(end && end[1] == ' ' && end[2], "stat comm and state");
+  *state = end[2];
   char *field = strtok(end + 1, " ");
   for (int n = 4; n <= 20; ++n) field = strtok(NULL, " ");
   check(field != NULL, "stat num_threads");
@@ -41,7 +47,7 @@ static int status_threads(void) {
   return count;
 }
 
-static int list_tasks(void) {
+static int list_tasks(int leader, int *sibling) {
   DIR *dir = opendir("/proc/self/task");
   check(dir != NULL, "open task");
   int count = 0;
@@ -50,6 +56,8 @@ static int list_tasks(void) {
   while ((entry = readdir(dir))) {
     if (entry->d_name[0] == '.') continue;
     check(entry->d_name[0] && !entry->d_name[strspn(entry->d_name, "0123456789")], "numeric tid");
+    int tid = atoi(entry->d_name);
+    if (sibling && tid != leader) *sibling = tid;
     ++count;
   }
   check(errno == 0 && closedir(dir) == 0, "list task");
@@ -58,11 +66,33 @@ static int list_tasks(void) {
 
 int main(void) {
   pthread_t a, b;
-  check(pthread_create(&a, NULL, member, NULL) == 0, "start first");
+  pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+  int leader = 0;
+  check(list_tasks(0, &leader) == 1 && leader, "find leader");
+  check(pthread_mutex_lock(&gate) == 0, "hold waiter");
+  check(pthread_create(&a, NULL, member, &gate) == 0, "start first");
+  int tid = 0;
+  check(list_tasks(leader, &tid) == 2 && tid, "find waiter");
+  char path[64], state;
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
   check(pthread_create(&b, NULL, member, NULL) == 0, "start second");
+  while (!atomic_load(&ready)) sched_yield();
+  // Wait for the mutex slow path. A missing transition must not hang the fixture.
+  const time_t deadline = time(NULL) + 60;
+  do {
+    check(time(NULL) < deadline, "waiter never slept");
+    check(stat_threads(path, &state) == 3, "waiter group size");
+  } while (state == 'R');
+  check(state == 'S', "sleeping waiter");
+  int threads = stat_threads("/proc/self/stat", &state);
+  check(state == 'R', "running leader");
+  say("stat=%d status=%d task=%d\n", threads, status_threads(), list_tasks(leader, NULL));
+  check(pthread_mutex_unlock(&gate) == 0, "wake waiter");
   while (atomic_load(&ready) != 2) sched_yield();
-  say("stat=%d status=%d task=%d\n", stat_threads(), status_threads(), list_tasks());
+  check(stat_threads(path, &state) == 3 && state == 'R', "running waiter");
+  say("waiter sleeps and wakes while leader runs\n");
   atomic_store(&done, 1);
   check(pthread_join(a, NULL) == 0 && pthread_join(b, NULL) == 0, "join");
+  check(pthread_mutex_destroy(&gate) == 0, "destroy mutex");
   return 0;
 }
