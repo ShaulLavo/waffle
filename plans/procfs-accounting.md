@@ -9,8 +9,12 @@ would add a lifecycle to synchronize and could deadlock a read of `/proc/self`.
 
 ## Threat model and non-goals
 
-A request can race exit, exec, collection or slot reuse. Only the registered image can report
-its own measurements. The owner checks the generation and writes PID-tagged cells. Each new
+A memory sample can race exit, exec, collection or slot reuse. The directory, slot, PID and
+image generation identify a logical address space. The private sampler derives that identity
+from its bootstrap before calling executor hooks. Row publication opens the first image.
+Successful exec replaces the tagged count before the new context becomes visible. A failed
+exec keeps the same identity. The sampler can only increase the count using a whole-word CAS
+with its own tag. After 32,767 images for one PID, reporting closes without wrapping. Each new
 word extends the declared row and its reservation. A capture includes the new words in the
 existing validation. Terminal reads must reject stale associations when a pair is recycled.
 No guest receives a directory or another process's memory. Counters give programs a view of
@@ -29,9 +33,13 @@ host tasks when asked to measure usage themselves.
 ## Changes and verification
 
 1. Publish linear pages on bind and observed growth. Raw Wasm `memory.grow` bypasses the
-   process owner. The existing sampler observes it at import boundaries. Send a size only
+   process owner. The existing sampler observes it at import boundaries. Publish a size only
    when it changes, excluding fork snapshot bytes. Clear the size before the successor
-   context appears. A zombie has no address space. Replace the zero size and resident fields.
+   context appears. A zombie has no address space. Typed members can have private memories.
+   Their diagnostic samples stay separate. The dedicated WASI threads launcher has no sampler.
+   With the shared Preview 1 launcher in #1390, both main and secondary images have samples
+   and use the same leader transport for the same shared memory. Verify growth from a secondary
+   image at that cutover.
 2. Publish the controlling slot on assignment and detach, and the foreground group in the
    charged terminal table. Resolve the target's table through devfs's mapping. Exercise
    inherited and detached terminals and procps selection.

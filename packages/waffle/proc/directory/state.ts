@@ -16,7 +16,6 @@ import {
   PROCESS_ARBITER,
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
-  PROCESS_MEMORY_PAGES,
   PROCESS_CTTY,
   PROCESS_USER_TICKS,
   PROCESS_CHILD_TICKS,
@@ -324,9 +323,6 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     },
     get controllingTty() {
       return liveCells(raw, pid, PROCESS_CTTY)
-    },
-    get memoryPages() {
-      return liveCells(raw, pid, PROCESS_MEMORY_PAGES)
     },
     /** Owner-owned SIGCHLD flags (`SA_NOCLDSTOP | SA_NOCLDWAIT`); zeroed on exec and reuse. */
     get sigchldFlags() {

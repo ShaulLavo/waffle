@@ -11,6 +11,7 @@ function failSecondConstruction(state: { attempts: number; stopped: boolean; err
     if (++state.attempts === 2) throw state.error
     const worker = new Worker(url.href)
     const terminate = worker.terminate.bind(worker)
+    // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
     worker.terminate = async () => {
       await terminate()
       state.stopped = true

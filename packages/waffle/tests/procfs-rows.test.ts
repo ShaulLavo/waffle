@@ -7,7 +7,13 @@ import {
 } from "../proc/directory.js"
 import { directoryState } from "../proc/directory/state.js"
 import { claimOutcome } from "../proc/outcome.js"
-import { serveForkExit, serveForkReserve, type OwnerForkHost } from "../proc/owner/fork.js"
+import {
+  retireForkReservation,
+  serveForkCancel,
+  serveForkExit,
+  serveForkReserve,
+  type OwnerForkHost,
+} from "../proc/owner/fork.js"
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js"
 import { ProcessExitKind } from "../proc/types.js"
 import { NO_CONTEXT, RunState } from "../proc/directory/admission.js"
@@ -21,6 +27,7 @@ import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js"
 import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
 import { procRows } from "./fixtures/proc-rows.js"
+import { createKernelEnv } from "./helpers/authority-kernel-env.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts"
 import {
   kernelText,
@@ -116,11 +123,12 @@ test("status reports the owner's run state, and a zombie keeps only its name, st
   expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBeUndefined()
 })
 
-test("a fork child that exits without exec keeps the name and ids of the image it forked from", async () => {
+test("a fork zombie keeps its own identity when its parent replaces the image", async () => {
   const k = await kernel()
   const fork = CHILD + 2
-  // The owner publishes the fork's zombie naming its parent's context: it ran a copy of that image.
-  k.rows.forkExited(fork, 3)
+  const child = forkChild(k.table, ROOT, fork)
+  k.rows.forkExited(fork, 3, child.context.context)
+  await child.exit()
   const status = () => k.text(`/proc/${fork}/status`)
   const zombie = await status()
   expect(stateLine(zombie)).toBe("Z (zombie)")
@@ -129,8 +137,7 @@ test("a fork child that exits without exec keeps the name and ids of the image i
   expect(zombie).toContain(`Pid:\t${fork}\n`)
   expect(zombie).toContain(`PPid:\t${ROOT}\n`)
   expect(await procListing(k)).toContain(String(fork))
-  // `sh -c '(exit 3) & exec sleep 30'`: the parent execs and its old context leaves, while the
-  // zombie, never reaped, still names it.
+  // The parent replaces its own image while the child stays a zombie.
   k.rows.bindContext(k.rows.root, SECOND)
   await k.table.exitProcess(ROOT)
   expect(await k.text(`/proc/${ROOT}/status`)).toContain("Name:\tsecond\n")
@@ -344,20 +351,18 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   }
 })
 
-/** When the shell in `ownerForkExit` started, in kernel-clock milliseconds. */
-const SH_STARTED_MS = 4_000
+/** The shell started at boot. */
+const SH_STARTED_MS = 0
 
-/**
- * A root running `sh` whose subshell forked and exited without exec through the owner's own
- * `FORK_RESERVE` and `FORK_EXIT` turns, with `/proc` read through a source that exposes the
- * identities it keeps.
- */
-async function ownerForkExit() {
-  const k = await kernel()
+/** Reserve a subshell through the owner and the kernel's authority lane. */
+async function ownerForkReserve() {
+  const lanes = await createKernelEnv()
+  cleanup.push(() => lanes.dispose())
+  const table = lanes.processTable
   const sh = 40
   const sleep = 41
   const context = (key: number, argv: readonly string[], started?: number) =>
-    k.table.createProcess({
+    table.createProcess({
       context: key,
       caller: { ...CALLER, contextKey: key },
       image: requestedImage(`/bin/${argv[0]}`, argv),
@@ -365,15 +370,26 @@ async function ownerForkExit() {
     })
   context(sh, ["sh"], SH_STARTED_MS)
   context(sleep, ["sleep", "30"])
-  const env = makeS2a2OwnerEnv({ contextKey: sh })
+  const { laneId } = lanes.attachGuest({ ...CALLER, contextKey: sh })
+  const env = makeS2a2OwnerEnv({ contextKey: sh, vfsLaneId: laneId })
   // The owner binds a root's row to its image's context at registration.
   controlStore(directoryState(env.image.handle).context, 0, sh)
   const left = new Map<number, ProcIdentity>()
-  const source = new ProcfsSource(k.table, left)
+  const source = new ProcfsSource(table, left)
   cleanup.push(() => source.clear())
   await source.setDirectory(env.root.pid, env.root.directory)
   const launched: OwnerLaunchPayload[] = []
+  /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
+  const exitAnother = async (key: number) => {
+    context(key, ["true"])
+    await table.exitProcess(key)
+  }
   const host: OwnerForkHost = {
+    kernel: (await lanes.attachAuthority()).kernel,
+    // An unrelated exit sweeps identities after child retirement but before row publication.
+    async resumeForkContext(_image, target) {
+      if (target.kind === "parent") await exitAnother(44)
+    },
     launch: (payload) => launched.push(payload),
     report(error) {
       throw error
@@ -382,9 +398,52 @@ async function ownerForkExit() {
       throw error
     },
   }
-  // `sh -c '(exit 3) & exec sleep 30'`: the subshell forks and exits without exec.
   const fork = await serveForkReserve(env.image, host)
   expect(fork).toBeGreaterThan(0)
+  const child = Number(env.image.forkReservation!.childContextKey)
+  expect(source.getProcess(fork)).toBeUndefined()
+  return { table, env, sh, sleep, left, source, fork, child, exitAnother, launched, host }
+}
+
+for (const end of ["cancel", "retire"] as const) {
+  test(`a fork reservation releases its kept identity after ${end}`, async () => {
+    const { table, env, left, source, fork, child, exitAnother, launched, host } =
+      await ownerForkReserve()
+    if (end === "cancel") {
+      expect(await serveForkCancel(env.image, fork, host)).toBe(0)
+    } else {
+      env.image.retired = true
+      expect(await retireForkReservation(env.image, host)).toBe(true)
+    }
+    expect(table.getProcess(child)).toBeUndefined()
+    expect(source.getProcess(fork)).toBeUndefined()
+    expect(launched).toHaveLength(0)
+    // Retirement ran while the row was still reserved. The next sweep sees it released.
+    expect(left.has(child)).toBe(true)
+    await exitAnother(45)
+    expect(left.has(child)).toBe(false)
+  })
+}
+
+test("a live thread row cannot retain a departed context's identity", async () => {
+  const k = await kernel()
+  const thread = k.rows.thread(k.child, CHILD + 2)
+  k.rows.bindContext(thread, SECOND)
+  const left = new Map<number, ProcIdentity>()
+  const source = new ProcfsSource(k.table, left)
+  cleanup.push(() => source.clear())
+  await source.setDirectory(ROOT, k.rows.directory)
+  await k.table.exitProcess(SECOND)
+  expect(left.has(SECOND)).toBe(false)
+})
+
+/** The subshell in `sh -c '(exit 3) & exec sleep 30'` exits without exec. */
+async function ownerForkExit() {
+  const { table, env, sh, sleep, left, source, fork, child, exitAnother, launched, host } =
+    await ownerForkReserve()
+  const record = table.requireProcess(child)
+  table.setCaller(child, { ...CALLER, uid: 123, gid: 456 })
+  expect(record.started).toBeGreaterThan(SH_STARTED_MS)
   expect(await serveForkExit(env.image, fork, ProcessExitKind.EXITED, 3, host, { id: 1 })).toBe(
     fork,
   )
@@ -394,43 +453,55 @@ async function ownerForkExit() {
   const name = (pid: number) => decoder.decode(source.getProcess(pid)?.comm)
   expect(source.getProcess(fork)?.state).toBe("Z")
   expect(name(fork)).toBe("sh")
-  // Its start time is the shell's too, where Linux shows when it forked: a gap recorded in
-  // `plans/procfs-linux-gaps.md`, pinned here until it is fixed.
-  expect(source.getProcess(fork)?.started).toBe(SH_STARTED_MS)
-  /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
-  const exitAnother = async (key: number) => {
-    context(key, ["true"])
-    await k.table.exitProcess(key)
+  expect(source.getProcess(fork)).toMatchObject({
+    started: record.started,
+    uid: 123,
+    gid: 456,
+    image: BigInt(child),
+    fds: [],
+  })
+  expect(source.getProcess(env.root.pid)?.uid).toBe(CALLER.uid)
+  return {
+    table,
+    env,
+    sh,
+    sleep,
+    left,
+    source,
+    fork,
+    child,
+    zombie: exited.handle,
+    name,
+    exitAnother,
   }
-  return { k, env, sh, sleep, left, source, fork, zombie: exited.handle, name, exitAnother }
 }
 
 test("the owner's FORK_EXIT zombie keeps its image's name past the parent's exec, and drops it once reaped", async () => {
-  const { k, env, sh, sleep, left, source, fork, zombie, name } = await ownerForkExit()
-  // The shell execs `sleep`, which never waits: its old context leaves while the zombie names it.
+  const { table, env, sh, sleep, left, source, fork, child, zombie, name } = await ownerForkExit()
+  // The shell execs `sleep`, which never waits: its old context can leave independently.
   controlStore(directoryState(env.image.handle).context, 0, sleep)
-  await k.table.exitProcess(sh)
+  await table.exitProcess(sh)
   expect(name(env.root.pid)).toBe("sleep")
   expect(name(fork)).toBe("sh")
-  expect(source.getProcess(fork)?.uid).toBe(CALLER.uid)
-  expect(left.has(sh)).toBe(true)
+  expect(source.getProcess(fork)?.uid).toBe(123)
+  expect(Array.from(left.keys())).toEqual([child])
   // Once the zombie is reaped, the next context exit drops the name only it kept.
   confirmDirectoryProcess(zombie)
   collectDirectoryProcess(zombie)
   expect(source.getProcess(fork)).toBeUndefined()
-  await k.table.exitProcess(sleep)
+  await table.exitProcess(sleep)
   expect(Array.from(left.keys())).toEqual([sleep])
 })
 
 test("a FORK_EXIT zombie whose parent exits stays listed with its name until the orphan sweep collects it", async () => {
-  const { k, env, sh, left, source, fork, zombie, name, exitAnother } = await ownerForkExit()
+  const { table, env, sh, left, source, fork, zombie, name, exitAnother } = await ownerForkExit()
   // The page confirms the zombie's preset exit; the shell exits without waiting for it.
   confirmDirectoryProcess(zombie)
   claimOutcome(directoryState(env.image.handle).signals.outcome, {
     kind: ProcessExitKind.EXITED,
     code: 0,
   })
-  await k.table.exitProcess(sh)
+  await table.exitProcess(sh)
   expect(name(fork)).toBe("sh")
   expect(source.getProcess(fork)?.ppid).toBe(env.root.pid)
   // Confirming the parent's exit retires its confirmed orphans, the zombie with them.

@@ -9,7 +9,6 @@ import {
   reflectGet,
   typedArrayByteLength,
 } from "../intrinsics.ts"
-import { WASM32_MAX_PAGES } from "../../memory/wasm-pages.js"
 import { OWNER_BODY_MAX_BYTES } from "./lane.ts"
 import { isInteger, Reader, Writer } from "./wire-io.js"
 import { PipeDirection } from "../../core/slot-kind.js"
@@ -130,7 +129,6 @@ export const OwnerRequestKind = objectFreeze({
   DEFAULT_STOP: 22,
   START_STATUS: 23,
   RELEASE_START_STATUS: 24,
-  MEMORY_PAGES: 33,
   ITIMER_GET: TimerOwnerRequestKind.ITIMER_GET,
   ITIMER_SET: TimerOwnerRequestKind.ITIMER_SET,
   TIMER_CREATE: TimerOwnerRequestKind.TIMER_CREATE,
@@ -170,7 +168,6 @@ export type DecodedOwnerRequest =
       readonly pgid: number
     }
   | { readonly kind: typeof OwnerRequestKind.SETSID }
-  | { readonly kind: typeof OwnerRequestKind.MEMORY_PAGES; readonly pages: number }
   | {
       readonly kind: typeof OwnerRequestKind.KILL_GROUP
       readonly pgid: number
@@ -1040,14 +1037,6 @@ export function encodeOwnerSetpgid(pid: number, pgid: number): Uint8Array {
   return writer.finish()
 }
 
-export function encodeOwnerMemoryPages(pages: number): Uint8Array {
-  const writer = new Writer()
-  writer.u8(REQUEST_VERSION)
-  writer.u8(OwnerRequestKind.MEMORY_PAGES)
-  writer.u32(pages)
-  return writer.finish()
-}
-
 export function encodeOwnerSetsid(): Uint8Array {
   const writer = new Writer()
   writer.u8(REQUEST_VERSION)
@@ -1146,12 +1135,6 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       const pgid = reader.i32()
       reader.end()
       return { kind: OwnerRequestKind.SETPGID, pid, pgid }
-    }
-    case OwnerRequestKind.MEMORY_PAGES: {
-      const pages = reader.u32()
-      reader.end()
-      if (pages > WASM32_MAX_PAGES) throw malformed()
-      return { kind, pages }
     }
     case OwnerRequestKind.SETSID:
       reader.end()

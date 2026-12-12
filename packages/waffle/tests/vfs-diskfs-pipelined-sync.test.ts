@@ -98,9 +98,9 @@ const dec = new TextDecoder()
 async function mount(disk: FaultingMemoryDisk, formatIfEmpty = true) {
   const driver = await DiskfsDriver.open(disk, { formatIfEmpty })
   const engine = new VfsEngine()
-  await engine.mount({ at: "/", driver })
+  const mounted = await engine.mount({ at: "/", driver })
   const root = await engine.openRoot("/")
-  return { driver, engine, root }
+  return { driver, engine, root, mounted }
 }
 
 type Root = Awaited<ReturnType<typeof mount>>["root"]
@@ -327,6 +327,34 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     // Only the working epoch's allocations stay rollback-owned.
     expect(owned.size).toBeGreaterThan(0)
     for (const pbn of owned) expect(pending.has(pbn)).toBe(true)
+  })
+
+  test("retrying a timed-out unmount persists writes on both sides of the timeout", async () => {
+    const disk = new HeldBarrierDisk()
+    const { driver, engine, root, mounted } = await mount(disk)
+    await writeText(root, "first", "before unmount")
+    await root.close()
+    const beforeDriverRelease = async () => {
+      await driver.sync(0n)
+    }
+    disk.holding = true
+    const result = errnoOf(engine.unmount(mounted.id, { beforeDriverRelease, commitTimeoutMs: 0 }))
+    try {
+      await disk.barrierHeld()
+      expect(await result).toBe(Errno.EIO)
+      expect(driver.isReleased).toBe(false)
+      const resumed = await engine.openRoot("/")
+      await writeText(resumed, "second", "after timeout")
+      await resumed.close()
+    } finally {
+      disk.releaseBarriers()
+    }
+    await engine.unmount(mounted.id, { beforeDriverRelease })
+    const recovered = await mount(disk.cloneAfterCrash(), false)
+    expect(await readText(recovered.root, "first")).toBe("before unmount")
+    expect(await readText(recovered.root, "second")).toBe("after timeout")
+    await recovered.root.close()
+    await recovered.engine.unmount(recovered.mounted.id)
   })
 
   test("release with a barrier in flight refuses new work and persists everything acknowledged", async () => {
