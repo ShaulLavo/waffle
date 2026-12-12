@@ -863,7 +863,7 @@ export class ProcessOwnerService {
       )
     // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
     // has its permit decided in this turn, after the member joined any job stop in progress.
-    if (message.parkLane)
+    if (message.parkLane) {
       root.threads?.registerMain({
         key: message.key,
         handle: image.handle,
@@ -871,6 +871,10 @@ export class ProcessOwnerService {
         parkLane: message.parkLane,
         ...(row ? { row } : {}),
       })
+      // A deferred successor is already quiescent. It cannot ring the doorbell
+      // with a stop acknowledgement until the owner grants its permit.
+      reconcilePendingLogicalStops(root)
+    }
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane, message.kickPort)
   }

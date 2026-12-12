@@ -124,20 +124,20 @@ function pollWasmFatal(
   outcome: OutcomeWord | null,
   localOutcome: ProcessExit | null,
   observedOutcome: () => ProcessExit | null,
-  isRetired: () => boolean,
+  checkRetired: () => void,
 ): number {
   if (!observer) {
     const code = fatalInterrupt(outcome)
     if (code !== 0) return code
     const settled = outcome ? readOutcome(outcome) : localOutcome
     if (settled) throw new WasiExit(waitStatus(settled))
-    if (isRetired()) throw new WasiExit(1)
+    checkRetired()
     return 0
   }
   const settled = observedOutcome()
   if (settled?.kind === ProcessExitKind.SIGNALED) return settled.code
   if (settled) throw new WasiExit(waitStatus(settled))
-  if (isRetired()) throw new WasiExit(1)
+  checkRetired()
   return 0
 }
 
@@ -485,18 +485,22 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     : undefined
   const revoked = () => isRevoked(req.filesystem)
   let localOutcome: ProcessExit | null = null
-  const isRetired = () => {
-    if (!revoked() && !cancellation.signal.aborted) return false
+  const isRetired = () => revoked() || cancellation.signal.aborted
+  const unwindRetired = (): never => {
     // Exec revokes this lane without ending its process. A safe point can unwind
     // the image, but only the page can prove it stopped and retire its context.
     if (arbiter && readArbiter(arbiter).kind === ArbiterState.EXECING) terminated = true
-    return true
+    throw new WasiExit(1)
   }
   const checkFatal = () => {
+    const retired = isRetired()
     const winner = observedOutcome()
     if (winner?.kind === ProcessExitKind.SIGNALED) defaultSignal(winner.code)
     if (winner) throw new WasiExit(waitStatus(winner))
-    if (isRetired()) throw new WasiExit(1)
+    if (retired) unwindRetired()
+  }
+  const checkRetired = () => {
+    if (isRetired()) unwindRetired()
   }
   const jobStop = createJobStopController(
     req.processOwner?.doorbell,
@@ -1167,7 +1171,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     // Launch descriptors, snapshotted after bindings and before the guest can open its own.
     let inherited: readonly number[] = []
     const checkFatalCheckpoint = () =>
-      pollWasmFatal(observer, outcome, localOutcome, observedOutcome, isRetired)
+      pollWasmFatal(observer, outcome, localOutcome, observedOutcome, checkRetired)
     const fatalCheckpoint = createFatalCheckpoint(
       enter,
       () => started,
