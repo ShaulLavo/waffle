@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { EAGAIN, EBADF, EINTR, SUCCESS } from "../core/control/errno.js"
+import { LOOKUP_SYMLINK_FOLLOW, O_CLOEXEC, O_WRITE } from "../core/wasi/constants.js"
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../core/rights.js"
 import { RelayLaneOp, openLane, renameLane, type OpenResult } from "./fixtures/relay-lane-ops.js"
@@ -23,6 +24,49 @@ const WRITE = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE
 const NONBLOCK = { fdflags: FDFLAG_NONBLOCK }
 /** The `/` preopen both lanes start with. */
 const ROOT_FD = 3
+
+test(
+  "a FIFO writer gets close-on-exec without changing the reader",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo }) => {
+        expect(mkfifo("p")).toBe(SUCCESS)
+        const reader = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "p",
+          rights: READ,
+          ...NONBLOCK,
+        })
+        expect(reader.errno).toBe(SUCCESS)
+        const nameAt = 128
+        const out = 256
+        new Uint8Array(a.memory.buffer).set(new TextEncoder().encode("p"), nameAt)
+        expect(
+          a.profileCall(
+            "path_open_mode",
+            ROOT_FD,
+            LOOKUP_SYMLINK_FOLLOW,
+            nameAt,
+            1,
+            O_CLOEXEC | O_WRITE,
+            WRITE,
+            0n,
+            FDFLAG_NONBLOCK,
+            0,
+            out,
+          ),
+        ).toBe(SUCCESS)
+        const fd = new DataView(a.memory.buffer).getUint32(out, true)
+        expect(a.fs.client.readSlot(fd)?.cloexec).toBe(true)
+        expect(a.wasi.descriptors.closeOnExec(fd)).toBe(true)
+        expect(a.fs.client.readSlot(reader.fd)?.cloexec).toBe(false)
+        expect(a.call("fd_close", fd)).toBe(SUCCESS)
+        expect(await b.run(RelayLaneOp.CLOSE, reader.fd)).toEqual({ errno: SUCCESS })
+      },
+      { fifos: true },
+    )
+  },
+  TEST_CAP_MS,
+)
 
 test(
   "closing the directory a parked open named the FIFO under still delivers the opened end",
