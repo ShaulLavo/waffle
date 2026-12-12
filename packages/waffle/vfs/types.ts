@@ -308,6 +308,8 @@ export interface ContentRoot {
 }
 
 export interface VfsExecutableProbe {
+  /** The file lives on a host directory, whose writes can bypass the binding store. */
+  readonly hostMount?: boolean
   readonly path: string
   readonly fileIdentity: FileIdentity
   readonly contentVersion: ContentVersion
