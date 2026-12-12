@@ -515,6 +515,7 @@ export class FsContextTable {
     source: FsContext,
     child: FsContext,
     keep?: readonly number[],
+    fork = false,
   ): Promise<void> {
     try {
       await source.fds.inheritHolds(child.fds, child.taskPid, keep)
@@ -523,8 +524,7 @@ export class FsContextTable {
       }
     } catch (err) {
       child.fds.retireHolds()
-      await this.retireContext(child.context)
-      throw err
+      return rejectStage(err, this.retireContext(child.context), fork)
     }
   }
 
@@ -614,10 +614,10 @@ export class FsContextTable {
       )
       staged.pendingPort = req.port
     } catch (err) {
-      await Promise.all([this.releaseCwdSnapshot(childCwd), childFds.retireContext()])
-      throw err
+      const cleanup = joinReleases([this.releaseCwdSnapshot(childCwd), childFds.retireContext()])
+      return rejectStage(err, cleanup, fork)
     }
-    await this.inheritHolds(parent, staged, fork ? undefined : stagedEndpointFds(req))
+    await this.inheritHolds(parent, staged, fork ? undefined : stagedEndpointFds(req), fork)
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
@@ -658,8 +658,7 @@ export class FsContextTable {
         ...(stagedCwd === undefined ? {} : { stagedCwd }),
       }
     } catch (err) {
-      await this.retireContext(staged.context)
-      throw err
+      return rejectStage(err, this.retireContext(staged.context), fork)
     }
   }
 
@@ -1556,7 +1555,7 @@ export class FsContextTable {
 
   async exitAll(): Promise<void> {
     const exits = Array.from(this.processes.keys(), (context) => this.exitProcess(context))
-    await Promise.all(exits.concat(Array.from(this.exiting.values())))
+    await joinReleases(exits.concat(Array.from(this.exiting.values())))
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
@@ -1583,6 +1582,23 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.EEXIST, `Context ${context} already exists`)
     }
   }
+}
+
+async function joinReleases(releases: readonly Promise<void>[]): Promise<void> {
+  const settled = await Promise.allSettled(releases)
+  const failed = settled.find((result) => result.status === "rejected")
+  if (failed) throw failed.reason
+}
+
+/** Spawn reports the operation's errno. A fork cannot report a recoverable error
+ * without proof of rollback. Failed retirements stay joinable by context key. */
+async function rejectStage(error: unknown, cleanup: Promise<void>, fork: boolean): Promise<never> {
+  try {
+    await cleanup
+  } catch (failure) {
+    if (fork) throw failure
+  }
+  throw error
 }
 
 /** The task a context runs for, the owner of its POSIX locks, and a kept start time. */

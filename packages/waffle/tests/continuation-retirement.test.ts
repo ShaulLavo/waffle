@@ -20,7 +20,10 @@ import { IdentityCounter } from "../vfs/transport/lane-layout.js"
 import { JobLifetime, ProcessErrno } from "../proc/types.js"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
 import { HeldEndpointKind, type EndpointHoldHooks } from "../vfs/kernel/endpoint-holds.js"
-import { ROOT_CALLER } from "../vfs/types.js"
+import { StageActionKind } from "../vfs/kernel/stage-action-kind.js"
+import { TmpfsDriver } from "../vfs/tmpfs.js"
+import { VfsOwnerLostError } from "../vfs/transport/index.js"
+import { ROOT_CALLER, type CallerContext, type InodeId } from "../vfs/types.js"
 import { KernelEndpointHolds } from "../vfs/worker/kernel-endpoint-holds.js"
 import { PageRequests } from "../vfs/worker/page-request.js"
 import { PipeRingEventType, type KernelEventSink } from "../vfs/worker/protocol.js"
@@ -126,7 +129,7 @@ function startStage(kernel: LaneKernel, results: string[]) {
   return { stage, rollback }
 }
 
-async function rollbackFixture(options: { late?: boolean; rejectRelease?: boolean } = {}) {
+async function pipeFixture(options: { late?: boolean; rejectRelease?: boolean }) {
   const { pipe, reader, writer, faults, relay, page } = servedPipe()
   const held = Promise.withResolvers<void>()
   const retiring = Promise.withResolvers<void>()
@@ -195,17 +198,15 @@ async function rollbackFixture(options: { late?: boolean; rejectRelease?: boolea
   const moved = source.dup(read)
   source.close(read)
   const slots = parent.listSlots()
-  const results: string[] = []
-  const { stage, rollback } = startStage(kernel, results)
-  await held.promise
-  if (options.rejectRelease) {
+  async function afterHold() {
+    await held.promise
+    if (!options.rejectRelease) return
     relay.ended(acquired[0]!)
     page.stop()
   }
   return {
-    stage,
-    rollback,
-    results,
+    env,
+    afterHold,
     table,
     kernel,
     acquired,
@@ -222,6 +223,14 @@ async function rollbackFixture(options: { late?: boolean; rejectRelease?: boolea
     retiring: retiring.promise,
     release: release.resolve,
   }
+}
+
+async function rollbackFixture(options: { late?: boolean; rejectRelease?: boolean } = {}) {
+  const f = await pipeFixture(options)
+  const results: string[] = []
+  const attempt = startStage(f.kernel, results)
+  await f.afterHold()
+  return { ...f, ...attempt, results }
 }
 
 test("vfs-stage-failure: one hold per writer description, EAGAIN only after its release", async () => {
@@ -266,3 +275,120 @@ for (const late of [false, true]) {
     await expect(f.kernel.retireContext({ contextKey: BigInt(CHILD) })).rejects.toThrow()
   })
 }
+
+for (const action of [false, true]) {
+  test(`spawn keeps the ${action ? "file action" : "pipe inheritance"} errno when rollback fails`, async () => {
+    const f = await pipeFixture({ rejectRelease: true })
+    const stage = action
+      ? f.kernel.stageContext({
+          parentContext: PARENT,
+          childContext: CHILD,
+          task: FORK_TASK,
+          sourceFds: [f.write],
+          actions: [{ kind: StageActionKind.FCHDIR, fd: f.moved }],
+        })
+      : f.kernel.spawnFds(PARENT, CHILD, [f.write, f.moved], FORK_TASK)
+    const reply = stage.catch((error: unknown) => error)
+    await f.afterHold()
+    await f.retiring
+    f.release()
+    expect(await reply).toMatchObject({ errno: action ? ProcessErrno.BADF : ProcessErrno.AGAIN })
+    expect(f.parent.listSlots()).toEqual(f.slots)
+    expect(f.faults).toHaveLength(1)
+    await expect(f.kernel.retireContext({ context: CHILD })).rejects.toThrow()
+    await expect(f.kernel.retireContext({ contextKey: BigInt(CHILD) })).rejects.toThrow()
+    expect(f.retired).toEqual(f.acquired)
+  })
+}
+
+async function failedRetirement() {
+  const f = await rollbackFixture({ rejectRelease: true })
+  await f.retiring
+  f.release()
+  await f.stage
+  const failure = await f.table.retireContext(CHILD).catch((error: unknown) => error)
+  expect(failure).toBeInstanceOf(Error)
+  return { ...f, failure }
+}
+
+test("exitAll joins another context's last descriptor drop after a staged release failed", async () => {
+  const f = await failedRetirement()
+  const writer = f.table.requireProcess(PARENT).fds.require(f.write).ofd
+  writer.pinIo()
+  const outcomes: unknown[] = []
+  const exit = f.table.exitAll().then(
+    () => outcomes.push(undefined),
+    (error: unknown) => outcomes.push(error),
+  )
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(writer.isClosed).toBe(true)
+    expect(outcomes).toEqual([])
+  } finally {
+    await writer.unpinIo()
+    await exit
+  }
+  expect(outcomes).toEqual([f.failure])
+  expect(f.retired).toEqual(f.acquired)
+})
+
+class PendingLookup extends TmpfsDriver {
+  readonly entered = Promise.withResolvers<void>()
+  readonly resumeLookup = Promise.withResolvers<void>()
+
+  override async lookup(caller: CallerContext, directory: InodeId, name: Uint8Array) {
+    this.entered.resolve()
+    await this.resumeLookup.promise
+    return super.lookup(caller, directory, name)
+  }
+}
+
+for (const ownerLost of [false, true]) {
+  test(`${ownerLost ? "supervisor termination" : "close"} wakes the guest and joins its request before reporting a failed stage`, async () => {
+    const f = await failedRetirement()
+    const { dispatcher, supervisor, engine } = f.env
+    const driver = new PendingLookup({ rootMode: 0o755 })
+    await f.parent.mkdir("/pending")
+    await engine.mount({ at: "/pending", driver, type: "tmpfs" })
+    const request = f.parent.stat("/pending/item").catch((error: unknown) => error)
+    await driver.entered.promise
+    try {
+      if (ownerLost) supervisor.terminateOwner("test owner loss")
+      const outcomes: unknown[] = []
+      const close = dispatcher.close().then(
+        () => outcomes.push(undefined),
+        (error: unknown) => outcomes.push(error),
+      )
+      expect(await request).toBeInstanceOf(VfsOwnerLostError)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(outcomes).toEqual([])
+      driver.resumeLookup.resolve()
+      await close
+      expect(outcomes).toEqual([f.failure])
+      await expect(dispatcher.close()).rejects.toBe(f.failure)
+      expect(f.faults).toHaveLength(1)
+      expect(f.retired).toEqual(f.acquired)
+    } finally {
+      driver.resumeLookup.resolve()
+    }
+  })
+}
+
+test("supervisor termination observes cleanup failure even when no caller is waiting", async () => {
+  const f = await failedRetirement()
+  const { dispatcher, supervisor } = f.env
+  const unhandled: unknown[] = []
+  const record = (error: unknown) => unhandled.push(error)
+  process.on("unhandledRejection", record)
+  try {
+    supervisor.terminateOwner()
+    // Let the runtime report unattended rejections before close attaches a handler.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.table.getProcess(PARENT)).toBeUndefined()
+    expect(unhandled).toEqual([])
+    await expect(dispatcher.close()).rejects.toBe(f.failure)
+    expect(f.faults).toHaveLength(1)
+  } finally {
+    process.off("unhandledRejection", record)
+  }
+})

@@ -176,7 +176,7 @@ export class VfsKernelDispatcher {
   private readonly onWatchWake: ((laneId: number) => void) | undefined
   private readonly relayEndpoints: (() => Promise<EndpointRelayServer>) | undefined
   private closed = false
-  private terminated = false
+  private terminated: Promise<void> | undefined
   private admissionSealed = false
 
   constructor(
@@ -209,7 +209,8 @@ export class VfsKernelDispatcher {
       this.supervisor.bumpNamespaceEpoch()
     })
     this.unsubTerminate = this.supervisor.onTerminate(() => {
-      void this.handleOwnerTermination()
+      // The supervisor cannot await cleanup. Explicit close joins the original result.
+      void this.terminate().catch(() => {})
     })
     this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId, clearPin) => {
       this.detachLane(laneId, { releasePin: clearPin })
@@ -627,29 +628,31 @@ export class VfsKernelDispatcher {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
-    this.closed = true
-    this.terminated = true
-    this.unsubNamespace()
-    this.unsubTerminate()
-    this.unsubLaneRelease()
-    this.unsubProcessExit()
-    // Always fence and wake every attached guest lane, then close FDs (including PTYs) BEFORE
-    // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
-    this.retireAllLanes(true)
-    await this.wasiExt.closeAll().catch(() => {})
-    await this.processTable.exitAll()
-    await Promise.allSettled(Array.from(this.inFlightPromises))
+  close(): Promise<void> {
+    if (!this.closed) {
+      this.closed = true
+      this.unsubNamespace()
+      this.unsubTerminate()
+      this.unsubLaneRelease()
+      this.unsubProcessExit()
+    }
+    return this.terminate()
   }
 
-  private async handleOwnerTermination(): Promise<void> {
-    if (this.terminated) return
-    this.terminated = true
+  private terminate(): Promise<void> {
+    this.terminated ??= this.exitAndDrain()
+    return this.terminated
+  }
+
+  private async exitAndDrain(): Promise<void> {
+    // Wake guests and close descriptors first so parked PTY reads can finish.
     this.retireAllLanes(true)
     await this.wasiExt.closeAll().catch(() => {})
-    await this.processTable.exitAll()
-    await Promise.allSettled(Array.from(this.inFlightPromises))
+    try {
+      await this.processTable.exitAll()
+    } finally {
+      await this.drain()
+    }
   }
 
   private trackRetiringTask(laneId: number, task: Promise<void>): void {
