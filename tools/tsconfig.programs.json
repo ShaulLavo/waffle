@@ -20,6 +20,7 @@
   "include": [
     "*.ts",
     "program-locales/**/*.ts",
+    "rust-sdk/**/*.ts",
     "wafflify/**/*.ts",
     "../packages/base/src",
     "../packages/coreutils/src/index.ts",

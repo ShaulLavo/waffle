@@ -77,6 +77,7 @@ jobs:
           base: ${{ github.ref }}
           filters: |
             relay:
+              - "tools/rust-sdk/**"
               - ".github/workflows/ci.yml"
               - ".github/workflows/relay-image.yml"
               - ".github/workflows/release.yml"
@@ -1004,6 +1005,7 @@ jobs:
               - "packages/waffle/tooling/network-translator/**"
               - "packages/waffle/browser/net/**"
             libc:
+              - "tools/rust-sdk/**"
               - ".github/actions/setup-wasmtime/**"
               - ".github/actions/program-optimizer/action.yml"
               - ".github/workflows/ci.yml"
@@ -3262,6 +3264,13 @@ jobs:
       - name: Allow unprivileged user namespaces
         if: needs.artifacts.outputs.libc == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run mixed C and Rust Unix commands on both Waffle memory profiles
+        if: needs.artifacts.outputs.libc == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          bun tools/rust-sdk/install-nightly.ts
+          bun run test:rust-sdk
       # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines,
       # then under Node through nodeWorkers() against the packed package.
       - run: bun run test:libc

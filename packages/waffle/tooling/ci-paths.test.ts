@@ -713,6 +713,8 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
 })
 
 test("the native WASI command harness and shared command-cwd startup inputs select libc qualification", () => {
+  expect(selected("libc", "tools/rust-sdk/mixed/src/main.rs")).toBe(true)
+  expect(selected("libc", "tools/rust-sdk/target.ts")).toBe(true)
   expect(selected("libc", "tools/program-wasi-command.ts")).toBe(true)
   expect(selected("libc", "tools/program-build-tools.ts")).toBe(true)
   expect(selected("libc", "tools/tar-gz.ts")).toBe(true)
