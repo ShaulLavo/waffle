@@ -72,6 +72,8 @@ export interface LogicalStopStore {
   readonly pendingStops: Set<number>
   /** Edge-trigger set of previously non-orphaned `"${sid}:${pgid}"` groups. */
   readonly nonOrphanedGroups: Set<string>
+  /** Reconsider a deferred fork after continue or cancellation of an incomplete stop. */
+  onResume?: (logicalPid: number) => void
   nextStopToken: number
   /** Optional owner hook resolving an active `imageKey` to its live directory row. */
   resolveImageRow?: (imageKey: number) => DirectoryProcess | undefined
@@ -540,6 +542,7 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   root.threads?.settleLogical(logicalPid)
   wakeDirectory(root.directory)
   root.ttys.onProcessContinued(logicalPid, new Set())
+  store.onResume?.(logicalPid)
 }
 
 const EMPTY_IMAGE_KEYS: ReadonlySet<number> = new Set()
@@ -595,6 +598,7 @@ export function resumeLogicalStop(
   }
   wakeDirectory(root.directory)
   root.ttys.onProcessContinued(logicalPid, interruptedImageKeys)
+  if (existing) store.onResume?.(logicalPid)
   return existing !== undefined
 }
 

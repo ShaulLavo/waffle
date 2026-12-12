@@ -217,6 +217,12 @@ export type ServiceControlMessage =
       readonly retire?: boolean
     }
 
+/** The same main registration is installed after an ordinary launch or a successful restore. */
+export type MainRegistration = Omit<
+  Extract<ServiceControlMessage, { type: typeof OwnerControlType.IMAGE }>,
+  "type"
+>
+
 /** accepted: registered, or already registered; closed: registered and retired at once. */
 export type PipeNoticeDisposition = "accepted" | "closed" | "rejected"
 
