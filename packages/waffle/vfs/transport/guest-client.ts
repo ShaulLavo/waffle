@@ -1664,6 +1664,10 @@ export class VfsGuestClient {
     return this.calls.holds(fd)
   }
 
+  get inGrantScope(): boolean {
+    return this.calls.scoped
+  }
+
   invokeSync(
     opcode: number,
     flags: number,

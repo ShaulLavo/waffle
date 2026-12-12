@@ -1030,6 +1030,9 @@ export class Wasi {
     }
     if (empty) return 0
     if (at !== null) return this.opts.fs.write(file.handle, chunks, at)
+    // The kernel chooses append or cursor placement under the acquired description's lock.
+    // A guest-side flag read could belong to a slot replaced before WRITE arrives.
+    if (this.opts.fs.descriptorControl) return this.opts.fs.write(file.handle, chunks)
     const liveFlags = this.opts.fs.getFileFlags?.(file.handle)
     const isAppend = liveFlags !== undefined ? (liveFlags & FDFLAG_APPEND) !== 0 : file.append
     if (isAppend) {

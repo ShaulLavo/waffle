@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
-import { RIGHT_FD_READ } from "../core/rights.js"
+import { FDFLAG_APPEND } from "../core/fd-flags.js"
+import { RIGHT_FD_READ, RIGHT_FD_SEEK, RIGHT_FD_WRITE } from "../core/rights.js"
+import { CooperativeOpenRecord, Iovec } from "../core/wasi/layout.js"
 import { Filestat } from "../core/wasi/filestat.js"
 import { FT_DIR, O_CREAT, O_EXCL } from "../core/wasi/preview1-flags.js"
 import { OpenAccess } from "../core/open-access.js"
@@ -26,6 +28,9 @@ const preview1 = guestModule("wasi_snapshot_preview1", [
   },
   { name: "fd_close", parameters: ["i32"] },
   { name: "fd_renumber", parameters: ["i32", "i32"] },
+  { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
+  { name: "fd_pread", parameters: ["i32", "i32", "i32", "i64", "i32"] },
+  { name: "path_create_directory", parameters: ["i32", "i32", "i32"] },
   { name: "fd_filestat_get", parameters: ["i32", "i32"] },
   { name: "path_filestat_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
 ])
@@ -46,9 +51,7 @@ const profile = guestModule("runtime_fs", [
   { name: "umask", parameters: ["i32", "i32"] },
 ])
 
-/** A renumbers a regular file with no path rights over B's root. No lookup through
- * the replacement could produce the original result, even if it ignored rights. */
-function withReplacement(run: (b: KernelLane, replace: () => void) => void, close = false): void {
+function withLanes(run: (a: KernelLane, b: KernelLane) => void): void {
   const identity = createTestVfsIdentity()
   const a = createKernelLane(connectTestVfsIdentity(identity), preview1)
   let sibling: KernelLane | undefined
@@ -59,6 +62,20 @@ function withReplacement(run: (b: KernelLane, replace: () => void) => void, clos
       { sibling: true, profile, snapshotInherited: true },
     )
     sibling = b
+    run(a, b)
+  } finally {
+    try {
+      sibling?.dispose()
+    } finally {
+      a.dispose()
+    }
+  }
+}
+
+/** A renumbers a regular file with no path rights over B's root. No lookup through
+ * the replacement could produce the original result, even if it ignored rights. */
+function withReplacement(run: (b: KernelLane, replace: () => void) => void, close = false): void {
+  withLanes((a, b) => {
     a.fs.writeFile("/file", contents)
     new Uint8Array(a.memory.buffer, PATH).set(encoder.encode(filename))
     expect(a.call("path_open", ROOT, 0, PATH, filename.length, 0, RIGHT_FD_READ, 0n, 0, OUT)).toBe(
@@ -75,14 +92,112 @@ function withReplacement(run: (b: KernelLane, replace: () => void) => void, clos
     })
     expect(replaced).toBe(true)
     expect(b.wasi.descriptors.get(ROOT)?.resource.kind).toBe("file")
-  } finally {
-    try {
-      sibling?.dispose()
-    } finally {
-      a.dispose()
-    }
-  }
+  })
 }
+
+const IO = 240
+const DATA = 256
+const fileRights = RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_WRITE
+
+function openFile(lane: KernelLane, name: string, flags = 0): number {
+  new Uint8Array(lane.memory.buffer, PATH).set(encoder.encode(name))
+  expect(lane.call("path_open", ROOT, 0, PATH, name.length, 0, fileRights, 0n, flags, OUT)).toBe(0)
+  return new DataView(lane.memory.buffer).getUint32(OUT, true)
+}
+
+function iovec(lane: KernelLane, length: number): Uint8Array {
+  const view = new DataView(lane.memory.buffer)
+  view.setUint32(IO, DATA, true)
+  view.setUint32(IO + Iovec.BufLen, length, true)
+  return new Uint8Array(lane.memory.buffer, DATA, length)
+}
+
+function readAtStart(lane: KernelLane, fd: number, expected: string): void {
+  const data = iovec(lane, expected.length)
+  data.fill(0)
+  expect(lane.call("fd_pread", fd, IO, 1, 0n, OUT)).toBe(0)
+  expect(new DataView(lane.memory.buffer).getUint32(OUT, true)).toBe(data.length)
+  expect(data).toEqual(encoder.encode(expected))
+}
+
+function withFiles(run: (b: KernelLane, fd: number, replace: () => void) => void): void {
+  withLanes((a, b) => {
+    a.fs.writeFile("/first", encoder.encode("abc"))
+    a.fs.writeFile("/next", encoder.encode("xyz"))
+    const next = openFile(a, "next")
+    const fd = openFile(b, "first", FDFLAG_APPEND)
+    run(b, fd, () => expect(a.call("fd_renumber", next, fd)).toBe(0))
+  })
+}
+
+test("a replacement before the first write uses the replacement's cursor and append flag", () => {
+  withFiles((b, fd, replace) => {
+    const client = b.fs.client
+    const append = client.appendvSync.bind(client)
+    const write = client.writevSync.bind(client)
+    client.appendvSync = (...args) => {
+      replace()
+      return append(...args)
+    }
+    client.writevSync = (...args) => {
+      replace()
+      return write(...args)
+    }
+    iovec(b, 1).set(encoder.encode("Q"))
+    expect(b.call("fd_write", fd, IO, 1, OUT)).toBe(0)
+    expect(client.readFileSync("/first").bytes).toEqual(encoder.encode("abc"))
+    expect(client.readFileSync("/next").bytes).toEqual(encoder.encode("Qyz"))
+  })
+})
+
+test("a replacement before the first pread cannot populate the original inode's cache", () => {
+  withFiles((b, fd, replace) => {
+    const other = openFile(b, "first")
+    const client = b.fs.client
+    const read = client.readvSync.bind(client)
+    let reads = 0
+    client.readvSync = (...args) => {
+      if (++reads === 1) replace()
+      return read(...args)
+    }
+    readAtStart(b, fd, "xyz")
+    readAtStart(b, other, "abc")
+    readAtStart(b, other, "abc")
+    expect(reads).toBe(2)
+  })
+})
+
+test("a cooperative search keeps the nested parent when the guest root closes", () => {
+  withLanes((a, b) => {
+    new Uint8Array(a.memory.buffer, PATH).set(encoder.encode("sub"))
+    expect(a.call("path_create_directory", ROOT, PATH, 3)).toBe(0)
+    a.fs.writeFile("/leaf", encoder.encode("root"))
+    a.fs.writeFile("/sub/leaf", encoder.encode("deep"))
+    const path = "sub/leaf"
+    new Uint8Array(b.memory.buffer, PATH).set(encoder.encode(path))
+    const slots = b.fs.client.listSlots()
+    afterReply(b, VfsOpcode.STAT_AT, () => expect(a.call("fd_close", ROOT)).toBe(0))
+    expect(
+      b.profileCall(
+        "path_open_cooperative",
+        ROOT,
+        0,
+        PATH,
+        path.length,
+        0,
+        fileRights,
+        0n,
+        0,
+        -1n,
+        OUT,
+      ),
+    ).toBe(0)
+    const fd = new DataView(b.memory.buffer).getUint32(OUT + CooperativeOpenRecord.Value, true)
+    expect(fd).toBe(ROOT)
+    expect(b.fs.client.listSlots()).toEqual(slots)
+    readAtStart(b, fd, "deep")
+  })
+})
 
 /** Interleave a sibling operation immediately after a successful reply, still inside the call. */
 function afterReply(b: KernelLane, opcode: number, action: () => void): void {

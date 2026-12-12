@@ -39,6 +39,10 @@ export class CallScope {
     return this.#requirements
   }
 
+  get scoped(): boolean {
+    return this.#requirements.length > 0
+  }
+
   holds(fd: number): boolean {
     for (let i = 0; i < this.#requirements.length; i++) {
       if (this.#requirements[i]!.fd === fd) return true

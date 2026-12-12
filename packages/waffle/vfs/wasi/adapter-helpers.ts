@@ -297,13 +297,18 @@ export interface OpenedFd {
   readonly description?: SlotDescription
 }
 
-export function encodeRelativeOpenFlags(options: RelativeOpenOptions): number {
+export function encodeRelativeOpenFlags(
+  options: RelativeOpenOptions,
+  inGrantScope: boolean,
+): number {
   let flags = encodeIntentOpenFlags(options.access, options)
   if (options.directory) flags |= OpenFlagBit.DIRECTORY
   if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW
   if (options.rooted) flags |= OpenFlagBit.ROOTED
   if (options.emptyPath) flags |= OpenFlagBit.EMPTY_PATH
-  if (options.runtime) flags |= OpenFlagBit.RUNTIME
+  // Only the granted result of a guest open belongs in the guest table. Its temporary
+  // parent and leaf must never take the number of a directory still held by the call.
+  if (options.runtime || (inGrantScope && !options.grant)) flags |= OpenFlagBit.RUNTIME
   return flags
 }
 
