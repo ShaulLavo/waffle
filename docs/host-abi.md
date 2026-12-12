@@ -2755,18 +2755,23 @@ Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYP
 `SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`; on datagram sockets `SO_BROADCAST` `6`, which reads `0` and
 refuses `1` with `EOPNOTSUPP`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`, TCP only), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
-non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. A send whose socket's
-sends are shut fails with `EPIPE` even when it is empty, as Linux checks that before the size;
-a connected socket's empty send returns 0. Broken socket writes and non-empty broken pipe writes
-through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and `runtime_net.send` without
-`MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are discarded on non-main threads
-and host diagnostic writes). An empty write on such a socket through `Wasi.fd_write`,
-`Wasi.sock_send` or `runtime_net.send` fails with `EPIPE` and raises `SIGPIPE` as well, as Linux's
-`write` on a socket reaches `sendmsg`; an empty pipe write returns 0, as `pipe_write` does for no
-bytes. `runtime_proc.write` returns 0 for any empty write before it looks at the descriptor, so it
-neither fails nor raises `SIGPIPE`. Preview 1 uses `fd_write` for both `write` and `writev`. When all vectors
-are empty, Waffle libc checks the descriptor with `fd_fdstat_get` and returns zero for a writable
-descriptor without calling `fd_write`. This preserves the different Linux results for the two calls.
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling.
+
+An empty socket write reaches the send operation through `Wasi.fd_write`, `Wasi.sock_send`,
+`runtime_proc.write` and `runtime_net.send`. It returns 0 on a healthy stream. A TCP socket that
+has never connected reports `EPIPE`, as does a stream after `SHUT_WR`. After a TCP reset, the
+first write reports any pending `ECONNRESET` without a signal. Once that error is consumed,
+even an empty write fails with `EPIPE`. An empty pipe write returns 0 even when the last reader
+has closed.
+
+On `EPIPE`, kernel socket writes and non-empty pipe writes raise `SIGPIPE` on the main thread,
+subject to the signal mask and disposition. `MSG_NOSIGNAL` suppresses the signal. Other threads
+and host diagnostic writes discard it. [Preview 1 launch sockets](#preview-1-launch-sockets)
+return the error without raising a signal.
+
+Preview 1 uses `fd_write` for both `write` and `writev`. When all vectors are empty, Waffle
+libc checks the descriptor with `fd_fdstat_get` and returns zero for a writable descriptor
+without calling `fd_write`. This preserves the different Linux results for the two calls.
 
 ### Outbound egress
 
