@@ -1866,6 +1866,21 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(matrix).toContain('engines: ["--page-controls", "chromium"]')
 })
 
+test("Programs restores only Bun timing data and keeps all shared tool tests selected", () => {
+  const timingFile = ".build/program-tool-timings.json"
+  const cache = programsSteps.findIndex((step) => step.id === "program-tool-timings")
+  const tests = programsSteps.findIndex((step) => step.name === "Run shared program tool tests")
+  expect(cache).toBeGreaterThan(0)
+  expect(cache).toBeLessThan(tests)
+  expect(programsSteps[cache]?.uses).toBe("actions/cache@v4")
+  expect(programsSteps[cache]?.if).toBe("needs.artifacts.outputs.programs == 'true'")
+  expect(programsSteps[tests]?.if).toBe(programsSteps[cache]?.if)
+  expect(record(programsSteps[cache]?.with).path).toBe(timingFile)
+  expect(programsSteps[tests]?.run).toBe(
+    `bun run programs:tools -- --timings=${timingFile} --update-timings scripts/program-release.test.ts scripts/program-registry.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts`,
+  )
+})
+
 test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-checked native oracle in PR CI", () => {
   const gitWasiScratch = programsSteps.findIndex(
     (step) => step.name === "Set run-owned git-wasi scratch root",
