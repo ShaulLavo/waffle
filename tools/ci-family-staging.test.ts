@@ -6,7 +6,7 @@ import { launchedFiles, SCRIPT_FILE, tracked } from "./ci-script-files.ts"
 import { YAML } from "bun"
 import { expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -80,9 +80,12 @@ function resolveImport(from: string, specifier: string): string | undefined {
     const candidates = [base, base.replace(/\.js$/, ".ts"), `${base}.ts`, `${base}/index.ts`]
     return candidates.find((path) => SCRIPT_FILE.test(path) && tracked.has(path))
   }
-  const directory = packageDirectories.get(specifier)
-  const index = directory && `${directory}/src/index.ts`
-  return index && tracked.has(index) ? index : undefined
+  const name = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/")
+  const directory = packageDirectories.get(name)
+  if (!directory) return
+  // Resolve as a package self-reference. Some workspaces have no link in the root node_modules.
+  const target = relative(root, Bun.resolveSync(specifier, join(root, directory)))
+  return SCRIPT_FILE.test(target) && tracked.has(target) ? target : undefined
 }
 
 /** The staged families whose index `files` load, following workspace source imports. */
@@ -223,6 +226,20 @@ test("the step scan follows package scripts and package imports to the family in
   expect(loads("bun run programs:gh")).toEqual([])
   const staged = Object.values(stagingSteps).flatMap((families) => Object.keys(families))
   expect(staged.toSorted()).toEqual(Array.from(stagedFamilyIndexes.values()).toSorted())
+})
+
+test("Python's install export loads the staged index but its payload export does not", () => {
+  const caller = "packages/python/test/qualification.ts"
+  const install = "packages/python/src/install.ts"
+  const payload = "packages/python/src/python-payload.ts"
+  expect(resolveImport(caller, "@waffle-os/python/install")).toBe(install)
+  expect(resolveImport(caller, "@waffle-os/python/payload")).toBe(payload)
+  const early = (file: string) =>
+    unstagedLoads("browser-webkit", [{ name: "Early", run: `bun ${file}` }])
+  expect(early(install)).toEqual([
+    'browser-webkit: "Early" loads the python index before it is staged',
+  ])
+  expect(early(payload)).toEqual([])
 })
 
 test("every CI step that loads a family index runs after the family is staged", () => {
