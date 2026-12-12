@@ -1,3 +1,4 @@
+import { exportsBySlot, selectForClone } from "./fd-selection.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { LockIdentity, VfsLockManager } from "../locks.js"
@@ -242,6 +243,15 @@ export class CanonicalOfd {
     this.pinRegistry = options?.pinRegistry
     this.onLastFdClosed = options?.onLastFdClosed
     this.onLastRef = options?.onLastRef
+  }
+
+  /** The open mode shared by every duplicate, independent of a slot's attenuated rights. */
+  get access(): VfsOpenFile["access"] {
+    const res = this.resource
+    if (res.kind === OfdResourceKind.VFS) return res.file.access
+    if (res.kind !== OfdResourceKind.PIPE_END) return OpenAccess.READWRITE
+    if (res.fifo) return res.fifo.access
+    return res.direction === PipeDirection.READ ? OpenAccess.READ : OpenAccess.WRITE
   }
 
   /** Attach default pin registry and close/drop callbacks when installed into a context table. */
@@ -497,16 +507,9 @@ export interface FdSlotReservation {
 }
 
 function accessStatusBits(ofd: CanonicalOfd): number {
-  const res = ofd.resource
-  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
-    return STATUS_FLAG_RDWR
-  }
-  if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
-  }
-  if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR
-  if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY
-  if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
+  const access = ofd.access
+  if (access === OpenAccess.READ) return STATUS_FLAG_RDONLY
+  if (access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
   return STATUS_FLAG_RDWR
 }
 
@@ -538,21 +541,6 @@ export interface ProcessFdTableOptions {
  * refcounted OFDs, enforces POSIX close-any record-lock release, and supports atomic `fork`.
  */
 const EMPTY_DIRTY_SLOTS: ReadonlySet<number> = new Set()
-
-/** Refuse spawn targets that are not one distinct non-negative fd per cloned entry. */
-function requireDistinctTargets(targets: readonly number[], count: number): void {
-  if (targets.length !== count) {
-    throw new VfsErrnoError(Errno.EINVAL, "Spawn targets do not match the cloned descriptors")
-  }
-  const seen = new Set<number>()
-  for (let index = 0; index < targets.length; index++) {
-    const target = targets[index]!
-    if (!Number.isInteger(target) || target < 0 || seen.has(target)) {
-      throw new VfsErrnoError(Errno.EINVAL, `Invalid spawn target descriptor ${target}`)
-    }
-    seen.add(target)
-  }
-}
 
 export class ProcessFdTable {
   readonly lockOwnerPid: number
@@ -1416,23 +1404,7 @@ export class ProcessFdTable {
     const limit = options.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS
-    if (fds.length > limit) {
-      throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached")
-    }
-    const expectedIncarnations = options.expectedIncarnations
-    const entries = fds.map((fd, index) => {
-      const entry = this.require(fd)
-      const expectedInc = expectedIncarnations?.[index]
-      if (expectedInc !== undefined && expectedInc !== 0 && entry.slotIncarnation !== expectedInc) {
-        throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`)
-      }
-      if (!this.exportsBySlot(entry)) {
-        throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
-      }
-      return entry
-    })
-    const targets = options.targets ?? Array.from(fds, (_fd, index) => index)
-    requireDistinctTargets(targets, fds.length)
+    const { entries, targets } = selectForClone(this, fds, options, limit)
     return this.retainInto(entries, targets, {
       lockOwnerPid: options.lockOwnerPid,
       slotTable: options.slotTable,
@@ -1475,7 +1447,7 @@ export class ProcessFdTable {
       if (seen.has(fd)) continue
       seen.add(fd)
       const entry = this.require(fd)
-      if (!this.exportsBySlot(entry)) {
+      if (!exportsBySlot(this, entry)) {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
       }
       entries.push(entry)
@@ -1488,16 +1460,6 @@ export class ProcessFdTable {
       onLastRef: options.onLastRef ?? this.onLastRef,
       endpointHolds: this.holdHooks,
     })
-  }
-
-  /**
-   * Whether a spawn or exec may clone `entry` by its slot: a VFS, socket, ring-held, or FIFO
-   * description. Any other endpoint reaches a child only through the lane that bound it.
-   */
-  private exportsBySlot(entry: ProcessFdEntry): boolean {
-    const kind = entry.ofd.resource.kind
-    if (kind === OfdResourceKind.VFS || kind === OfdResourceKind.SOCKET_END) return true
-    return this.relaysBySlot(entry.ofd)
   }
 
   /**
@@ -1531,17 +1493,29 @@ export class ProcessFdTable {
    * child holds its own. One reservation per description, in clone order and one at a time, so two
    * reservations for `pid` on one pipe never race in the kernel; none once `child` exited. A FIFO
    * end keeps its ring reservation on the description, not here, so the child shares it and takes
-   * none. Rejects with `ENOTSUP` for a context that runs for no task, which has no pid to reserve
+   * none. An exec can reserve from `reserved` before the child has slots. Its final snapshot
+   * retires unused reservations and inherits only newly needed references. Rejects with
+   * `ENOTSUP` for a context that runs for no task, which has no pid to reserve
    * for; the caller retires `child`, which releases what was inherited.
    */
-  async inheritHolds(child: ProcessFdTable, pid: number, keep?: readonly number[]): Promise<void> {
+  async inheritHolds(
+    child: ProcessFdTable,
+    pid: number,
+    keep?: readonly number[],
+    reserved?: readonly ProcessFdEntry[],
+  ): Promise<void> {
     const hooks = this.holdHooks
     if (!hooks) return
-    const sources = this.inheritedSources(child, keep)
+    const sources = this.inheritedSources(child, keep, reserved)
     if (sources.length === 0) return
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
     }
+    // Retirement can detach the table during a reservation. Join the late release
+    // through reclaimed(), never from inside the section that holds its IO pins.
+    const fullFork = child.staged && keep === undefined && this.lockOwnerPid !== child.lockOwnerPid
+    const taking = fullFork ? Promise.withResolvers<void>() : undefined
+    if (taking) child.trackReclaim(taking.promise)
     for (const { ofd } of sources) ofd.pinIo()
     let next = 0
     try {
@@ -1549,17 +1523,25 @@ export class ProcessFdTable {
         const { ofd, source } = sources[next]!
         const holdId = allocateDescriptionId()
         const ring = await hooks.inherit(source, pid, holdId)
-        child.holdInherited(ofd, {
-          ...source,
-          ring: { ...ring, directoryWake: source.ring.directoryWake },
-          holdId,
-        })
+        child.holdInherited(
+          ofd,
+          {
+            ...source,
+            ring: { ...ring, directoryWake: source.ring.directoryWake },
+            holdId,
+          },
+          reserved !== undefined,
+        )
         // Past this one before its unpin settles, so a rejected unpin never runs twice.
         next++
         await ofd.unpinIo()
       }
     } finally {
-      for (let index = next; index < sources.length; index++) await sources[index]!.ofd.unpinIo()
+      try {
+        for (let index = next; index < sources.length; index++) await sources[index]!.ofd.unpinIo()
+      } finally {
+        taking?.resolve()
+      }
     }
   }
 
@@ -1570,14 +1552,15 @@ export class ProcessFdTable {
   private inheritedSources(
     child: ProcessFdTable,
     keep: readonly number[] | undefined,
+    reserved: readonly ProcessFdEntry[] | undefined,
   ): { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] {
     const sources: { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] = []
     const kept = keep === undefined ? undefined : new Set(keep)
     const seen = new Set<CanonicalOfd>()
-    for (const entry of child.entries.values()) {
+    for (const entry of reserved ?? child.entries.values()) {
       if (kept !== undefined && !kept.has(entry.fd)) continue
       const ofd = entry.ofd
-      const source = seen.has(ofd) ? undefined : this.ringOf(ofd)
+      const source = seen.has(ofd) || child.holds?.holds(ofd) ? undefined : this.ringOf(ofd)
       if (!source) continue
       seen.add(ofd)
       sources.push({ ofd, source })
@@ -1590,19 +1573,25 @@ export class ProcessFdTable {
    * failed gives back what it took, whether or not its pid lives on.
    */
   retireHolds(): void {
-    this.holds?.retireAll()
+    this.holds?.retireAll((release) => this.trackReclaim(release))
   }
 
   /**
    * Hold an inherited ring reference for `ofd`. A table that exited or dropped every slot of `ofd`
    * while the reference was being reserved retires it at once, so it never leaks.
    */
-  private holdInherited(ofd: CanonicalOfd, held: HeldPipeRing): void {
-    if (!this.exited && this.holds && this.slotsOf(ofd) > 0) {
+  private holdInherited(ofd: CanonicalOfd, held: HeldPipeRing, reserved: boolean): void {
+    if (!this.exited && this.holds && (reserved || this.slotsOf(ofd) > 0)) {
       this.holds.hold(ofd, held)
       return
     }
-    this.holdHooks?.retire({ ...held, unpinned: ofd.whenUnpinned() })
+    const release = this.holdHooks?.retire({ ...held, unpinned: ofd.whenUnpinned() })
+    if (release) this.trackReclaim(release)
+  }
+
+  /** A sibling may have closed or replaced a pipe end after exec reserved its ring. */
+  finishExecHolds(): void {
+    this.holds?.releaseUnused()
   }
 
   /**
@@ -1756,7 +1745,7 @@ export class ProcessFdTable {
   }): ProcessFdEntry[] {
     this.exited = true
     this.deferredLockReleases.clear()
-    if (options?.retireHolds) this.holds?.retireAll()
+    if (options?.retireHolds) this.retireHolds()
     else this.holds?.forget()
     const all = Array.from(this.entries.values())
     this.entries.clear()

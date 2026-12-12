@@ -57,8 +57,8 @@ function withPublisherFilesystemWorker(expected: string[]) {
 function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false'
   expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2)
-  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted, STAMP_WITNESS, jobStop, jobStopAck, sigchldFlags, sigchldInfo, the arbiter, the run state and the filesystem context.
-  const directoryBytes = 32 + 1024 * (104 + START_DIAGNOSTIC_WORDS) * 8
+  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted, STAMP_WITNESS, jobStop, jobStopAck, sigchldFlags, sigchldInfo, the arbiter, run state, filesystem context, memory size, controlling terminal, CPU counters and four secondary task ids.
+  const directoryBytes = 32 + 1024 * (113 + START_DIAGNOSTIC_WORDS) * 8
   const events = expected.map((event) =>
     event.replace(
       oldDirectory,
@@ -226,10 +226,10 @@ function give(events: string[], purposes: readonly string[], descriptor: Descrip
   for (const purpose of purposes)
     for (const outcome of outcomes) events.push(allocation(purpose, descriptor, outcome))
 }
-/** Each adopted runtime root allocates one fixed 4 KiB shared TTY slot table. */
+/** Each adopted runtime root allocates the 4 KiB TTY readiness table and 64 group words together. */
 function withRootTtyTables(expected: string[]) {
   const events = expected.slice()
-  give(events, ["connection"], fixed(4096))
+  give(events, ["connection"], fixed(4096 + 64 * 8))
   events.sort()
   return events
 }

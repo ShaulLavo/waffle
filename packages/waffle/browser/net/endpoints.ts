@@ -5,6 +5,7 @@ import {
   EAGAIN,
   EALREADY,
   EBADF,
+  ECONNABORTED,
   ECONNREFUSED,
   ECONNRESET,
   EINVAL,
@@ -367,14 +368,19 @@ export class KernelSocketEndpoint {
   shutRd = false
   shutWr = false
   peerEnded = false
-  /** A TCP connect was refused or failed, which shuts both directions until the next connect. */
-  connectFailed = false
-  peerReset = false
   /**
-   * The peer closed its socket. A Unix stream peer's close shuts both directions here; a TCP
-   * peer's close leaves this end open until a write draws the peer's reset, as in Linux.
+   * A TCP connect failed after returning, which shuts both directions until the next connect
+   * reports it, as Linux's connect leaves a socket whose SYN drew a reset.
    */
-  peerClosed = false
+  connectFailed = false
+  /**
+   * A shutdown after a failed connect, as Linux's `inet_shutdown` moves a connecting socket to
+   * `SS_DISCONNECTING`: every later connect fails `EINVAL`, and the failure stays in `SO_ERROR`.
+   */
+  connectShut = false
+  peerReset = false
+  /** A Unix stream peer's close shuts both directions even without a reset. */
+  private unixPeerClosed = false
   /** A connection whose listener closed before accepting it; its close resets the peer. */
   abandoned = false
   fdsClosed = false
@@ -437,6 +443,17 @@ export class KernelSocketEndpoint {
 
   get currentBacklogLimit(): number {
     return this.backlogLimit
+  }
+
+  /** A failed TCP attempt still owns the socket after SO_ERROR is read. Only connect can
+   * acknowledge it, and shutdown after refusal prevents reuse altogether (Linux inet_listen). */
+  canListen(): boolean {
+    if (this.connectFailed || this.connectShut) return false
+    return (
+      this.state === SocketState.Unbound ||
+      this.state === SocketState.Bound ||
+      this.state === SocketState.Listening
+    )
   }
 
   /** Atomically return and clear sticky pending `SO_ERROR`. */
@@ -666,7 +683,7 @@ export class KernelSocketEndpoint {
 
   /** A reset, or a Unix stream peer's close, shuts both directions, as Linux's SHUTDOWN_MASK. */
   private bothShut(): boolean {
-    return this.peerReset || (this.peerClosed && this.domain === NetDomain.UNIX)
+    return this.peerReset || this.unixPeerClosed
   }
 
   /** Sends are shut, by `SHUT_WR` or by both directions shutting: Linux's SEND_SHUTDOWN. */
@@ -718,7 +735,7 @@ export class KernelSocketEndpoint {
         this.notifyChange()
       },
       peerClosed: (reset) => {
-        this.peerClosed = true
+        if (this.domain === NetDomain.UNIX) this.unixPeerClosed = true
         if (reset) this.resetByPeer()
         this.notifyChange()
       },
@@ -812,6 +829,29 @@ export class KernelSocketEndpoint {
       },
     }
     return { sink, attempt }
+  }
+
+  /**
+   * A loopback connect the namespace refused. Linux's connect sends a SYN and the reset comes back
+   * after it returns, so the attempt fails as an outbound one does: a nonblocking connect returns
+   * `EINPROGRESS` with the error in `SO_ERROR` and both directions shut, and a blocking one takes
+   * the error back through `disconnectFailedConnect`.
+   */
+  refuseConnect(errno: number): ConnectResult {
+    this.setSoError(errno)
+    this.connectFailed = true
+    this.notifyChange()
+    const attempt: ConnectAttempt = { outcome: { kind: ConnectOutcome.Failed, errno } }
+    return { kind: ConnectOutcome.Pending, attempt }
+  }
+
+  /**
+   * Linux's `tcp_disconnect` after a failed connect: take the pending error and reopen both
+   * directions, leaving a socket that was never connected.
+   */
+  disconnectFailedConnect(): number {
+    this.connectFailed = false
+    return this.takeSoError()
   }
 
   /** Abort and disarm an in-flight blocking outbound connect attempt (I10 cancel-before-effect). */
@@ -989,13 +1029,10 @@ export class KernelSocketEndpoint {
       return { kind: SocketCallResult.Error, errno: ENOTCONN }
     // A pending error went first, through takeSendError; a socket whose sends are shut fails EPIPE.
     if (this.sendsShut()) return { kind: SocketCallResult.Error, errno: EPIPE }
-    // A TCP peer that closed takes the bytes and answers with a reset, as Linux's peer does.
-    if (this.peerClosed && this.domain !== NetDomain.UNIX) {
-      this.resetByPeer()
-      this.notifyChange()
-      return { kind: SocketCallResult.Sent, count: bytes.byteLength }
-    }
-    const written = this.transport.socket.write(bytes)
+    const written =
+      this.transport.kind === "loopback" && this.domain !== NetDomain.UNIX
+        ? this.transport.socket.writeTcp(bytes)
+        : this.transport.socket.write(bytes)
     if (written === AGAIN) return { kind: SocketCallResult.Again }
     if (written === TCP_PIPE) return { kind: SocketCallResult.Error, errno: EPIPE }
     if (written === TCP_RESET) {
@@ -1011,6 +1048,7 @@ export class KernelSocketEndpoint {
     if (how !== NetShutdownHow.RD && how !== NetShutdownHow.WR && how !== NetShutdownHow.RDWR) {
       return EINVAL
     }
+    if (this.connectFailed) this.connectShut = true
     if (this.state !== SocketState.Connected) return ENOTCONN
     if (how === NetShutdownHow.RD || how === NetShutdownHow.RDWR) {
       this.shutRd = true
@@ -1280,8 +1318,7 @@ export class KernelSocketTable {
   listen(endpoint: KernelSocketEndpoint, backlog: number): number {
     if (this.disposed || endpoint.fdsClosed) return EBADF
     if (endpoint.datagram) return ENOTSUP
-    if (endpoint.state === SocketState.Connected || endpoint.state === SocketState.Connecting)
-      return EINVAL
+    if (!endpoint.canListen()) return EINVAL
     if (endpoint.state === SocketState.Unbound) {
       if (endpoint.domain === NetDomain.UNIX) return EINVAL
       const autoBindAddr: KernelSocketAddr =
@@ -1328,9 +1365,17 @@ export class KernelSocketTable {
       return { kind: SocketCallResult.Error, errno: EISCONN }
     if (endpoint.state === SocketState.Connecting)
       return { kind: SocketCallResult.Error, errno: EALREADY }
-    if (endpoint.state === SocketState.Listening)
+    if (endpoint.state === SocketState.Listening || endpoint.connectShut)
       return { kind: SocketCallResult.Error, errno: EINVAL }
-    if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) {
+    // Linux's __inet_stream_connect: a connect after a failed attempt reports that failure, or
+    // ECONNABORTED once SO_ERROR took it, and leaves the socket unconnected for the next connect.
+    if (endpoint.connectFailed) {
+      return {
+        kind: SocketCallResult.Error,
+        errno: endpoint.disconnectFailedConnect() || ECONNABORTED,
+      }
+    }
+    if (!Number.isInteger(addr.port) || addr.port < 0 || addr.port > 65535) {
       return { kind: SocketCallResult.Error, errno: ECONNREFUSED }
     }
     if (
@@ -1358,12 +1403,12 @@ export class KernelSocketTable {
         sourceLocal,
         egress,
       )
+      // A closed port's reset, port zero's included, comes after connect returns. A full backlog
+      // refuses at once, so a retry connects as soon as the listener has room.
+      if (connected === TCP_REFUSED) return endpoint.refuseConnect(ECONNREFUSED)
       if (typeof connected === "number") {
-        const errno = mapTcpConnectStatus(connected)
-        if (errno === ECONNREFUSED) endpoint.connectFailed = true
-        return { kind: SocketCallResult.Error, errno }
+        return { kind: SocketCallResult.Error, errno: mapTcpConnectStatus(connected) }
       }
-      endpoint.connectFailed = false
       endpoint.setTransport({ kind: "loopback", socket: connected.socket })
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local)
       endpoint.peerAddr = peerAddrToKernel(endpoint.domain, connected.peer)
@@ -1371,6 +1416,7 @@ export class KernelSocketTable {
       endpoint.notifyChange()
       return { kind: SocketState.Connected }
     }
+    if (addr.port === 0) return { kind: SocketCallResult.Error, errno: ECONNREFUSED }
     const outboundConnect = egress?.connect
     if (!outboundConnect) return { kind: SocketCallResult.Error, errno: ENETUNREACH }
     // External NetConnect has no source-bind contract; refuse bound outbound connects honestly
@@ -1385,7 +1431,6 @@ export class KernelSocketTable {
       names,
     )
     endpoint.setTransport({ kind: "outbound", socket: outbound })
-    endpoint.connectFailed = false
     endpoint.state = SocketState.Connecting
     outbound.start(outboundConnect)
     return { kind: ConnectOutcome.Pending, attempt }

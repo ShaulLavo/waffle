@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 uu_cat = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b" }
+uu_dd = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b" }
 uu_head = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b" }
 uu_mkdir = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b" }
 uu_seq = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a547742a994b58aef0ccd036198b" }
@@ -20,6 +21,7 @@ uucore = { git = "https://github.com/uutils/coreutils", rev = "07763857f6b9a5477
 [patch."https://github.com/uutils/coreutils"]
 uucore = { path = "../../.sources/utilities/src/uucore" }
 uu_cat = { path = "../../.sources/utilities/src/uu/cat" }
+uu_dd = { path = "../../.sources/utilities/src/uu/dd" }
 uu_head = { path = "../../.sources/utilities/src/uu/head" }
 uu_mkdir = { path = "../../.sources/utilities/src/uu/mkdir" }
 uu_tail = { path = "../../.sources/utilities/src/uu/tail" }

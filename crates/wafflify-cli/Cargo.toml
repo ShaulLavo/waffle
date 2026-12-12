@@ -11,6 +11,10 @@ publish.workspace = true
 name = "wafflify"
 path = "src/main.rs"
 
+[[example]]
+name = "measure"
+test = true
+
 [dependencies]
 wafflify = { path = "../wafflify" }
 serde_json = { workspace = true }

@@ -118,9 +118,15 @@ export interface OpenFile {
   close(): Promise<void>
 }
 
+/**
+ * One file's bytes as they were when the reader was opened. Memory and IndexedDB/OPFS storage keep
+ * those bytes while the reader is open. A filesystem that cannot, such as a host directory mount,
+ * fails `read` with `ESTALE` once the file changes; open a new reader to read the new bytes.
+ */
 export interface RevisionReader {
   readonly version: InodeVersion
   readonly size: bigint
+  /** Copy bytes from `offset`; fails with `ESTALE` when the filesystem no longer has this revision. */
   read(into: Uint8Array, offset: bigint): Promise<number>
   close(): Promise<void>
 }

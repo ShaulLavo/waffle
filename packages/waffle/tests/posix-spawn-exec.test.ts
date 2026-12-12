@@ -944,8 +944,8 @@ describe("S1c exact-table staging, preopen compaction, signals, and rollback", (
   })
 })
 
-describe("S1c exact-table exec descriptor compaction", () => {
-  test("drops FD_CLOEXEC, compacts implicit preopens keeping reduced rights, and rejects surviving sockets", () => {
+describe("S1c exact-table exec descriptor admission", () => {
+  test("describes surviving entries at their source numbers and rejects unsupported sockets", () => {
     const table = new DescriptorTable()
     const s0 = makeDummyStream("stdin")
     const s3 = makeDummyStream("cloexec")
@@ -981,13 +981,13 @@ describe("S1c exact-table exec descriptor compaction", () => {
 
     const plan = prepareExactExec(table)
     expect(plan.keptFds).toEqual([0, 4, 5])
-    expect(plan.entries.map((entry) => entry.fd)).toEqual([0, 3, 4])
-    expect(plan.entries[1]!.descriptor.preopen).toBe("/")
-    expect(plan.entries[1]!.descriptor.rightsBase).toBe(reduced)
-    expect(plan.entries[1]!.descriptor.rightsInheriting).toBe(RIGHT_FD_READ)
-    expect(plan.entries[2]!.descriptor.preopen).toBeUndefined()
+    expect(plan.entries.map((entry) => entry.fd)).toEqual([0, 4, 5])
+    expect(plan.entries[2]!.descriptor.preopen).toBe("/")
+    expect(plan.entries[2]!.descriptor.rightsBase).toBe(reduced)
+    expect(plan.entries[2]!.descriptor.rightsInheriting).toBe(RIGHT_FD_READ)
+    expect(plan.entries[1]!.descriptor.preopen).toBeUndefined()
 
-    // WorkerProcessClient.exec posts exactDescriptors: true and compacted bindings
+    // WorkerProcessClient.exec posts exactDescriptors: true and source numbers
     const posted: WorkerProcessMessage[] = []
     const transport = createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/work" })
     const codec: WorkerDescriptorCodec = {
@@ -1021,9 +1021,9 @@ describe("S1c exact-table exec descriptor compaction", () => {
     const execMsg = posted[0] as Extract<WorkerProcessMessage, { operation: "exec" }>
     expect(execMsg.transport.exactDescriptors).toBe(true)
     expect(execMsg.request.exactDescriptors).toBe(true)
-    expect(execMsg.transport.bindings.map((b) => b.fd)).toEqual([0, 3, 4])
-    expect(execMsg.transport.bindings[1]!.preopen).toBe("/")
-    expect(execMsg.transport.bindings[1]!.rightsBase).toBe(reduced)
+    expect(execMsg.transport.bindings.map((b) => b.fd)).toEqual([0, 4, 5])
+    expect(execMsg.transport.bindings[2]!.preopen).toBe("/")
+    expect(execMsg.transport.bindings[2]!.rightsBase).toBe(reduced)
 
     // Surviving socket is refused with ENOTSUP
     table.inherit(6, makeSocketDescriptor())
@@ -1088,11 +1088,12 @@ describe("S1c exact-table exec descriptor compaction", () => {
     const seenCwds: (string | undefined)[] = []
     const staging = new ExecStaging(
       {
-        stageSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
+        reserveSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
           seenCwds.push(cwd)
           return {
             identity: { contextKey: 99, laneId: 1 } as never,
             kernelFds: [],
+            populate: async () => undefined,
             publish: () => {},
             rollback: async () => {},
           }
@@ -1102,8 +1103,8 @@ describe("S1c exact-table exec descriptor compaction", () => {
       { discard: () => ({ discard: () => {} }) as never },
     )
     const sourceWithFs = { ...exactTransport, data: { filesystem: { contextKey: 10, laneId: 1 } } }
-    await staging.stage(explicitMsg.transport, sourceWithFs, [], () => true)
-    await staging.stage(exactMsg.transport, sourceWithFs, [], () => true)
+    await staging.reserve(explicitMsg.transport, sourceWithFs, [], () => true)
+    await staging.reserve(exactMsg.transport, sourceWithFs, [], () => true)
     expect(seenCwds).toEqual(["/explicit-target", undefined])
   })
 })
@@ -1993,6 +1994,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const sab1 = makeLaneSab(h.supervisor.ownerEpoch)
       const ch1 = new MessageChannel()
       h.ports.push(ch1.port1, ch1.port2)
+      await h.processTable.reserveExec(100, 301, { fds: [], streams: [] }, 0)
       const res1 = (await h.spawns.handle(
         {
           id: 0,
@@ -2001,7 +2003,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           sab: sab1,
           doorbellPort: ch1.port1,
           context: 301,
-          mode: "create",
+          mode: "adopt",
           sourceContext: 100,
           parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
@@ -2010,14 +2012,15 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       )) as { readonly stagedCwd: string | null } | undefined
       expect(res1).toEqual({ stagedCwd: "/real" })
 
-      // ExecStaging propagates stagedCwd into transport.cwd and StagedExecResult.
+      // ExecStaging propagates stagedCwd into transport.cwd and ReservedExec.
       const staging = new ExecStaging(
         {
-          stageSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
+          reserveSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
             expect(cwd).toBeUndefined()
             return {
               identity: { contextKey: 301, laneId: 51 } as never,
               kernelFds: [],
+              populate: async () => undefined,
               stagedCwd: res1?.stagedCwd,
               publish: () => {},
               rollback: async () => {},
@@ -2035,7 +2038,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
         exactDescriptors: true,
       }
-      const staged1 = await staging.stage(target1, source, [], () => true)
+      const staged1 = await staging.reserve(target1, source, [], () => true)
       expect(staged1.stagedCwd).toBe("/real")
       expect(target1.cwd).toBe("/real")
 
@@ -2046,6 +2049,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const sab2 = makeLaneSab(h.supervisor.ownerEpoch)
       const ch2 = new MessageChannel()
       h.ports.push(ch2.port1, ch2.port2)
+      await h.processTable.reserveExec(100, 302, { fds: [], streams: [] }, 0)
       const res2 = (await h.spawns.handle(
         {
           id: 0,
@@ -2054,7 +2058,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           sab: sab2,
           doorbellPort: ch2.port1,
           context: 302,
-          mode: "create",
+          mode: "adopt",
           sourceContext: 100,
           parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
@@ -2064,9 +2068,10 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       expect(res2).toEqual({ stagedCwd: null })
       const stagingNull = new ExecStaging(
         {
-          stageSuccessor: async () => ({
+          reserveSuccessor: async () => ({
             identity: { contextKey: 302, laneId: 52 } as never,
             kernelFds: [],
+            populate: async () => undefined,
             stagedCwd: res2?.stagedCwd,
             publish: () => {},
             rollback: async () => {},
@@ -2079,7 +2084,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
         exactDescriptors: true,
       }
-      const staged2 = await stagingNull.stage(target2, source, [], () => true)
+      const staged2 = await stagingNull.reserve(target2, source, [], () => true)
       expect(staged2.stagedCwd).toBeNull()
     } finally {
       await h.dispose()
@@ -3045,6 +3050,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       const sab = makeLaneSab(h.supervisor.ownerEpoch)
       const ch = new MessageChannel()
       h.ports.push(ch.port1, ch.port2)
+      await h.processTable.reserveExec(100, 311, { fds: [], streams: [] }, 0)
       const attached = (await h.spawns.handle(
         {
           id: 0,
@@ -3053,7 +3059,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
           sab,
           doorbellPort: ch.port1,
           context: 311,
-          mode: "create",
+          mode: "adopt",
           sourceContext: 100,
           parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
@@ -3063,9 +3069,10 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       expect(attached).toEqual({ stagedCwd: "/exec-dir" })
       const execStaging = new ExecStaging(
         {
-          stageSuccessor: async () => ({
+          reserveSuccessor: async () => ({
             identity: { contextKey: 311, laneId: 71 } as never,
             kernelFds: [],
+            populate: async () => undefined,
             stagedCwd: attached?.stagedCwd,
             publish: () => {},
             rollback: async () => {},
@@ -3082,7 +3089,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
         exactDescriptors: true,
       }
-      const stagedExec = await execStaging.stage(target, source, [], () => true)
+      const stagedExec = await execStaging.reserve(target, source, [], () => true)
       expect(stagedExec.cwdContext).toEqual({ context: 311 })
 
       // Rename /exec-dir -> /exec-dir-moved and create replacement /exec-dir after exec staging.
@@ -3561,6 +3568,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       const sab = makeLaneSab(h.supervisor.ownerEpoch)
       const ch = new MessageChannel()
       h.ports.push(ch.port1, ch.port2)
+      await h.processTable.reserveExec(100, 315, { fds: [], streams: [] }, 0)
       const attachedRaw = (await h.spawns.handle(
         {
           id: 0,
@@ -3569,7 +3577,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
           sab,
           doorbellPort: ch.port1,
           context: 315,
-          mode: "create",
+          mode: "adopt",
           sourceContext: 100,
           parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
@@ -4130,6 +4138,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         setCloexec: () => 0,
         flagStep: () => undefined,
         withGrantRights: (_checks, run) => run(),
+        rerunReplaced: (call, args) => call(args),
         describeGrant: () => -8,
         narrowGrant: () => -8,
         installEndpoint: () => -8,

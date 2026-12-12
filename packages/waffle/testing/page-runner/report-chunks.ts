@@ -32,35 +32,34 @@ export function reportChunk(
   } satisfies Chunk)
 }
 function chunk(value: Record<string, unknown>): Chunk {
-  if (
-    value.kind !== "report-chunk" ||
-    typeof value.run !== "string" ||
-    typeof value.doc !== "string" ||
-    typeof value.seq !== "number" ||
-    !Number.isSafeInteger(value.seq) ||
-    value.seq < 0 ||
-    (value.token !== undefined && typeof value.token !== "string") ||
-    typeof value.offset !== "number" ||
-    !Number.isSafeInteger(value.offset) ||
-    value.offset < 0 ||
-    typeof value.length !== "number" ||
-    !Number.isSafeInteger(value.length) ||
-    value.length <= 0 ||
-    typeof value.bytes !== "number" ||
-    !Number.isSafeInteger(value.bytes) ||
-    value.bytes <= resultByteLimit ||
-    value.bytes > reportEventByteLimit ||
-    value.length > value.bytes ||
-    typeof value.data !== "string" ||
-    value.data.length === 0 ||
-    value.data.length > reportChunkLength ||
-    value.offset + value.data.length > value.length ||
-    (value.data.length !== reportChunkLength &&
-      value.offset + value.data.length !== value.length) ||
-    value.offset % reportChunkLength !== 0
-  )
+  if (!chunkIdentity(value) || !chunkWithinBudget(value))
     throw new Error("Invalid report chunk or event byte budget")
   return value as Chunk
+}
+function safeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value)
+}
+function chunkIdentity(value: Record<string, unknown>): boolean {
+  if (value.kind !== "report-chunk") return false
+  if (typeof value.run !== "string" || typeof value.doc !== "string") return false
+  if (!safeInteger(value.seq) || value.seq < 0) return false
+  return value.token === undefined || typeof value.token === "string"
+}
+/** The event fits the event byte budget, and this chunk's data is one slot of its text. */
+function chunkWithinBudget(value: Record<string, unknown>): boolean {
+  const { offset, length, bytes, data } = value
+  if (!safeInteger(offset) || offset < 0) return false
+  if (!safeInteger(length) || length <= 0) return false
+  if (!safeInteger(bytes) || bytes <= resultByteLimit || bytes > reportEventByteLimit) return false
+  if (length > bytes) return false
+  if (typeof data !== "string" || data.length === 0 || data.length > reportChunkLength) return false
+  return chunkSlot(offset, data.length, length)
+}
+/** Chunks start on slot boundaries, and only the last one may be shorter than a slot. */
+function chunkSlot(offset: number, size: number, length: number): boolean {
+  const end = offset + size
+  if (end > length || offset % reportChunkLength !== 0) return false
+  return size === reportChunkLength || end === length
 }
 function decoded(text: string, part: Chunk): Record<string, unknown> {
   const body: unknown = JSON.parse(text)

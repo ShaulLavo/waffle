@@ -38,17 +38,17 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
     return this.served && this.active()
   }
 
-  retire(retirement: EndpointRetirement): void {
-    if (retirement.kind === HeldEndpointKind.TERMINAL) {
-      const { endpointId, installer } = retirement
-      retirement.unpinned
-        .then(() => this.emit()?.({ type: TerminalEventType.RELEASED, endpointId, installer }))
-        .catch((error: unknown) => this.fault(error))
-      return
-    }
-    this.server()
-      .then((relay) => relay.retire(retirement))
-      .catch((error: unknown) => this.fault(error))
+  retire(retirement: EndpointRetirement): Promise<void> {
+    const release =
+      retirement.kind === HeldEndpointKind.TERMINAL
+        ? retirement.unpinned.then(() => {
+            const { endpointId, installer } = retirement
+            this.emit()?.({ type: TerminalEventType.RELEASED, endpointId, installer })
+          })
+        : this.server().then((relay) => relay.retire(retirement))
+    // Ordinary closes report faults asynchronously. Staged rollback also needs the rejection.
+    void release.catch((error: unknown) => this.fault(error))
+    return release
   }
 
   ended(holdId: bigint): void {

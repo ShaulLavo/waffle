@@ -18,6 +18,7 @@ import {
   clearSignalPendingBit,
   clearTimerPendingBit,
   defaultSignalTerminates,
+  isCatchableSignal,
   publishSignal,
   publishTimerPendingBit,
   SIGNAL_BLOCKED,
@@ -131,6 +132,7 @@ function saturateAdd(current: number, delta: number): number {
 }
 
 function clearRowPendingSignals(row: DirectoryProcess, sig: number): void {
+  if (row.processKind === "thread") return
   try {
     clearSignalPendingBit(row.signals.signalState, sig, row.signals.interrupt)
     clearTimerPendingBit(row.signals.signalState, sig, row.signals.interrupt)
@@ -426,6 +428,7 @@ export class OwnerTimerStore {
     liveRows: readonly DirectoryProcess[],
   ): number {
     const target = liveRows[0]!
+    if (target.processKind === "thread") return 0
     const action = publishSignal(target.signals.signalState, Signal.SIGALRM)
     if (action === SignalAction.SEALED) {
       this.cancelProcessTimers(logicalPid)
@@ -588,13 +591,12 @@ export class OwnerTimerStore {
   private clearTimerBitOnLiveRows(logicalPid: number, signo: number): void {
     const root = this.getRoot()
     if (!root) return
-    const rows = liveRowsForLogical(root, logicalPid)
-    for (let i = 0; i < rows.length; i++) {
-      try {
-        clearTimerPendingBit(rows[i]!.signals.signalState, signo, rows[i]!.signals.interrupt)
-      } catch (error) {
-        if (!isCollectedProcess(error)) throw error
-      }
+    const leader = liveRowsForLogical(root, logicalPid)[0]
+    if (!leader || leader.processKind === "thread") return
+    try {
+      clearTimerPendingBit(leader.signals.signalState, signo, leader.signals.interrupt)
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error
     }
   }
 
@@ -663,6 +665,10 @@ export class OwnerTimerStore {
       return
     }
     const target = liveRows[0]!
+    if (target.processKind === "thread" && isCatchableSignal(entry.signo)) {
+      if (entry.signo === Signal.SIGCONT) resumeLogicalStop(root, logicalPid, liveRows)
+      return
+    }
     const action = publishTimerPendingBit(
       target.signals.signalState,
       entry.signo,
@@ -726,6 +732,7 @@ export class OwnerTimerStore {
     signo: number,
   ): ClaimedTimerSignal | null {
     checkedSignalNumber(signo)
+    if (targetRow.processKind === "thread") return null
     const proc = this.processes.get(logicalPid)
     const queue = proc?.pendingTimerQueue.get(signo)
     if (!proc || !queue || queue.length === 0) {

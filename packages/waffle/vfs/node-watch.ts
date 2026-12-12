@@ -28,7 +28,7 @@ export async function openNodeWatch(
   const directory = rec.kind === NodeKinds.DIRECTORY
   checkInodeAccess(caller, rec, directory ? ACCESS_READ | ACCESS_EXEC : ACCESS_READ, mount.flags)
   host.retainMountRef(mount.id)
-  mount.driver.retainOpen(inode)
+  mount.driver.retainOpen(inode, rec)
   return engine.watches.subscribe({
     mountId: mount.id,
     driver: mount.driver,

@@ -258,6 +258,13 @@ export function retainCooperativePath(
     throw error
   }
 }
+
+/** Machine-wide values fixed at filesystem kernel startup. */
+export interface KernelSystemInfo {
+  readonly cpus: number
+  readonly release: string
+}
+
 /** Synchronous preview1 boundary; a worker-backed client can implement the same operations.
  * Path/status operations use positive WASI errno; I/O uses byte counts or negative errno.
  * No tree nodes or owned file buffers cross this interface.
@@ -335,6 +342,8 @@ export interface FileSystem {
   ): { readonly errno: number; readonly isDirectory?: boolean }
   /** Change an inode's permission bits. Zero on success, positive WASI errno on failure. */
   setMode?(handle: FileHandle, mode: number): number
+  /** Host CPU count and kernel release, or a positive WASI errno. */
+  systemInfo?(): KernelSystemInfo | number
   /** POSIX `umask`: set the calling process's file-creation mask and return the previous one.
    * Absent means the filesystem keeps no mask. */
   umask?(mask: number): number
@@ -558,6 +567,11 @@ export interface DescriptorControl {
    * checks each against the exact grant of its handle's slot when each request starts.
    */
   withGrantRights<T>(checks: readonly GrantRightCheck[], run: () => T): T
+  /**
+   * Run guest call `call` with `args`, again from the start while another image of the process
+   * replaced a descriptor it named before any of its kernel requests changed state.
+   */
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
@@ -594,7 +608,8 @@ export interface DescriptorControl {
   ): KernelBinding | number
   /**
    * Install `endpoint` as a new slot with exact grant `grant`, at the lowest free fd or at
-   * `targetFd` (replacing any slot there), and bind it to a fresh owned `FileHandle`.
+   * `targetFd`, and bind it to a fresh owned `FileHandle`. With `vacantOnly` an occupied
+   * target returns -EEXIST instead of replacing the slot.
    * Negative = -WASI errno.
    */
   installEndpoint(
@@ -602,6 +617,7 @@ export interface DescriptorControl {
     grant: WasiGrantRequest,
     cloexec: boolean,
     targetFd?: number,
+    vacantOnly?: boolean,
   ): KernelBinding | number
   /**
    * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged

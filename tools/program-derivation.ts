@@ -7,6 +7,7 @@ import {
   programOptimizationFlags,
   programOptimizationPolicy,
   programOptimizer,
+  verifyCommandTables,
 } from "./program-optimize.ts"
 import {
   programFunctionLayout,
@@ -181,9 +182,11 @@ export function validateProgramDerivation(
     identity(stripped.input),
     "Optimizer/strip chain differs",
   )
+  const finalLayout = programFunctionLayout(finalBytes)
+  verifyCommandTables(finalBytes, finalLayout.module)
   const layout = preparation
     ? validateStep(preparation, record(operations[2]), identity(stripped.output), finalBytes)
-    : strippedLayout(identity(stripped.output), final, finalBytes)
+    : strippedLayout(identity(stripped.output), final, finalLayout)
   validateProducer(receipt, optimized, original, producerBytes)
   validateSymbols(
     receipt.symbols,
@@ -198,10 +201,10 @@ export function validateProgramDerivation(
 function strippedLayout(
   stripped: ProgramIdentity,
   final: ProgramIdentity,
-  finalBytes: Uint8Array,
+  layout: ProgramFunctionLayout,
 ): ProgramFunctionLayout {
   assert.deepEqual(stripped, final, "Strip/final chain differs")
-  return programFunctionLayout(finalBytes)
+  return layout
 }
 
 /** The step's input is the strip's output and its output is the final bytes. */

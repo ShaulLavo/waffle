@@ -1,6 +1,7 @@
 import { ENOSYS } from "../../core/control/errno.js"
 import { controlLoad } from "../control.js"
 import {
+  abortDirectoryFork,
   activateDirectoryTerminalCredit,
   armDirectoryStampUnit,
   directoryHasProcessSibling,
@@ -52,6 +53,7 @@ import {
   type OwnerImage,
   type OwnerLaunchTransport,
   type OwnerRequestSource,
+  type OwnerRoot,
   type OwnerSpawnHost,
   type PreparedSpawn,
   type PreparedStage,
@@ -211,6 +213,22 @@ function forkFailure(error: unknown): number {
   return -spawnError(error).errno
 }
 
+/** The PID, hidden row and terminal credit belong to the same attempt. */
+export function reserveForkChild({
+  directory,
+  identities,
+}: Pick<OwnerRoot, "directory" | "identities">): DirectoryStampUnit {
+  const pid = identities.pid()
+  const { slot } = reserveDirectoryForkRow(directory, pid)
+  try {
+    reserveDirectoryTerminalCredit(directory)
+    return { directory, slot, pid }
+  } catch (error) {
+    releaseReservedDirectoryRow(directory, slot, pid)
+    throw error
+  }
+}
+
 /**
  * Single-request `FORK_RESERVE`: validates single-threaded live parent, allocates child PID,
  * claims a hidden phase-2 directory row, reserves one terminal admission credit, and atomically
@@ -218,7 +236,6 @@ function forkFailure(error: unknown): number {
  */
 export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): Promise<number> {
   if (image.forkReservation || image.activeChildContext) return -ProcessErrno.AGAIN
-  const directory = image.root.directory
   let parent: ReturnType<typeof checkSource>
   try {
     parent = checkSource(image)
@@ -227,26 +244,20 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
   }
   if (
     parent.processKind === "thread" ||
+    image.root.threads?.hasSiblings(image.key) ||
     directoryHasProcessSibling(image.handle, parent.processIdentity.pid)
   ) {
     return -ENOSYS
   }
   if (host.kernel && image.vfsLaneId === undefined) return -ProcessErrno.BADF
 
-  let childPid: number
-  let reservedSlot: number
+  let child: DirectoryStampUnit
   try {
-    childPid = image.root.identities.pid()
-    reservedSlot = reserveDirectoryForkRow(directory, childPid).slot
+    child = reserveForkChild(image.root)
   } catch (error) {
     return forkFailure(error)
   }
-  try {
-    reserveDirectoryTerminalCredit(directory)
-  } catch (error) {
-    releaseReservedDirectoryRow(directory, reservedSlot, childPid)
-    return forkFailure(error)
-  }
+  const { pid: childPid, slot: reservedSlot } = child
 
   let childContext = 0
   let childContextKey = 0n
@@ -264,8 +275,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
         fenced = true
       }
       if (image.retired) {
-        releaseReservedDirectoryRow(directory, reservedSlot, childPid)
-        releaseDirectoryTerminalCredit(directory)
+        abortDirectoryFork(child)
         return -ProcessErrno.SRCH
       }
       childContextKey = await host.kernel.forkEnterChild(image.vfsLaneId!, childContext, childPid)
@@ -273,8 +283,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
       if (fenced && !image.retired) {
         await host.resumeForkContext?.(image, { kind: "parent" }).catch(() => {})
       }
-      releaseReservedDirectoryRow(directory, reservedSlot, childPid)
-      releaseDirectoryTerminalCredit(directory)
+      abortDirectoryFork(child)
       if (error instanceof KernelLaneLost) host.fault(error)
       return forkFailure(error)
     }
@@ -282,8 +291,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
 
   if (image.retired) {
     await retireAbortedForkChild(image, childContextKey, host)
-    releaseReservedDirectoryRow(directory, reservedSlot, childPid)
-    releaseDirectoryTerminalCredit(directory)
+    abortDirectoryFork(child)
     return -ProcessErrno.SRCH
   }
 
@@ -299,8 +307,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
       if (!image.retired) {
         await host.resumeForkContext(image, { kind: "parent" }).catch(() => {})
       }
-      releaseReservedDirectoryRow(directory, reservedSlot, childPid)
-      releaseDirectoryTerminalCredit(directory)
+      abortDirectoryFork(child)
       return forkFailure(error)
     }
   }
@@ -385,7 +392,7 @@ function checkedForkExitOutcome(
 /**
  * Option A `FORK_EXIT`: atomically retires the child VFS context BEFORE turn C commits, then
  * activates the reserved terminal credit, publishes the preset outcome in place (`STARTED = 4n`)
- * on a row that names the forking image's context, skips `commandTransferFailed`, and posts
+ * on a row that names the child's context, skips `commandTransferFailed`, and posts
  * `OwnerPresetOutcomePayload`.
  */
 export async function serveForkExit(
@@ -416,10 +423,8 @@ export async function serveForkExit(
       reservation.pid,
       { kind: RowPublishKind.PRESET_OUTCOME, outcome },
       {
-        // The child ran in a copy of this image, so its zombie names the image's context. The
-        // key is fixed for the image's life, so it is the one the fork copied; `/proc` keeps the
-        // context's name and ids for the row after a later exec retires it.
-        contextKey: image.contextKey,
+        // The kernel retained the child's identity while this row was reserved.
+        contextKey: Number(reservation.childContextKey),
         armWitness: false,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, false, false),
       },

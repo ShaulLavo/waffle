@@ -409,6 +409,7 @@ class StagedNamespaceWalker {
         this.current.ino,
         this.rootId.mount,
         this.rootId.ino,
+        this.ctx.caller,
         false,
         false,
       )

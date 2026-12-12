@@ -170,7 +170,10 @@ not start the process service. The accessor reports `disabled` by default,
 `empty` before a capture exists, or `unavailable` if optional setup fails.
 
 The built-in Preview 1 launcher captures commands with one declared private
-Wasm memory. Each row has a PID, image generation, and runtime-local capture ID.
+Wasm memory, and every thread of a threaded command, each as its own row. Each
+row has a PID, image generation, thread ID (1 for the main thread), and
+runtime-local capture ID. A thread's row departs when its Worker stops, after
+the thread returns or when its process ends.
 A recording holds up to 16 owned rows and the last 16 departed rows. The runtime
 charges a single fixed 1,024-byte shared buffer. `skippedImages` counts eligible
 images that arrive while the table is full. A row can omit a summary if its
@@ -179,8 +182,10 @@ Worker is updating it during a read.
 Each row has one summary, `pipeReadWait`, for an indefinite post-entry poll with
 one read subscription on a pipe. Its active phase, `waiting`, starts at the
 first wait attempt after an unready scan. A readiness event, including hangup,
-completes the operation. A pending signal or an unwind from the process wait
-guard cancels it. A poll error fails it. Readiness alone gives no byte count.
+completes the operation. A pending signal cancels the wait with reason `signal-pending`.
+If the process exits during the wait or a later readiness scan, the recorder reports
+`cancelled` with reason `process-stop`. A poll error fails the wait. Readiness alone
+gives no byte count.
 
 Elapsed times cover the guest's observed interval in milliseconds, from the
 first wait attempt through poll settlement, including any rescans. Measured

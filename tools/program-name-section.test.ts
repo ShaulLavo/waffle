@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import assert from "node:assert/strict"
 import {
   chmodSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -17,7 +18,10 @@ import { pathToFileURL } from "node:url"
 import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts"
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
 import { stageProgram, stripWasmNames } from "./program-build-tools.ts"
-import { wafflifyPreparation } from "./program-wafflify.ts"
+import { wafflifyExecutable, wafflifyPreparation } from "./program-wafflify.ts"
+
+// Build the native CLI before any test runs; see `wafflifyExecutable`.
+wafflifyExecutable()
 
 const header = [0, 97, 115, 109, 1, 0, 0, 0]
 const named = Uint8Array.from(header.concat([5, 5, 1, 1, 1, 128, 32], [0, 5, 4, 110, 97, 109, 101]))
@@ -36,7 +40,6 @@ function sourceFixture(context: TestContext) {
     "tools/program-locales/sources.json",
     "tools/program-wafflify.ts",
     "tools/runtime-source.ts",
-    "tools/wasm-function-imports.ts",
     "packages/coreutils/scripts/build-family.ts",
     "packages/coreutils/scripts/build-config.ts",
     "packages/coreutils/scripts/programs.ts",
@@ -50,7 +53,7 @@ function sourceFixture(context: TestContext) {
   for (const name of sources) {
     const target = resolve(root, name)
     mkdirSync(dirname(target), { recursive: true })
-    copyFileSync(resolve(repository, name), target)
+    copyFileSync(resolve(repository, name), target, constants.COPYFILE_EXCL)
   }
   // The preparing step loads the runtime's receipt parser and builds the CLI from the crates.
   for (const name of ["packages/waffle", "crates"])

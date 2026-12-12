@@ -1,3 +1,4 @@
+import type { ExecSelection, ExecSnapshot } from "../kernel/exec-successor.js"
 import { objectFreeze } from "../../proc/intrinsics/core.js"
 import {
   bunWorkers,
@@ -731,28 +732,25 @@ export class VfsWorkerHostClient {
     }) as Promise<void>
   }
 
-  /**
-   * Clone `fds` of `sourceContext` into new staged context `childContext`, each at its `targets`
-   * entry (`0..n-1` when absent); resolves to its fds. The child is the source's exec successor:
-   * it keeps the source's task, and runs `image` (the source's program when absent).
-   */
-  spawnFds(
+  reserveExec(
     sourceContext: number,
     childContext: number,
-    fds: readonly number[],
-    expectedIncarnations?: readonly number[],
-    targets?: readonly number[],
+    selection: ExecSelection,
     image?: ImageRecord,
-  ): Promise<number[]> {
+  ): Promise<readonly number[]> {
     return this.call({
-      type: KernelRequestType.SPAWN_FDS,
+      ...selection,
+      type: KernelRequestType.RESERVE_EXEC,
       sourceContext,
       childContext,
       ...(image ? { image } : {}),
-      fds,
-      ...(expectedIncarnations ? { expectedIncarnations } : {}),
-      ...(targets ? { targets } : {}),
-    }) as Promise<number[]>
+    }) as Promise<readonly number[]>
+  }
+
+  populateExec(context: number): Promise<ExecSnapshot | undefined> {
+    return this.call({ type: KernelRequestType.POPULATE_EXEC, context }) as Promise<
+      ExecSnapshot | undefined
+    >
   }
 
   attachSpawnedLane(
@@ -869,6 +867,7 @@ export class VfsWorkerHostClient {
     bytes: Uint8Array,
     options: {
       readonly durable?: boolean
+      readonly programMarker?: true
       readonly exclusive?: boolean
       readonly mode?: number
       readonly ifContent?: Uint8Array

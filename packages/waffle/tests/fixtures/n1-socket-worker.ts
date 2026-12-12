@@ -6,14 +6,21 @@ import {
 } from "../../browser/worker/socket-abi.js"
 import { KernelSocketClient } from "../../browser/worker/socket-client.js"
 import { DispatchFlags } from "../../core/control/signal-restart.js"
+import { PollKind, sameWord } from "../../proc/abi/poll.js"
 import { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
 import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js"
 import { OpenDescription } from "../../core/descriptors.js"
 import { ExecutionUnwind } from "../../core/unwind.js"
+import type {
+  EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_STATE,
+  EVENTTYPE_FD_WRITE,
+} from "../../core/wasi/constants.js"
 import { Wasi } from "../../core/wasi.js"
 import { ProcessABI } from "../../proc/abi.js"
 import { controlLoad, controlWait, type ControlCells } from "../../proc/control.js"
 import { directoryState } from "../../proc/directory.js"
+import { KickFlag } from "../../proc/intrinsics/host.js"
 import {
   readOutcome,
   reviveOutcome,
@@ -42,6 +49,7 @@ import {
   WORD_WATCH_KICK_ARMED,
 } from "../../vfs/transport/lane-layout.js"
 import { guestModule } from "./publication-wasm.js"
+import { GateState, OpenGate } from "./sibling-open-gate.js"
 
 const wasiSocketModule = guestModule("wasi_snapshot_preview1", [
   { name: "fd_close", parameters: ["i32"] },
@@ -79,6 +87,7 @@ export interface SocketWorkerInit {
   readonly memoryPages?: number
   readonly park?: SharedArrayBuffer
   readonly waitStats?: SharedArrayBuffer
+  readonly pollGate?: Int32Array<SharedArrayBuffer>
 }
 
 export type SocketWorkerCommandBody =
@@ -170,7 +179,10 @@ export type SocketWorkerCommandBody =
   | {
       readonly op: "wasiPollOneoff"
       readonly fd: number
-      readonly eventType: 1 | 2
+      readonly eventType:
+        | typeof EVENTTYPE_FD_READ
+        | typeof EVENTTYPE_FD_WRITE
+        | typeof EVENTTYPE_FD_STATE
       readonly timeoutNs?: string
     }
   | {
@@ -217,7 +229,7 @@ export type SocketWorkerCommandBody =
       readonly directoryWake: SharedArrayBuffer
       readonly directoryWakeByteOffset: number
       readonly laneSab: SharedArrayBuffer
-      readonly readySab: SharedArrayBuffer
+      readonly gate: Int32Array<SharedArrayBuffer>
       readonly timeoutMs: number
     }
   | { readonly op: "dispose" }
@@ -244,7 +256,7 @@ interface WorkerEnv {
   readonly isThreadMember: boolean
   readonly sigpipeCount: { value: number }
   readonly park: Int32Array | undefined
-  readonly waitStats: Int32Array | undefined
+  wait(word: ControlCells, expected: number, ms: number): void
 }
 
 let env: WorkerEnv | undefined
@@ -270,6 +282,28 @@ function buildSignalTransport(init: SocketWorkerInit["signals"]): SignalTranspor
     requestedSignal: new Int32Array(init.requestedSignal) as ControlCells,
     outcome,
   }
+}
+
+const POLL_GATE_TIMEOUT_MS = 20_000
+const WaitStat = { ENTERED: 0, WOKEN: 1, CHANGED: 2, TIMED_OUT: 3, WORDS: 4 } as const
+
+function waitAfterWake(
+  gate: Int32Array,
+  target: Int32Array | undefined,
+  word: ControlCells,
+  expected: number,
+  ms: number,
+): string {
+  if (!(word instanceof Int32Array) || !sameWord(target, word))
+    throw new Error("poll chose the wrong wake word")
+  if (Atomics.load(word, 0) !== expected) throw new Error("poll sampled a stale sequence")
+  if (Atomics.exchange(gate, OpenGate.READY, GateState.OPEN) !== GateState.CLOSED)
+    throw new Error("poll entered wait more than once")
+  Atomics.notify(gate, OpenGate.READY)
+  const release = Atomics.wait(gate, OpenGate.GO, GateState.CLOSED, POLL_GATE_TIMEOUT_MS)
+  if (release === "timed-out") throw new Error("poll gate timed out")
+  if (Atomics.load(word, 0) === expected) throw new Error("poll released before the wake")
+  return controlWait(word, 0, expected, ms)
 }
 
 function initWorker(msg: SocketWorkerInit): void {
@@ -307,14 +341,20 @@ function initWorker(msg: SocketWorkerInit): void {
   }
 
   const park = msg.park ? new Int32Array(msg.park, 0, 1) : undefined
-  const waitStats = msg.waitStats ? new Int32Array(msg.waitStats, 0, 4) : undefined
-  const recordWait = (word: Int32Array, expected: number, ms?: number): void => {
-    if (waitStats) Atomics.add(waitStats, 0, 1)
-    const res = Atomics.wait(word, 0, expected, ms)
-    if (!waitStats) return
-    if (res === "ok") Atomics.add(waitStats, 1, 1)
-    else if (res === "not-equal") Atomics.add(waitStats, 2, 1)
-    else Atomics.add(waitStats, 3, 1)
+  const { pollGate } = msg
+  const stats = msg.waitStats ? new Int32Array(msg.waitStats, 0, WaitStat.WORDS) : undefined
+  const wait = (word: ControlCells, expected: number, ms: number): void => {
+    if (pollGate && ms !== Infinity) throw new Error("idle socket poll requested a bounded rescan")
+    if (stats) Atomics.add(stats, WaitStat.ENTERED, 1)
+    const result = pollGate
+      ? waitAfterWake(pollGate, park, word, expected, ms)
+      : controlWait(word, 0, expected, ms)
+    if (pollGate && result !== "not-equal")
+      throw new Error(`idle socket poll wait returned ${result}`)
+    if (!stats) return
+    if (result === "ok") Atomics.add(stats, WaitStat.WOKEN, 1)
+    else if (result === "not-equal") Atomics.add(stats, WaitStat.CHANGED, 1)
+    else Atomics.add(stats, WaitStat.TIMED_OUT, 1)
   }
   const raiseSigpipe = () => {
     sigpipeCount.value++
@@ -344,7 +384,7 @@ function initWorker(msg: SocketWorkerInit): void {
     ...(signals ? { interrupt: signals.interrupt, interruptPending } : {}),
     wait: (word, expected, ms) => {
       checkActive()
-      recordWait(word as Int32Array, expected, ms)
+      wait(word, expected, ms)
       checkActive()
     },
   })
@@ -376,7 +416,7 @@ function initWorker(msg: SocketWorkerInit): void {
     isThreadMember,
     sigpipeCount,
     park,
-    waitStats,
+    wait,
   }
 }
 
@@ -794,12 +834,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
           waitTimeouts.push(ms)
-          if (e.waitStats) Atomics.add(e.waitStats, 0, 1)
-          const res = controlWait(word, 0, expected, ms)
-          if (!e.waitStats) return
-          if (res === "ok") Atomics.add(e.waitStats, 1, 1)
-          else if (res === "not-equal") Atomics.add(e.waitStats, 2, 1)
-          else Atomics.add(e.waitStats, 3, 1)
+          e.wait(word, expected, ms)
         },
       })
       const inPtr = SCRATCH_BUF
@@ -819,12 +854,11 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       const watchSeqIndex = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
       const watchBefore = Atomics.load(ctrl, watchSeqIndex)
       const dirWake = new Int32Array(cmd.directoryWake, cmd.directoryWakeByteOffset, 1)
-      const readyCell = new Int32Array(cmd.readySab, 0, 1)
+      const { gate } = cmd
       // The ABI's optional directory-watch readiness hook, which the kernel client does not define.
       const watched: VfsRuntimeClient & { readiness?: () => { ready: boolean } } = e.fs
       watched.readiness = () => ({ ready: Atomics.load(ctrl, watchSeqIndex) !== watchBefore })
-      let armedDuringWait = false
-      let waitResult = ""
+      const waits: { armed: boolean; result: string }[] = []
       const procAbi = new ProcessABI({
         pid: 1,
         processIdentity: { pid: 1, parentPid: 0 },
@@ -836,30 +870,30 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         wake: dirWake,
         ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
-          armedDuringWait = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === 1
-          Atomics.store(readyCell, 0, 1)
-          waitResult = controlWait(word, 0, expected, ms)
+          const armed = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === KickFlag.ARMED
+          waits.push({ armed, result: waitAfterWake(gate, dirWake, word, expected, ms) })
         },
       })
       const inPtr = SCRATCH_BUF
       const outPtr = SCRATCH_BUF + 256
-      view.setUint32(inPtr, 3, true) // FS_COMPLETION
+      view.setUint32(inPtr, PollKind.FS_COMPLETION, true)
       view.setUint32(inPtr + 4, watchId, true)
       view.setBigUint64(inPtr + 8, 111n, true)
-      view.setUint32(inPtr + 16, 2, true) // CHILD_EXIT -> forces directoryWake
+      view.setUint32(inPtr + 16, PollKind.CHILD_EXIT, true)
       view.setUint32(inPtr + 20, 999, true)
       view.setBigUint64(inPtr + 24, 222n, true)
-      const count = procAbi.imports.poll!(inPtr, 2, cmd.timeoutMs, outPtr)
-      const userdata = count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0
-      e.fs.watches!.close(watchId)
-      return {
-        count,
-        userdata,
-        armedDuringWait,
-        waitResult,
-        watchSeqAfter: Atomics.load(ctrl, watchSeqIndex),
-        watchSeqBefore: watchBefore,
-        kickArmedAfter: Atomics.load(ctrl, WORD_WATCH_KICK_ARMED),
+      try {
+        const count = procAbi.imports.poll!(inPtr, 2, cmd.timeoutMs, outPtr)
+        return {
+          count,
+          userdata: count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0,
+          waits,
+          watchSeqAfter: Atomics.load(ctrl, watchSeqIndex),
+          watchSeqBefore: watchBefore,
+          kickArmedAfter: Atomics.load(ctrl, WORD_WATCH_KICK_ARMED),
+        }
+      } finally {
+        e.fs.watches!.close(watchId)
       }
     }
     case "fdKind":

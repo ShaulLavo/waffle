@@ -2,7 +2,14 @@ import type { Readiness, Resource } from "../descriptors.js"
 import { NodeKinds } from "../node-kinds.js"
 import { PollEvent } from "./poll-event.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../rights.js"
-import { EBADF, EPIPE, EVENTRWFLAGS_HANGUP, EVENTTYPE_FD_READ, pollHangup } from "./constants.js"
+import {
+  EBADF,
+  EPIPE,
+  EVENTRWFLAGS_HANGUP,
+  EVENTTYPE_FD_READ,
+  EVENTTYPE_FD_WRITE,
+  pollHangup,
+} from "./constants.js"
 
 /**
  * Waffle's `eventrwflags` bit that marks an fd event carrying the descriptor's poll state, in the
@@ -14,8 +21,10 @@ export const POLL_STATE_SHIFT = 8
 
 const { POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL } = PollEvent
 const POLL_STATE_BITS = POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL
-const READ_REPORTS = POLLIN | POLLERR | POLLHUP | POLLNVAL
-const WRITE_REPORTS = POLLOUT | POLLERR | POLLHUP | POLLNVAL
+/** The states Linux's `poll` reports whatever a `pollfd` asked for. */
+const STATE_REPORTS = POLLERR | POLLHUP | POLLNVAL
+const READ_REPORTS = POLLIN | STATE_REPORTS
+const WRITE_REPORTS = POLLOUT | STATE_REPORTS
 
 /** An fd event's `eventrwflags`: Preview 1's `HANGUP`, then the marked poll state. */
 export function pollEventFlags(hangup: boolean, state: number): number {
@@ -23,9 +32,14 @@ export function pollEventFlags(hangup: boolean, state: number): number {
   return hangup ? marked | EVENTRWFLAGS_HANGUP : marked
 }
 
-/** Whether a subscription of `type` reports `state`: its own direction, or an error or hangup. */
+/**
+ * Whether a subscription of `type` reports `state`: its own direction, or an error or hangup. An
+ * `FD_STATE` subscription has no direction, so only an error or hangup reports.
+ */
 export function pollStateReports(type: number, state: number): boolean {
-  return (state & (type === EVENTTYPE_FD_READ ? READ_REPORTS : WRITE_REPORTS)) !== 0
+  if (type === EVENTTYPE_FD_READ) return (state & READ_REPORTS) !== 0
+  if (type === EVENTTYPE_FD_WRITE) return (state & WRITE_REPORTS) !== 0
+  return (state & STATE_REPORTS) !== 0
 }
 
 /**

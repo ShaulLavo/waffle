@@ -39,7 +39,7 @@ import {
   type SlotCacheSnapshot,
   type SlotGrantView,
 } from "./filesystem.js"
-import { EBADF, EMFILE, ENOTSUP, ESTALE } from "./control/errno.js"
+import { EBADF, EBUSY, EEXIST, EMFILE, ENOTSUP, ESTALE } from "./control/errno.js"
 import { NodeKinds } from "./node-kinds.js"
 import { SLOT_CLOSED } from "./slot-closed.js"
 import { isRuntimeFd, RUNTIME_FD_BASE } from "./fd-numbering.js"
@@ -51,6 +51,7 @@ import {
   grantWithinBinding,
   isPipeEnd,
   isStream,
+  matchesForkParentGrant,
   pipeKernelEndpoints,
   ownValue,
   resourceHandle,
@@ -365,7 +366,7 @@ export class DescriptorTable {
           parentEntry.kernelFd,
           resourceNodeKind(parentEntry.resource),
         )
-        if (!this.#matchesForkParentGrant(parentEntry, adopted.snapshot)) {
+        if (!matchesForkParentGrant(parentEntry, adopted.snapshot)) {
           control.discardHandle?.(adopted.handle)
           return
         }
@@ -378,40 +379,6 @@ export class DescriptorTable {
       this.#publish(fd, childBinding)
     })
     this.next = parentSnapshot.next
-  }
-  #matchesForkParentGrant(parentEntry: Binding, childSnap: SlotCacheSnapshot | undefined): boolean {
-    if (!childSnap) return false
-    if (
-      parentEntry.slotIncarnation !== undefined &&
-      parentEntry.slotIncarnation !== 0 &&
-      childSnap.slotIncarnation !== parentEntry.slotIncarnation
-    ) {
-      return false
-    }
-    if (parentEntry.slotDescId !== undefined && childSnap.descId !== parentEntry.slotDescId) {
-      return false
-    }
-    if (
-      parentEntry.slotKind !== undefined &&
-      childSnap.slotKind !== undefined &&
-      childSnap.slotKind !== parentEntry.slotKind
-    ) {
-      return false
-    }
-    if (
-      parentEntry.endpointId !== undefined &&
-      childSnap.endpointId !== undefined &&
-      childSnap.endpointId !== parentEntry.endpointId
-    ) {
-      return false
-    }
-    if (
-      parentEntry.slotAccess !== undefined &&
-      (childSnap.access & parentEntry.slotAccess) !== childSnap.access
-    ) {
-      return false
-    }
-    return true
   }
   /**
    * Exit Phase 1 fork child mode after the fs kernel has re-hydrated the parent's slot table:
@@ -936,13 +903,19 @@ export class DescriptorTable {
    * Install a stream without a kernel slot as a new endpoint slot carrying its exact grant, at the
    * lowest free fd or at `target`, replacing `replaced`'s slot there.
    */
-  #installEndpoint(binding: Binding, target?: number, replaced?: Binding): number {
+  #installEndpoint(
+    binding: Binding,
+    target?: number,
+    replaced?: Binding,
+    vacantOnly = false,
+  ): number {
     const stream = binding.resource as Stream
     const info = this.#control!.installEndpoint(
       stream.kernelEndpoint ?? HOST_STREAM_ENDPOINT,
       { base: binding.rightsBase, inheriting: binding.rightsInheriting },
       binding.cloexec,
       target,
+      vacantOnly,
     )
     if (typeof info === "number") return info
     if (replaced !== undefined) this.#retireHandle(replaced)
@@ -1049,6 +1022,15 @@ export class DescriptorTable {
       kernelChecks = kernelChecks.concat({ handle, right, anyOf })
     }
     return kernelChecks.length === 0 ? run() : control.withGrantRights(kernelChecks, run)
+  }
+  /**
+   * Run guest call `call` with `args` as one call on the kernel's descriptors: again from the start
+   * while another image of the process replaced a descriptor it named before any of its requests
+   * changed state (`CallScope`). Without a kernel it runs once.
+   */
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
+    const control = this.#control
+    return control ? control.rerunReplaced(call, args) : call(args)
   }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {
@@ -1351,6 +1333,20 @@ export class DescriptorTable {
     preopen?: string,
   ): number {
     return this.add(describeResource(resource, release), { rightsBase, rightsInheriting, preopen })
+  }
+  /** Bind a new stream only if the slot is vacant, including in the shared kernel table. */
+  fillStream(fd: number, stream: Stream, rightsBase: bigint): number {
+    if (!numberIsInteger(fd) || fd < 0 || fd > this.highestDescriptor) return -EBADF
+    if (mapHas(this.#reserved, fd)) return -EBUSY
+    if (this.#validate(fd, false)) return 0
+    const binding = this.#binding(describeResource(stream), { rightsBase, rightsInheriting: 0n })
+    if (this.#control) {
+      const result = this.#installEndpoint(binding, fd, undefined, true)
+      if (result === -EEXIST) return 0
+      if (result < 0) return result
+    }
+    this.#retainAndCommit(fd, binding)
+    return 0
   }
   openAt(
     fd: number,
@@ -1739,6 +1735,17 @@ export class DescriptorTable {
     this.#batchReleases(() =>
       mapForEach(this.entries, (_entry, fd) => this.#closeCollecting(fd, errors, true)),
     )
+    if (errors.length) throw createAggregateError(errors, "descriptor release failed")
+  }
+  /**
+   * End a secondary thread image's view of its process's descriptors: forget every binding
+   * without closing its slot, which the process's other images and its kernel table still hold.
+   */
+  forget(): void {
+    const errors = this.cleanupFailures
+    this.cleanupFailures = []
+    this.#batchReleases(() => mapForEach(this.entries, (entry, fd) => this.#evictStale(fd, entry)))
+    this.#drainCleanupFailures(errors)
     if (errors.length) throw createAggregateError(errors, "descriptor release failed")
   }
   #closeCollecting(fd: number, errors: unknown[], drainCleanup: boolean): void {

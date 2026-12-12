@@ -3,12 +3,8 @@
 // byte, so the fixtures need no native build. Family scripts run this under Node, so it reaches
 // the runtime only through the step's lazy loader.
 import { programBytesIdentity } from "./program-derivation.ts"
-import {
-  preparingRuntime,
-  programProfile,
-  wafflifyProcessOperation,
-  type WafflifyProcessOperation,
-} from "./program-wafflify.ts"
+import { wafflifyProcessOperation, type WafflifyProcessOperation } from "./program-preparation.ts"
+import { preparingRuntime, programProfile } from "./program-wafflify.ts"
 import { programFunctionLayout } from "./program-symbols.ts"
 
 /** Prepare stripped fixture bytes: the instrumented bytes and the operation that records them. */
@@ -17,7 +13,7 @@ export function preparedFixture(stripped: Uint8Array): {
   readonly operation: WafflifyProcessOperation
 } {
   const { prepared, rewriter } = preparingRuntime()
-  const profile = programProfile(stripped, false)
+  const profile = programProfile(stripped)
   const bytes = rewriter.rewriteInterruptsOwned(new Uint8Array(stripped), { profile })
   const source = programFunctionLayout(stripped)
   const output = programFunctionLayout(bytes)

@@ -1,5 +1,6 @@
 import { LaneKernel } from "../../proc/owner/kernel-lane.js"
 import { VfsEngine } from "../../vfs/engine.js"
+import type { EndpointHoldHooks } from "../../vfs/kernel/endpoint-holds.js"
 import type { VfsLockManager } from "../../vfs/locks.js"
 import { FsContextTable, PinWordRegistry, slotTableByteLength } from "../../vfs/kernel/index.js"
 import { TmpfsDriver } from "../../vfs/tmpfs.js"
@@ -19,11 +20,16 @@ export function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
  * A kernel served in this realm with guest lanes and owner authority lanes attached directly:
  * the filesystem side of owner spawn, fork and exec without the page or the owner Worker.
  */
-export async function createKernelEnv(options: { readonly locks?: VfsLockManager } = {}) {
+export async function createKernelEnv(
+  options: { readonly locks?: VfsLockManager; readonly endpointHolds?: EndpointHoldHooks } = {},
+) {
   const engine = new VfsEngine(options)
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) })
   const pinRegistry = new PinWordRegistry()
-  const processTable = new FsContextTable(engine, { pinRegistry })
+  const processTable = new FsContextTable(engine, {
+    pinRegistry,
+    endpointHolds: options.endpointHolds,
+  })
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 })
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     processTable,
@@ -90,8 +96,11 @@ export async function createKernelEnv(options: { readonly locks?: VfsLockManager
     for (const k of laneKernels) await k.stopped()
     for (const c of clients) c.close()
     for (const p of ports) p.close()
-    await dispatcher.close()
-    supervisor.terminateOwner("test cleanup")
+    try {
+      await dispatcher.close()
+    } finally {
+      supervisor.terminateOwner("test cleanup")
+    }
   }
 
   return {

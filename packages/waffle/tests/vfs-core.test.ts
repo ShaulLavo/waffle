@@ -1,4 +1,4 @@
-import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js"
+import { mountDefaultEphemeral, PROCFS_OPTIONS } from "./fixtures/ephemeral-mounts.js"
 import { concatBytes } from "../vfs/bytes.js"
 import { describe, expect, test } from "bun:test"
 import {
@@ -16,12 +16,7 @@ import {
 } from "../vfs/index.js"
 import { ACCESS_EXEC, checkInodeAccess } from "../vfs/permissions.js"
 import { ROOT_CALLER } from "../vfs/types.js"
-import { workerClock } from "../vfs/kernel/kernel-clock.js"
-import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
 import { expectErrno, readAllBytes } from "./support/driver-conformance.js"
-
-/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
-const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
 const NOT_UTF8 = Uint8Array.of(0xff)
@@ -99,6 +94,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const comm = concatBytes([enc.encode("n\\a\nUid:\t0"), NOT_UTF8])
     const proc: ProcfsProcessSnapshot = {
       pid: 7,
+      tids: [7],
       ppid: 1,
       uid: 1000,
       gid: 1000,
@@ -110,12 +106,22 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       comm,
       cmdline: new Uint8Array(0),
       started: 0,
+      memoryPages: 0,
+      userTicks: 0,
+      childTicks: 0,
+      terminal: undefined,
       fds: [],
     }
     const procfs = new ProcfsDriver(
       {
         listPids: () => [7],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: () => 7,
         getProcess: (pid) => (pid === 7 ? proc : undefined),
       },
@@ -128,7 +134,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       NOT_UTF8,
       enc.encode(
         "\nState:\tR (running)\nTgid:\t7\nPid:\t7\nPPid:\t1\n" +
-          "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNSpgid:\t1\nNSsid:\t1\n",
+          "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNSpgid:\t1\nNSsid:\t1\nThreads:\t1\n",
       ),
     ])
     expect(await readAllBytes(fd)).toEqual(expected)
@@ -150,6 +156,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
         42,
         {
           pid: 42,
+          tids: [42],
           ppid: 1,
           uid: 1000,
           gid: 1000,
@@ -161,8 +168,12 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           comm: enc.encode("app"),
           cmdline: enc.encode("app\0--flag\0"),
           started: 0,
+          memoryPages: 0,
+          userTicks: 0,
+          childTicks: 0,
+          terminal: undefined,
           exePath: enc.encode("/app.wasm"),
-          fds: [{ fd: 0, label: enc.encode("/dev/null") }],
+          fds: [{ fd: 0, access: "read", label: enc.encode("/dev/null") }],
         },
       ],
     ])
@@ -170,6 +181,12 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from(procs.keys()),
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) => (alive ? procs.get(pid) : undefined),
       },
@@ -651,11 +668,18 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [99],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 99 && !procGone
             ? {
                 pid: 99,
+                tids: [99],
                 ppid: 1,
                 uid: 0,
                 gid: 0,
@@ -668,6 +692,10 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
                 cmdline: procCmd,
                 exePath: enc.encode("/bin.wasm"),
                 started: 0,
+                memoryPages: 0,
+                userTicks: 0,
+                childTicks: 0,
+                terminal: undefined,
                 fds: [],
               }
             : undefined,
@@ -780,11 +808,18 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid >= 1 && pid <= 260
             ? {
                 pid,
+                tids: [pid],
                 ppid: 1,
                 uid: 0,
                 gid: 0,
@@ -797,6 +832,10 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
                 cmdline: enc.encode(`p${pid}`),
                 exePath: enc.encode("/bin/p"),
                 started: 0,
+                memoryPages: 0,
+                userTicks: 0,
+                childTicks: 0,
+                terminal: undefined,
                 fds: [],
               }
             : undefined,

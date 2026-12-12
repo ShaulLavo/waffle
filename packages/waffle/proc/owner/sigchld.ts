@@ -197,8 +197,12 @@ export function notifyParentChildState(
   status: number,
 ): void {
   if (!childRow || childRow.parentPid <= 0) return
-  const parentRow = liveDirectoryRow(root, childRow.parentPid)
-  if (!parentRow) return
+  const parentRow = liveDirectoryRow(root, childRow.processIdentity.parentPid)
+  if (!parentRow) {
+    wakeDirectory(root.directory)
+    wakeOwnerProcessParks(root, childRow.parentPid)
+    return
+  }
   let flags: number = SigchldFlags.NONE
   try {
     flags = controlLoad(parentRow.sigchldFlags, 0)
@@ -214,7 +218,7 @@ export function notifyParentChildState(
     })
   }
   wakeDirectory(root.directory)
-  wakeOwnerProcessParks(root, parentRow.pid)
+  wakeOwnerProcessParks(root, childRow.parentPid)
 }
 
 function exitSigchldInfo(logicalPid: number, outcome: ProcessExit): SigchldInfo | undefined {
@@ -287,7 +291,7 @@ export function serveChildConfirmed(
     root.timers.cancelProcessTimers(state.processIdentity.pid)
   }
 
-  const parentRow = state.parentPid > 0 ? liveDirectoryRow(root, state.parentPid) : undefined
+  const parentRow = liveDirectoryRow(root, state.processIdentity.parentPid)
   let autoReap = false
   let suppressChildSigchld = false
   if (
@@ -334,9 +338,9 @@ export function serveChildConfirmed(
     }
   }
 
-  if (parentRow) {
+  if (state.parentPid > 0) {
     wakeDirectory(root.directory)
-    wakeOwnerProcessParks(root, parentRow.pid)
+    wakeOwnerProcessParks(root, state.parentPid)
   }
 
   return {

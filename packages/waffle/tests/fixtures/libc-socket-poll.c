@@ -1,7 +1,7 @@
 // poll(2) on TCP loopback, Unix stream and UDP sockets through each shutdown, a full send
 // buffer, a peer's close or reset, a listener's close and a refusal, printing every revents bit
-// by name. Also compare empty writes on sockets and a pipe with no reader. The native build
-// and the Waffle command must both print fixtures/libc-socket-poll.expected.
+// by name. Compare empty sends, writes and vectored writes on sockets, and empty writes
+// on a pipe with no reader. Both builds must print fixtures/libc-socket-poll.expected.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -117,6 +118,14 @@ static void empty_writes(const char *label, int fd) {
 #else
   count = write(fd, "", 0);
 #endif
+  empty_line(label, count, sigpipes - before);
+}
+// Linux's writev returns 0 for no bytes without reaching the socket, whatever its state.
+static void empty_writev_line(const char *label, int fd) {
+  int before = sigpipes;
+  struct iovec none = {.iov_base = "", .iov_len = 0};
+  errno = 0;
+  ssize_t count = writev(fd, &none, 1);
   empty_line(label, count, sigpipes - before);
 }
 
@@ -448,13 +457,18 @@ static void listener_rows(void) {
 // An empty send or write fails once sends are shut, as Linux checks that before the size, and
 // raises SIGPIPE unless MSG_NOSIGNAL says not to.
 static void empty_rows(void) {
-  int client;
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  if (client < 0) fail("socket");
+  empty_writes("tcp-fresh-write-empty", client);
+  close(client);
+
   int peer = connected_pair(&client);
   empty_send_line("empty-connected", client, 0);
   empty_writes("empty-connected-write", client);
   if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR");
   empty_send_line("empty-shut-wr", client, 0);
   empty_writes("empty-shut-wr-write", client);
+  empty_writev_line("empty-shut-wr-writev", client);
   close(client);
   close(peer);
 
@@ -473,12 +487,14 @@ static void empty_rows(void) {
   empty_send_line("empty-reset-again", client, 0);
   empty_send_line("empty-reset-nosignal", client, MSG_NOSIGNAL);
   empty_writes("empty-reset-write", client);
+  empty_writev_line("empty-reset-writev", client);
   close(client);
 
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
   close(pair[1]);
   empty_send_line("unix-empty-closed-peer", pair[0], 0);
+  empty_writev_line("unix-empty-closed-peer-writev", pair[0]);
   close(pair[0]);
 
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");

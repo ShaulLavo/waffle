@@ -59,6 +59,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/backing.ts":
     "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/procfs.ts":
+    "Process-owner Worker only: publishes process counters in the process directory.",
   "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
   "proc/owner/wake.ts": "Process-owner Worker only: its untimed waits and lost-wake backstop tick.",
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
@@ -78,6 +80,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker ITIMER_REAL and POSIX timer store; guests never import it.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
+  "proc/owner/continuation.ts":
+    "Only the process owner stages, publishes and unwinds hidden children.",
   "proc/owner/fork.ts":
     "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
@@ -88,6 +92,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker logical job-control stop/continue state; guests never import it.",
   "proc/owner/threads.ts":
     "Process-owner Worker thread membership and start permits; guests never import it.",
+  "proc/owner/thread-spawns.ts":
+    "Process-owner Worker thread-spawn reservations held under tickets; guests never import it.",
   "proc/tty/discipline.ts": "Process-owner Worker TTY line discipline; guests never import it.",
   "proc/tty/controller.ts":
     "Process-owner Worker TTY controller and slot authority; guests never import it.",
@@ -120,9 +126,6 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Kernel side of guest lanes, run only by the kernel Worker.",
   "vfs/diskfs/idb-disk.ts": "IndexedDB storage used only by the dedicated kernel Worker.",
   "vfs/diskfs/opfs-disk.ts": "OPFS storage used only by the dedicated kernel Worker.",
-  "thread/runtime-owner.ts": "Page-only aggregate ledger and Worker lifecycle owner.",
-  "thread/service-worker.ts": "Dedicated canonical service Worker, never a guest realm.",
-  "thread/service.ts": "Canonical asynchronous service, never imported by guest bootstrap.",
 }
 
 interface PayloadException {
@@ -202,12 +205,6 @@ export const enforcedModules = [
   "proc/tty/endpoint.ts",
   "proc/tty/relayed.ts",
   "proc/tty/client.ts",
-  "thread/guest-bootstrap.ts",
-  "thread/guest-worker.ts",
-  "thread/guest-imports.ts",
-  "thread/entry.ts",
-  "thread/lane.ts",
-  "thread/protocol.ts",
   "browser/worker.ts",
   "browser/worker/contracts.ts",
   "browser/worker/completion.ts",
@@ -242,6 +239,8 @@ export const enforcedModules = [
   "proc/control.ts",
   "proc/directory.ts",
   "proc/directory/admission.ts",
+  "proc/directory/memory-pages.ts",
+  "proc/directory/reserved-row.ts",
   "proc/directory/state.ts",
   "proc/directory/arbiter.ts",
   "proc/directory/procfs-rows.ts",
@@ -254,6 +253,7 @@ export const enforcedModules = [
   "proc/pipe/cursor-word.ts",
   "proc/pipe/registry.ts",
   "proc/pipe/ring.ts",
+  "proc/pipe/ring-list.ts",
   "proc/pipe/shared-pipe.ts",
   "proc/signals.ts",
   "proc/exec.ts",
@@ -268,11 +268,13 @@ export const enforcedModules = [
   "proc/owner/client-lane.ts",
   "proc/owner/request-codec.ts",
   "proc/owner/timer-codec.ts",
+  "proc/owner/thread-codec.ts",
   "proc/owner/wire-io.ts",
   "proc/owner/worker-transport.ts",
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
   "proc/owner/message-types.ts",
+  "proc/owner/service-messages.ts",
   "proc/owner/proc-operation.ts",
   "proc/owner/resource-kind.ts",
   "proc/owner/exact-bindings.ts",
@@ -283,7 +285,6 @@ export const enforcedModules = [
 const transportOnlyModules = new Set(["core/memory-views.ts"])
 
 const roots = [
-  "thread/guest-bootstrap.ts",
   "browser/preview1-worker.ts",
   "browser/worker.ts",
   "proc/worker-client.ts",

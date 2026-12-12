@@ -1,3 +1,4 @@
+import { EBADF, ENOENT } from "../../core/control/errno.js"
 import { rewriteInterrupts } from "../../interrupt/rewriter.js"
 import { declareModuleMemory } from "../../memory/declarations.js"
 import type { ExecRequest } from "../../proc/types.js"
@@ -166,6 +167,22 @@ export function execCallerGuest(
   )
 }
 
+// In the stdout-only successor, fill stderr first while stdin is still free.
+// The original stdout must still carry exec-ok. The preopen checks below must still fail.
+function fillVacantStdio(): number[] {
+  const fill = 12
+  const inherited = 13
+  return equals(integer(2).concat(call(fill)), 0).concat(
+    equals(integer(0).concat(call(2)), -EBADF),
+    equals(integer(0).concat(call(fill)), 0),
+    equals(integer(1).concat(call(fill)), 0),
+    equals(integer(0).concat(call(2)), 0),
+    equals(integer(2).concat(call(2)), 0),
+    equals(integer(0).concat(call(inherited)), 1),
+    equals(integer(1).concat(call(inherited)), -ENOENT),
+  )
+}
+
 export function execTargetGuest(
   pid: number,
   request: ExecRequest,
@@ -178,11 +195,12 @@ export function execTargetGuest(
   const output = encoder.encode("exec-ok\n")
   const ops = equals(call(0), pid).concat(
     equals(integer(9).concat(call(2)), -8),
-    equals(integer(0).concat(call(2)), -8),
+    equals(integer(0).concat(call(2)), -EBADF),
     equals(integer(2).concat(call(2)), -8),
     equals(integer(3).concat(call(2)), preservePreopen ? 4 : -8),
     equals(integer(4).concat(call(2)), -8),
     equals(integer(1).concat(call(2)), 2),
+    preservePreopen ? [] : fillVacantStdio(),
     equals(integer(0).concat(integer(4), call(4)), 0),
     equals(load(0), request.argv.length),
     equals(integer(16).concat(integer(128), call(3)), 0),
@@ -261,6 +279,8 @@ export function execTargetGuest(
       ["wasi_snapshot_preview1", "fd_prestat_dir_name", 3],
       ["wasi_snapshot_preview1", "path_open", 6],
       ["wasi_snapshot_preview1", "fd_read", 4],
+      ["runtime_proc", "fill_stdio", 1],
+      ["runtime_proc", "inherited_fd", 1],
     ],
     ops,
     [

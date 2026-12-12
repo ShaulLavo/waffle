@@ -1,3 +1,4 @@
+import { commitMemoryImage } from "../directory/memory-pages.js"
 import { commandTransferFailed } from "../command-transfer.js"
 import { SIGSET_BYTES } from "../../core/control/signal-restart.js"
 import { controlLoad, controlStore } from "../control.js"
@@ -21,6 +22,7 @@ import { isArbiterExiting } from "../directory/arbiter.js"
 import { failures } from "../start-errno.js"
 import {
   checkedSignalNumber,
+  isCatchableSignal,
   isJobControlSignal,
   requestSignal,
   resetImageSignalsWithStop,
@@ -302,15 +304,21 @@ function deliverJobControlTargets(
 
 function deliverOwnerTargets(
   root: OwnerRoot,
-  targets: readonly DirectoryProcess[],
+  selected: readonly DirectoryProcess[],
   signal: number,
   collective: boolean,
   preSwept: readonly number[],
   senderLogicalPid = 0,
 ): GuestSignalOutcome & { readonly delivered: boolean } {
-  if (isJobControlSignal(signal)) {
-    return deliverJobControlTargets(root, targets, signal, preSwept)
-  }
+  // A directed catchable signal has no recipient on a member. Collective job control
+  // still stops and resumes every execution row, even after the leader exits.
+  const jobControl = isJobControlSignal(signal)
+  const leadersOnly = isCatchableSignal(signal) && !(collective && jobControl)
+  const targets =
+    leadersOnly && selected.some((row) => row.processKind === "thread")
+      ? selected.filter((row) => row.processKind === "process")
+      : selected
+  if (jobControl) return deliverJobControlTargets(root, targets, signal, preSwept)
   const pids: number[] = []
   const localTargets = new Set<number>()
   let delivered = false
@@ -349,36 +357,20 @@ function deliverLogicalTarget(
   fatalSet: Set<number>,
   senderLogicalPid = 0,
 ): boolean {
-  const candidates = [target.primary].concat(
-    target.members.filter((member) => member.pid !== target.primary.pid),
-  )
-  for (const candidate of candidates) {
-    const result = deliverOne(root, candidate, signal, true, false, senderLogicalPid)
-    if (!result || result.action === SignalAction.SETTLED) continue
-    pids.push(candidate.pid)
-    if (
-      result.action === SignalAction.DEFAULT &&
-      result.outcome?.kind === ProcessExitKind.SIGNALED
-    ) {
-      fatalSet.add(candidate.pid)
-      root.timers?.cancelProcessTimers(target.primary.processIdentity.pid)
-      terminateLogicalSiblings(
-        root,
-        target.members,
-        candidate.pid,
-        result.outcome.code,
-        pids,
-        fatalSet,
-      )
-    }
-    return true
+  const leader = target.primary
+  if (leader.processKind === "thread") return false
+  const result = deliverOne(root, leader, signal, true, false, senderLogicalPid)
+  pids.push(leader.pid)
+  if (!result || result.action === SignalAction.SETTLED) return false
+  if (result.action === SignalAction.DEFAULT && result.outcome?.kind === ProcessExitKind.SIGNALED) {
+    fatalSet.add(leader.pid)
+    root.timers?.cancelProcessTimers(leader.processIdentity.pid)
+    terminateLogicalSiblings(root, target.members, leader.pid, result.outcome.code, pids, fatalSet)
   }
-  pids.push(target.primary.pid)
-  return false
+  return true
 }
 
 export interface GroupSignalDeliveryOptions {
-  readonly callerImageKey?: number
   readonly callerLogicalPid?: number
   readonly isOrphaned?: boolean
 }
@@ -403,12 +395,7 @@ function deliverOwnerGroupJobControl(
   for (const target of targets) {
     const logicalPid = target.primary.processIdentity.pid
     const isCaller = options?.callerLogicalPid === logicalPid
-    const result = deliverLogicalJobControlSignal(root, logicalPid, target.members, signal, {
-      ...(isCaller && options?.callerImageKey !== undefined
-        ? { callerImageKey: options.callerImageKey }
-        : {}),
-      ...(options?.isOrphaned !== undefined ? { isOrphaned: options.isOrphaned } : {}),
-    })
+    const result = deliverLogicalJobControlSignal(root, logicalPid, target.members, signal, options)
     if (result.delivered) delivered = true
     if (isCaller) {
       callerStopped = result.stopped
@@ -423,8 +410,7 @@ function deliverOwnerGroupJobControl(
 /**
  * Group signal delivery: SIGKILL retires every execution row of every targeted logical process;
  * job-control signals (18..22) route through `deliverLogicalJobControlSignal`; other catchable
- * signals deliver once to each logical process's first unexited candidate row (falling back to
- * another member if the primary settled or was collected after selection), and when that delivery
+ * signals deliver once to each logical process's leader. When that delivery
  * claims a fatal signaled outcome, retire every remaining unexited execution row of that logical
  * process too (including reserved or running typed threads in independent jobs).
  */
@@ -632,6 +618,7 @@ export function serveExecCommit(
   }
   clearParentStartReceipts(root, state.pid)
   controlStore(state.execCommitted, 0, 1)
+  commitMemoryImage({ directory: root.directory, slot, pid }, generation)
   // From here `/proc` shows the successor: its context replaces the predecessor's.
   controlStore(state.context, 0, contextKey)
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0)

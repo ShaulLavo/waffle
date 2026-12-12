@@ -1,4 +1,7 @@
-import { setDefaultTimeout, test } from "bun:test"
+import { expectTypeOf, setDefaultTimeout, test } from "bun:test"
+import type { PreparedReceipt } from "#prepared-receipt"
+import type { PreparedReceipt as PublicReceipt } from "@waffle-os/runtime/programs"
+import type { WafflifyProcessOperation } from "../../../tools/program-preparation.ts"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -23,6 +26,11 @@ setDefaultTimeout(SUBPROCESS_TEST_MS)
 const packageRoot = resolve(import.meta.dir, "..")
 const repository = resolve(packageRoot, "../..")
 
+test("repository tools, packaged tools and public companions share the same receipt type", () => {
+  expectTypeOf<WafflifyProcessOperation["receipt"]>().toEqualTypeOf<PreparedReceipt>()
+  expectTypeOf<PreparedReceipt>().toEqualTypeOf<PublicReceipt>()
+})
+
 const consumer = `
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -32,7 +40,8 @@ import { pathToFileURL } from "node:url";
 import {
   wasiTarget, wasiBuildConfiguration, wasiSysrootCommand,
   wasiCargoEnvironment, wasiBuildEnvironment, verifyWasiGuest, functionNames,
-  type WasiBuildRecipe, type WasiGuestVerification,
+  type WasiBuildRecipe, type WasiGuestVerification, loadWafflifyPreparation, validateProgramDerivation,
+  type ProgramPreparation, type WafflifyProcessOperation,
 } from "@waffle-os/runtime/tooling";
 const entry = import.meta.resolve("@waffle-os/runtime/tooling");
 assert.ok(entry.endsWith(process.env.EXPECTED_ENTRY_SUFFIX ?? "missing"), entry);
@@ -118,6 +127,20 @@ const receipt = {
     { operation: "strip-wasm-name-sections", input: identity, output: identity }],
 };
 derivation.validateProgramDerivation(receipt, bytes);
+const prepare: ProgramPreparation<WafflifyProcessOperation> = await loadWafflifyPreparation();
+const product = prepare.prepare(bytes);
+const result = product.operation;
+assert.deepEqual(result.receipt.source, identity);
+assert.equal(result.receipt.profile, "ordinary");
+assert.equal(result.receipt.output.sha256, createHash("sha256").update(product.bytes).digest("hex"));
+const prepared = { ...receipt, output: result.output, operations: [...receipt.operations, result] };
+validateProgramDerivation(prepared, product.bytes, undefined, undefined, prepare);
+const reference = prepare.companion!.render("guest", result);
+assert.ok(reference.includes(result.output.sha256));
+assert.equal(prepare.companion!.suffix, "-prepared.ts");
+assert.throws(() => validateProgramDerivation(prepared, product.bytes));
+assert.throws(() => prepare.validate({ ...result, revision: result.revision + 1 }, product.bytes), /Rebuild/);
+assert.throws(() => prepare.prepare(product.bytes), /__waffle_fatal/);
 assert.throws(() => derivation.validateProgramDerivation({ ...receipt,
   transformer: { ...provenance, optimizerSourceSha256: "0".repeat(64) } }, bytes), /Optimizer source changed/);
 assert.throws(() => derivation.validateProgramDerivation({ ...receipt,
@@ -252,6 +275,8 @@ test(
         JSON.stringify({
           compilerOptions: {
             target: "ESNext",
+            // A program builder, like the release scripts, has no browser libraries.
+            lib: ["ESNext"],
             module: "NodeNext",
             moduleResolution: "NodeNext",
             noEmit: true,

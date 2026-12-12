@@ -56,7 +56,7 @@ export function markUnmappableEndpoint<T extends Stream>(stream: T): T {
 
 /**
  * Whether `resource` is an endpoint this realm cannot map and no spawn or exec can carry: a
- * relayed terminal, a synthetic file another lane opened, a host stream, or an adopted slot no
+ * relayed terminal, a synthetic file another lane opened, an opaque host stream, or an adopted slot no
  * materializer serves here.
  */
 function isUnmappableEndpoint(resource: object): boolean {

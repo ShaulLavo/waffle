@@ -1,3 +1,5 @@
+import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
+import { RIGHT_FD_READ, RIGHT_PATH_OPEN } from "../core/rights.js"
 import { afterEach, expect, test } from "bun:test"
 import { encodeBytePath } from "../vfs/bytes.js"
 import { Errno } from "../vfs/errno.js"
@@ -89,12 +91,25 @@ async function procNames(
   return Array.from(directory.children.keys())
 }
 
-test("spawnFds clones listed fds in order into a staged record pending under the sender's port", async () => {
+async function populate(k: Awaited<ReturnType<typeof kernel>>) {
+  const attached = await k.call({
+    type: "attachSpawnedLane",
+    ...lane(45),
+    context: CHILD,
+    mode: "adopt",
+    sourceContext: PARENT,
+    parentCaller: CALLER,
+  })
+  expect(attached.ok).toBe(true)
+  expect((await k.call({ type: "populateExec", context: CHILD })).ok).toBe(true)
+}
+
+test("exec reserves a pending record and clones listed fds only at populate", async () => {
   const k = await kernel()
   const first = await k.open("/a")
   const second = await k.open("/b")
   const response = await k.call({
-    type: "spawnFds",
+    type: "reserveExec",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [second, first],
@@ -102,32 +117,67 @@ test("spawnFds clones listed fds in order into a staged record pending under the
   expect(response).toMatchObject({ ok: true, result: [0, 1] })
   const parent = k.table.requireProcess(PARENT)
   const child = k.table.requireProcess(CHILD)
+  expect(child.pendingPort).toBe(0)
+  expect(child.fds.listEntries()).toHaveLength(0)
+  expect(parent.fds.require(first).ofd.refCount).toBe(1)
+  await populate(k)
   expect(child.fds.require(0).ofd).toBe(parent.fds.require(second).ofd)
   expect(child.fds.require(1).ofd).toBe(parent.fds.require(first).ofd)
   expect(parent.fds.require(first).ofd.refCount).toBe(2)
   expect(child.staged).toBe(true)
-  expect(child.pendingPort).toBe(0)
+  expect(child.pendingPort).toBeUndefined()
   // A page-port clone is an exec successor: it keeps its source's task, here none.
   expect(child.taskPid).toBe(parent.taskPid)
   expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD })
   expect(child.caller.groups).not.toBe(parent.caller.groups)
 })
 
-test("spawnFds copies the kernel entry's rights and ignores any rights the request names", async () => {
+test("exact exec compacts the live preopen, preserves its grant and consumes the reservation once", async () => {
+  const k = await kernel()
+  const parent = k.table.requireProcess(PARENT)
+  const file = await k.open("/survivor")
+  parent.fds.dup2(file, 3)
+  parent.fds.dup2(file, 4)
+  const root = await k.engine.openPath(
+    encodeBytePath("/"),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  )
+  const grant = { base: RIGHT_PATH_OPEN, inheriting: RIGHT_FD_READ, preopen: "/" }
+  parent.fds.installAt(5, new CanonicalOfd({ kind: "vfs", file: root }), { grant })
+  const reserved = await k.call({
+    type: "reserveExec",
+    sourceContext: PARENT,
+    childContext: CHILD,
+    fds: [],
+    streams: [],
+  })
+  expect(reserved.ok).toBe(true)
+  parent.fds.setFdFlags(3, FD_FLAG_CLOEXEC)
+  await populate(k)
+  const child = k.table.requireProcess(CHILD)
+  expect(child.fds.require(3).grant).toEqual(grant)
+  expect(child.fds.require(4).ofd).toBe(parent.fds.require(file).ofd)
+  expect(child.fds.get(5)).toBeUndefined()
+  expect(errno(await k.call({ type: "populateExec", context: CHILD }))).toBe(Errno.ESRCH)
+})
+
+test("exec copies the kernel entry's rights and ignores any rights the request names", async () => {
   const k = await kernel()
   const fd = await k.open("/narrow", FD_RIGHT_READ | FD_RIGHT_STAT)
   const widened = {
-    type: "spawnFds",
+    type: "reserveExec",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [fd],
     rights: [-1n],
   }
   expect((await k.call(widened as KernelRequestBody)).ok).toBe(true)
+  await populate(k)
   expect(k.table.requireProcess(CHILD).fds.require(0).rights).toBe(FD_RIGHT_READ | FD_RIGHT_STAT)
 })
 
-test("a refused spawnFds retains nothing and leaves no record, not even a tombstone", async () => {
+test("a refused exec reservation retains nothing and leaves no record, not even a tombstone", async () => {
   const k = await kernel()
   const fd = await k.open("/kept")
   const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd
@@ -141,7 +191,7 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
   ]
   for (const [fds, expected] of refusals) {
     const response = await k.call({
-      type: "spawnFds",
+      type: "reserveExec",
       sourceContext: PARENT,
       childContext: CHILD,
       fds,
@@ -163,19 +213,21 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
   expect(attach.ok).toBe(true)
 })
 
-test("spawnFds refuses a pid in use and a parent that already exited", async () => {
+test("exec reservation refuses a pid in use and a parent that already exited", async () => {
   const k = await kernel()
   const fd = await k.open("/f")
   k.table.createProcess({ context: CHILD })
   expect(
     errno(
-      await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] }),
+      await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: CHILD, fds: [fd] }),
     ),
   ).toBe(Errno.EEXIST)
   expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1)
   await k.call({ type: "exitProcess", context: PARENT })
   expect(
-    errno(await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] })),
+    errno(
+      await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: 12, fds: [fd] }),
+    ),
   ).toBe(Errno.ESRCH)
   expect(k.table.getProcess(12)).toBeUndefined()
 })
@@ -184,8 +236,10 @@ test("a committed clone outlives its source's exit and shares its offset", async
   const k = await kernel()
   const fd = await k.open("/kept")
   expect(
-    (await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })).ok,
+    (await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: CHILD, fds: [fd] }))
+      .ok,
   ).toBe(true)
+  await populate(k)
   const source = k.table.requireProcess(PARENT).fds.require(fd).ofd
   if (source.resource.kind !== "vfs") throw new Error("expected a file")
   await source.resource.file.write(new TextEncoder().encode("still here"))
@@ -203,7 +257,7 @@ test("a committed clone outlives its source's exit and shares its offset", async
 test("adopt attaches a lane to a pending record, keeps its caller and exit releases the lane", async () => {
   const k = await kernel()
   const fd = await k.open("/f")
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
+  await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
   const stranger: CallerContext = { uid: 1, gid: 1, groups: [], contextKey: PARENT, umask: 0 }
   const attached = lane(41)
   const attach = await k.call({
@@ -238,7 +292,7 @@ test("adopt refuses a missing or exited record and releases the lane registratio
   })
   expect(errno(refused)).toBe(Errno.ESRCH)
   expect(laneReleased(missing.sab)).toBe(true)
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
+  await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
   await k.call({ type: "exitProcess", context: CHILD })
   const exited = lane(43)
   const late = await k.call({
@@ -307,7 +361,7 @@ test("a pid retired before any record existed refuses a late create attach and a
   expect(laneReleased(late.sab)).toBe(true)
   const fd = await k.open("/retired")
   const cloned = await k.call({
-    type: "spawnFds",
+    type: "reserveExec",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [fd],
@@ -446,7 +500,7 @@ test("a reader racing the resolved image's publish sees one image, never a mix",
 test("a stale publish after exit does not revive the record", async () => {
   const k = await kernel()
   const fd = await k.open("/f")
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
+  await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: CHILD, fds: [fd] })
   await k.call({ type: "exitProcess", context: CHILD })
   expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true)
   expect(k.table.getProcess(CHILD)).toBeUndefined()
@@ -495,13 +549,13 @@ test("an authority lane tags its pending records and its fence reaps only them",
   expect(await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD })).toEqual([fd])
   expect(k.table.requireProcess(CHILD).pendingPort).toBe(lane.tag)
   // The page's own pending record is not the lane's to reap.
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] })
+  await k.call({ type: "reserveExec", sourceContext: PARENT, childContext: 12, fds: [fd] })
   const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd
-  expect(ofd.refCount).toBe(3)
+  expect(ofd.refCount).toBe(2)
   expect((await k.call({ type: "fenceSpawnLane", laneId: lane.tag })).ok).toBe(true)
   expect(k.table.getProcess(CHILD)).toBeUndefined()
   expect(k.table.getProcess(12)).toBeDefined()
-  expect(ofd.refCount).toBe(2)
+  expect(ofd.refCount).toBe(1)
 })
 
 test("an authority lane may only spawn and exit, and serves nothing after its fence", async () => {
@@ -667,7 +721,7 @@ test("a late clone into a successor whose record already exited is refused", asy
   const k = await kernel()
   const fd = await k.open("/late")
   const clone = {
-    type: "spawnFds",
+    type: "reserveExec",
     sourceContext: PARENT,
     childContext: CHILD,
     fds: [fd],

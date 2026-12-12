@@ -40,28 +40,24 @@ export function sameReceipt(left: ExperimentReceipt, right: ExperimentReceipt): 
   )
 }
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return typeof value === "string" || value === undefined
+}
+
 export function isReceipt(value: unknown): value is ExperimentReceipt {
-  return (
-    Boolean(value) &&
-    typeof value === "object" &&
-    "id" in value &&
-    typeof value.id === "string" &&
-    "parent" in value &&
-    (typeof value.parent === "string" || value.parent === undefined) &&
-    "generation" in value &&
-    typeof value.generation === "number" &&
-    Number.isSafeInteger(value.generation) &&
-    value.generation > 0 &&
-    "epoch" in value &&
-    typeof value.epoch === "number" &&
-    Number.isSafeInteger(value.epoch) &&
-    value.epoch > 0 &&
-    "journal" in value &&
-    (typeof value.journal === "string" || value.journal === undefined) &&
-    "base" in value &&
-    (typeof value.base === "string" || value.base === undefined) &&
-    (typeof value.journal === "string" || typeof value.base === "string")
-  )
+  if (typeof value !== "object" || value === null) return false
+  if (!("id" in value) || typeof value.id !== "string") return false
+  if (!("parent" in value) || !isOptionalString(value.parent)) return false
+  if (!("generation" in value) || !isPositiveSafeInteger(value.generation)) return false
+  if (!("epoch" in value) || !isPositiveSafeInteger(value.epoch)) return false
+  if (!("journal" in value) || !isOptionalString(value.journal)) return false
+  if (!("base" in value) || !isOptionalString(value.base)) return false
+  // A receipt chains from a journal, a base, or both.
+  return typeof value.journal === "string" || typeof value.base === "string"
 }
 
 function recordKey(ref: Ref): [string, string] {

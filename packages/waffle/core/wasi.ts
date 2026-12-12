@@ -434,13 +434,32 @@ export class Wasi {
     this.state.memory = memoryViews(memory)
     // The final startup layout: exec has installed its bindings and closed unlisted preopens.
     this.state.rootedSnapshot = wasiRootNamespace(this.state)
+    return this.enter(() => start(), beforeStart)
+  }
+
+  /**
+   * Runs a secondary thread's `wasi_thread_start(tid, startArg)` on the memory its imports bound;
+   * returns the `proc_exit` code, or null when the thread returned. It enters as `launch` does.
+   */
+  enterThread(instance: WebAssembly.Instance, tid: number, startArg: number): number | null {
+    const entry = instance.exports.wasi_thread_start
+    if (typeof entry !== "function") throw new TypeError("guest has no wasi_thread_start entry")
+    if (!this.boundMemory) throw new TypeError("thread entry has no bound memory")
+    // The process's layout as this thread starts: its table adopts the process's slots on demand,
+    // so the snapshot looks the root preopen up here rather than trusting an earlier one.
+    this.state.rootedSnapshot = wasiRootNamespace(this.state)
+    return this.enter(() => entry(tid, startArg), undefined)
+  }
+
+  /** Enter guest code with `run`; returns the `proc_exit` code, or null when `run` returned. */
+  private enter(run: () => unknown, beforeStart: (() => void) | undefined): number | null {
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.()
     // While the guest runs, a descriptor lookup's kernel wait unwinds on a fatal signal and parks
     // for a job stop; the host's own lookups before and after wait without the guest's control.
     this.descriptors.superviseKernelWaits(this.guestWait)
     try {
-      start()
+      run()
       return null
     } catch (err) {
       if (err instanceof WasiExit) return err.code
@@ -576,11 +595,7 @@ export class Wasi {
 
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace
-    return (...args: never[]) => {
-      if (this.opts.guardImport) this.opts.guardImport(name)
-      if (name === "proc_exit" && this.descriptors.inForkChild) {
-        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
-      }
+    const call = (args: never[]) => {
       try {
         const result = fn(...args)
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`)
@@ -593,6 +608,15 @@ export class Wasi {
         )
         return EIO
       }
+    }
+    return (...args: never[]) => {
+      if (this.opts.guardImport) this.opts.guardImport(name)
+      if (name === "proc_exit" && this.descriptors.inForkChild) {
+        throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
+      }
+      // One guest call, run again while another thread replaced a descriptor it named before it
+      // changed state (`CallScope`): a refusal must reach the rerun as the errno it answers.
+      return this.descriptors.rerunReplaced(call, args)
     }
   }
 
@@ -1100,7 +1124,7 @@ export class Wasi {
           const target = resolvePathDir(this.state, fd)
           if (typeof target === "number") return target
           const view = this.view()
-          view.setUint8(ptr, FT_DIR)
+          view.setUint8(ptr + Fdstat.Filetype, FT_DIR)
           view.setUint16(ptr + Fdstat.Flags, 0, true)
           view.setBigUint64(ptr + Fdstat.RightsBase, target.entry.rightsBase, true)
           view.setBigUint64(ptr + Fdstat.RightsInheriting, target.entry.rightsInheriting, true)
@@ -1131,7 +1155,7 @@ export class Wasi {
         } else if (resource.kind !== NodeKinds.DIRECTORY) {
           fdflags = resource.fdflags ?? 0
         }
-        view.setUint8(ptr, filetype)
+        view.setUint8(ptr + Fdstat.Filetype, filetype)
         view.setUint16(ptr + Fdstat.Flags, fdflags, true)
         view.setBigUint64(ptr + Fdstat.RightsBase, entry.rightsBase, true)
         view.setBigUint64(ptr + Fdstat.RightsInheriting, entry.rightsInheriting, true)
@@ -1522,6 +1546,10 @@ export class Wasi {
         const status = code & 0xff
         this.opts.exiting?.(status)
         this.dropWatches()
+        if (this.opts.threaded) {
+          this.descriptors.forget()
+          throw new WasiExit(status)
+        }
         this.releasePosixLocks()
         this.descriptors.dispose()
         throw new WasiExit(status)

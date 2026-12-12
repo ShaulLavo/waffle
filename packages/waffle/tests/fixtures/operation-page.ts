@@ -1,6 +1,7 @@
 import { createRuntime, type Runtime } from "../../index.js"
 import { OPERATION_BYTES } from "../../browser/operations/cells.js"
 import type { OperationDiagnostics, OperationImage } from "../../browser/operations/types.js"
+import { OperationPhase, operationCaught, operationStep } from "../operation-page-log.js"
 import type { IntrinsicsReport } from "./process-intrinsics.js"
 
 const decoder = new TextDecoder()
@@ -135,6 +136,7 @@ async function exited(child: Child, kind: "exited" | "signaled", code: number) {
 }
 
 async function positive(runtime: Runtime) {
+  console.log(operationStep(OperationPhase.reader))
   const reader = await spawn(runtime)
   try {
     const parked = structuredClone(await waiting(runtime, reader.pid))
@@ -157,6 +159,7 @@ async function positive(runtime: Runtime) {
     equal(reader.stdout(), piped, "pipe output and EOF")
     equal(row(runtime, reader.pid)?.pipeReadWait?.latest?.phase, "completed", "pipe settled")
     // Stdin already at end of file is ready on the first scan, so the command never parks.
+    console.log(operationStep(OperationPhase.ready))
     const ready = await spawn(runtime, false)
     await exited(ready, "exited", 0)
     const idle = row(runtime, ready.pid)?.pipeReadWait
@@ -169,6 +172,7 @@ async function positive(runtime: Runtime) {
 }
 
 async function failures(runtime: Runtime) {
+  console.log(operationStep(OperationPhase.interrupt))
   const child = await spawn(runtime)
   let interrupted: OperationImage["pipeReadWait"]
   try {
@@ -194,6 +198,7 @@ async function failures(runtime: Runtime) {
     child.close()
   }
 
+  console.log(operationStep(OperationPhase.abrupt))
   const abandoned = await spawn(runtime)
   try {
     await waiting(runtime, abandoned.pid)
@@ -248,6 +253,7 @@ const audit = search.has("audit")
 async function auditGuestAuthority(runtime: Runtime) {
   if (!observeOperations) return undefined
   const success = await positive(runtime)
+  console.log(operationStep(OperationPhase.audit))
   await until(() => auditReports.length === 2 || undefined, "guest authority audit reports")
   for (const report of auditReports) {
     ok(report.canaries.includes("Atomics.compareExchange"), "CAS canary missing")
@@ -256,6 +262,7 @@ async function auditGuestAuthority(runtime: Runtime) {
   }
   return success
 }
+console.log(operationStep(OperationPhase.startup))
 const runtime = createRuntime({
   observeOperations,
   workers: {
@@ -283,6 +290,7 @@ try {
       observeOperations ? "empty" : "disabled",
       "before activation",
     )
+  console.log(operationStep(OperationPhase.programs))
   await runtime.programs.ready
   const controls =
     observeOperations && search.has("controls") && !audit
@@ -291,10 +299,12 @@ try {
   const auditResult = audit ? await auditGuestAuthority(runtime) : undefined
   const measurements = []
   const samples = audit ? -1 : Number(search.get("samples") ?? "0")
+  if (!audit) console.log(operationStep(OperationPhase.measurements))
   for (let index = 0; index <= samples; index++) {
     const sample = await pair(runtime)
     if (index !== 0) measurements.push(sample)
   }
+  console.log(operationStep(OperationPhase.result))
   const snapshot = runtime.operationDiagnostics?.()
   const holders = runtime.sharedMemory
     .snapshot()
@@ -312,15 +322,19 @@ try {
     auditResult,
   })
 } catch (error) {
+  const message = String(error)
+  console.log(operationCaught(message))
   document.body.textContent = JSON.stringify({
     ok: false,
-    error: String(error),
+    error: message,
     stack: (error as Error).stack,
   })
 } finally {
   try {
+    console.log(operationStep(OperationPhase.disposing))
     await runtime.dispose()
     document.body.dataset.disposed = "true"
+    console.log(operationStep(OperationPhase.disposed))
   } finally {
     document.body.dataset.done = "true"
   }

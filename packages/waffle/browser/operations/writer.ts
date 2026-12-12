@@ -6,13 +6,12 @@ import {
   operationClock,
   Result,
   type ResultCode,
-  type ResultName,
 } from "./cells.js"
 import type { GuestOperationBinding } from "./protocol.js"
 
 export interface OperationWriter {
   begin(): void
-  settle(result: ResultName): void
+  settle(result: ResultCode): void
 }
 
 const staleCapture = new Error("Operation capture was retired")
@@ -46,11 +45,11 @@ class Writer implements OperationWriter {
       this.#sequence = MAX_VALUE
     }
   }
-  settle(result: ResultName): void {
+  settle(result: ResultCode): void {
     const started = this.#started
     if (started === undefined) return
     this.#started = undefined
-    this.finish(Result[result], started)
+    this.finish(result, started)
   }
   private finish(result: ResultCode, started: number): void {
     try {

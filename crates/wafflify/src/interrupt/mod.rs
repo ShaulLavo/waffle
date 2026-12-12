@@ -31,7 +31,7 @@ use wasmparser::{BinaryReaderError, Validator, WasmFeatures};
 
 /// The TypeScript rewriter revision this pass is equivalent to. A behavior change on either side
 /// is a new revision on both.
-pub const REWRITER_REVISION: u32 = 34;
+pub const REWRITER_REVISION: u32 = 37;
 
 /// The production countdown interval.
 pub const INTERVAL: u32 = 4096;

@@ -36,16 +36,18 @@ import {
 import type { OwnerRequestArea } from "../../proc/owner/lane.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js"
-import type { ThreadParkHold } from "./thread-park.js"
+import type { ThreadParkHold } from "./threads/park.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
 import {
   ImageHolder,
   ProcessOwnerHost,
+  type OwnerImageRegistration,
   type OwnerSignalNotice,
   type OwnerSignalResult,
   type ProcessOwnerChannel,
 } from "./process-owner.js"
 import { SpawnReceipts } from "./spawn-receipts.js"
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts"
 import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js"
 import type { SpawnAttachment } from "../../proc/owner/attachment.js"
 
@@ -84,6 +86,8 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void
+  /** Build the image of a reserved thread; see `ProcessOwnerHostOptions.launchThread`. */
+  launchThread(payload: ThreadLaunchPayload): void
   /** Precommit `FORK_EXEC` target cache owned by the broker. */
   readonly forkPrecommit?: ForkPrecommitCache
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
@@ -183,6 +187,7 @@ export class OwnerRoots {
   /** Owner-minted TTY transfer holds mapped to their root key until released or root retires. */
   private readonly ttyTransferRoots = new Map<number, number>()
   private failure?: unknown
+  private faultFenceFailures?: Set<unknown>
   private disposal?: Promise<void>
   private disposalFenced = false
   /** Settles with the fault once the process layer it tore down has stopped. */
@@ -272,6 +277,7 @@ export class OwnerRoots {
         broker.retryGroupSeals()
       },
       launch: (payload) => this.receipts.receive(payload),
+      launchThread: (payload) => broker.launchThread(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
       fenceForkContext: (imageKey) =>
         broker.socketLanes
@@ -692,11 +698,7 @@ export class OwnerRoots {
   image(
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    extra?: {
-      readonly parkLane?: SharedArrayBuffer
-      readonly onAccepted?: () => void
-      readonly onSettled?: (proven: boolean) => void
-    },
+    extra?: OwnerImageRegistration,
   ) {
     const root = this.roots.get(workerProcessState(transport).rootPid)
     if (!root || this.failure !== undefined) return undefined
@@ -720,6 +722,16 @@ export class OwnerRoots {
       }
     }
     return registered
+  }
+
+  /** Thread image `key` ran its start section: the owner answers its spawn and lets it enter. */
+  threadReady(key: number): void {
+    this.host.threadReady(key)
+  }
+
+  /** The image for `thread-spawn` ticket `ticket` was never bound: the owner drops the reservation. */
+  threadFailed(ticket: number): void {
+    this.host.threadFailed(ticket)
   }
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
@@ -761,6 +773,11 @@ export class OwnerRoots {
    */
   fault(): { readonly error: unknown } | undefined {
     return this.failure === undefined ? undefined : { error: this.failure }
+  }
+
+  /** Suspension or retirement reports these failures. Fault teardown also joins the same fences. */
+  noteFenceFailure(error: unknown): void {
+    this.faultFenceFailures?.add(error)
   }
 
   /** Settles once the latched fault has torn the process layer down. Await only after `fault()`. */
@@ -877,6 +894,8 @@ export class OwnerRoots {
    */
   private enterFault(error: unknown): void {
     this.failure = error
+    const fenceFailures = new Set<unknown>()
+    this.faultFenceFailures = fenceFailures
     void (async () => {
       await this.fenceAndSweep()
       await this.receipts.fence(true).catch((failure: unknown) => this.broker.report(failure))
@@ -884,11 +903,14 @@ export class OwnerRoots {
       this.broker.retryGroupSeals()
       const teardown = this.broker.dispose()
       this.broker.report(error)
-      await teardown.catch((failure: unknown) => this.broker.report(failure))
+      await teardown.catch((failure: unknown) => {
+        if (!fenceFailures.has(failure)) this.broker.report(failure)
+      })
     })()
       .catch((teardown: unknown) => this.broker.report(teardown))
       .finally(() => {
         this.releaseAll()
+        this.faultFenceFailures = undefined
         this.faultTeardown.resolve(error)
       })
   }

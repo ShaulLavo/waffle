@@ -154,6 +154,7 @@ export function mountS2a2OwnerService(
     readonly vfsLaneId?: number
     readonly target?: { readonly slot: number; readonly pid: number }
     readonly includeTtyTable?: boolean
+    readonly parkLane?: SharedArrayBuffer
   } = {},
 ) {
   const messages: OwnerPageMessage[] = []
@@ -190,6 +191,7 @@ export function mountS2a2OwnerService(
     contextKey: 1,
     ...(options.vfsLaneId !== undefined ? { vfsLaneId: options.vfsLaneId } : {}),
     caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
+    ...(options.parkLane ? { parkLane: options.parkLane } : {}),
     lane: env.area.lane,
     body: env.area.body,
   })

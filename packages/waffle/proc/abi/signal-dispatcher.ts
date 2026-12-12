@@ -8,7 +8,7 @@ import {
   type SignalDispatchResult,
 } from "../../core/control/signal-restart.js"
 import { controlLoad } from "../control.js"
-import { signalPending, type SignalView } from "../signals.js"
+import { SignalClaim, signalPending, type SignalView } from "../signals.js"
 
 const MAX_EMPTY_DISPATCH_ITERATIONS = 64
 
@@ -17,6 +17,8 @@ export interface SignalDispatcherOptions {
   readonly hasPendingLanding?: () => boolean
   readonly checkFatal: () => void
   readonly parkIfJobStopped?: () => void
+  /** An image that takes no catchable signal binds no guest dispatcher and runs no handler. */
+  readonly signalClaim?: SignalClaim
 }
 
 /**
@@ -34,7 +36,9 @@ export class SignalDispatcher implements SignalDispatcherHandle {
 
   /** Bind the guest's exported `__waffle_signal_dispatch` function right after instantiation. */
   bind(exportFn: unknown): void {
-    this.guestDispatch = typeof exportFn === "function" ? (exportFn as () => number) : undefined
+    const takesSignals = (this.options.signalClaim ?? SignalClaim.MAIN) === SignalClaim.MAIN
+    this.guestDispatch =
+      takesSignals && typeof exportFn === "function" ? (exportFn as () => number) : undefined
   }
 
   get hasDispatcher(): boolean {

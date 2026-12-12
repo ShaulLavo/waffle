@@ -1,13 +1,10 @@
-import {
-  observationModule,
-  awaitObservationBarrier,
-} from "./fixtures/process-observation-controls.ts"
+import { awaitObservationBarrier } from "./fixtures/process-observation-controls.ts"
 import { expect, test } from "bun:test"
 import { ExecutableRegistry } from "../proc/registry.ts"
 import { ProcessIdentityAllocator } from "../proc/identity.ts"
 import { ProcessTable } from "../proc/table.ts"
 import { BrowserProcessBroker } from "../browser/process-broker.ts"
-import { outcomeWord, readOutcome, serializeOutcome } from "../proc/outcome.ts"
+import { outcomeWord, readOutcome } from "../proc/outcome.ts"
 import { captureProcessObserver } from "../proc/observation.ts"
 import { testReservations } from "./fixtures/shared-memory-platform.ts"
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
@@ -76,41 +73,3 @@ for (const activation of ["lazy", "activated"] as const) {
     }
   })
 }
-
-test("thread bootstrap rejects a producer word that differs from its standalone observation", async () => {
-  const { admitProcessObservation } = await import("../proc/observation.ts")
-  const { bootstrapGuestWorker } = await import("../thread/guest-worker.ts")
-  const canonical = outcomeWord()
-  const observation = admitProcessObservation(1, canonical)
-  const channel = new MessageChannel()
-  const reports: unknown[] = []
-  try {
-    await expect(
-      bootstrapGuestWorker(
-        {
-          module: observationModule,
-          memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
-          thread: { directory: "test", pid: 1, tid: 1 },
-          entry: { kind: "initial" },
-          args: [],
-          env: {},
-          observation,
-          outcome: serializeOutcome(outcomeWord()),
-          signal: new SharedArrayBuffer(4),
-          waits: new SharedArrayBuffer(12),
-          lane: { port: channel.port1, reply: new SharedArrayBuffer(16) },
-        },
-        {
-          postMessage: (event) => reports.push(event),
-          addEventListener() {},
-          removeEventListener() {},
-        },
-      ),
-    ).rejects.toThrow("Process observation differs from its canonical outcome")
-    expect(reports).toEqual([])
-    expect(readOutcome(canonical)).toBeNull()
-  } finally {
-    channel.port1.close()
-    channel.port2.close()
-  }
-})

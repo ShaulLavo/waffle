@@ -205,6 +205,76 @@ test("every workflow apt-get install runs right after the main-archive action", 
   expect(installs).toBeGreaterThan(0)
 })
 
+const ubuntuOptions =
+  "-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-"
+const update = `apt-get update --error-on=any --no-list-cleanup ${ubuntuOptions}\n`
+const install = `apt-get install -y --no-install-recommends ${ubuntuOptions}`
+
+function runToolInstall(
+  job: string,
+  present: readonly string[],
+  fail?: "update" | "install" | "missing",
+) {
+  const steps = jobSteps(job)
+  const command = steps[steps.findIndex((step) => step.uses === archiveAction) + 1]?.run
+  if (typeof command !== "string") throw new Error(`expected ${job} tool install`)
+  const tools = present.map((tool) => `${tool}() { :; }`).join("\n")
+  const sudo = `sudo() {
+    echo "$*"
+    [[ "$2" != "$FAIL" ]] || return 1
+    if [[ "$2" == install && "$FAIL" != missing ]]; then STRACE=/bin/bash; fi
+  }`
+  const script = command.replaceAll("/usr/bin/strace", '"$STRACE"')
+  return spawnSync("/bin/bash", ["-e", "-c", [tools, sudo, script].join("\n")], {
+    encoding: "utf8",
+    env: {
+      PATH: "/dev/null",
+      FAIL: fail ?? "",
+      STRACE: present.includes("strace") ? "/bin/bash" : "/dev/null",
+    },
+    timeout: CHILD_LIMIT_MS,
+  })
+}
+
+test("Core fails if apt leaves the collector's /usr/bin/strace missing", () => {
+  const result = runToolInstall("core", [], "missing")
+  expect(result.status).toBe(1)
+  expect(result.stdout).toBe(`${update}${install} strace\n`)
+})
+
+for (const [job, present, missing] of [
+  ["core", ["strace"], ""],
+  ["core", [], "strace"],
+  ["programs", ["bison", "ninja"], ""],
+  ["programs", ["bison"], "ninja-build"],
+  ["programs", ["ninja"], "bison"],
+  ["programs", [], "bison ninja-build"],
+] as const) {
+  test(`${job} installs only missing Ubuntu tools with [${present}] available`, () => {
+    const result = runToolInstall(job, present)
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toBe(missing ? `${update}${install} ${missing}\n` : "")
+  })
+}
+
+for (const [job, packages] of [
+  ["core", "strace"],
+  ["programs", "bison ninja-build"],
+] as const) {
+  test(
+    `${job} stops on Ubuntu update or install failure`,
+    () => {
+      const stale = runToolInstall(job, [], "update")
+      expect(stale.status).toBe(1)
+      expect(stale.stdout).toBe(update)
+      const failed = runToolInstall(job, [], "install")
+      expect(failed.status).toBe(1)
+      expect(failed.stdout).toBe(`${update}${install} ${packages}\n`)
+    },
+    testCap(2),
+  )
+}
+
 const cacheKeyName = "Resolve the Playwright browser cache key"
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url))
 

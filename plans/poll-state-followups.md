@@ -18,29 +18,15 @@ Fix: install a stdio stream with the rights of its direction (read for 0, write 
 let a pipe stream say which ends it holds. Add a test that hangs up a stdio pipe stream's reader and
 polls fd 1.
 
-## A host connection's close with unread bytes resets the peer
+## A host Unix connection's close with unread bytes resets the peer
 
-A kernel socket that closes with received bytes unread resets its loopback peer, as Linux's
-`tcp_close` does. A connection owned through the `NetHelper` ring (the worker host API, used by
-Preview 1 guests) does not. The bytes it received sit in the host's `chunks`, where
-`LoopbackSocket.close` cannot see them, and the helper's `close(id)` calls `socket.close()` with no
-reset, so the peer reads EOF where Linux gives `ECONNRESET`.
+A loopback TCP connection owned through the `NetHelper` ring resets its peer when it closes with
+bytes the guest never read, as Linux's `tcp_close` does. The guest publishes its read count in a
+shared control cell. A `tcp-read` message only releases flow-control credit. A Unix stream
+connection on the ring still closes with an end, where Linux's `unix_release_sock` resets the peer
+for unread bytes. The shared write path already reports `EPIPE` when a kernel Unix peer resets
+the connection. A Unix write leaves `ECONNRESET` pending for a read.
 
-Fix: `LoopbackSocket` counts the bytes it delivered to its sink minus the bytes the reader credited
-back. A non-zero count at close means the owner left bytes unread, and the close resets the peer.
-That covers the helper path without a new field in its close request, and the kernel endpoint's
-`recvQueue` check then reduces to the same count. Add a test that closes a host connection with
-unread bytes and expects the peer to read `ECONNRESET` and poll `IN | OUT | ERR | HUP`.
-
-## An empty `writev` on a shut socket returns 0
-
-Status: In progress, in `waffle-computer/wasi-libc`.
-
-An empty send or write on a socket whose sends are shut fails with `EPIPE` and raises `SIGPIPE`, as
-Linux's `write` does, since it reaches `sendmsg`. Linux's `writev` returns 0 when its vectors hold
-no bytes, but libc passes such a `writev` to `fd_write` like any write, and the kernel cannot tell
-the two apart. So an empty `writev` on a shut socket fails with `EPIPE` and raises `SIGPIPE`.
-
-Fix: libc's `writev` returns 0 when the vectors' total length is 0, before it calls `fd_write`.
-Add a fixture row that runs an empty `writev` on a socket after `SHUT_WR` and expects 0 with no
-`SIGPIPE`, checked against native Linux.
+Count unread bytes on Unix ring connections too. Extend the full-close case in
+`tests/network-unix.test.ts` to check that the peer reads the queued data, then `ECONNRESET`,
+even after its write failed with `EPIPE`.

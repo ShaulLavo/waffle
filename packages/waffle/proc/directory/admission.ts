@@ -36,7 +36,7 @@ export const SLOTS_USED = 3
 /** Int32 cells of one process's signal state, stored in `ProcessRow.SIGNAL_STATE`. */
 export const SIGNAL_STATE_WORDS = 65
 
-/** Word indexes of a process row. Word 0 is the row token; every other word is a tagged cell. */
+/** Word indexes of a process row. Word 0 is the row token. SLOT_USER_TICKS outlives the PID. */
 export const ProcessRow = objectFreeze({
   PARENT: 1,
   JOB: 2,
@@ -125,14 +125,27 @@ export const PROCESS_RUN_STATE = PROCESS_ID + 13
 /**
  * The filesystem context key the image on this row runs in, written by the owner turn that binds
  * it: spawn and fork commit, exec commit, root registration, and a fork child that exits without
- * exec, which names the context of the image it forked from. Every publication writes it, as
+ * exec, which names its own retired context. Every publication writes it, as
  * `NO_CONTEXT` for a row that names none. A change of this word marks a new image for `/proc`
  * readers.
  */
 export const PROCESS_CONTEXT = PROCESS_ID + 14
 /** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
 export const NO_CONTEXT = 0
-export const PROCESS_WORDS = PROCESS_ID + 15
+/** PID, image field and linear pages. The first image starts at zero on row publication. */
+export const PROCESS_MEMORY_PAGES = PROCESS_ID + 15
+/** One plus the controlling PTY slot. The zero value on publication means no terminal. */
+export const PROCESS_CTTY = PROCESS_MEMORY_PAGES + 1
+/** User ticks for this process and its reaped children. */
+export const PROCESS_USER_TICKS = PROCESS_CTTY + 1
+export const PROCESS_CHILD_TICKS = PROCESS_USER_TICKS + 1
+/** Machine accounting for this slot across *all* occupants. Never cleared on reuse. */
+export const SLOT_USER_TICKS = PROCESS_CHILD_TICKS + 1
+/** Secondary images share the process row. Each has one owner-published task id. */
+export const PROCESS_THREAD_IDS = SLOT_USER_TICKS + 1
+export const MAX_PROCESS_THREADS = 4
+export const NO_THREAD = 0
+export const PROCESS_WORDS = PROCESS_THREAD_IDS + MAX_PROCESS_THREADS
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({

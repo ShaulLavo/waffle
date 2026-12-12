@@ -22,7 +22,9 @@ function recordingHooks() {
   const ended: bigint[] = []
   const hooks: EndpointHoldHooks = {
     holdsEndpoints: () => true,
-    retire: (retirement) => retired.push(retirement),
+    retire: async (retirement) => {
+      retired.push(retirement)
+    },
     ended: (holdId) => ended.push(holdId),
     inherit: () => Promise.reject(new Error("not inherited here")),
   }

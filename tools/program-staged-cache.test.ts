@@ -31,7 +31,8 @@ import {
   verifyProgramSnapshot,
 } from "./program-staged-cache.ts"
 import { preparedFixture } from "./program-derivation-fixture.ts"
-import { preparedReceiptOf, preparedReference } from "./program-wafflify.ts"
+import { preparedReference } from "./program-preparation.ts"
+import { preparedReceiptOf } from "./program-wafflify.ts"
 import { sha256, stagedProgramFamilies, type StagedProgramFamily } from "./staged-cache-snapshot.ts"
 
 // Minimal valid WebAssembly module without a name section (`\0asm\x01\0\0\0`).

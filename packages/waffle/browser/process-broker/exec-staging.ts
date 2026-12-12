@@ -1,5 +1,6 @@
+import type { ExecSlot, ExecSnapshot } from "../../vfs/kernel/exec-successor.js"
 import { checkedProcessCwd, ProcessErrno, ProcessError } from "../../proc/types.js"
-import type { ExecutableCwdContext } from "../../vfs/types.js"
+import type { ReservedExec } from "../../proc/worker-broker.js"
 import {
   isEndpointKernelFdToken,
   isFilesystemKernelFdToken,
@@ -12,18 +13,10 @@ import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/wo
 import { RollbackError } from "../rollback-error.js"
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js"
-import type { ThreadParkManager } from "./thread-park.js"
+import type { ThreadParkManager } from "./threads/park.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { slotTargets } from "../../core/fd-numbering.js"
 import type { ImageRecord } from "../../vfs/kernel/image-record.js"
-
-export interface StagedExecResult {
-  readonly resources: unknown[]
-  /** Retained live kernel cwd for exact exec (`string` = canonical path, `null` = unlinked). */
-  readonly stagedCwd?: string | null
-  /** Retained kernel process identity whose live `cwdRef` resolves relative exec paths. */
-  readonly cwdContext?: ExecutableCwdContext
-}
 
 /**
  * Exec admission on the page. Before the exec commits, the successor gets its own identity and
@@ -53,15 +46,15 @@ export class ExecStaging {
     >,
   ) {}
 
-  /** Returns the successor's descriptor tokens (and retained cwd for exact exec). */
-  async stage(
+  /** Acquire every fallible transfer before waiting for the final kernel snapshot. */
+  async reserve(
     transport: WorkerProcessTransport,
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
     image?: ImageRecord,
-  ): Promise<StagedExecResult> {
-    if (!this.filesystem.stageSuccessor)
+  ): Promise<ReservedExec> {
+    if (!this.filesystem.reserveSuccessor)
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor")
     const kept: number[] = []
     const keptIncarnations: number[] = []
@@ -76,17 +69,20 @@ export class ExecStaging {
         throw new ProcessError(ProcessErrno.INVAL, "exec kernel descriptor is malformed")
       }
     }
-    const hasIncarnations = keptIncarnations.some((inc) => inc !== 0)
+    const targets = slotTargets(transport.bindings, keptReferences)
+    const streams = transport.exactDescriptors
+      ? transport.bindings.flatMap(({ fd, reference }) =>
+          isKeptKernelSlot(described[reference]) ? [] : [{ fd, reference }],
+        )
+      : undefined
+    const identity = filesystemIdentity(source)
     const park = this.parks?.allocate(transport.pid)
     const staged = await this.filesystem
-      .stageSuccessor(
-        filesystemIdentity(source),
-        kept,
+      .reserveSuccessor(
+        identity,
+        { fds: kept, expectedIncarnations: keptIncarnations, targets, streams },
         transport.exactDescriptors ? undefined : transport.cwd,
-        hasIncarnations ? keptIncarnations : undefined,
         park?.vfsHold(),
-        // Each clone lands at the successor's own number for it, so its guest fd is its slot.
-        slotTargets(transport.bindings, keptReferences),
         image,
       )
       .catch((error: unknown) => {
@@ -121,15 +117,56 @@ export class ExecStaging {
     }
     if (typeof stagedCwd === "string") transport.cwd = stagedCwd
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity }
+    transport.resources = tokens
     this.successors.set(transport, staged)
     if (retainedTransfers.length) this.ttyTransfers.set(transport, retainedTransfers)
     return {
-      resources: tokens,
+      populate: async () => {
+        const snapshot = await staged.populate()
+        if (!snapshot) return
+        this.applySnapshot(transport, tokens, keptReferences, snapshot)
+        if (snapshot.stagedCwd !== null) transport.cwd = snapshot.stagedCwd
+        return snapshot.stagedCwd
+      },
       ...(stagedCwd !== undefined ? { stagedCwd } : {}),
       ...(transport.exactDescriptors
         ? { cwdContext: { context: staged.identity.contextKey } }
         : {}),
     }
+  }
+
+  /** The snapshot decides membership and rights. Only stream lifetimes and cursor data
+   * come from the sender. A stream closed by a sibling no longer needs its transfer. */
+  private applySnapshot(
+    transport: WorkerProcessTransport,
+    tokens: unknown[],
+    keptReferences: readonly number[],
+    snapshot: ExecSnapshot,
+  ): void {
+    const retained = new Map<number, number>()
+    const resources: unknown[] = []
+    transport.bindings = snapshot.slots.map((slot) => {
+      const { fd, grant, resource } = slot
+      let reference = resources.length
+      if (typeof resource === "number") {
+        reference = retained.get(resource) ?? reference
+        if (!retained.has(resource)) resources.push(tokens[resource])
+        retained.set(resource, reference)
+      } else {
+        const prior =
+          slot.described === undefined ? undefined : tokens[keptReferences[slot.described]!]
+        resources.push(snapshotToken(slot, resource, prior))
+      }
+      return {
+        fd,
+        reference,
+        rightsBase: grant.base,
+        rightsInheriting: grant.inheriting,
+        ...(grant.preopen === undefined ? {} : { preopen: grant.preopen }),
+      }
+    })
+    this.release(tokens.filter((token, index) => !isKeptKernelSlot(token) && !retained.has(index)))
+    transport.resources = resources
   }
 
   /**
@@ -219,4 +256,21 @@ function claimsKernelSlot(token: unknown): boolean {
   if (typeof token !== "object" || token === null) return false
   const kind = Reflect.get(token, "kind")
   return kind === "filesystem" || kind === NodeKinds.SOCKET || kind === ResourceKind.ENDPOINT
+}
+
+function snapshotToken(
+  slot: ExecSlot,
+  resource: Exclude<ExecSlot["resource"], number>,
+  prior: unknown,
+): unknown {
+  if (resource === NodeKinds.SOCKET || resource === ResourceKind.ENDPOINT)
+    return { kind: resource, kernelFd: slot.fd }
+  const metadata = isFilesystemKernelFdToken(prior) ? prior : undefined
+  return {
+    kind: "filesystem",
+    resource,
+    kernelFd: slot.fd,
+    ...(slot.fdflags === undefined ? {} : { fdflags: slot.fdflags }),
+    ...(metadata?.ofd ? { ofd: metadata.ofd } : {}),
+  }
 }

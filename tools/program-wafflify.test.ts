@@ -13,8 +13,13 @@ import {
 } from "node:fs"
 import { dirname, relative, resolve } from "node:path"
 import { test } from "node:test"
+import { createRuntime } from "@waffle-os/runtime"
+import { defineProgramPackage, installPrograms } from "@waffle-os/runtime/programs"
+import { ENOSYS } from "../packages/waffle/core/control/errno.ts"
 import { InterruptProfile } from "../packages/waffle/core/interrupt-profile.ts"
+import { ContinuationAbi } from "../packages/waffle/interrupt/continuation-abi.ts"
 import { WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
+import { rewriteInterrupts } from "../packages/waffle/interrupt/rewriter.ts"
 import { INTERRUPT_REWRITER_REVISION } from "../packages/waffle/interrupt/rewriter-internal.ts"
 import {
   WASM_FATAL_IMPORT,
@@ -24,30 +29,35 @@ import {
 } from "../packages/waffle/memory/wasm-format.ts"
 import { guestModule } from "../packages/waffle/tests/threads-guest-module.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
-import { stagedProgramFiles, stageProgram } from "./program-build-tools.ts"
-import { validateProgramDerivation } from "./program-derivation.ts"
+import {
+  loadWafflifyPreparation,
+  stagedProgramFiles,
+  stageProgram,
+  wasiBuildConfiguration,
+  wasiSysrootCommand,
+} from "./program-build-tools.ts"
+import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
+import { preparedReference, type WafflifyProcessOperation } from "./program-preparation.ts"
 import {
   assertPreparedRevisions,
+  cargoExecutable,
   preparedImportsOf,
   preparedReceiptOf,
-  preparedReference,
   wafflifyCacheIdentity,
+  wafflifyExecutable,
   wafflifyPreparation,
-  type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
 
-/** The first staging run in a process builds the native CLI unless `WAFFLIFY_EXECUTABLE` names
- * one, and a cold checkout's release build outlasts Bun's five-second default. Any staging test
- * may run first, so each gets a hang cap that covers the build. */
-const staging = { timeout: 300_000 }
+// Build the native CLI before any test runs; see `wafflifyExecutable`.
+wafflifyExecutable()
 
-function scratch(run: (directory: string) => void) {
+function scratch<T>(run: (directory: string) => T): T {
   const parent = resolve(import.meta.dirname, "../.build")
   mkdirSync(parent, { recursive: true })
   const directory = mkdtempSync(resolve(parent, "wafflify-step-"))
   try {
-    run(directory)
+    return run(directory)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -69,7 +79,118 @@ function staged(directory: string, input: Uint8Array, emitSymbols = false) {
   return { receipt, output, bytes: readFileSync(output), optimized, strip, step: prepared }
 }
 
-test("staging prepares the stripped program and publishes its receipt module", staging, () => {
+function commandToolchain() {
+  const recipe = { root: repository, waffle: resolve(repository, "packages/waffle") }
+  const [command, args] = wasiSysrootCommand(recipe)
+  execFileSync(command, args)
+  return wasiBuildConfiguration(recipe)
+}
+
+function signalFixture(directory: string) {
+  const { linker, sysroot, target } = commandToolchain()
+  const object = resolve(directory, "tee-signal.o")
+  const output = resolve(directory, "tee-signal.wasm")
+  const fixture = resolve(import.meta.dirname, "fixtures/tee-signal")
+  execFileSync("rustc", [
+    "--edition=2024",
+    "--crate-type=lib",
+    "--emit=obj",
+    "--target",
+    target,
+    "-O",
+    `${fixture}.rs`,
+    "-o",
+    object,
+  ])
+  execFileSync(linker, [
+    `--target=${target}`,
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-Wl,--max-memory=268435456",
+    `${fixture}.c`,
+    object,
+    "-o",
+    output,
+  ])
+  return staged(directory, readFileSync(output))
+}
+
+test(
+  "tee signal sentinels match signal.h and preserve a handler at slot 1",
+  { timeout: 300_000 },
+  async () => {
+    const { bytes, step } = scratch(signalFixture)
+    const program = { path: "/bin/signals", source: async () => bytes, prepared: step.receipt }
+    const runtime = createRuntime()
+    try {
+      await installPrograms(runtime, [
+        defineProgramPackage({ name: "signals", programs: [program] }),
+      ])
+      const result = await runtime.spawn(program.path, []).result
+      assert.equal(result.exit?.status, 0, new TextDecoder().decode(result.stderr.bytes))
+    } finally {
+      await runtime.dispose()
+    }
+  },
+)
+
+// Link the actual libc implementation. A refused fork never reaches resume, so call that
+// import separately after saving errno to check both host refusals.
+function forkFixture(directory: string) {
+  const { linker, sysroot, target } = commandToolchain()
+  const output = resolve(directory, "fork.wasm")
+  execFileSync(
+    linker,
+    [
+      `--target=${target}`,
+      `--sysroot=${sysroot}`,
+      "-D_WAFFLE_CONTINUATION_FORK",
+      "-Wl,--max-memory=268435456",
+      resolve(sysroot, "lib", target, "waffle-continuation-fork.o"),
+      "-o",
+      output,
+      "-x",
+      "c",
+      "-",
+    ],
+    {
+      input: `#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+__attribute__((import_module("runtime_proc"), import_name("fork_resume")))
+extern int __waffle_rp_fork_resume(void);
+int main(void) {
+  errno = 0;
+  pid_t result = fork();
+  int error = errno;
+  printf("%d %d %d\\n", (int)result, error, __waffle_rp_fork_resume());
+  return 0;
+}`,
+    },
+  )
+  const source = readFileSync(output)
+  assert.doesNotThrow(() => rewriteInterrupts(source))
+  return staged(directory, source)
+}
+
+// A cold build downloads and verifies the pinned sysroot before linking the guest.
+test("a prepared continuation fork returns -1 with ENOSYS", { timeout: 300_000 }, async () => {
+  const { bytes, step } = scratch(forkFixture)
+  assert.equal(step.receipt.fork, ContinuationAbi.fork_profile)
+  const program = { path: "/bin/fork", source: async () => bytes, prepared: step.receipt }
+  const runtime = createRuntime()
+  try {
+    await installPrograms(runtime, [defineProgramPackage({ name: "fork", programs: [program] })])
+    const result = await runtime.spawn(program.path, []).result
+    assert.ok(result.exit?.kind === "exited")
+    assert.equal(result.exit.code, 0)
+    assert.equal(new TextDecoder().decode(result.stdout.bytes), `-1 ${ENOSYS} ${-ENOSYS}\n`)
+  } finally {
+    await runtime.dispose()
+  }
+})
+
+test("staging prepares the stripped program and publishes its receipt module", () => {
   scratch((directory) => {
     const { receipt, output, bytes, strip, step } = staged(directory, cappedWasiFixture)
     assert.equal(step.operation, wafflifyPreparation.kind)
@@ -101,7 +222,44 @@ test("staging prepares the stripped program and publishes its receipt module", s
   })
 })
 
-test("the step's validator refuses another tool, rewriter, receipt or profile", staging, () => {
+function guestWithTable(table: Buffer) {
+  const header = cappedWasiFixture.subarray(0, 8)
+  return Buffer.concat([header, table, cappedWasiFixture.subarray(header.length)])
+}
+
+const unbounded = Buffer.from([4, 4, 1, 0x70, 0, 1])
+
+test("both Wafflify backends reject an unbounded output table", async () => {
+  const wasm = await loadWafflifyPreparation()
+  for (const backend of [wafflifyPreparation, wasm]) {
+    assert.throws(() => backend.prepare(guestWithTable(unbounded)), /signal sentinels/)
+  }
+})
+
+test("matching Wafflify hashes cannot admit an unbounded final table", () => {
+  scratch((directory) => {
+    const table = Buffer.from([4, 5, 1, 0x70, 1, 1, 2])
+    const { receipt, bytes, optimized, strip, step } = staged(directory, guestWithTable(table))
+    const start = bytes.indexOf(table)
+    assert.ok(start >= 0)
+    const changed = Buffer.concat([
+      bytes.subarray(0, start),
+      unbounded,
+      bytes.subarray(start + table.length),
+    ])
+    assert.ok(WebAssembly.validate(changed))
+    const output = programBytesIdentity(changed)
+    const forged = { ...step, output, receipt: { ...step.receipt, output } }
+    const derivation = { ...receipt, output, operations: [optimized, strip, forged] }
+    assert.throws(
+      () =>
+        validateProgramDerivation(derivation, changed, undefined, undefined, wafflifyPreparation),
+      /signal sentinels/,
+    )
+  })
+})
+
+test("the step's validator refuses another tool, rewriter, receipt or profile", () => {
   scratch((directory) => {
     const { receipt, bytes, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const zero = { bytes: 8, sha256: "0".repeat(64) }
@@ -162,7 +320,7 @@ test("the step's validator refuses another tool, rewriter, receipt or profile", 
   })
 })
 
-test("a prepared program's symbols bind through the receipt's function map", staging, () => {
+test("a prepared program's symbols bind through the receipt's function map", () => {
   scratch((directory) => {
     const names = ["_start", "outer", "inner_trap"]
     const { receipt, output, bytes } = staged(directory, namedWasiFixture(names), true)
@@ -191,7 +349,36 @@ test("a prepared program's symbols bind through the receipt's function map", sta
   })
 })
 
-test("release refuses a packed program prepared under another wafflify revision", staging, () => {
+test("Wasm and CLI staging publish interchangeable programs, symbols and receipts", async () => {
+  const prepare = await loadWafflifyPreparation()
+  const threaded = guestModule({
+    imports: [{ module: WasiThreads.Module, name: WasiThreads.Spawn, params: [WasmValType.I32] }],
+  })
+  const supervised = prepare.prepare(threaded)
+  assert.equal(supervised.operation.receipt.profile, InterruptProfile.Supervised)
+  assert.deepEqual(supervised, wafflifyPreparation.prepare(threaded))
+  scratch((directory) => {
+    const native = staged(directory, namedWasiFixture(["_start", "helper"]), true)
+    const target = resolve(directory, "wasm")
+    mkdirSync(target)
+    const path = resolve(target, "program.wasm")
+    const receipt = stageProgram(resolve(directory, "input.wasm"), path, {}, undefined, {
+      prepare,
+      emitSymbols: true,
+    })
+    const sidecar = readFileSync(resolve(target, "program-symbols.json"))
+    validateProgramDerivation(receipt, readFileSync(path), undefined, sidecar, wafflifyPreparation)
+    validateProgramDerivation(native.receipt, native.bytes, undefined, sidecar, prepare)
+    assert.deepEqual(receipt, native.receipt)
+    for (const file of stagedProgramFiles("program", { prepare, emitSymbols: true }))
+      assert.deepEqual(
+        readFileSync(resolve(target, file)),
+        readFileSync(resolve(dirname(native.output), file)),
+      )
+  })
+})
+
+test("release refuses a packed program prepared under another wafflify revision", () => {
   scratch((directory) => {
     const { receipt, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const derivation = resolve(directory, "dist/program-program.json")
@@ -227,6 +414,50 @@ test("the step loads the runtime's source under Node, as the family builds run i
     revision: WAFFLIFY_REVISION,
     interruptRevision: INTERRUPT_REWRITER_REVISION,
   })
+})
+
+/** A test that builds the CLI cold in a fresh target directory. */
+const coldBuild = { timeout: 30 * 60_000 }
+
+test("staging runs the CLI where Cargo built it under a custom CARGO_TARGET_DIR", coldBuild, () => {
+  scratch((directory) => {
+    const target = resolve(directory, "target")
+    const script = `const { wafflifyExecutable, wafflifyPreparation } = await import(${JSON.stringify(
+      new URL("./program-wafflify.ts", import.meta.url).href,
+    )}); const { cappedWasiFixture } = await import(${JSON.stringify(
+      new URL("../packages/python/scripts/wasi-artifact-fixture.ts", import.meta.url).href,
+    )}); wafflifyPreparation.prepare(cappedWasiFixture); console.log(wafflifyExecutable());`
+    // Build instead of using a prebuilt CLI, so Cargo's own target directory is exercised.
+    const inherited = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => name !== "WAFFLIFY_EXECUTABLE"),
+    )
+    const output = execFileSync(process.execPath, ["--eval", script], {
+      encoding: "utf8",
+      env: { ...inherited, CARGO_TARGET_DIR: target },
+      stdio: ["ignore", "pipe", "inherit"],
+    })
+    const executable = output.trim().split("\n").at(-1)!
+    assert.equal(relative(target, executable).startsWith(".."), false, executable)
+    assert.ok(existsSync(executable), executable)
+  })
+})
+
+test("the CLI's path comes from Cargo's artifact message, not a fixed target directory", () => {
+  const messages = [
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "wafflify-core" },
+      executable: null,
+    }),
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "wafflify" },
+      executable: "/t/release/wafflify",
+    }),
+    JSON.stringify({ reason: "build-finished", success: true }),
+  ].join("\n")
+  assert.equal(cargoExecutable(messages, "wafflify"), "/t/release/wafflify")
+  assert.throws(() => cargoExecutable(messages, "absent"), /no executable for absent/)
 })
 
 const repository = resolve(import.meta.dirname, "..")

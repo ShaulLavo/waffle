@@ -302,7 +302,6 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
   const filesystem = {
     attachSpawned: async (_template: unknown, child: { contextKey: number }) => ({
       identity: { contextKey: child.contextKey, caller },
-      kernelFds: [],
       publish() {},
       rollback: async () => {},
     }),

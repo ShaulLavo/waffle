@@ -14,13 +14,8 @@ import { runtimeHostEntries } from "./runtime-host-entries.js"
 /** Captured before any page swaps `globalThis.Worker`, so its Worker counts skip the owner. */
 const NativeWorker = globalThis.Worker
 
-type ProcessFilesystem = ConstructorParameters<typeof BrowserProcessBroker>[0]["filesystem"]
-
-export function createThreadRuntime(
-  local: boolean,
-  errors: string[],
-  fixture?: { workerURL: string | URL; connect(filesystem: ProcessFilesystem): void },
-) {
+/** A runtime for a threaded-program page; local runs load the Worker sources directly. */
+export function createThreadRuntime(local: boolean, errors: string[], beforeQuiesce?: () => void) {
   return createRuntime({
     sharedMemory: declareSharedMemoryPlatform({
       kind: "bounded",
@@ -28,9 +23,14 @@ export function createThreadRuntime(
       counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
     }),
     workers: {
-      fs:
-        fixture?.workerURL ??
-        (local ? new URL("../browser/fs-worker.ts", import.meta.url) : `/${runtimeHostEntries.fs}`),
+      fs: local ? new URL("../browser/fs-worker.ts", import.meta.url) : `/${runtimeHostEntries.fs}`,
+      preview1: local
+        ? new URL("../browser/preview1-worker.ts", import.meta.url)
+        : `/${runtimeHostEntries.preview1}`,
+      // Every Preview 1 image, a threaded process's included, relays its notifications.
+      notification: local
+        ? new URL("../browser/notification-worker.ts", import.meta.url)
+        : `/${runtimeHostEntries.notification}`,
       // Bundled pages load the runner's owner bundle; local runs use its source.
       processOwner: ownerWorker(
         NativeWorker,
@@ -40,13 +40,18 @@ export function createThreadRuntime(
     filesystem: {
       storage: "memory",
     },
-    processHost: (options) => {
-      fixture?.connect(options.filesystem)
-      return new BrowserProcessBroker({
+    processHost: (options) =>
+      new BrowserProcessBroker({
         ...options,
+        filesystem: {
+          ...options.filesystem,
+          quiesce(identity) {
+            beforeQuiesce?.()
+            return options.filesystem.quiesce(identity)
+          },
+        },
         onError: (error) => errors.push(String(error)),
-      })
-    },
+      }),
   })
 }
 
