@@ -7,21 +7,19 @@ import {
 } from "../browser/worker/memory.js"
 import * as workerProcessBindings from "../browser/worker/process-bindings.js"
 import * as workerCompletion from "../browser/worker/completion.js"
+import { loadRelays } from "../browser/worker/relays.js"
 import { RuntimeWorkerSignal } from "../browser/worker/contracts.js"
 import * as workerForkController from "../browser/worker/fork-controller.js"
 import * as jobStopHelpers from "../browser/worker/job-stop.js"
 import { fatalInterrupt } from "../interrupt/check.js"
-import {
-  defaultSignalTerminates,
-  SignalClaim,
-  signalPending,
-  stopsByDefault,
-} from "../proc/signals.js"
+import { defaultSignalTerminates, signalPending, stopsByDefault } from "../proc/signals.js"
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js"
+import { imageSignalClaim } from "../browser/worker/thread-entry.js"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
 import { ProcessReplaced } from "../proc/exec.js"
 import { ExecutionUnwind } from "../core/unwind.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js"
+import { memoryPublisher } from "../proc/directory/memory-pages.js"
 import * as processIntrinsics from "../proc/intrinsics.ts"
 import { controlLoad, controlWait } from "../proc/control.js"
 import { readFileSync } from "node:fs"
@@ -80,6 +78,7 @@ export async function failFirstWorkerImport(
     ...processIntrinsics,
     ...workerProcessBindings,
     ...workerCompletion,
+    loadRelays,
     RuntimeWorkerSignal,
     ...workerForkController,
     ...jobStopHelpers,
@@ -102,6 +101,7 @@ export async function failFirstWorkerImport(
     Atomics,
     TextEncoder,
     directoryState,
+    memoryPublisher,
     isCollectedProcess,
     wakeDirectory,
     controlLoad,
@@ -122,7 +122,7 @@ export async function failFirstWorkerImport(
     ExecutableFormatError,
     startFailure,
     ProcessExitKind,
-    SignalClaim,
+    imageSignalClaim,
     WorkerMessageType,
     describeStartError,
     startWorkerLifetime,

@@ -104,9 +104,9 @@ The fix may land in bun-wasm, Waffle or both. Decide only after the stage 2 trac
 | `runtime.network()` listeners, `PreviewRouter`, preview host exchange and upgrade framing (`docs/preview.md`), processes, workers, WASI threads | Waffle |
 | Generic shared memory, Atomics and Wasm transfer inside the JavaScript engines | Engines track |
 
-Shared memory and threads: Waffle already has an approved threads lane,
-[Native guest threads](wasi-threads.md), with stock thread fixtures and supervised waits on
-main. It targets WASI Preview 1 commands and excludes emnapi and Node-API wrappers. Rolldown's WASM
+Shared memory and threads: Waffle runs [threaded programs](../docs/host-abi.md#threaded-program-imports),
+WASI Preview 1 commands that import `wasi.thread-spawn`, on its default launcher. It excludes
+emnapi and Node-API wrappers. Rolldown's WASM
 binding imports shared memory and `wasi.thread-spawn` through `@napi-rs/wasm-runtime`. Run B built
 successfully, so no thread change is currently indicated. If a thread or shared-memory gap appears,
 hand it to that lane or the Engines track with the exact reproduction. Do not write a second thread

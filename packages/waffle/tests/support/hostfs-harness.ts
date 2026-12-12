@@ -13,7 +13,10 @@ export const HOST_MOUNT = "/mnt/host"
 export interface HostCallTools {
   /** The production calls, with the name every handle was opened by recorded. */
   readonly base: HostCalls
-  /** The name a handle was opened by, or none for the mount root. */
+  /**
+   * The name a handle was opened by, or reopened through a handle opened by; none for the mount
+   * root.
+   */
   nameOf(handle: HostHandle): string | undefined
 }
 
@@ -27,8 +30,35 @@ export function hostCallsWith(change: (tools: HostCallTools) => Partial<HostCall
       names.set(handle, dec.decode(name))
       return handle
     },
+    reopenData: async (through, mode) => {
+      const handle = await nodeHostCalls.reopenData(through, mode)
+      const name = names.get(through)
+      if (name !== undefined) names.set(handle, name)
+      return handle
+    },
   }
   return { ...base, ...change({ base, nameOf: (handle) => names.get(handle) }) }
+}
+
+/**
+ * Overrides that report `ino` for every handle opened by, and every entry named, one of `names`.
+ * ext4 hands a freed inode number to the next file; this makes that happen on any filesystem.
+ */
+export function reportingInode(
+  { base, nameOf }: HostCallTools,
+  names: ReadonlySet<string>,
+  ino: bigint,
+): Partial<HostCalls> {
+  return {
+    fstat: async (handle) => {
+      const stat = await base.fstat(handle)
+      return names.has(nameOf(handle) ?? "") ? { ...stat, ino } : stat
+    },
+    lstat: async (dir, name) => {
+      const stat = await base.lstat(dir, name)
+      return names.has(dec.decode(name)) ? { ...stat, ino } : stat
+    },
+  }
 }
 
 export interface MountedHost {

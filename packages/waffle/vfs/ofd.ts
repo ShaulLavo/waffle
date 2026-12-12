@@ -103,7 +103,7 @@ export interface VfsOpenFile {
     pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
     options?: {
       readonly offset?: bigint
-      /** The dispatching lane may have inherited this description from a different process. */
+      /** Control files check the current writer. Stored files keep the opener's credentials. */
       readonly writer?: CallerContext
       readonly stageBuffer?: Uint8Array
       readonly nonBlock?: boolean
@@ -554,6 +554,10 @@ async function truncateOfd(
     throw new VfsErrnoError(Errno.EINVAL, "Not open for writing")
   }
   assertWritableMount(shared.mount.flags)
+  if (!growOnly && shared.mount.driver.writeControl) {
+    if (size < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative file size")
+    return
+  }
   await host.runSerializedMutation(async () => {
     if (growOnly && (await isAlreadyAtLeastSize(shared, caller, size))) return
     const applied = await shared.mount.driver.apply(caller, {

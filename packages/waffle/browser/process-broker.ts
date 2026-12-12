@@ -84,7 +84,7 @@ import {
   lazyThreadParkStagingHooks,
   reportBrokerError,
   subscribeVfsRuntimeHooks,
-} from "./process-broker/thread-park.js"
+} from "./process-broker/threads/park.js"
 
 import { NativeObservationOwner, type NativeStopHandle } from "./process-broker/native-consumers.js"
 import { ProcessControllers } from "./process-broker/process-controllers.js"
@@ -182,6 +182,8 @@ export class BrowserProcessBroker {
   private readonly served: ServedAttachments
   private readonly images: ProcessImages
   private readonly fences = new Map<number, Promise<void>>()
+  /** Fences the supervisor took for a retirement, which reports their failure itself. */
+  private readonly retirementFences = new WeakSet<Promise<void>>()
   private readonly diagnostics: StartupDiagnostics
   private readonly admission: SenderAdmission
   private readonly descriptors: DescriptorTransport
@@ -259,6 +261,7 @@ export class BrowserProcessBroker {
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
+      launchThread: (payload) => this.images.launchThread(payload),
       forkPrecommit: this.forkPrecommit,
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
       rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
@@ -401,6 +404,8 @@ export class BrowserProcessBroker {
       {
         suspended: () => this.suspended,
         processOwnerImage: (t, fs, extra) => this.owners.image(t, fs, extra),
+        threadReady: (key) => this.owners.threadReady(key),
+        threadFailed: (ticket) => this.owners.threadFailed(ticket),
         retireProcessOwnerImage: (key) => {
           this.forkPrecommit.retirePending(key)
           return this.owners.host.retireImage(key)
@@ -509,6 +514,9 @@ export class BrowserProcessBroker {
     )
   }
   ready(): Promise<ProcessSupervisor> {
+    // Signal delivery can request a supervisor after suspension. It must not attach
+    // roots whose fences suspension already owns. An activation in flight still retires them.
+    const attachRoots = !this.suspended
     return (this.activation ??= (this.options.activate?.() ?? import("../proc/index.js")).then(
       (proc) => {
         const supervisor = (this.supervisor = new proc.ProcessSupervisor({
@@ -525,7 +533,7 @@ export class BrowserProcessBroker {
                 true)
             )
           },
-          quiesce: (pid) => this.quiesceProcess(pid),
+          quiesce: (pid) => this.retirementFence(pid),
           retire: (pid) => this.retireProcess(pid),
           stopImage: (pid, generation, active) => this.stopImage(pid, generation, active),
           commitReplacement: (pid, generation, resolved) =>
@@ -566,7 +574,7 @@ export class BrowserProcessBroker {
           this.membership.settleStopping()
         })
         supervisor.onJobReap(() => this.retireRoots())
-        this.rootDirectories.activateExisting(supervisor)
+        if (attachRoots) this.rootDirectories.activateExisting(supervisor)
         if (this.suspended) supervisor.dispose()
         return supervisor
       },
@@ -1069,6 +1077,25 @@ export class BrowserProcessBroker {
     const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem
     if (identity) this.options.filesystem.publishImage?.(identity, argv, exePath)
   }
+  private reportSuspendedFence(
+    activation: Promise<ProcessSupervisor> | undefined,
+    fence: Promise<void>,
+    error: unknown,
+  ): void {
+    this.owners.noteFenceFailure(error)
+    const report = () => {
+      if (!this.retirementFences.has(fence)) this.report(error)
+    }
+    // A pending activation can still attach reserved roots and retire them. Decide who
+    // reports only once it settles, including when the supervisor could not load.
+    if (activation) void activation.then(report, report)
+    else report()
+  }
+  private retirementFence(pid: number): void | Promise<void> {
+    const fence = this.quiesceProcess(pid)
+    if (fence) this.retirementFences.add(fence)
+    return fence
+  }
   private quiesceProcess(pid: number): void | Promise<void> {
     if (this.images.has(pid) && !this.rootDirectories.hasRoot(pid))
       return this.images.quiesceFinal(pid)
@@ -1108,7 +1135,6 @@ export class BrowserProcessBroker {
     const transport = this.transport.get(pid)
     return buildProcessFence({
       revokeController: () => this.controllers.revoke(pid),
-      threadFence: (pending) => this.images.fenceThread(pid, controller, pending),
       adapterQuiesce: () => controller?.quiesce?.(),
       controllerFilesystemFence: () =>
         controller?.filesystem && !controller.acknowledged?.()
@@ -1204,6 +1230,8 @@ export class BrowserProcessBroker {
   }
   suspend(): void {
     if (this.suspended) return this.owners.retryStop()
+    // Only an activation begun before suspension can attach these roots.
+    const activation = this.activation
     this.suspended = true
     this.forkPrecommit.dispose()
     this.accesses.dispose()
@@ -1234,7 +1262,7 @@ export class BrowserProcessBroker {
       pids,
       (pid) => this.quiesceProcess(pid),
       this.fences,
-      (error) => this.report(error),
+      (fence, error) => this.reportSuspendedFence(activation, fence, error),
     )
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()]

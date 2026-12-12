@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { PARK_LANE_BYTES } from "../core/control/park-lane.ts"
 import { Wasi } from "../core/wasi.js"
+import { EVENTTYPE_FD_READ } from "../core/wasi/constants.js"
 import { DescriptorTable, type Stream } from "../core/descriptors.js"
 import { RIGHTS_ALL } from "../core/rights.js"
 import {
@@ -17,7 +18,7 @@ import {
   subscribeVfsRuntimeHooks,
   ThreadParkHold,
   ThreadParkManager,
-} from "../browser/process-broker/thread-park.js"
+} from "../browser/process-broker/threads/park.js"
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js"
 import {
   KernelSocketEndpoint,
@@ -38,6 +39,7 @@ import {
 import { ProcessABI } from "../proc/abi.js"
 import { PollKind } from "../proc/abi/poll.js"
 import { controlLoad, controlStore } from "../proc/control.js"
+import { KickFlag } from "../proc/intrinsics/host.js"
 import { attachPipeEndpoint, PipeController, PipePublicationRegistry } from "../proc/pipes.js"
 import { createRuntime } from "../runtime.js"
 import { OwnerDoorbell } from "../proc/owner/doorbell.js"
@@ -98,6 +100,7 @@ import { groupLinkProgram } from "./fixtures/group-link-program.js"
 import { createNetHarness } from "./fixtures/n1-socket-harness.js"
 import { compileWat } from "./fixtures/preview1-runtime.js"
 import { guestModule } from "./fixtures/publication-wasm.js"
+import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js"
 
 const cleanups: (() => void | Promise<void>)[] = []
 const ignoreError = () => {}
@@ -127,6 +130,38 @@ function dropSequenceWaits(): void {
   cleanups.push(() => {
     SequenceWait.prototype.watch = origWatch
   })
+}
+
+const POLL_WAIT_CAP_MS = 10_000
+const POLL_INDEFINITELY = -1
+
+function createPollGate() {
+  return new Int32Array(new SharedArrayBuffer(OpenGate.WORDS * Int32Array.BYTES_PER_ELEMENT))
+}
+
+async function checkPollWake<T>(
+  gate: Int32Array,
+  word: Int32Array,
+  start: () => Promise<T>,
+  publish: () => Promise<unknown>,
+): Promise<T> {
+  Atomics.store(gate, OpenGate.READY, GateState.CLOSED)
+  Atomics.store(gate, OpenGate.GO, GateState.CLOSED)
+  const entered = Atomics.waitAsync(gate, OpenGate.READY, GateState.CLOSED, POLL_WAIT_CAP_MS)
+  const poll = start()
+  try {
+    expect(await Promise.race([entered.value, poll])).toBe("ok")
+    const before = Atomics.load(word, 0)
+    const parked = Atomics.waitAsync(word, 0, before, POLL_WAIT_CAP_MS)
+    expect(parked.async).toBe(true)
+    await publish()
+    expect(await Promise.race([parked.value, poll])).toBe("ok")
+    expect(Atomics.load(word, 0)).not.toBe(before)
+  } finally {
+    Atomics.store(gate, OpenGate.GO, GateState.OPEN)
+    Atomics.notify(gate, OpenGate.GO)
+  }
+  return poll
 }
 
 function makeBoundedReservations(budgetBytes: number) {
@@ -653,7 +688,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     expect(new TextDecoder().decode(cwd)).toBe("/")
   })
 
-  test("mixed VFS-watch runtime_proc.poll arms WORD_WATCH_KICK_ARMED and wakes directory.wake via subscribeVfsRuntimeHooks", async () => {
+  test("mixed VFS-watch runtime_proc.poll sees the directory wake that releases an already parked waiter", async () => {
     const harness = await createNetHarness()
     cleanups.push(() => harness.dispose())
     await harness.fs.mkdirp("/watched")
@@ -669,38 +704,36 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
 
     const parkSab = new SharedArrayBuffer(4)
     const worker = await harness.spawnWorker({ parkSab })
-    const readySab = new SharedArrayBuffer(4)
-    const readyCell = new Int32Array(readySab)
+    const gate = createPollGate()
     const dirWake = workerProcessState(transport).wake
-    const pollCall = worker.call<{
-      count: number
-      userdata: number
-      armedDuringWait: boolean
-      waitResult: string
-      watchSeqAfter: number
-      watchSeqBefore: number
-      kickArmedAfter: number
-    }>({
-      op: "mixedWatchPoll",
-      dirPath: "/watched",
-      directoryWake: dirWake.buffer as SharedArrayBuffer,
-      directoryWakeByteOffset: dirWake.byteOffset,
-      laneSab: worker.identity.sab,
-      readySab,
-      timeoutMs: 5_000,
-    })
-
-    await waitUntil(() => Atomics.load(readyCell, 0) === 1, "mixed watch poll entered wait")
-    await harness.fs.writeFile("/watched/a.txt", new Uint8Array([65]))
-
-    const res = await pollCall
+    const res = await checkPollWake(
+      gate,
+      dirWake,
+      () =>
+        worker.call<{
+          count: number
+          userdata: number
+          waits: { armed: boolean; result: string }[]
+          watchSeqAfter: number
+          watchSeqBefore: number
+          kickArmedAfter: number
+        }>({
+          op: "mixedWatchPoll",
+          dirPath: "/watched",
+          directoryWake: dirWake.buffer as SharedArrayBuffer,
+          directoryWakeByteOffset: dirWake.byteOffset,
+          laneSab: worker.identity.sab,
+          gate,
+          timeoutMs: 2 * POLL_WAIT_CAP_MS,
+        }),
+      () => harness.fs.writeFile("/watched/a.txt", new Uint8Array([65])),
+    )
     expect(res.count).toBe(1)
     expect(res.userdata).toBe(111)
-    expect(res.armedDuringWait).toBe(true)
-    expect(res.waitResult).toBe("ok")
+    expect(res.waits).toEqual([{ armed: true, result: "not-equal" }])
     expect(res.watchSeqAfter).toBeGreaterThan(res.watchSeqBefore)
-    expect(res.kickArmedAfter).toBe(0)
-  })
+    expect(res.kickArmedAfter).toBe(KickFlag.DISARMED)
+  }, 30_000)
 })
 
 describe("S1a: Idle socket polls park cleanly on threadPark and socket detach wakes externalPollWake", () => {
@@ -708,10 +741,9 @@ describe("S1a: Idle socket polls park cleanly on threadPark and socket detach wa
     const harness = await createNetHarness()
     cleanups.push(() => harness.dispose())
 
-    const parkSab = new SharedArrayBuffer(4)
-    const waitStatsSab = new SharedArrayBuffer(16)
-    const waitStats = new Int32Array(waitStatsSab)
-    const workerA = await harness.spawnWorker({ parkSab, waitStats: waitStatsSab })
+    const parkSab = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+    const gate = createPollGate()
+    const workerA = await harness.spawnWorker({ parkSab, pollGate: gate })
     const workerB = await harness.spawnWorker()
 
     // Establish a real loopback TCP connection between workerA (server) and workerB (peer).
@@ -755,70 +787,43 @@ describe("S1a: Idle socket polls park cleanly on threadPark and socket detach wa
       flags: 0,
     })
     expect(accepted.errno).toBe(0)
-    const fd0 = accepted.fd
-    const fd1 = peerSock.fd
+    const fd = accepted.fd
+    const send = async (data: Uint8Array) => {
+      expect(harness.router.pollWatchCount).toBe(1)
+      const result = await workerB.call({ op: "send", fd: peerSock.fd, data, flags: 0 })
+      expect(result).toMatchObject({ errno: 0, written: data.length })
+    }
+    const drain = async (data: Uint8Array) => {
+      const result = await workerA.call({ op: "recv", fd, len: data.length, flags: 0 })
+      expect(result).toEqual({ errno: 0, read: data.length, data })
+      expect(harness.router.pollWatchCount).toBe(0)
+    }
 
-    // 1. Wasi.poll_oneoff on idle fd0 must block once (not-equal === 0) and wake on peer write.
-    const pollOneoffCall = workerA.call<{
-      errno: number
-      nevents: number
-      events: { userdata: number; type: number }[]
-    }>({
-      op: "wasiPollOneoff",
-      fd: fd0,
-      eventType: 1,
-      timeoutNs: "10000000000",
+    const first = new Uint8Array([104, 105])
+    const oneoff = await checkPollWake(
+      gate,
+      workerA.park,
+      () => workerA.call({ op: "wasiPollOneoff", fd, eventType: EVENTTYPE_FD_READ }),
+      () => send(first),
+    )
+    expect(oneoff).toMatchObject({
+      errno: 0,
+      nevents: 1,
+      events: [{ userdata: 1, error: 0, type: EVENTTYPE_FD_READ }],
     })
-    await waitUntil(() => Atomics.load(waitStats, 0) >= 1, "poll_oneoff entered wait")
-    await Bun.sleep(25)
-    expect(Atomics.load(waitStats, 0)).toBe(1)
-    expect(Atomics.load(waitStats, 2)).toBe(0)
+    await drain(first)
 
-    const sent1 = await workerB.call<{ errno: number; count: number }>({
-      op: "send",
-      fd: fd1,
-      data: new Uint8Array([104, 105]),
-      flags: 0,
-    })
-    expect(sent1.errno).toBe(0)
-    const res1 = await pollOneoffCall
-    expect(res1.errno).toBe(0)
-    expect(res1.nevents).toBe(1)
-    expect(Atomics.load(waitStats, 1)).toBe(1)
-    expect(Atomics.load(waitStats, 2)).toBe(0)
-
-    // Drain bytes so fd0 is idle again.
-    await workerA.call({ op: "recv", fd: fd0, len: 8, flags: 0 })
-    Atomics.store(waitStats, 0, 0)
-    Atomics.store(waitStats, 1, 0)
-    Atomics.store(waitStats, 2, 0)
-    Atomics.store(waitStats, 3, 0)
-
-    // 2. runtime_proc.poll on idle fd0 must block once (not-equal === 0) and wake on peer write.
-    const procPollCall = workerA.call<{ count: number; userdata: number }>({
-      op: "procPoll",
-      kind: PollKind.FD_READ,
-      fd: fd0,
-      timeoutMs: 10_000,
-    })
-    await waitUntil(() => Atomics.load(waitStats, 0) >= 1, "runtime_proc.poll entered wait")
-    await Bun.sleep(25)
-    expect(Atomics.load(waitStats, 0)).toBe(1)
-    expect(Atomics.load(waitStats, 2)).toBe(0)
-
-    const sent2 = await workerB.call<{ errno: number; count: number }>({
-      op: "send",
-      fd: fd1,
-      data: new Uint8Array([121, 111]),
-      flags: 0,
-    })
-    expect(sent2.errno).toBe(0)
-    const res2 = await procPollCall
-    expect(res2.count).toBe(1)
-    expect(res2.userdata).toBe(99)
-    expect(Atomics.load(waitStats, 1)).toBe(1)
-    expect(Atomics.load(waitStats, 2)).toBe(0)
-  })
+    const second = new Uint8Array([121, 111])
+    const proc = await checkPollWake(
+      gate,
+      workerA.park,
+      () =>
+        workerA.call({ op: "procPoll", kind: PollKind.FD_READ, fd, timeoutMs: POLL_INDEFINITELY }),
+      () => send(second),
+    )
+    expect(proc).toMatchObject({ count: 1, userdata: 99, waitTimeouts: [Infinity] })
+    await drain(second)
+  }, 60_000)
 
   test("socket detach publishes NET_WORD_CLOSED and wakes externalPollWake before clearing it", async () => {
     const harness = await createNetHarness()

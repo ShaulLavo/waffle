@@ -1,7 +1,6 @@
 # Thread support: research, toolchains, and prior art
 
-Research date: 2026-10-31. Companion to the approved
-[implementation plan](wasi-threads.md). Facts about upstream projects are distinguished from
+Research date: 2026-10-31. Background for [threaded programs](../docs/host-abi.md#threaded-program-imports). Facts about upstream projects are distinguished from
 Waffle recommendations and future qualification. No Waffle threaded release or application port
 is established by this document. Recheck producer versions and proposal status when implementing.
 

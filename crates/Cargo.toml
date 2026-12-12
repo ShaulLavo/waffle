@@ -3,7 +3,7 @@
 # carries this workspace with its vendored crates, and staged caches key on its revision.
 [workspace]
 resolver = "3"
-members = ["wafflify", "wafflify-cli"]
+members = ["wafflify", "wafflify-cli", "wafflify-wasm"]
 
 [workspace.package]
 edition = "2024"

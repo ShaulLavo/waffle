@@ -33,24 +33,23 @@ function checkEdge(
   type: string,
   prevent: boolean,
 ): void {
-  if (
-    !record(value) ||
-    value.type !== type ||
-    value.target !== target ||
-    value.key !== key ||
-    value.code !== key ||
-    value.location !== 0 ||
-    value.repeat !== false ||
-    value.trusted !== true ||
-    value.alt !== false ||
-    value.ctrl !== false ||
-    value.meta !== false ||
-    value.shift !== false ||
-    value.prevented !== (prevent && type === "keydown") ||
-    typeof value.value !== "string" ||
-    !Number.isSafeInteger(value.start) ||
-    !Number.isSafeInteger(value.end)
-  )
+  if (!record(value)) throw new Error(`Wrong trusted ${type} identity: ${JSON.stringify(value)}`)
+  const trustedIdentity =
+    value.type === type &&
+    value.target === target &&
+    value.key === key &&
+    value.code === key &&
+    value.location === 0 &&
+    value.repeat === false &&
+    value.trusted === true
+  const noModifiers =
+    value.alt === false && value.ctrl === false && value.meta === false && value.shift === false
+  const editableState =
+    value.prevented === (prevent && type === "keydown") &&
+    typeof value.value === "string" &&
+    Number.isSafeInteger(value.start) &&
+    Number.isSafeInteger(value.end)
+  if (!trustedIdentity || !noModifiers || !editableState)
     throw new Error(`Wrong trusted ${type} identity: ${JSON.stringify(value)}`)
 }
 export function checkKeyEffect(
@@ -78,33 +77,39 @@ export function checkKeyEffect(
     throw new Error("Enter did not insert a newline")
   // Home is platform-specific. Local controls additionally compare the original Page action.
 }
-export function checkKeyControlResult(value: unknown): void {
-  if (
-    !record(value) ||
-    !record(value.body) ||
-    value.body.status !== "pass" ||
-    !record(value.body.result) ||
-    !Array.isArray(value.body.result.observations) ||
-    value.body.result.observations.length !== 12 ||
-    !Array.isArray(value.body.result.sequence) ||
-    value.body.result.sequence.length !== 4 ||
-    !record(value.teardown) ||
-    value.teardown.status !== "pass" ||
-    !record(value.teardown.result) ||
-    value.teardown.result.disposed !== true ||
-    value.teardown.result.textareas !== 0
+function passedKeyControlBody(
+  body: unknown,
+): { observations: readonly unknown[]; sequence: readonly unknown[] } | undefined {
+  if (!record(body) || body.status !== "pass" || !record(body.result)) return undefined
+  const { observations, sequence } = body.result
+  if (!Array.isArray(observations) || observations.length !== 12) return undefined
+  if (!Array.isArray(sequence) || sequence.length !== 4) return undefined
+  return { observations, sequence }
+}
+function cleanKeyTeardown(teardown: unknown): boolean {
+  return (
+    record(teardown) &&
+    teardown.status === "pass" &&
+    record(teardown.result) &&
+    teardown.result.disposed === true &&
+    teardown.result.textareas === 0
   )
+}
+export function checkKeyControlResult(value: unknown): void {
+  if (!record(value)) throw new Error("Incomplete key control or teardown")
+  const body = passedKeyControlBody(value.body)
+  if (!body || !cleanKeyTeardown(value.teardown))
     throw new Error("Incomplete key control or teardown")
   for (let index = 0; index < 12; index++) {
     const item = keyControls[index % 4]
     if (!item) throw new Error("Missing key control")
-    const observation: unknown = value.body.result.observations[index]
+    const observation: unknown = body.observations[index]
     checkKeyEdges(observation, item.key, index >= 8 ? "decoy" : "primary", index >= 4 && index < 8)
     checkKeyEffect(observation, item.key, item.value, item.position, index >= 4 && index < 8)
   }
   for (let index = 0; index < 4; index++) {
     const item = keyControls[index]
-    const step: unknown = value.body.result.sequence[index]
+    const step: unknown = body.sequence[index]
     if (
       !item ||
       !record(step) ||

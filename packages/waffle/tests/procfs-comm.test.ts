@@ -55,6 +55,8 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   const self = await k.open(child.caller, "/proc/self/comm", true)
   expect(await k.text(path)).toBe("child\n")
   expect(await self.write(encoder.encode("short\0tail"))).toBe(10)
+  await self.truncate(9n)
+  expect(await k.text(path)).toBe("short\n")
   const observer = await k.open(k.parent.caller, path)
   const denied = () => errorOf(observer.write(encoder.encode("other")))
   const live = `live ${await denied()} ${await k.text(path)}`
@@ -67,6 +69,7 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   k.rows.exit(row)
   const zombie = `zombie ${await denied()} ${await k.text(path)}`
   k.rows.reap(row)
+  await observer.truncate(0n)
   const reaped = `reaped ${await denied()} ${await errorOf(k.open(k.parent.caller, path))}\n`
   const expected = await Bun.file(
     new URL("./fixtures/procfs-comm.expected", import.meta.url),

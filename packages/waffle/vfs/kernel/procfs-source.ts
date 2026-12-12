@@ -1,3 +1,4 @@
+import type { TtyTableView } from "../../proc/tty/table.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { ProcfsHooks } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
@@ -48,6 +49,7 @@ export class ProcfsSource implements ProcfsHooks {
   constructor(
     private readonly contexts: FsContextTable,
     private readonly left = new Map<number, ProcIdentity>(),
+    private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
   ) {
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
@@ -92,29 +94,32 @@ export class ProcfsSource implements ProcfsHooks {
   }
 
   setComm(caller: CallerContext, pid: number, bytes: Uint8Array): void {
-    const target = this.getProcess(pid)
+    const target = this.getProcess(pid, caller)
     if (!target) throw new VfsErrnoError(Errno.ESRCH, "Process was reaped")
     const writer = this.contexts.getProcess(caller.contextKey)
-    if (writer?.taskPid !== pid)
+    if (writer?.taskPid !== pid) {
       throw new VfsErrnoError(Errno.EINVAL, "Cannot rename another process")
+    }
     if (target.zombie || target.image !== writer.contextKey) {
       throw new VfsErrnoError(Errno.ESRCH, "Process image has exited")
     }
     this.contexts.setComm(writer.context, bytes)
   }
 
-  getProcess(pid: number): ProcfsProcessSnapshot | undefined {
+  getProcess(pid: number, caller?: CallerContext): ProcfsProcessSnapshot | undefined {
     const rows = this.rows
     if (!rows) return undefined
+    const fork = caller && this.contexts.activeForkCaller(caller.contextKey, pid)
+    const anchor = fork?.parent.taskPid ?? pid
     for (const directory of this.directories.values()) {
-      const first = rows.captureProcRow(directory, pid)
+      const first = rows.captureProcRow(directory, anchor)
       if (!first) continue
-      const snapshot = this.render(rows, directory, first)
+      const snapshot = this.render(rows, directory, first, fork)
       if (rows.procRowCurrent(directory, first)) return snapshot
       // The row moved while it was read: render once more from a fresh capture. Only a row that
       // is gone, or not yet shown, answers nothing.
-      const second = rows.captureProcRow(directory, pid)
-      return second ? this.render(rows, directory, second) : undefined
+      const second = rows.captureProcRow(directory, anchor)
+      return second ? this.render(rows, directory, second, fork) : undefined
     }
     return undefined
   }
@@ -126,8 +131,15 @@ export class ProcfsSource implements ProcfsHooks {
   private render(
     rows: ProcRows,
     directory: SharedArrayBuffer,
-    row: ProcRow,
+    anchor: ProcRow,
+    fork: ReturnType<FsContextTable["activeForkCaller"]>,
   ): ProcfsProcessSnapshot | undefined {
+    // The child inherits membership and run state, but has its own image and descriptors.
+    if (fork && (anchor.context !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE))
+      return undefined
+    const row = fork
+      ? { ...anchor, pid: fork.child.taskPid, ppid: anchor.pid, context: fork.child.context }
+      : anchor
     const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
     if (!view) return undefined
     const zombie = row.state === rows.ProcState.ZOMBIE
@@ -139,6 +151,8 @@ export class ProcfsSource implements ProcfsHooks {
       pgid: row.pgid,
       sid: row.sid,
       state: row.state,
+      memoryPages: zombie ? 0 : row.memoryPages,
+      terminal: zombie ? undefined : this.terminal(row, view),
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,
@@ -152,6 +166,7 @@ export class ProcfsSource implements ProcfsHooks {
         context && !zombie && !view.borrowed
           ? context.fds.listEntries().map((entry) => ({
               fd: entry.fd,
+              access: entry.ofd.access,
               label: utf8Encoder.encode(entry.ofd.label),
             }))
           : [],
@@ -186,6 +201,12 @@ export class ProcfsSource implements ProcfsHooks {
       version: parentRow.context,
       borrowed: true,
     }
+  }
+
+  private terminal(row: ProcRow, view: RowView): ProcfsProcessSnapshot["terminal"] {
+    if (row.ttySlot === undefined) return undefined
+    const group = this.ttyTables?.get(view.version)?.foregroundGroup(row.ttySlot, row.sid)
+    return group === undefined ? undefined : { slot: row.ttySlot, foreground: group }
   }
 
   private contextOf(rows: ProcRows, context: number): FsContext | undefined {

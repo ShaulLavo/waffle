@@ -112,7 +112,12 @@ import {
   RootBinding,
 } from "./types.js"
 import { VfsWatchManager } from "./watch.js"
-import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js"
+import {
+  retainWalkedInode,
+  retryVanishedInode,
+  useWalkedInode,
+  vanishedIfGone,
+} from "./walk-retry.js"
 import { NodeKinds } from "../core/node-kinds.js"
 
 export interface MountDriverOptions {
@@ -602,7 +607,7 @@ export class VfsEngine {
   private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
     this.retainMountRef(mount.id)
     try {
-      retainWalkedInode(mount.driver, inode.ino)
+      retainWalkedInode(mount.driver, inode)
       try {
         return (await useWalkedInode(mount.driver.readlink(caller, inode.ino))).target
       } finally {
@@ -1543,7 +1548,7 @@ export class VfsEngine {
     let inodeRetained = false
     let admission: DescriptionAdmission | undefined
     try {
-      retainWalkedInode(target.mount.driver, target.inode.ino)
+      retainWalkedInode(target.mount.driver, target.inode)
       inodeRetained = true
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino))
@@ -1558,7 +1563,9 @@ export class VfsEngine {
     } catch (err) {
       if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino)
       await this.releaseMountRef(target.mount.id)
-      throw err
+      // A driver that opens its file by name, as a host directory does, finds the walked inode
+      // gone once a rename replaces it; like `getattr`'s, that ENOENT walks the path again.
+      throw admission && !options.create ? vanishedIfGone(err) : err
     }
 
     const shared = buildSharedOfdState(

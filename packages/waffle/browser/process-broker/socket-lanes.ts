@@ -17,7 +17,7 @@ import type {
   SocketForkResumeTarget,
 } from "../net/socket-router.js"
 import type { WorkerLaunchOptions } from "./contracts.js"
-import { ThreadParkRecipient, type ThreadParkHold } from "./thread-park.js"
+import { ThreadParkRecipient, type ThreadParkHold } from "./threads/park.js"
 
 /** Tracks a 68 KiB socket lane SAB and its guest + router I13 release witnesses. */
 export interface SocketLaneHold {

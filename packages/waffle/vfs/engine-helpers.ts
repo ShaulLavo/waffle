@@ -760,7 +760,7 @@ export async function retainReopenResources(
   releaseMount: () => Promise<void>,
 ): Promise<void> {
   try {
-    mount.driver.retainOpen(inode.ino)
+    mount.driver.retainOpen(inode.ino, inode)
   } catch (err) {
     await releaseMount()
     throw err

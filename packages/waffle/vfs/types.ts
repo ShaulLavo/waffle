@@ -308,6 +308,8 @@ export interface ContentRoot {
 }
 
 export interface VfsExecutableProbe {
+  /** The file lives on a host directory, whose writes can bypass the binding store. */
+  readonly hostMount?: boolean
   readonly path: string
   readonly fileIdentity: FileIdentity
   readonly contentVersion: ContentVersion
@@ -572,8 +574,8 @@ export interface FilesystemDriver {
    */
   closeDescription?(inode: InodeId, access: DescriptionAccess): void | Promise<void>
 
-  /** Retain/release open references so unlinked open files stay alive as orphans. */
-  retainOpen(inode: InodeId): void
+  /** Pin an inode. A walk supplies its record, which can be visible only to that caller. */
+  retainOpen(inode: InodeId, record?: InodeRecord): void
   /** Atomically retain an open reference unless the inode is actively being reclaimed. */
   tryRetainOpen?(inode: InodeId): boolean
   releaseOpen(inode: InodeId): void
@@ -605,7 +607,7 @@ export interface FilesystemDriver {
 
   /**
    * One control write to a generated file. The driver consumes the frames as a single value.
-   * Such files have no stored contents to truncate at open and no write position.
+   * Every writable file of this driver is a control file. It has no stored length or write position.
    */
   writeControl?(
     writer: CallerContext,

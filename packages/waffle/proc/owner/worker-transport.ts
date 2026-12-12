@@ -102,33 +102,36 @@ export function workerProcessPipeRegistry(
   }
 }
 
+/** The `type` of every message a guest Worker sends its page for a process operation. */
+export const WORKER_PROCESS_MESSAGE = "runtime-proc"
+
 export type WorkerProcessMessage =
   | {
-      type: "runtime-proc"
+      type: typeof WORKER_PROCESS_MESSAGE
       operation: typeof ProcOperation.EXEC
       transport: WorkerProcessTransport
       request: ExecRequest
       completion: SharedArrayBuffer
     }
   | {
-      type: "runtime-proc"
+      type: typeof WORKER_PROCESS_MESSAGE
       operation: typeof ProcOperation.SIGNAL | typeof ProcOperation.EXIT
       transport: WorkerProcessTransport
       targets: number[]
     }
   | {
-      type: "runtime-proc"
+      type: typeof WORKER_PROCESS_MESSAGE
       operation: typeof ProcOperation.REAP_JOB
       transport: WorkerProcessTransport
       job: number
     }
   | {
-      type: "runtime-proc"
+      type: typeof WORKER_PROCESS_MESSAGE
       operation: typeof ProcOperation.REAP_PROCESS
       transport: WorkerProcessTransport
     }
   | {
-      type: "runtime-proc"
+      type: typeof WORKER_PROCESS_MESSAGE
       operation: typeof ProcOperation.EXEC_ACCESS
       transport: WorkerProcessTransport
       path: string
@@ -136,7 +139,7 @@ export type WorkerProcessMessage =
       completion: SharedArrayBuffer
     }
   | {
-      type: "runtime-proc"
+      type: typeof WORKER_PROCESS_MESSAGE
       operation: typeof ProcOperation.FORK_EXEC_RESOLVE
       transport: WorkerProcessTransport
       requestId: number

@@ -291,7 +291,7 @@ async function loopbackFixture() {
     {},
     namespace,
   )
-  return { reader, namespace, helper }
+  return { sab, reader, namespace, helper }
 }
 
 for (const ending of ["end", "error"] as const) {
@@ -385,34 +385,36 @@ test("closing a listener terminalizes pending local peers without helper close r
   }
 })
 
-test("closing a listener still refuses unaccepted helper-owned connections", async () => {
-  const sab = createRing()
+test("the helper retires an announced connection on the listener's single close", async () => {
+  const { sab, namespace, helper } = await loopbackFixture()
   const requests: NetRequest[] = []
-  const host = new NetHost(sab, (request) => requests.push(request))
-  const writer = new RingWriter(sab)
-  const listener = host.listen("localhost", 3000)
-  const remote = 0x40000001
+  const host = new NetHost(sab, (request) => {
+    requests.push(request)
+    helper.handle(request)
+  })
+  const events: string[] = []
   try {
-    await writer.write(
-      listener,
-      Kind.Conn,
-      encode(
-        JSON.stringify({
-          conn: remote,
-          peer: { address: "127.0.0.1", family: "IPv4", port: 40000 },
-          local: { address: "127.0.0.1", family: "IPv4", port: 3000 },
-        }),
-      ),
-    )
-    host.poll(0)
+    const listener = host.listen("localhost", 3000)
+    const pending = helper.connect(3000, {
+      data() {},
+      end: () => events.push("end"),
+      error: (message) => events.push(message),
+    })
+    expect(pending).not.toBeNull()
+    await until(() => host.socketState(listener).readable)
+    expect(events).toEqual([])
     expect(host.close(listener)).toBe(OK)
     expect(requests.filter((request) => request.type === "close")).toEqual([
-      { type: "close", id: remote },
       { type: "close", id: listener },
     ])
+    expect(host.accept(listener)).toBe(BADF)
+    expect(events).toEqual(["end"])
+    helper.dispose()
+    expect(events).toEqual(["end"])
   } finally {
-    host.close(listener)
-    writer.dispose()
+    host.dispose()
+    helper.dispose()
+    namespace.dispose()
   }
 })
 
@@ -447,7 +449,7 @@ for (const delivered of [false, true]) {
       const connection = JSON.parse(decode(announcement.payload)).conn
       expect(
         records.filter((record) => record.handle === connection).map((record) => record.kind),
-      ).toEqual([Kind.Data, Kind.End])
+      ).toEqual(delivered ? [Kind.Data, Kind.End] : [Kind.End])
       expect(records.filter((record) => record.handle === 2)).toEqual([])
       expect(Reflect.get(helper, "fetches").size).toBe(0)
     } finally {

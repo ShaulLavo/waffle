@@ -4,57 +4,6 @@ Status: **Approved**. Owner: the `/proc` (procfs) track. One small fix PR each, 
 against the Linux behaviour below. The code is `packages/waffle/vfs/procfs.ts`; the Linux
 references are to `fs/proc/` in the kernel source.
 
-## `readlink` on a reaped `exe` or `fd/N` fails `ENOENT`
-
-Linux's `proc_pid_readlink` and `proc_pid_get_link` (`base.c`) return `EACCES` once the task is
-gone, because `proc_fd_access_allowed` fails when `get_proc_task` finds no task. Waffle's
-`readlink` calls `requireProcess(binding, Errno.ENOENT)`, so it fails `ENOENT`. Only an open that
-holds the link's inode itself reaches this, such as an `O_PATH | O_NOFOLLOW` open. Fix: fail
-`EACCES` for a reaped pid, and keep `ENOENT` for a zombie, whose links Linux also refuses.
-
-## `fd/N` mode and size do not follow the descriptor
-
-Linux's `proc_fd_instantiate` (`fd.c`) sets the link's mode from the descriptor's open mode:
-`S_IRUSR | S_IXUSR` (0o500) when it can read, `S_IWUSR | S_IXUSR` (0o300) when it can write, and
-0o700 for both. It sets `i_size = 64`. Waffle reports 0o500 for every descriptor, and the size is
-the label's length. Fix: carry the descriptor's access in `ProcfsProcessSnapshot.fds` and derive
-the mode from it in `ENTRY_SHAPES`. Report size 64 while the descriptor is open.
-
-## A live `exe` reports its target's length as its size
-
-Linux's `exe` is a `LNK` entry with `i_size` 0 (`base.c`, `tgid_base_stuff`), and `readlink`
-answers without a size. Waffle's `entrySize` returns the executable path's length. Fix: size 0,
-as for every other `/proc/<pid>` entry. Check that no caller sizes a `readlink` buffer from it.
-
-## `readdir` of a zombie's `fd` directory fails `ENOENT`
-
-Linux's `proc_readfd_common` (`fd.c`) lists only `.` and `..` for a zombie: its task still exists,
-but `exit_files` has released its descriptor table. Waffle's `readDirectory` calls
-`requireProcess`, which refuses every zombie entry except the pid directory and `status`. Fix:
-list a zombie's open `fd` directory as empty, and keep `ENOENT` after the reap, as Linux does.
-
-## Memory counters are zeros
-
-`stat`'s `vsize` and `rss` and all seven `statm` fields are 0, so `ps` and `top` show no memory
-for any process. A guest's linear memory lives in its process Worker and the page's reservation
-ledger, which the filesystem kernel never sees. gVisor reports 0 for counters its sentry cannot
-know, in the same way (`pkg/sentry/fsimpl/proc/task_files.go`). Fix: the owner writes a process's
-memory size, in pages, into a word of its directory row whenever the memory grows, and `stat` and
-`statm` read it as `size` and `resident`. A growth is rare and already crosses the owner, so the
-write adds no hot-path work.
-
-## `stat` reports no controlling terminal
-
-`stat`'s `tty_nr` is 0 and `tpgid` is -1 for every process, so `ps` shows `?` in its `TTY`
-column, and `ps -t pts/0` and `pgrep -t pts/0` find nothing. Linux's `do_task_stat` (`array.c`)
-prints the terminal's device number and its foreground group. Waffle has both: the TTY controller
-(`proc/tty/controller.ts`) keeps each process's controlling terminal and each terminal's foreground
-group, and devfs names a terminal's device number (`ptsDeviceNumber`). The controller lives with
-the process owner, and the filesystem kernel cannot read it. Fix: the owner writes the controlling
-terminal's slot into a word of the process's directory row when it changes, and the controller
-writes each terminal's foreground group into its slot of the TTY table, which the kernel already
-maps for devfs. `stat` reads both.
-
 ## CPU times are zeros
 
 `stat`'s `utime`, `stime`, `cutime` and `cstime` are 0, and so are the page-fault counters, so
@@ -112,3 +61,36 @@ Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU
 reports nothing about a CPU but the count, so each block holds only its `processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
 until a program needs a field. The values would be invented, so a program that needs one names it
 when it does.
+
+## A non-leader loses its controlling terminal on exit
+
+Linux keeps an unreaped child's terminal and foreground group until session detach, hangup
+or reap. Waffle clears the association at exit, so `ps` shows `?` for the zombie. Keep the
+numeric association through zombie state without holding a descriptor or filesystem lane.
+Check that reattaching or reusing the same terminal leaves a detached zombie detached.
+
+## Replace `@waffle-os/procps` with upstream procps-ng built for Waffle, reading `/proc`
+
+Unassigned follow-up. The current `packages/procps` host commands read a copied process snapshot.
+They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that package with upstream
+procps-ng running as a guest. Check its output against the Linux commands, including
+`ps -t pts/0` after acquiring and detaching a controlling terminal.
+
+## Empty writes to `comm`
+
+Status: **Approved**. Owner: procfs.
+
+Three native Linux 7.2 runs of `write(fd, "", 0)` on `comm` cleared the caller's own name
+and returned 0. The same call on another live process's descriptor failed with `EINVAL`
+and, after reap, with `ESRCH`. A read after clearing returns just the newline. By contrast,
+`truncate` and `ftruncate` at zero or a positive size leave the name and reported size
+unchanged. These are separate operations.
+
+The guest currently returns 0 without changing the name or checking the writer. Follow a
+single empty iovec through `Wasi.writeOut` in `core/wasi.ts`, `VfsGuestClient.writevSync`
+and `writev` in `vfs/transport/guest-client.ts`, the zero-count paths in `handleWrite` and
+`writeVfsOfd` in `vfs/transport/kernel-dispatcher.ts`, and the count guard in
+`ProcfsDriver.writeControl`. Preserve the difference between an empty write and an interrupted
+transfer that delivered no frames. Keep the existing behavior of ordinary files, pipes,
+sockets and append writes. Add the three cases to `tests/fixtures/procfs-comm.c` and its
+expected output so Linux and the fork guest run the same checks.

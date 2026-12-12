@@ -8,8 +8,7 @@ Status: **Approved**.
 `fd_fdstat_get` does not. A kernel devfs open (`/dev/null`, `/dev/zero`, `/dev/full`,
 `/dev/random`, `/dev/urandom`) becomes a `FILE` resource holding a kernel handle, and
 `fd_fdstat_get` derives the filetype from the resource kind alone (`core/wasi.ts`), so it reports
-filetype 4, a regular file. A thread answers `fd_fdstat_get` without a kernel request
-(`thread/service.ts`, `ThreadOp.FdStat`), so it cannot ask the inode either. On Linux `fcntl` and
+filetype 4, a regular file. On Linux `fcntl` and
 `fstat` agree: an open of `/dev/null` is `S_IFCHR` whatever call asks.
 
 Two `/dev/full` and seekable-device gaps sit in the same descriptor path:

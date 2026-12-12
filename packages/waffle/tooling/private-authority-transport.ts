@@ -5,10 +5,7 @@ import { createNativeReferences } from "./private-authority-references.ts"
 /** Function.prototype methods that invoke their receiver, so `postMessage.call(...)` is a send. */
 const reflectiveInvocationNames: ReadonlySet<string> = new Set(["call", "apply"])
 const portTypes = ["MessagePort", "Worker", "DedicatedWorkerGlobalScope"]
-const hostTypes = [
-  ["browser/worker.ts", "RuntimeWorkerHost"],
-  ["thread/guest-worker.ts", "GuestWorkerHost"],
-] as const
+const hostTypes = [["browser/worker.ts", "RuntimeWorkerHost"]] as const
 
 function resolveReceiverTypes(
   program: ts.Program,

@@ -80,6 +80,19 @@ export type PeerTransition = {
       }
     | { kind: "failed"; detail: string }
 } & ({ action: "create" | "reload"; target: PeerTarget } | { action: "close"; target: null })
+/** A ready successor document owned by the transition's target peer, at the target's URL. */
+function expectedSuccessor(
+  successor: DocumentState | null,
+  handle: string,
+  target: PeerTarget,
+): boolean {
+  if (!successor?.doc || !successor.ready || successor.handle !== handle) return false
+  if (successor.token !== target.token || successor.expectedURL !== target.url) return false
+  const owner = successor.owner
+  return (
+    owner.kind === "peer" && owner.peer === target.peer && owner.generation === target.generation
+  )
+}
 export type DocumentState = {
   owner: DocumentOwner
   physical: PhysicalDisposition
@@ -489,26 +502,29 @@ export class Collector {
     handle: string,
     admission: PeerTransition,
   ): DocumentState {
-    if (
-      this.active !== coordinator ||
-      admission.progress.kind !== "executing" ||
-      admission.run !== this.run ||
-      admission.caseId !== coordinator.group.caseIds[0] ||
-      !admission.target ||
-      admission.target.peer !== peer ||
-      admission.target.generation !== generation ||
-      admission.target.token !== token ||
-      admission.target.url !== expectedURL ||
-      (admission.action === "reload" && handle !== admission.source.handle) ||
-      this.documents.some(
-        (state) =>
-          state.token === token ||
-          (state.owner.kind === "peer" &&
-            state.owner.peer === peer &&
-            state.owner.generation === generation),
-      )
-    )
+    const executing =
+      this.active === coordinator &&
+      admission.progress.kind === "executing" &&
+      admission.run === this.run &&
+      admission.caseId === coordinator.group.caseIds[0]
+    const target = admission.target
+    const expectedTarget =
+      target !== null &&
+      target.peer === peer &&
+      target.generation === generation &&
+      target.token === token &&
+      target.url === expectedURL
+    const sameSource = admission.action !== "reload" || handle === admission.source.handle
+    if (!executing || !expectedTarget || !sameSource)
       this.violation("Unauthorized peer registration", coordinator)
+    const registered = this.documents.some(
+      (state) =>
+        state.token === token ||
+        (state.owner.kind === "peer" &&
+          state.owner.peer === peer &&
+          state.owner.generation === generation),
+    )
+    if (registered) this.violation("Unauthorized peer registration", coordinator)
     const state = this.expect({ ...coordinator.group, role: "peer" }, token, expectedURL, handle)
     this.active = coordinator
     state.owner = { kind: "peer", coordinator, peer, generation, admission }
@@ -590,6 +606,10 @@ export class Collector {
   ): void {
     if (transition.progress.kind !== "executing" || this.now() >= transition.deadline)
       this.violation("Transition already consumed or expired", transition.source)
+    // A reload keeps the source's handle and replaces its document.
+    const reloadedInPlace =
+      transition.action !== "reload" ||
+      (handle === transition.source.handle && successor?.doc !== transition.source.doc)
     if (transition.action === "close") {
       if (
         successor !== null ||
@@ -598,19 +618,9 @@ export class Collector {
         remainingHandles.includes(handle)
       )
         this.violation("Close lacks exact handle disappearance", transition.source)
-    } else if (
-      !successor?.doc ||
-      !successor.ready ||
-      successor.handle !== handle ||
-      successor.token !== transition.target.token ||
-      successor.expectedURL !== transition.target.url ||
-      successor.owner.kind !== "peer" ||
-      successor.owner.peer !== transition.target.peer ||
-      successor.owner.generation !== transition.target.generation ||
-      (transition.action === "reload" &&
-        (handle !== transition.source.handle || successor.doc === transition.source.doc))
-    )
+    } else if (!expectedSuccessor(successor, handle, transition.target) || !reloadedInPlace) {
       this.violation("Wrong successor transition observation", transition.source)
+    }
     transition.progress = { kind: "completed", handle, successor, remainingHandles }
     if (transition.action !== "create")
       transition.source.physical = transition.action === "close" ? "closed" : "superseded"

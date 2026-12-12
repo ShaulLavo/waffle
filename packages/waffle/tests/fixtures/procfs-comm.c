@@ -1,63 +1,75 @@
-// Native Linux oracle for comm_write, including a file held past the reap.
+// The fork child runs to handback before the parent resumes on Waffle.
 #define _GNU_SOURCE
-#include <assert.h>
-#include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#include "libc-fixture.h"
 
-static void show(int fd, const char *state) {
-  char name[64];
+static const char self[] = "/proc/self/comm";
+
+static void expect_name(int fd, const char *expected) {
+  char name[32];
   ssize_t n = pread(fd, name, sizeof name, 0);
-  assert(n > 0 && name[n-1] == '\n');
-  printf("%s %.*s", state, (int)n, name);
+  if (n != (ssize_t)strlen(expected) || memcmp(name, expected, n)) {
+    say("comm expected %s got %zd bytes: %.*s\n", expected, n, n > 0 ? (int)n : 0, name);
+    _exit(1);
+  }
 }
 
-static void denied(int fd) {
-  assert(write(fd, "other", 5) == -1 && errno == EINVAL);
+static void refused(int fd, int error) {
+  errno = 0;
+  check(write(fd, "other", 5) == -1 && errno == error, "refuse other comm");
+}
+
+static void child_main(int inherited) {
+  refused(inherited, EINVAL);
+  int fd = open(self, O_RDWR | O_TRUNC);
+  check(fd >= 0, "open self comm");
+  expect_name(fd, "parent\n");
+  check(ftruncate(fd, 7) == 0, "ftruncate comm");
+  check(truncate(self, 0) == 0, "truncate comm");
+  expect_name(fd, "parent\n");
+  check(write(fd, "short\0tail", 10) == 10, "embedded NUL");
+  expect_name(fd, "short\n");
+  say("live EINVAL short\n");
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%d/comm", (int)getpid());
+  int own = open(path, O_WRONLY);
+  check(own >= 0, "open numeric comm");
+  check(write(own, "0123456789abcdefghi", 19) == 19, "long comm");
+  expect_name(fd, "0123456789abcde\n");
+  check(close(own) == 0 && close(fd) == 0, "close own comm");
+  _exit(3);
 }
 
 int main(void) {
-  int start[2], finish[2];
-  assert(pipe(start) == 0 && pipe(finish) == 0);
-  int inherited = open("/proc/self/comm", O_WRONLY);
-  assert(inherited >= 0);
-  pid_t pid = fork();
-  assert(pid >= 0);
-  char path[128], c;
-  if (!pid) {
-    close(finish[1]);
-    close(start[0]);
-    denied(inherited);
-    int self = open("/proc/self/comm", O_WRONLY | O_TRUNC);
-    assert(self >= 0 && write(self, "short\0tail", 10) == 10);
-    assert(write(start[1], "1", 1) == 1);
-    assert(read(finish[0], &c, 1) == 1);
-    snprintf(path, sizeof path, "/proc/%d/comm", getpid());
-    int own = open(path, O_RDWR);
-    assert(own >= 0 && write(own, "0123456789abcdefghi", 19) == 19);
-    _exit(0);
-  }
-  close(inherited);
-  close(start[1]);
-  close(finish[0]);
-  assert(read(start[0], &c, 1) == 1);
-  close(start[0]);
-  snprintf(path, sizeof path, "/proc/%d/comm", pid);
-  int fd = open(path, O_RDWR);
-  assert(fd >= 0);
-  denied(fd);
-  show(fd, "live EINVAL");
-  assert(write(finish[1], "1", 1) == 1);
-  close(finish[1]);
-  siginfo_t info;
-  assert(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0 && !info.si_status);
-  denied(fd);
-  show(fd, "zombie EINVAL");
-  assert(waitpid(pid, NULL, 0) == pid);
-  assert(write(fd, "other", 5) == -1 && errno == ESRCH);
-  assert(open(path, O_RDONLY) == -1 && errno == ENOENT);
-  puts("reaped ESRCH ENOENT");
-  close(fd);
+  int parent = open(self, O_RDWR);
+  check(parent >= 0, "open parent comm");
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", parent);
+  int alias = open(path, O_WRONLY);
+  check(alias >= 0 && write(alias, "parent", 6) == 6, "write through fd link");
+  check(close(alias) == 0, "close fd link");
+  expect_name(parent, "parent\n");
+  pid_t child = fork();
+  if (!child) child_main(parent);
+  check(child > 0, "fork");
+  siginfo_t info = {0};
+  check(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0, "peek child");
+  expect_name(parent, "parent\n");
+  snprintf(path, sizeof path, "/proc/%d/comm", (int)child);
+  int held = open(path, O_RDWR);
+  check(held >= 0, "open zombie comm");
+  refused(held, EINVAL);
+  expect_name(held, "0123456789abcde\n");
+  say("zombie EINVAL 0123456789abcde\n");
+  int status;
+  check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 3,
+        "reap child");
+  refused(held, ESRCH);
+  check(open(path, O_RDONLY) < 0 && errno == ENOENT, "reaped path");
+  expect_name(parent, "parent\n");
+  check(close(held) == 0 && close(parent) == 0, "close comm");
+  say("reaped ESRCH ENOENT\n");
+  return 0;
 }

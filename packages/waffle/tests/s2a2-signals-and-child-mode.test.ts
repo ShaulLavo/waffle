@@ -66,7 +66,6 @@ import {
   createWorkerProcessTransport,
   workerProcessState,
 } from "../proc/worker-client.js"
-import { guestImports } from "../thread/guest-imports.js"
 import {
   buildImportProbeModule,
   buildWasmFixture,
@@ -668,37 +667,6 @@ test("Gate 6: memory snapshot, memory.grow zeroing, landing restore, observation
     })
     expect(refused.forkBegin()).toBe(-WASI_ENOSYS)
   }
-
-  // 5. Thread route guestImports stubs: fork_begin/fork_exit -> -ENOSYS, fork_restore -> trap!
-  const threadForkMod = buildWasmFixture("extra-import", {
-    module: "runtime_proc",
-    name: "fork_begin",
-  })
-  const threadExitMod = buildWasmFixture("extra-import", {
-    module: "runtime_proc",
-    name: "fork_exit",
-  })
-  const threadRestoreMod = buildWasmFixture("extra-import", {
-    module: "runtime_proc",
-    name: "fork_restore",
-  })
-  const opts = {
-    memory: sharedMem,
-    lane: {} as never,
-    terminal: {} as never,
-    args: [],
-    env: {},
-    interrupt: {},
-  }
-  expect((guestImports(threadForkMod, opts).runtime_proc!.fork_begin as () => number)()).toBe(
-    -WASI_ENOSYS,
-  )
-  expect((guestImports(threadExitMod, opts).runtime_proc!.fork_exit as () => number)()).toBe(
-    -WASI_ENOSYS,
-  )
-  expect(() =>
-    (guestImports(threadRestoreMod, opts).runtime_proc!.fork_restore as () => number)(),
-  ).toThrow(/fork_restore/)
 })
 
 function wasmSection(id: number, body: readonly number[]): number[] {
