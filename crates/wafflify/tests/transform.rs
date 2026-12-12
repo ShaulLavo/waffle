@@ -504,6 +504,39 @@ fn without_suspend_there_is_nothing_to_do() {
     ));
 }
 
+fn export_indices(bytes: &[u8]) -> std::collections::BTreeMap<&str, u32> {
+    wasmparser::Parser::new(0)
+        .parse_all(bytes)
+        .find_map(|payload| match payload.expect("parse output") {
+            wasmparser::Payload::ExportSection(reader) => Some(reader),
+            _ => None,
+        })
+        .expect("output exports")
+        .into_iter()
+        .map(|export| {
+            let export = export.expect("valid export");
+            (export.name, export.index)
+        })
+        .collect()
+}
+
+#[test]
+fn only_the_command_export_uses_the_root_wrapper() {
+    // The thread-shaped export is an ordinary function in this private-memory module.
+    let body = r#"(func (export "wasi_thread_start") (param i32 i32))
+        (func (export "alias") (export "_start") (call $log (call $fork)))"#;
+    check(body, 1);
+
+    let input = program(body);
+    let original = export_indices(&input);
+    let output = transform(&input, &TransformOptions::default()).expect("transform");
+    let exports = export_indices(&output.bytes);
+    for name in ["alias", "wasi_thread_start"] {
+        assert_eq!(output.functions.source(exports[name]), Some(original[name]));
+    }
+    assert_eq!(output.functions.source(exports["_start"]), None);
+}
+
 #[test]
 fn output_has_no_intrinsic_and_exports_the_abi() {
     let output = transform(
@@ -511,16 +544,7 @@ fn output_has_no_intrinsic_and_exports_the_abi() {
         &TransformOptions::default(),
     )
     .expect("transform");
-    let exports: Vec<String> = wasmparser::Parser::new(0)
-        .parse_all(&output.bytes)
-        .filter_map(Result::ok)
-        .filter_map(|payload| match payload {
-            wasmparser::Payload::ExportSection(reader) => Some(reader),
-            _ => None,
-        })
-        .flat_map(|reader| reader.into_iter().filter_map(Result::ok))
-        .map(|export| String::from(export.name))
-        .collect();
+    let exports = export_indices(&output.bytes);
     for name in [
         "memory",
         "_start",
@@ -529,10 +553,7 @@ fn output_has_no_intrinsic_and_exports_the_abi() {
         "__wafflify_rewind",
         "__wafflify_abi",
     ] {
-        assert!(
-            exports.iter().any(|export| export == name),
-            "{name} in {exports:?}"
-        );
+        assert!(exports.contains_key(name), "{name} in {exports:?}");
     }
 }
 

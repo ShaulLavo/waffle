@@ -77,6 +77,8 @@ pub struct Module<'a> {
     pub types: Types,
     /// Imported functions, in function index order.
     pub imports: Vec<ImportedFunction<'a>>,
+    /// Input function index of the defined `_start` export, when present.
+    pub root: Option<u32>,
     /// Number of defined functions.
     pub defined: u32,
     /// Declared type index of every function, imported and defined.
@@ -171,7 +173,7 @@ pub fn scan(bytes: &[u8], side: Side) -> Result<Module<'_>, ScanError> {
         types: None,
         memories: 0,
         suspend: None,
-        root: false,
+        root: None,
     };
     for payload in Parser::new(0).parse_all(bytes) {
         scanner.payload(payload?)?;
@@ -193,6 +195,7 @@ pub fn scan(bytes: &[u8], side: Side) -> Result<Module<'_>, ScanError> {
     Ok(Module {
         types,
         imports: scanner.imports,
+        root: scanner.root,
         defined,
         function_types: scanner.function_types,
         names: scanner.names,
@@ -233,8 +236,7 @@ struct Scanner<'a> {
     memories: u32,
     /// The input's `wafflify.suspend` import: its function index and byte offset.
     suspend: Option<(u32, u64)>,
-    /// A defined function is exported as `_start`.
-    root: bool,
+    root: Option<u32>,
 }
 
 impl<'a> Scanner<'a> {
@@ -553,7 +555,9 @@ impl<'a> Scanner<'a> {
                 ExternalKind::Func | ExternalKind::FuncExact => {
                     self.referenced.push(export.index);
                     let defined = export.index >= self.imports.len() as u32;
-                    self.root |= defined && export.name == abi::ROOT_EXPORT;
+                    if defined && export.name == abi::ROOT_EXPORT {
+                        self.root = Some(export.index);
+                    }
                 }
                 _ => {}
             }
@@ -679,7 +683,7 @@ impl<'a> Scanner<'a> {
                 offset,
             );
         }
-        if !self.root {
+        if self.root.is_none() {
             let detail = format!("no defined function exported as `{}`", abi::ROOT_EXPORT);
             self.reject(Rule::MissingRoot, detail, offset);
         }
