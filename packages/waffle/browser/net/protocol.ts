@@ -96,9 +96,22 @@ export interface PeerAddr {
   family: IpFamily
 }
 
+/** The guest is the sole writer. SHUT_RD can return credit forever without reading again. */
+export const READ_COUNT_BYTES = Int32Array.BYTES_PER_ELEMENT
+export const READ_DISCARDED = -1
+const READ_COUNT_MASK = 0x7fff_ffff
+
+/** Until the first discard, the 1 MiB receive window bounds the gap across any wrap. */
+export function advanceReadCount(count: number, bytes: number): number {
+  return (count + bytes) & READ_COUNT_MASK
+}
+
+/** The `family` of a Unix socket address. */
+export const UNIX_FAMILY = "Unix"
+
 /** Pathname socket address. `null` is an unnamed endpoint (the client side of a connection). */
 interface UnixAddr {
-  family: "Unix"
+  family: typeof UNIX_FAMILY
   path: string | null
 }
 
@@ -113,7 +126,21 @@ export interface NewConn {
 /** unix-* replies use status OK or ERROR; on ERROR the value is a WASI errno. */
 export type TcpCommand =
   | { type: typeof NetRequestType.TCP_LISTEN; id: number; port: number; host: string }
-  | { type: typeof NetRequestType.TCP_CONNECT; id: number; port: number; host: string }
+  | {
+      type: typeof NetRequestType.TCP_CONNECT
+      id: number
+      port: number
+      host: string
+      /** A loopback connection's read count, `READ_COUNT_BYTES` long. */
+      read?: SharedArrayBuffer
+    }
+  | {
+      type: typeof NetRequestType.TCP_ACCEPT
+      id: number
+      listener: number
+      /** Register the shared TCP read count before the guest can read and exit. */
+      read: SharedArrayBuffer
+    }
   | { type: typeof NetRequestType.TCP_WRITE; id: number; data: Uint8Array }
   /** Descriptor-only readiness query; reply status is 1 when writable, 0 while blocked. */
   | { type: typeof NetRequestType.TCP_READY; id: number }
@@ -133,6 +160,7 @@ export type NetRequest =
       options: NetLookupOptions
     }
   | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
+  /** Unix and standalone hosts only notify the listener to release backlog credit. */
   | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }
   | { type: typeof NetRequestType.SHUTDOWN; id: number }
   | {

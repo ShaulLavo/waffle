@@ -301,9 +301,14 @@ async function runtimeFailure(initial: boolean, metadata = false): Promise<void>
       ),
       -1,
     )
-    assert.match(String(host.error(server)), /ECONNRESET/)
+    // The retired transport stays failed. The established host reports that reset once.
+    assert.equal(JSON.parse(String(host.error(server))).code, "ECONNRESET")
+    assert.equal(host.socketState(server).error, undefined)
     assert.equal(host.write(server, new Uint8Array([2])), -1)
-    assert.match(String(host.error(server)), /ECONNRESET/)
+    assert.equal(JSON.parse(String(host.error(server))).code, "EPIPE")
+    assert.equal(host.read(server, 10), 0)
+    assert.equal(host.socketState(server).error, undefined)
+    assert.equal(entries, stoppedAt, "post-reset I/O entered poisoned Rust")
     assert.equal(await runtime.network(), network)
     assert.ok((await network.lookup("localhost")).length > 0)
     network.createHelper({ ring: createRing(), fetch: async () => new Response("later") })
