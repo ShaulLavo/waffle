@@ -1,3 +1,4 @@
+import type { WorkerDescriptorBinding } from "./worker-transport.js"
 import {
   arrayAppend,
   arrayIsArray,
@@ -60,14 +61,7 @@ import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
  * its items; optional fields are announced by bits in the leading flags word.
  */
 
-export interface OwnerWireBinding {
-  readonly fd: number
-  readonly reference: number
-  readonly rightsBase: bigint
-  readonly rightsInheriting: bigint
-  readonly preopen?: string
-  readonly cloexec?: boolean
-}
+export type OwnerWireBinding = Readonly<WorkerDescriptorBinding>
 
 /** Everything the owner needs in its turns, and nothing that holds a reference. */
 export interface OwnerRequestBody {

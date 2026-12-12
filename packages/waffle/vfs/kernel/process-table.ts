@@ -523,7 +523,7 @@ export class FsContextTable {
       }
     } catch (err) {
       child.fds.retireHolds()
-      await this.retireContext(child.context).catch(() => {})
+      await this.retireContext(child.context)
       throw err
     }
   }
@@ -594,7 +594,8 @@ export class FsContextTable {
     const lineage = req.sameTask
       ? inheritedLineage(parent)
       : spawnLineage(req.childContext, req.task)
-    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner)
+    const fork = isPrivateForkStage(req)
+    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner, fork)
     childFds.setStaged(true)
     let childCwd: RetainedDirRef | undefined
     let staged: FsContext
@@ -613,11 +614,10 @@ export class FsContextTable {
       )
       staged.pendingPort = req.port
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
-      void childFds.retireContext().catch(() => {})
+      await Promise.all([this.releaseCwdSnapshot(childCwd), childFds.retireContext()])
       throw err
     }
-    await this.inheritHolds(parent, staged, stagedEndpointFds(req))
+    await this.inheritHolds(parent, staged, fork ? undefined : stagedEndpointFds(req))
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
@@ -658,7 +658,7 @@ export class FsContextTable {
         ...(stagedCwd === undefined ? {} : { stagedCwd }),
       }
     } catch (err) {
-      await this.retireContext(staged.context).catch(() => {})
+      await this.retireContext(staged.context)
       throw err
     }
   }
@@ -1484,13 +1484,18 @@ export class FsContextTable {
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
     const pending = this.exiting.get(proc)
-    if (pending || !proc.alive) return pending ?? Promise.resolve()
+    if (pending) return pending
+    if (!proc.alive) return this.retiringByKey.get(proc.contextKey) ?? Promise.resolve()
     const { promise, resolve, reject } = Promise.withResolvers<void>()
-    const tracked = promise.finally(() => {
-      this.exiting.delete(proc)
-      if (this.retiringByKey.get(proc.contextKey) === tracked) {
+    // A failed stage reply may be followed by rollback by key. Keep failed cleanup
+    // joinable on the tombstone so the second caller cannot mistake it for success.
+    const tracked = promise.finally(() => this.exiting.delete(proc))
+    const forget = () => {
+      if (this.retiringByKey.get(proc.contextKey) === tracked)
         this.retiringByKey.delete(proc.contextKey)
-      }
+    }
+    void tracked.then(forget, () => {
+      if (!proc.staged) forget()
     })
     this.exiting.set(proc, tracked)
     this.retiringByKey.set(proc.contextKey, tracked)
@@ -1610,6 +1615,20 @@ function contextOfKey(key: bigint): number {
   return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
 }
 
+/** Only a new task keeping its whole table and close-on-exec flags continues the same image. */
+function isPrivateForkStage(req: StageContextRequest): boolean {
+  return (
+    req.dropCloexec === false &&
+    !req.sameTask &&
+    req.task !== undefined &&
+    req.image === undefined &&
+    !req.actions?.length &&
+    !req.preopens?.length &&
+    req.sourceFds === undefined &&
+    req.endpointFds === undefined
+  )
+}
+
 /** The fds whose held pipe ends a staged child keeps by slot (`StageContextRequest.endpointFds`). */
 function stagedEndpointFds(req: StageContextRequest): readonly number[] {
   if (req.endpointFds !== undefined) return req.endpointFds
@@ -1622,8 +1641,9 @@ function cloneStageFds(
   parentFds: ProcessFdTable,
   req: StageContextRequest,
   lockOwnerPid: number,
+  keepReservations: boolean,
 ): ProcessFdTable {
-  const options = { lockOwnerPid }
+  const options = { lockOwnerPid, keepReservations }
   if (req.sourceFds === undefined) return parentFds.cloneForFork(options)
   if (req.heldFds) return parentFds.cloneHeld(req.sourceFds, options)
   return parentFds.cloneSelectedExact(req.sourceFds, options)
