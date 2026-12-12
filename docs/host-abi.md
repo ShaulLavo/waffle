@@ -170,8 +170,10 @@ grants entry and the epoch check passes. Without the owner, lane or a valid task
 the secondary cannot start. A signal-only Worker has no process identity imports.
 
 All four queries take no arguments and work in a Wasm start section without activating
-the supervisor. They never wait, read guest memory, allocate or send a service or
-broker request. The Worker checks liveness and the fork landing guard still applies.
+the supervisor. Each lookup reads a local ID without accessing guest memory, allocating
+or sending a service or broker request. The Worker checks activity before and after
+the lookup. During a job stop, that check can park the Worker until the job resumes
+or terminates. The fork landing guard still applies.
 
 ## Process groups and sessions
 
