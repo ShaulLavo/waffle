@@ -77,7 +77,7 @@ import {
   type RawItimerspec,
   type RawItimerval,
 } from "./owner/timer-codec.js"
-import { encodeOwnerThreadSpawn } from "./owner/thread-codec.ts"
+import { encodeOwnerThreadIdOf, encodeOwnerThreadSpawn } from "./owner/thread-codec.ts"
 import {
   allocateForkCompletion,
   buildCompletionContext,
@@ -138,6 +138,7 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js"
+import { ENOSYS } from "../core/control/errno.js"
 import { RuntimeSignalMode } from "../core/control/signal-restart.js"
 import {
   hasLiveDirectoryLeader,
@@ -1011,6 +1012,20 @@ export class WorkerProcessClient {
     return runOwnerFrameBlocking(
       this.forkLaneContext(true),
       encodeOwnerThreadSpawn(startArg),
+      undefined,
+      this.options.parkIfStopped,
+    )
+  }
+  /**
+   * `thread_id_of`: the owner resolves a local thread of this image's set to its public task ID.
+   * Like `thread-spawn`, the wait acknowledges a job stop on this same ticket, even once the reply
+   * is ready.
+   */
+  threadIdOf(selector: number): number {
+    if (!this.options.processOwner) return -ENOSYS
+    return runOwnerFrameBlocking(
+      this.forkLaneContext(true),
+      encodeOwnerThreadIdOf(selector),
       undefined,
       this.options.parkIfStopped,
     )

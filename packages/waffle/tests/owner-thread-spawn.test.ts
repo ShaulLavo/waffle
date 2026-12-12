@@ -63,28 +63,12 @@ const waitUntil = (predicate: () => boolean) => eventually(predicate, true)
 function mountOwner(
   options: { readonly acknowledgeSignals?: boolean; readonly capacity?: number } = {},
 ) {
-  const { doorbell, leader, pages, service } = mountOwnerRoot(
+  const owner = mountOwnerRoot(
     { key: ROOT_KEY, contextKey: CALLER.contextKey, ...options },
     cleanup,
   )
-  const register = (key: number, process: typeof leader) => {
-    const area = allocateOwnerRequestArea()
-    service.handle({
-      type: OwnerControlType.IMAGE,
-      key,
-      root: ROOT_KEY,
-      directory: process.directory,
-      slot: process.slot,
-      pid: process.pid,
-      generation: controlLoad(directoryState(process).imageAdmission, 0),
-      contextKey: CALLER.contextKey,
-      caller: CALLER,
-      lane: area.lane,
-      body: area.body,
-      parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
-    })
-    return new OwnerRequestLane(area, doorbell)
-  }
+  const { doorbell, leader, pages, service } = owner
+  const register = (key: number, process: typeof leader) => owner.register(key, process, CALLER)
   register(LEADER_IMAGE, leader)
   const child = reserveOwnerChild(leader)
   const other = reserveOwnerChild(leader)

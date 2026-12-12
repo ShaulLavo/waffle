@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `thread_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fill_stdio`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `thread_id`, `thread_id_of`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fill_stdio`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `nprocessors`, `uname_release`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
@@ -175,6 +175,35 @@ the supervisor. Each lookup reads a local ID without accessing guest memory, all
 or sending a service or broker request. The Worker checks activity before and after
 the lookup. During a job stop, that check can park the Worker until the job resumes
 or terminates. The fork landing guard still applies.
+
+`runtime_proc.thread_id_of: (selector: i32) -> i32` returns the public task ID of
+another thread in the caller's program image. The selector is a local ID from
+`wasi.thread-spawn`, or `1` for the image's main thread. libc maps its private
+initial-thread value to `1` before calling. A local ID means something only in the
+current execution row and image generation. Local 2 of a typed row is that row's
+second thread, never the group leader's. The query reads no guest memory.
+
+| Condition | Result |
+| --- | --- |
+| Pending fork landing | Traps, as every other import does |
+| Borrowed fork child, or a host without a process owner | `-ENOSYS` |
+| `selector < 1` or `selector >= 2^29` | `-EINVAL`, before any lookup |
+| No granted, unretired thread with that local ID in the caller's current generation | `-ESRCH` |
+| Local `1` | The row's execution ID E, the main thread's T |
+| A shared secondary | Its T, which `/proc/P/task/T` names |
+
+The process owner answers in one turn on the caller's own request lane. It checks the
+caller's row incarnation, generation and admitting epoch, so an exec seal or exit ends
+every answer even before the successor starts. A thread can be found once the owner
+grants its start, before its first C instruction. A job stop keeps that binding.
+Retirement ends it before the thread's physical stop. The owner never waits for the
+target, reserves nothing and posts no attachment refusal. The caller acknowledges a job
+stop while it waits and once the reply is ready, on the same request. A faulted owner
+stays a transport error and never reads as a missing thread.
+
+The answer describes that moment only. The thread can exit before the caller uses the
+ID, and procfs still checks membership and access on every file operation. A guest
+that does not import `thread_id_of` sees no change.
 
 ## Process groups and sessions
 
@@ -2489,7 +2518,8 @@ memory, or exports `_start` or `wasi_thread_start(i32, i32)` with another signat
 
 The ID returned by `wasi.thread-spawn` and passed to `wasi_thread_start` is local to
 the current program image. It can equal another task's public ID. Use
-`runtime_proc.thread_id()` to find the calling task in `/proc`.
+`runtime_proc.thread_id()` to find the calling task in `/proc`, and
+`runtime_proc.thread_id_of(local)` to find another thread of the same image.
 
 A spawned thread takes no catchable signal, so the process's signals reach its main thread. In a
 process row it has its own [signal mask](#signal-mask), which starts as its creator's and changes
@@ -2978,6 +3008,7 @@ Phase 1 fork supports single-threaded, statically linked images with private lin
 - `fork_begin()` checks the profile (returning `-ENOSYS` on the thread route, when sibling threads live, for shared memory, memory groups, link plans, graphics, or custom executor namespaces, and `-EAGAIN` when already in child mode). On success it reserves a hidden child PID and child VFS context in one owner request, snapshots linear memory (charged to the physical image until restored or Worker stop), switches to a local child signal view and child descriptor layer, and returns `0`. Any pre-entry failure rolls back the snapshot, charge, and reservation and returns `-ENOMEM` (or the negative WASI errno).
 - While in child mode:
   - `getpid`, `process_id` and `thread_id` return the reserved child PID. `parent_process_id` returns the parent's logical PID. After `fork_restore()`, the caller sees its original task ID again.
+  - `thread_id_of` returns `-ENOSYS`: the borrowed child has no threads of its own and never resolves the parent's.
   - `exec` runs precommit target validation on the page (checking static `_start` and `memory` exports and refusing hosted targets with `ENOEXEC` after admission policy) before committing a staged child successor through the owner. Negative errnos keep child mode active for retry or `_exit`.
   - `fork_exit(code)` commits a preset-outcome exit without launching a Worker.
   - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal` (including mode `9`, `ABORT`), `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).

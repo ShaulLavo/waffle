@@ -325,6 +325,24 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
         both(Refused("invalid runtime_proc.thread_id signature")),
     ),
     (
+        "peer thread lookup at start",
+        r#"(module
+            (import "env" "memory" (memory 1 2 shared))
+            (import "runtime_proc" "thread_id_of" (func $peer (param i32) (result i32)))
+            (func $s (drop (call $peer (i32.const 1)))) (start $s))"#,
+        both(Rewritten),
+    ),
+    (
+        "peer thread lookup without its selector",
+        r#"(module (import "runtime_proc" "thread_id_of" (func (result i32))))"#,
+        both(Refused("invalid runtime_proc.thread_id_of signature")),
+    ),
+    (
+        "peer thread lookup with a wide selector",
+        r#"(module (import "runtime_proc" "thread_id_of" (func (param i64) (result i32))))"#,
+        both(Refused("invalid runtime_proc.thread_id_of signature")),
+    ),
+    (
         "unknown runtime_proc import",
         r#"(module (import "runtime_proc" "nope" (func (result i32))))"#,
         both(Refused("unsupported runtime_proc import nope")),
