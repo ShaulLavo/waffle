@@ -5,11 +5,14 @@
  */
 import {
   OUTCOME_TAG_MASK,
+  SLOT_USER_TICKS,
   ProcessKindWord,
   ProcessRow,
   PROCESS_CONTEXT,
   PROCESS_MEMORY_PAGES,
   PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
   PROCESS_ID,
   PROCESS_KIND,
   PROCESS_PARENT,
@@ -43,6 +46,8 @@ export interface ProcRow {
   readonly state: ProcState
   /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
+  readonly userTicks: number
+  readonly childTicks: number
   readonly memoryPages: number
   readonly ttySlot: number | undefined
   /** Every word the capture read, compared whole by `procRowCurrent`. */
@@ -61,6 +66,8 @@ const CAPTURED_WORDS = [
   PROCESS_CONTEXT,
   PROCESS_MEMORY_PAGES,
   PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
 ] as const
 
 function rowWords(table: SlotTable, slot: number): bigint[] {
@@ -106,7 +113,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     if (value === undefined) return undefined
     fields.push(value)
   }
-  const [ppid, group, session, run, key, pages, terminal] = fields
+  const [ppid, group, session, run, key, pages, terminal, user, children] = fields
   return {
     slot,
     pid,
@@ -115,6 +122,8 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     sid: session!,
     state: stateOf(outcome, run!),
     context: key!,
+    userTicks: user! >>> 0,
+    childTicks: children! >>> 0,
     memoryPages: pages!,
     ttySlot: terminal ? terminal - 1 : undefined,
     words,
@@ -124,12 +133,12 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
 export { NO_CONTEXT } from "./admission.js"
 
 /** A capture of every published process's row, zombies included, in slot order; one table walk. */
-export function captureProcRows(directory: SharedArrayBuffer): ProcRow[] {
+export function captureProcRows(directory: SharedArrayBuffer, includeThreads = false): ProcRow[] {
   const table = slotTable(directory, false)
   const rows: ProcRow[] = []
   for (let slot = 0; slot < table.used; slot++) {
     const pid = Number(slotToken(table, slot) >> 32n)
-    if (pid <= 0 || !isAnchor(table, slot, pid)) continue
+    if (pid <= 0 || (!includeThreads && !isAnchor(table, slot, pid))) continue
     const row = decode(slot, pid, rowWords(table, slot))
     if (row) rows.push(row)
   }
@@ -172,5 +181,15 @@ export function collectProcIdentities(
     if (!isAnchor(table, slot, pid, token)) continue
     const context = slotWord(table, slot, PROCESS_CONTEXT, pid)
     if (context !== undefined) contexts.add(context)
+  }
+}
+
+/** Include every slot ever used. Reaping a process leaves its contribution on the machine. */
+export function addSlotTicks(directory: SharedArrayBuffer, totals: number[], cpus?: number): void {
+  const table = slotTable(directory, false)
+  for (let slot = 0; slot < table.used; slot++) {
+    const ticks = atomicsLoad(table.words, table.base + slot * table.stride + SLOT_USER_TICKS)
+    const cpu = cpus === undefined ? slot : slot % cpus
+    totals[cpu] = (totals[cpu] ?? 0) + Number(ticks)
   }
 }

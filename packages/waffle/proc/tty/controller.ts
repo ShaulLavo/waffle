@@ -682,8 +682,9 @@ export class TtyController {
     return matched
   }
 
-  onProcessExit(logicalPid: number): void {
-    this.setControllingTty(logicalPid, undefined)
+  /** A zombie keeps just the slot number so session detach or hangup can clear its row. */
+  onProcessExit(logicalPid: number, zombie: boolean): void {
+    if (!zombie) this.setControllingTty(logicalPid, undefined)
     this.stoppedTtyWaiters.delete(logicalPid)
   }
 

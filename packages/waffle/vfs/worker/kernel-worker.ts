@@ -306,7 +306,9 @@ export class VfsKernelWorkerHost {
         this.ttyTables.delete(context)
       },
     })
-    this.procfs = new ProcfsSource(this.processTable, undefined, this.ttyTables)
+    this.procfs = new ProcfsSource(this.processTable, undefined, this.ttyTables, workerClock, () =>
+      this.dispatcher.executionCounts(),
+    )
     this.executableLeases = new ExecutableLeaseTable(
       this.engine,
       (ctx, fn) => this.processTable.withCwdRefForContext(ctx, fn),
@@ -913,7 +915,11 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === DriverKind.PROCFS
           ? new ProcfsDriver(this.procfs, {
-              system: kernelProcfsSystem(workerClock, config.memoryBytes),
+              system: kernelProcfsSystem(
+                workerClock,
+                this.processTable.systemInfo,
+                config.memoryBytes,
+              ),
             })
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,

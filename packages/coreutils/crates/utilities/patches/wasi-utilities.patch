@@ -105,6 +105,46 @@ index 768cb16..9bf4e77 100644
                  error_messages.push(err.to_string());
                  break;
              }
+diff --git a/src/uu/dd/src/dd.rs b/src/uu/dd/src/dd.rs
+index 24f769b..9a0ce5f 100644
+--- a/src/uu/dd/src/dd.rs
++++ b/src/uu/dd/src/dd.rs
+@@ -835,10 +835,25 @@ struct Output<'a> {
+     settings: &'a Settings,
+ }
+ 
++/// A descriptor for standard output that dd owns. Rust's standard library cannot duplicate a
++/// descriptor on WASI, so there dd takes descriptor 1 itself and closes it when the copy ends,
++/// after its last write. Closing it changes only dd's own descriptor table.
++#[cfg(not(target_os = "wasi"))]
++fn stdout_descriptor() -> io::Result<OwnedFileDescriptorOrHandle> {
++    OwnedFileDescriptorOrHandle::from(io::stdout())
++}
++
++#[cfg(target_os = "wasi")]
++fn stdout_descriptor() -> io::Result<OwnedFileDescriptorOrHandle> {
++    use std::os::fd::{FromRawFd, OwnedFd};
++    // SAFETY: nothing else in dd owns descriptor 1; `io::Stdout` only borrows it.
++    Ok(OwnedFileDescriptorOrHandle::new(unsafe { OwnedFd::from_raw_fd(1) }))
++}
++
+ impl<'a> Output<'a> {
+     /// Instantiate this struct with stdout as a destination.
+     fn new_stdout(settings: &'a Settings) -> UResult<Self> {
+-        let fx = OwnedFileDescriptorOrHandle::from(io::stdout())?;
++        let fx = stdout_descriptor()?;
+         let mut dst = Dest::Stdout(fx.into_file());
+         dst.seek(settings.seek, settings.obs)
+             .map_err_context(|| translate!("dd-error-write-error"))?;
+@@ -905,7 +920,7 @@ impl<'a> Output<'a> {
+     /// already opened by the system (stdout) and has a state
+     /// (current position) that shall be used.
+     fn new_file_from_stdout(settings: &'a Settings) -> UResult<Self> {
+-        let fx = OwnedFileDescriptorOrHandle::from(io::stdout())?;
++        let fx = stdout_descriptor()?;
+         #[cfg(any(target_os = "linux", target_os = "android"))]
+         if let Some(libc_flags) = make_linux_oflags(&settings.oflags) {
+             rustix::fs::fcntl_setfl(
 diff --git a/src/uu/head/src/head.rs b/src/uu/head/src/head.rs
 index 8164d28..0e7e258 100644
 --- a/src/uu/head/src/head.rs

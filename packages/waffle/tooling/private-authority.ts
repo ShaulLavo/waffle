@@ -59,6 +59,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/backing.ts":
     "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/procfs.ts":
+    "Process-owner Worker only: publishes process counters in the process directory.",
   "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
   "proc/owner/wake.ts": "Process-owner Worker only: its untimed waits and lost-wake backstop tick.",
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
@@ -78,6 +80,8 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Process-owner Worker ITIMER_REAL and POSIX timer store; guests never import it.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
+  "proc/owner/continuation.ts":
+    "Only the process owner stages, publishes and unwinds hidden children.",
   "proc/owner/fork.ts":
     "Process-owner Worker fork reserve/cancel/exit/exec turns; guests never import it.",
   "proc/owner/signals.ts":
@@ -236,6 +240,7 @@ export const enforcedModules = [
   "proc/directory.ts",
   "proc/directory/admission.ts",
   "proc/directory/memory-pages.ts",
+  "proc/directory/reserved-row.ts",
   "proc/directory/state.ts",
   "proc/directory/arbiter.ts",
   "proc/directory/procfs-rows.ts",

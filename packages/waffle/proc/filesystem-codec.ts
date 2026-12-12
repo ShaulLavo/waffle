@@ -20,6 +20,7 @@ import {
   arrayAppend,
   isInstance,
   isSharedArrayBuffer,
+  objectHasOwn,
   MapConstructor,
   mapForEach,
   mapGet,
@@ -313,6 +314,8 @@ export function validateWorkerBindings(transport: WorkerProcessTransport, highes
         `descriptor binding ${binding.fd} is above the per-process limit`,
       )
     setAdd(targets, binding.fd)
+    if (objectHasOwn(binding, "cloexec") && typeof binding.cloexec !== "boolean")
+      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred close-on-exec flag")
     if (binding.preopen !== undefined && typeof binding.preopen !== "string")
       throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name")
     if (
@@ -392,8 +395,12 @@ export function installWorkerBindings(
         rightsBase: binding.rightsBase,
         rightsInheriting: binding.rightsInheriting,
       }
-      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target)
-      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen })
+      const cloexec = objectHasOwn(binding, "cloexec") && binding.cloexec === true
+      if (binding.preopen === undefined && !cloexec) descriptors.inherit(binding.fd, target)
+      else {
+        const restored = { ...target, preopen: binding.preopen, cloexec }
+        descriptors.restore(binding.fd, restored)
+      }
       arrayAppend(installed, binding.fd)
     }
   } catch (error) {

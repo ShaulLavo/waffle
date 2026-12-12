@@ -147,6 +147,8 @@ const supportedFeatures = new Set([
   "exception-handling",
   "bulk-memory-opt",
   "call-indirect-overlong",
+  // wasm32-wasip1-threads programs: shared memory and atomic instructions.
+  "atomics",
 ])
 
 function targetFeatures(metadata: ReturnType<typeof sections>) {

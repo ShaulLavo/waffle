@@ -35,6 +35,7 @@ import {
 } from "../../core/rights.js"
 import {
   StageGuestFdFlag,
+  type StageContextRequest,
   type StageContextResult,
   type StageFileAction,
   type StageGuestFdSpec,
@@ -655,10 +656,24 @@ export function planExactStage(
   bindings: readonly OwnerWireBinding[],
   resources: readonly ExactStageResource[],
   actions: readonly StageFileAction[] | undefined,
+  stage?: Pick<StageContextRequest, "dropCloexec">,
 ): ExactStagePlan {
   const state = seedExactState(bindings, resources)
   const sourceKernelFds = Array.from(state.usedKernelFds)
   sourceKernelFds.sort((a, b) => a - b)
+  if (stage?.dropCloexec === false) {
+    const error = survivingUntransferableError(state.table)
+    if (error) throw error
+    // The same image resumes with the preopen numbers libc has already discovered.
+    for (const slot of state.table.values()) slot.implicitPreopen = false
+    return {
+      kernelActions: [],
+      sourceKernelFds,
+      slots: state.table,
+      needsKernelStage: true,
+      cwdStaged: true,
+    }
+  }
   const list = actions ?? []
   const lastOpen = lastOpenActionIndex(list)
   const initialGuestFds = lastOpen >= 0 ? buildInitialGuestFds(bindings, resources) : undefined
@@ -878,6 +893,7 @@ function buildExactBinding(
     return {
       fd,
       reference: slot.originalIndex,
+      ...(slot.cloexec ? { cloexec: true } : {}),
       rightsBase: slot.rightsBase,
       rightsInheriting: slot.rightsInheriting,
       ...(slot.preopen === undefined ? {} : { preopen: slot.preopen }),
@@ -895,6 +911,7 @@ function buildExactBinding(
   return {
     fd,
     reference,
+    ...(slot.cloexec ? { cloexec: true } : {}),
     rightsBase,
     rightsInheriting,
     ...(slot.preopen === undefined ? {} : { preopen: slot.preopen }),

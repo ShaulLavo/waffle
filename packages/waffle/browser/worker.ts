@@ -69,6 +69,7 @@ import { awaitImageStart } from "./worker/start-permit.js"
 import {
   attachGroupMember,
   createJobStopController,
+  startWorkerClock,
   entryMemory,
   instantiateGuestModule,
   noGroup,
@@ -592,6 +593,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let hostOutput: TerminalOutputWriter | undefined
   let memorySampler: ReturnType<typeof createWorkerMemorySampler> | undefined
   let groupMember: GroupAttachment = noGroup
+  let stopClock: (() => void) | undefined
   let done = false
   let socketNetwork:
     | ReturnType<(typeof import("./preview1-socket.js"))["attachPreview1Sockets"]>
@@ -610,6 +612,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const finish = (result: WorkerResult): void => {
     if (done) return
     done = true
+    stopClock?.()
     cancellation.abort()
     cancelStartup()
     pendingFinish = finishOwned(result)
@@ -1171,6 +1174,17 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       setSnapshotBytes: (bytes) => memorySampler?.setExtraBytes(bytes),
       onForkRestore: () => signalDispatcher?.resetCritical(),
     })
+    // Thread failures count from the grant, but CPU accounting starts only at guest entry.
+    const startClock = () => {
+      if (req.parkLane && req.processOwner)
+        stopClock = startWorkerClock(
+          req.parkLane,
+          req.filesystem.laneId,
+          req.processOwner.doorbell,
+          req.processOwner.kick,
+          perfNow,
+        )
+    }
     const enter = () => {
       checkFatal()
       if (!started) {
@@ -1179,6 +1193,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         else if (outcome) committed = markStarted(outcome)
         if (!committed) checkFatal()
         started = true
+        startClock()
       }
       parkWhileJobStopped()
       checkFatal()
@@ -1427,7 +1442,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
             reportStarted: () => postToHost({ type: WorkerMessageType.THREAD_STARTED }),
             checkFatal,
             entering: () => {
-              started = true
+              startClock()
               parkWhileJobStopped()
               checkFatal()
             },

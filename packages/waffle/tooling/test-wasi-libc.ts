@@ -220,7 +220,17 @@ function runToolOp(op: ToolOp): void {
     return
   }
   if (op.kind === "verify-posix-modes") {
-    const posixModesImports = Array.from(waffleLibcProfileImports, (name) => `runtime_fs.${name}`)
+    // The process fixture covers system information. The modes fixture covers the rest.
+    const systemImports = new Set(["nprocessors", "uname_release"])
+    const profileImports = Array.from(waffleLibcProfileImports)
+    const posixModesImports = profileImports
+      .filter((name) => !systemImports.has(name))
+      .map((name) => `runtime_fs.${name}`)
+    verifyWasiGuest(join(op.root, "libc-process.wasm"), {
+      sdk: op.sdk,
+      commandCwd: "shared",
+      requiredImports: Array.from(systemImports, (name) => `runtime_fs.${name}`),
+    })
     const posixModesContract = {
       sdk: op.sdk,
       commandCwd: "shared",
@@ -566,7 +576,7 @@ async function buildFixtures(): Promise<void> {
   // Synchronize any rustup toolchain auto-install once before parallel rustc tasks run.
   await run([process.env.RUSTC ?? "rustc", "--version"])
   await runBounded(compileTasks, 6)
-  // The program calls every profile hook, so its link must keep every profile import.
+  // Together the modes and process fixtures call every profile hook.
   await runOwnedToolOp({ kind: "verify-posix-modes", root, sdk })
 }
 
@@ -606,6 +616,7 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   await run(
     wasm.concat([
       join(repo, "tests/fixtures/libc-process.c"),
+      commandCwdObject,
       processObject,
       locksObject,
       "-o",

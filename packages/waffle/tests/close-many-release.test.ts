@@ -84,6 +84,7 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
       if (retirement.kind !== HeldEndpointKind.PIPE_RING) throw new Error("not a pipe end")
       released.push(retirement)
       new SharedPipe(shared).release({ ...retirement.ring, mode: retirement.direction })
+      return Promise.resolve()
     },
     ended: () => {},
     inherit: () => Promise.reject(new Error("not inherited here")),

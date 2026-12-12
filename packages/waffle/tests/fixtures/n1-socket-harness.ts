@@ -44,6 +44,7 @@ interface SpawnSocketWorkerOptions {
   readonly withSignals?: boolean
   readonly isThreadMember?: boolean
   readonly siblingOf?: VfsIdentity
+  readonly staged?: VfsIdentity
   readonly directorySignals?: {
     readonly directory: SharedArrayBuffer
     readonly slot: number
@@ -175,7 +176,7 @@ export async function createNetHarness(opts?: {
 
   const spawnWorker: NetTestHarness["spawnWorker"] = async (wOpts) => {
     const isSibling = wOpts?.siblingOf !== undefined
-    const identity = wOpts?.siblingOf ?? fs.createIdentity()
+    const identity = wOpts?.siblingOf ?? wOpts?.staged ?? fs.createIdentity()
     const fsConn = isSibling ? fs.connectSibling(identity) : fs.connect(identity)
     const laneSab = new SharedArrayBuffer(NET_LANE_BYTES)
     const park = wOpts?.parkSab

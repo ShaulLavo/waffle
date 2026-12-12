@@ -30,16 +30,3 @@ the connection. A Unix write leaves `ECONNRESET` pending for a read.
 Count unread bytes on Unix ring connections too. Extend the full-close case in
 `tests/network-unix.test.ts` to check that the peer reads the queued data, then `ECONNRESET`,
 even after its write failed with `EPIPE`.
-
-## An empty `writev` on a shut socket returns 0
-
-Status: In progress, in `waffle-computer/wasi-libc`.
-
-An empty send or write on a socket whose sends are shut fails with `EPIPE` and raises `SIGPIPE`, as
-Linux's `write` does, since it reaches `sendmsg`. Linux's `writev` returns 0 when its vectors hold
-no bytes, but libc passes such a `writev` to `fd_write` like any write, and the kernel cannot tell
-the two apart. So an empty `writev` on a shut socket fails with `EPIPE` and raises `SIGPIPE`.
-
-Fix: libc's `writev` returns 0 when the vectors' total length is 0, before it calls `fd_write`.
-Add a fixture row that runs an empty `writev` on a socket after `SHUT_WR` and expects 0 with no
-`SIGPIPE`, checked against native Linux.

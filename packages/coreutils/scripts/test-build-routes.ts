@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { selectCatalogs, usesProgramCatalogs } from "../../../tools/program-locales/selection.ts"
-import { execFileSync } from "node:child_process"
+import type { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { test } from "node:test"
@@ -11,7 +11,12 @@ import type {
   WasiGuestVerification,
 } from "../../../tools/program-build-tools.ts"
 import { writeCoreutilsArtifacts, stageCoreutilsArtifacts } from "./artifacts.ts"
-import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts"
+import {
+  familyRecipe,
+  packageRoot,
+  programReleaseDirectory,
+  workspaceRoot,
+} from "./build-config.ts"
 import { buildFamilyPrograms, cargoJobs } from "./build-family.ts"
 import { buildWc } from "./build-wc.ts"
 import type { prepareProgramLocales } from "../../../tools/program-locales/prepare.ts"
@@ -95,9 +100,14 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     assert.equal(check.options.filesystemAdapter, undefined)
     assert.equal(check.options.commandCwd, "shared")
   }
-  for (const name of utilityNames) {
+  for (const name of utilityNames.filter((utility) => utility !== "dd")) {
     assert.deepEqual(verificationOptions(name), { commandCwd: "shared" })
   }
+  // dd reports progress from a worker thread, so it alone links the threads sysroot.
+  assert.deepEqual(verificationOptions("dd"), {
+    commandCwd: "shared",
+    target: "wasm32-wasip1-threads",
+  })
 })
 
 test("wc retains the scalar target feature and one final guest verification", () => {
@@ -141,7 +151,7 @@ test("artifact receipts preserve names, source identity, verification and stagin
       )
     }
     const checks: { path: string; options: WasiGuestVerification }[] = []
-    writeCoreutilsArtifacts(workspaceRoot, release, output, verifier(checks))
+    writeCoreutilsArtifacts(workspaceRoot, () => release, output, verifier(checks))
     assert.equal(checks.length, coreutilsNames.length)
     const lines = readFileSync(resolve(output, "source-sha256.txt"), "utf8").split("\n")
     const files = coreutilsNames.flatMap((name) =>
@@ -153,17 +163,21 @@ test("artifact receipts preserve names, source identity, verification and stagin
       lines.slice(1, -1).map((line) => line.split("  ")[1]),
       files,
     )
-    stageCoreutilsArtifacts(workspaceRoot, output, staged, verifier(checks))
+    stageCoreutilsArtifacts(workspaceRoot, output, () => staged, verifier(checks))
     for (const name of coreutilsNames) {
       assert.equal(readFileSync(resolve(staged, `${name}.wasm`), "utf8"), name)
     }
     const proof = resolve(output, "sha256sum.wasm.locales.json")
     const original = readFileSync(proof, "utf8")
     writeFileSync(proof, original.replace("}", ',"relabeled":true}'))
-    assert.throws(() => stageCoreutilsArtifacts(workspaceRoot, output, staged, verifier(checks)))
+    assert.throws(() =>
+      stageCoreutilsArtifacts(workspaceRoot, output, () => staged, verifier(checks)),
+    )
     writeFileSync(proof, original)
     writeFileSync(resolve(output, "cat.wasm"), "changed")
-    assert.throws(() => stageCoreutilsArtifacts(workspaceRoot, output, staged, verifier(checks)))
+    assert.throws(() =>
+      stageCoreutilsArtifacts(workspaceRoot, output, () => staged, verifier(checks)),
+    )
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
@@ -254,4 +268,27 @@ test("build:remaining builds missing checksums and fails if prerequisite leaves 
       }),
     /Missing prepared coreutils programs before pack: echo/,
   )
+})
+
+test("the remaining build looks for dd in its threads release directory", async () => {
+  const { isProgramPrepared } = await import("./build-remaining.ts")
+  const parent = resolve(packageRoot, ".build")
+  mkdirSync(parent, { recursive: true })
+  const scratch = mkdtempSync(resolve(parent, "dd-route-"))
+  try {
+    const root = resolve(scratch, "package")
+    const raw = resolve(scratch, ".build/coreutils/wasm32-wasip1-threads/release")
+    mkdirSync(raw, { recursive: true })
+    mkdirSync(resolve(root, "dist"), { recursive: true })
+    writeFileSync(resolve(raw, "dd.wasm"), "guest")
+    for (const suffix of [".wasm", ".wasm.br", ".wasm.gz", "-program.json", "-prepared.ts"])
+      writeFileSync(resolve(root, "dist/dd" + suffix), "staged")
+    assert.equal(
+      programReleaseDirectory("dd"),
+      resolve(workspaceRoot, ".build/coreutils/wasm32-wasip1-threads/release"),
+    )
+    assert.ok(isProgramPrepared("dd", root, scratch))
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
 })

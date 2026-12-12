@@ -63,11 +63,10 @@ Build the family with `bun run --cwd packages/<family> prepare:package`. The bui
 program with the `wafflify` CLI, built with Cargo from `crates/`, or the binary
 `WAFFLIFY_EXECUTABLE` names.
 
-`bun run programs:check` typechecks the family sources before any family is built: there,
-`tools/tsconfig.programs.json` maps `#prepared/*` to the type stub `tools/prepared-module.d.ts`,
-which declares the runtime's `PreparedReceipt`. That stub exists only for the typecheck. After a
-family is built, `bun run programs:check-prepared` checks the generated modules themselves against
-`PreparedReceipt`, without the stub.
+`bun run programs:check` typechecks family sources before any family is built.
+The wildcard declaration in `tools/prepared-module.d.ts` gives each `#prepared/*` import its
+own module name and a `prepared` export of type `PreparedReceipt`. After a family is built,
+`bun run programs:check-prepared` checks its generated modules without the stub.
 
 ## Run the browser suites
 

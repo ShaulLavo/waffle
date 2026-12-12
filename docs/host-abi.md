@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `nprocessors`, `uname_release`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 
@@ -316,7 +316,8 @@ the marked state, computed as for `FD_READ`. A stock host refuses tag `3` with `
 
 Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
 `docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
-mapping for its events.
+mapping for its events. The Waffle command profile subscribes to `FD_STATE` when a descriptor
+requests neither reads nor writes. A plain Preview 1 link never sends this tag.
 
 ## Guest pseudoterminals (TTY)
 
@@ -1991,8 +1992,13 @@ interface Preview1NetworkConnection {
 ```
 
 The ring is Waffle's single-producer helper response ring. The port carries existing `NetRequest`
-messages to that helper, including synchronous reply cells. The descriptor-only `tcp-ready`
-request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
+messages to that helper. Each shared host reserves a private 12-byte reply cell from its
+control grant before guest entry. TCP and Unix calls use it one at a time. The host clears the
+completion word before sending and reads the result only after the helper completes the call.
+A Unix path request may complete asynchronously. A nested call cannot reuse the cell while
+the sender is active or a reply is outstanding. Standalone hosts allocate no reply cell.
+
+The descriptor-only `tcp-ready` request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
 1 for writable or 0 for blocked, and value 0. Existing `tcp-write` reply bytes are unchanged. No function, helper instance, stream,
 relay endpoint, token or credential is part of this payload. The generic bootstrap dynamically
 loads the descriptor adapter only when socket bindings exist, reserves their exact numbers before
@@ -2023,9 +2029,10 @@ For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an a
 `BADF`, errno 8. The adapter's `HOST_CALL_FD` special case in `sock_send` stays first and unchanged.
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
-socket descriptor. Errors leave the output and pending accept unchanged. Exhausting the control grant while
-registering an accept returns `NOMEM`. Listener read, write and
-shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
+socket descriptor. Errors leave the output and pending accept unchanged. Each accepted TCP
+connection needs four grant bytes for its read count. Refusal returns `NOMEM` without charging
+the grant. Polling and writing on an established socket consume no additional reply bytes.
+Listener read, write and shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close
@@ -2203,13 +2210,15 @@ mutation support returns `ENOTSUP`, errno 58.
 
 ## Libc profile imports
 
-Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
-inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
+Waffle's shared libc (see `docs/wasi-libc.md`) reaches system information, creation modes,
+the process umask and inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
 alone, and the process Worker loads the code that serves the profile only for a program that
 imports it.
 
 ```text
+runtime_fs.nprocessors(count_ptr: u32) -> errno
+runtime_fs.uname_release(buf_ptr: u32, capacity: u32) -> errno
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
 runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
@@ -2225,6 +2234,19 @@ runtime_fs.chdir(path_ptr: u32, path_len: u32) -> errno
 runtime_fs.fchdir(fd: u32) -> errno
 runtime_fs.getcwd(buf_ptr: u32, capacity: u32, used_ptr: u32) -> errno
 ```
+
+`nprocessors` writes the kernel's CPU count as a little-endian u32. Both
+`sysconf(_SC_NPROCESSORS_ONLN)` and `sysconf(_SC_NPROCESSORS_CONF)` use this count.
+The [memory group's](#memory-group-imports) `runtime_shm.parallelism` is a separate
+scheduling hint. Changing it leaves the kernel's CPU count alone.
+`uname_release` writes the UTF-8 release followed by a NUL. It returns `ERANGE` if
+the buffer cannot hold both. Each call checks its entire output span first and returns
+`EFAULT` for a span outside guest memory. Errors leave the output untouched.
+
+Both imports use the filesystem kernel's `SYSTEM_INFO` request. It takes no arguments
+and returns the count in the result word and the release bytes without a terminator
+in the payload. These values also supply [procfs](vfs.md#proc). The requests need
+no directory preopen or mounted procfs.
 
 The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
 and writes the previous mask as a u32 at `previous_ptr`. Every thread of the process shares the
@@ -2733,9 +2755,9 @@ and host diagnostic writes). An empty write on such a socket through `Wasi.fd_wr
 `Wasi.sock_send` or `runtime_net.send` fails with `EPIPE` and raises `SIGPIPE` as well, as Linux's
 `write` on a socket reaches `sendmsg`; an empty pipe write returns 0, as `pipe_write` does for no
 bytes. `runtime_proc.write` returns 0 for any empty write before it looks at the descriptor, so it
-neither fails nor raises `SIGPIPE`. `Wasi.fd_write` cannot tell an empty `writev` from an empty
-`write`: Linux returns 0 for a `writev` whose vectors hold no bytes, while `fd_write` fails it with
-`EPIPE` and raises `SIGPIPE` on a socket whose sends are shut.
+neither fails nor raises `SIGPIPE`. Preview 1 uses `fd_write` for both `write` and `writev`. When all vectors
+are empty, Waffle libc checks the descriptor with `fd_fdstat_get` and returns zero for a writable
+descriptor without calling `fd_write`. This preserves the different Linux results for the two calls.
 
 ### Outbound egress
 
