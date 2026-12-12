@@ -1,0 +1,15 @@
+[package]
+name = "wafflify-wasm"
+version = "0.0.0"
+description = "Import-free WebAssembly driver for Wafflify"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wafflify = { path = "../wafflify" }
+wafflify-cli = { path = "../wafflify-cli" }

@@ -120,7 +120,7 @@ async function fixture(
     identities,
     table,
     registry,
-    // The guest bootstrap runs here. Its synchronous reports need an independent owner.
+    // Bootstrap blocks this thread until the independent owner grants the start permit.
     processOwnerWorker: ownerWorker(),
     filesystem: spawnableFilesystem({
       connect(identity) {
@@ -474,6 +474,11 @@ for (const origin of ["first-import", "after-binding"] as const)
         for (const message of messages) if (message.type === "phase") f.worker.emit(message)
         const terminal = messages.find((message) => message.type === "error")!
         expect(terminal).toMatchObject({ type: "error", code: 126 })
+        expect(terminal.diagnostic).toContain(
+          origin === "first-import"
+            ? "first worker-client import rejected"
+            : "bootstrap hook failed",
+        )
         f.child.exit({ kind: "exited", code: 126 })
         expect(readOutcome(f.state.signals.outcome)).toEqual(expectedFailure)
         expect(f.supervisor.wait(f.parent.pid, f.pid)).toBeNull()
