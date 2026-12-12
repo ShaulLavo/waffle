@@ -480,7 +480,7 @@ test("spawn/exec exportBindings + installWorkerBindings preserve distinct per-sl
       parent.fs.connection,
       exportedTokens.map((t) => t.kernelFd),
     )
-    staged.publish()
+    await staged.publish()
     const childFs = new VfsRuntimeClient(childConn.client)
     const child = createWasiHarness({
       fs: childFs,
@@ -526,7 +526,7 @@ test("spawn/exec exportBindings + installWorkerBindings preserve distinct per-sl
         parent.fs.connection,
         exportedTokens.map((t) => t.kernelFd),
       )
-      staged2.publish()
+      await staged2.publish()
       const childFs2 = new VfsRuntimeClient(childConn2.client)
       const child2 = createWasiHarness({
         fs: childFs2,
@@ -614,7 +614,7 @@ test("T-I1: a spawn that swaps parent fds 2 and 9 lands each at the child's numb
       parent.fs.connection,
       tokens.map((token) => token.kernelFd),
     )
-    staged.publish()
+    await staged.publish()
     const childFs = new VfsRuntimeClient(connection.client)
     const child = createWasiHarness({
       fs: childFs,
@@ -838,7 +838,7 @@ test("exportBindings preserves per-slot kernel rights differences in both siblin
         parent.fs.connection,
         wireResources.map((wire) => wire.kernelFd),
       )
-      staged.publish()
+      await staged.publish()
       const childFs = new VfsRuntimeClient(childConn.client)
       const child = createWasiHarness({
         fs: childFs,

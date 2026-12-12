@@ -114,7 +114,7 @@ export function closeDiscardedStdio(
 }
 
 /** Why a Worker tears down its POSIX descriptor state: the process exits, a thread member
- * leaves, or exec replaces the image and keeps the descriptors it inherits. */
+ * leaves, or the image forgets the descriptors its process still owns. */
 export const PosixTeardownKind = objectFreeze({
   PROCESS_EXIT: "process-exit",
   THREAD_MEMBER: "thread-member",

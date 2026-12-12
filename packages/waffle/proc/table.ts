@@ -165,6 +165,7 @@ export interface ProcessReplacement {
   readonly image: ProcessImage
   request: Readonly<SpawnRequest>
   populate(): Promise<string | null | undefined>
+  publish(): Promise<void>
   readonly descriptors: DescriptorTable
   state: { phase: (typeof ReplacementPhase)[keyof typeof ReplacementPhase] }
   install(successor: ProcessImage): boolean

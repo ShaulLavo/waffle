@@ -69,6 +69,14 @@ type WorkerMsg =
       readonly reply: MessagePort
     }
   | {
+      readonly type: "revoke-exec-lane" | "retire-predecessor"
+      readonly successor?: number
+      readonly instanceId: number
+      readonly laneId: number
+      readonly context: number
+      readonly reply: MessagePort
+    }
+  | {
       readonly type: "publish-process" | "exit-process" | "populate-exec"
       readonly instanceId: number
       readonly context: number
@@ -235,6 +243,17 @@ async function reserveSuccessor(
   }
 }
 
+async function settleExecLane(
+  msg: Extract<WorkerMsg, { type: "revoke-exec-lane" | "retire-predecessor" }>,
+) {
+  const existing = instances.get(msg.instanceId)
+  if (existing) await existing.ready
+  const releasePin = msg.type === "retire-predecessor"
+  await existing?.dispatcher.detachLaneSettled(msg.laneId, { releasePin })
+  if (releasePin) await existing?.processTable.retireContext(msg.context, msg.successor)
+  msg.reply.postMessage(null)
+}
+
 async function settleProcess(
   msg: Extract<WorkerMsg, { type: "publish-process" | "exit-process" | "populate-exec" }>,
 ) {
@@ -281,6 +300,10 @@ scope.onmessage = (event: MessageEvent<WorkerMsg>) => {
   }
   if (msg.type === "attach-lane") {
     void attachLane(msg)
+    return
+  }
+  if (msg.type === "revoke-exec-lane" || msg.type === "retire-predecessor") {
+    void settleExecLane(msg)
     return
   }
   if (msg.type === "stage-successor") {

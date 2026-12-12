@@ -58,7 +58,7 @@ for (const mode of [
   "late-adapter-handle",
   "adapter-before-worker",
   "adapter-handle-kill",
-  "adapter-kill-before-ack",
+  "adapter-kill-before-stop",
   "adapter-handle-dispose",
   "late-adapter-dispose",
 ] satisfies SharedExecMode[])

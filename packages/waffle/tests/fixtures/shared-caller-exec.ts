@@ -41,7 +41,7 @@ export type SharedExecMode =
   | "adapter-handle-failure"
   | "adapter-before-worker-failure"
   | "adapter-handle-kill"
-  | "adapter-kill-before-ack"
+  | "adapter-kill-before-stop"
   | "adapter-handle-dispose"
   | "late-adapter-dispose"
 
@@ -75,13 +75,13 @@ export async function sharedCallerExec(mode: SharedExecMode) {
   const controllerStopEntered = Promise.withResolvers<void>()
   const controllerStopGate = Promise.withResolvers<void>()
   const handleGate = Promise.withResolvers<void>()
-  const replaced = Promise.withResolvers<void>()
+  const snapshot = Promise.withResolvers<void>()
   const adapterEntered = Promise.withResolvers<void>()
   const adapterGate = Promise.withResolvers<void>()
   let adapterHandleStops = 0
   let adapterCleanupComplete = false
   let processOwner: BrowserProcessBroker | undefined
-  let beforeAcknowledge: (() => void) | undefined
+  let beforeStop: (() => void) | undefined
   let sourceFilesystem: FilesystemIdentity | undefined
   let heldSection: FilesystemSection | undefined
   let sectionActive = false
@@ -120,10 +120,6 @@ export async function sharedCallerExec(mode: SharedExecMode) {
         workers.push(this)
         if (String(url).endsWith("shared-caller-exec-worker.ts")) sourceWorker = workers.at(-1)
         this.addEventListener("message", ({ data }) => {
-          if (data?.type === "replaced") {
-            beforeAcknowledge?.()
-            replaced.resolve()
-          }
           if (data?.type !== "error") return
           rejected.reject(new Error(data.message))
           sourceReady.reject(new Error(data.message))
@@ -162,11 +158,22 @@ export async function sharedCallerExec(mode: SharedExecMode) {
           onError: () => {},
           filesystem: {
             ...options.filesystem,
-            quiesce: async (identity) => {
+            async reserveSuccessor(...args) {
+              const reserved = await options.filesystem.reserveSuccessor!(...args)
+              return {
+                ...reserved,
+                populate() {
+                  snapshot.resolve()
+                  beforeStop?.()
+                  return reserved.populate()
+                },
+              }
+            },
+            revokeLane: async (identity) => {
               if (mode === "filesystem-fence" && identity.sections === sourceFilesystem?.sections) {
                 fenceEntered.resolve()
               }
-              await options.filesystem.quiesce(identity)
+              await options.filesystem.revokeLane!(identity)
               if (mode === "filesystem-failure" && identity.sections === sourceFilesystem?.sections)
                 failStop()
             },
@@ -365,7 +372,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
         void disposing.catch(() => {})
       } else supervisor.kill(pid, 9)
     }
-    if (mode === "adapter-kill-before-ack") beforeAcknowledge = cancelSource
+    if (mode === "adapter-kill-before-stop") beforeStop = cancelSource
     if (mode === "filesystem-fence") {
       assert(sourceFilesystem)
       heldSection = new FilesystemSection(sourceFilesystem)
@@ -386,7 +393,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
         controllerStopGate.resolve()
       }
       if (lateSource) {
-        await replaced.promise
+        await snapshot.promise
         assert.equal(targetEntries, 0)
         assert.equal(stopped.has(admittedWorker), false)
         assert.equal(service.memoryGroupOf(pid), group)
@@ -416,8 +423,8 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       )
       const exit = readOutcome(outcome)
       assert(exit)
-      assert.equal(exit.kind, "exited")
-      assert.equal(exit.code, 126)
+      assert.equal(exit.kind, "signaled")
+      assert.equal(exit.code, 9)
       assert.equal(service.memoryGroups()[0]?.committedBytes, charge)
       assert.equal(targetEntries, 0)
       assert.notEqual(observer.read().kind, "terminated")

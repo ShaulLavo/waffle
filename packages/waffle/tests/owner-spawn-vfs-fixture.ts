@@ -107,7 +107,9 @@ function describing(): WorkerDescriptorCodec {
 const FILESYSTEM_METHODS = [
   "connect",
   "connectSibling",
-  "detachSibling",
+  "detachLane",
+  "retirePredecessor",
+  "revokeLane",
   "revoke",
   "reap",
   "quiesce",

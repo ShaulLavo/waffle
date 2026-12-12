@@ -8,7 +8,7 @@ import type { CallerContext } from "../../vfs/types.js"
 import { controlLoad, controlStore } from "../control.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
-import { execHoldsMember, execSeal, execCommit } from "./exec.js"
+import { admitsMainImage, execHoldsMember, execSeal, execCommit } from "./exec.js"
 import { readOutcome } from "../outcome.js"
 import {
   attachPipePublicationRegistry,
@@ -840,6 +840,11 @@ export class ProcessOwnerService {
       ...(park ? { park } : {}),
       retired: false,
     }
+    const row = this.liveRow(image)
+    if (message.parkLane && !admitsMainImage(image, row)) {
+      refuseImage(message)
+      return
+    }
     if (park) addImagePark(root, message.pid, park)
     if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
       refuseImage(message)
@@ -847,22 +852,15 @@ export class ProcessOwnerService {
     }
     this.images.set(message.key, image)
     this.received.set(message.key, 0)
-    let row: ReturnType<typeof directoryState> | undefined
-    try {
-      row = directoryState(image.handle)
-      if (row.parentPid !== 0) {
-        addLogicalMember(
-          root,
-          row.processIdentity.pid,
-          message.slot,
-          message.pid,
-          message.generation,
-          row,
-        )
-      }
-    } catch {
-      /* Row already collected before registration arrived. */
-    }
+    if (row && row.parentPid !== 0)
+      addLogicalMember(
+        root,
+        row.processIdentity.pid,
+        message.slot,
+        message.pid,
+        message.generation,
+        row,
+      )
     // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
     // has its permit decided in this turn, after the member joined any job stop in progress.
     if (message.parkLane)

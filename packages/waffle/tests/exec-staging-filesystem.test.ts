@@ -1,3 +1,10 @@
+import { OwnerRequestLane } from "../proc/owner/lane.js"
+import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.js"
+import { claimBootstrap } from "../core/control/bootstrap-claim.js"
+import { SlotKind } from "../core/slot-kind.js"
+import { readArbiter, ArbiterState } from "../proc/directory/arbiter.js"
+import { controlLoad } from "../proc/control.js"
+import { WorkerMessageType } from "../browser/worker/message-types.js"
 import { GuestClose } from "./fixtures/guest-close.js"
 import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
@@ -19,14 +26,15 @@ import {
   declareSharedMemoryPlatform,
   type RuntimeReservations,
 } from "../memory/reservations.js"
-import { PARK_LANE_BYTES } from "../core/control/park-lane.js"
+import { PARK_LANE_BYTES, ParkLaneWord, PermitState } from "../core/control/park-lane.js"
 import { runCommand } from "../proc/command-runner.js"
-import { commandTransferBytes } from "../proc/command-transfer.js"
+import { commandExecTransfer, commandTransferBytes } from "../proc/command-transfer.js"
 import type { HostCommand } from "../proc/command.js"
 import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessTable } from "../proc/table.js"
+import { selectOutcome } from "../proc/outcome.js"
 import {
   ProcessErrno,
   ProcessError,
@@ -182,8 +190,8 @@ async function fixture(
       connect: (identity, park) => fs.connect(identity, park),
       connectSibling: (identity, park) => fs.connectSibling(identity, park),
       revokeLane: (identity) => fs.revokeLane(identity),
-      retirePredecessor: (identity) => fs.retirePredecessor(identity),
-      detachSibling: (sibling) => fs.detachSibling(sibling),
+      retirePredecessor: (identity, successor) => fs.retirePredecessor(identity, successor),
+      detachLane: (sibling) => fs.detachLane(sibling),
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
@@ -303,10 +311,10 @@ async function fixture(
    * Spawn and start one guest source image; returns its process client. Its parent reaps it once
    * it stopped and `reaping` settled.
    */
-  async function source(reaping?: Promise<void>) {
+  async function source(reaping?: Promise<void>, executable = "source") {
     const pid = await spawnFromRoot({
-      executable: "source",
-      argv: ["source"],
+      executable,
+      argv: [executable],
       env: {},
       cwd: "/",
       job: -1,
@@ -403,6 +411,7 @@ async function fixture(
     supervisor,
     broker,
     registry,
+    launchImage,
     root,
     workers,
     diagnostics,
@@ -1973,7 +1982,7 @@ function siblingLane(f: Fixture, identity: VfsIdentity) {
   })
   cleanup.push(() => {
     client.close()
-    return f.fs.detachSibling(connection)
+    return f.fs.detachLane(connection)
   })
   return client
 }
@@ -2169,4 +2178,316 @@ test("a refused threaded successor can retry the same generation before collecti
   image.worker.deliverClose()
   image.unwound()
   await image.exit
+})
+
+/** A real owner, lane and permit per Worker. The test controls when each Worker answers. */
+async function threadedSource(f: Fixture, siblings: number) {
+  const bytes = guestModule({ imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }] })
+  const threaded = new WebAssembly.Module(bytes)
+  declareThreadModule(threaded, inspectThreadSource(bytes)!)
+  f.registry.register("parallel", {
+    adapter: "fixture",
+    module: threaded,
+    interruptible: true,
+    execution: { kind: "guest", preview1: true, launch: f.launchImage },
+  })
+  const main = await f.source(undefined, "parallel")
+  claimBootstrap(main.worker.request.runtimeProcess)
+  const owner = main.worker.request.processOwner!
+  const lane = new OwnerRequestLane(owner, owner.doorbell, owner.kick)
+  for (let index = 0; index < siblings; index++) {
+    const id = lane.publish(encodeOwnerThreadSpawn(index))
+    await until(() => f.workers.length === index + 2, "secondary Worker construction")
+    const worker = f.workers[index + 1]!
+    claimBootstrap(worker.request.runtimeProcess)
+    const park = new Int32Array(worker.request.parkLane!)
+    await until(() => Atomics.load(park, ParkLaneWord.PERMIT) === PermitState.GRANTED, "grant")
+    worker.emit({ type: WorkerMessageType.THREAD_STARTED })
+    await until(() => lane.result(id) !== undefined, "spawn reply")
+    expect(lane.result(id)).toBe(worker.request.threadEntry!.tid)
+  }
+  return main
+}
+
+function imageLane(worker: Fixture["workers"][number]) {
+  const connection = worker.request.filesystem
+  const client = new VfsGuestClient({ ...connection, doorbellPort: connection.port })
+  cleanup.push(() => client.close())
+  return client
+}
+
+async function threadedSnapshot(secondary: boolean) {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 2)
+  const caller = secondary ? f.workers[1]! : main.worker
+  const pinned = secondary ? main.worker : f.workers[1]!
+  const changing = f.workers[2]!
+  const pinning = imageLane(pinned)
+  const writer = imageLane(changing)
+  const context = main.identity.contextKey
+  const table = f.processTable.requireProcess(context).fds
+  const kept = await f.openKernelFile(context, "/kept")
+  const original = table.require(kept).ofd.id
+  const target = 17
+  const dropped = await f.openKernelFile(context, "/dropped")
+  const rival = siblingLane(f, (f.root.data as { filesystem: VfsIdentity }).filesystem)
+  const file = await rival.open("/kept", { access: "read" })
+  const other = await rival.open("/dropped", { access: "read" })
+  const lock = { style: "posix", type: "exclusive", start: 0n, length: 8n } as const
+  await writer.fcntlLock(kept, lock)
+  await writer.fcntlLock(dropped, lock)
+  const competing = () => rival.fcntlGetLock(file, lock)
+  expect((await competing())?.pid).toBe(main.pid)
+  const before = f.exec({ ...main, worker: caller }, new DescriptorTable(), request("missing"))
+  await until(() => readExecCompletion(before.completion) !== null, "pre-seal refusal")
+  expect(readExecCompletion(before.completion)?.result).toBe(-44)
+  await writer.mkdir("/changed")
+  expect(await pinning.getcwd()).toEqual(encoder.encode("/"))
+  expect((await competing())?.pid).toBe(main.pid)
+
+  let retired = 0
+  const pipe = new CanonicalOfd(
+    { kind: "pipe-end", endpointId: 101, direction: "write" },
+    { onLastRef: () => retired++ },
+  )
+  table.installAt(target, pipe, { cloexec: true })
+  expect(pinning.pinSlot(target, SlotKind.PIPE)?.descId).toBe(pipe.slotDescId)
+  const resolve = f.registry.resolve.bind(f.registry)
+  f.registry.resolve = async (...args) => {
+    const resolved = await resolve(...args)
+    expect(await writer.dup2(kept, target)).toBe(target)
+    table.setFdFlags(dropped, FD_FLAG_CLOEXEC)
+    await writer.chdir("/changed")
+    return resolved
+  }
+  const detach = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const revoked = new Set<number>()
+  let populated = false
+  f.hooks.onRequest = (req) => {
+    if (req.type === "populateExec") populated = true
+    if (req.type !== "detachLane" || req.releasePin !== false) return
+    revoked.add(req.laneId)
+    if (req.laneId !== changing.request.filesystem.laneId) return
+    detach.resolve()
+    return release.promise
+  }
+  pinned.withholdClose = true
+  const { completion } = f.exec({ ...main, worker: caller }, new DescriptorTable(), {
+    ...request("next"),
+    exactDescriptors: true,
+  })
+  try {
+    await detach.promise
+    await until(() => pinned.terminated, "noncaller native stop")
+    expect(revoked).toEqual(
+      new Set([pinned.request.filesystem.laneId, changing.request.filesystem.laneId]),
+    )
+    expect(readArbiter(workerProcessState(main.transport).signals.arbiter)).toEqual({
+      kind: ArbiterState.EXECING,
+      tid: caller.request.threadEntry?.tid ?? 1,
+    })
+    expect(caller.terminated).toBe(false)
+    expect(retired).toBe(0)
+    expect(populated).toBe(false)
+    pinned.deliverClose()
+    await until(() => retired === 1, "pinned endpoint retirement before snapshot")
+    expect(populated).toBe(false)
+    release.resolve()
+    const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+    await until(() => next() !== undefined, "successor")
+    expect(caller.terminated).toBe(true)
+    expect(readExecCompletion(completion)).toBeNull()
+    const successor = next()!.request.runtimeProcess!
+    expect(successor.bindings.map(({ fd }) => fd)).toEqual([kept, target])
+    expect(successor.cwd).toBe("/changed")
+    expect(
+      f.processTable.requireProcess(next()!.request.filesystem.contextKey).fds.require(target).ofd
+        .id,
+    ).toBe(original)
+    expect((await competing())?.pid).toBe(main.pid)
+    expect(await rival.fcntlGetLock(other, lock)).toBeUndefined()
+    next()!.emit({ type: WorkerMessageType.EXIT, code: 7 })
+    expect(await main.exit).toMatchObject({ code: 7 })
+    expect(await competing()).toBeUndefined()
+    expect(f.diagnostics).toEqual([])
+  } finally {
+    pinned.deliverClose()
+    release.resolve()
+  }
+}
+
+for (const secondary of [false, true])
+  test(`exec snapshots committed sibling dup2 after pin and lane settlement (secondary=${secondary})`, () =>
+    threadedSnapshot(secondary))
+
+test("quiescing a pending sibling dup2 before the kernel claims it keeps the original slot", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const other = f.workers[1]!
+  const lane = imageLane(other)
+  await lane.getcwd()
+  const table = f.processTable.requireProcess(main.identity.contextKey).fds
+  const from = await f.openKernelFile(main.identity.contextKey, "/from")
+  const to = await f.openKernelFile(main.identity.contextKey, "/to")
+  const before = table.require(to).ofd.id
+  const revoke = f.fs.revokeLane.bind(f.fs)
+  const reply = Promise.withResolvers<unknown>()
+  f.fs.revokeLane = (identity) => {
+    if (identity.laneId === other.request.filesystem.laneId) {
+      // The real dispatcher shares this turn's event loop. Publication rings its
+      // doorbell, then detach wins before the dispatcher can claim the request.
+      void lane.dup2(from, to).then(reply.resolve, reply.resolve)
+    }
+    return revoke(identity)
+  }
+  const { completion } = f.exec(main, new DescriptorTable(), {
+    ...request("next"),
+    exactDescriptors: true,
+  })
+  expect(await reply.promise).toBeInstanceOf(Error)
+  const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+  await until(() => next() !== undefined, "successor after cancelled dup2")
+  const record = f.processTable.requireProcess(next()!.request.filesystem.contextKey)
+  expect(record.fds.require(to).ofd.id).toBe(before)
+  expect(readExecCompletion(completion)).toBeNull()
+  next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
+  expect(await main.exit).toMatchObject({ code: 0 })
+})
+
+test("a late competing exec cannot release the sealed command handoff while a sibling stops", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512), "command")
+  const main = await threadedSource(f, 1)
+  const sibling = f.workers[1]!
+  const state = workerProcessState(main.transport)
+  const handoff = commandExecTransfer(main.transport)!
+  let snapshots = 0
+  f.hooks.onRequest = (req) => {
+    if (req.type === "populateExec") snapshots++
+  }
+  sibling.withholdClose = true
+  const first = f.exec(main, new DescriptorTable(), request("next"))
+  try {
+    await until(() => sibling.terminated, "sibling stop before snapshot")
+    expect(readArbiter(state.signals.arbiter).kind).toBe(ArbiterState.EXECING)
+    const replay = new SharedArrayBuffer(EXEC_COMPLETION_BYTES)
+    main.worker.emit({
+      ...first.message,
+      transport: { ...first.message.transport },
+      completion: replay,
+    })
+    await f.readFile("/proc/meminfo")
+    expect(controlLoad(handoff)).toBe(2)
+    expect(readExecCompletion(replay)).toBeNull()
+    expect(snapshots).toBe(0)
+    f.supervisor.kill(main.pid, 9)
+    sibling.deliverClose()
+    expect(await main.exit).toMatchObject({ kind: "signaled", code: 9 })
+    expect(snapshots).toBe(0)
+    expect(readExecCompletion(first.completion)).toBeNull()
+    expect(f.workers).toHaveLength(0)
+  } finally {
+    sibling.deliverClose()
+  }
+})
+
+test("a failed sibling detach after seal kills the process and rolls back its reserved image", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const sibling = f.workers[1]!
+  const detach = f.fs.detachLane.bind(f.fs)
+  f.fs.detachLane = async (identity) => {
+    await detach(identity)
+    if (identity.laneId === sibling.request.filesystem.laneId) throw new Error("lost detach proof")
+  }
+  let successor = 0
+  f.hooks.onRequest = (req) => {
+    if (req.type === "reserveExec") successor = req.childContext
+  }
+  const { completion } = f.exec(main, new DescriptorTable(), request("next"))
+  expect(await main.exit).toMatchObject({ kind: "signaled", code: 9 })
+  expect(readExecCompletion(completion)).toBeNull()
+  expect(successor).toBeGreaterThan(0)
+  expect(f.alive(successor)).toBe(false)
+  expect(f.workers).toHaveLength(0)
+  expect(f.reservations.snapshot().sharedGuests[0]?.phase).toBe("debt")
+})
+
+test("SIGKILL during successor publication joins the kernel acknowledgement before discarding", async () => {
+  const f = await fixture()
+  const image = await f.source()
+  const publishing = Promise.withResolvers<number>()
+  const release = Promise.withResolvers<void>()
+  const record = f.supervisor.table.require(image.pid)
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "publishProcess") return
+    publishing.resolve(req.context)
+    return release.promise
+  }
+  const { completion } = f.exec(image, new DescriptorTable(), request("next"))
+  try {
+    const successor = await publishing.promise
+    expect(image.worker.terminated).toBe(true)
+    f.supervisor.kill(image.pid, 9)
+    await f.readFile("/proc/meminfo")
+    expect(f.alive(successor)).toBe(true)
+    expect(f.workers).toHaveLength(0)
+    release.resolve()
+    expect(await image.exit).toMatchObject({ kind: "signaled", code: 9 })
+    await record.stopping?.complete
+    expect(f.alive(successor)).toBe(false)
+    expect(readExecCompletion(completion)).toBeNull()
+    expect(f.workers).toHaveLength(0)
+  } finally {
+    release.resolve()
+  }
+})
+
+test("proc_exit selected during noncaller settlement wins before snapshot even before exit publication", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const outcome = workerProcessState(main.transport).signals.outcome
+  const sibling = f.workers[1]!
+  const revoke = f.fs.revokeLane.bind(f.fs)
+  let snapshots = 0
+  f.fs.revokeLane = (identity) => {
+    if (identity.laneId === sibling.request.filesystem.laneId)
+      selectOutcome(outcome, { kind: "exited", code: 17 })
+    return revoke(identity)
+  }
+  f.hooks.onRequest = (req) => {
+    if (req.type === "populateExec") snapshots++
+  }
+  const { completion } = f.exec(main, new DescriptorTable(), request("next"))
+  expect(await main.exit).toMatchObject({ kind: "exited", code: 17 })
+  expect(readExecCompletion(completion)).toBeNull()
+  expect(snapshots).toBe(0)
+  expect(f.workers).toHaveLength(0)
+})
+
+test("explicit exec keeps locks through remapped files and releases locks for omitted files", async () => {
+  const f = await fixture()
+  const main = await f.source()
+  const writer = imageLane(main.worker)
+  const rival = siblingLane(f, (f.root.data as { filesystem: VfsIdentity }).filesystem)
+  const context = main.identity.contextKey
+  const kept = await f.openKernelFile(context, "/remapped")
+  const omitted = await f.openKernelFile(context, "/omitted")
+  const lock = { style: "posix", type: "exclusive", start: 0n, length: 4n } as const
+  await writer.fcntlLock(kept, lock)
+  await writer.fcntlLock(omitted, lock)
+  const rivalKept = await rival.open("/remapped", { access: "read" })
+  const rivalOmitted = await rival.open("/omitted", { access: "read" })
+  expect((await rival.fcntlGetLock(rivalOmitted, lock))?.pid).toBe(main.pid)
+  const table = new DescriptorTable()
+  cleanup.push(() => table.dispose())
+  table.openAt(5, { kind: "file", handle: kept, append: true }, ALL_RIGHTS, 0n)
+  const { completion } = f.exec(main, table, request("next", [{ parent: 5, child: 11 }]))
+  const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+  await until(() => next() !== undefined, "explicit successor")
+  expect(readExecCompletion(completion)).toBeNull()
+  expect((await rival.fcntlGetLock(rivalKept, lock))?.pid).toBe(main.pid)
+  expect(await rival.fcntlGetLock(rivalOmitted, lock)).toBeUndefined()
+  next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
+  await main.exit
 })

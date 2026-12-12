@@ -242,7 +242,6 @@ export interface WorkerProcessClientBaseOptions {
   /** Per-thread park word woken by ProcessOwner replies, signals, and owner loss. */
   park?: Int32Array
   parkIfStopped?(): void
-  onError?(error: unknown): void
 }
 
 /** An ordinary terminal outcome: an exit status, or the signal that ended the process. */

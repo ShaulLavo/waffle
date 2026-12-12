@@ -118,11 +118,11 @@ export interface SharedGuestImages {
   threadAttachment?: (name: string, thread: AttachedThread) => ThreadAttachmentProvider
   /** The backing's retirement, once every image's stop started. */
   retiring?: Promise<void>
-  /** Whether the process's outcome sealed the backing's admission. */
+  /** The process exited or exec closed this epoch to new aliases. */
   sealed: boolean
   /**
-   * Whether the image that ended the process reported its end, after writing its diagnostics:
-   * until then the supervisor does not confirm the exit and revoke the process's filesystem.
+   * Whether the terminating image reported its end or was physically stopped by exec.
+   * Until then the supervisor does not confirm the exit and revoke the process's filesystem.
    */
   ended: boolean
 }
@@ -194,7 +194,7 @@ export interface ImageHost {
   processOwnerImageStopSettled(key: number): void
   /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
   processOwnerImageStopped(key: number, unmapped: boolean): void
-  processOwnerGroupMemberStopped(key: number): void
+  notifyExecutionStopped(key: number): void
   /** What its Worker's terminate waits for on the image's attachment port. */
   processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain
   launchState(context: ProcessContext): ImageLaunch

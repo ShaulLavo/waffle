@@ -687,7 +687,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(reservations.ownsBuffer("filesystem-slot-table", spawned.identity.slotTable)).toBe(false)
 
     // Exit parent + sibling: both lanes and slot table return cleanly to baseline!
-    fs.detachSibling(siblingConn)
+    await fs.detachLane(siblingConn)
     await fs.reapProcess(parent)
     fs.releaseLanes(parent)
     await fs.drain()

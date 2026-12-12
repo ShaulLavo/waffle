@@ -583,7 +583,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
     } finally {
       sibling.close()
       client.close()
-      sharedFs.detachSibling(siblingConn)
+      await sharedFs.detachLane(siblingConn)
       await sharedFs.reapProcess(identity)
     }
   })

@@ -332,7 +332,7 @@ async function createLockFixture() {
   const inherit = async (parent: GuestWorkerHandle, fd: number) => {
     const { staged, token } = await clone(parent, fd)
     const child = await spawnWorker(filesystem.connect(staged.identity))
-    staged.publish()
+    await staged.publish()
     const childFd = await child.call<number>({ op: "import", token })
     return { child, childFd }
   }
@@ -1188,7 +1188,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
 
       // Thread1 exits while the leader and thread2 live -> the POSIX lock MUST stay held.
       await thread1.call({ op: "threadExit" })
-      f.filesystem.detachSibling(thread1Connection)
+      await f.filesystem.detachLane(thread1Connection)
       thread1.terminate()
       await settle()
       expect(await rival.lock(rivalFd, F_SETLK, F_WRLCK, 0, 60)).toEqual({ errno: EAGAIN })

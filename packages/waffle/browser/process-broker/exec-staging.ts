@@ -11,7 +11,7 @@ import type { TtyTransferRecord } from "../../proc/tty/controller.js"
 import type { WorkerProcessTransport } from "../../proc/worker-client.js"
 import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import { RollbackError } from "../rollback-error.js"
-import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
+import type { ProcessFilesystem, ReservedSuccessor } from "./contracts.js"
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js"
 import type { ThreadParkManager } from "./threads/park.js"
 import { NodeKinds } from "../../core/node-kinds.js"
@@ -30,7 +30,7 @@ export interface ExecTtyStaging {
 }
 
 export class ExecStaging {
-  private readonly successors = new WeakMap<WorkerProcessTransport, StagedSuccessor>()
+  private readonly successors = new WeakMap<WorkerProcessTransport, ReservedSuccessor>()
   private readonly ttyTransfers = new WeakMap<WorkerProcessTransport, Set<number>>()
   /** Rollbacks that failed during staging, rethrown to the exec's cleanup joins by `discard`. */
   private readonly failedRollbacks = new WeakMap<WorkerProcessTransport, unknown>()
@@ -204,8 +204,10 @@ export class ExecStaging {
     return this.pipes.retainSuccessor(token, pid) ?? token
   }
 
-  publish(transport: WorkerProcessTransport): void {
-    this.successors.get(transport)?.publish()
+  async publish(transport: WorkerProcessTransport): Promise<void> {
+    const successor = this.successors.get(transport)
+    if (!successor) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone")
+    await successor.publish()
   }
 
   /**

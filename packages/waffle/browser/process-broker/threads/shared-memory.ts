@@ -1,5 +1,5 @@
-// The one shared memory of a threaded process's epoch: created with its main image, sealed by the
-// process's outcome, and retired after the `images` fence once every image's Worker stopped.
+// The one shared memory of a threaded process's epoch: created with its main image, sealed by exit
+// or exec, and retired after the `images` fence once every image's Worker stopped.
 
 import type { ThreadModuleDeclaration } from "../../../memory/declarations.js"
 import type { RuntimeReservations } from "../../../memory/reservations.js"
@@ -118,11 +118,11 @@ export function retireSharedGuest(
     cleanup: () => {},
   })
   aliasStop.catch(() => {})
-  shared.retiring ??= fenceSharedGuest(host, child, shared, aliasStop)
+  shared.retiring ??= fenceSharedGuest(child, shared, aliasStop)
+  void shared.retiring.catch((error) => host.report(error))
 }
 
 async function fenceSharedGuest(
-  host: SharedMemoryHost,
   child: RuntimeChild,
   shared: SharedGuestImages,
   aliasStop: Promise<unknown>,
@@ -130,14 +130,15 @@ async function fenceSharedGuest(
   const threadStops = Array.from(shared.threads.values(), (record) => record.stopped.promise)
   await Promise.allSettled(threadStops)
   try {
-    if (!shared.sealed) throw new Error("a threaded process stopped without an outcome")
+    if (!shared.sealed) throw new Error("a threaded process stopped without sealing admission")
     await shared.backing.fence({
       kind: "images",
       revoked: Promise.allSettled([child.revocation, aliasStop]),
     })
   } catch (error) {
     shared.backing.fail(error)
-    host.report(error)
+    throw error
+  } finally {
+    shared.backing.retire()
   }
-  shared.backing.retire()
 }

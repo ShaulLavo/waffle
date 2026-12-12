@@ -346,6 +346,7 @@ export type KernelWorkerRequest =
       readonly id: number
       readonly type: typeof KernelRequestType.RETIRE_CONTEXT
       readonly context: number
+      readonly successor: number
     }
   | {
       readonly id: number

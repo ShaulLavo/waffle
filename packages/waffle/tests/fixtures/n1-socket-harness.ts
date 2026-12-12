@@ -224,7 +224,7 @@ export async function createNetHarness(opts?: {
         }
         worker.terminate()
         if (isSibling) {
-          fs.detachSibling(fsConn)
+          await fs.detachLane(fsConn)
           return
         }
         await fs.quiesce(identity)

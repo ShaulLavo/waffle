@@ -722,6 +722,7 @@ export class ProcessSupervisor {
       populate(): Promise<string | null | undefined>
       descriptors: DescriptorTable
       complete(result: number, error?: unknown): void
+      publish?(): void | Promise<void>
       install(): void
       discard(descriptors: DescriptorTable): void | Promise<void>
     },
@@ -739,6 +740,7 @@ export class ProcessSupervisor {
     const image = record.image
     let discarded: Promise<void> | undefined
     let population: Promise<string | null | undefined> | undefined
+    let publication: Promise<void> | undefined
     let transferred = false
     const abort = new AbortController()
     let replacementLease: ExecutableLeaseHandle | undefined
@@ -750,7 +752,7 @@ export class ProcessSupervisor {
     }
     const discardReservedImage = async () => {
       // Resolution reports the snapshot failure. Cancellation still joins it before cleanup.
-      await population?.catch(() => {})
+      await (publication ?? population)?.catch(() => {})
       try {
         await replacement.releaseImage?.()
       } finally {
@@ -762,6 +764,7 @@ export class ProcessSupervisor {
       request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
       descriptors: staged.descriptors,
       populate: () => (population ??= staged.populate()),
+      publish: () => (publication ??= Promise.resolve(staged.publish?.())),
       state: { phase: ReplacementPhase.RESOLVING },
       caller: staged.caller,
       install: (successor) => {
@@ -891,6 +894,8 @@ export class ProcessSupervisor {
         ? await this.options.commitExec(record.pid, replacement.image.generation, guest)
         : commitStandaloneExecSignals(record)
       if (signal) this.defaultSignal(record.pid, signal)
+      active()
+      await replacement.publish()
       active()
       await this.launchReplacement(record, replacement, resolved)
     } catch (error) {

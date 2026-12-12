@@ -13,6 +13,7 @@ import {
   createIdentityAllocator,
   createProcessVfsIdentity,
   revokeVfsIdentity,
+  wakeVfsLaneLost,
   type VfsConnection,
   type VfsIdentity,
 } from "../vfs/runtime-bridge.js"
@@ -418,6 +419,20 @@ function ask<T>(message: Record<string, unknown>, transfer: Transferable[]): Pro
   })
   getSharedWorker().postMessage({ ...message, reply: reply.port2 }, transfer.concat(reply.port2))
   return answered
+}
+
+/** Match the page's lane-only revoke and post-stop context retirement. */
+export function settleTestExecLane(
+  identity: VfsIdentity,
+  type: "revoke-exec-lane" | "retire-predecessor",
+  successor?: number,
+): Promise<void> {
+  wakeVfsLaneLost(identity)
+  const instanceId = Atomics.load(new Int32Array(identity.revocations[0]!), 1)
+  return ask(
+    { type, instanceId, context: identity.contextKey, laneId: identity.laneId, successor },
+    [],
+  )
 }
 
 /**

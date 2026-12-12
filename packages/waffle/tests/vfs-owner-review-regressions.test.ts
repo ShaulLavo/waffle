@@ -932,7 +932,7 @@ test("thread churn retains no sibling lanes or kernel lane registrations", async
   for (let i = 0; i < 24; i++) {
     const thread = fs.connectSibling(identity)
     await fs.drain()
-    fs.detachSibling({ ...thread })
+    void fs.detachLane({ ...thread })
   }
   await fs.drain()
   expect((Reflect.get(fs, "siblingLanes") as Map<number, unknown>).size).toBe(0)
@@ -983,7 +983,7 @@ test("detached sibling lanes unpin after kernel detach so thread churn returns r
     const thread = fs.connectSibling(identity)
     const ref = new WeakRef(thread.sab)
     thread.port.close()
-    fs.detachSibling({ ...thread })
+    void fs.detachLane({ ...thread })
     return ref
   }
 
@@ -1077,7 +1077,7 @@ test("detached sibling lanes unpin after kernel detach so thread churn returns r
   const withheldPrimary = withheldFs.connect(withheldId)
   const withheldSibling = withheldFs.connectSibling(withheldId)
   withheldSibling.port.close()
-  withheldFs.detachSibling({ ...withheldSibling })
+  void withheldFs.detachLane({ ...withheldSibling })
   await withheldFs.drain()
   // Still charged before PID release because finalization is withheld and the process is live.
   expect(withheldLanes()).toBe(withheldBase + 2)

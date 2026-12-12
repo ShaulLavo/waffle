@@ -1,3 +1,4 @@
+import { controlLoad } from "../control.js"
 import { directoryState, isCollectedProcess } from "../directory.js"
 import { readArbiter, ArbiterState } from "../directory/arbiter.js"
 import { ProcessErrno, ProcessError } from "../types.js"
@@ -7,6 +8,29 @@ import type { OwnerControlMessage, OwnerPageMessage } from "./service.js"
 import type { OwnerImage, OwnerRoot } from "./spawn.js"
 import { serveExecCommit } from "./signals.js"
 import type { OwnerThreadSpawns } from "./thread-spawns.js"
+
+/** A delayed registration must not replace the recipient or reopen a sealed epoch. */
+export function admitsMainImage(
+  image: OwnerImage,
+  row: ReturnType<typeof directoryState> | undefined,
+): boolean {
+  if (!row) return false
+  const {
+    generation,
+    handle: { pid },
+    root: { threads },
+  } = image
+  const current = threads?.mainImage(pid)
+  if (current && !current.retired && current.epoch === generation) return false
+  const admission = controlLoad(row.imageAdmission)
+  if (admission === generation) return true
+  return (
+    admission === -(generation - 1) &&
+    !threads?.epochLive(pid, generation - 1) &&
+    controlLoad(row.execCommitted) !== 0 &&
+    controlLoad(row.context) === image.contextKey
+  )
+}
 
 /** Bind the receiving image key to this root and the exact generation it launched. */
 export function execSeal(

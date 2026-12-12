@@ -95,6 +95,11 @@ export class ExecReservation {
     }
   }
 
+  /** Keep the explicit source slots by identity until the predecessor releases its locks. */
+  explicitEntries(): ReadonlySet<ProcessFdEntry> {
+    return new Set(this.selected)
+  }
+
   private exactEntries(): ProcessFdEntry[] {
     return this.source.fds.listEntries().filter((entry) => !entry.cloexec)
   }

@@ -87,6 +87,7 @@ import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
   isVfsIdentityRevoked as isRevoked,
+  waitForVfsQuiescence,
 } from "../../vfs/runtime-bridge.js"
 
 import {
@@ -96,7 +97,7 @@ import {
   ProcessErrno,
   ProcessError,
 } from "../../proc/types.js"
-import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js"
+import { publishSelected, readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js"
 import { ProcOperation } from "../../proc/owner/proc-operation.js"
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js"
 import {
@@ -555,10 +556,19 @@ export class ProcessImages {
     const cancel = () => cancelled.resolve(false)
     signal.addEventListener("abort", cancel, { once: true })
     try {
-      const proven = await Promise.race([child.execExit, cancelled.promise])
+      const proof = child.execExit!.then(async (proven) => {
+        if (proven) await child.sharedGuest?.retiring
+        return proven
+      })
+      const proven = await Promise.race([proof, cancelled.promise])
       if (signal.aborted) return
       if (!proven) throw new Error("outgoing Worker exit is unproven")
-      await this.options.filesystem.retirePredecessor!(child.filesystem)
+      const successor = this.owners.transport.execSuccessor(pid)
+      if (!successor) throw new Error("exec lost its successor before context retirement")
+      await this.options.filesystem.retirePredecessor!(
+        child.filesystem,
+        filesystemIdentity(successor).contextKey,
+      )
     } finally {
       signal.removeEventListener("abort", cancel)
     }
@@ -1289,6 +1299,7 @@ export class ProcessImages {
    * request still in flight may need the fence to finish.
    */
   private filesystemRevoked(child: RuntimeChild): void | Promise<void> {
+    if (child.replacing && child.revoked) return child.revocation
     void revokeMainAttachments(child)
     return (
       child.attachments?.revoked(AttachmentName.FS, MAIN_THREAD.tid) ?? this.quiesceChild(child)
@@ -1346,10 +1357,12 @@ export class ProcessImages {
       (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING)
     )
   }
-  canExec(transport: WorkerProcessTransport): boolean {
+  canExec(transport: WorkerProcessTransport, caller?: ExecCaller): boolean {
     const pid = transport.pid
     const child = this.children.get(pid)
-    if (child?.workerImage?.acquired !== true) return false
+    if (child?.workerImage?.acquired !== true || child.generation !== caller?.generation)
+      return false
+    if (child.sharedGuest && !this.options.filesystem.detachLane) return false
     const record = this.options.table.get(pid)
     if (record?.processKind !== "process" || !this.currentChild(child)) return false
     if (child.stopped || child.stopping || child.failed || child.replacing) return false
@@ -1378,9 +1391,8 @@ export class ProcessImages {
     if (
       !child ||
       child.generation !== generation ||
-      !this.canExec(child.transport) ||
       !caller ||
-      caller.generation !== generation
+      !this.canExec(child.transport, caller)
     )
       throw new ProcessError(ProcessErrno.NOTSUP, "replacement lost its owned source image")
     const membership = this.closeReplacementGroup(child, resolved)
@@ -1400,9 +1412,16 @@ export class ProcessImages {
       stopSiblings: async () => {
         if (!child.sharedGuest?.threads.size) return
         const component = await this.#threadComponent!
-        await component.stopSiblings(this.threadLaunchHost(), child, caller.key, () =>
-          this.stopFormerMain(child),
-        )
+        try {
+          await component.stopSiblings(this.threadLaunchHost(), child, caller.key, () =>
+            this.stopFormerMain(child),
+          )
+        } finally {
+          // A sibling may have selected proc_exit just before its Worker stopped.
+          // Its output has drained and no completion message can still arrive.
+          if (this.currentChild(child) && publishSelected(child.context.outcome))
+            child.sharedGuest.ended = true
+        }
       },
     }
   }
@@ -1413,7 +1432,8 @@ export class ProcessImages {
     await this.terminateMain(child)
     if (!(await child.workerImage!.exitProof()))
       throw new Error("exec main Worker exit is unproven")
-    this.host.processOwnerGroupMemberStopped(child.ownerImage!)
+    await this.options.filesystem.detachLane!(child.filesystem)
+    child.attachments!.detach(MAIN_THREAD, DetachWitness.STOPPED)
   }
 
   private terminateMain(child: RuntimeChild): Promise<void> {
@@ -1451,6 +1471,9 @@ export class ProcessImages {
     child.revokeController?.()
     pending.push(child.controllerQuiet ? undefined : controller?.quiesce?.())
     pending.push(this.filesystemRevoked(child))
+    // A singleton adapter can hold a filesystem section outside its request lane.
+    // Threaded images share the section count and settle their lanes individually.
+    if (child.replacing && !child.sharedGuest) pending.push(waitForVfsQuiescence(child.filesystem))
     if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
       pending.push(this.options.filesystem.quiesce(controller.filesystem))
   }
@@ -1490,7 +1513,7 @@ export class ProcessImages {
       const exit = replacing ? Promise.withResolvers<boolean>() : undefined
       if (exit) child.execExit = exit.promise
       const proof = (proven: boolean) => {
-        if (proven && ownerImage !== undefined) this.host.processOwnerGroupMemberStopped(ownerImage)
+        if (proven && ownerImage !== undefined) this.host.notifyExecutionStopped(ownerImage)
         exit?.resolve(proven)
       }
       if (child.group) {
@@ -1549,7 +1572,7 @@ export class ProcessImages {
       // forward positive execution stop to the process owner once the observer confirms exit.
       if (child.group && detached && ownerImage !== undefined) {
         detached.observer.whenExited((proven) => {
-          if (proven) this.host.processOwnerGroupMemberStopped(ownerImage)
+          if (proven) this.host.notifyExecutionStopped(ownerImage)
         })
       }
       settle(!child.group)

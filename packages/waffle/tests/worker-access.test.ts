@@ -152,6 +152,7 @@ function createFixture(options: FixtureOptions = {}) {
     module: emptyModule,
   })
 
+  const successorReady = gate()
   let launchedGenerations = 0
   let stopFence: { entered: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined
   const supervisor = new ProcessSupervisor({
@@ -164,6 +165,7 @@ function createFixture(options: FixtureOptions = {}) {
     launch(ctx) {
       launchedGenerations++
       ctx.started()
+      if (ctx.generation === 2) successorReady.resolve()
       return { terminate() {} }
     },
   })
@@ -212,6 +214,7 @@ function createFixture(options: FixtureOptions = {}) {
     descriptors,
     codec,
     launchedGenerations: () => launchedGenerations,
+    successorReady: successorReady.promise,
     transport,
     messages,
     registry,
@@ -649,7 +652,7 @@ test("same-PID image replacement keeps settling old VFS probes charged against t
       expect(oldTickets[i]!.poll()).toBe(-ProcessErrno.SRCH)
     }
     stopFence.release()
-    await f.supervisor.get(childPid)?.image.stopping
+    await f.successorReady
     expect(Atomics.load(execWords, 0)).toBe(0)
     expect(Atomics.load(childClient.wake, 0)).toBeGreaterThan(wakeBeforeReplace)
     for (let i = 2; i < oldCount; i++) {

@@ -1,3 +1,4 @@
+import { ParkLaneWord, PermitState } from "../core/control/park-lane.js"
 import { GuestClose } from "./fixtures/guest-close.js"
 import { afterEach, expect, test, spyOn } from "bun:test"
 import {
@@ -499,11 +500,18 @@ async function fixture(
       barrier.release.resolve()
     }
   }
+  async function successorReady(count: number) {
+    await until(() => workers.length === count)
+    const park = new Int32Array(workers[count - 1]!.request.parkLane!)
+    // A Worker receives its bootstrap before its owner necessarily processed
+    // registration. A real guest waits for its new permit before issuing calls.
+    await until(() => Atomics.load(park, ParkLaneWord.PERMIT) === PermitState.GRANTED)
+  }
   async function replace(spec = request()) {
     const previousCount = workers.length
     expect(await stage(spec)).toBeNull()
     caller.fds.dispose()
-    await until(() => workers.length === previousCount + 1)
+    await successorReady(previousCount + 1)
     await supervisor.start(pid)
     // The successor's own transport claims its bootstrap, as its guest would; a successor
     // modelled as never claiming is driven through the broker's transport instead.
@@ -533,6 +541,7 @@ async function fixture(
     parent,
     contexts,
     workers,
+    successorReady,
     diagnostics,
     notices,
     groups() {
@@ -2273,7 +2282,7 @@ test("postcommit old-image threads are rejected and successor admission reopens"
     expect(f.table.require(f.pid).replacement!.admission).toBeUndefined()
     expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(-1)
     expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()))
-    await until(() => f.workers.length === 2)
+    await f.successorReady(2)
     const successor = f.client(f.workers[1]!.request.runtimeProcess!)
     expect(
       controlLoad(workerProcessState(f.workers[1]!.request.runtimeProcess!).imageAdmission),
@@ -2899,7 +2908,7 @@ test("exec closes thread admission before publication and admits only the succes
     expect(await f.stage()).toBeNull()
     expect(controlLoad(admission)).toBe(-1)
     const old = f.caller.service
-    await until(() => f.workers.length === 2)
+    await f.successorReady(2)
     const transport = f.workers[1]!.request.runtimeProcess!
     expect(transport.generation).toBe(2)
     expect(controlLoad(admission)).toBe(2)

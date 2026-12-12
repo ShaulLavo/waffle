@@ -116,7 +116,7 @@ export interface WorkerProcessBrokerOptions {
   beforeAdmit?(transport: WorkerProcessTransport): void
   transferCleanup?(transport: WorkerProcessTransport, cleanup: () => Promise<void>): Promise<void>
   retireRejected?(transport: WorkerProcessTransport): Promise<void> | undefined
-  canExec?(transport: WorkerProcessTransport): boolean
+  canExec?(transport: WorkerProcessTransport, caller?: ExecCaller): boolean
   /**
    * The filesystem context key `transport`'s process runs in, which an exec-access query for a
    * relative path with an empty cwd resolves against. Without it such a query is unsupported.
@@ -136,7 +136,7 @@ export interface WorkerProcessBrokerOptions {
     image: ImageRecord,
   ): Promise<ReservedExec>
   /** The exec committed: the staged successor may become visible. */
-  publishExec?(transport: WorkerProcessTransport): void
+  publishExec?(transport: WorkerProcessTransport): void | Promise<void>
   /** Release what `reserveExec` staged for an exec that did not commit. */
   discardExec?(transport: WorkerProcessTransport): void | Promise<void>
   /** Route safe child exit confirmation through ProcessOwner (`SIGCHLD` + zero-window auto-reap). */
@@ -777,7 +777,11 @@ export class WorkerProcessBroker {
         transport.generation !== sender.generation + 1
       )
         throw new ProcessError(ProcessErrno.INVAL, "exec image generation differs from sender")
-      if (state.pid !== sender.pid || state.parentPid === 0 || !this.options.canExec?.(sender))
+      if (
+        state.pid !== sender.pid ||
+        state.parentPid === 0 ||
+        !this.options.canExec?.(sender, caller)
+      )
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires an owned worker image")
       const supervisor = await this.ready()
       this.options.beforeAdmit?.(transport)
@@ -826,8 +830,8 @@ export class WorkerProcessBroker {
           return cwd
         },
         complete: (result, error) => this.completeExec(message, result, error),
+        publish: () => this.options.publishExec?.(transport),
         install: () => {
-          this.options.publishExec?.(transport)
           this.accesses.revoke(
             transport.pid,
             workerProcessDirectoryId(transport),

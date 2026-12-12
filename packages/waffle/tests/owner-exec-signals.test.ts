@@ -1,3 +1,5 @@
+import { ParkLaneWord, PermitState } from "../core/control/park-lane.js"
+import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
 import { GuestClose } from "./fixtures/guest-close.js"
 import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
@@ -824,6 +826,60 @@ test("owner exec-commit orders catchable signals cleanly before and after the re
     kind: "signaled",
     code: Signal.SIGKILL,
   })
+})
+
+test("a job stop in the exec gap defers the sole successor permit until continue", async () => {
+  const commit = Promise.withResolvers<() => void>()
+  const f = await createBrokerFixture({
+    hooks: {
+      onControl(message, forward) {
+        if (message.type === OwnerControlType.EXEC_COMMIT) commit.resolve(() => forward(message))
+        else forward(message)
+      },
+    },
+  })
+  const source = await f.spawnGuest()
+  const row = workerProcessState(source.transport)
+  const exec = f.startExec(source)
+  const release = await commit.promise
+  expect(source.worker.terminated).toBe(true)
+  await f.broker.kill(source.pid, Signal.SIGSTOP)
+  release()
+  await exec.promise
+  await until(
+    () => f.workers.some((worker) => worker.request.runtimeProcess?.generation === 2),
+    "successor permit",
+  )
+  const newcomer = f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)!
+  const permit = new Int32Array(newcomer.request.parkLane!)
+  expect(controlLoad(row.imageAdmission)).toBe(2)
+  expect(Atomics.load(permit, ParkLaneWord.PERMIT)).toBe(PermitState.PENDING)
+  await f.broker.kill(source.pid, Signal.SIGCONT)
+  expect(Atomics.load(permit, ParkLaneWord.PERMIT)).toBe(PermitState.GRANTED)
+  expect(f.workers).toEqual([newcomer])
+})
+
+test("a lost seal receipt cannot reopen admission or publish an errno", async () => {
+  const sealed = deferred()
+  const f = await createBrokerFixture({
+    hooks: {
+      onPage(message, forward) {
+        if (message.type === OwnerPageType.EXEC_SEALED) sealed.resolve()
+        else forward(message)
+      },
+    },
+  })
+  const source = await f.spawnGuest()
+  const row = workerProcessState(source.transport)
+  const exit = f.supervisor.waitForExit(f.root.pid, source.pid)
+  const exec = f.startExec(source)
+  await sealed.promise
+  expect(controlLoad(row.imageAdmission)).toBe(-source.transport.generation)
+  f.ownerWorker.crash("lost exec seal receipt")
+  expect(await exit).toMatchObject({ kind: "signaled", code: Signal.SIGKILL })
+  await exec.promise
+  expect(readExecCompletion(exec.completion)).toBeNull()
+  expect(f.workers.every((worker) => worker.request.runtimeProcess?.generation === 1)).toBe(true)
 })
 
 test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced closed before and after reset", async () => {

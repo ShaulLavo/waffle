@@ -71,7 +71,7 @@ async function repeatedFilesystemExports(imported: boolean): Promise<void> {
     // The child's table holds a clone of the parent's kernel fd, as SPAWN_FDS leaves it.
     const { staged, connection } = await stageTestVfsSuccessor(client.connection, [token.kernelFd])
     childLane = connection
-    staged.publish()
+    await staged.publish()
     const received = structuredClone({ ...token, kernelFd: staged.kernelFds[0]! })
     assert.ok(received.ofd)
     child = new VfsRuntimeClient(connection.client)

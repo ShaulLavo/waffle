@@ -427,7 +427,7 @@ async function stopThreadImageNow(
           host.images.processOwnerImageStopSettled(record.ownerImage)
         proven = await exitProof(record.workerImage)
         if (!proven) throw new Error(`thread ${record.tid}'s Worker exit is unproven`)
-        if (record.sibling) await host.filesystem.detachSibling?.(record.sibling)
+        if (record.sibling) await host.filesystem.detachLane?.(record.sibling)
       },
       cleanup: () => {},
     })
@@ -441,8 +441,9 @@ async function stopThreadImageNow(
 function revokeThread(main: RuntimeChild, thread: AttachedThread): Promise<void> {
   try {
     return main.attachments?.revoke(thread) ?? Promise.resolve()
-  } catch (error) {
-    return Promise.reject(error)
+  } catch {
+    // revoke records the joined settlement before rethrowing a synchronous refusal.
+    return main.attachments!.revoke(thread)
   }
 }
 
@@ -509,8 +510,7 @@ function siblingLane(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadI
       if (record.posted && record.sibling) return filesystem.revokeLane?.(record.sibling)
     },
     stopped: (proven: boolean) => {
-      if (!record.posted && proven && record.sibling)
-        void filesystem.detachSibling?.(record.sibling)
+      if (!record.posted && proven && record.sibling) void filesystem.detachLane?.(record.sibling)
     },
   }
 }

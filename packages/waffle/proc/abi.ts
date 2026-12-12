@@ -820,6 +820,11 @@ export class ProcessABI {
       // A hostile throw must reach the exec diagnostic, so the check cannot trap.
       if (errorInstance(error, ExecutionUnwind)) throw error
       this.checkFatal()
+      // A sibling can win while this caller prepares its bindings, before the page
+      // even sees a notice. The losing caller still cannot return to the old image.
+      const arbiter = this.signalView.signals.arbiter
+      if (arbiter && this.options.wake && readArbiter(arbiter).kind !== ArbiterState.RUNNING)
+        return this.waitExec(undefined, this.options.wake)
       this.signalView.spawnDiagnostic = describeStartError(error)
       throw spawnError(error)
     }
@@ -959,13 +964,17 @@ export class ProcessABI {
       else controlWait(wake, 0, sequence)
     }
   }
-  private waitExec(completion: SharedArrayBuffer, wake: Int32Array): number {
+  private waitExec(completion: SharedArrayBuffer | undefined, wake: Int32Array): number {
     for (;;) {
       const sequence = controlLoad(wake, 0)
       this.checkFatal()
-      const result = readExecCompletion(completion)
+      const result = completion && readExecCompletion(completion)
       const arbiter = this.signalView.signals.arbiter
-      if (result && (!arbiter || readArbiter(arbiter).kind === ArbiterState.RUNNING)) {
+      if (
+        result &&
+        result.result < 0 &&
+        (!arbiter || readArbiter(arbiter).kind === ArbiterState.RUNNING)
+      ) {
         this.signalView.spawnDiagnostic = result.diagnostic
         this.afterJobControlAction()
         return result.result
