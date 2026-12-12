@@ -236,3 +236,65 @@ test("dequeue racing ignore cannot deliver a stale handled signal", () => {
   expect(raced).toBe(true)
   expect(controlLoad(state, Signal.SIGINT)).toBe(SignalDisposition.IGNORE)
 })
+
+const {
+  fenceSignalClaims,
+  changeSignalMask,
+  resetImageSignalsWithStop,
+  createLocalSignalTransport,
+  signalPending,
+  SignalAction,
+  SignalMaskHow,
+} = isolated.load<typeof import("../proc/signals.js")>("signals")
+
+function takeAcrossExec(state: ControlCells): number {
+  const compare = Atomics.compareExchange
+  let sealed = false
+  Atomics.compareExchange = ((
+    array: Int32Array,
+    index: number,
+    expected: number,
+    next: number,
+  ) => {
+    if (!sealed && array === sharedWords(state) && index === Signal.SIGUSR1) {
+      sealed = true
+      fenceSignalClaims(state)
+    }
+    return compare(array, index, expected, next)
+  }) as typeof Atomics.compareExchange
+  try {
+    const claimed = takeSignal(state)
+    expect(sealed).toBe(true)
+    return claimed
+  } finally {
+    Atomics.compareExchange = compare
+  }
+}
+
+for (const tagged of [false, true]) {
+  test(`exec fences a stale main claim but retains publications (tagged=${tagged})`, () => {
+    const transport = tagged
+      ? workerProcessState(createWorkerProcessTransport()).signals
+      : createLocalSignalTransport()
+    const { signalState: state, interrupt } = transport
+    const usr = Signal.SIGUSR1
+    const mask = 1n << BigInt(usr - 1)
+    setSignalDisposition(state, usr, SignalDisposition.HANDLE)
+    setSignalDisposition(state, Signal.SIGINT, SignalDisposition.IGNORE)
+    expect(publishSignal(state, usr)).toBe(SignalAction.HANDLED)
+    expect(takeAcrossExec(state)).toBe(0)
+    expect(signalPending(transport)).toBe(false)
+    changeSignalMask(state, SignalMaskHow.BLOCK, mask)
+    setSignalDisposition(state, Signal.SIGALRM, SignalDisposition.HANDLE)
+    expect(publishSignal(state, Signal.SIGALRM)).toBe(SignalAction.HANDLED)
+    expect(takeSignal(state)).toBe(0)
+    expect(resetImageSignalsWithStop(state, interrupt).fatal).toBe(Signal.SIGALRM)
+    expect(controlLoad(state, Signal.SIGINT)).toBe(SignalDisposition.IGNORE)
+    expect(controlLoad(state, Signal.SIGTERM)).toBe(SignalDisposition.DEFAULT)
+    setSignalDisposition(state, usr, SignalDisposition.HANDLE)
+    expect(takeSignal(state)).toBe(0)
+    changeSignalMask(state, SignalMaskHow.UNBLOCK, mask)
+    expect(takeSignal(state)).toBe(usr)
+    expect(takeSignal(state)).toBe(0)
+  })
+}
