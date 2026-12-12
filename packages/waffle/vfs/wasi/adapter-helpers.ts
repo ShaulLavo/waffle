@@ -9,7 +9,7 @@ import {
   type WatchBatch,
   type WatchDrainResult,
   type WatchFileSystem,
-  type WasiGrantRequest,
+  type WasiOpenRequest,
 } from "../../core/filesystem.js"
 import {
   F_RDLCK,
@@ -260,9 +260,10 @@ export class ScopedCache<V> {
 
 export function encodeIntentOpenFlags(
   access: OpenOptions["access"],
-  intent?: Pick<RetainIntent, "append" | "sync" | "nonblock" | "truncate">,
+  intent?: RetainIntent | RelativeOpenOptions,
 ): number {
   let flags = openAccessFlags(access)
+  if (intent?.grant?.cloexec) flags |= OpenFlagBit.CLOEXEC
   if (intent?.truncate) flags |= OpenFlagBit.TRUNCATE
   if (intent?.append) flags |= OpenFlagBit.APPEND
   if (intent?.sync) flags |= OpenFlagBit.SYNC
@@ -285,7 +286,7 @@ export interface RelativeOpenOptions {
   readonly emptyPath?: boolean
   /** A lookup base only the adapter holds: allocated in the runtime band (`OpenFlagBit.RUNTIME`). */
   readonly runtime?: boolean
-  readonly grant?: WasiGrantRequest | undefined
+  readonly grant?: WasiOpenRequest | undefined
   /** The blocking-wait hooks of an open that can park in the kernel (a FIFO's). */
   readonly control?: LockWaitControl
 }
