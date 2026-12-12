@@ -86,6 +86,7 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "packages/waffle/package.json",
 ].concat(Array.from(wasiLibcBuildInputs, (path) => `packages/waffle/${path}`))
 
+const TOOL_DIRECTORY = "tools/"
 /** `from "./x.ts"`, `import "./x.ts"` and the literal dynamic form `import("./x.ts")`. */
 const TOOL_SIBLING_IMPORT = /\b(?:from|import)\s*\(?\s*["']\.\/([\w.-]+\.ts)["']/g
 /** A dynamic import whose specifier is not a string literal cannot be followed statically. */
@@ -104,7 +105,7 @@ export function importedToolPaths(
   const imported: string[] = []
   const pending = Array.from(paths)
   for (let path = pending.pop(); path !== undefined; path = pending.pop()) {
-    const bytes = path.startsWith("tools/") ? read(path) : undefined
+    const bytes = path.startsWith(TOOL_DIRECTORY) ? read(path) : undefined
     if (!bytes) continue
     const source = Buffer.from(bytes).toString("utf8")
     assert.ok(
@@ -112,7 +113,7 @@ export function importedToolPaths(
       `${path}: non-literal dynamic import; the archive's required tools cannot be derived`,
     )
     for (const match of source.matchAll(TOOL_SIBLING_IMPORT)) {
-      const sibling = `tools/${match[1]}`
+      const sibling = `${TOOL_DIRECTORY}${match[1]}`
       if (seen.has(sibling)) continue
       seen.add(sibling)
       imported.push(sibling)
@@ -122,10 +123,13 @@ export function importedToolPaths(
   return imported
 }
 
+function wasmBuildTools(read: ReadSource): string[] {
+  return REQUIRED_WASM_BUILD_TOOLS.concat(importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, read))
+}
+
 /** The Wasm build tools of the checkout at `repoRoot`: the required list plus what those tools import. */
 export function wasmBuildToolsAt(repoRoot: string): string[] {
-  const read = (path: string) => readFileSync(resolve(repoRoot, path))
-  return REQUIRED_WASM_BUILD_TOOLS.concat(importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, read))
+  return wasmBuildTools((path) => readFileSync(resolve(repoRoot, path)))
 }
 
 /**
@@ -468,18 +472,16 @@ function listTrackedFiles(
   commit: string,
   paths: readonly string[],
 ): { readonly path: string; readonly mode: number }[] {
-  const found = new Map<string, number>()
-  for (const target of paths) {
-    const output = gitText(root, ["ls-tree", "-r", commit, "--", target])
-    if (!output) continue
-    parseTreeOutput(output, found)
-  }
+  if (!paths.length) return []
+  const found = trackedBlobs(root, ["-r", commit, "--"].concat(paths))
   return Array.from(found, ([path, mode]) => ({ path, mode })).sort((a, b) =>
     lexCompare(a.path, b.path),
   )
 }
 
-function parseTreeOutput(output: string, target: Map<string, number>): void {
+function trackedBlobs(root: string, args: readonly string[]): Map<string, number> {
+  const output = gitText(root, ["ls-tree"].concat(args))
+  const target = new Map<string, number>()
   for (const line of output.split("\n")) {
     if (!line) continue
     const tab = line.indexOf("\t")
@@ -489,6 +491,7 @@ function parseTreeOutput(output: string, target: Map<string, number>): void {
     const filePath = line.slice(tab + 1)
     target.set(filePath, meta[0] === "100755" ? 0o755 : 0o644)
   }
+  return target
 }
 
 function addSectionPatchPaths(section: string, patchPaths: string[]): void {
@@ -548,23 +551,14 @@ function preparingInputsAt(
   return preparingStepInputs(read)
 }
 
-export function sharedBuildPaths(hasCargo: boolean): string[] {
+function sharedBuildPaths(hasCargo: boolean): string[] {
   const shared = [
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "bun.lock",
     "package.json",
-    "tools/tar-gz.ts",
-    "tools/ci-release-download.ts",
-    "tools/wasi-libc-install.ts",
-    "tools/program-build-tools.ts",
-    "tools/program-fork-verifier.ts",
-    "tools/program-fork-wasm.ts",
     "tools/wasm-format.ts",
-    "tools/program-optimize.ts",
-    "tools/program-derivation.ts",
-    "tools/program-symbols.ts",
     "tools/program-package.ts",
     "tools/program-notices.ts",
     "tools/program-spdx.ts",
@@ -572,9 +566,6 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "tools/program-source-archive.ts",
     "tools/program-locales",
     "tools/licenses",
-    "packages/waffle/package.json",
-    "packages/waffle/scripts/build-wasi-libc.sh",
-    "packages/waffle/scripts/wasi-libc.json",
     "packages/waffle/scripts/owned-command.ts",
     "packages/waffle/tooling/host-interface.ts",
     "packages/waffle/LICENSE",
@@ -582,6 +573,39 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
   ]
   if (hasCargo) shared.push("packages/program-support", "packages/process-consumer")
   return shared
+}
+
+function trackedBuildInputsAt(
+  repoRoot: string,
+  commit: string,
+  sourceDirectory: string,
+  pkgFiles: readonly { readonly path: string; readonly mode: number }[],
+) {
+  const hasPkgCargo = pkgFiles.some((item) => item.path.endsWith("/Cargo.toml"))
+  const workspace = rootCargoWorkspaceSharedPaths(repoRoot, commit, sourceDirectory)
+  const preparing = preparingInputsAt(repoRoot, commit, sourceDirectory, pkgFiles)
+  const paths = sharedBuildPaths(hasPkgCargo).concat(workspace, preparingStepPaths(preparing))
+  const shared = listTrackedFiles(repoRoot, commit, paths)
+  const allTracked = new Map<string, number>()
+  for (const item of pkgFiles.concat(shared)) allTracked.set(item.path, item.mode)
+
+  const tools = trackedBlobs(
+    repoRoot,
+    [commit, "--", TOOL_DIRECTORY].concat(REQUIRED_WASM_BUILD_TOOLS),
+  )
+  const toolBytes = new Map<string, Buffer>()
+  const readTool = (path: string) => {
+    if (!tools.has(path)) return undefined
+    const bytes = trackedFileBytes(repoRoot, commit, path)
+    toolBytes.set(path, bytes)
+    return bytes
+  }
+  for (const path of wasmBuildTools(readTool)) {
+    const mode = tools.get(path)
+    if (mode !== undefined) allTracked.set(path, mode)
+  }
+  const read = (path: string) => toolBytes.get(path) ?? trackedFileBytes(repoRoot, commit, path)
+  return { allTracked, read, hasPkgCargo, preparing }
 }
 
 function firstString(...values: readonly unknown[]): string | undefined {
@@ -1708,25 +1732,12 @@ export function buildCorrespondingSourceArchive(
     pkgFiles.length > 0,
     `${options.packageName}: no tracked files at ${options.sourceCommit}`,
   )
-  const hasPkgCargo = pkgFiles.some((item) => item.path.endsWith("/Cargo.toml"))
-  const workspaceMemberPaths = rootCargoWorkspaceSharedPaths(
-    options.repoRoot,
-    options.sourceCommit,
-    options.sourceDirectory,
-  )
-  const preparing = preparingInputsAt(
+  const { allTracked, read, hasPkgCargo, preparing } = trackedBuildInputsAt(
     options.repoRoot,
     options.sourceCommit,
     options.sourceDirectory,
     pkgFiles,
   )
-  const sharedPaths = sharedBuildPaths(hasPkgCargo).concat(
-    workspaceMemberPaths,
-    preparingStepPaths(preparing),
-  )
-  const sharedFiles = listTrackedFiles(options.repoRoot, options.sourceCommit, sharedPaths)
-  const allTracked = new Map<string, number>()
-  for (const item of pkgFiles.concat(sharedFiles)) allTracked.set(item.path, item.mode)
 
   const fileBytes = new Map<string, Buffer>()
   const tarEntries: TarEntry[] = []
@@ -1737,7 +1748,7 @@ export function buildCorrespondingSourceArchive(
 
   for (const path of Array.from(allTracked.keys()).sort(lexCompare)) {
     const mode = allTracked.get(path)!
-    const bytes = trackedFileBytes(options.repoRoot, options.sourceCommit, path)
+    const bytes = read(path)
     fileBytes.set(path, bytes)
     const digest = sha256(bytes)
     const record: FileDigestRecord = { path, bytes: bytes.length, sha256: digest }
@@ -2431,8 +2442,7 @@ function assertBuildInputCompleteness(
   const hasWasm = hasWasmArtifacts(expectedArtifacts)
   if (hasWasm) {
     const archivedTool = (path: string) => entries.get(`repo/${path}`)
-    const imported = importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, archivedTool)
-    for (const required of REQUIRED_WASM_BUILD_TOOLS.concat(imported)) {
+    for (const required of wasmBuildTools(archivedTool)) {
       assert.ok(
         inputPaths.has(required),
         `${packageName}: corresponding source missing required Wasm build input ${required}`,
@@ -2936,40 +2946,34 @@ function assertGitTreeCompleteness(
   const actualTree = gitText(repoRoot, ["rev-parse", `${receipt.sourceCommit}:${sourceDirectory}`])
   assert.equal(receipt.sourceTree, actualTree, `${packageName}: sourceTree differs from git commit`)
   const pkgFiles = listTrackedFiles(repoRoot, receipt.sourceCommit, [sourceDirectory])
-  const hasPkgCargo = pkgFiles.some((item) => item.path.endsWith("/Cargo.toml"))
-  const workspacePaths = rootCargoWorkspaceSharedPaths(
+  const { allTracked, read } = trackedBuildInputsAt(
     repoRoot,
     receipt.sourceCommit,
     sourceDirectory,
-  )
-  const preparing = preparingInputsAt(repoRoot, receipt.sourceCommit, sourceDirectory, pkgFiles)
-  const expectedShared = listTrackedFiles(
-    repoRoot,
-    receipt.sourceCommit,
-    sharedBuildPaths(hasPkgCargo).concat(workspacePaths, preparingStepPaths(preparing)),
+    pkgFiles,
   )
   const byPath = new Map(manifest.buildInputs.map((item) => [item.path, item]))
-  for (const tracked of pkgFiles.concat(expectedShared)) {
-    const recorded = byPath.get(tracked.path)
+  for (const path of allTracked.keys()) {
+    const recorded = byPath.get(path)
     assert.ok(
       recorded,
-      `${packageName}: corresponding source omits tracked file ${tracked.path} at ${receipt.sourceCommit}`,
+      `${packageName}: corresponding source omits tracked file ${path} at ${receipt.sourceCommit}`,
     )
-    const expectedBytes = trackedFileBytes(repoRoot, receipt.sourceCommit, tracked.path)
+    const expectedBytes = read(path)
     assert.equal(
       recorded.bytes,
       expectedBytes.length,
-      `${packageName}: tracked size differs: ${tracked.path}`,
+      `${packageName}: tracked size differs: ${path}`,
     )
     assert.equal(
       recorded.sha256,
       sha256(expectedBytes),
-      `${packageName}: tracked hash differs: ${tracked.path}`,
+      `${packageName}: tracked hash differs: ${path}`,
     )
-    const extractedBytes = entries.get(`repo/${tracked.path}`)
+    const extractedBytes = entries.get(`repo/${path}`)
     assert.ok(
       extractedBytes && extractedBytes.equals(expectedBytes),
-      `${packageName}: extracted bytes differ: ${tracked.path}`,
+      `${packageName}: extracted bytes differ: ${path}`,
     )
   }
 }
