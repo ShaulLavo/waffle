@@ -141,39 +141,25 @@ function rowUnexited(row: Row): boolean {
   }
 }
 
-function rowPriority(row: Row): number {
-  const live = rowUnexited(row) ? 2 : 0
-  return live + (row.processKind === "process" ? 1 : 0)
+/** Keep all members for job control and fatal fanout. Only a leader can take a delivery. */
+function logicalTargets(rows: readonly Row[]): LogicalGroupTarget[] {
+  const groups = new Map<number, Row[]>()
+  for (const row of rows) {
+    const pid = row.processIdentity.pid
+    const existing = groups.get(pid)
+    if (existing) existing.push(row)
+    else groups.set(pid, [row])
+  }
+  return Array.from(groups.values(), (members) => ({ primary: leaderOf(members), members }))
 }
 
-/**
- * Group rows by logical process of `pgid`. Catchable delivery targets one primary row per logical
- * process — preferring a live/unexited execution row (main before thread) before falling back to
- * an unreaped zombie row — while retaining all execution rows so terminating deliveries retire the
- * whole logical process including typed threads in independent jobs. A runtime root is never a
- * target.
- */
 function selectProcessGroup(
   directory: SharedArrayBuffer,
   pgid: number,
   scope: GroupScope,
 ): LogicalGroupTarget[] {
-  const grouped = new Map<number, { primary: Row; priority: number; members: Row[] }>()
-  for (const row of directoryGroupMembers(directory, pgid)) {
-    if (row.parentPid === 0 || !admitted(row, scope)) continue
-    const priority = rowPriority(row)
-    const existing = grouped.get(row.processIdentity.pid)
-    if (!existing) {
-      grouped.set(row.processIdentity.pid, { primary: row, priority, members: [row] })
-      continue
-    }
-    existing.members.push(row)
-    if (priority > existing.priority) {
-      existing.primary = row
-      existing.priority = priority
-    }
-  }
-  return Array.from(grouped.values(), ({ primary, members }) => ({ primary, members }))
+  const rows = directoryGroupMembers(directory, pgid)
+  return logicalTargets(rows.filter((row) => row.parentPid !== 0 && admitted(row, scope)))
 }
 
 /**
@@ -387,24 +373,10 @@ export function deliverTtyGroupSignal(
   signal: number,
   caller?: TtyCaller,
 ): GroupSignalDeliveryOutcome {
-  const grouped = new Map<number, { primary: Row; priority: number; members: Row[] }>()
-  for (const row of directoryGroupMembers(root.directory, pgid)) {
-    if (row.parentPid === 0) continue
-    const mem = safeSidPgid(row)
-    if (!mem || mem.sid !== sessionId) continue
-    const priority = rowPriority(row)
-    const existing = grouped.get(row.processIdentity.pid)
-    if (!existing) {
-      grouped.set(row.processIdentity.pid, { primary: row, priority, members: [row] })
-      continue
-    }
-    existing.members.push(row)
-    if (priority > existing.priority) {
-      existing.primary = row
-      existing.priority = priority
-    }
-  }
-  const targets = Array.from(grouped.values(), ({ primary, members }) => ({ primary, members }))
+  const rows = directoryGroupMembers(root.directory, pgid)
+  const targets = logicalTargets(
+    rows.filter((row) => row.parentPid !== 0 && safeSidPgid(row)?.sid === sessionId),
+  )
   if (targets.length === 0) {
     return {
       delivered: false,
@@ -420,7 +392,7 @@ export function deliverTtyGroupSignal(
     targets,
     signal,
     [],
-    caller ? { callerImageKey: caller.imageKey, callerLogicalPid: caller.logicalPid } : undefined,
+    caller ? { callerLogicalPid: caller.logicalPid } : undefined,
   )
 }
 
@@ -438,16 +410,7 @@ export function deliverTtySessionLeaderSignal(
     rows.push(row)
   }
   if (rows.length === 0) return { pids: [], fatalPids: [], signal }
-  let primary = rows[0]!
-  let best = rowPriority(primary)
-  for (let i = 1; i < rows.length; i++) {
-    const p = rowPriority(rows[i]!)
-    if (p > best) {
-      best = p
-      primary = rows[i]!
-    }
-  }
-  return deliverOwnerGroupTargets(root, [{ primary, members: rows }], signal, [])
+  return deliverOwnerGroupTargets(root, [{ primary: leaderOf(rows), members: rows }], signal, [])
 }
 
 /**
