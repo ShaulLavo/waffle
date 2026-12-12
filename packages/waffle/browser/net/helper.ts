@@ -1252,9 +1252,9 @@ export class NetHelper {
     this.reads.delete(id)
     // Host-side preview sinks are withdrawn immediately, including on helper disposal.
     if (this.connections.has(id)) return () => socket.cancel()
-    const pending = (backlog ?? account?.backlog)?.delete(id)
+    if ((backlog ?? account?.backlog)?.delete(id)) return () => socket.close(true)
     const read = account?.read ? Atomics.load(account.read, 0) : 0
-    const reset = pending || (account !== undefined && account.delivered !== read)
+    const reset = account !== undefined && account.delivered !== read
     return () => socket.close(reset)
   }
 
