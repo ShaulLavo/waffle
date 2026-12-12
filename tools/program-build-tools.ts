@@ -74,7 +74,7 @@ const helper = fileURLToPath(import.meta.url)
 export const wasiTarget = DEFAULT_WASI_TARGET
 export { WASI_THREADS_TARGET }
 
-/** Every program links `--max-memory` at 256 MiB. */
+/** Default program limit. A threaded recipe can require a lower maximum. */
 export const PROGRAM_MAX_MEMORY_BYTES = 268_435_456
 const WASM_PAGE_BYTES = 65_536
 const PROGRAM_MAX_MEMORY_PAGES = PROGRAM_MAX_MEMORY_BYTES / WASM_PAGE_BYTES
@@ -128,6 +128,8 @@ export interface WasiGuestVerification {
    * capped `env.memory`, defines none, imports `wasi.thread-spawn` and exports `wasi_thread_start`.
    */
   readonly target?: WasiTarget
+  /** Exact maximum on imported shared memory, in Wasm pages. Defaults to the program ceiling. */
+  readonly threadMaximumPages?: number
   /**
    * Function imports, as `module.name`, that the artifact's contract needs in the final link.
    * The linker strips hooks a program never calls, so only the artifact can say which must stay.
@@ -949,7 +951,12 @@ function verifyCappedMemory(path: string, bytes: Uint8Array) {
 }
 
 /** The wasi-threads shape the default launcher admits, with the program memory cap. */
-function verifyThreadedMemory(path: string, bytes: Uint8Array, module: WebAssembly.Module) {
+function verifyThreadedMemory(
+  path: string,
+  bytes: Uint8Array,
+  module: WebAssembly.Module,
+  maximum: number,
+) {
   const { imported, defined } = memoryLimits(bytes)
   assert.equal(defined.length, 0, `${path}: threaded guest must not define a memory`)
   const memories = WebAssembly.Module.imports(module).filter(
@@ -967,7 +974,7 @@ function verifyThreadedMemory(path: string, bytes: Uint8Array, module: WebAssemb
     MemoryLimitsFlag.HasMaximum | MemoryLimitsFlag.Shared,
     `${path}: threaded guest memory must be shared with a maximum`,
   )
-  assert.equal(memory.maximum, PROGRAM_MAX_MEMORY_PAGES, `${path}: guest memory cap changed`)
+  assert.equal(memory.maximum, maximum, `${path}: guest memory cap changed`)
   assert.ok(
     WebAssembly.Module.imports(module).some(
       (entry) => entry.module === WasiThreads.Module && entry.name === WasiThreads.Spawn,
@@ -986,10 +993,24 @@ function verifyProgramMemory(
   path: string,
   bytes: Uint8Array,
   module: WebAssembly.Module,
-  target: WasiTarget,
+  options: WasiGuestVerification,
 ) {
-  if (target === WASI_THREADS_TARGET) verifyThreadedMemory(path, bytes, module)
-  else verifyCappedMemory(path, bytes)
+  if (options.target !== WASI_THREADS_TARGET) {
+    assert.equal(
+      options.threadMaximumPages,
+      undefined,
+      "threadMaximumPages requires a threads target",
+    )
+    verifyCappedMemory(path, bytes)
+    return "256 MiB cap"
+  }
+  const maximum = options.threadMaximumPages ?? PROGRAM_MAX_MEMORY_PAGES
+  assert.ok(
+    Number.isSafeInteger(maximum) && maximum > 0 && maximum <= PROGRAM_MAX_MEMORY_PAGES,
+    `${path}: invalid threaded cap ${maximum}`,
+  )
+  verifyThreadedMemory(path, bytes, module, maximum)
+  return `shared ${(maximum * WASM_PAGE_BYTES) / (1024 * 1024)} MiB cap`
 }
 
 function disassembleSymbol(path: string, sdk: string, symbol: string): string {
@@ -1279,8 +1300,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const module = new WebAssembly.Module(bytes)
   assertNoRetiredRuntimeFsImports(path, module)
   const imports = WebAssembly.Module.imports(module)
-  const target = options.target ?? wasiTarget
-  verifyProgramMemory(path, bytes, module, target)
+  const memory = verifyProgramMemory(path, bytes, module, options)
   verifyCommandTables(bytes, module)
   const names = functionNames(module)
   // close() keeps libc's weak no-op __wasilibc_populate_preopens when nothing links the real
@@ -1301,7 +1321,6 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   verifyRuntimeNet(path, module, options.runtimeNet)
   verifyForkProfile(path, bytes, module, options.forkProfile)
   const cwdSummary = commandCwdSummary(options.commandCwd)
-  const memory = target === WASI_THREADS_TARGET ? "shared 256 MiB cap" : "256 MiB cap"
   process.stdout.write(
     `Verified ${hasScanner ? "patched preopen scanner" : "no retained libc filesystem code"}${cwdSummary} and ${memory}: ${path}\n`,
   )
