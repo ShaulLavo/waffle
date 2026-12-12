@@ -207,3 +207,19 @@ test("sampled calls preserve receiver, arguments, thrown values and returned pro
   expect(Atomics.load(bytes, 0)).toBe(65536n)
   expect(await result).toBe(17)
 })
+
+test("only linear memory changes reach procfs, excluding fork snapshots and grow(0)", () => {
+  const reports: number[] = []
+  const sampler = createWorkerMemorySampler(cell().buffer, (pages) => reports.push(pages))
+  const memory = new WebAssembly.Memory({ initial: 2 })
+  sampler.bind(memory)
+  sampler.sample()
+  sampler.setExtraBytes(65536)
+  memory.grow(0)
+  sampler.sample()
+  memory.grow(1)
+  sampler.sample()
+  memory.grow(1)
+  sampler.setExtraBytes(0)
+  expect(reports).toEqual([2, 3, 4])
+})

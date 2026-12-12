@@ -17,7 +17,8 @@ import { loadWafflify } from "../interrupt/wafflify.js"
 import { WAFFLIFY_MAXIMUM_PAGES } from "../memory/wafflify-limits.js"
 import { parseModuleMemory } from "../memory/declarations.js"
 import { defaultSharedMemoryPlatform, pages } from "../memory/platform.js"
-import { PAGE_BYTES, SharedMemoryLedger } from "../memory/reservations.js"
+import { SharedMemoryLedger } from "../memory/reservations.js"
+import { PAGE_BYTES } from "../memory/wasm-pages.js"
 import { buildWafflify } from "../scripts/build-wafflify.js"
 import { prepareWafflify, WAFFLIFY_ASSETS } from "../tooling/program-tools-package.js"
 import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload.js"
@@ -124,13 +125,14 @@ test("processing owns the exact input view and never reuses a rejected instance"
 })
 
 const artifactScript = "packages/waffle/scripts/build-wafflify.ts"
+const pageSource = "packages/waffle/memory/wasm-pages.ts"
 const producerInputs = [
   "rust-toolchain.toml",
   "crates/Cargo.toml",
   "crates/Cargo.lock",
   artifactScript,
   "packages/waffle/tooling/program-tools-package.ts",
-  "packages/waffle/memory/charges.ts",
+  pageSource,
   "packages/waffle/memory/wafflify-limits.ts",
 ].concat(
   ["wafflify", "wafflify-cli", "wafflify-wasm"].flatMap((member) => [
@@ -156,6 +158,19 @@ function expectRefusal(checkout: string, reason: RegExp) {
   expect(refusal.exitCode).not.toBe(0)
   expect(refusal.stderr.toString()).toMatch(reason)
   expect(refusal.stderr.toString()).not.toContain("Wafflify build failed")
+}
+
+function expectChangedInput(checkout: string, path: string, key: string) {
+  const file = join(checkout, path)
+  const original = readFileSync(file, "utf8")
+  writeFileSync(file, original + "\n// changed producer input\n")
+  const changed = runProducer(checkout, ["--cache-key"])
+  expect(changed.exitCode, path).toBe(0)
+  expect(changed.stdout.toString(), path).not.toBe(key)
+  expectRefusal(checkout, /input hash/)
+  expect(runProducer(checkout, ["--verify"]).exitCode, path).not.toBe(0)
+  writeFileSync(file, original)
+  expect(runProducer(checkout, ["--verify"]).exitCode, path).toBe(0)
 }
 
 test(
@@ -185,16 +200,11 @@ test(
       writeFileSync(join(destination, WAFFLIFY_ASSETS.module), "wrong module")
       expectRefusal(checkout, /checksum/)
       copyFileSync(asset, join(destination, WAFFLIFY_ASSETS.module))
-      const driver = join(checkout, "crates/wafflify-wasm/src/lib.rs")
-      writeFileSync(driver, "// changed driver")
-      const changed = runProducer(checkout, ["--cache-key"])
-      expect(changed.exitCode).toBe(0)
-      expect(changed.stdout.toString()).not.toBe(key.stdout.toString())
-      expectRefusal(checkout, /input hash/)
-      expect(runProducer(checkout, ["--verify"]).exitCode).not.toBe(0)
+      expectChangedInput(checkout, pageSource, key.stdout.toString())
+      expectChangedInput(checkout, "crates/wafflify-wasm/src/lib.rs", key.stdout.toString())
     } finally {
       rmSync(checkout, { recursive: true, force: true })
     }
   },
-  testCap(11),
+  testCap(15),
 )

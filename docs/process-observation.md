@@ -179,8 +179,10 @@ Worker is updating it during a read.
 Each row has one summary, `pipeReadWait`, for an indefinite post-entry poll with
 one read subscription on a pipe. Its active phase, `waiting`, starts at the
 first wait attempt after an unready scan. A readiness event, including hangup,
-completes the operation. A pending signal or an unwind from the process wait
-guard cancels it. A poll error fails it. Readiness alone gives no byte count.
+completes the operation. A pending signal cancels the wait with reason `signal-pending`.
+If the process exits during the wait or a later readiness scan, the recorder reports
+`cancelled` with reason `process-stop`. A poll error fails the wait. Readiness alone
+gives no byte count.
 
 Elapsed times cover the guest's observed interval in milliseconds, from the
 first wait attempt through poll settlement, including any rescans. Measured

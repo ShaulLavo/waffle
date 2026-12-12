@@ -44,20 +44,21 @@ export function assertTrianglePixels(
   if (!close(value.center, expected) || !close(value.corner, background))
     throw new Error(`Compiled guest pixel failure: ${JSON.stringify(value)}`)
 }
+const retainedResourceCounts = [
+  "connections",
+  "devicesLive",
+  "heapBytes",
+  "frameTexturesLive",
+  "presentCanvasesLive",
+] as const
+function countIsZero(value: object, key: string) {
+  return key in value && Reflect.get(value, key) === 0
+}
 export function assertRetired(value: unknown) {
   if (
     typeof value !== "object" ||
     value === null ||
-    !("connections" in value) ||
-    value.connections !== 0 ||
-    !("devicesLive" in value) ||
-    value.devicesLive !== 0 ||
-    !("heapBytes" in value) ||
-    value.heapBytes !== 0 ||
-    !("frameTexturesLive" in value) ||
-    value.frameTexturesLive !== 0 ||
-    !("presentCanvasesLive" in value) ||
-    value.presentCanvasesLive !== 0
+    !retainedResourceCounts.every((key) => countIsZero(value, key))
   )
     throw new Error(`GPU service retained guest resources: ${JSON.stringify(value)}`)
 }
