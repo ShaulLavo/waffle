@@ -16,7 +16,7 @@ import {
 } from "node:fs"
 import { createRequire } from "node:module"
 import { basename, dirname, resolve } from "node:path"
-import { assertSeparateSource, optimizeProgram } from "./program-optimize.ts"
+import { assertSeparateSource, optimizeProgram, verifyCommandTables } from "./program-optimize.ts"
 import {
   WASM_MEMORY_NAME,
   WasiThreads,
@@ -1281,6 +1281,7 @@ export function verifyWasiGuest(path: string, options: WasiGuestVerification = {
   const imports = WebAssembly.Module.imports(module)
   const target = options.target ?? wasiTarget
   verifyProgramMemory(path, bytes, module, target)
+  verifyCommandTables(bytes, module)
   const names = functionNames(module)
   // close() keeps libc's weak no-op __wasilibc_populate_preopens when nothing links the real
   // scanner. Every real scanner imports fd_prestat_get, so without it no code scans.

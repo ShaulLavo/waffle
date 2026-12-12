@@ -129,8 +129,9 @@ test("a guest cannot rewrite its own or another process's /proc image", async ()
   const targets = [
     "/proc/self/cmdline",
     "/proc/self/status",
-    // `comm`'s mode is 0644, as on Linux, but the mount is read-only.
-    "/proc/self/comm",
+    "/proc/self/stat",
+    "/proc/self/statm",
+    "/proc/sys/kernel/pid_max",
     `/proc/${parent.pid}/cmdline`,
     `/proc/${parent.pid}/status`,
   ]
@@ -144,6 +145,32 @@ test("a guest cannot rewrite its own or another process's /proc image", async ()
   await expect(child.lane.symlink("/bin/other", "/proc/self/exe")).rejects.toThrow()
   await expect(child.lane.unlink("/proc/self/exe")).rejects.toThrow()
   expect(await procText(child.lane, "/proc/self/cmdline")).toBe("guest\0--a\0")
+})
+
+test("the guest lane writes its own comm as bytes and refuses another process's", async () => {
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
+  await f.inherit(parent, 5, "/proc/self/comm")
+  const request = guestRequest({ fds: [{ parent: 5, child: 3 }] })
+  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, request))
+  const inherited = child.transport.resources[0] as { kernelFd: number }
+  const original = await procText(parent.lane, "/proc/self/comm")
+  const other = await child.lane.open(`/proc/${parent.pid}/comm`, { access: "write" })
+  const bytes = new TextEncoder().encode("0123456789abcdé")
+  await expect(child.lane.write(inherited.kernelFd, bytes)).rejects.toMatchObject({
+    errno: Errno.EINVAL,
+  })
+  await expect(child.lane.write(other, bytes)).rejects.toMatchObject({ errno: Errno.EINVAL })
+  await child.lane.closeFd(other)
+  expect(await procText(parent.lane, "/proc/self/comm")).toBe(original)
+  const own = await child.lane.open("/proc/self/comm", { access: "write", truncate: true })
+  expect(await child.lane.write(own, bytes)).toBe(bytes.byteLength)
+  await child.lane.closeFd(own)
+  const named = await parent.lane.readFile(`/proc/${child.pid}/comm`)
+  // The byte limit cuts the final UTF-8 character in half.
+  expect(named.bytes.slice(0, -1)).toEqual(bytes.slice(0, 15))
+  expect(named.bytes.at(-1)).toBe(10)
 })
 
 test("/proc/self names the caller's owner task, and an embedder identity has none", async () => {

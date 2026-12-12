@@ -196,15 +196,79 @@ function localeCachePaths(step: Step): string[] {
     .filter((path) => path.includes("program-locales"))
 }
 
-test("Programs shares locale build inputs but caches each Cargo target once", () => {
+function programSteps(): Step[] {
   const ci = repositorySources().find((file) => file.path === ".github/workflows/ci.yml")?.document
   if (!isRecord(ci) || !isRecord(ci.jobs) || !isRecord(ci.jobs.programs))
     throw new Error("Missing Programs job")
 
-  const entries = stepsOf(ci.jobs.programs.steps).flatMap((step) => {
+  return stepsOf(ci.jobs.programs.steps)
+}
+
+test("Programs publishes large intermediates only on main, under the restore's primary key", () => {
+  const steps = programSteps()
+  for (const id of [
+    "shared-rust-cache",
+    "programs-target",
+    "checksum-cache",
+    "sed-cache",
+    "xargs-echo-cache",
+    "utilities-cache",
+  ]) {
+    const restore = steps.find((step) => step.id === id)
+    expect(restore?.uses, id).toBe("actions/cache/restore@v4")
+    if (!isRecord(restore?.with)) throw new Error(`missing inputs for ${id}`)
+    const { path, key } = restore.with
+    expect(path, id).toBeTruthy()
+    expect(key, id).toBeTruthy()
+    expect(restore.with["restore-keys"], id).toBeTruthy()
+    const saves = steps.filter((step) => isSave(step) && saveIdentity(step) === path)
+    expect(saves, id).toHaveLength(1)
+    expect(saves[0]?.with, id).toEqual({
+      path,
+      key: "${{ steps." + id + ".outputs.cache-primary-key }}",
+    })
+    expect(saves[0]?.if, id).toBe(
+      "success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && " +
+        `steps.${id}.outputs.cache-primary-key != '' && steps.${id}.outputs.cache-hit != 'true'`,
+    )
+  }
+})
+
+test("the Rust object cache follows the Cargo inputs across commits", () => {
+  const action = "./.github/actions/rust-build-cache"
+  const steps = programSteps()
+  const target = steps.find((step) => step.id === "programs-target")
+  const objects = steps.find((step) => step.uses === action)
+  if (!isRecord(target?.with)) throw new Error("missing Cargo target inputs")
+  if (!objects) throw new Error("missing Rust object action")
+  expect(steps.indexOf(objects)).toBeGreaterThan(steps.indexOf(target))
+  expect(objects.if).toBe(target.if)
+  expect(objects.with).toEqual({
+    "target-key": "${{ steps.programs-target.outputs.cache-primary-key }}",
+  })
+  const key = String(target.with.key)
+  for (const input of ["Cargo.toml", "packages/**/Cargo.toml", "packages/**/*.rs", ".cargo/**"])
+    expect(key).toContain(`'${input}'`)
+  const file = repositorySources().find((entry) => entry.path === action.slice(2) + "/action.yml")
+  if (!isRecord(file?.document) || !isRecord(file.document.runs))
+    throw new Error("missing Rust action")
+  const cache = stepsOf(file.document.runs.steps).find((step) => step.id === "objects")
+  if (!isRecord(cache?.with)) throw new Error("missing Rust object inputs")
+  expect(cache.uses).toBe("actions/cache@v4")
+  expect(cache.with.key).toBe(
+    "rust-objects-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}-${{ inputs.target-key }}",
+  )
+})
+
+test("Programs shares locale build inputs but caches each Cargo target once", () => {
+  const steps = programSteps()
+  const entries = steps.flatMap<[unknown, string[]]>((step) => {
+    if (isSave(step)) return []
     const paths = localeCachePaths(step)
     return paths.length > 0 ? [[step.id, paths]] : []
   })
+  const saved = steps.filter(isSave).map(localeCachePaths).filter((paths) => paths.length > 0)
+  expect(saved).toEqual(entries.map(([, paths]) => paths))
   const inputs = [".build/program-locales/*/*.inputs", ".build/program-locales/*/sources"]
   const cargo = ".build/program-locales/cargo/*"
   expect(entries).toEqual([

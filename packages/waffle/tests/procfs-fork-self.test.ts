@@ -10,6 +10,7 @@ import {
 } from "../proc/directory.js"
 import { allocateTtyTable, TtyTableWriter } from "../proc/tty/table.js"
 import { encodeBytePath } from "../vfs/bytes.js"
+import { realpathAt } from "../vfs/engine-wasi-ops.js"
 import { Errno } from "../vfs/errno.js"
 import { ProcfsSource } from "../vfs/kernel/procfs-source.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
@@ -78,6 +79,41 @@ test("no observer or cancelled child can resolve an unpublished pid", async () =
   expect(await read(child.caller, path)).toBe("sh\n")
   await cancel()
   await expect(read(child.caller, path)).rejects.toMatchObject({ errno: Errno.ENOENT })
+})
+
+test("only the active child can walk up from its private task directory", async () => {
+  const env = await shell()
+  const { engine } = env
+  const { child, parent, cancel } = subshell(env)
+  const caller = child.caller
+  const task = `/proc/${CHILD}/task/${CHILD}`
+  const cwd = await engine.retainDirectory(encodeBytePath(`/proc/self/task/${CHILD}`), caller)
+  cleanup.push(() => engine.releaseRetainedDirectory(cwd))
+  const driver = engine.wasiOpsHost().getMount(cwd.mountId)!.driver
+  const link = (observer?: CallerContext) => driver.getDirectoryParent(cwd.dirIno, observer)
+  for (const observer of [parent.caller, ROOT_CALLER, undefined])
+    await expect(link(observer)).rejects.toMatchObject({ errno: Errno.ENOENT })
+  expect(await engine.reconstructRetainedDirPath(cwd, caller)).toEqual(encodeBytePath(task))
+  const group = await engine.retainDirectory(encodeBytePath(".."), caller, cwd)
+  cleanup.push(() => engine.releaseRetainedDirectory(group))
+  expect(await link(caller)).toEqual({ parent: group.dirIno, name: encodeBytePath(String(CHILD)) })
+  expect(await engine.reconstructRetainedDirPath(group, caller)).toEqual(
+    encodeBytePath(`/proc/${CHILD}/task`),
+  )
+  const status = encodeBytePath("status")
+  expect(await realpathAt(engine, status, { caller, cwd })).toEqual(
+    encodeBytePath(`${task}/status`),
+  )
+  const confined = { caller, cwd, rooted: false }
+  expect(await realpathAt(engine, status, confined)).toEqual(status)
+  await expect(realpathAt(engine, encodeBytePath("../status"), confined)).rejects.toMatchObject({
+    errno: Errno.EPERM,
+  })
+  await cancel()
+  await expect(link(caller)).rejects.toMatchObject({ errno: Errno.ENOENT })
+  await expect(engine.reconstructRetainedDirPath(cwd, caller)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  })
 })
 
 test("a fork child keeps the terminal but starts with its own CPU history across exec", async () => {

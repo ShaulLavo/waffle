@@ -359,6 +359,8 @@ export interface InodeRecord {
   readonly dirRevision: bigint
   readonly inodeSealed: boolean
   readonly treeSealed: boolean
+  /** Refuse write access even for root, independently of the mount and permission bits. */
+  readonly readOnly?: boolean
   readonly magicLink?: boolean
   readonly deviceId?: string
   /** A character device's number in musl's `dev_t` layout; absent for every other inode. */
@@ -578,8 +580,11 @@ export interface FilesystemDriver {
   tryRetainOpen?(inode: InodeId): boolean
   releaseOpen(inode: InodeId): void
 
-  /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */
-  getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>
+  /**
+   * Path walks pass the caller so parent lookup sees the same directories as lookup.
+   * Internal operations such as watch alias fanout have no caller and see only public links.
+   */
+  getDirectoryParent(inode: InodeId, caller?: CallerContext): Promise<ParentLink | undefined>
   /** The parent a removed directory had, while it is still open, so `..` climbs there as on
    * Linux. `getDirectoryParent` stays undefined for it: the directory is detached. */
   getRemovedDirectoryParent?(inode: InodeId): InodeId | undefined
@@ -602,6 +607,16 @@ export interface FilesystemDriver {
    * driver without it serves each read from `readRange`.
    */
   renderFile?(context: CallerContext, inode: InodeId): Promise<Uint8Array>
+
+  /**
+   * One control write to a generated file. The driver consumes the frames as a single value.
+   * Every writable file of this driver is a control file. It has no stored length or write position.
+   */
+  writeControl?(
+    writer: CallerContext,
+    inode: InodeId,
+    source: Uint8Array | (() => Promise<Uint8Array | undefined>),
+  ): Promise<number>
 
   /**
    * Synchronous SEEK_END origin for a driver with special seek rules. Return undefined to use

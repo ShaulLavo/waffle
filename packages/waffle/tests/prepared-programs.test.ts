@@ -12,12 +12,8 @@ import {
   admittedModuleDiagnostics,
   compileInterruptibleOwned,
 } from "../interrupt/loader-internal.js"
-import {
-  FORK_ABI_EXPORT,
-  FORK_PROFILE,
-  WAFFLIFY_REVISION,
-  type PreparedReceipt,
-} from "../interrupt/prepared.js"
+import { ContinuationAbi } from "../interrupt/continuation-abi.js"
+import { WAFFLIFY_REVISION, type PreparedReceipt } from "../interrupt/prepared.js"
 import { rewriteInterrupts } from "../interrupt/rewriter.js"
 import { bindSymbolSidecar, type WasmSymbolSidecar } from "../interrupt/symbols.js"
 import { inspectThreadSource, moduleMemoryDeclarations } from "../memory/declarations.js"
@@ -25,7 +21,6 @@ import { WasmImportKind, WasmSection } from "../memory/wasm-format.js"
 import { ExecutableFormatError } from "../proc/start-failure.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { programLauncher } from "../programs/preview1.js"
-import { eventually } from "./fixtures/relay-lanes.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { guestModule } from "./threads-guest-module.js"
@@ -126,14 +121,11 @@ test("a prepared threaded program keeps its thread declaration and runs", async 
   expect(runtime.programs.get("/bin/threaded")?.state.kind).toBe("loaded")
   // The default Preview 1 launcher runs it as it runs the unprepared image.
   expect((await runtime.spawn("/bin/threaded", []).result).exit).toEqual(ok)
-  // The result can come before the backing's images fence finishes. Disposing the runtime then
-  // leaves the backing in debt in the page's ledger, which later tests in this realm would see.
-  const retired = () =>
-    ledger
-      .snapshot()
-      .sharedGuests.filter(({ id }) => !earlier.has(id))
-      .every((backing) => backing.phase === "awaiting-collection")
-  await eventually(retired, true)
+  await runtime.dispose()
+  for (const backing of ledger.snapshot().sharedGuests) {
+    if (earlier.has(backing.id)) continue
+    expect(backing).toMatchObject({ phase: "awaiting-collection", fence: "passed" })
+  }
 })
 
 /** Receipts for prepared bytes `receipt` describes, each wrong in one way, by what is wrong. */
@@ -148,7 +140,10 @@ const mismatches: readonly (readonly [string, (receipt: PreparedReceipt) => unkn
   ],
   ["a receipt with another tool revision", (r) => ({ ...r, revision: WAFFLIFY_REVISION + 1 })],
   ["a receipt with another profile", (r) => ({ ...r, profile: InterruptProfile.Supervised })],
-  ["a receipt with a fork profile the bytes lack", (r) => ({ ...r, fork: FORK_PROFILE })],
+  [
+    "a receipt with a fork profile the bytes lack",
+    (r) => ({ ...r, fork: ContinuationAbi.fork_profile }),
+  ],
   ["a receipt with an unknown fork profile", (r) => ({ ...r, fork: "asyncify" })],
   ["a receipt with an empty function run", (r) => ({ ...r, functions: [[3, 1, 0]] })],
   [
@@ -188,7 +183,7 @@ test("unprepared bytes given a receipt are ENOEXEC: the receipt names other byte
 /** A module whose one immutable `i32` global is exported as the fork ABI global, as a
  * fork-transformed module's is. */
 function forkExporting(): Uint8Array<ArrayBuffer> {
-  const name = Array.from(new TextEncoder().encode(FORK_ABI_EXPORT))
+  const name = Array.from(new TextEncoder().encode(ContinuationAbi.exports.abi_global))
   // An export names its kind with the same codes an import does.
   const exportEntry = [1, name.length].concat(name, [WasmImportKind.Global, 0])
   return new Uint8Array(
@@ -215,7 +210,7 @@ test("a module exporting the fork ABI global needs a receipt naming the fork pro
   const unforked = compileInterruptibleOwned(bytes, resolveProfile, { prepared: receipt })
   await expect(unforked).rejects.toBeInstanceOf(ExecutableFormatError)
   await expect(unforked).rejects.toThrow(/fork profile does not match/)
-  const forked = { ...receipt, fork: FORK_PROFILE }
+  const forked = { ...receipt, fork: ContinuationAbi.fork_profile }
   const module = await compileInterruptibleOwned(bytes, resolveProfile, { prepared: forked })
   expect(module).toBeInstanceOf(WebAssembly.Module)
 })

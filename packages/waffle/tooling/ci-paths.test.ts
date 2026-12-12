@@ -1866,6 +1866,21 @@ test("programs, program leaves and oracles preserve path selection and ordering"
   expect(matrix).toContain('engines: ["--page-controls", "chromium"]')
 })
 
+test("Programs restores only Bun timing data and keeps all shared tool tests selected", () => {
+  const timingFile = ".build/program-tool-timings.json"
+  const cache = programsSteps.findIndex((step) => step.id === "program-tool-timings")
+  const tests = programsSteps.findIndex((step) => step.name === "Run shared program tool tests")
+  expect(cache).toBeGreaterThan(0)
+  expect(cache).toBeLessThan(tests)
+  expect(programsSteps[cache]?.uses).toBe("actions/cache@v4")
+  expect(programsSteps[cache]?.if).toBe("needs.artifacts.outputs.programs == 'true'")
+  expect(programsSteps[tests]?.if).toBe(programsSteps[cache]?.if)
+  expect(record(programsSteps[cache]?.with).path).toBe(timingFile)
+  expect(programsSteps[tests]?.run).toBe(
+    `bun run programs:tools -- --timings=${timingFile} --update-timings scripts/program-release.test.ts scripts/program-registry.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts`,
+  )
+})
+
 test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-checked native oracle in PR CI", () => {
   const gitWasiScratch = programsSteps.findIndex(
     (step) => step.name === "Set run-owned git-wasi scratch root",
@@ -1880,15 +1895,22 @@ test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-chec
   expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
     "node tools/program-package.ts pack packages/git-wasi",
   )
-  expect(String(programsSteps[gitWasiVerify]?.run)).toContain(
-    "GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts",
+  const gitTests = ["tests/git-foreground-wasi.test.ts", "tests/git-local-wasi.test.ts"]
+  const gitTestPaths = gitTests.map((file) => `packages/git-wasi/${file}`)
+  for (const path of gitTestPaths) expect(existsSync(join(repoRoot, path)), path).toBe(true)
+  expect(String(programsSteps[gitWasiVerify]?.run).trim().split("\n").at(-1)).toBe(
+    `GIT_WASI_CHECK_ARTIFACTS=1 bun test --parallel=2 ${gitTestPaths.join(" ")}`,
   )
-  const gitWasiPaths = [
+  const gitPackage = JSON.parse(
+    readFileSync(join(repoRoot, "packages/git-wasi/package.json"), "utf8"),
+  )
+  expect(gitPackage.scripts["test:wasi"]).toBe(`bun test --parallel=2 ${gitTests.join(" ")}`)
+  const gitWasiPaths = gitTestPaths.concat([
     "packages/git-wasi/src/index.ts",
     "packages/git-wasi/scripts/build-git-wasi.ts",
     "packages/git-wasi/tests/harness.ts",
     "packages/git-wasi/tests/fixtures/hook.c",
-  ]
+  ])
   for (const path of gitWasiPaths) {
     const filterEnv: Record<string, string> = {}
     for (const key of Object.keys(filters)) {
@@ -1911,13 +1933,11 @@ test("git-wasi selects WASI SDK, patched libc, optimizer, and runs artifact-chec
     expect(selected("git_wasi", path), path).toBe(true)
   }
   expect(selected("git_wasi", "packages/tar/src/index.ts")).toBe(false)
-  expect(
-    String(
-      JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")).scripts[
-        "programs:source"
-      ],
-    ),
-  ).not.toContain("packages/git-wasi")
+  const rootScripts = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).scripts
+  expect(rootScripts["programs:source"]).not.toContain("packages/git-wasi")
+  expect(rootScripts["programs:git-wasi"]).toEndWith(
+    "GIT_WASI_CHECK_ARTIFACTS=1 bun run --cwd packages/git-wasi test:wasi",
+  )
 })
 
 test("leaf filters stay isolated from unrelated packages", () => {
@@ -3110,7 +3130,11 @@ test("CI keeps reporting advisory, scopes report artifacts per attempt, and keep
     "wafflify",
     "gate",
   ])
-  expect(publishReport.if).toBe("always()")
+  expect(workflow.concurrency).toEqual({
+    group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+  })
+  expect(publishReport.if).toBe("${{ !cancelled() || github.event_name != 'pull_request' }}")
   expect(publishReport["continue-on-error"]).toBe(true)
   expect(publishReport["timeout-minutes"]).toBe(5)
   expect(record(publishReport.permissions)).toEqual({

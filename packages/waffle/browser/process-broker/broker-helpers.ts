@@ -567,6 +567,7 @@ export interface BrokerDisposalContext {
     failed: Set<ProcessController>,
   ) => Promise<void>[]
   readonly disposePipes: () => void
+  readonly joinSharedGuests: () => Promise<void>
   readonly imageStops: () => Iterable<number>
   readonly finalizeProcess: (pid: number) => Promise<void>
   readonly observationOwners: () => Iterable<NativeObservationOwner>
@@ -621,6 +622,7 @@ export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promis
     errors.push(error)
   }
   await finalizeDisposedStops(ctx.imageStops(), ctx.finalizeProcess, errors)
+  await ctx.joinSharedGuests()
   await stopObservationOwners(ctx.observationOwners(), errors)
   ctx.retireDisposedControllers(failedControllers, errors)
   const unsettled = ctx.unsettledGroupMembers()

@@ -101,7 +101,7 @@ function file(
 const SEQUENCE_FILE = { mode: 0o444, sequence: true } as const
 /** A read-only sysctl. */
 const SYSCTL = { mode: 0o444, sequence: false } as const
-/** Linux lets root write this sysctl; Waffle's `/proc` is read-only, so the write fails EROFS. */
+/** Linux lets root write this sysctl; Waffle keeps it read-only, so the write fails EROFS. */
 const ROOT_SYSCTL = { mode: 0o644, sequence: false } as const
 
 /** Every machine-wide entry; each directory lists its children in name order. */

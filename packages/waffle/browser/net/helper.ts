@@ -466,7 +466,7 @@ export class NetHelper {
   changeFile(path: string, contents: string | Uint8Array): Promise<void> {
     if (!path.startsWith("/") || path.includes("\0"))
       return Promise.reject(new TypeError("Expected an absolute guest path"))
-    const bytes = typeof contents === "string" ? encoder.encode(contents) : contents.slice()
+    const bytes = typeof contents === "string" ? encoder.encode(contents) : new Uint8Array(contents)
     this.fileWrites = this.fileWrites.then(() => this.sendFile(path, bytes))
     return this.fileWrites
   }
@@ -559,7 +559,7 @@ export class NetHelper {
     return {
       write: (bytes) => {
         if (!this.connections.has(conn)) return
-        const owned = bytes.slice()
+        const owned = new Uint8Array(bytes)
         sending = sending.then(() => this.writeChunks(conn, owned, unsent))
       },
       // A close sends what was written first; a cancel goes straight to the end.

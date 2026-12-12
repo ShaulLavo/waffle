@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
+import { SharedMemoryHost } from "../browser/process-broker/threads/shared-memory.js"
+import { RECHECK_MS } from "../core/lifetime.js"
 import { CONTROL_GRANT_BYTES, CONTROL_GRANT_STATE_BYTES } from "../memory/control.js"
 import {
   bytes,
@@ -172,6 +174,50 @@ test("an images fence before every image began stopping is refused and changes n
   expect(await fence()).toEqual({ backing: backing.id, kind: "fenced" })
   expect(backing.retire()).toEqual({ kind: "awaiting-collection" })
   expect(runtime.snapshot().debtBytes).toBe(0)
+})
+
+test("one disposal deadline covers all outstanding retirements and never proves exit", async () => {
+  const { ledger } = observedLedger()
+  const runtime = open(ledger)
+  const backing = runtime.sharedGuests.create({ owner, ...shape })
+  const main = launchImage(runtime, backing, 1)
+  backing.seal(exit)
+  const close = Promise.withResolvers<void>()
+  const stopping = main.alias.stop({ ...stopsAtOnce, terminate: () => close.promise })
+  const fence = backing.fence({ kind: "images", revoked: Promise.resolve() })
+  const errors: unknown[] = []
+  const delays: number[] = []
+  let cleared = 0
+  const host = new SharedMemoryHost(runtime, (error) => errors.push(error), {
+    set(expire, ms) {
+      delays.push(ms)
+      return setTimeout(expire, 0)
+    },
+    clear(timer) {
+      clearTimeout(timer)
+      cleared++
+    },
+  })
+  const retiring = host.track(
+    fence.then(() => {
+      backing.retire()
+    }),
+  )
+  const other = host.track(close.promise)
+  try {
+    await host.joinRetirements()
+    expect(delays).toEqual([RECHECK_MS])
+    expect(cleared).toBe(1)
+    expect(backing.retire().kind).toBe("pending")
+    runtime.dispose()
+    expect(backing.retire().kind).toBe("debt")
+  } finally {
+    close.resolve()
+    await Promise.all([stopping, retiring, other])
+  }
+  expect(errors).toHaveLength(1)
+  expect(backing.retire().kind).toBe("debt")
+  expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(declaredBytes)
 })
 
 test("an image stop that fails under the fence keeps the whole backing as debt", async () => {

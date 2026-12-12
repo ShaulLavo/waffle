@@ -1,4 +1,9 @@
-import { WASM_FATAL_IMPORT, WasmImportModule, WasmWaitImport } from "../memory/wasm-format.js"
+import {
+  WASM_FATAL_IMPORT,
+  WasmImportModule,
+  WasmJsKind,
+  WasmWaitImport,
+} from "../memory/wasm-format.js"
 import { recordDefaultLauncherAbi } from "../core/preview1-abi.js"
 import { declareModuleMemory } from "../memory/declarations.js"
 import { ExecutableFormatError } from "../proc/start-failure.js"
@@ -7,12 +12,8 @@ import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrup
 import { rewriteInterruptsOwned } from "./rewriter-internal.js"
 import type { WafflifyPage, pageWafflify } from "./wafflify.js"
 import { shiftedFunctions } from "./functions.js"
-import {
-  FORK_ABI_EXPORT,
-  FORK_PROFILE,
-  parsePreparedReceipt,
-  type PreparedReceipt,
-} from "./prepared.js"
+import { ContinuationAbi } from "./continuation-abi.js"
+import { parsePreparedReceipt, type PreparedReceipt } from "./prepared.js"
 import {
   cacheStorageAdmittedStore,
   ADMITTED_STORE_LIMITS,
@@ -721,9 +722,10 @@ async function loadPrepared(
       `Prepared program lacks the interrupt imports of the ${profile} profile`,
     )
   const forked = WebAssembly.Module.exports(module).some(
-    (entry) => entry.name === FORK_ABI_EXPORT && entry.kind === "global",
+    (entry) =>
+      entry.name === ContinuationAbi.exports.abi_global && entry.kind === WasmJsKind.Global,
   )
-  if (forked !== (receipt.fork === FORK_PROFILE))
+  if (forked !== (receipt.fork === ContinuationAbi.fork_profile))
     throw new ExecutableFormatError("Prepared program's fork profile does not match its receipt")
   declareModuleMemory(module, bytes)
   recordDefaultLauncherAbi(module, bytes, true)

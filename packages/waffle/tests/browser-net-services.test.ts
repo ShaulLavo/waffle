@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { NetHelper, NetNamespace, type NetFetch } from "../browser/net/helper"
 import { NetHost } from "../browser/net/host"
+import { createRuntimeNetwork } from "../browser/net/runtime"
 import { AGAIN, BADF, ERROR, Kind, type NetRequest, OK, UNSUPPORTED } from "../browser/net/protocol"
 import { createRing, type RingRecord, RingReader, RingWriter } from "../browser/net/ring"
 
@@ -278,6 +279,96 @@ test("generic filesystem notices wake the host without replaying contents", asyn
     namespace.dispose()
   }
 })
+
+// Submit two versions of the same view and overwrite it before the queue runs.
+function enqueueVersions<T>(bytes: Uint8Array, submit: (input: Uint8Array) => T) {
+  const first = submit(bytes)
+  bytes.set(encode("cd"))
+  const second = submit(bytes)
+  bytes.fill(0)
+  return [first, second]
+}
+
+async function snapshotFixture(shared: boolean) {
+  const owner = await createRuntimeNetwork(() => {})
+  const ring = createRing()
+  const updates: string[] = []
+  try {
+    const helper = owner.network.createHelper({
+      ring,
+      fetch: () => Promise.reject(new Error("unexpected fetch")),
+    })
+    const host = new NetHost(ring, helper.handle, (_path, bytes) => updates.push(decode(bytes)), {
+      shared,
+    })
+    return {
+      helper,
+      host,
+      updates,
+      async dispose() {
+        host.dispose()
+        await owner.dispose()
+      },
+    }
+  } catch (error) {
+    await owner.dispose()
+    throw error
+  }
+}
+
+async function fileSnapshots(bytes: Uint8Array, shared: boolean) {
+  const f = await snapshotFixture(shared)
+  try {
+    await Promise.all(enqueueVersions(bytes, (input) => f.helper.changeFile("/app.ts", input)))
+    f.host.poll(0)
+    expect(f.updates).toEqual(["ab", "cd"])
+  } finally {
+    await f.dispose()
+  }
+}
+
+async function listenerSnapshots(bytes: Uint8Array) {
+  const f = await snapshotFixture(false)
+  try {
+    const listener = f.host.listen("localhost", 3000)
+    const client = f.helper.connect(3000, {
+      data() {},
+      end() {},
+      error(message) {
+        throw new Error(message)
+      },
+    })
+    if (!client) throw new Error("preview connect failed")
+    enqueueVersions(bytes, client.write)
+    client.close()
+    await until(() => f.host.socketState(listener).readable)
+    const fd = f.host.accept(listener)
+    expect(fd).toBeGreaterThan(0)
+    let received = ""
+    await until(() => {
+      const chunk = f.host.read(fd, 16)
+      if (chunk === AGAIN) return false
+      if (chunk === 0) return true
+      received += decode(chunk)
+      return false
+    })
+    expect(received).toBe("abcd")
+  } finally {
+    await f.dispose()
+  }
+}
+
+for (const { label, view } of [
+  { label: "Buffer", view: () => Buffer.from("_ab_").subarray(1, 3) },
+  { label: "Uint8Array", view: () => encode("_ab_").subarray(1, 3) },
+]) {
+  for (const shared of [true, false]) {
+    test(`changeFile snapshots each ${label} in order (shared ${shared})`, () =>
+      fileSnapshots(view(), shared))
+  }
+  test(`a standalone listener receives each ${label} snapshot in order before EOF`, () =>
+    listenerSnapshots(view()))
+}
 
 async function loopbackFixture() {
   const sab = createRing()

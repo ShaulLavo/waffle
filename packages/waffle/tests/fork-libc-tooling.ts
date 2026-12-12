@@ -23,7 +23,11 @@ export interface ForkToolRunner {
 }
 
 /** Native oracles whose Wasm commands require the fork profile and SjLj. */
-export const forkProcFixtures: readonly string[] = ["libc-fork-proc", "libc-fork-self"]
+export const forkProcFixtures: readonly string[] = [
+  "libc-fork-proc",
+  "libc-fork-self",
+  "procfs-comm",
+]
 
 const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-s2q-O0.wasm",

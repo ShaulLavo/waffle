@@ -608,7 +608,8 @@ export interface DescriptorControl {
   ): KernelBinding | number
   /**
    * Install `endpoint` as a new slot with exact grant `grant`, at the lowest free fd or at
-   * `targetFd` (replacing any slot there), and bind it to a fresh owned `FileHandle`.
+   * `targetFd`, and bind it to a fresh owned `FileHandle`. With `vacantOnly` an occupied
+   * target returns -EEXIST instead of replacing the slot.
    * Negative = -WASI errno.
    */
   installEndpoint(
@@ -616,6 +617,7 @@ export interface DescriptorControl {
     grant: WasiGrantRequest,
     cloexec: boolean,
     targetFd?: number,
+    vacantOnly?: boolean,
   ): KernelBinding | number
   /**
    * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged

@@ -4,25 +4,25 @@ Status: **Approved**. Owner: the `/proc` (procfs) track. One small fix PR each, 
 against the Linux behaviour below. The code is `packages/waffle/vfs/procfs.ts`; the Linux
 references are to `fs/proc/` in the kernel source.
 
-## Writing `comm` fails `EROFS`
-
-Linux's `comm_write` (`base.c`) renames a task only when the writer is in its thread group
-(`same_thread_group(current, p)`): a process may rename itself through its own `comm`, and a
-write to any other process's `comm` fails `EINVAL`, even from the same user. The name is cut to
-`TASK_COMM_LEN - 1`, 15 bytes. `comm` has mode 0644 for that self-rename. Waffle reports the same
-mode, but `/proc` is mounted read-only, so the open for writing fails `EROFS`, as it would on a
-read-only Linux mount. That holds until a program needs the write: no traced `ps`, `top` or
-`pgrep` writes `comm`, and programs rename themselves with `prctl(PR_SET_NAME)`. Fix: let a
-process open its own `comm` for writing, route the write to the owner, which cuts it to 15 bytes
-and sets the image record's `comm` as `PR_SET_NAME` would, and fail `EINVAL` for any other
-process's.
-
 ## Looking up a thread by its public task id
 
 Linux exposes the calling thread's id through `gettid()` and resolves `/proc/<tid>`.
 Waffle currently exposes task ids under `/proc/<pid>/task/`. The number returned by
 `wasi.thread-spawn` is local to a Wasm image and can coincide with a different public task id.
 A future `gettid()` must return the same public id as the task directory.
+
+## Per-thread names
+
+The procfs work includes separating thread names when public `gettid()` and thread naming
+support land. Today a direct nonempty write through any live member’s
+`/proc/<pid>/task/<tid>/comm` renames the process and all member views. The Preview 1
+threads sysroot in Waffle libc 0.4.14 does not export `pthread_setname_np`. Before adding
+that API, make it use the public task id and change only the intended thread’s name.
+
+Run the same regression on Linux and Waffle with a leader and a live sibling. Rename the
+sibling through its task path and check that the leader’s name stays unchanged. Then rename
+the leader and check that the sibling keeps its name. Compare `comm`, `stat` and `status`
+for both tasks and the process. Repeat through `pthread_setname_np` when available.
 
 ## `meminfo` reports the budget, not what is charged
 
@@ -53,3 +53,22 @@ The procfs state-reporting work still needs to distinguish an ordinary interrupt
 a running task in per-process `stat` and `status`. The job-control state does not track those
 waits. The kernel can already observe a guest's park lane for load accounting. A state change
 needs tests for shared thread groups, wake, exit and rerender during a read.
+
+## Empty writes to `comm`
+
+Status: **Approved**. Owner: procfs.
+
+Three native Linux 7.2 runs of `write(fd, "", 0)` on `comm` cleared the caller's own name
+and returned 0. The same call on another live process's descriptor failed with `EINVAL`
+and, after reap, with `ESRCH`. A read after clearing returns just the newline. By contrast,
+`truncate` and `ftruncate` at zero or a positive size leave the name and reported size
+unchanged. These are separate operations.
+
+The guest currently returns 0 without changing the name or checking the writer. Follow a
+single empty iovec through `Wasi.writeOut` in `core/wasi.ts`, `VfsGuestClient.writevSync`
+and `writev` in `vfs/transport/guest-client.ts`, the zero-count paths in `handleWrite` and
+`writeVfsOfd` in `vfs/transport/kernel-dispatcher.ts`, and the count guard in
+`ProcfsDriver.writeControl`. Preserve the difference between an empty write and an interrupted
+transfer that delivered no frames. Keep the existing behavior of ordinary files, pipes,
+sockets and append writes. Add the three cases to `tests/fixtures/procfs-comm.c` and its
+expected output so Linux and the fork guest run the same checks.

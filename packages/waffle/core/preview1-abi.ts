@@ -164,6 +164,7 @@ export const RUNTIME_PROC_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature>
   ["dup", fn([I32])],
   ["fd_dup", fn([I32, I32, I32])],
   ["fd_cloexec", fn([I32, I32])],
+  ["fill_stdio", fn([I32])],
   ["fd_kind", fn([I32])],
   ["inherited_fd", fn([I32])],
   ["fd_reopen", fn([I32, I32, I32, I64, I32])],

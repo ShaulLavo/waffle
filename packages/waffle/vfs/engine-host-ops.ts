@@ -252,7 +252,7 @@ async function attemptPinExecutable(
   }
   let canonicalPath: string
   try {
-    canonicalPath = await formatResolvedLeafPath(finalParent)
+    canonicalPath = await formatResolvedLeafPath(finalParent, caller)
   } catch (err) {
     if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" }
     throw err
@@ -513,11 +513,14 @@ async function formatResolvedLeafPath(
   parent:
     | { readonly mount: MountNode; readonly ino: InodeId; readonly leaf: Uint8Array }
     | undefined,
+  caller: CallerContext,
 ): Promise<string> {
   if (!parent) {
     throw new VfsErrnoError(Errno.ENOENT, "Resolved non-directory entry has no parent")
   }
-  const parentDir = decodePathBytes(await reconstructCanonicalDirPath(parent.mount, parent.ino))
+  const parentDir = decodePathBytes(
+    await reconstructCanonicalDirPath(parent.mount, parent.ino, caller),
+  )
   const leaf = decodePathBytes(parent.leaf)
   return `${parentDir === "/" ? "" : parentDir}/${leaf}`
 }

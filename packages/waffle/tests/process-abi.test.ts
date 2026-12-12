@@ -11,6 +11,7 @@ import { Worker } from "node:worker_threads"
 import type { PipeEndpointHandle } from "../proc/pipes.js"
 import { DescriptorTable, type Stream } from "../core/descriptors.js"
 import { Wasi } from "../core/wasi.js"
+import { EBUSY } from "../core/control/errno.js"
 import { createNullDevice } from "../core/devices.js"
 import { TestVfs, createTestVfsConnection } from "./vfs-test-fs.js"
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
@@ -213,6 +214,30 @@ function guestFixture(
     waits: () => waits,
   }
 }
+
+test("fill_stdio installs only the requested vacant standard descriptor", () => {
+  const f = fixture()
+  const fill = f.abi.imports.fill_stdio!
+  for (const invalid of [-1, 3, 1_000_000]) expect(fill(invalid)).toBe(-ProcessErrno.INVAL)
+  expect(f.descriptors.get(3)).toBeUndefined()
+  expect(fill(2)).toBe(0)
+  expect(f.descriptors.get(0)).toBeUndefined()
+  expect(f.descriptors.get(1)).toBeUndefined()
+  const first = f.descriptors.get(2)!
+  expect(first.rightsInheriting).toBe(0n)
+  expect(f.abi.imports.read!(2, 64, 4)).toBe(0)
+  expect(f.abi.imports.write!(2, 64, 4)).toBe(4)
+  expect(f.descriptors.setCloexec(2, true)).toBe(0)
+  expect(fill(2)).toBe(0)
+  expect(f.descriptors.get(2)!.description).toBe(first.description)
+  expect(f.descriptors.closeOnExec(2)).toBe(true)
+  f.descriptors.reserve(0)
+  expect(fill(0)).toBe(-EBUSY)
+  expect(f.descriptors.get(0)).toBeUndefined()
+  expect(fill(1)).toBe(0)
+  expect(f.descriptors.closeOnExec(1)).toBe(false)
+  expect(f.descriptors.rootPreopen()).toBeUndefined()
+})
 
 test("fd_kind is local, needs no rights and preserves every resource's state", () => {
   const f = fixture()

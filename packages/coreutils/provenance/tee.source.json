@@ -11,7 +11,7 @@
       "path": "src/uucore"
     }
   },
-  "classification": "Unmodified pinned upstream tee with original WASI cwd and closed-stdout descriptor adapter",
+  "classification": "Unmodified pinned upstream tee with a WASI entry for closed stdout and SIGPIPE",
   "upstreamFiles": {
     "src/uu/tee/Cargo.toml": "5f7a5e633b97763512e84cba67ca1745d537ff893f23032e00e66e3923ad9cfe",
     "src/uu/tee/src/tee.rs": "52f84e2a69e9562dc7e48bb6e979f08a2f42b56121cad920491706c2ec86d6b3",
@@ -27,9 +27,8 @@
   },
   "changes": [
     "No upstream parser, stream loop, output writer or error-mode changes.",
-    "Original WASI entry initializes cwd from PWD through the existing family helper.",
     "When stdout is initially closed, the original WASI entry holds a real read-only cwd descriptor in fd1 so output-file opens cannot reuse stdout. The normal filesystem rejects writes to this descriptor. No synthetic write result, mode or ownership is installed.",
-    "When -p or --output-error is passed on WASI, the original WASI entry installs SIG_IGN for SIGPIPE via libc signal() to match upstream Unix disable_pipe_errors() while keeping default tee under kernel SIGPIPE.",
+    "With -p or --output-error, the WASI entry passes SIG_IGN to signal() for SIGPIPE and checks for SIG_ERR. Both sentinels are wasm32 integer values from Waffle's signal.h. Default tee keeps the kernel SIGPIPE disposition.",
     "Upstream WASI reads at most 32 KiB per iteration and writes that slice to each output before another read.",
     "GNU tee is an independently verified test oracle only, never a runtime fallback."
   ],

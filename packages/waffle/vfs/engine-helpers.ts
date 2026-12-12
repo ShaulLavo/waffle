@@ -172,6 +172,7 @@ export interface WasiEngineHost {
 export async function reconstructCanonicalDirPath(
   mount: WalkableMountNode,
   dirIno: InodeId,
+  caller: CallerContext,
 ): Promise<Uint8Array> {
   const reversed: Uint8Array[] = []
   let curMount: WalkableMountNode = mount
@@ -189,7 +190,7 @@ export async function reconstructCanonicalDirPath(
       curMount = curMount.parentMount
       continue
     }
-    const link = await curMount.driver.getDirectoryParent(curIno)
+    const link = await curMount.driver.getDirectoryParent(curIno, caller)
     if (!link) {
       throw new VfsErrnoError(Errno.ENOENT, "Directory is unlinked or unreachable")
     }
@@ -210,7 +211,7 @@ async function captureMountAncestorAnchors(
   let cur = targetInode
   while (!visited.has(cur) && cur !== mount.rootInode) {
     visited.add(cur)
-    const parentLink = await mount.driver.getDirectoryParent(cur)
+    const parentLink = await mount.driver.getDirectoryParent(cur, caller)
     if (!parentLink) break
     const found = await mount.driver.lookup(caller, parentLink.parent, parentLink.name)
     if (!found || found.inode.ino !== cur) {
@@ -233,6 +234,7 @@ export async function stepMountDotDot<M extends WalkableMountNode>(
   inode: InodeId,
   rootMount: M,
   rootDir: InodeId,
+  caller: CallerContext,
   confineToMount: boolean,
   rejectDotDotEscape = false,
 ): Promise<{ readonly mount: M; readonly inode: InodeId }> {
@@ -260,7 +262,7 @@ export async function stepMountDotDot<M extends WalkableMountNode>(
     }
     return { mount: curMount, inode: curInode }
   }
-  const parentLink = await curMount.driver.getDirectoryParent(curInode)
+  const parentLink = await curMount.driver.getDirectoryParent(curInode, caller)
   if (parentLink) return { mount: curMount, inode: parentLink.parent }
   // A removed directory still climbs to the parent it had (docs/host-abi.md, as on Linux).
   const former = curMount.driver.getRemovedDirectoryParent?.(curInode)
@@ -626,7 +628,7 @@ export async function computeEntryVersionForDir<
   M extends WalkableMountNode & { readonly id: MountId },
 >(mount: M, inode: InodeId, caller: CallerContext): Promise<string> {
   if (inode === mount.rootInode) return `mount:${mount.id}:${inode.toString(16)}`
-  const parentLink = await mount.driver.getDirectoryParent(inode)
+  const parentLink = await mount.driver.getDirectoryParent(inode, caller)
   if (!parentLink) return `dir:${mount.id}:${inode.toString(16)}`
   const found = await mount.driver.lookup(caller, parentLink.parent, parentLink.name)
   if (found && found.inode.ino === inode) return found.entryVersion

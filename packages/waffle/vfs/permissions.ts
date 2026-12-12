@@ -24,7 +24,7 @@ export function checkInodeAccess(
   requested: number,
   mountFlags: MountFlags,
 ): void {
-  if ((requested & ACCESS_WRITE) !== 0 && mountFlags.readOnly) {
+  if ((requested & ACCESS_WRITE) !== 0 && (mountFlags.readOnly || inode.readOnly)) {
     throw new VfsErrnoError(Errno.EROFS, "Read-only filesystem")
   }
   if ((requested & ACCESS_EXEC) !== 0 && inode.kind !== NodeKinds.DIRECTORY && mountFlags.noexec) {
