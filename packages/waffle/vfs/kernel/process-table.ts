@@ -134,7 +134,7 @@ export type StageFileAction =
       readonly wasiRightsInheriting?: bigint
       /** Live staged kernel fd proving root (`/`) namespace authority at this action. */
       readonly rootFd?: number
-      /** Guest descriptor number receiving this open, tracked for later `/dev/fd/N` lookups. */
+      /** Guest number to hide during lookup and rebind on success in exact descriptor mode. */
       readonly guestFd?: number
     }
   | { readonly kind: "close"; readonly fd: number }
@@ -795,13 +795,11 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`)
     }
     this.requireStageRootAuthority(staged, action.rootFd)
-    // addopen closes the guest number before resolving aliases such as /dev/fd/N.
-    // The planner gives a shared binding a fresh slot, so only a reused slot can be live.
-    if (action.guestFd !== undefined) {
-      runState.guestFds.delete(action.guestFd)
-      staged.fds.closeIfCurrent(action.targetFd)
-      runState.wasiRightsByKfd.delete(action.targetFd)
-    }
+    // Every staged open closes its kernel target before lookup. Only exact
+    // actions also have a guest number to hide from aliases such as /dev/fd/N.
+    if (action.guestFd !== undefined) runState.guestFds.delete(action.guestFd)
+    staged.fds.closeIfCurrent(action.targetFd)
+    runState.wasiRightsByKfd.delete(action.targetFd)
     const requestedRights = action.rights ?? openRightsForAccess(action.options.access)
     const defaultWasi = openRequestedWasiRights(action.options.access, RIGHTS_ALL | RIGHTS_SET_MODE)
     const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base

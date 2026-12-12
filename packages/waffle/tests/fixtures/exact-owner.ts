@@ -174,6 +174,14 @@ export async function createExactOwnerHarness(options?: {
     spawns,
     ports,
     rootTransport,
+    processOwner: {
+      lane: area.lane,
+      body: area.body,
+      doorbell,
+      fault: new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+      // These tests stop at the launch message, before page-side attachment adoption.
+      attachments: { postMessage() {} },
+    },
     pipeRegistry,
     ttyTable,
     ttyTableView,
