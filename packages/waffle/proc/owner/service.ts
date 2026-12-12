@@ -449,10 +449,7 @@ export class ProcessOwnerService {
         }
         // The page's request is unchecked: only the literal `true` asks to retire the row.
         const retire: unknown = message.retire
-        // A final report can outrun the doorbell. Read it before making the row collectible.
-        for (const image of this.images.values()) {
-          if (image.root === root && image.handle.pid === message.pid) image.lane.sampleUsage?.()
-        }
+        this.sampleProcessUsage(root, message.pid)
         const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true)
         this.postPageMessage({
           type: OwnerPageType.PROCESS_CONFIRMED,
@@ -464,6 +461,13 @@ export class ProcessOwnerService {
         })
         return
       }
+    }
+  }
+
+  /** A final report can outrun the doorbell. Sample every image before its row is collectible. */
+  private sampleProcessUsage(root: OwnerRoot, pid: number): void {
+    for (const image of this.images.values()) {
+      if (image.root === root && image.handle.pid === pid) image.lane.sampleUsage?.()
     }
   }
 
