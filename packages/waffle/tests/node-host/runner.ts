@@ -3,6 +3,7 @@
 // package, and every service runs from the package's production Worker entries.
 import { spawnSync } from "node:child_process"
 import { readFile } from "node:fs/promises"
+import { availableParallelism } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
@@ -433,7 +434,10 @@ async function libcFixture(fixture: NodeHostLibcFixture): Promise<string[]> {
   const source = Uint8Array.from(Buffer.from(fixture.wasm, "base64"))
   const runtime = await guestRuntime(workers(), { [path]: source })
   try {
-    const result = await runtime.run(path, [], { deadlineMs: LIBC_DEADLINE_MS })
+    const result = await runtime.run(path, [], {
+      deadlineMs: LIBC_DEADLINE_MS,
+      env: { WAFFLE_TEST_CPUS: String(availableParallelism()) },
+    })
     const stdout = decoder.decode(result.stdout.bytes)
     const stderr = decoder.decode(result.stderr.bytes)
     const failures: string[] = []

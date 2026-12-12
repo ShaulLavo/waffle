@@ -264,12 +264,15 @@ test("the kernel's /proc lists the machine-wide entries and counts time on the c
   expect(await listing(call, "/proc/sys")).toEqual(["kernel"])
   expect(await listing(call, "/proc/sys/kernel")).toEqual(["osrelease", "pid_max"])
   expect((await text("/proc/meminfo")).split("\n")[0]).toBe(meminfoLine("MemTotal", memoryBytes))
-  // The kernel's own limits, which libc reports too: its pid limit, libc's release and one CPU.
   expect(await text("/proc/sys/kernel/pid_max")).toBe(`${KERNEL_PID_MAX}\n`)
-  expect(await text("/proc/sys/kernel/osrelease")).toBe("0.0.0\n")
-  expect(await text("/proc/cpuinfo")).toBe("processor\t: 0\n\n")
+  expect(await text("/proc/sys/kernel/osrelease")).toBe("6.12.0\n")
+  const cpus = Array.from({ length: navigator.hardwareConcurrency }, (_, cpu) => cpu)
+  expect(await text("/proc/cpuinfo")).toBe(cpus.map((cpu) => `processor\t: ${cpu}\n\n`).join(""))
   // Boot is the kernel clock's origin, and a process's start comes before the uptime read after it.
   const stat = await text("/proc/stat")
+  expect(Array.from(stat.matchAll(/^cpu[0-9]+/gm), (match) => match[0])).toEqual(
+    cpus.map((cpu) => `cpu${cpu}`),
+  )
   expect(stat).toContain(`\nbtime ${Math.floor(performance.timeOrigin / 1000)}\n`)
   const own = await text("/proc/1/stat")
   const startTicks = Number(own.slice(own.lastIndexOf(") ") + 2).split(" ")[19])

@@ -12,6 +12,7 @@ import {
   type FileStat,
   type LockWaitControl,
   type FileSystem,
+  type KernelSystemInfo,
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
@@ -68,6 +69,7 @@ import {
   joinRel,
   mapErrno,
   preopenPath,
+  querySystemInfo,
   splitParentAndLeaf,
   wasiErrors,
   type OpenedFd,
@@ -235,6 +237,10 @@ export class VfsWasiFileSystem implements FileSystem {
     }
     this.resetCwdScope()
     return 0
+  }
+
+  systemInfo(): KernelSystemInfo | number {
+    return querySystemInfo(this.client)
   }
 
   getcwd(): string | number {

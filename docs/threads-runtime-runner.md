@@ -37,6 +37,11 @@ reads `note` there, writes `R` to stderr and waits on stdin. The page moves the 
 `/after`, puts a different file at the old path and replies with `G`. The waiting thread checks
 its cwd, reads the original file again and renames it. The page checks both files.
 
+The second C thread calls both processor-count queries in `sysconf` and reads the kernel
+release with `uname`. The runner checks the CPU rows in `/proc/cpuinfo` and `/proc/stat` against
+the host's available CPU count, then supplies that count and `/proc/sys/kernel/osrelease` to the
+guest for comparison.
+
 The C pair also drops file creation and inherited write access from the root preopen. A thread
 uses `posix_spawn` to start a child that can still read the moved file but cannot create a file
 through either the preopen or the cwd. The runner checks both processes' backing retirement.
