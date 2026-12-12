@@ -144,6 +144,7 @@ export const RUNTIME_FS_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> =
 export const RUNTIME_PROC_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> = new Map([
   ["getpid", fn([])],
   ["process_id", fn([])],
+  ["thread_id", fn([])],
   ["parent_process_id", fn([])],
   ["cwd", fn([I32, I32])],
   ["exec_access", fn([I32, I32, I32, I32])],

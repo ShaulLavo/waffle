@@ -124,7 +124,7 @@ class IdentityFixtureWorker {
           const code = preview1Executor.run(context, exited)
           const memory = context.instance.exports.memory
           if (!(memory instanceof WebAssembly.Memory)) throw new Error("missing guest memory")
-          observations.push(Array.from(new Uint32Array(memory.buffer, 0, 7)))
+          observations.push(Array.from(new Uint32Array(memory.buffer, 0, 8)))
           return code
         },
       },
@@ -284,7 +284,7 @@ test.each([
     expect(adapterContexts).toEqual(entered)
     expect(requests[0]!.hostIdentity).toEqual(host)
     expect(observations).toEqual([
-      [host.uid, host.euid, root, host.hostname.charCodeAt(0), child, child, root],
+      [host.uid, host.euid, root, host.hostname.charCodeAt(0), child, child, root, child],
     ])
   },
 )
@@ -293,7 +293,9 @@ test("unconfigured page preserves ancestry but guest host metadata is unsupporte
   const { root, child } = await runChild()
   expect(entered).toEqual([{ pid: child, parentPid: root, host: null }])
   expect(requests[0]!.hostIdentity).toBeNull()
-  expect(observations).toEqual([[0xffff_ffc6, 0xffff_ffc6, root, 0xffff_ffc6, child, child, root]])
+  expect(observations).toEqual([
+    [0xffff_ffc6, 0xffff_ffc6, root, 0xffff_ffc6, child, child, root, child],
+  ])
 })
 
 test("externally launched roots use the page snapshot and their actual zero parent", async () => {
@@ -317,7 +319,7 @@ test("externally launched roots use the page snapshot and their actual zero pare
   await Promise.all(completions)
   expect(entered).toEqual([{ pid: transport.pid, parentPid: 0, host: hostIdentity }])
   expect(observations).toEqual([
-    [8005, 9006, 0, "r".charCodeAt(0), transport.pid, transport.pid, 0],
+    [8005, 9006, 0, "r".charCodeAt(0), transport.pid, transport.pid, 0, transport.pid],
   ])
 })
 
@@ -355,5 +357,7 @@ test("thread guests read their copied logical pair while getpid keeps the execut
   const { root, child } = await runChild(undefined, "thread")
   expect(entered[0]).toMatchObject({ pid: child, parentPid: root })
   expect(logical).toEqual([{ pid: root, parentPid: 0 }])
-  expect(observations).toEqual([[0xffff_ffc6, 0xffff_ffc6, root, 0xffff_ffc6, child, root, 0]])
+  expect(observations).toEqual([
+    [0xffff_ffc6, 0xffff_ffc6, root, 0xffff_ffc6, child, root, 0, child],
+  ])
 })

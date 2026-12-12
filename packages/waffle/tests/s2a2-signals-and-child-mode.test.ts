@@ -329,6 +329,7 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   const imp = abi.imports as Record<string, (...args: number[]) => number>
   // Identity
   expect(imp.getpid!()).toBe(childPid)
+  expect(imp.thread_id!()).toBe(childPid)
   expect(imp.process_id!()).toBe(childPid)
   expect(imp.parent_process_id!()).toBe(parentPid)
   // ECHILD rows (against live siblingPid)
@@ -470,6 +471,7 @@ test("Gate 6: all 4 child-mode +1 terminal landing triggers, post-landing traps,
   expect(imp.kill!(childPid, Signal.SIGTERM)).toBe(1)
   expect(lastForkExit).toEqual({ kind: "signaled", code: Signal.SIGTERM })
   // Post-landing trap on every non-restore ProcessABI import!
+  expect(() => imp.thread_id!()).toThrow(/pending fork landing/)
   expect(() => imp.getpid!()).toThrow(/pending fork landing/)
   expect(() => imp.signal!(Signal.SIGTERM, 0)).toThrow(/pending fork landing/)
 

@@ -116,7 +116,7 @@ import {
   type PosixTeardownMode,
   PosixTeardownKind,
 } from "./worker/stdio.js"
-import type { ProcessABI } from "../proc/abi.js"
+import type { ProcessABI, SecondaryTask } from "../proc/abi.js"
 
 import { ExecutableFormatError } from "../proc/start-failure.js"
 
@@ -223,7 +223,10 @@ function startPermitted(
   req: RuntimeWorkerRequest,
   runtimeState: RuntimeWorkerState | null,
   checkFatal: () => void,
+  secondaryTask: SecondaryTask | undefined,
 ): boolean {
+  if (req.threadEntry && (!secondaryTask || !req.parkLane || !req.processOwner))
+    throw new Error("secondary thread requires a process and an owner start permit")
   if (!req.parkLane || !req.processOwner) return true
   const stopped = () => {
     checkFatal()
@@ -233,7 +236,10 @@ function startPermitted(
     runtimeState && req.runtimeProcess
       ? { row: runtimeState, generation: req.runtimeProcess.generation }
       : undefined
-  if (awaitImageStart(req.parkLane, epoch, stopped)) return true
+  if (awaitImageStart(req.parkLane, epoch, stopped)) {
+    secondaryTask?.bind(req.parkLane)
+    return true
+  }
   checkFatal()
   if (runtimeState && isArbiterExiting(runtimeState.signals.arbiter)) return false
   throw new Error("the process owner refused this image's start")
@@ -1307,13 +1313,14 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       memorySampler?.bind(memory)
     }
     const bindingsContext: WorkerBindingsContext<R> = { ...context, wasi }
+    let secondaryTask: SecondaryTask | undefined
     if (req.runtimeProcess) {
       const ttyTransport = () => runtimeProcess!.ttyTransport()
       const [
         ttyRelay,
         { createFilesystemDescriptorCodec },
         { WorkerPipeHost },
-        { ProcessABI, ProcessSignalExit },
+        { ProcessABI, ProcessSignalExit, SecondaryTask },
         { createRuntimeTerminalCodec, installRuntimeTerminals },
       ] = await processModules!.host
       if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
@@ -1365,9 +1372,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       executor.beforeBindings?.(bindingsContext)
       if (done) return
       adoptStdio(wasi.descriptors, discardedStdio)
-      // The spawn bindings are the main image's: a thread image finds them in the kernel table,
-      // and installing them again would replace the descriptors its siblings hold.
-      if (!req.threadEntry) runtimeProcess.installBindings()
+      // Only the row's main image installs its spawn bindings. A secondary shares that
+      // descriptor table but gets its own public task once the owner grants its start.
+      if (req.threadEntry) secondaryTask = new SecondaryTask(runtimeProcess.pid)
+      else runtimeProcess.installBindings()
       startStep(memorySampler, "bindings-installed")
       const { observedPoll, wait } = processPollWait(recording, {
         entered: () => started,
@@ -1384,6 +1392,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         descriptors: wasi.descriptors,
         fs,
         pid: runtimeProcess.pid,
+        secondaryTask,
         processIdentity: runtimeProcess.processIdentity,
         service: runtimeProcess,
         signals: runtimeProcess.signals,
@@ -1414,7 +1423,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     socketNetwork = await attachWorkerSockets(req.network, wasi, checkActive, checkIoActive)
     if (executor.kind === "host") {
-      if (!startPermitted(req, runtimeState, checkFatal)) return
+      if (!startPermitted(req, runtimeState, checkFatal, secondaryTask)) return
       // No realm error listeners: finish() reaps the identity, which only run() may allow
       // after it has stopped its helpers. Errors outside run() stay worker failures.
       finish({ code: await executor.run(hostProgramContext(bindingsContext, bindMemory, enter)) })
@@ -1423,7 +1432,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     await installWorkerLibcProfile(wasi, req.module, checkActive)
     inherited = wasi.descriptors.inheritable()
     // The last step before guest code: bootstrap above overlaps the owner's permit decision.
-    if (!startPermitted(req, runtimeState, checkFatal)) return
+    if (!startPermitted(req, runtimeState, checkFatal, secondaryTask)) return
     // From its grant a thread image's failure is its process's outcome, as any image's is.
     started = req.threadEntry !== undefined
     /** Run the guest: a thread image enters `wasi_thread_start`, a main image its command. */

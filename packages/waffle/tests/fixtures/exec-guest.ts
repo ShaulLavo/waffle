@@ -193,7 +193,9 @@ export function execTargetGuest(
     .map(([key, value]) => `${key}=${value}\0`)
     .join("")
   const output = encoder.encode("exec-ok\n")
+  const threadId = 14
   const ops = equals(call(0), pid).concat(
+    equals(call(threadId), pid),
     equals(integer(9).concat(call(2)), -8),
     equals(integer(0).concat(call(2)), -EBADF),
     equals(integer(2).concat(call(2)), -8),
@@ -281,6 +283,7 @@ export function execTargetGuest(
       ["wasi_snapshot_preview1", "fd_read", 4],
       ["runtime_proc", "fill_stdio", 1],
       ["runtime_proc", "inherited_fd", 1],
+      ["runtime_proc", "thread_id", 0],
     ],
     ops,
     [

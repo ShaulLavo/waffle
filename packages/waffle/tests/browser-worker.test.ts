@@ -1,6 +1,7 @@
 import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js"
 import { fileURLToPath } from "node:url"
 import { captureNativeReturn } from "../proc/observation.js"
+import { compileWat } from "./fixtures/preview1-runtime.js"
 import { WasiExit } from "../core/wasi.js"
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js"
 import { controlLoad, controlStore } from "../proc/control.js"
@@ -8,6 +9,7 @@ import { compileInterruptible } from "../interrupt/loader.js"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import {
   bootstrap,
+  preview1Executor,
   RuntimeWorkerSignal,
   type RuntimeWorkerMessage,
   type RuntimeWorkerRequest,
@@ -1098,6 +1100,23 @@ test("raw-source worker fatal checkpoints stop a CPU loop without consuming hand
   expect(result.messages.filter((message) => message.type === "exit")).toMatchObject([
     { code: 137, signal: 9 },
   ])
+})
+
+test("a signal-only Worker offers no thread identity", async () => {
+  const bytes = await compileWat(
+    "no-process",
+    `(module
+    (import "runtime_proc" "thread_id" (func $id (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start") (drop (call $id))))`,
+  )
+  const result = await fixture(preview1Executor, { module: new WebAssembly.Module(bytes) })
+  expect(result.messages).toContainEqual(
+    expect.objectContaining({
+      type: "error",
+      message: expect.stringContaining("unsupported import runtime_proc.thread_id"),
+    }),
+  )
 })
 
 function cwdSource(): Uint8Array<ArrayBuffer> {
