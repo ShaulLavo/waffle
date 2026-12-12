@@ -278,11 +278,8 @@ test("rejects crossing records, malformed padding, repeated padding and truncate
   expect(() => completion.ring.readInto(new Uint8Array(16))).toThrow("truncated")
 })
 
-test("seeded malformed lengths have bounded, deterministic read outcomes", () => {
-  let seed = 0x734ac017
-  for (let index = 0; index < 256; index++) {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-    const length = seed % 40
+test("all lengths through one alignment past capacity have deterministic read outcomes", () => {
+  for (let length = 0; length <= 40; length++) {
     const { ring, cells, data } = setup()
     cells[0] = 32
     data.setUint32(0, 17, true)

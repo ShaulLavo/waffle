@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include "libc-fixture.h"
 
@@ -19,6 +21,8 @@ static void expect_name(int fd, const char *expected) {
 static void refused(int fd, int error) {
   errno = 0;
   check(write(fd, "other", 5) == -1 && errno == error, "refuse other comm");
+  errno = 0;
+  check(write(fd, "", 0) == -1 && errno == error, "refuse empty write to other comm");
 }
 
 static void child_main(int inherited) {
@@ -27,8 +31,16 @@ static void child_main(int inherited) {
   check(fd >= 0, "open self comm");
   expect_name(fd, "parent\n");
   check(ftruncate(fd, 7) == 0, "ftruncate comm");
+  struct stat st;
+  check(fstat(fd, &st) == 0 && st.st_size == 0, "comm size after ftruncate");
   check(truncate(self, 0) == 0, "truncate comm");
   expect_name(fd, "parent\n");
+  struct iovec empty = {.iov_base = "", .iov_len = 0};
+  check(writev(fd, &empty, 1) == 0, "empty writev");
+  expect_name(fd, "parent\n");
+  check(write(fd, "", 0) == 0, "clear self comm");
+  expect_name(fd, "\n");
+  say("empty live EINVAL self cleared\n");
   check(write(fd, "short\0tail", 10) == 10, "embedded NUL");
   expect_name(fd, "short\n");
   say("live EINVAL short\n");
@@ -93,6 +105,7 @@ int main(void) {
   check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 3,
         "reap child");
   refused(held, ESRCH);
+  say("empty reaped ESRCH\n");
   check(open(path, O_RDONLY) < 0 && errno == ENOENT, "reaped path");
   expect_name(parent, "parent\n");
   check(close(held) == 0 && close(parent) == 0, "close comm");

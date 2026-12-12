@@ -4,8 +4,10 @@ import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
 import {
   arrayAppend,
   atomicsAdd,
+  atomicsLoad,
   atomicsNotify,
   ErrorConstructor,
+  Int32ArrayConstructor,
   isSharedArrayBuffer,
   DataViewConstructor,
   Uint8ArrayConstructor,
@@ -48,6 +50,8 @@ import {
 } from "./abi/poll.js"
 export type { PollSubscription, PollWakeRegistration }
 import { EINTR, EPIPE } from "../core/control/errno.js"
+import { MAIN_IMAGE, ParkLaneWord } from "../core/control/park-lane.js"
+import { PID_MAX } from "./identity.js"
 import { ExecutionUnwind } from "../core/unwind.js"
 import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js"
 import { type ControlCells, controlLoad, controlWait } from "./control.js"
@@ -184,6 +188,11 @@ export interface ProcessService extends TimerService {
   kill(pid: number, signal: number): void
   killJob(job: number, signal: number): void
   jobOf(pid: number): number
+  /**
+   * The caller image's public task ID for local thread `selector` in its current thread set, or
+   * a negated errno. Without it, `thread_id_of` returns ENOSYS.
+   */
+  threadIdOf?(selector: number): number
   defaultSignal(pid: number, signal: number): void
   /** Privileged local services check guest authority; broker clients are already caller-bound. */
   canSignal?(callerPid: number, targetPid: number): boolean
@@ -242,8 +251,32 @@ export interface ProcessChildMode {
   readonly exec: (request: ExecRequest) => number
 }
 
+/** A shared secondary installs its imports before the owner grants its start. */
+export class SecondaryTask {
+  #id = MAIN_IMAGE
+
+  constructor(private readonly executionId: number) {}
+
+  /** Only the launcher calls this, after checking the grant and the image epoch. */
+  bind(lane: SharedArrayBuffer): void {
+    if (this.#id !== MAIN_IMAGE) throw new ErrorConstructor("secondary task already bound")
+    const id = atomicsLoad(new Int32ArrayConstructor(lane), ParkLaneWord.SECONDARY_TASK)
+    // The same monotonic allocator issued the row's execution ID before this task.
+    if (id <= this.executionId || id >= PID_MAX)
+      throw new ErrorConstructor("invalid secondary task ID")
+    this.#id = id
+  }
+
+  get id(): number {
+    if (this.#id === MAIN_IMAGE) throw new ErrorConstructor("secondary task has no start grant")
+    return this.#id
+  }
+}
+
 export interface ProcessABIOptions {
   processIdentity: LogicalProcessIdentity
+  /** Only shared secondaries need a separate task. Each row's main image uses pid. */
+  secondaryTask?: SecondaryTask
   memory: WebAssembly.Memory | (() => WebAssembly.Memory)
   descriptors: DescriptorTable
   fs: FileSystem
@@ -375,6 +408,7 @@ export class ProcessABI {
       spawnDiagnostic: "",
     }
     const processIdentity = snapshotLogicalProcessIdentity(options.processIdentity)
+    const { pid: executionId, secondaryTask } = options
     this.processIdentity = processIdentity
     this.signalBackend = createManagedSignalBackend({
       service: options.service,
@@ -413,6 +447,17 @@ export class ProcessABI {
         this.assertNotLanding()
         return this.childMode ? this.childMode.childPid : processIdentity.pid
       },
+      thread_id: () => {
+        this.assertNotLanding()
+        if (this.childMode) return this.childMode.childPid
+        return secondaryTask ? secondaryTask.id : executionId
+      },
+      // A borrowed fork child has no thread set of its own and never resolves the parent's.
+      thread_id_of: (selector) =>
+        this.result(() => {
+          if (this.childMode || !options.service.threadIdOf) return -NOSYS
+          return options.service.threadIdOf(selector!)
+        }),
       parent_process_id: () => {
         this.assertNotLanding()
         return this.childMode ? this.childMode.parentLogicalPid : processIdentity.parentPid

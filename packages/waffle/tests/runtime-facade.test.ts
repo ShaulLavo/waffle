@@ -300,6 +300,38 @@ test("shared runtime reports its browser capability requirement and releases fai
   expect(create().disposed).toBe(false)
 })
 
+test("meminfo keeps publication and startup authority off the process host handle", async () => {
+  const { declareSharedMemoryPlatform, bytes } = await import("../memory/index.js")
+  const factory = processHost()
+  const runtime = create({
+    sharedMemory: declareSharedMemoryPlatform({
+      kind: "bounded",
+      budgetBytes: bytes(64 * 1024 ** 3),
+      counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+    }),
+    processHost(options) {
+      expect(Reflect.ownKeys(options.reservations)).toEqual([
+        "sizing",
+        "groups",
+        "sharedGuests",
+        "buffer",
+        "dataCapacity",
+        "ownsBuffer",
+        "expose",
+        "release",
+        "charge",
+        "retainAlias",
+        "admit",
+        "snapshot",
+        "check",
+        "dispose",
+      ])
+      return factory(options)
+    },
+  })
+  await runtime.processes()
+})
+
 test("process activation is lazy, shared, and adopts the runtime identity allocator", async () => {
   let calls = 0
   const factory = processHost()

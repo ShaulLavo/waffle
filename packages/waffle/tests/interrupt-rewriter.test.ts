@@ -469,6 +469,8 @@ test("rejects a spawn_error import with the wrong signature", () => {
 test("admits exact runtime_proc imports and rejects forged or malformed imports", () => {
   const imports = [
     ["process_id", type([], [0x7f])],
+    ["thread_id", type([], [0x7f])],
+    ["thread_id_of", type([0x7f], [0x7f])],
     ["parent_process_id", type([], [0x7f])],
     ["spawn", type([0x7f, 0x7f], [0x7f])],
     ["exec", type([0x7f, 0x7f], [0x7f])],
@@ -777,7 +779,19 @@ test("rejects an exec import with the wrong signature", () => {
   expect(() => rewriteInterrupts(input)).toThrow("invalid runtime_proc.exec signature")
 })
 
-for (const field of ["process_id", "parent_process_id"]) {
+test("rejects thread_id_of without its one i32 selector", () => {
+  for (const shape of [type([], [0x7f]), type([0x7f, 0x7f], [0x7f]), type([0x7e], [0x7f])]) {
+    validRefused(
+      binary(
+        types(shape),
+        section(2, vec([name("runtime_proc").concat(name("thread_id_of"), [0, 0])])),
+      ),
+      /invalid runtime_proc\.thread_id_of signature/,
+    )
+  }
+})
+
+for (const field of ["process_id", "thread_id", "parent_process_id"]) {
   test(`rejects malformed scalar signature for ${field}`, () => {
     validRefused(
       binary(

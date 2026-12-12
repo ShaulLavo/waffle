@@ -141,6 +141,7 @@ export const OwnerRequestKind = objectFreeze({
   THREAD_SPAWN: ThreadOwnerRequestKind.THREAD_SPAWN,
   CONTINUATION_RESERVE: 34,
   CONTINUATION_FINISH: 35,
+  THREAD_ID_OF: ThreadOwnerRequestKind.THREAD_ID_OF,
 } as const)
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -1346,7 +1347,8 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       if (isTimerOwnerRequestKind(kind)) {
         return decodeTimerOwnerRequestFrame(kind, bytes, frameLength)
       }
-      if (isThreadOwnerRequestKind(kind)) return decodeThreadOwnerRequestFrame(bytes, frameLength)
+      if (isThreadOwnerRequestKind(kind))
+        return decodeThreadOwnerRequestFrame(kind, bytes, frameLength)
       throw malformed()
   }
 }

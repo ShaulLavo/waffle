@@ -205,12 +205,35 @@ export interface ManagedSignalBackendOptions {
 }
 
 /**
- * `signal_mask` for an image that takes no catchable signal: its mask always blocks every one, so
- * blocking more changes nothing and unblocking any is `EINVAL`.
+ * `signal_mask` for an own-memory member or its thread: the mask always blocks every catchable
+ * signal, so blocking more changes nothing and unblocking any is `EINVAL`.
  */
-function processWideMask(baseHow: number, set: bigint | undefined, old?: DataView): number {
+function memberMask(baseHow: number, set: bigint | undefined, old?: DataView): number {
   const mask = fixedSignalMask(baseHow, set)
   if (old) dataViewSetBigUint64(old, 0, mask, true)
+  return 0
+}
+
+/**
+ * `signal_mask` for a shared secondary: the owner keeps the thread's own mask. The process mask,
+ * which the main image owns and delivery reads, never changes, so nothing is dispatched here.
+ */
+function threadOwnMask(
+  host: ManagedSignalBackendOptions,
+  baseHow: number,
+  set: bigint | undefined,
+  old?: DataView,
+): number {
+  if (!host.service.signalMask)
+    throw new ProcessError(ProcessErrno.NOTSUP, "a thread's signal mask needs its process owner")
+  let previous: bigint
+  try {
+    previous = host.service.signalMask(host.pid, baseHow, set)
+  } catch (error) {
+    host.checkFatal()
+    throw error
+  }
+  if (old) dataViewSetBigUint64(old, 0, previous, true)
   return 0
 }
 
@@ -481,7 +504,8 @@ export function createManagedSignalBackend(
       const old = oldPtr === 0 ? undefined : host.view(oldPtr, SIGSET_BYTES)
       const set =
         setPtr === 0 ? undefined : dataViewGetBigUint64(host.view(setPtr, SIGSET_BYTES), 0, true)
-      if (processWide) return processWideMask(baseHow, set, old)
+      if (member) return memberMask(baseHow, set, old)
+      if (processWide) return threadOwnMask(host, baseHow, set, old)
       const { result } = applyManagedMaskSet(host, baseHow, set, oldPtr, old, defaultSignal)
       if (result !== 0) return result
       if (set !== undefined && !noDispatch) dispatchIfDeliverable()

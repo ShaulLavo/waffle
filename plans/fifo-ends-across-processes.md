@@ -1,6 +1,6 @@
 # FIFO ends across processes
 
-Status: Approved. Section 1 is on `main`; sections 2 to 4 remain.
+Status: Approved. Sections 1 and 2 are covered. Sections 3 and 4 remain.
 
 FIFO open serves every FIFO end through the fs kernel. Exec, spawn and fork carry a FIFO end by its
 kernel slot, as they carry a relayed plain-pipe end, so the end works in a child, an exec successor
@@ -26,21 +26,29 @@ endpoint token.
 
 ## 2. `addopen` closes first
 
-`applyExactOpen` (`proc/owner/exact-stage.ts`) emits the release of the target's old binding before
-its `OPEN` action: a `CLOSE` of the old kernel fd through `releaseKernelFdRef`, a `GUEST_CLOSE` for a
-page-pipe or deferred-pipe binding, and, when a single-reference VFS slot is reused in place, a
-`CLOSE` of that fd before the `OPEN` at the same number. The kernel's `installAt` then never replaces
-a live slot on an open, which a FIFO open that parks would otherwise need.
+The staged child drops the target guest number before path lookup. Opening `/dev/fd/9` into fd 9
+fails with `ENOENT` even after `dup2(9, 8)`. Opening `/dev/fd/8` into fd 9 still succeeds. The parent
+keeps its descriptors.
 
-Test: `addopen` close-first through `planExactStage`, with a pipe-bound target and a dup-shared
-target, against the native oracle.
+A shared kernel slot stays open for the other bindings. A sole binding releases its description
+before lookup and reuses the same slot even when the table is full. The kernel checks the root preopen
+before releasing the old slot, even when replacing that preopen. Later path actions still need
+a live root preopen.
+
+`tests/spawn-addopen.test.ts` checks the plan and submits actions through the process owner.
+`tests/fixtures/libc-posix-spawn-exec.c` compares the pipe cases with Linux `posix_spawn` and
+checks that both child writers reach the parent before end of file.
 
 ## 3. Tests through real programs
 
-- On the default launcher, a guest spawns a child with a FIFO reader as its stdin, and the child
-  reads the writer's bytes and then end of file. The page's descriptor codec, which registers a
-  guest's spawn, refuses an endpoint token today ("endpoint import requires a relaying lane"), so
-  this lands once that codec records the token for the child's lane to adopt.
+The default launcher case is covered in `tests/wasi-libc.test.ts`. The parent opens both FIFO
+ends, unlinks the path and spawns a child with the reader as stdin. After closing its own reader,
+the parent writes the payload and closes the last writer. The child checks the bytes and EOF.
+The page records the endpoint passively and the child’s filesystem lane serves it. The same
+`libc-pipe-fstat.c` fixture runs on Linux, Node and the three browser engines.
+
+Still open:
+
 - `cat < fifo` in bash reads a writer's bytes, and `exec 3<fifo; child` reads through fd 3.
 - A spawn file action that opens a FIFO (`posix_spawn_file_actions_addopen`) parks until a writer
   arrives, as Linux's does in the child.

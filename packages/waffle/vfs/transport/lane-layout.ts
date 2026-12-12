@@ -638,6 +638,11 @@ export class VfsOwnerLostError extends Error {
   }
 }
 
+export interface CreatorLane {
+  readonly laneId: number
+  readonly generation: number
+}
+
 export interface LaneView {
   readonly laneId: number
   readonly sab: SharedArrayBuffer

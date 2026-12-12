@@ -41,6 +41,8 @@ async function machine(afterSample?: (parked: boolean) => void) {
   cleanup.push(() => dispatcher.close())
   const source = new ProcfsSource(table, undefined, undefined, clock, {
     counts: () => dispatcher.activity.counts(),
+    secondary: (context, tid) => dispatcher.activity.secondary(context, tid),
+    writer: (context, signal) => dispatcher.activity.writer(context, signal),
     taskParked(context, secondary, reader) {
       const parked = dispatcher.activity.taskParked(context, secondary, reader)
       afterSample?.(parked)
@@ -69,12 +71,16 @@ async function machine(afterSample?: (parked: boolean) => void) {
       await fd.close()
     }
   }
-  const attach = (park?: SharedArrayBuffer, contextKey = 1) => {
+  const attach = (park?: SharedArrayBuffer, contextKey = 1, creatorKey?: number) => {
     const { view, ownerEpoch } = supervisor.admitLane()
     const { port1, port2 } = new MessageChannel()
-    cleanup.push(() => port2.close())
+    cleanup.push(
+      () => port2.close(),
+      () => port1.close(),
+    )
     const caller = { ...ROOT_CALLER, contextKey }
-    dispatcher.attachLane(view, port1, { caller, park })
+    const creator = creatorKey === undefined ? undefined : { laneId: creatorKey, generation: 1 }
+    dispatcher.attachLane(view, port1, { caller, park, creator })
     const guest = new VfsGuestClient({
       laneId: view.laneId,
       sab: view.sab,
@@ -87,9 +93,9 @@ async function machine(afterSample?: (parked: boolean) => void) {
   }
   let nextTask = 100
   const threads = new OwnerThreads({ allocateTaskId: () => nextTask++, jobStopped: () => false })
-  const image = (context = 1) => {
+  const image = (context = 1, creatorKey?: number) => {
     const parkLane = new SharedArrayBuffer(PARK_LANE_BYTES)
-    const guest = attach(parkLane, context)
+    const guest = attach(parkLane, context, creatorKey)
     const key = guest.view.laneId
     const words = new Int32Array(parkLane)
     const publish = (value: number) => Atomics.store(words, ParkLaneWord.ACTIVITY, value)
@@ -102,13 +108,15 @@ async function machine(afterSample?: (parked: boolean) => void) {
       finish: () => publish(IMAGE_INACTIVE),
     }
   }
+  const mains = new Map<number, number>()
   const main = (handle = rows.root, context = 1) => {
     const lane = image(context)
     threads.registerMain({ ...lane, handle, generation: 1 })
+    mains.set(context, lane.key)
     return lane
   }
-  const spawn = (handle = rows.root, context = 1) => {
-    const lane = image(context)
+  const spawn = (handle = rows.root, context = 1, creator = mains.get(context)) => {
+    const lane = image(context, creator)
     const thread = threads.bindThread(threads.reserveThread(handle, 1), lane)
     const words = new Int32Array(lane.parkLane)
     expect(Atomics.load(words, ParkLaneWord.PERMIT)).toBe(PermitState.PENDING)
@@ -227,6 +235,7 @@ test("process state follows the leader, each task follows its own wait, and stop
   first.park()
   await m.check("1", "R (running)", 0)
   await m.check("1/task/100", "S (sleeping)", 1)
+  await m.check("100", "S (sleeping)", 0)
   m.rows.setRunState(m.rows.root, RunState.SLEEPING)
   await m.check("1/task/1", "S (sleeping)", 1)
   m.rows.setRunState(m.rows.root, RunState.STOPPED)
@@ -360,10 +369,10 @@ test("a typed task's exec or exit invalidates its sampled state even with an unc
   })
   m.rows.bindContext(typed, 20)
   m.main(typed, 20).park()
-  const read = () => m.source.getProcess(9, { task: true, sampleState: true })
+  const read = () => m.source.getProcess(9, { sampleState: true })
   expect(read()?.state).toBe("S")
   change = () => m.rows.bindContext(typed, 21)
-  expect(read()?.state).toBe("R")
+  expect(read()).toBeUndefined()
   m.rows.bindContext(typed, 20)
   change = () => m.rows.exit(typed)
   expect(read()).toBeUndefined()
@@ -418,4 +427,49 @@ test("only the task reading its own state is running during a fused or shared de
   } finally {
     await leader.guest.closeFd(fd)
   }
+})
+
+test("every live sibling writes through its own lane and loses that authority at retirement", async () => {
+  const m = await machine()
+  const main = m.main()
+  const first = m.spawn()
+  const other = m.spawn()
+  const leaderFd = await main.guest.open("/proc/self/comm", { access: "write" })
+  const memberFd = await first.guest.open("/proc/100/comm", { access: "write" })
+  const bytes = (name: string) => new TextEncoder().encode(name)
+  await other.guest.write(memberFd, bytes("original\n\\\0hidden"))
+  await first.guest.write(leaderFd, bytes("leader"))
+  expect(await m.text("1/comm")).toBe("leader\n")
+  expect(await m.text("100/comm")).toBe("original\n\\\n")
+  expect(await m.text("1/task/100/status")).toStartWith("Name:\toriginal\\n\\\\\n")
+  expect(await m.text("101/comm")).toBe("\n")
+  const read = await m.engine.openPath("/proc/100/comm", { access: "read" }, ROOT_CALLER)
+  cleanup.push(() => read.close())
+  expect(await read.read(new Uint8Array(1))).toBe(1)
+  await main.guest.write(memberFd, bytes(""))
+  expect(await m.text("1/task/100/comm")).toBe("\n")
+  expect(new TextDecoder().decode(await readAllBytes(read))).toBe("riginal\n\\\n")
+  m.threads.retire(first.key)
+  await expect(first.guest.write(leaderFd, bytes("stale"))).rejects.toMatchObject({
+    errno: Errno.ESRCH,
+  })
+  await expect(other.guest.write(memberFd, bytes(""))).rejects.toMatchObject({ errno: Errno.ESRCH })
+  expect(await m.text("1/comm")).toBe("leader\n")
+  await main.guest.closeFd(memberFd)
+  await main.guest.closeFd(leaderFd)
+})
+
+test("an attachment must inherit from a current creator in the same context", async () => {
+  const m = await machine()
+  const leader = m.main()
+  const other = m.table.createProcess({ context: 8, task: { taskPid: 8 } })
+  const rejected = (context: number) => {
+    expect(() => m.image(context, leader.key)).toThrow(
+      expect.objectContaining({ errno: Errno.ESRCH }),
+    )
+  }
+  rejected(other.context)
+  await m.dispatcher.detachLaneSettled(leader.key)
+  rejected(1)
+  expect(m.source.getProcess(1)?.tids).toEqual([1])
 })

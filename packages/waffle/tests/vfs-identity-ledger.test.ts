@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
-import { SharedFilesystem } from "../browser/shared-fs.js"
+import { SharedFilesystem } from "../adapter/host.js"
+import { runtimeKernelWorker } from "../browser/shared-fs.js"
 import {
   SharedMemoryAdmissionError,
   SharedMemoryLedger,
@@ -17,7 +18,12 @@ import {
   VfsBacking,
   type VfsIdentity,
 } from "../vfs/runtime-bridge.js"
-import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js"
+import { FilesystemBuffers } from "../browser/shared-fs-lanes.js"
+import { registerSendOrThrowPost } from "../core/worker-post.js"
+import { kernelInitSent, VfsWorkerHostClient } from "../vfs/worker/host-client.js"
+import type { OwnedKernelInit } from "../vfs/worker/protocol.js"
+import { FakeLocks } from "./fixtures/fake-locks.js"
+import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -47,12 +53,17 @@ function withheldLedger(budgetBytes: number) {
   return { reservations: ledger.openRuntime(platform), collect }
 }
 
+function kernelSource(worker: object, embedder: boolean) {
+  const factory = () => worker as unknown as Worker
+  return embedder ? factory : runtimeKernelWorker(factory)
+}
+
 async function boundedFilesystem(embedderKernel = false) {
   const { reservations, collect } = withheldLedger(64 * 1024 * 1024)
   const Kernel = kernelWorkerClass()
   const kernel = new Kernel()
   const fs = new SharedFilesystem(
-    { storage: "memory", worker: () => kernel as unknown as Worker },
+    { storage: "memory", worker: kernelSource(kernel, embedderKernel) },
     undefined,
     reservations,
     embedderKernel,
@@ -73,6 +84,222 @@ async function boundedFilesystem(embedderKernel = false) {
 function ownCells(identity: VfsIdentity): SharedArrayBuffer[] {
   return [identity.sections, identity.revocations[1]!]
 }
+
+const WORD_BYTES = BigUint64Array.BYTES_PER_ELEMENT
+
+test("meminfo refunds a cancelled handshake with finalization withheld", async () => {
+  const { reservations } = withheldLedger(64 * 1024 ** 2)
+  cleanups.push(() => reservations.dispose())
+  const buffers = new FilesystemBuffers(reservations, true)
+  const posts: string[] = []
+  const worker = {
+    postMessage(message: { type: string }) {
+      posts.push(message.type)
+    },
+    terminate() {},
+  } as unknown as Worker
+  const { client, ready } = VfsWorkerHostClient.createForOwner(
+    { mounts: [], ...buffers.kernelMemory() },
+    worker,
+    new FakeLocks() as unknown as LockManager,
+  )
+  const cancelled = ready.catch((error: unknown) => error)
+  client.cancelUnsentStartup()
+  await client.stopOwnedWorker()
+  expect(await cancelled).toBeInstanceOf(Error)
+  expect(posts).toEqual(["holdLifetime"])
+  expect(reservations.snapshot().reservedBytes).toBe(WORD_BYTES)
+  buffers.releaseKernelMemory(kernelInitSent(client))
+  expect(reservations.snapshot().reservedBytes).toBe(0)
+})
+
+function refusingKernel(definite: boolean, embedder: boolean) {
+  const { reservations } = withheldLedger(64 * 1024 ** 2)
+  cleanups.push(() => reservations.dispose())
+  let refuseStop = !embedder
+  const worker = {
+    postMessage() {
+      throw new Error("init post refused")
+    },
+    terminate() {
+      if (refuseStop) throw new Error("stop failed")
+    },
+  }
+  if (definite) registerSendOrThrowPost(worker.postMessage)
+  const fs = new SharedFilesystem(
+    { worker: kernelSource(worker, embedder) },
+    undefined,
+    reservations,
+    embedder,
+  )
+  const before = reservations.snapshot().reservedBytes
+  const dispose = async () => {
+    refuseStop = false
+    // Only a possibly delivered init with a failed stop still owes a shutdown post.
+    if (!embedder && !definite) await expect(fs.dispose()).rejects.toThrow("init post refused")
+    else await fs.dispose()
+  }
+  cleanups.push(dispose)
+  return { fs, dispose, refund: () => before - reservations.snapshot().reservedBytes }
+}
+
+for (const definite of [true, false]) {
+  test(`meminfo accounts for a failed embedder init post (definite refusal ${definite})`, async () => {
+    const { fs, refund } = refusingKernel(definite, true)
+    await expect(fs.ready()).rejects.toThrow("init post refused")
+    expect(fs.stopped).toBe(true)
+    expect(refund()).toBe(definite ? WORD_BYTES : 0)
+  })
+
+  test(`meminfo holds possible mappings across a failed stop (definite refusal ${definite})`, async () => {
+    const { fs, dispose, refund } = refusingKernel(definite, false)
+    await expect(fs.ready()).rejects.toThrow("init post refused")
+    expect(fs.stopped).toBe(false)
+    expect(refund()).toBe(definite ? WORD_BYTES : 0)
+    await dispose()
+    expect(fs.stopped).toBe(true)
+    expect(refund()).toBe(WORD_BYTES)
+  })
+}
+
+for (const embedder of [true, false]) {
+  test(`meminfo retires only the init control at proven kernel exit (embedder ${embedder})`, async () => {
+    const { reservations, collect } = withheldLedger(64 * 1024 ** 2)
+    cleanups.push(() => reservations.dispose())
+    const Kernel = kernelWorkerClass()
+    const worker = new Kernel()
+    let counter: BigUint64Array<SharedArrayBuffer> | undefined
+    hookKernelRequests(worker.kernel).onRequest = (message) => {
+      if (message.type !== "init") return
+      const config: OwnedKernelInit = message.config
+      counter = config.reservedBytes
+    }
+    const fs = new SharedFilesystem(
+      { worker: kernelSource(worker, embedder) },
+      undefined,
+      reservations,
+      embedder,
+    )
+    cleanups.push(() => fs.dispose())
+    await fs.ready()
+    if (!counter) throw new Error("Missing kernel counter")
+    const before = reservations.snapshot().reservedBytes
+    expect(counter.buffer.byteLength).toBe(WORD_BYTES)
+    expect(counter.buffer.growable).toBe(false)
+    expect(reservations.ownsBuffer("control", counter.buffer)).toBe(true)
+    expect(Number(Atomics.load(counter, 0))).toBe(before)
+    // An embedder can change its copy without authorizing another byte on the page.
+    Atomics.store(counter, 0, 0n)
+    expect(reservations.snapshot().reservedBytes).toBe(before)
+    expect(() =>
+      reservations.buffer("control", { kind: "fixed-buffer", length: bytes(64 * 1024 ** 2) }),
+    ).toThrow(SharedMemoryAdmissionError)
+    const generalExposures: SharedArrayBuffer[] = []
+    const expose = reservations.expose
+    reservations.expose = (buffer) => {
+      generalExposures.push(buffer)
+      expose(buffer)
+    }
+    await fs.dispose()
+    expect(generalExposures).toEqual([])
+    expect(before - reservations.snapshot().reservedBytes).toBe(embedder ? 0 : WORD_BYTES)
+    collect(counter.buffer)
+    expect(before - reservations.snapshot().reservedBytes).toBe(WORD_BYTES)
+    const later = reservations.buffer("control", { kind: "fixed-buffer", length: bytes(1024) })
+    expect(Atomics.load(counter, 0)).toBe(0n)
+    reservations.release("control", later)
+  })
+}
+
+for (const [source, throws, owned] of [
+  ["embedder", false, false],
+  ["throwing embedder", true, false],
+  ["runtime", false, true],
+  ["throwing runtime", true, true],
+] as const) {
+  test(`meminfo public filesystem charges the retained init view by source (${source})`, async () => {
+    const { reservations, collect } = withheldLedger(64 * 1024 ** 2)
+    cleanups.push(() => reservations.dispose())
+    const Kernel = kernelWorkerClass()
+    const kernel = new Kernel()
+    let retained: SharedArrayBuffer | undefined
+    const post = kernel.postMessage.bind(kernel)
+    kernel.postMessage = (message) => {
+      if (message.type !== "init") return post(message)
+      const config: OwnedKernelInit = message.config
+      retained = config.reservedBytes?.buffer
+      if (throws) throw new Error("captured init")
+      post(message)
+    }
+    const factory = () => kernel as unknown as Worker
+    const worker = owned ? runtimeKernelWorker(factory) : factory
+    let reads = 0
+    const options = {
+      get worker() {
+        reads++
+        return worker
+      },
+    }
+    const fs = new SharedFilesystem(options, undefined, reservations)
+    cleanups.push(() => fs.dispose())
+    const before = reservations.snapshot().reservedBytes
+    if (throws) await expect(fs.ready()).rejects.toThrow("captured init")
+    else await fs.ready()
+    expect(reads).toBe(1)
+    if (!retained) throw new Error("Expected the owned init view")
+    const charge = reservations.charge("control", retained)!
+    await fs.dispose()
+    expect(charge.charged).toBe(!owned)
+    expect(before - reservations.snapshot().reservedBytes).toBe(owned ? WORD_BYTES : 0)
+    collect(retained)
+    expect(charge.charged).toBe(false)
+    expect(before - reservations.snapshot().reservedBytes).toBe(WORD_BYTES)
+  })
+}
+
+test("meminfo allocates a word only for a bounded ledger-issued handle", () => {
+  const platform = declareSharedMemoryPlatform({ kind: "unbounded" })
+  const ledger = new SharedMemoryLedger(platform)
+  const first = ledger.openRuntime(platform)
+  const second = ledger.openRuntime(
+    declareSharedMemoryPlatform({
+      kind: "bounded",
+      budgetBytes: bytes(1024),
+      counts: { fixedBuffer: false, sharedMemory: true, privateMemory: true },
+    }),
+  )
+  cleanups.push(
+    () => first.dispose(),
+    () => second.dispose(),
+  )
+  const adapter = { ...second }
+  expect(new FilesystemBuffers(first, false).kernelMemory()).toEqual({})
+  expect(new FilesystemBuffers(adapter, false).kernelMemory()).toEqual({ memoryBytes: 1024 })
+  expect(ledger.snapshot().holders).toEqual([])
+  const owned = new FilesystemBuffers(second, false)
+  expect(owned.kernelMemory().reservedBytes?.byteLength).toBe(WORD_BYTES)
+  expect(ledger.snapshot().reservedBytes).toBe(0)
+  expect(ledger.snapshot().holders.map((h) => h.declaredBytes)).toEqual([WORD_BYTES])
+  owned.releaseKernelMemory(false)
+  expect(ledger.snapshot().holders).toEqual([])
+})
+
+test("meminfo subscriptions belong to individual filesystems sharing one handle", () => {
+  const { reservations } = withheldLedger(64 * 1024 ** 2)
+  cleanups.push(() => reservations.dispose())
+  const first = new FilesystemBuffers(reservations, false)
+  const second = new FilesystemBuffers(reservations, false)
+  const a = first.kernelMemory().reservedBytes!
+  const b = second.kernelMemory().reservedBytes!
+  expect(a.buffer).not.toBe(b.buffer)
+  expect(Number(Atomics.load(a, 0))).toBe(2 * WORD_BYTES)
+  expect(Number(Atomics.load(b, 0))).toBe(2 * WORD_BYTES)
+  first.releaseKernelMemory(false)
+  expect(Number(Atomics.load(a, 0))).toBe(2 * WORD_BYTES)
+  expect(Number(Atomics.load(b, 0))).toBe(WORD_BYTES)
+  second.releaseKernelMemory(false)
+  expect(reservations.snapshot().reservedBytes).toBe(0)
+})
 
 test("a page filesystem charges its counter, owner states and identity cells, and releases them", async () => {
   const { reservations, fs, dispose, collect } = await boundedFilesystem()
@@ -166,7 +393,7 @@ test("a standalone mint rolls back its lane and cells, newest first, when its sl
 
 test("a startup refused before any Worker exists returns the filesystem's buffers without a receipt", () => {
   // Room for the filesystem-wide buffers and the root's cells, not for its lane.
-  const shared = VFS_IDENTITY_COUNTER_BYTES + VFS_OWNER_STATES_BYTES + VFS_CELL_BYTES
+  const shared = VFS_IDENTITY_COUNTER_BYTES + VFS_OWNER_STATES_BYTES + VFS_CELL_BYTES + WORD_BYTES
   const { reservations } = withheldLedger(shared + 2 * VFS_CELL_BYTES + VFS_LANE_BYTES - 1)
   let workers = 0
   for (let attempt = 0; attempt < 3; attempt++) {

@@ -50,8 +50,8 @@ export interface Holder {
   scope: "runtime" | "pooled" | "worker" | "ticket" | "shared-guest"
   readonly declaredBytes: number
   readonly chargedBytes: number
-  readonly value?: WeakRef<SharedArrayBuffer>
-  readonly memory?: WeakRef<WebAssembly.Memory>
+  value?: WeakRef<SharedArrayBuffer>
+  memory?: WeakRef<WebAssembly.Memory>
   receipts: number
   state: ChargeState
   exposed: boolean

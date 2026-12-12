@@ -31,8 +31,12 @@ async function awaitHeartbeatLoss(host: HostCase, owner: HostPeer, mode: string)
     while (await owner.script("return window.__heartbeatsDelivered < 1;")) await host.sleep(50)
     await owner.script("window.__dropHeartbeats = true;")
   }
-  // The host aborts this body when the peer misses its heartbeat budget; the case budget only
-  // bounds a hang, and its expiry fails with a different category.
+  return waitForPeerFailure(host)
+}
+
+// Keep the peer open until the host detects the fault and aborts the body.
+// The existing case deadline catches a missing fault with a different verdict.
+async function waitForPeerFailure(host: HostCase): Promise<never> {
   for (;;) await host.sleep(1000)
 }
 async function drive(
@@ -45,7 +49,11 @@ async function drive(
   await owner.script("window.__label = 'owner';")
   retain(owner)
   if (mode === "peer-close-no-dispose") return closeWithoutDispose(host, owner)
-  if (mode === "peer-unexpected-reload") await owner.script("location.reload();")
+  if (mode === "peer-unexpected-reload") {
+    // reload() can return before navigation starts. A normal close can cancel it.
+    await owner.script("location.reload();")
+    return waitForPeerFailure(host)
+  }
   if (mode === "peer-unexpected-close") await owner.script("window.__triggerClose = true;")
   if (mode === "peer-late-error")
     await owner.script("setTimeout(() => { throw new Error('PEER_LATE_ERROR'); }, 20);")

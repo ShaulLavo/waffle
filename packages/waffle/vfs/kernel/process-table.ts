@@ -47,7 +47,7 @@ import { ForkExitMode } from "./fork-exit-mode.js"
 import { StageActionKind } from "./stage-action-kind.js"
 import { workerClock, type KernelClock } from "./kernel-clock.js"
 import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js"
-import { checkImage, COMM_BYTES, resolvedImage, type ImageRecord } from "./image-record.js"
+import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js"
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
 
 const KERNEL_RELEASE = "6.12.0"
@@ -135,7 +135,7 @@ export type StageFileAction =
       readonly wasiRightsInheriting?: bigint
       /** Live staged kernel fd proving root (`/`) namespace authority at this action. */
       readonly rootFd?: number
-      /** Guest descriptor number receiving this open, tracked for later `/dev/fd/N` lookups. */
+      /** Guest number to hide during lookup and rebind on success in exact descriptor mode. */
       readonly guestFd?: number
     }
   | { readonly kind: "close"; readonly fd: number }
@@ -796,6 +796,11 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${action.targetFd}`)
     }
     this.requireStageRootAuthority(staged, action.rootFd)
+    // Every staged open closes its kernel target before lookup. Only exact
+    // actions also have a guest number to hide from aliases such as /dev/fd/N.
+    if (action.guestFd !== undefined) runState.guestFds.delete(action.guestFd)
+    staged.fds.closeIfCurrent(action.targetFd)
+    runState.wasiRightsByKfd.delete(action.targetFd)
     const requestedRights = action.rights ?? openRightsForAccess(action.options.access)
     const defaultWasi = openRequestedWasiRights(action.options.access, RIGHTS_ALL | RIGHTS_SET_MODE)
     const wasiRightsBase = action.wasiRightsBase ?? defaultWasi.base
@@ -1075,11 +1080,8 @@ export class FsContextTable {
   }
 
   /** Replace the record: the old image may also belong to a fork child. */
-  setComm(context: number, bytes: Uint8Array): void {
+  setComm(context: number, comm: Uint8Array): void {
     const proc = this.requireProcess(context)
-    const prefix = bytes.subarray(0, COMM_BYTES)
-    const nul = prefix.indexOf(0)
-    const comm = prefix.slice(0, nul < 0 ? prefix.length : nul)
     proc.image = proc.image ? { ...proc.image, comm } : { cmdline: new Uint8Array(0), comm }
   }
 

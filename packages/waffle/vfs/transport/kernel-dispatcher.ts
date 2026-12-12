@@ -26,6 +26,7 @@ import {
   ScratchByteBudget,
   callersEqual,
   cloneCaller,
+  decodeWriteCount,
   idleLane,
   interruptRequest,
   isValidRequestIncarnation,
@@ -59,6 +60,7 @@ import {
   OWNER_EPOCH_NONE,
   ReplyFlagBit,
   VfsOpcode,
+  type CreatorLane,
   WORD_ATTACH_GENERATION,
   WORD_CANCEL,
   WORD_DOORBELL_SEQ,
@@ -117,6 +119,7 @@ export interface KernelDispatcherOptions {
 }
 
 export interface AttachLaneOptions {
+  readonly creator?: CreatorLane | undefined
   /** Kernel-owned authenticated caller credentials (including supplementary groups). */
   readonly caller?: CallerContext
   /** Monotonic attachment generation acknowledged in `WORD_ATTACH_GENERATION` once active. */
@@ -280,6 +283,12 @@ export class VfsKernelDispatcher {
     }
     const slotWriter = options.slotTable ? new SharedSlotTableWriter(options.slotTable) : undefined
     const caller = cloneCaller(options.caller ?? ROOT_CALLER)
+    const comm =
+      options.creator &&
+      this.activity.inheritComm(
+        options.creator,
+        this.processTable.requireProcess(caller.contextKey),
+      )
     const proc = this.ensureProcess(caller, view.laneId)
     if (slotWriter) proc.fds.attachSlotTable(slotWriter)
     const previous = this.attached.get(view.laneId)
@@ -312,6 +321,7 @@ export class VfsKernelDispatcher {
       attachGeneration,
       park,
     )
+    state.comm = comm
     const retiring = this.retiring.get(view.laneId)
     if (!retiring) {
       this.activateLane(state, hadPrevious || options.generation !== undefined)
@@ -1158,16 +1168,16 @@ export class VfsKernelDispatcher {
     let acceptedFrames = 0
 
     const pull = async (dst?: Uint8Array): Promise<Uint8Array | undefined> => {
-      if (remaining <= 0) return undefined
       if (firstChunk !== undefined) {
         const chunk = firstChunk
         firstChunk = undefined
-        if (signal.aborted) return undefined
+        // Only a declared empty write can deliver an empty first frame.
+        if (signal.aborted || (remaining > 0 && chunk.byteLength === 0)) return undefined
         remaining -= chunk.byteLength
         acceptedFrames++
         return chunk
       }
-      if (signal.aborted) return undefined
+      if (remaining <= 0 || signal.aborted) return undefined
       const target = dst && dst.byteLength > 0 ? dst : fallbackScratch
       const next = await this.requestNextFrameFromGuest(state, frameSeq++, signal, target)
       if (!next || next.byteLength === 0) return undefined
@@ -1195,16 +1205,9 @@ export class VfsKernelDispatcher {
     signal: AbortSignal,
     entry: ProcessFdEntry,
   ): Promise<void> {
-    const totalExpected = Number(req.arg2)
-    if (!Number.isSafeInteger(totalExpected) || totalExpected < 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count")
-    }
     const ofd = entry.ofd
-    const append = req.opcode === VfsOpcode.APPEND_FD
-    if (append && ofd.resource.kind !== OfdResourceKind.VFS) {
-      throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor")
-    }
-    if (totalExpected === 0 && !append) {
+    const totalExpected = decodeWriteCount(req, ofd.resource)
+    if (totalExpected === undefined) {
       this.finishOk(state, 0n, 0)
       return
     }
@@ -1257,7 +1260,7 @@ export class VfsKernelDispatcher {
       )
       let end = 0n
       const writeOpts = {
-        writer: req.caller,
+        writer: file.control ? { ...req.caller, signal } : req.caller,
         ...(isPwrite ? { offset: req.arg1 } : {}),
         ...(canStage ? { stageBuffer: buf } : {}),
         // O_APPEND-style append: EOF placement and the resulting offset chosen under one lock.

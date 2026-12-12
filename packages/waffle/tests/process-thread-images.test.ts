@@ -10,7 +10,7 @@ import type { ThreadLaunchPayload } from "../proc/owner/thread-spawns.ts"
 const FIRST_KEY = 100
 
 function payload(ticket: number): ThreadLaunchPayload {
-  return { ticket, mainImage: 1, pid: 7, tid: ticket + 1, startArg: 0 }
+  return { ticket, mainImage: 1, creator: 1, pid: 7, tid: ticket + 1, startArg: 0 }
 }
 
 /** A built image the test drives: it records admit and abort, and settles start and stop on cue. */

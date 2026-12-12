@@ -60,6 +60,8 @@ export interface VfsOpenFile {
    * and the kernel's FIFO table owns it.
    */
   readonly fifo: boolean
+  /** A plain write can have an effect even when the guest supplies no bytes. */
+  readonly control: boolean
   readonly append: boolean
   readonly syncOnWrite: boolean
   setAppend(value: boolean): void
@@ -312,6 +314,7 @@ export function createOpenFileHandle(
     access: shared.access,
     directory: shared.directory,
     fifo: shared.fifo,
+    control: shared.mount.driver.writeControl !== undefined,
     get append(): boolean {
       return shared.append
     },
@@ -791,6 +794,19 @@ async function framedChunkReader(
   return (into, offset) => copyBytesFrom(bytes, offset, into)
 }
 
+/** Only a plain write delivers an empty first frame to the control file. */
+function controlFrames(
+  pullFrame: () => Promise<Uint8Array | undefined>,
+  offset: bigint | undefined,
+  forceAppend: boolean,
+) {
+  if (offset === undefined && !forceAppend) return pullFrame
+  return async () => {
+    const frame = await pullFrame()
+    return frame?.byteLength ? frame : undefined
+  }
+}
+
 async function streamWriteToOfd(
   host: OfdHost,
   shared: SharedOfdState,
@@ -808,7 +824,8 @@ async function streamWriteToOfd(
   }
   assertWritableMount(shared.mount.flags)
   if (shared.mount.driver.writeControl) {
-    return shared.mount.driver.writeControl(caller, shared.inode, pullFrame)
+    const frames = controlFrames(pullFrame, explicitOffset, forceAppend)
+    return shared.mount.driver.writeControl(caller, shared.inode, frames)
   }
   if (stageBuffer && stageBuffer.byteLength > 0) {
     return stageAndPublishRegularWrite(
@@ -1042,7 +1059,10 @@ async function writeToOfd(
   }
   assertWritableMount(shared.mount.flags)
   if (shared.mount.driver.writeControl) {
-    return shared.mount.driver.writeControl(caller, shared.inode, bytes)
+    // The driver still validates the inode when there is no frame to apply.
+    const source =
+      explicitOffset !== undefined && bytes.byteLength === 0 ? async () => undefined : bytes
+    return shared.mount.driver.writeControl(caller, shared.inode, source)
   }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend)
   const offset = explicitOffset ?? shared.offset

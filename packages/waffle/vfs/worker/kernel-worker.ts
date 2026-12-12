@@ -17,7 +17,7 @@ import { RuntimeViewHost } from "../ownership/runtime-view.js"
 import { ProcfsDriver } from "../procfs.js"
 import { ProcfsSource } from "../kernel/procfs-source.js"
 import { workerClock } from "../kernel/kernel-clock.js"
-import { kernelProcfsSystem } from "./kernel-procfs-system.js"
+import { kernelProcfsSystem, validateKernelMemory } from "./kernel-procfs-system.js"
 import {
   PublicRootedHandle,
   getOwnedRootedInternals,
@@ -516,6 +516,7 @@ export class VfsKernelWorkerHost {
           const opts = {
             caller,
             generation: req.generation,
+            creator: req.creator,
             ...(req.slotTable ? { slotTable: req.slotTable } : {}),
             ...(req.park ? { park: req.park } : {}),
           }
@@ -869,10 +870,7 @@ export class VfsKernelWorkerHost {
       this.devfsBootTimeNs = config.devfsBootTimeNs
     }
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes)
-    const memory = config.memoryBytes
-    if (memory !== undefined && (!Number.isSafeInteger(memory) || memory <= 0)) {
-      throw new VfsErrnoError(Errno.EINVAL, "The memory budget must be a positive byte count")
-    }
+    validateKernelMemory(config)
     const mounts = config.mounts
     for (const spec of mounts) {
       if (spec.type === DriverKind.DISKFS) diskWorkspaceId(spec)
@@ -919,11 +917,7 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === DriverKind.PROCFS
           ? new ProcfsDriver(this.procfs, {
-              system: kernelProcfsSystem(
-                workerClock,
-                this.processTable.systemInfo,
-                config.memoryBytes,
-              ),
+              system: kernelProcfsSystem(workerClock, this.processTable.systemInfo, config),
             })
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,

@@ -85,6 +85,12 @@ static int run_child(int argc, char **argv) {
     return 0;
   }
 
+  if (strcmp(mode, "addopen") == 0) {
+    check(write(8, "A", 1) == 1, "retained writer");
+    check(write(9, "B", 1) == 1, "reopened writer");
+    return 0;
+  }
+
   if (strcmp(mode, "signals") == 0) {
     sigset_t mask;
     sigemptyset(&mask);
@@ -289,6 +295,31 @@ static void split_self(const char *self, char *dir_out, size_t dir_cap,
   snprintf(base_out, base_cap, "%s", slash + 1);
 }
 
+// addopen closes 9 before resolving its path. Only the distinct alias at 8 survives.
+static void open_pipe_alias(const char *self, int writer, int duplicate,
+                            int close_first, const char *path, int expected) {
+  posix_spawn_file_actions_t fa;
+  check(posix_spawn_file_actions_init(&fa) == 0, "pipe actions");
+  check(posix_spawn_file_actions_adddup2(&fa, writer, 9) == 0, "pipe target");
+  if (duplicate)
+    check(posix_spawn_file_actions_adddup2(&fa, 9, 8) == 0, "pipe duplicate");
+  if (close_first)
+    check(posix_spawn_file_actions_addclose(&fa, 9) == 0, "explicit close");
+  check(posix_spawn_file_actions_addopen(&fa, 9, path, O_WRONLY, 0) == 0,
+        "pipe alias");
+  char *args[] = {(char *)self, "addopen", NULL};
+  char *env[] = {NULL};
+  pid_t child = -1;
+  int rc = posix_spawn(&child, self, &fa, NULL, args, env);
+  check(posix_spawn_file_actions_destroy(&fa) == 0, "destroy pipe actions");
+  check(rc == expected, "addopen pipe result");
+  if (rc) return;
+  int status;
+  check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 0,
+        "wait pipe alias");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1)
     return run_child(argc, argv);
@@ -446,6 +477,22 @@ int main(int argc, char **argv) {
               WEXITSTATUS(status) == 0,
           "wait selfdup");
     say("selfdup: %s\n", got);
+  }
+
+  {
+    int ends[2];
+    check(pipe2(ends, O_CLOEXEC) == 0, "pipe for addopen");
+    open_pipe_alias(self, ends[1], 0, 0, "/dev/fd/9", ENOENT);
+    open_pipe_alias(self, ends[1], 1, 0, "/dev/fd/9", ENOENT);
+    open_pipe_alias(self, ends[1], 1, 1, "/dev/fd/9", ENOENT);
+    open_pipe_alias(self, ends[1], 1, 0, "/dev/fd/8", 0);
+    close(ends[1]);
+    char byte;
+    check(read(ends[0], &byte, 1) == 1 && byte == 'A', "read duplicate");
+    check(read(ends[0], &byte, 1) == 1 && byte == 'B', "read replacement");
+    check(read(ends[0], &byte, 1) == 0, "addopen writer cleanup");
+    close(ends[0]);
+    say("addopen: target ENOENT, duplicate AB, EOF\n");
   }
 
   // 5. Late failing file action after addchdir_np restores parent cwd and preserves errno.

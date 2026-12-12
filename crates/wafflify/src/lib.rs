@@ -17,7 +17,7 @@ extern crate alloc;
 /// Revision of [`process`]'s output: its bytes and its index map. Any change that changes the
 /// output for some input bumps it. A prepared program's receipt records it, and a program
 /// prepared by another revision is prepared again from its source (S4 §8.4).
-pub const REVISION: u32 = 4;
+pub const REVISION: u32 = 5;
 
 pub mod abi;
 pub mod admit;
@@ -33,6 +33,8 @@ mod module;
 mod outline;
 mod process;
 pub mod runtime;
+#[cfg(test)]
+mod threaded;
 pub mod transform;
 
 pub use analysis::{Analysis, AnalyzeError, AnalyzeOptions, ClosureRow, Leaf, Liveness, analyze};

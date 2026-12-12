@@ -40,6 +40,7 @@ unsafe extern "C" fn __main_argc_argv(argc: c_int, argv: *mut *mut c_char) -> c_
     macros::compare();
     files::round_trip();
     sockets::round_trip();
+    terminal::round_trip();
     threads::creation(threads::entry);
     unsafe { passed() }
     libc::EXIT_SUCCESS
@@ -49,6 +50,7 @@ mod files;
 mod macros;
 mod signals;
 mod sockets;
+mod terminal;
 mod threads;
 
 #[panic_handler]

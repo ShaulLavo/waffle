@@ -1,6 +1,7 @@
 import type { DirectoryHandle } from "../directory.js"
 import { PromiseConstructor } from "../intrinsics.ts"
 import { ProcessErrno, ProcessError } from "../types.js"
+import { creatorSignalMask } from "./thread-masks.ts"
 import type { OwnerThreads, ThreadAdmission, ThreadImage, ThreadReservation } from "./threads.ts"
 
 /** What the page needs to build the image of a reserved thread. */
@@ -9,6 +10,8 @@ export interface ThreadLaunchPayload {
   readonly ticket: number
   /** The epoch's main image: the thread shares its process, credentials and TTY holder. */
   readonly mainImage: number
+  /** Authenticated requester, including a secondary spawning from its start section. */
+  readonly creator: number
   readonly pid: number
   readonly tid: number
   /** The guest's `wasi_thread_start` argument, passed through unread. */
@@ -22,6 +25,7 @@ export interface ThreadSpawnCaller {
   readonly holder: number
   readonly handle: DirectoryHandle
   readonly generation: number
+  readonly signalMask?: bigint
 }
 
 interface PendingThreadSpawn {
@@ -30,6 +34,8 @@ interface PendingThreadSpawn {
   readonly threads: OwnerThreads
   readonly reservation: ThreadReservation
   readonly settle: (result: number) => void
+  /** The new thread's starting mask, taken while the parked creator could not change its own. */
+  readonly signalMask?: bigint
   /** The image the page bound to the reservation. */
   image?: number
 }
@@ -56,6 +62,7 @@ export class OwnerThreadSpawns {
     startArg: number,
   ): { readonly payload: ThreadLaunchPayload; readonly result: Promise<number> } {
     const reservation = threads.reserveThread(caller.handle, caller.generation)
+    const signalMask = creatorSignalMask(caller)
     const ticket = this.#nextTicket++
     const { promise, resolve } = PromiseConstructor.withResolvers<number>()
     this.#pending.set(ticket, {
@@ -64,10 +71,12 @@ export class OwnerThreadSpawns {
       threads,
       reservation,
       settle: resolve,
+      ...(signalMask === undefined ? {} : { signalMask }),
     })
     const payload = {
       ticket,
       mainImage: caller.holder,
+      creator: caller.key,
       pid: reservation.pid,
       tid: reservation.tid,
       startArg,
@@ -76,11 +85,11 @@ export class OwnerThreadSpawns {
   }
 
   /**
-   * Bind the page's image to the spawn's reservation in process `pid`. Throws `EAGAIN` when the
+   * Bind the image and return its initial mask, absent for a member's thread. Throws `EAGAIN` when the
    * ticket names no unbound spawn. A pending spawn whose bind is refused, because `pid` is another
    * process or the reservation's epoch closed, ends with `EAGAIN` and its reservation dropped.
    */
-  bind(ticket: number, pid: number, admission: ThreadAdmission): ThreadImage {
+  bind(ticket: number, pid: number, admission: ThreadAdmission): bigint | undefined {
     const spawn = this.#pending.get(ticket)
     if (!spawn || spawn.image !== undefined)
       throw new ProcessError(ProcessErrno.AGAIN, "thread spawn ticket names no unbound spawn")
@@ -96,7 +105,7 @@ export class OwnerThreadSpawns {
     }
     spawn.image = image.key
     this.#byImage.set(image.key, spawn)
-    return image
+    return spawn.signalMask
   }
 
   /**

@@ -1030,7 +1030,9 @@ export class Wasi {
         break
       }
     }
-    if (empty) return 0
+    // libc sends write(..., 0) as one empty vector. A control file can act on it
+    // even though there are no bytes to place at EOF on an append descriptor.
+    if (empty) return count === 1 && at === null ? this.opts.fs.write(file.handle, chunks) : 0
     if (at !== null) return this.opts.fs.write(file.handle, chunks, at)
     // The kernel chooses append or cursor placement under the acquired description's lock.
     // A guest-side flag read could belong to a slot replaced before WRITE arrives.

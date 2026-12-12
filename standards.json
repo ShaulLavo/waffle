@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
-  "minVersion": "0.2.19",
+  "minVersion": "0.2.20",
   "structure": { "booleanChain": { "maxOperands": 10 } },
   "exclude": [
     "**/dist/**",

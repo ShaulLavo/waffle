@@ -2,6 +2,8 @@ import { detachKernelDescriptors } from "./fixtures/kernel-less-filesystem.js"
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js"
 import { afterEach, describe, expect, test } from "bun:test"
 import { join } from "node:path"
+import { createRuntime } from "../runtime.js"
+import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { Wasi } from "../core/wasi.ts"
 import { installLibcProfile } from "../core/wasi/libc-profile.ts"
 import { RIGHTS_SET_MODE } from "../core/rights.ts"
@@ -431,6 +433,32 @@ const invalidCwdResponses: readonly {
 async function loadLibcFixtureBytes(file: string): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(await Bun.file(join(fixtures!, file)).arrayBuffer())
 }
+
+test.skipIf(!fixtures)(
+  "the default launcher passes an open FIFO to a child's stdin through EOF",
+  async () => {
+    const path = "/bin/libc-pipe-fstat"
+    const runtime = createRuntime({ filesystem: { storage: "memory" } })
+    try {
+      await installPrograms(runtime, [
+        defineProgramPackage({
+          name: "fifo-stdin",
+          programs: [{ path, source: () => loadLibcFixtureBytes("libc-pipe-fstat.wasm") }],
+        }),
+      ])
+      const result = await runtime.run(path, [], { deadlineMs: 30_000 })
+      const expected = await Bun.file(
+        join(import.meta.dir, "fixtures/libc-pipe-fstat.expected"),
+      ).text()
+      expect(decoder.decode(result.stderr.bytes)).toBe("")
+      expect(decoder.decode(result.stdout.bytes)).toBe(expected)
+      expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 })
+    } finally {
+      await runtime.dispose()
+    }
+  },
+  60_000,
+)
 
 function unexpectedSignalCall(): never {
   throw new Error("startup reached a signal call")
