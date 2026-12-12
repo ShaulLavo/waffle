@@ -1663,7 +1663,12 @@ jobs:
       # strace for the root collector's death tests, which trace their child as production does.
       - uses: ./.github/actions/ubuntu-main-archive
       - name: Install apt packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace
+        run: |
+          [[ -x /usr/bin/strace ]] && exit 0
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get update --error-on=any --no-list-cleanup "${ubuntu[@]}"
+          sudo apt-get install -y --no-install-recommends "${ubuntu[@]}" strace
+          test -x /usr/bin/strace
       # A stalled run fails with its files in flight and thread stacks instead of hanging the job.
       - name: Run package tests
         env:
@@ -1811,7 +1816,14 @@ jobs:
         if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true'
       - name: Install awk build tools
         if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison ninja-build
+        run: |
+          missing=()
+          command -v bison >/dev/null || missing+=(bison)
+          command -v ninja >/dev/null || missing+=(ninja-build)
+          ((${#missing[@]})) || exit 0
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get update --error-on=any --no-list-cleanup "${ubuntu[@]}"
+          sudo apt-get install -y --no-install-recommends "${ubuntu[@]}" "${missing[@]}"
 
       # Shared native toolchains, restored at most once per run.
       - uses: actions/cache@v4
