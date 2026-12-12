@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import linux from "./fixtures/linux-proc-system.json"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js"
+import {
+  SharedMemoryLedger,
+  bytes,
+  declareSharedMemoryPlatform,
+  type RuntimeReservations,
+} from "../memory/reservations.js"
 import { encodeBytePath } from "../vfs/bytes.js"
 import { VfsEngine } from "../vfs/engine.js"
 import { Errno } from "../vfs/errno.js"
@@ -321,24 +326,68 @@ test("without a page budget, MemTotal is a wasm32 address space, and a budget th
   expect(response).toMatchObject({ ok: false, errno: Errno.EINVAL })
 })
 
-test("the page passes its declared memory budget, and /proc/meminfo reports it", async () => {
-  const budgetBytes = 96 * 2 ** 20
-  const platform = declareSharedMemoryPlatform({
+function memoryPlatform(budgetBytes: number | null) {
+  if (budgetBytes === null) return declareSharedMemoryPlatform({ kind: "unbounded" })
+  return declareSharedMemoryPlatform({
     kind: "bounded",
     budgetBytes: bytes(budgetBytes),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   })
-  const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
+}
+
+async function readMemTotal(reservations: RuntimeReservations) {
   const fs = new SharedFilesystem(
     { storage: "memory", worker: new URL("../browser/fs-worker.ts", import.meta.url) },
     undefined,
     reservations,
   )
-  cleanup.push(() => reservations.dispose())
   cleanup.push(() => fs.dispose())
   const meminfo = decoder.decode(await fs.readFile("/proc/meminfo"))
-  expect(meminfo.split("\n")[0]).toBe(meminfoLine("MemTotal", budgetBytes))
+  return meminfo.split("\n")[0]
+}
+
+test("the page passes its declared memory budget, and /proc/meminfo reports it", async () => {
+  const budgetBytes = 96 * 2 ** 20
+  const platform = memoryPlatform(budgetBytes)
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
+  cleanup.push(() => reservations.dispose())
+  expect(await readMemTotal(reservations)).toBe(meminfoLine("MemTotal", budgetBytes))
 })
+
+const smallBudget = 32 * 2 ** 20
+const largeBudget = 6 * 2 ** 30
+
+test("MemTotal uses the snapshot supplied by an external reservation adapter", async () => {
+  const platform = memoryPlatform(null)
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
+  cleanup.push(() => reservations.dispose())
+  const adapter = {
+    ...reservations,
+    snapshot: () => ({ ...reservations.snapshot(), budgetBytes: smallBudget }),
+  }
+  expect(await readMemTotal(adapter)).toBe(meminfoLine("MemTotal", smallBudget))
+})
+
+for (const [order, firstBudget, secondBudget] of [
+  ["32 MiB then 6 GiB", smallBudget, largeBudget],
+  ["32 MiB then unbounded", smallBudget, null],
+  ["unbounded then 32 MiB", null, smallBudget],
+] as const) {
+  test(`MemTotal follows each handle when both open before filesystem startup (${order})`, async () => {
+    const platform = memoryPlatform(firstBudget)
+    const ledger = new SharedMemoryLedger(platform)
+    const first = ledger.openRuntime(platform)
+    cleanup.push(() => first.dispose())
+    const second = ledger.openRuntime(memoryPlatform(secondBudget))
+    cleanup.push(() => second.dispose())
+
+    expect(first.snapshot().budgetBytes).toBe(secondBudget)
+    expect([await readMemTotal(first), await readMemTotal(second)]).toEqual([
+      meminfoLine("MemTotal", firstBudget ?? 2 ** 32),
+      meminfoLine("MemTotal", secondBudget ?? 2 ** 32),
+    ])
+  })
+}
 
 test("reaping the highest pid leaves stat's processes and loadavg's last pid where they were", async () => {
   const ROOT = 1

@@ -31,6 +31,7 @@ import {
   type ChargedLanes,
 } from "./shared-fs-lanes.js"
 import { bytes, type RuntimeReservations } from "../memory/reservations.js"
+import { runtimeBudgetBytes } from "../memory/runtime-budget.js"
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js"
 import { Errno, isVfsErrnoError } from "../vfs/errno.js"
 import type {
@@ -231,12 +232,12 @@ export function isEmbedderKernel(source: WorkerSource | undefined): boolean {
   return typeof source === "string" || !runtimeKernels.has(source)
 }
 
-/** The page's declared shared-memory budget, which `/proc/meminfo` reports, if it has one. */
+/** The shared-memory budget declared when this runtime opened, if it has one. */
 function memoryBudget(reservations: RuntimeReservations | undefined): {
   readonly memoryBytes?: number
 } {
-  const budget = reservations?.snapshot().budgetBytes
-  return budget === null || budget === undefined ? {} : { memoryBytes: budget }
+  const budget = reservations ? runtimeBudgetBytes(reservations) : null
+  return budget === null ? {} : { memoryBytes: budget }
 }
 
 /**
