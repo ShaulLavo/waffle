@@ -1,15 +1,11 @@
-# Ripgrep source candidate
+# Ripgrep builds
 
-The actual maintained family payload is its pinned archive/build recipe, WASI patch, source helper, notice generator, fixtures and tests. The generated upstream source tree and binaries are deliberately absent. The archive commit/hash and patch/helper recipe digest are in `build-recipe.json`; the complete original build recipe is byte-identical under `provenance/bash/scripts/build-rg.ts`.
+The package ships ripgrep 15.2.0 for `wasm32-wasip1`. It searches on one thread and rejects `--threads 2` with status 2. Run `bun run --cwd packages/ripgrep build` and `bun run --cwd packages/ripgrep test:wasi` to check the packaged command.
 
-Run the existing source checks from the candidate root:
+## Parallel search gate
 
-```sh
-node --test packages/ripgrep/scripts/test-rg-source.ts
-```
+Run `bun run --cwd packages/ripgrep test:threads:wasi` from the repository root. This builds the same pinned source for `wasm32-wasip1-threads` with the `wasi-threads` feature and stages it under `.build/threads` in this package. It leaves `dist` and `public/programs` alone.
 
-`node packages/ripgrep/scripts/test-rg-wasi.ts --native /absolute/path/to/rg` retains the existing optional native-oracle route. It tests the supplied executable, not the candidate's unbuilt WASI guest. The no-argument WASI mode needs the future generated `dist/rg.wasm` and Wasmtime; it was not run here. Historical Chromium/Firefox shell integration remains unchanged under `provenance/bash/tests/rg.spec.ts` and needs the real shared fixture/installer composition.
+The test runs the prepared command on the default launcher. It checks sibling thread IDs, exit status, stderr and sorted stdout lines against a native build. Sorting keeps duplicate lines while allowing parallel searches to print files in any order. Searches use `-j4`. The `--files` case uses `-j3` because its printer takes the fourth thread slot. After changing the patch, toolchain or cases, run `bun run --cwd packages/ripgrep record:threads` to refresh the recording.
 
-The pinned guest remains single-threaded, without mmap or PCRE2. Unsupported execution/archive/hostname options keep their status-2 behavior. The same `--no-default-features`, target, memory cap, patched-libc and final-verifier recipe must survive integration.
-
-`LICENSE.integration` is the original integration/test code's MIT license. Upstream ripgrep is MIT OR Unlicense; its complete texts and locked dependency notices must be collected from the verified archive by `scripts/rg-notices.ts` during the eventual real build. This source-only candidate has no generated upstream license/notices bundle. No installer, adapter, worker or runtime is included.
+Both builds use the archive and patch digests in [build-recipe.json](../build-recipe.json). The source archive, dependency notices and Wasm outputs are generated locally. Historical build and browser tests live under `provenance/bash`.

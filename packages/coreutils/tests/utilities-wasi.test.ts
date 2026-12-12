@@ -3,8 +3,12 @@ import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { test } from "bun:test"
 import { createRuntime, type Runtime } from "@waffle-os/runtime"
-import { PipeErrno, Signal, type PipeEndpoint } from "@waffle-os/runtime/adapter/host"
-import type { DescriptorBinding } from "@waffle-os/runtime/adapter/host"
+import {
+  PipeErrno,
+  Signal,
+  type DescriptorBinding,
+  type PipeEndpoint,
+} from "@waffle-os/runtime/adapter/host"
 import type { ProgramPackage } from "@waffle-os/runtime/programs"
 import {
   withProgramAcceptance,
@@ -13,10 +17,13 @@ import {
   type LaunchRequest,
   type RunningProgram,
 } from "../../../tools/family-acceptance.ts"
-import { utilityNames } from "../scripts/programs.ts"
+import { WASI_THREADS_TARGET } from "../../../tools/program-build-tools.ts"
+import { programTarget, utilityNames } from "../scripts/programs.ts"
 import { coreutils } from "../src/index.ts"
 
 const artifactDirectory = process.env.UTILITIES_ARTIFACTS
+/** dd runs threaded, and `dd-wasi.test.ts` qualifies it. */
+const qualifiedNames = utilityNames.filter((name) => programTarget(name) !== WASI_THREADS_TARGET)
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
 const RIGHT_FD_READ = 1n << 1n
@@ -36,10 +43,10 @@ function guestUrl(name: string, packaged: URL | undefined) {
 }
 
 function utilitiesPackage(loaded: string[]): ProgramPackage {
-  const registered = coreutils.pick(...utilityNames)
+  const registered = coreutils.pick(...qualifiedNames)
   return {
     name: "coreutils-utilities",
-    programs: utilityNames.map((name, index) => {
+    programs: qualifiedNames.map((name, index) => {
       const program = registered.programs[index]
       assert.ok(program && program.path === `/usr/bin/${name}`, name)
       const url = guestUrl(name, program.wasm)
@@ -1118,11 +1125,11 @@ test("upstream cat, mkdir, seq, tail and head pass real Waffle worker qualificat
         )
       },
     )
-    assert.deepEqual(new Set(loaded), new Set(utilityNames))
-    assert.equal(loaded.length, utilityNames.length)
+    assert.deepEqual(new Set(loaded), new Set(qualifiedNames))
+    assert.equal(loaded.length, qualifiedNames.length)
     const handles = runtime.programs.status()
     await Promise.all(handles.map((handle) => handle.remove()))
-    for (const name of utilityNames) await assertRemoved(runtime, name)
+    for (const name of qualifiedNames) await assertRemoved(runtime, name)
   } finally {
     await runtime.dispose()
   }

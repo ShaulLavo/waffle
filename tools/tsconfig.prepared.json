@@ -3,5 +3,6 @@
   "compilerOptions": {
     "paths": {}
   },
+  "files": [],
   "include": ["../packages/*/dist/*-prepared.ts", "../packages/python/assets/*-prepared.ts"]
 }
