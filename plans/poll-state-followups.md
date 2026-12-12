@@ -5,18 +5,12 @@ Status: Approved, scheduled later (2026-12-11).
 Follow-ups to the marked poll state `poll_oneoff` writes for each fd event (see
 `docs/host-abi.md#poll-state`).
 
-## A pipe stream's ends from the stream, not its rights
+## Stdio pipe direction
 
-`pipePollState` (`packages/waffle/core/wasi/poll-state.ts`) takes a pipe's open ends from the
-descriptor's rights. That is exact for kernel pipes and FIFOs, whose rights follow the access mode.
-A `kind: "pipe"` stream installed as stdio through `WasiOptions.stdio` or `WorkerExecutor.stdio`
-gets `RIGHTS_TTY`, which holds both directions, so a write end of that kind with no reader would
-report `OUT | HUP` where Linux's `pipe_poll` gives `OUT | ERR`. No stream reaches this today: the
-root's host pipe destination never hangs up on 1 and 2.
-
-Fix: install a stdio stream with the rights of its direction (read for 0, write for 1 and 2), or
-let a pipe stream say which ends it holds. Add a test that hangs up a stdio pipe stream's reader and
-polls fd 1.
+Done. A real `PipeEndpoint` supplied through `WasiOptions.stdio` or `WorkerExecutor.stdio`
+can lose its reader. A guest-only table grants both directions, so the writer now supplies
+`Readiness.poll` on reader loss. It reports `ERR` and adds `OUT` while it has room.
+`tests/stdio-pipe-poll.test.ts` covers both table modes and reversed stdio bindings.
 
 ## A host Unix connection's close with unread bytes resets the peer
 

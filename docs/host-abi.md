@@ -303,11 +303,15 @@ libc's `poll` joins the events of one `pollfd` and masks them to the requested e
 does. A failed event is marked too: a closed descriptor is `NVAL` and one without the poll right is
 `ERR`.
 
-- A pipe or FIFO reports its whole state as Linux's `pipe_poll` computes it, for the ends its
-  rights open, whichever direction was subscribed. A reading end is `IN` while bytes are queued
-  and `HUP` once no writer is left. A writing end is `OUT` while the buffer has room and `ERR` once
-  no reader is left. A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`;
-  one that leaves it out reads as drained once its writers close.
+- A pipe or FIFO reports its whole state as Linux's `pipe_poll` computes it, whichever direction
+  was subscribed. A reading end reports `IN` while bytes are queued and `HUP` once no writer is
+  left. A writing end reports `OUT` while the buffer has room and `ERR` once no reader is left.
+  The Preview 1 hangup bit remains set on reader loss.
+  Without `FileSystem.descriptorControl`, stdio has both read and write rights. A `PipeEndpoint`
+  writer supplies its own `Readiness.poll` when the last reader closes. Custom pipe streams
+  should also supply this field when the descriptor rights do not identify the open end.
+  A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`. One that
+  omits it reads as drained once its writers close.
 - A pseudoterminal end reports its whole state as `n_tty_poll` computes it. The master is `IN`
   while the slave's output waits, `OUT` while its input has room, with or without a slave, and
   `HUP` once the last slave closed. A slave whose master closed is `IN | OUT | ERR | HUP`, as

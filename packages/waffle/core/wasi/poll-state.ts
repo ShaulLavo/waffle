@@ -93,7 +93,8 @@ export function pollState(
  * Linux's `pipe_poll`: a reading end is readable while bytes are queued and hung up once no
  * writer is left, and a writing end is writable while the buffer has room, and in error once no
  * reader is left. The ends come from the descriptor's rights, which follow the access mode for
- * kernel pipes and FIFOs; a pipe stream installed as stdio holds both.
+ * kernel pipes and FIFOs. A guest-only stdio pipe can have both rights, so its writer
+ * supplies Readiness.poll when the last reader closes.
  */
 function pipePollState(rightsBase: bigint, readiness: Readiness): number {
   const reading = (rightsBase & RIGHT_FD_READ) !== 0n
