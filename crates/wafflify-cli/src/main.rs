@@ -23,14 +23,14 @@
 #![recursion_limit = "256"]
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
 use wafflify::interrupt::{self, InterruptOptions, InterruptStats, Policy, Profile};
 use wafflify::{
-    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, OPTIMIZING_TIER_MAX_BODY_BYTES,
-    ProcessOptions, Processed, TransformOptions, TransformStats,
+    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, ProcessOptions, TransformOptions,
+    TransformStats,
 };
+use wafflify_cli::{check_cutoff, receipt_json};
 
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
@@ -341,32 +341,6 @@ fn process(args: &ProcessArgs) -> Result<Value, String> {
     }))
 }
 
-/// What a prepared program carries (S4 §8.4): the tool revision that prepared it, its source and
-/// output by size and SHA-256, the interrupt profile, the fork profile when the transform ran, and
-/// where each output function came from, as `[output, source, count]` runs of function indices.
-fn receipt_json(source: &[u8], processed: &Processed, profile: Profile) -> Value {
-    let runs: Vec<[u32; 3]> = processed
-        .functions
-        .runs()
-        .iter()
-        .map(|run| [run.output, run.source, run.count])
-        .collect();
-    json!({
-        "revision": wafflify::REVISION,
-        "source": identity_json(source),
-        "output": identity_json(&processed.bytes),
-        "profile": profile.name(),
-        "fork": processed.fork.as_ref().map(|_| abi::FORK_PROFILE),
-        "functions": runs,
-    })
-}
-
-fn identity_json(bytes: &[u8]) -> Value {
-    let digest = Sha256::digest(bytes);
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    json!({ "bytes": bytes.len(), "sha256": hex })
-}
-
 fn interrupt_json(stats: &InterruptStats, options: &InterruptOptions) -> Value {
     json!({
         "rewriterRevision": interrupt::REWRITER_REVISION,
@@ -383,14 +357,15 @@ fn interrupt_json(stats: &InterruptStats, options: &InterruptOptions) -> Value {
 /// Refuses a module with `breaches` bodies that break the optimizing tier's cutoff rules, unless
 /// the arguments allow it. `largest` names the largest bodies.
 fn cutoff_gate(args: &TransformArgs, breaches: u32, largest: &str) -> Result<(), String> {
-    if breaches == 0 || args.allow_over_cutoff {
+    if args.allow_over_cutoff {
         return Ok(());
     }
-    Err(format!(
-        "{}: {breaches} bodies over the {OPTIMIZING_TIER_MAX_BODY_BYTES}-byte optimizing-tier \
-         cutoff break its rules ({largest}); --allow-over-cutoff writes the module anyway",
-        args.input,
-    ))
+    check_cutoff(breaches, largest).map_err(|reason| {
+        format!(
+            "{}: {reason}; --allow-over-cutoff writes the module anyway",
+            args.input
+        )
+    })
 }
 
 fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
