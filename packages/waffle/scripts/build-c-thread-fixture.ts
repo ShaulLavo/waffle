@@ -52,15 +52,14 @@ const linkObjects = [
  */
 export const C_THREAD_FIXTURE_IMPORTS = [
   "env.memory:memory",
+  "runtime_fs.path_open_mode:function",
   "runtime_proc.cwd:function",
   "runtime_fs.nprocessors:function",
   "runtime_fs.uname_release:function",
-  "runtime_fs.path_open_mode:function",
   "runtime_fs.path_filestat_ext:function",
   "runtime_fs.chdir:function",
   "runtime_fs.fchdir:function",
   "runtime_fs.getcwd:function",
-  "runtime_proc.fd_cloexec:function",
   "runtime_proc.waitid:function",
   "runtime_proc.job_of:function",
   "runtime_proc.spawn:function",
