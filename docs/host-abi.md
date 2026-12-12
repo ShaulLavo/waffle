@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `thread_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fill_stdio`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `thread_id`, `thread_id_of`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fill_stdio`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `nprocessors`, `uname_release`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
@@ -175,6 +175,35 @@ the supervisor. Each lookup reads a local ID without accessing guest memory, all
 or sending a service or broker request. The Worker checks activity before and after
 the lookup. During a job stop, that check can park the Worker until the job resumes
 or terminates. The fork landing guard still applies.
+
+`runtime_proc.thread_id_of: (selector: i32) -> i32` returns the public task ID of
+another thread in the caller's program image. The selector is a local ID from
+`wasi.thread-spawn`, or `1` for the image's main thread. libc maps its private
+initial-thread value to `1` before calling. A local ID means something only in the
+current execution row and image generation. Local 2 of a typed row is that row's
+second thread, never the group leader's. The query reads no guest memory.
+
+| Condition | Result |
+| --- | --- |
+| Pending fork landing | Traps, as every other import does |
+| Borrowed fork child, or a host without a process owner | `-ENOSYS` |
+| `selector < 1` or `selector >= 2^29` | `-EINVAL`, before any lookup |
+| No granted, unretired thread with that local ID in the caller's current generation | `-ESRCH` |
+| Local `1` | The row's execution ID E, the main thread's T |
+| A shared secondary | Its T, which `/proc/P/task/T` names |
+
+The process owner answers in one turn on the caller's own request lane. It checks the
+caller's row incarnation, generation and admitting epoch, so an exec seal or exit ends
+every answer even before the successor starts. A thread can be found once the owner
+grants its start, before its first C instruction. A job stop keeps that binding.
+Retirement ends it before the thread's physical stop. The owner never waits for the
+target, reserves nothing and posts no attachment refusal. The caller acknowledges a job
+stop while it waits and once the reply is ready, on the same request. A faulted owner
+stays a transport error and never reads as a missing thread.
+
+The answer describes that moment only. The thread can exit before the caller uses the
+ID, and procfs still checks membership and access on every file operation. A guest
+that does not import `thread_id_of` sees no change.
 
 ## Process groups and sessions
 
@@ -760,12 +789,21 @@ applies its explicit `cwd` and descriptor bindings.
   `executable` name against `searchPath` at the child's final retained working directory after
   file actions complete, preserving `EACCES` over `ENOENT`/`ENOTDIR`.
 - `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
-  (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
-  named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the
-  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked. An own-memory
-  member's child inherits from the leader while its row is retained. If collection wins
-  before inheritance finishes, the child starts with default dispositions and an empty mask
-  unless the spawn supplies an explicit mask.
+  (`bit signal - 1`). A new process leader's mask is chosen once, in this order, with or
+  without `exactDescriptors`:
+  1. An explicit `signalMask` wins, including `"0"`.
+  2. Otherwise a [shared secondary](#signal-mask) of a process row passes its own mask.
+  3. Otherwise a main image passes the process mask.
+  4. Otherwise an own-memory member, or a shared secondary that a member created, passes its
+     logical leader's mask while the leader's row is retained, and an empty mask if
+     collection wins first.
+
+  `SIGKILL` and `SIGSTOP` are never blocked. Dispositions follow their own rules, whichever
+  mask is chosen: with `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
+  named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, and `SIGKILL`/`SIGSTOP` remain
+  `DEFAULT`. An own-memory member's child takes them from the leader while its row is
+  retained, and starts with default dispositions if collection wins first. Without
+  `exactDescriptors`, the child starts with default dispositions.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned
@@ -1251,8 +1289,10 @@ non-zero signal keeps its existing rules.
 
 ### Signal mask
 
-Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
-changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), optionally ORed
+Each thread has a signal mask, and the main image's mask is the process mask: it decides which
+catchable signals the process takes.
+`runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32` changes the caller's mask like
+`pthread_sigmask`: `how` is `0` (block), `1` (unblock) or `2` (set), optionally ORed
 with `0x100` (`NO_DISPATCH`, used by libc's dispatch prelude to defer synchronous host dispatch
 to the host's iterative drain loop). `set` and
 `old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
@@ -1263,9 +1303,36 @@ not an error. When `set` is non-zero and `NO_DISPATCH` is clear, unblocking a de
 handled signal dispatches it synchronously via `__waffle_signal_dispatch` before returning
 (unless a Phase 1 fork landing is pending). `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
 blocked and pending. Both return `0` or a negative WASI errno. Only the main image changes
-the process mask. A secondary thread or own-memory member always reports every catchable
-signal blocked. Blocking more succeeds and trying to unblock one returns `-28` (`EINVAL`).
-An own-memory member has no pending catchable signals.
+the process mask.
+
+A shared secondary of a process row (a thread of a [threaded program](#threaded-program-imports)
+whose process was not spawned with `processKind: "thread"`) has its own mask. The process owner
+keeps it with the thread's image and drops it when the image retires. It starts as the mask of
+the thread that called `thread-spawn` at that call: the process mask when the main image creates
+the thread, or the creating thread's own mask when another such secondary does. After that only
+the thread itself changes it, and no other thread's change reaches it. `signal_mask` reads and
+changes it with the rules above: `SIGKILL` and `SIGSTOP` are never blocked, an unknown `how` with
+a non-zero `set` returns `-28` (`EINVAL`), a `set` of `0` only reads, and `old` receives the
+thread's previous mask. The owner serves these calls by checking that the thread's image is
+current and its process alive, then reading or changing only the thread's mask. They never
+close another process's caller-fatal job or wait for a fatal-signal acknowledgement, so another
+process's pending cleanup cannot hold them up. Waffle's libc does not block signals
+around `thread-spawn`, so a new thread starts with its creator's application mask, as on Linux. A
+libc that blocks signals while it creates a thread must restore the saved mask in the new thread,
+as musl does.
+
+A secondary's mask never changes which signals the process takes or which thread takes them.
+Only the main image claims or waits for a catchable signal, so a signal blocked by the process
+mask stays pending for the main image whatever a secondary's mask holds, and unblocking a
+signal in a secondary dispatches nothing. A secondary's `signal_pending` reports the process's
+blocked pending signals. A secondary's write to a pipe with no reader returns `EPIPE` without
+raising `SIGPIPE`, and terminal background checks treat a secondary as blocking `SIGTTIN` and
+`SIGTTOU`, whatever its mask holds. A child's starting mask follows the order under
+[`runtime_proc.spawn`](#process-image-replacement).
+
+An own-memory member has no mask of its own, and neither does a shared secondary that a member
+creates. Both always report every catchable signal blocked: blocking more succeeds and trying to
+unblock one returns `-28` (`EINVAL`). Neither has pending catchable signals.
 An executor without a runtime process links both calls and they return `-52`
 (`ENOSYS`), as `signal` does.
 
@@ -1366,7 +1433,8 @@ transition below is one compare-and-swap of one cell:
   `default_signal` import, with which a process applies a signal's default action to
   itself.
 
-A spawned child inherits its parent's mask, with default dispositions and nothing pending.
+A spawned child starts with nothing pending. Its mask follows the order under
+[`runtime_proc.spawn`](#process-image-replacement), and its dispositions follow the rules there.
 
 ### Kernel-internal waits are killable only
 
@@ -2450,13 +2518,16 @@ memory, or exports `_start` or `wasi_thread_start(i32, i32)` with another signat
 
 The ID returned by `wasi.thread-spawn` and passed to `wasi_thread_start` is local to
 the current program image. It can equal another task's public ID. Use
-`runtime_proc.thread_id()` to find the calling task in `/proc`.
+`runtime_proc.thread_id()` to find the calling task in `/proc`, and
+`runtime_proc.thread_id_of(local)` to find another thread of the same image.
 
-A spawned thread takes no catchable signal, so the process's signals reach its main thread. Its
-`signal_mask` always reports every catchable signal blocked, and unblocking one returns `-28`
-(`EINVAL`), as do its `claim_signal` and `sigsuspend`. Its raise of a catchable signal is
-discarded, except that `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process.
-A write to a pipe with no reader returns `EPIPE` without raising `SIGPIPE`.
+A spawned thread takes no catchable signal, so the process's signals reach its main thread. In a
+process row it has its own [signal mask](#signal-mask), which starts as its creator's and changes
+only what the thread itself reports and passes on to the threads and children it creates. In an
+own-memory member it keeps the member's fixed mask. Its `claim_signal`
+and `sigsuspend` return `-28` (`EINVAL`). Its raise of a catchable signal is discarded, except that
+`SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process. A write to a pipe with no
+reader returns `EPIPE` without raising `SIGPIPE`, whatever the thread's mask holds.
 
 ## Canonical path query
 
@@ -2937,6 +3008,7 @@ Phase 1 fork supports single-threaded, statically linked images with private lin
 - `fork_begin()` checks the profile (returning `-ENOSYS` on the thread route, when sibling threads live, for shared memory, memory groups, link plans, graphics, or custom executor namespaces, and `-EAGAIN` when already in child mode). On success it reserves a hidden child PID and child VFS context in one owner request, snapshots linear memory (charged to the physical image until restored or Worker stop), switches to a local child signal view and child descriptor layer, and returns `0`. Any pre-entry failure rolls back the snapshot, charge, and reservation and returns `-ENOMEM` (or the negative WASI errno).
 - While in child mode:
   - `getpid`, `process_id` and `thread_id` return the reserved child PID. `parent_process_id` returns the parent's logical PID. After `fork_restore()`, the caller sees its original task ID again.
+  - `thread_id_of` returns `-ENOSYS`: the borrowed child has no threads of its own and never resolves the parent's.
   - `exec` runs precommit target validation on the page (checking static `_start` and `memory` exports and refusing hosted targets with `ENOEXEC` after admission policy) before committing a staged child successor through the owner. Negative errnos keep child mode active for retry or `_exit`.
   - `fork_exit(code)` commits a preset-outcome exit without launching a Worker.
   - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal` (including mode `9`, `ABORT`), `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).

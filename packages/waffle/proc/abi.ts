@@ -188,6 +188,11 @@ export interface ProcessService extends TimerService {
   kill(pid: number, signal: number): void
   killJob(job: number, signal: number): void
   jobOf(pid: number): number
+  /**
+   * The caller image's public task ID for local thread `selector` in its current thread set, or
+   * a negated errno. Without it, `thread_id_of` returns ENOSYS.
+   */
+  threadIdOf?(selector: number): number
   defaultSignal(pid: number, signal: number): void
   /** Privileged local services check guest authority; broker clients are already caller-bound. */
   canSignal?(callerPid: number, targetPid: number): boolean
@@ -447,6 +452,12 @@ export class ProcessABI {
         if (this.childMode) return this.childMode.childPid
         return secondaryTask ? secondaryTask.id : executionId
       },
+      // A borrowed fork child has no thread set of its own and never resolves the parent's.
+      thread_id_of: (selector) =>
+        this.result(() => {
+          if (this.childMode || !options.service.threadIdOf) return -NOSYS
+          return options.service.threadIdOf(selector!)
+        }),
       parent_process_id: () => {
         this.assertNotLanding()
         return this.childMode ? this.childMode.parentLogicalPid : processIdentity.parentPid

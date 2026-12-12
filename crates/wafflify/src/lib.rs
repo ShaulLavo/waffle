@@ -33,6 +33,8 @@ mod module;
 mod outline;
 mod process;
 pub mod runtime;
+#[cfg(test)]
+mod threaded;
 pub mod transform;
 
 pub use analysis::{Analysis, AnalyzeError, AnalyzeOptions, ClosureRow, Leaf, Liveness, analyze};
