@@ -1054,8 +1054,10 @@ async function writeToOfd(
   }
   assertWritableMount(shared.mount.flags)
   if (shared.mount.driver.writeControl) {
-    if (explicitOffset !== undefined && bytes.byteLength === 0) return 0
-    return shared.mount.driver.writeControl(caller, shared.inode, bytes)
+    // The driver still validates the inode when there is no frame to apply.
+    const source =
+      explicitOffset !== undefined && bytes.byteLength === 0 ? async () => undefined : bytes
+    return shared.mount.driver.writeControl(caller, shared.inode, source)
   }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend)
   const offset = explicitOffset ?? shared.offset

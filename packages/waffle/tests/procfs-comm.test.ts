@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
+import { OpenAccess } from "../core/open-access.js"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
@@ -94,6 +95,15 @@ const placedWrites = {
   framed: (file: VfsOpenFile) => file.writeFramed(async () => empty, { offset: 0n }),
   append: (file: VfsOpenFile) => file.writeFramed(async () => empty, { append: true }),
 }
+
+test("empty placed writes still validate the procfs inode", async () => {
+  const k = await fixture()
+  const dir = await k.engine.openPath("/proc", { access: OpenAccess.SEARCH }, k.parent.caller)
+  cleanup.push(() => dir.close())
+  for (const write of Object.values(placedWrites)) {
+    await expect(write(dir)).rejects.toMatchObject({ errno: Errno.EROFS })
+  }
+})
 
 for (const [mode, write] of Object.entries(placedWrites)) {
   test(`empty ${mode} writes to comm leave the name intact`, async () => {
