@@ -73,7 +73,7 @@ async function openSharedFilePair(path: string, content: string, append = false)
     CHILD_TASK,
   )
   track(childConn, (c) => c.dispose())
-  staged.publish()
+  await staged.publish()
   const childFs = track(new VfsRuntimeClient(childConn.client), (fs) => fs.dispose())
   const childTable = track(new DescriptorTable(), (t) => t.dispose())
   const cloned = structuredClone({ ...token, kernelFd: staged.kernelFds[0]! })
@@ -227,7 +227,7 @@ test("kernel fd_lock SEEK_CUR and SEEK_END resolve atomically against live curso
     PEER_TASK,
   )
   track(peerConn, (c) => c.dispose())
-  peerStaged.publish()
+  await peerStaged.publish()
   const peerFs = track(new VfsRuntimeClient(peerConn.client), (fs) => fs.dispose())
   const peerRoot = peerFs.preopen("/")
   const peerResolved = peerFs.resolve(peerRoot, "locked.txt", true)

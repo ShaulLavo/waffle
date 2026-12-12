@@ -18,6 +18,8 @@ export type BackingRetirement =
   | typeof ChargeState.AwaitingCollection
   | typeof ChargeState.Debt
 
+export const EXEC_SEAL = "exec"
+
 export interface SharedGuestMemoryPlan {
   readonly initialPages: WasmPages
   readonly actualMaximumPages: WasmPages
@@ -89,7 +91,8 @@ export interface SharedGuestBacking {
    * filesystem connection and controls.
    */
   alias(tid: number): SharedGuestAlias
-  seal(winner: ProcessExit): void
+  /** An exec seals only the outgoing generation. */
+  seal(reason: ProcessExit | typeof EXEC_SEAL): void
   fence(input: SharedGuestFence): Promise<SharedGuestSafetyReceipt>
   fail(cause: unknown): void
   retire(): Readonly<{ kind: BackingRetirement }>

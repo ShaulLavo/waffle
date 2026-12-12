@@ -1,3 +1,4 @@
+import { ExecReservation } from "../kernel/exec-successor.js"
 import { SLOT_BYTES } from "../kernel/slot-table.js"
 import type { RetainedDirRef } from "../engine-helpers.js"
 import { Errno, VfsErrnoError } from "../errno.js"
@@ -16,6 +17,7 @@ type SpawnRequest =
       KernelWorkerRequest,
       {
         type:
+          | typeof KernelRequestType.RETIRE_CONTEXT
           | typeof KernelRequestType.RESERVE_EXEC
           | typeof KernelRequestType.POPULATE_EXEC
           | typeof KernelRequestType.ATTACH_SPAWNED_LANE
@@ -72,7 +74,7 @@ export class SpawnHost {
       req.type === "spawnFds" ||
       req.type === KernelRequestType.EXIT_PROCESS ||
       req.type === "stageContext" ||
-      req.type === "retireContext" ||
+      req.type === KernelRequestType.RETIRE_CONTEXT ||
       req.type === "forkEnterChild" ||
       req.type === "forkExitChild"
     ) {
@@ -115,7 +117,8 @@ export class SpawnHost {
           ...(req.image === undefined ? {} : { image: req.image }),
           port: tag,
         })
-      case "retireContext":
+      case KernelRequestType.RETIRE_CONTEXT:
+        if ("successor" in req) return table.retireContext(req.context, req.successor)
         if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey)
         if (req.context !== undefined) return table.retireContext(req.context)
         throw new VfsErrnoError(Errno.EINVAL, "retireContext requires context or contextKey")
@@ -301,7 +304,8 @@ export class SpawnHost {
         req.task,
         req.image,
       )
-      if (req.slotTable) proc.exec?.checkCapacity(req.slotTable.byteLength / SLOT_BYTES)
+      if (req.slotTable && proc.exec instanceof ExecReservation)
+        proc.exec.checkCapacity(req.slotTable.byteLength / SLOT_BYTES)
       let stagedCwd: string | null | undefined
       if (req.cwd !== undefined) {
         if (req.cwd === "/") await processTable.resetCwdToRoot(req.context)

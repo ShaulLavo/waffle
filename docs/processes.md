@@ -79,6 +79,7 @@ Host applications open an interactive PTY master with `const tty = runtime.openT
 ## WASI threads, shared-memory groups, and dynamic linking
 
 - **WASI threads:** Waffle implements a bounded `wasi_threads` host (thread spawn, join, TLS, shared progress, and aggregate stop over one declared backing). All nine thread conformance cases pass on Chromium, Firefox, WebKit, desktop Safari 26.4, and iPhone Simulator Safari 26.5.
+- Any WASI thread can [replace the process with `exec`](host-abi.md#process-image-replacement). The new program keeps the PID and starts with a single main thread. `fork` still requires a process with no live siblings.
 - **Shared-memory groups:** Multiple position-independent (PIE) guest processes can share one `shared: true` `WebAssembly.Memory`, keeping independent stacks, statics, heaps, and descriptors while communicating via native `memory.atomic.wait32` / `notify`. See [Memory groups](memory-groups.md).
 - **Dynamic linking:** Optional `prepareLinkPlan` and `linkedWorkerHooks` (from `@waffle-os/runtime/adapter/host`) link a shared core with explicit PIC libraries on demand. See [Dynamic linking](linking.md).
 

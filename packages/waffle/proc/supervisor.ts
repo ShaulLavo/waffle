@@ -26,6 +26,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js"
 import {
   ExecutableLeaseHolder,
+  ExecutionKind,
   type ExecutableLeaseHandle,
   type ResolvedExecutable,
 } from "./registry.js"
@@ -59,6 +60,8 @@ import {
   type ProcessRecord,
   type ProcessImage,
   type ProcessReplacement,
+  type ExecCaller,
+  ReplacementPhase,
   createProcessImage,
   retainReplacementCleanup,
 } from "./table.js"
@@ -133,7 +136,7 @@ export class ProcessSupervisor {
       disposed: () => this.disposed,
       recordKill: (record) => this.recordSignal(record, Signal.SIGKILL),
       releaseImage: (record, onError) => {
-        if (record.replacement && record.replacement.state.phase !== "done") {
+        if (record.replacement && record.replacement.state.phase !== ReplacementPhase.DONE) {
           this.safely(() => record.replacement!.releaseLease(), onError)
         }
         this.revokeImage(record.image, (error) => {
@@ -622,7 +625,13 @@ export class ProcessSupervisor {
     } catch (error) {
       if (image.nativeAcquisition.kind === "invoked" && !image.handle)
         image.nativeAcquisition = { kind: "failed", error }
-      if (this.imageActive(record, image)) this.imageFailure(record, image, error)
+      if (!this.imageActive(record, image)) return
+      if (image.generation === FIRST_IMAGE_GENERATION)
+        return this.imageFailure(record, image, error)
+      // A launcher refused to acquire the successor. Errors from a running program
+      // still arrive through its ProcessContext and follow the normal image path.
+      this.options.replacementFailed?.(record.pid, error)
+      this.defaultSignal(record.pid, Signal.SIGKILL)
     }
   }
   private imageLifecycle(
@@ -679,7 +688,12 @@ export class ProcessSupervisor {
       this.retirement.finish(record.pid, selected)
       return
     }
-    if (image.generation > 1 || image.phase === ImagePhase.RETIRING)
+    if (image.phase === ImagePhase.RETIRING) {
+      this.options.replacementFailed?.(record.pid, error)
+      this.defaultSignal(record.pid, Signal.SIGKILL)
+      return
+    }
+    if (image.generation > FIRST_IMAGE_GENERATION)
       this.options.replacementFailed?.(record.pid, error)
     this.retirement.finish(record.pid, { kind: ProcessExitKind.EXITED, code: 126 }, undefined, true)
   }
@@ -703,10 +717,12 @@ export class ProcessSupervisor {
   beginReplacement(
     pid: number,
     staged: {
+      caller?: ExecCaller
       request: ExecRequest
       populate(): Promise<string | null | undefined>
       descriptors: DescriptorTable
       complete(result: number, error?: unknown): void
+      publish?(): void | Promise<void>
       install(): void
       discard(descriptors: DescriptorTable): void | Promise<void>
     },
@@ -724,6 +740,7 @@ export class ProcessSupervisor {
     const image = record.image
     let discarded: Promise<void> | undefined
     let population: Promise<string | null | undefined> | undefined
+    let publication: Promise<void> | undefined
     let transferred = false
     const abort = new AbortController()
     let replacementLease: ExecutableLeaseHandle | undefined
@@ -735,7 +752,7 @@ export class ProcessSupervisor {
     }
     const discardReservedImage = async () => {
       // Resolution reports the snapshot failure. Cancellation still joins it before cleanup.
-      await population?.catch(() => {})
+      await (publication ?? population)?.catch(() => {})
       try {
         await replacement.releaseImage?.()
       } finally {
@@ -747,11 +764,12 @@ export class ProcessSupervisor {
       request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
       descriptors: staged.descriptors,
       populate: () => (population ??= staged.populate()),
-      state: { phase: "resolving" },
-      complete: staged.complete,
+      publish: () => (publication ??= Promise.resolve(staged.publish?.())),
+      state: { phase: ReplacementPhase.RESOLVING },
+      caller: staged.caller,
       install: (successor) => {
-        staged.install()
         if (!this.replacementActive(record, replacement)) return false
+        staged.install()
         successor.executableLease = replacementLease
         replacementLease = undefined
         record.image = successor
@@ -764,30 +782,38 @@ export class ProcessSupervisor {
       },
       releaseLease: releaseReplacementLease,
       cancel: async (error = new ProcessError(ProcessErrno.SRCH, "replacement cancelled")) => {
-        if (replacement.state.phase === "done") return
-        if (replacement.state.phase === "cancelled") return replacement.discard()
+        if (replacement.state.phase === ReplacementPhase.DONE) return
+        if (replacement.state.phase === ReplacementPhase.CANCELLED) return replacement.discard()
         releaseReplacementLease()
-        if (replacement.state.phase === "resolving") replacement.admission?.rollback()
-        replacement.state = { phase: "cancelled" }
+        const refused =
+          replacement.state.phase === ReplacementPhase.RESOLVING &&
+          !record.revoked &&
+          !replacement.admission?.sealed()
+        if (refused) replacement.admission?.rollback()
+        replacement.state = { phase: ReplacementPhase.CANCELLED }
         const discarding = replacement.discard()
         // A discard that fails while the source lives stays owed to the source's retirement.
         retainReplacementCleanup(record, discarding)
         try {
           await discarding
         } finally {
-          staged.complete(
-            -(error instanceof ProcessError
-              ? error.errno
-              : startFailureErrno(startFailure(error).error)),
-            error,
-          )
+          if (refused)
+            staged.complete(
+              -(error instanceof ProcessError
+                ? error.errno
+                : startFailureErrno(startFailure(error).error)),
+              error,
+            )
           if (record.replacement === replacement) record.replacement = undefined
         }
       },
     }
     record.replacement = replacement
     void this.resolveReplacement(record, replacement, abort.signal, (lease) => {
-      if (replacement.state.phase === "cancelled" || !this.replacementActive(record, replacement)) {
+      if (
+        replacement.state.phase === ReplacementPhase.CANCELLED ||
+        !this.replacementActive(record, replacement)
+      ) {
         lease?.release()
         return
       }
@@ -802,7 +828,7 @@ export class ProcessSupervisor {
       !record.revoked &&
       !readOutcome(record.outcome) &&
       record.replacement === replacement &&
-      replacement.state.phase !== "cancelled"
+      replacement.state.phase !== ReplacementPhase.CANCELLED
     )
   }
   private async resolveReplacement(
@@ -836,6 +862,22 @@ export class ProcessSupervisor {
         replacement.request.executable,
         resolved,
       )
+      const admission = this.options.commitReplacement?.(
+        record.pid,
+        replacement.image.generation,
+        resolved,
+        replacement.caller,
+      )
+      replacement.admission = admission
+      if (this.retirement.hasProcessSibling(record.pid))
+        throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
+      await admission?.seal()
+      active()
+      replacement.state = { phase: ReplacementPhase.COMMITTED }
+      replacement.admission = undefined
+      replacement.image.phase = ImagePhase.RETIRING
+      await admission?.stopSiblings()
+      active()
       const cwd = await replacement.populate()
       active()
       if (cwd !== undefined) {
@@ -845,92 +887,70 @@ export class ProcessSupervisor {
           unresolvedCwd: cwd === null,
         }
       }
-      replacement.admission = this.options.commitReplacement?.(
-        record.pid,
-        replacement.image.generation,
-        resolved,
-      )
-      // The owner closes this generation first. Earlier thread intents have published
-      // their row; later intents cannot pass their final image-admission check.
-      if (this.retirement.hasProcessSibling(record.pid))
-        throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
-      // Irrevocable: once exec-commit begins, cancellation must not reopen source admission.
-      replacement.admission = undefined
-      const signal = await this.commitExecSignals(record, replacement.image.generation)
+      await this.stopReplacementImage(record, replacement, abortSignal)
+      active()
+      const guest = resolved.kind === "module" && resolved.execution?.kind !== ExecutionKind.HOST
+      const signal = this.options.commitExec
+        ? await this.options.commitExec(record.pid, replacement.image.generation, guest)
+        : commitStandaloneExecSignals(record)
       if (signal) this.defaultSignal(record.pid, signal)
       active()
-      replacement.image.phase = ImagePhase.RETIRING
-      replacement.state = { phase: "committed", resolved }
-      replacement.complete(0)
+      await replacement.publish()
+      active()
+      await this.launchReplacement(record, replacement, resolved)
     } catch (error) {
-      await replacement.cancel(error)
-      this.adoptReplacementOutcome(record)
+      // A lost acknowledgement can hide a successful seal. Never reopen that epoch or
+      // return a recoverable error once the owner has taken it.
+      if (
+        !record.revoked &&
+        !readOutcome(record.outcome) &&
+        (replacement.state.phase === ReplacementPhase.COMMITTED || replacement.admission?.sealed())
+      ) {
+        this.recordKill(record)
+        this.options.replacementFailed?.(record.pid, error)
+      }
+      try {
+        await replacement.cancel(error)
+      } finally {
+        this.adoptReplacementOutcome(record)
+      }
     }
   }
-  private async commitExecSignals(record: ProcessRecord, generation: number): Promise<number> {
-    if (!this.options.commitExec) return commitStandaloneExecSignals(record)
-    try {
-      return await this.options.commitExec(record.pid, generation)
-    } catch (error) {
-      // Lost acknowledgement: keep the image fence closed and end the process via SIGKILL.
-      if (!record.revoked && !readOutcome(record.outcome)) this.recordKill(record)
-      throw error
-    }
-  }
+
   private adoptReplacementOutcome(record: ProcessRecord): void {
     if (record.revoked || this.table.get(record.pid) !== record) return
     const selected = readOutcome(record.outcome)
     if (selected) this.retirement.finish(record.pid, selected)
   }
-  async acknowledgeReplacement(pid: number, generation: number): Promise<void> {
-    const record = this.table.get(pid)
-    const replacement = record?.replacement
-    if (
-      !record ||
-      !replacement ||
-      replacement.state.phase !== "committed" ||
-      replacement.image.generation !== generation
-    )
-      return
+
+  private async launchReplacement(
+    record: ProcessRecord,
+    replacement: ProcessReplacement,
+    resolved: ResolvedExecutable,
+  ): Promise<void> {
     const image = replacement.image
-    const resolved = replacement.state.resolved
+    const successor = createProcessImage(
+      image.generation + 1,
+      replacement.request.cwd,
+      replacement.descriptors,
+      replacement.request,
+    )
+    if (!replacement.install(successor))
+      throw new ProcessError(ProcessErrno.SRCH, "process exited before exec installation")
+    image.phase = ImagePhase.RETIRED
+    replacement.state = { phase: ReplacementPhase.DONE }
+    record.replacement = undefined
+    successor.starting = this.launchResolved(record, successor, resolved)
     try {
-      await this.stopReplacementImage(record, replacement)
-      if (!this.replacementActive(record, replacement)) {
-        replacement.releaseLease()
-        this.adoptReplacementOutcome(record)
-        return
-      }
-      const successor = createProcessImage(
-        image.generation + 1,
-        replacement.request.cwd,
-        replacement.descriptors,
-        replacement.request,
-      )
-      replacement.state = { phase: "launching" }
-      if (!replacement.install(successor)) {
-        await replacement.cancel()
-        this.adoptReplacementOutcome(record)
-        return
-      }
-      image.phase = ImagePhase.RETIRED
-      replacement.state = { phase: "done" }
-      record.replacement = undefined
-      successor.starting = this.launchResolved(record, successor, resolved)
-      try {
-        await successor.starting
-      } finally {
-        await replacement.releaseImage?.()
-      }
-    } catch (error) {
-      await replacement.cancel(error)
-      this.options.replacementFailed?.(pid, error)
-      this.retirement.finish(pid, { kind: ProcessExitKind.EXITED, code: 126 }, undefined, true)
+      await successor.starting
+    } finally {
+      await replacement.releaseImage?.()
     }
   }
   private stopReplacementImage(
     record: ProcessRecord,
     replacement: ProcessReplacement,
+    abortSignal: AbortSignal,
   ): Promise<void> {
     const image = replacement.image
     if (image.stopping) return image.stopping
@@ -938,9 +958,7 @@ export class ProcessSupervisor {
       this.revokeImage(image)
       if (this.options.commandPrograms?.(record.rootPid)) image.descriptors.dispose()
       else this.disposeDescriptors(image.descriptors)
-      await this.options.stopImage!(record.pid, image.generation, () =>
-        this.replacementActive(record, replacement),
-      )
+      await this.options.stopImage!(record.pid, image.generation, abortSignal)
       // The image owner joins the exact accepted adapter handle as well as its native resources.
       image.handle = undefined
     }

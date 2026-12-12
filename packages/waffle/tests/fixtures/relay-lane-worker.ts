@@ -298,7 +298,6 @@ function installBindings(
       postMessage() {},
       checkActive() {},
       checkIoActive() {},
-      onExecCommit() {},
       onThreadSpawn() {},
     },
     {

@@ -25,7 +25,9 @@ export const PipeControl = objectFreeze({
   STAGED: 4,
   GENERATION: 5,
 })
-/** Values of the flag words: the control flags and an endpoint's lifetime cell. */
+/** Which owner can release this particular reference, shared by every imported proxy. */
+export const PipeLifetime = objectFreeze({ OPEN: 0, CLOSED: 1, KERNEL: 2 } as const)
+/** Values of the pipe control flags. */
 export const PipeFlag = objectFreeze({ CLEAR: 0, SET: 1 })
 /** Admission generation that no endpoint can enter any more. */
 export const PIPE_CLOSED_GENERATION = -1

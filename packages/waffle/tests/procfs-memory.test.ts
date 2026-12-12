@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { controlStore, packedControl } from "../core/control/cells.js"
+import { controlLoad, controlStore, packedControl } from "../core/control/cells.js"
 import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
 import { directoryState, returnDirectoryProcess } from "../proc/directory/state.js"
 import {
@@ -17,6 +17,7 @@ import {
 } from "../proc/directory.js"
 import { createWorkerMemorySampler } from "../browser/worker/memory.js"
 import { sampledHostImportsGuest } from "./fixtures/memory-observation-guest.js"
+import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { serveExecCommit } from "../proc/owner/signals.js"
 import { procRows } from "./fixtures/proc-rows.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.js"
@@ -72,7 +73,8 @@ test("failed exec preserves growth, committed exec rejects old and late publishe
   const { root, image } = makeS2a2OwnerEnv()
   const size = () => captureProcRow(root.directory, root.pid)?.memoryPages
   const before = memoryPublisher(root)!
-  const admission = directoryState(root).imageAdmission
+  const state = directoryState(root)
+  const admission = state.imageAdmission
   before(1)
   controlStore(admission, 0, -1)
   before(2)
@@ -80,9 +82,10 @@ test("failed exec preserves growth, committed exec rejects old and late publishe
   expect(size()).toBe(2)
   before(3)
   expect(size()).toBe(3)
+  expect(claimArbiterExecing(state.signals.arbiter, MAIN_THREAD_ID)).toBe(true)
   controlStore(admission, 0, -1)
-  expect(serveExecCommit(image.root, root.slot, root.pid, 1, 12).ok).toBe(true)
-  controlStore(admission, 0, 2)
+  expect(serveExecCommit(image.root, root.slot, root.pid, 1, 12, false).ok).toBe(true)
+  expect(controlLoad(admission, 0)).toBe(2)
   expect(captureProcRow(root.directory, root.pid)).toMatchObject({ context: 12, memoryPages: 0 })
   before(4)
   memoryPublisher(root)?.(5)

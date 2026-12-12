@@ -86,7 +86,6 @@ export interface ExactExecEntry {
 
 export interface ExactExecPlan {
   readonly entries: readonly ExactExecEntry[]
-  readonly keptFds: number[]
 }
 
 interface SimulatedSlot {
@@ -343,7 +342,6 @@ export function exportExactSpawnBindings(
 export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   const snapshot = descriptors.snapshotAll()
   const entries: ExactExecEntry[] = []
-  const keptFds: number[] = []
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!
     if (entry.cloexec) continue
@@ -352,9 +350,8 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
     }
     refuseUnmappable(entry.descriptor)
     arrayAppend(entries, { fd: entry.fd, descriptor: entry.descriptor })
-    arrayAppend(keptFds, entry.fd)
   }
-  return { entries, keptFds }
+  return { entries }
 }
 
 /** Export proposed `execve` descriptor entries into the successor transport. */

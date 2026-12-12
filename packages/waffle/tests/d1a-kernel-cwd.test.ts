@@ -659,15 +659,11 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
       cwd: "/next",
       fds: [],
     })
-    for (const notice of childNotices.splice(0)) await service.runtimeMessage(notice, childPid)
-    for (let i = 0; i < 100 && readExecCompletion(completion) === null; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
-    expect(readExecCompletion(completion)?.result).toBe(0)
-    sourceWorker.emit({ type: "replaced" })
+    for (const notice of childNotices) sourceWorker.emit(notice)
     for (let i = 0; i < 100 && !guestWorkers[1]?.request; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
+    expect(readExecCompletion(completion)).toBeNull()
     const successorConn = guestWorkers[1]!.request!.filesystem as VfsConnection
     expect(successorConn).toBeDefined()
 

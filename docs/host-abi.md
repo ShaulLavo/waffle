@@ -805,52 +805,57 @@ applies its explicit `cwd` and descriptor bindings.
   retained, and starts with default dispositions if collection wins first. Without
   `exactDescriptors`, the child starts with default dispositions.
 
-Success unwinds the old image and never returns to it. The PID, parent, job,
-children, waiters, cancellation authority, signal cells, and outcome remain owned
-by the same process. The old Worker and its memory admission ticket stop before
-the replacement's memory is admitted. The parent's wait and job cleanup observe
-only the final image's result. Replacement does not publish process native return
-or terminal stop between images.
+Any WASI thread may call `exec`. Success never returns to the caller. The new
+image keeps the same PID, parent, job, children, waiters and cancellation
+authority. The parent observes one result for the whole process.
 
-Exec also preserves P/Q. A thread-kind caller or a leader with another logical member
-returns precommit `-ENOTSUP`. Published undelivered reservations and pending adapter
-acquisitions count. Cancellation, selected exit and logical collection do not release
-membership; owned no-consumer rollback or full cleanup including native return does.
-A completed member's unconsumed result alone does not block exec. The owner neither
-waits for nor terminates siblings to make exec eligible. Thread publication checks
-the caller's current image and retirement before exposing its handle, on both host
-and guest paths. The owner closes image admission before its final logical-sibling
-check. Plain singleton exec ignores unrelated directory intents; shared-memory group
-exec retains its directory-wide intent guard. Successful replacement admits threads
-only from its successor image.
-A thread spawn whose row is already published, but whose second admission check has
-not yet run when exec closes image admission, returns `-ESRCH` even though the
-caller's image stays current.
+The runtime resolves the executable and reserves the new filesystem context
+before it stops any thread. The built-in Preview 1 launcher also reserves the
+new image's memory and Worker ticket at this point. Both images count against
+the page budget until the old Workers stop. Near the limit, `exec` can return
+`-ENOMEM` even if the new program would fit on its own. The old program can
+keep running and try again.
 
-Validation, descriptor staging, executable lookup, and module loading or compilation
-failures return negative WASI errno before commit. The caller remains usable, and
-`spawn_error(0, ...)` contains the diagnostic for that attempt. Invalid guest spans
-return `-EFAULT`. Unsupported socket bindings, roots, threaded images,
-and executors without an owned Worker return `-ENOTSUP`. A service without exec
-returns `-ENOSYS`; a missing common wake or revocation registration returns
-`-ENOTSUP`. Each attempt clears the previous diagnostic. The `-ENOTSUP` for threaded
-images is about the calling image, which cannot be replaced while it runs threads. A
-threaded target whose selected launcher cannot start threads fails executable admission
-with `-ENOEXEC` instead, like any other image the launcher cannot run.
+The process owner commits to one caller and closes thread admission. A
+`thread-spawn` that loses admission returns `-EAGAIN`. The runtime stops the
+other threads and waits for their in-flight filesystem operations to commit or
+cancel. Exact exec takes its descriptor table and working directory from the
+kernel at that point. For example, a sibling's committed `dup2` during lookup
+appears in the new image. The caller stays inside `exec` until its Worker stops.
+The new program starts with one main thread, even when another thread called
+`exec`.
 
-Reservation, Worker construction, adapter setup, instantiation, and other failures
-after commit end the process with ordinary exit status 126 and a host diagnostic.
-A previously selected fatal signal keeps its outcome. Handled signal dispositions
-reset to default, ignored dispositions stay ignored, and a pending terminating
-signal prevents replacement launch. Handled signals are not consumed while the
-import waits. The signal mask and pending deliveries survive exec, as on Linux: a
-handled pending signal whose disposition resets to default stays pending while blocked or
-when its default terminates, and is discarded when unblocked with a default that ignores
-it. Only an unblocked pending signal whose new default terminates ends the process.
+A process created with `processKind: "thread"` has its own memory. Such a
+member, or a leader with another such member, gets `-ENOTSUP` before commit.
+Published reservations and pending adapter acquisitions count until rollback
+or physical cleanup finishes. An unconsumed result alone does not block exec.
+A member whose row was published before admission closed but whose final
+admission check lost the race gets `-ESRCH`. Unrelated spawn intents do not
+block an ordinary process.
 
-A shared-memory caller can replace itself only with a fully resolved target registered
-through `Runtime.registerHostAdapter`. The exact current non-root Worker must be the
-group's sole launched member. Reserved or retained members and unresolved same-directory
+Invalid guest spans return `-EFAULT`. Unsupported socket bindings, roots and
+executors without an owned Worker return `-ENOTSUP`. A service without exec
+returns `-ENOSYS`. A missing common wake or revocation registration returns
+`-ENOTSUP`. Validation, descriptor reservation, lookup and compilation failures
+return negative WASI errno with the caller's threads and locks intact. Each
+attempt clears the previous diagnostic. Read `spawn_error(0, ...)` for details.
+
+After commit a failure to stop an old Worker, settle an operation or acquire
+the successor ends the process with `SIGKILL` unless another terminal result
+already won. A custom launcher can still refuse resources at this stage.
+Once the Worker launches, errors in adapter setup or guest instantiation
+produce exit status 126 and a host diagnostic.
+
+The old main thread can no longer take catchable signals after commit.
+Signals can still arrive. Once all old Workers have stopped, the owner resets
+caught dispositions to default and preserves ignored dispositions, the signal
+mask and blocked pending deliveries. An unblocked pending signal now takes its
+default action, which can prevent launch. Exec deletes POSIX timers and keeps
+`ITIMER_REAL`. Only the new main thread can take a pending delivery.
+
+A caller in a [memory group](memory-groups.md) can replace itself only with a
+fully resolved target registered through `Runtime.registerHostAdapter`.
+The current non-root Worker must be the group's sole launched member. Reserved or retained members and unresolved same-directory
 spawn or adapter acquisitions cause precommit `-ENOTSUP`. The owner orders this check
 against concurrent spawn intents and closes the group to later joins in one synchronous
 transition, after target lookup and before signal reset. It never cancels an earlier join

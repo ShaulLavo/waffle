@@ -975,8 +975,7 @@ export class SharedFilesystem {
         image,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
-      const publish = () =>
-        void this.track(this.host.publishProcess(identity.contextKey)).catch(() => {})
+      const publish = () => this.track(this.host.publishProcess(identity.contextKey))
       return {
         identity,
         kernelFds,
@@ -1227,17 +1226,36 @@ export class SharedFilesystem {
     return { ...sibling, port: channel.port2, attachGeneration }
   }
 
-  detachSibling(sibling: VfsIdentity): void {
-    const lane = this.siblingLanes.forget(sibling) ?? sibling
+  /** Exec quiesces only this lane. The revocation cells and slot table are process-wide. */
+  revokeLane(identity: VfsIdentity): Promise<void> {
+    wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
+    return this.track(this.host.detachGuestLane(identity.laneId, { releasePin: false }))
+  }
+
+  /** Every predecessor image has stopped. Retire the context with same-task lock semantics. */
+  async retirePredecessor(identity: VfsIdentity, successor: number): Promise<void> {
+    reapVfsIdentity(identity)
+    if (this.lanes.has(identity.laneId)) await this.detachLane(identity)
+    this.dropStagedPort(identity.laneId)
+    await this.track(
+      this.kernelReleasing(
+        identity.contextKey,
+        this.host.retireContext(identity.contextKey, successor),
+      ),
+    )
+  }
+
+  /** Only a physical stop can release this image's pin, even when it is the former main. */
+  detachLane(identity: VfsIdentity): Promise<void> {
+    const lane = this.siblingLanes.forget(identity) ?? identity
     wakeVfsLaneLost(lane, this.parks.viewFor(lane.laneId))
     const detach = this.track(this.host.detachGuestLane(lane.laneId, { releasePin: true }))
-    void detach.then(
-      () => {
-        this.charges.unpin(lane.contextKey, lane.laneId, true)
-        this.parks.releaseForLane(lane.laneId)
-      },
-      () => {},
-    )
+    const settled = detach.then(() => {
+      if (!this.lanes.delete(lane.laneId)) this.charges.unpin(lane.contextKey, lane.laneId, true)
+      this.parks.releaseForLane(lane.laneId)
+    })
+    void settled.catch(() => {})
+    return settled
   }
 
   fork(): VfsConnection {

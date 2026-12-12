@@ -11,7 +11,7 @@ import type { TtyTransferRecord } from "../../proc/tty/controller.js"
 import type { WorkerProcessTransport } from "../../proc/worker-client.js"
 import { isWorkerTtyDescriptorToken, type WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import { RollbackError } from "../rollback-error.js"
-import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js"
+import type { ProcessFilesystem, ReservedSuccessor } from "./contracts.js"
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js"
 import type { ThreadParkManager } from "./threads/park.js"
 import { NodeKinds } from "../../core/node-kinds.js"
@@ -30,8 +30,8 @@ export interface ExecTtyStaging {
 }
 
 export class ExecStaging {
-  private readonly successors = new WeakMap<WorkerProcessTransport, StagedSuccessor>()
-  private readonly ttyTransfers = new WeakMap<WorkerProcessTransport, number[]>()
+  private readonly successors = new WeakMap<WorkerProcessTransport, ReservedSuccessor>()
+  private readonly ttyTransfers = new WeakMap<WorkerProcessTransport, Set<number>>()
   /** Rollbacks that failed during staging, rethrown to the exec's cleanup joins by `discard`. */
   private readonly failedRollbacks = new WeakMap<WorkerProcessTransport, unknown>()
 
@@ -93,7 +93,7 @@ export class ExecStaging {
     if (park) this.parks?.stageForLane(staged.identity.laneId, park)
     const tokens: unknown[] = []
     let stagedCwd: string | null | undefined
-    const retainedTransfers: number[] = []
+    const retainedTransfers = new Set<number>()
     try {
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
       if (transport.exactDescriptors && staged.stagedCwd !== undefined) {
@@ -104,11 +104,11 @@ export class ExecStaging {
         const next = await this.successorToken(token, source, clones, transport.pid)
         tokens.push(next)
         if (isWorkerTtyDescriptorToken(next) && next.transferId !== undefined)
-          retainedTransfers.push(next.transferId)
+          retainedTransfers.add(next.transferId)
       }
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
     } catch (error) {
-      this.release(tokens)
+      this.release(tokens, retainedTransfers)
       this.parks?.forgetStagedLane(staged.identity.laneId)
       await staged.rollback().catch((cleanup: unknown) => {
         this.failedRollbacks.set(transport, cleanup)
@@ -119,7 +119,7 @@ export class ExecStaging {
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity }
     transport.resources = tokens
     this.successors.set(transport, staged)
-    if (retainedTransfers.length) this.ttyTransfers.set(transport, retainedTransfers)
+    if (retainedTransfers.size) this.ttyTransfers.set(transport, retainedTransfers)
     return {
       populate: async () => {
         const snapshot = await staged.populate()
@@ -165,7 +165,10 @@ export class ExecStaging {
         ...(grant.preopen === undefined ? {} : { preopen: grant.preopen }),
       }
     })
-    this.release(tokens.filter((token, index) => !isKeptKernelSlot(token) && !retained.has(index)))
+    this.release(
+      tokens.filter((token, index) => !isKeptKernelSlot(token) && !retained.has(index)),
+      this.ttyTransfers.get(transport),
+    )
     transport.resources = resources
   }
 
@@ -201,8 +204,10 @@ export class ExecStaging {
     return this.pipes.retainSuccessor(token, pid) ?? token
   }
 
-  publish(transport: WorkerProcessTransport): void {
-    this.successors.get(transport)?.publish()
+  async publish(transport: WorkerProcessTransport): Promise<void> {
+    const successor = this.successors.get(transport)
+    if (!successor) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone")
+    await successor.publish()
   }
 
   /**
@@ -225,9 +230,13 @@ export class ExecStaging {
   }
 
   /** Close the successor references already retained; borrowed tokens discard as no-ops. */
-  private release(tokens: readonly unknown[]): void {
+  private release(tokens: readonly unknown[], transfers: Set<number> | undefined): void {
     const codec = this.descriptors.discard()
     for (const token of tokens) {
+      if (isWorkerTtyDescriptorToken(token) && token.transferId !== undefined) {
+        if (transfers?.delete(token.transferId)) this.tty?.releaseTransfer(token.transferId)
+        continue
+      }
       try {
         codec.discard(token)
       } catch {

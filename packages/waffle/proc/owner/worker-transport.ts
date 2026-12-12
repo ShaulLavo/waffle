@@ -202,8 +202,6 @@ export interface WorkerExecTransfer {
   data?: unknown
   /** Describes descriptors without new references; the page retains the successor's own. */
   codec?: WorkerDescriptorCodec
-  /** Runs after the request is published. */
-  commit?(): void
 }
 
 /**
@@ -229,7 +227,7 @@ export interface WorkerProcessClientBaseOptions {
   /** Spawn descriptions: the executor's adapter data and the describing codec. */
   describeSpawn?(processKind: ProcessKind): WorkerSpawnDescription
   /** Exec holds nothing of its own: the page stages the successor's descriptors. */
-  prepareExec?(keptFds: readonly number[]): WorkerExecTransfer
+  prepareExec?(): WorkerExecTransfer
   registerRevocation?(hook: () => void): () => void
   /** Synchronously freeze shared endpoint cursors after default signal death is selected.
    * A shared pipe publication registry supplies this hook without entering the guest worker.
@@ -242,7 +240,6 @@ export interface WorkerProcessClientBaseOptions {
   /** Per-thread park word woken by ProcessOwner replies, signals, and owner loss. */
   park?: Int32Array
   parkIfStopped?(): void
-  onError?(error: unknown): void
 }
 
 /** An ordinary terminal outcome: an exit status, or the signal that ended the process. */

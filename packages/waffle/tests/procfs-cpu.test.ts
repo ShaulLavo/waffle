@@ -17,6 +17,7 @@ import { allocateOwnerRequestArea } from "../proc/owner/lane.js"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.js"
 import { imageUsage } from "../proc/owner/procfs.js"
+import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { serveExecCommit } from "../proc/owner/signals.js"
 import { WaitIdOptions, WaitIdType } from "../proc/types.js"
 import { ProcLoad } from "../vfs/kernel/proc-load.js"
@@ -121,8 +122,10 @@ test("one process retains each thread's final sample through exec without double
   thread(3) // A late, older sample must not roll back the total.
   expect(procRowCurrent(root.directory, before)).toBe(false)
   expect(capture().userTicks).toBe(12)
-  controlStore(directoryState(root).imageAdmission, 0, -1)
-  expect(serveExecCommit(env.image.root, root.slot, root.pid, 1, 2).ok).toBe(true)
+  const state = directoryState(root)
+  expect(claimArbiterExecing(state.signals.arbiter, MAIN_THREAD_ID)).toBe(true)
+  controlStore(state.imageAdmission, 0, -1)
+  expect(serveExecCommit(env.image.root, root.slot, root.pid, 1, 2, false).ok).toBe(true)
   expect(capture().userTicks).toBe(12)
   const next = image(root)
   next(3)

@@ -430,7 +430,7 @@ function publishTerminal(
   }
 }
 /** Publish the row's selected result if the arbiter holds one. Returns whether it did or was. */
-function publishSelected(word: OutcomeWord): boolean {
+export function publishSelected(word: OutcomeWord): boolean {
   const arbiter = arbiterOf(word)
   const selection = arbiter ? arbiterSelection(arbiter) : undefined
   if (selection === undefined) return false

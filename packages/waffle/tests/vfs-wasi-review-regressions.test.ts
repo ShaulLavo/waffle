@@ -550,7 +550,6 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
         postMessage() {},
         checkActive() {},
         checkIoActive() {},
-        onExecCommit() {},
         onThreadSpawn() {},
       },
       {
@@ -575,7 +574,7 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
 
     const spawn = options.describeSpawn!("process")
     expect(spawn.data ?? {}).not.toHaveProperty("filesystem")
-    const exec = options.prepareExec!([])
+    const exec = options.prepareExec!()
     expect(exec.data).not.toHaveProperty("filesystem")
     expect(receipts).toEqual([])
     expect(consumedControlBytes(grant)).toBe(0)
@@ -596,7 +595,7 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
     const counter = new Int32Array(fs.connection.allocator)
     const nextLane = Atomics.load(counter, 0)
     expect(options.describeSpawn!("process").data ?? {}).not.toHaveProperty("filesystem")
-    expect(options.prepareExec!([]).data).not.toHaveProperty("filesystem")
+    expect(options.prepareExec!().data).not.toHaveProperty("filesystem")
     expect(receipts).toEqual([])
     expect(Atomics.load(counter, 0)).toBe(nextLane)
   })

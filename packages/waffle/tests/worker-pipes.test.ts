@@ -908,7 +908,7 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
     filesystem.connection,
     [file.kernelFd],
   )
-  staged.publish()
+  await staged.publish()
   const cloned = { ...file, kernelFd: staged.kernelFds[0]! }
   parent.close(fileFd)
   parent.close(pipeFd)

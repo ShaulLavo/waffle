@@ -16,7 +16,6 @@ import { defaultSignalTerminates, signalPending, stopsByDefault } from "../proc/
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js"
 import { imageSignalClaim } from "../browser/worker/thread-entry.js"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
-import { ProcessReplaced } from "../proc/exec.js"
 import { ExecutionUnwind } from "../core/unwind.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js"
 import { memoryPublisher } from "../proc/directory/memory-pages.js"
@@ -107,7 +106,6 @@ export async function failFirstWorkerImport(
     controlLoad,
     controlWait,
     ExecutionUnwind,
-    ProcessReplaced,
     WasiExit,
     sharedRevoked: isVfsIdentityRevoked,
     isRevoked: isVfsIdentityRevoked,

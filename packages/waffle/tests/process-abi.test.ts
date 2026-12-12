@@ -1657,9 +1657,8 @@ test("exec needs the service capability, common wake and revocation registration
   expect(staged).toBe(0)
 })
 
-test("successful exec waits on the common wake and unwinds as execution control flow", async () => {
-  const { EXEC_COMPLETION_BYTES, publishExecCompletion, ProcessReplaced } =
-    await import("../proc/exec.js")
+test("exec waits across spurious common wakes until its precommit refusal", async () => {
+  const { EXEC_COMPLETION_BYTES, publishExecCompletion } = await import("../proc/exec.js")
   const f = fixture()
   const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES)
   const wake = new Int32Array(new SharedArrayBuffer(4))
@@ -1683,7 +1682,7 @@ test("successful exec waits on the common wake and unwinds as execution control 
       expect(word).toBe(wake)
       expect(expected).toBe(Atomics.load(wake, 0))
       waits++
-      publishExecCompletion(completion, 0)
+      if (waits === 2) publishExecCompletion(completion, -44)
       Atomics.add(wake, 0, 1)
       Atomics.notify(wake, 0)
     },
@@ -1691,8 +1690,8 @@ test("successful exec waits on the common wake and unwinds as execution control 
   const length = f.put(
     JSON.stringify({ executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] }),
   )
-  expect(() => abi.imports.exec!(2048, length)).toThrow(ProcessReplaced)
-  expect(waits).toBe(1)
+  expect(abi.imports.exec!(2048, length)).toBe(-44)
+  expect(waits).toBe(2)
 })
 
 test("fatal cancellation wins over an exec completion published while the import waits", async () => {
@@ -1714,7 +1713,7 @@ test("fatal cancellation wins over an exec completion published while the import
     signals: f.signals,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     wait() {
-      publishExecCompletion(completion, 0)
+      publishExecCompletion(completion, -44)
       f.supervisor.kill(f.pid, 9)
     },
   })

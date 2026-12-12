@@ -121,6 +121,19 @@ export class OwnerThreadSpawns {
     return true
   }
 
+  /** The seal dropped unbound reservations. No late start report may answer a spawn. */
+  seal(threads: OwnerThreads, pid: number, epoch: number): void {
+    for (const spawn of this.#pending.values()) {
+      if (
+        spawn.threads !== threads ||
+        spawn.reservation.pid !== pid ||
+        spawn.reservation.epoch !== epoch
+      )
+        continue
+      this.#finish(spawn, -ProcessErrno.AGAIN)
+    }
+  }
+
   /** The page could not build the image for `ticket` before binding it: drop the reservation. */
   failed(ticket: number): void {
     const spawn = this.#pending.get(ticket)

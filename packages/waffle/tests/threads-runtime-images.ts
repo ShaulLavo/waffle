@@ -55,6 +55,8 @@ export class ThreadImageWorkers {
   refusedConstructions = 0
   /** Thread image bootstrap posts to refuse (a fault seam). */
   refusedThreadPosts = 0
+  /** Each new process memory, before the page posts the first image that maps it. */
+  onMemory?: (memory: WebAssembly.Memory) => void
   /** Called when the page posts a thread image's bootstrap, before its guest runs. */
   onThreadBootstrap: ((tid: number) => void) | undefined
 
@@ -175,6 +177,7 @@ export class ThreadImageWorkers {
   #posted(worker: Worker, message: unknown): void {
     const request = bootstrapRequest(message)
     if (!(request?.sharedMemory instanceof WebAssembly.Memory)) return
+    if (!this.memories.has(request.sharedMemory)) this.onMemory?.(request.sharedMemory)
     this.memories.add(request.sharedMemory)
     this.images.add(worker)
     if (request.parkLane) this.parkLanes.set(worker, request.parkLane)

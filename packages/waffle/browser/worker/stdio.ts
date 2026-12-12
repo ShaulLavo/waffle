@@ -114,7 +114,7 @@ export function closeDiscardedStdio(
 }
 
 /** Why a Worker tears down its POSIX descriptor state: the process exits, a thread member
- * leaves, or exec replaces the image and keeps the descriptors it inherits. */
+ * leaves, or the image forgets the descriptors its process still owns. */
 export const PosixTeardownKind = objectFreeze({
   PROCESS_EXIT: "process-exit",
   THREAD_MEMBER: "thread-member",
@@ -123,14 +123,12 @@ export const PosixTeardownKind = objectFreeze({
    * stop, and the kernel releases both when the process exits, so the image only forgets them.
    */
   THREADED_PROCESS: "threaded-process",
-  EXEC: "exec",
 } as const)
 
 export type PosixTeardownMode =
   | { readonly kind: typeof PosixTeardownKind.PROCESS_EXIT }
   | { readonly kind: typeof PosixTeardownKind.THREAD_MEMBER }
   | { readonly kind: typeof PosixTeardownKind.THREADED_PROCESS }
-  | { readonly kind: typeof PosixTeardownKind.EXEC; readonly keptFds: ReadonlySet<number> }
 
 export function disposeProcessDescriptors(
   wasi: Wasi,
@@ -142,9 +140,7 @@ export function disposeProcessDescriptors(
   wasi.dropWatches()
   const threaded = posixMode.kind === PosixTeardownKind.THREADED_PROCESS
   try {
-    if (posixMode.kind === PosixTeardownKind.EXEC)
-      wasi.releaseUninheritedPosixLocks(posixMode.keptFds)
-    else if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose()
+    if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose()
     else if (!threaded) wasi.releasePosixLocks()
   } catch (error) {
     errors.push(error)

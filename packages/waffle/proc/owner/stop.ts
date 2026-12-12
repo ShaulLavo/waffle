@@ -462,7 +462,10 @@ function ensureLiveMembersTracked(
     const gen = safeImageGeneration(row)
     if (gen <= 0) continue
     const key = memberKey(row.pid, gen)
-    if (!tracked.has(key)) tracked.set(key, { slot: row.slot, pid: row.pid, generation: gen })
+    // Exec has already substituted the successor in this quorum while its admission
+    // word still fences the predecessor. A stop must not resurrect the stopped image.
+    if (tracked.has(key) || tracked.has(memberKey(row.pid, gen + 1))) continue
+    tracked.set(key, { slot: row.slot, pid: row.pid, generation: gen })
   }
 }
 

@@ -10,6 +10,7 @@ import {
   createOwnerStatesBuffer,
   createProcessVfsIdentity,
   revokeVfsIdentity,
+  wakeVfsLaneLost,
   type VfsConnection,
   type VfsIdentity,
 } from "../../vfs/runtime-bridge.js"
@@ -92,6 +93,16 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
       }
       const stagedPark = parks.get(identity.laneId)
       return { ...identity, port: attach(identity, identity.caller, park ?? stagedPark) }
+    },
+    revokeLane(identity: VfsIdentity) {
+      wakeVfsLaneLost(identity)
+      return kernel.dispatcher.detachLaneSettled(identity.laneId, { releasePin: false })
+    },
+    async retirePredecessor(identity: VfsIdentity, successor: number) {
+      revokeVfsIdentity(identity)
+      await kernel.dispatcher.detachLaneSettled(identity.laneId)
+      await kernel.processTable.retireContext(identity.contextKey, successor)
+      releasePark(identity.laneId)
     },
     async reserveSuccessor(
       source: VfsIdentity,

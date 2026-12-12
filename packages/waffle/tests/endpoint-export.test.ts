@@ -19,7 +19,8 @@ import {
   SUCCESSOR_FD,
   written,
 } from "./fixtures/endpoint-export-harness.js"
-import { RelayLaneOp } from "./fixtures/relay-lane-ops.js"
+import { createKernelLane } from "./fixtures/kernel-lane.js"
+import { RelayLaneOp, relayLanePreview1 } from "./fixtures/relay-lane-ops.js"
 import {
   blockedWindow,
   eventually,
@@ -81,7 +82,7 @@ test(
         const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD)
         expect(a.call("fd_close", write)).toBe(0)
         const exec = await stageExec(sharedFs, child.identity)
-        exec.staging.publish(exec.successor)
+        await exec.staging.publish(exec.successor)
         // The source image's close goes with the exec; the successor's reference remains.
         expect(await closed(c, CHILD_FD)).toEqual({ errno: 0 })
         expect(tryReadA(a, read)).toBe(-EAGAIN)
@@ -252,6 +253,40 @@ test(
         await eventually(() => tryReadA(a, read), 0)
       } finally {
         await successor.rollback()
+        await child.release()
+      }
+    })
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "exact exec inherits a pipe opened after reservation without an EOF gap",
+  async () => {
+    await withRelayLanes(async (lanes) => {
+      const { sharedFs } = lanes
+      const { child } = await parentAndChild(lanes)
+      const a = createKernelLane(
+        { client: sharedFs.connect(child.identity), dispose() {} },
+        relayLanePreview1(),
+        { sibling: true },
+      )
+      const pending = await sharedFs.reserveSuccessor(child.identity, { fds: [], streams: [] })
+      try {
+        const { read, write } = lanes.pipe(undefined, a)
+        const snapshot = await pending.populate()
+        expect(snapshot?.slots.find(({ fd }) => fd === write)?.resource).toBe(ResourceKind.ENDPOINT)
+        await pending.publish()
+        expect(a.call("fd_close", write)).toBe(0)
+        expect(tryReadA(a, read)).toBe(-EAGAIN)
+        const next = await importingLane(lanes, pending.identity, write, write)
+        expect(await written(next, write, "after")).toEqual({ errno: 0, written: 5 })
+        await eventually(() => tryReadA(a, read), "after")
+        expect(await closed(next, write)).toEqual({ errno: 0 })
+        await eventually(() => tryReadA(a, read), 0)
+      } finally {
+        a.dispose()
+        await sharedFs.reapProcess(pending.identity)
         await child.release()
       }
     })

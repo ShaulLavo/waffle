@@ -1770,6 +1770,7 @@ export class ProcessFdTable {
    */
   detachAllForContextRetire(options?: {
     readonly releaseCloexecLocks?: boolean
+    readonly explicitEntries?: ReadonlySet<ProcessFdEntry>
   }): ProcessFdEntry[] {
     this.exited = true
     this.deferredLockReleases.clear()
@@ -1787,7 +1788,10 @@ export class ProcessFdTable {
     this.dirtySlots = undefined
     if (options?.releaseCloexecLocks && !this.staged) {
       for (const entry of all) {
-        if (entry.cloexec) this.releasePosixLocksForEntry(entry)
+        // An explicit exec also closes every omitted source slot. A remapped slot
+        // keeps its lock even if the successor uses a different fd number.
+        const kept = options.explicitEntries?.has(entry) ?? !entry.cloexec
+        if (!kept) this.releasePosixLocksForEntry(entry)
       }
     }
     return all

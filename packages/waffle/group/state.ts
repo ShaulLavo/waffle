@@ -208,6 +208,7 @@ interface Exit {
   readonly chunks: Chunk[]
   readonly regions: Region[]
   readonly onExited?: () => void
+  readonly onUnproven?: () => void
 }
 interface Arena {
   readonly page: number
@@ -296,7 +297,7 @@ export interface MemberLease {
   /** No agent ever existed: return the reservation. */
   abort(): void
   /** The matching agent physically stopped: reclaim its memory, holds, pins and capacity. */
-  stopped(onExited?: () => void): void
+  stopped(onExited?: () => void, onUnproven?: () => void): void
   /**
    * The launched request never left the page, so no agent can hold this incarnation: reclaim
    * everything at once, without waiting for an exit proof.
@@ -526,8 +527,8 @@ export class MemoryGroupOwner {
       abort: () => {
         if (member.phase === MemberPhase.Reserved && !member.port) this.release(member)
       },
-      stopped: (onExited?: () => void) => {
-        if (member.phase !== MemberPhase.Released) this.release(member, onExited)
+      stopped: (onExited?: () => void, onUnproven?: () => void) => {
+        if (member.phase !== MemberPhase.Released) this.release(member, onExited, true, onUnproven)
       },
       unpublished: () => {
         if (member.phase !== MemberPhase.Released) this.release(member, undefined, false)
@@ -1013,7 +1014,12 @@ export class MemoryGroupOwner {
    * Physical stop or a launch that never constructed an agent. Runs once per incarnation.
    * `published` false means no agent ever received the request, so nothing waits for its exit.
    */
-  private release(member: Member, onExited?: () => void, published = true): void {
+  private release(
+    member: Member,
+    onExited?: () => void,
+    published = true,
+    onUnproven?: () => void,
+  ): void {
     if (this.members[member.index] !== member) return
     member.stopRequested = true
     member.phase = MemberPhase.Released
@@ -1035,7 +1041,7 @@ export class MemoryGroupOwner {
     const settledNow = !published || !member.reply || this.parkedAndClosed(member.reply)
     let exit: Exit | undefined
     if (member.lifetime && !settledNow) {
-      exit = onExited ? { chunks: [], regions: [], onExited } : { chunks: [], regions: [] }
+      exit = { chunks: [], regions: [], onExited, onUnproven }
     }
     // Pins whose delivery this member owned have no remaining consumer.
     for (const pin of Array.from(this.pins.values())) {
@@ -1061,6 +1067,7 @@ export class MemoryGroupOwner {
     else {
       member.lifetime?.release()
       if (settledNow) onExited?.()
+      else onUnproven?.()
       // Only a launched member's Worker ever mapped the backing; an aborted reservation had none.
       if (member.reply && published) this.unmapProven = false
     }
@@ -1101,6 +1108,7 @@ export class MemoryGroupOwner {
       () => {
         // No proof will come, so the pages and the backing stay withheld for the page's life.
         this.exitFailures++
+        exit.onUnproven?.()
       },
     )
   }

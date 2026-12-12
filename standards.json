@@ -251,6 +251,7 @@
           "tests/fixtures/gpu/{async-native,integration-guest,measurement-runtime,measurement-desktop}.ts",
           "tests/{c-threads-packet-runner,gpu-browser-qualification,spawn-latency-benchmark}.ts",
           "tests/endpoint-relay-benchmark.ts",
+          "tests/threaded-exec-benchmark.ts",
           "tests/installer-symlinks-metadata-types.ts",
           // Page-runner control scripts bundled by path, and fixtures run in their own process.
           "tests/page-runner/{asset-hold-controls,console-controls,key-press-controls-native}.ts",

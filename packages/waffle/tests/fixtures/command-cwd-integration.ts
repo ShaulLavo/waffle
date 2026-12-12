@@ -7,6 +7,7 @@ import {
   connectTestVfsIdentity,
   createTestVfsIdentity,
   reserveTestVfsSuccessor,
+  settleTestExecLane,
 } from "../vfs-test-fs.js"
 import { revokeVfsIdentity, VfsRuntimeClient } from "../../vfs/runtime-bridge.js"
 import { rewriteInterrupts } from "../../interrupt/rewriter.js"
@@ -311,6 +312,11 @@ export async function runCommandCwdIntegration(
               await origRollback()
             },
           }
+        },
+        revokeLane: (identity) => settleTestExecLane(identity, "revoke-exec-lane"),
+        async retirePredecessor(identity, successor) {
+          await settleTestExecLane(identity, "retire-predecessor", successor)
+          releasePark(identity.laneId)
         },
         revoke: revokeVfsIdentity,
         reap(identity) {

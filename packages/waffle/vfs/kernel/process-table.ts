@@ -21,6 +21,7 @@ import {
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
+  type ProcessFdEntry,
   openRightsForAccess,
   type LastRefDrop,
   OfdResourceKind,
@@ -78,8 +79,8 @@ export interface FsContext {
   alive: boolean
   /** Hidden from procfs until `publishProcess`: a spawn or exec successor that can still fail. */
   staged?: boolean
-  /** Present until a reserved exec context has been populated or rolled back. */
-  exec?: ExecReservation
+  /** A reservation becomes a snapshot of the source once population succeeds. */
+  exec?: ExecReservation | ExecOrigin
   /** Host port whose `spawnFds` created this record; cleared when a lane adopts it. */
   pendingPort?: number
 }
@@ -236,6 +237,17 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
   const next = (counts.get(key) ?? 0) + delta
   if (next <= 0) counts.delete(key)
   else counts.set(key, next)
+}
+
+/** Identifies the predecessor and which of its slots an explicit exec kept. */
+interface ExecOrigin {
+  readonly source: FsContext
+  readonly explicitEntries?: ReadonlySet<ProcessFdEntry>
+}
+
+interface ContextRetirement {
+  readonly releaseCloexecLocks?: boolean
+  readonly explicitEntries?: ReadonlySet<ProcessFdEntry>
 }
 
 /**
@@ -438,13 +450,13 @@ export class FsContextTable {
   async populateExec(context: number): Promise<ExecSnapshot | undefined> {
     const child = this.requireProcess(context)
     const exec = child.exec
-    if (!exec || child.pendingPort !== undefined || !exec.source.alive)
+    if (!(exec instanceof ExecReservation) || child.pendingPort !== undefined || !exec.source.alive)
       throw new VfsErrnoError(Errno.ESRCH, "No attached exec reservation")
     const source = exec.source
     const slots = exec.populate(child.fds)
     child.fds.finishExecHolds()
     if (!slots) {
-      child.exec = undefined
+      child.exec = { source, explicitEntries: exec.explicitEntries() }
       return
     }
     child.caller = cloneCaller(source.caller, context)
@@ -456,7 +468,7 @@ export class FsContextTable {
       this.releaseCwdSnapshot(previous),
     ])
     const stagedCwd = await this.reconstructCwd(context)
-    child.exec = undefined
+    child.exec = { source }
     return { slots, stagedCwd }
   }
 
@@ -1064,7 +1076,8 @@ export class FsContextTable {
   /** Make a live staged record visible. A record that already exited stays gone. */
   publishProcess(context: number): void {
     const proc = this.processes.get(context)
-    if (!proc?.alive || !proc.staged || proc.exec) return
+    if (!proc?.alive || !proc.staged || proc.exec instanceof ExecReservation) return
+    proc.exec = undefined
     proc.staged = false
     proc.fds.commitStaged()
   }
@@ -1397,7 +1410,13 @@ export class FsContextTable {
    * `FD_CLOEXEC` POSIX record locks when retiring an active predecessor, and preserves its task's
    * inherited locks (I5).
    */
-  retireContext(context: number): Promise<void> {
+  retireContext(context: number, successor?: number): Promise<void> {
+    const exec = successor === undefined ? undefined : this.requireProcess(successor).exec
+    if (
+      exec instanceof ExecReservation ||
+      (successor !== undefined && (!exec || exec.source !== this.processes.get(context)))
+    )
+      throw new VfsErrnoError(Errno.ESRCH, "Mismatched exec predecessor")
     this.retired.add(context)
     this.retiredContexts.add(context)
     const proc = this.processes.get(context)
@@ -1405,7 +1424,7 @@ export class FsContextTable {
       this.onContextRetired?.(context)
       return Promise.resolve()
     }
-    return this.startRelease(proc, "retire")
+    return this.startRelease(proc, "retire", { explicitEntries: exec?.explicitEntries })
   }
 
   /** Retire or join an in-flight retirement by `contextKey`. */
@@ -1499,7 +1518,7 @@ export class FsContextTable {
   private startRelease(
     proc: FsContext,
     mode: "exit" | "retire",
-    options?: { readonly releaseCloexecLocks?: boolean },
+    options?: ContextRetirement,
   ): Promise<void> {
     const pending = this.exiting.get(proc)
     if (pending) return pending
@@ -1524,7 +1543,7 @@ export class FsContextTable {
   private async release(
     proc: FsContext,
     mode: "exit" | "retire",
-    options?: { readonly releaseCloexecLocks?: boolean },
+    options?: ContextRetirement,
   ): Promise<void> {
     const { context } = proc
     for (const listener of Array.from(this.leavingListeners)) listener(proc)
@@ -1544,7 +1563,10 @@ export class FsContextTable {
             releaseTaskLocks: isLastLiveForTask,
             retireHolds: proc.staged === true,
           })
-        : proc.fds.detachAllForContextRetire({ releaseCloexecLocks })
+        : proc.fds.detachAllForContextRetire({
+            releaseCloexecLocks,
+            explicitEntries: options?.explicitEntries,
+          })
     this.onContextRetired?.(context)
     for (const listener of Array.from(this.exitListeners)) {
       listener(context, proc.incarnation)

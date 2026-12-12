@@ -227,19 +227,6 @@ export function releasePosixHandle(state: WasiState, resource: Resource): void {
   locks.releasePosix(resource.handle, state.opts.pid ?? 1)
 }
 
-/** Release POSIX locks only for descriptors not inherited across a successful execve. */
-export function releaseUninheritedPosixLocks(state: WasiState, keptFds: ReadonlySet<number>): void {
-  state.descriptors.setOnClose(undefined)
-  const closedResources: Resource[] = []
-  state.descriptors.visitEntries((entry, fd) => {
-    if (!keptFds.has(fd)) closedResources.push(entry.resource)
-  })
-  for (let i = 0; i < closedResources.length; i++) {
-    releasePosixHandle(state, closedResources[i]!)
-  }
-  state.posixLockedHandles.clear()
-}
-
 /** runtime_fs.fd_flock: advisory whole-file lock (flock(2)), OFD-scoped. */
 export function fdFlock(state: WasiState, fd: number, operation: number): number {
   const entry = state.descriptors.get(fd >>> 0)

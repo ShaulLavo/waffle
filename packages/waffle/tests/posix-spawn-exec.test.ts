@@ -801,7 +801,6 @@ describe("S1c exact-table exec descriptor admission", () => {
     })
 
     const plan = prepareExactExec(table)
-    expect(plan.keptFds).toEqual([0, 4, 5])
     expect(plan.entries.map((entry) => entry.fd)).toEqual([0, 4, 5])
     expect(plan.entries[2]!.descriptor.preopen).toBe("/")
     expect(plan.entries[2]!.descriptor.rightsBase).toBe(reduced)
@@ -818,17 +817,13 @@ describe("S1c exact-table exec descriptor admission", () => {
       },
       discard: () => {},
     }
-    let receivedKeptFds: readonly number[] = []
     const client = new WorkerProcessClient({
       transport,
       descriptors: table,
       codec,
       postMessage: (msg) => posted.push(msg),
       registerRevocation: () => () => {},
-      prepareExec: (keptFds) => {
-        receivedKeptFds = keptFds
-        return {}
-      },
+      prepareExec: () => ({}),
     })
     client.exec(10, {
       executable: "/bin/next",
@@ -838,7 +833,6 @@ describe("S1c exact-table exec descriptor admission", () => {
       fds: [],
       exactDescriptors: true,
     })
-    expect(receivedKeptFds).toEqual([0, 4, 5])
     const execMsg = posted[0] as Extract<WorkerProcessMessage, { operation: "exec" }>
     expect(execMsg.transport.exactDescriptors).toBe(true)
     expect(execMsg.request.exactDescriptors).toBe(true)

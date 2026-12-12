@@ -1,3 +1,4 @@
+import { ArbiterState, readArbiter } from "./directory/arbiter.js"
 import { reopenDescriptor } from "../core/fd-reopen.js"
 import { createNullDevice } from "../core/devices.js"
 import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
@@ -53,7 +54,7 @@ import { EINTR, EPIPE } from "../core/control/errno.js"
 import { MAIN_IMAGE, ParkLaneWord } from "../core/control/park-lane.js"
 import { PID_MAX } from "./identity.js"
 import { ExecutionUnwind } from "../core/unwind.js"
-import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js"
+import { readExecCompletion, waitForExecAccess } from "./exec.js"
 import { type ControlCells, controlLoad, controlWait } from "./control.js"
 import {
   describeResource,
@@ -862,6 +863,11 @@ export class ProcessABI {
       // A hostile throw must reach the exec diagnostic, so the check cannot trap.
       if (errorInstance(error, ExecutionUnwind)) throw error
       this.checkFatal()
+      // A sibling can win while this caller prepares its bindings, before the page
+      // even sees a notice. The losing caller still cannot return to the old image.
+      const arbiter = this.signalView.signals.arbiter
+      if (arbiter && this.options.wake && readArbiter(arbiter).kind !== ArbiterState.RUNNING)
+        return this.waitExec(undefined, this.options.wake)
       this.signalView.spawnDiagnostic = describeStartError(error)
       throw spawnError(error)
     }
@@ -1001,14 +1007,18 @@ export class ProcessABI {
       else controlWait(wake, 0, sequence)
     }
   }
-  private waitExec(completion: SharedArrayBuffer, wake: Int32Array): number {
+  private waitExec(completion: SharedArrayBuffer | undefined, wake: Int32Array): number {
     for (;;) {
       const sequence = controlLoad(wake, 0)
       this.checkFatal()
-      const result = readExecCompletion(completion)
-      if (result) {
+      const result = completion && readExecCompletion(completion)
+      const arbiter = this.signalView.signals.arbiter
+      if (
+        result &&
+        result.result < 0 &&
+        (!arbiter || readArbiter(arbiter).kind === ArbiterState.RUNNING)
+      ) {
         this.signalView.spawnDiagnostic = result.diagnostic
-        if (result.result === 0) throw new ProcessReplaced("process image replaced")
         this.afterJobControlAction()
         return result.result
       }

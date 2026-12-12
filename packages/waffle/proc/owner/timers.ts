@@ -21,8 +21,7 @@ import {
   isCatchableSignal,
   publishSignal,
   publishTimerPendingBit,
-  SIGNAL_BLOCKED,
-  SIGNAL_SEALED,
+  isDeliverableCell,
   SignalDisposition,
   STOP_SIGNALS,
   stopsByDefault,
@@ -65,7 +64,6 @@ const NS_PER_US = 1_000n
 const NS_PER_MS = 1_000_000n
 const NS_PER_SEC = 1_000_000_000n
 const US_PER_SEC = 1_000_000n
-const DISPOSITION_MASK = 3
 /**
  * What a timer reads once its deadline has passed but the owner has not yet processed the
  * expiration, as Linux does (`itimer_get_remtime`, `common_timer_get`).
@@ -740,11 +738,7 @@ export class OwnerTimerStore {
       return null
     }
     const cell = controlLoad(targetRow.signals.signalState, signo)
-    const isDeliverable =
-      (cell & SIGNAL_SEALED) === 0 &&
-      (cell & DISPOSITION_MASK) === SignalDisposition.HANDLE &&
-      (cell & SIGNAL_BLOCKED) === 0
-    if (!isDeliverable) return null
+    if (!isDeliverableCell(cell)) return null
     const entry = queue.shift()!
     if (queue.length === 0) {
       proc.pendingTimerQueue.delete(signo)

@@ -41,7 +41,9 @@ export interface StagedSuccessor {
   rollback(spare?: boolean): Promise<void>
 }
 /** The successor has a private lane and a reserved context. Populate once before publish. */
-export interface ReservedSuccessor extends StagedSuccessor {
+export interface ReservedSuccessor extends Omit<StagedSuccessor, "publish"> {
+  /** Join publication before entering the new program. */
+  publish(): void | Promise<void>
   /** The successor's kernel fd for each kept source kernel fd, in request order. */
   readonly kernelFds: readonly number[]
   /** Live retained cwd when staged by reference (`string` = canonical path, `null` = unlinked). */
@@ -164,7 +166,11 @@ export interface ProcessFilesystem {
     park?: ParkKernelHold,
     creator?: CreatorLane,
   ): FilesystemConnection
-  detachSibling?(sibling: FilesystemIdentity): void
+  detachLane?(sibling: FilesystemIdentity): void | Promise<void>
+  /** Settle one lane, retaining its direct-plane pins until physical stop. */
+  revokeLane?(identity: FilesystemIdentity): Promise<void>
+  /** Every image stopped. Release the predecessor without exiting its task. */
+  retirePredecessor?(identity: FilesystemIdentity, successor: number): Promise<void>
   revoke(identity: FilesystemIdentity): void
   reap(identity: FilesystemIdentity): void | Promise<void>
   quiesce(identity: FilesystemIdentity): Promise<void>

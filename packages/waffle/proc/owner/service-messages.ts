@@ -36,12 +36,22 @@ export type ServiceControlMessage =
     }
   | { readonly type: typeof OwnerControlType.RELEASE_ROOT; readonly key: number }
   | {
+      readonly type: typeof OwnerControlType.EXEC_SEAL
+      readonly id: number
+      readonly root: number
+      readonly slot: number
+      readonly pid: number
+      readonly generation: number
+      readonly key: number
+    }
+  | {
       readonly type: typeof OwnerControlType.EXEC_COMMIT
       readonly id: number
       readonly root: number
       readonly slot: number
       readonly pid: number
       readonly generation: number
+      readonly guest: boolean
       /** The successor's filesystem context key, bound to the row as the exec commits. */
       readonly contextKey: number
     }
@@ -241,6 +251,12 @@ export type ServicePageMessage =
   | { readonly type: typeof OwnerPageType.PIPE_RETIRED; readonly root: number; readonly id: string }
   | { readonly type: typeof OwnerPageType.FAULT; readonly message: string }
   | { readonly type: typeof OwnerPageType.KERNEL_RELEASED }
+  | {
+      readonly type: typeof OwnerPageType.EXEC_SEALED
+      readonly id: number
+      readonly ok: boolean
+      readonly errno?: number
+    }
   | {
       readonly type: typeof OwnerPageType.EXEC_COMMITTED
       readonly id: number

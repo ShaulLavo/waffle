@@ -123,7 +123,7 @@ test(
         const { master, slot } = openPty(c.lane)
         await c.closeUncollected(master)
         expect(slaveHungUp(lanes, slot)).toBe(false)
-        sharedFs.detachSibling(c.connection)
+        await sharedFs.detachLane(c.connection)
         await released(lanes, 1)
         expect(slaveHungUp(lanes, slot)).toBe(true)
         expect(owner.faults).toEqual([])

@@ -210,7 +210,7 @@ test(
           () => true,
         )
         await staged.populate()
-        staging.publish(successor)
+        await staging.publish(successor)
         const image = await launchedLane(
           lanes,
           (successor.data as { readonly filesystem: VfsIdentity }).filesystem,

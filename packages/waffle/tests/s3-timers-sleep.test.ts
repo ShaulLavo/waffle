@@ -1,3 +1,4 @@
+import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { afterEach, describe, expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { EINTR, ENOSYS } from "../core/control/errno.js"
@@ -38,6 +39,7 @@ import {
   type TimerHandle,
 } from "../proc/owner/timers.js"
 import {
+  fenceSignalClaims,
   publishSignal,
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
@@ -649,6 +651,59 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
     expect(clock.activeCount).toBe(0)
   })
 
+  test("an alarm crossing the exec fence survives while an old timer dequeue is refused", () => {
+    const { clock, env, timers, row, logicalPid } = createTimerTestEnv()
+    for (const signo of [Signal.SIGUSR1, Signal.SIGALRM])
+      serveGuestSignalDisposition(env.image, signo, SignalDisposition.HANDLE, [])
+    const id = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.SIGNAL,
+      Signal.SIGUSR1,
+      7,
+      0,
+    )
+    timers.timerSettime(
+      logicalPid,
+      id,
+      0,
+      {
+        intervalSec: 0n,
+        intervalNsec: 0,
+        valueSec: 0n,
+        valueNsec: 10_000_000,
+      },
+      0n,
+    )
+    timers.itimerSet(logicalPid, ItimerWhich.REAL, {
+      intervalSec: 0n,
+      intervalUsec: 0n,
+      valueSec: 0n,
+      valueUsec: 10_000n,
+    })
+    claimArbiterExecing(row.signals.arbiter, 2)
+    controlStore(row.imageAdmission, 0, -env.image.generation)
+    fenceSignalClaims(row.signals.signalState)
+    clock.advanceMs(10)
+    expect(controlLoad(row.signals.signalState, Signal.SIGUSR1) & SIGNAL_TIMER_PENDING).toBeTruthy()
+    expect(timers.claimTimerSignal(logicalPid, row, Signal.SIGUSR1)).toBeNull()
+    expect(takeSignalWithInfo(row.signals.signalState, row.signals.interrupt).signal).toBe(0)
+    expect(readOutcome(row.signals.outcome)).toBeNull()
+    const result = serveExecCommit(
+      env.image.root,
+      env.root.slot,
+      env.root.pid,
+      env.image.generation,
+      0,
+      false,
+    )
+    expect(result.fatal).toBe(Signal.SIGALRM)
+    expect(readOutcome(row.signals.outcome)).toMatchObject({
+      kind: "signaled",
+      code: Signal.SIGALRM,
+    })
+  })
+
   test("exec deletes POSIX timers without false fatal on blocked pending bit, while preserving ITIMER_REAL", () => {
     // Subcase A: future ITIMER_REAL survives exec; pending POSIX timer is wiped before reset.
     {
@@ -686,6 +741,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
       clock.advanceMs(30)
 
       // Fence imageAdmission for exec commit and run serveExecCommit.
+      claimArbiterExecing(row.signals.arbiter, MAIN_THREAD_ID)
       controlStore(row.imageAdmission, 0, -env.image.generation)
       const committed = serveExecCommit(
         env.image.root,
@@ -693,6 +749,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
         env.root.pid,
         env.image.generation,
         0,
+        false,
       )
       expect(committed).toEqual({ ok: true, fatal: 0 })
       // POSIX timer is gone and its pending bit was cleared; unblocking SIGUSR1 must NOT kill!
@@ -722,6 +779,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
       })
       // Advance monotonic clock past deadline without running host timeout yet (simulate delayed tick).
       clock.monotonicNs += 30n * NS_PER_MS
+      claimArbiterExecing(row.signals.arbiter, MAIN_THREAD_ID)
       controlStore(row.imageAdmission, 0, -env.image.generation)
       const committed = serveExecCommit(
         env.image.root,
@@ -729,6 +787,7 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
         env.root.pid,
         env.image.generation,
         0,
+        false,
       )
       expect(committed).toEqual({ ok: true, fatal: Signal.SIGALRM })
       expect(readOutcome(row.signals.outcome)).toEqual({
@@ -847,9 +906,10 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
       valueSec: 0n,
       valueUsec: 200_000n,
     })
+    claimArbiterExecing(row.signals.arbiter, MAIN_THREAD_ID)
     controlStore(row.imageAdmission, 0, -env.image.generation)
     expect(
-      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation, 0),
+      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation, 0, false),
     ).toEqual({ ok: true, fatal: 0 })
     clock.monotonicNs += 250n * NS_PER_MS
     expect(pending(Signal.SIGALRM)).toBe(false)
@@ -1421,9 +1481,10 @@ describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child
       valueUsec: 100_000n,
     })
     const staleRealCb = clock.scheduled.at(-1)!.cb
+    claimArbiterExecing(row.signals.arbiter, MAIN_THREAD_ID)
     controlStore(row.imageAdmission, 0, -env.image.generation)
     expect(
-      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation, 0),
+      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation, 0, false),
     ).toEqual({ ok: true, fatal: 0 })
     expect(clock.activeCount).toBe(1)
     staleRealCb()

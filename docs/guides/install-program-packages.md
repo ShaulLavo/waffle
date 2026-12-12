@@ -84,7 +84,7 @@ console.log(installation.executables);
 - Two programs in one call claiming the same path throw `ProgramConflictError` before changing any files.
 - An already-registered path or a colliding non-marker file fails the call, rolls back every registration and marker created by that call, and runs package `dispose` hooks. Matching markers left on persistent storage by an earlier page load are reused cleanly.
 - A fetch, `source()`, or compile failure fails only that execution (`EIO` for failed fetch, `ENOEXEC` for invalid Wasm). Later runs retry cleanly.
-- The built-in `preview1` launcher has no thread workers. When it runs a program whose source passes threaded validation (`wasi:thread-spawn` with shared memory), directly or as the interpreter of a package script without a `launch` hook, each execution fails with `ENOEXEC` before starting a guest Worker. Preloading still compiles the program and ends `loaded`. A custom launcher, a package `launch` hook or your own `launchInterpreter` chooses its own route instead. Source that fails threaded validation fails as invalid Wasm.
+- The built-in `preview1` launcher accepts [threaded programs](../host-abi.md#threaded-program-imports). Invalid thread imports or an incompatible shared memory declaration fail admission with `ENOEXEC`. A program that uses [exec](../host-abi.md#process-image-replacement) needs enough memory for both the running and reserved images.
 
 ## Uninstall
 

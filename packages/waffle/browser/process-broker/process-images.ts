@@ -1,5 +1,6 @@
 import { UnprovenWorkers } from "./worker-observation.js"
-import { RECHECK_MS } from "../../core/lifetime.js"
+import { EXEC_SEAL } from "../../memory/shared-guest.js"
+import type { ExecCaller, ReplacementAdmission } from "../../proc/table.js"
 import { commandRootReleased } from "../command-owner.js"
 import { checkGuestImage } from "./guest-admission.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
@@ -16,11 +17,7 @@ import { WorkerAdmissions } from "./worker-plan.js"
 import type { NetworkEgress } from "../net/outbound.js"
 import { ProcessEgress } from "./network-egress.js"
 import { SocketLaneManager } from "./socket-lanes.js"
-import {
-  ExecUnmappingWaiters,
-  registerOwnerWithThreadPark,
-  ThreadParkManager,
-} from "./threads/park.js"
+import { registerOwnerWithThreadPark, ThreadParkManager } from "./threads/park.js"
 import {
   threadModuleDeclaration,
   moduleMemoryDeclarations,
@@ -63,13 +60,9 @@ import {
   commitDirectoryAdmission,
   isCollectedProcess,
 } from "../../proc/directory.js"
-import { controlCas, controlLoad } from "../../proc/control.js"
+import { controlLoad } from "../../proc/control.js"
 import { WORKER_PROCESS_MESSAGE } from "../../proc/owner/worker-transport.js"
-import {
-  claimArbiterExecing,
-  MAIN_THREAD_ID,
-  releaseArbiterExecing,
-} from "../../proc/directory/arbiter.js"
+import { epochAdmits, MAIN_THREAD_ID } from "../../proc/directory/arbiter.js"
 import {
   AttachmentName,
   DetachWitness,
@@ -86,14 +79,17 @@ import {
 } from "./threads/attachments.js"
 import {
   MAIN_THREAD,
+  lostImageReleases,
   revokeMainAttachments,
   revokeMainAttachmentsNow,
+  settleExecLane,
 } from "./threads/main-revocation.js"
-import type { ImageHost, ImageLaunch, RuntimeChild } from "./image-records.js"
+import type { ImageHost, ImageLaunch, RuntimeChild, ThreadImageRecord } from "./image-records.js"
 import {
   type VfsConnection as FilesystemConnection,
   type VfsIdentity as FilesystemIdentity,
   isVfsIdentityRevoked as isRevoked,
+  waitForVfsQuiescence,
 } from "../../vfs/runtime-bridge.js"
 
 import {
@@ -103,7 +99,7 @@ import {
   ProcessErrno,
   ProcessError,
 } from "../../proc/types.js"
-import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js"
+import { publishSelected, readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js"
 import { ProcOperation } from "../../proc/owner/proc-operation.js"
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js"
 import {
@@ -141,6 +137,7 @@ import { GroupIntent } from "./group-membership.js"
 
 /** The thread component, once loaded: its image launcher and its process-wide stop. */
 interface ThreadComponent {
+  readonly stopSiblings: typeof import("./threads/launch.js").stopExecSiblings
   readonly images: ProcessThreadImages
   readonly stop: (host: ThreadLaunchHost, main: RuntimeChild) => Promise<void>[]
 }
@@ -150,16 +147,12 @@ function imageSharedMemory(child: RuntimeChild): ArrayBufferLike | undefined {
   return child.group?.group.buffer() ?? child.sharedGuest?.memory?.buffer
 }
 
-/** Caps how long cooperative exec waits for the outgoing Worker's exit proof. */
-const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS
-
 /** Owns each incarnation from local acquisition through its exact physical stop. */
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>()
   private readonly admissions: WorkerAdmissions
   readonly unproven = new UnprovenWorkers()
   readonly #imageStops = new Map<number, Promise<void>>()
-  readonly #execUnmappingWaits = new ExecUnmappingWaiters()
   /** The thread component, loaded on the runtime's first `thread-spawn`. */
   #threadComponent?: Promise<ThreadComponent>
   #operations?: OperationOwner
@@ -472,7 +465,6 @@ export class ProcessImages {
    * revoke its filesystem right after this. See settlePorts.
    */
   releasePorts(pid: number): void {
-    this.cancelExecWait(pid)
     const child = this.children.get(pid)
     if (child) this.settlePorts(child)
     this.disposeNotifications(child)
@@ -527,6 +519,7 @@ export class ProcessImages {
     const child = this.children.get(pid)
     if (!child || child.finalQuiet) return
     return (child.finalFence ??= Promise.resolve(this.imageFence(child))
+      .then(() => (child.replacing ? this.quiesceChild(child) : undefined))
       .then(() => this.owners.commands.joinExec(child.transport))
       .then(() => {
         this.host.collect(pid)
@@ -551,32 +544,32 @@ export class ProcessImages {
     return child && this.stop(child)
   }
 
-  async stopReplacing(
-    pid: number,
-    generation: number,
-    active: () => boolean = () => true,
-  ): Promise<void> {
+  async stopReplacing(pid: number, generation: number, signal: AbortSignal): Promise<void> {
     const child = this.children.get(pid)
     if (!child || child.generation !== generation)
       throw new Error("replacement lost its image owner")
     await this.stopPhysical(child, true)
-    const unmapping = child.unmapping
-    child.unmapping = undefined
-    if (!unmapping || !active() || this.host.suspended()) return
-    await this.#execUnmappingWaits.wait(
-      pid,
-      unmapping,
-      EXEC_EXIT_PROOF_WAIT_MS,
-      () => active() && !this.host.suspended(),
-    )
-  }
-
-  cancelExecWait(pid: number): void {
-    this.#execUnmappingWaits.cancel(pid)
-  }
-
-  cancelExecWaits(): void {
-    this.#execUnmappingWaits.cancelAll()
+    if (signal.aborted) return
+    const cancelled = Promise.withResolvers<false>()
+    const cancel = () => cancelled.resolve(false)
+    signal.addEventListener("abort", cancel, { once: true })
+    try {
+      const proof = child.execExit!.then(async (proven) => {
+        if (proven) await child.sharedGuest?.retiring
+        return proven
+      })
+      const proven = await Promise.race([proof, cancelled.promise])
+      if (signal.aborted) return
+      if (!proven) throw new Error("outgoing Worker exit is unproven")
+      const successor = this.owners.transport.execSuccessor(pid)
+      if (!successor) throw new Error("exec lost its successor before context retirement")
+      await this.options.filesystem.retirePredecessor!(
+        child.filesystem,
+        filesystemIdentity(successor).contextKey,
+      )
+    } finally {
+      signal.removeEventListener("abort", cancel)
+    }
   }
 
   pendingStop(pid: number): Promise<void> | undefined {
@@ -592,7 +585,6 @@ export class ProcessImages {
   }
 
   stopAll(): Promise<void>[] {
-    this.cancelExecWaits()
     return Array.from(this.children.values(), (child) =>
       Promise.resolve().then(() => this.stop(child)),
     )
@@ -795,14 +787,7 @@ export class ProcessImages {
     const launch = this.host.launchState(context)
     const start = launch.pending?.start ?? processStartRecord(context)
     const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes, {
-      releasesLost: () =>
-        this.host.report(
-          new Error(
-            `process ${context.pid} stopped inside its lane's pipe or terminal releases; their ring ` +
-              "references wait for the process's endpoint revocation at exit, and a terminal hold " +
-              "ends with the replaced image's owner epoch",
-          ),
-        ),
+      releasesLost: () => lostImageReleases(this.host, child, MAIN_THREAD_ID),
     })
     const child: RuntimeChild = {
       generation: context.generation,
@@ -944,7 +929,7 @@ export class ProcessImages {
   }
   /**
    * The main image's attachments: park lane first (it carries the permit and is posted to every
-   * other recipient), then the wait registration, socket lane, filesystem lane and owner area.
+   * other recipient), then socket, filesystem and owner lanes, and the wait registration.
    */
   private mainImageAttachments(
     child: RuntimeChild,
@@ -956,8 +941,6 @@ export class ProcessImages {
     const report = (error: unknown) => this.host.report(error)
     const mainProviders: ThreadAttachmentProvider[] = [
       parkAttachment(park, (view) => this.owners.signals.registerPark(context.pid, view)),
-      // The image's shared memory, which a revocation's waker notifies.
-      waitAttachment(park.sab, () => imageSharedMemory(child), report),
       socketAttachment(this.socketLanes, () => {
         child.socketLane = this.socketLanes.prepare(options, transport, filesystem)
         return child.socketLane
@@ -976,6 +959,8 @@ export class ProcessImages {
           },
           revoke: () => {
             this.settlePorts(child)
+            if (child.replacing)
+              return settleExecLane(child, this.options.filesystem.revokeLane!(filesystem))
             this.options.filesystem.revoke(filesystem)
             return this.quiesceChild(child)
           },
@@ -989,6 +974,9 @@ export class ProcessImages {
         retire: (key) => this.host.retireProcessOwnerImage(key),
         stopped: (key, proven) => this.host.processOwnerImageStopped(key, proven),
       }),
+      // A supervised wait may return to Wasm as soon as it wakes. Publish the lane
+      // revocation first, so the resumed safe point cannot finish the old command.
+      waitAttachment(park.sab, () => imageSharedMemory(child), report),
     ]
     // Each thread attaches its own lanes; a threaded process's thread component provides them.
     return new ThreadAttachmentEpoch(
@@ -1013,6 +1001,7 @@ export class ProcessImages {
     this.#threadComponent ??= import("./threads/launch.js").then((module) => ({
       images: module.createThreadImages(this.threadLaunchHost()),
       stop: module.stopThreadImages,
+      stopSiblings: module.stopExecSiblings,
     }))
     void this.#threadComponent.then(
       (component) => component.images.launch(payload),
@@ -1040,7 +1029,7 @@ export class ProcessImages {
         return child?.ownerImage === key && this.currentChild(child) ? child : undefined
       },
       enrollOperations: (main, tid) => this.enrollThreadOperations(main, tid),
-      processMessage: (main, data) => this.threadProcessMessage(main, data),
+      processMessage: (main, thread, data) => this.threadProcessMessage(main, thread, data),
       processEnded: (main, data) => this.threadEndedProcess(main, data),
       processFailed: (main, error) => {
         if (!this.currentChild(main)) return
@@ -1063,7 +1052,11 @@ export class ProcessImages {
     }
   }
   /** A runtime-proc message from a thread image of `main`'s process. */
-  private threadProcessMessage(main: RuntimeChild, data: WorkerProcessMessage): void {
+  private threadProcessMessage(
+    main: RuntimeChild,
+    thread: ThreadImageRecord,
+    data: WorkerProcessMessage,
+  ): void {
     if (!this.currentChild(main)) return
     let selected: ReturnType<typeof readOutcome>
     try {
@@ -1077,7 +1070,8 @@ export class ProcessImages {
       data,
       main.sharedGuest!.launch!,
       selected,
-      isRevoked(main.filesystem),
+      !thread.sibling || isRevoked(thread.sibling) || thread.stopping !== undefined,
+      thread.ownerImage,
     )
   }
   /**
@@ -1129,10 +1123,6 @@ export class ProcessImages {
       this.owners.admission.traceProcess(child.identity, "dropped", "stale-image")
       return
     }
-    if (data.type === WorkerMessageType.REPLACED) {
-      this.acknowledgeImage(child, data)
-      return
-    }
     if (data.type === WorkerMessageType.SHARED_CONTROL_ALLOCATION) {
       if (!options.graphics) child.workerImage?.controlAllocated(data.buffer)
       return
@@ -1158,7 +1148,7 @@ export class ProcessImages {
       selected = null
     }
     if (data.type === WORKER_PROCESS_MESSAGE) {
-      this.childProcessMessage(child, data, options, selected, filesystemRevoked)
+      this.childProcessMessage(child, data, options, selected, filesystemRevoked, child.ownerImage)
       return
     }
     if (data.type === WorkerMessageType.CLEANUP_ERROR) {
@@ -1186,6 +1176,7 @@ export class ProcessImages {
     options: WorkerLaunchOptions,
     selected: ProcessExit | null,
     filesystemRevoked: boolean,
+    key: number | undefined,
   ): void {
     if (workerProcessDirectoryId(data.transport) !== workerProcessDirectoryId(child.transport))
       return
@@ -1195,7 +1186,11 @@ export class ProcessImages {
     }
     const message = this.executableMessage(data, options.executableName)
     void this.host
-      .runtimeMessage(message, child.context.pid)
+      .runtimeMessage(
+        message,
+        child.context.pid,
+        key === undefined ? undefined : { key, generation: child.generation },
+      )
       .catch((error) => this.host.report(error))
   }
   private finishWorkerMessage(
@@ -1224,23 +1219,6 @@ export class ProcessImages {
     if (child.reaped) void child.reaped.catch(() => {})
     if (data.cleanupErrors?.length)
       this.host.report(new Error(`Worker cleanup: ${data.cleanupErrors.join("; ")}`))
-  }
-  private acknowledgeImage(
-    child: RuntimeChild,
-    message: Extract<RuntimeWorkerMessage, { type: typeof WorkerMessageType.REPLACED }>,
-  ): void {
-    if (message.cleanupErrors?.length) {
-      child.failed = true
-      child.context.fail(
-        new Error(`Worker replacement cleanup: ${message.cleanupErrors.join("; ")}`),
-      )
-      return
-    }
-    child.acknowledged = true
-    child.replacementAcknowledged = true
-    void this.host
-      .acknowledgeReplacement(child.context.pid, child.generation)
-      ?.catch((error) => this.host.report(error))
   }
   private executableMessage(
     message: WorkerProcessMessage,
@@ -1282,7 +1260,7 @@ export class ProcessImages {
     this.disposeNetwork(child)
   }
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
-    if (child.acknowledged && !child.replacementAcknowledged) return
+    if (child.acknowledged) return
     if (child.quiescence) return child.quiescence
     if (!this.settlePorts(child)) {
       const threads = child.sharedGuest?.threads
@@ -1315,6 +1293,7 @@ export class ProcessImages {
    * request still in flight may need the fence to finish.
    */
   private filesystemRevoked(child: RuntimeChild): void | Promise<void> {
+    if (child.replacing && child.revoked) return child.revocation
     void revokeMainAttachments(child)
     return (
       child.attachments?.revoked(AttachmentName.FS, MAIN_THREAD.tid) ?? this.quiesceChild(child)
@@ -1372,14 +1351,17 @@ export class ProcessImages {
       (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING)
     )
   }
-  canExec(transport: WorkerProcessTransport): boolean {
+  canExec(transport: WorkerProcessTransport, caller?: ExecCaller): boolean {
     const pid = transport.pid
     const child = this.children.get(pid)
-    if (child?.workerImage?.acquired !== true) return false
+    if (child?.workerImage?.acquired !== true || child.generation !== caller?.generation)
+      return false
+    if (child.sharedGuest && !this.options.filesystem.detachLane) return false
     const record = this.options.table.get(pid)
     if (record?.processKind !== "process" || !this.currentChild(child)) return false
-    // Exec from a threaded process would first have to end its other threads.
-    if (child.sharedGuest || child.stopped || child.stopping || child.failed) return false
+    if (child.stopped || child.stopping || child.failed || child.replacing) return false
+    if (!this.options.filesystem.revokeLane || !this.options.filesystem.retirePredecessor)
+      return false
     const directories = this.owners.rootDirectories
     if (
       directories.transportFor(pid) ||
@@ -1397,37 +1379,64 @@ export class ProcessImages {
     pid: number,
     generation: number,
     resolved: ResolvedExecutable,
-  ): { rollback(): void } | undefined {
+    caller?: ExecCaller,
+  ): ReplacementAdmission {
     const child = this.children.get(pid)
-    if (!child || child.generation !== generation || !this.canExec(child.transport))
+    if (
+      !child ||
+      child.generation !== generation ||
+      !caller ||
+      !this.canExec(child.transport, caller)
+    )
       throw new ProcessError(ProcessErrno.NOTSUP, "replacement lost its owned source image")
-    const image = this.options.table.require(pid).image
-    const { imageAdmission: admission, signals } = workerProcessState(child.transport)
-    const arbiter = signals.arbiter!
-    if (!claimArbiterExecing(arbiter, MAIN_THREAD_ID))
-      throw new ProcessError(ProcessErrno.NOTSUP, "replacement source process is exiting")
-    if (controlCas(admission, 0, generation, -generation) !== generation) {
-      releaseArbiterExecing(arbiter, MAIN_THREAD_ID)
-      throw new ProcessError(ProcessErrno.NOTSUP, "replacement source image admission is closed")
+    const membership = this.closeReplacementGroup(child, resolved)
+    const state = workerProcessState(child.transport)
+    return {
+      rollback: () => membership?.rollback(),
+      sealed: () => !epochAdmits(state.signals.arbiter, state.imageAdmission, generation),
+      seal: async () => {
+        await this.host.sealExec(pid, generation, caller.key)
+        if (readOutcome(child.context.outcome)) return
+        child.replacing = true
+        const shared = child.sharedGuest
+        if (!shared) return
+        shared.backing.seal(EXEC_SEAL)
+        shared.sealed = true
+      },
+      stopSiblings: async () => {
+        if (!child.sharedGuest?.threads.size) return
+        const component = await this.#threadComponent!
+        try {
+          await component.stopSiblings(this.threadLaunchHost(), child, caller.key, () =>
+            this.stopFormerMain(child),
+          )
+        } finally {
+          // A sibling may have selected proc_exit just before its Worker stopped.
+          // Its output has drained and no completion message can still arrive.
+          if (this.currentChild(child) && publishSelected(child.context.outcome))
+            child.sharedGuest.ended = true
+        }
+      },
     }
-    const current = () =>
-      this.options.table.get(pid)?.image === image && image.phase === ImagePhase.CURRENT
-    let membership: { rollback(): void } | undefined
-    const rollback = () => {
-      if (!current()) return
-      membership?.rollback()
-      controlCas(admission, 0, -generation, generation)
-      releaseArbiterExecing(arbiter, MAIN_THREAD_ID)
-      if (!readOutcome(child.context.outcome)) child.replacing = false
-    }
-    try {
-      membership = this.closeReplacementGroup(child, resolved)
-    } catch (error) {
-      rollback()
-      throw error
-    }
-    child.replacing = true
-    return { rollback }
+  }
+
+  /** A secondary called exec. Stop main without dropping the process or the caller's lane. */
+  private async stopFormerMain(child: RuntimeChild): Promise<void> {
+    await revokeMainAttachments(child)
+    await this.terminateMain(child)
+    if (!(await child.workerImage!.exitProof()))
+      throw new Error("exec main Worker exit is unproven")
+    await this.options.filesystem.detachLane!(child.filesystem)
+    child.attachments!.detach(MAIN_THREAD, DetachWitness.STOPPED)
+  }
+
+  private terminateMain(child: RuntimeChild): Promise<void> {
+    return (child.mainStop ??= child.workerImage!.terminate(
+      Boolean(child.replacing),
+      child.group,
+      () => this.host.signalStop(child.context.pid),
+      this.attachmentDrain(child),
+    ))
   }
   private closeReplacementGroup(
     child: RuntimeChild,
@@ -1456,11 +1465,13 @@ export class ProcessImages {
     child.revokeController?.()
     pending.push(child.controllerQuiet ? undefined : controller?.quiesce?.())
     pending.push(this.filesystemRevoked(child))
+    // A singleton adapter can hold a filesystem section outside its request lane.
+    // Threaded images share the section count and settle their lanes individually.
+    if (child.replacing && !child.sharedGuest) pending.push(waitForVfsQuiescence(child.filesystem))
     if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
       pending.push(this.options.filesystem.quiesce(controller.filesystem))
   }
   private stop(child: RuntimeChild): Promise<void> {
-    this.cancelExecWait(child.context.pid)
     this.host.closeObservation(child.context.pid)
     return Promise.resolve(this.stopPhysical(child)).then(() =>
       this.host.finalizeProcess(child.context.pid),
@@ -1491,18 +1502,24 @@ export class ProcessImages {
       // The launch revocation backing stays strongly owned through physical guest stop.
       child.graphics = undefined
       child.controllerNativeStop?.imageReturned()
-      if (child.replacementAcknowledged)
-        child.reaped = this.options.filesystem.reap(child.filesystem)
       if (child.reaped) await child.reaped.catch(() => {})
       const ownerImage = child.ownerImage
-      child.group?.stopped(
-        ownerImage !== undefined
-          ? () => this.host.processOwnerGroupMemberStopped(ownerImage)
-          : undefined,
-      )
+      const exit = replacing ? Promise.withResolvers<boolean>() : undefined
+      if (exit) child.execExit = exit.promise
+      const proof = (proven: boolean) => {
+        if (proven && ownerImage !== undefined) this.host.notifyExecutionStopped(ownerImage)
+        exit?.resolve(proven)
+      }
+      if (child.group) {
+        child.group.stopped(
+          () => proof(true),
+          () => {
+            if (exit) void child.workerImage!.exitProof().then(proof)
+          },
+        )
+      } else if (exit) void child.workerImage!.exitProof().then(exit.resolve)
       if (ownerImage !== undefined) this.host.processOwnerImageStopSettled(ownerImage)
       const unmapped = this.settleUnmapping(child)
-      if (replacing && unmapped) child.unmapping = unmapped
       if (unmapped) this.unproven.retain(child, unmapped)
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid)
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
@@ -1549,7 +1566,7 @@ export class ProcessImages {
       // forward positive execution stop to the process owner once the observer confirms exit.
       if (child.group && detached && ownerImage !== undefined) {
         detached.observer.whenExited((proven) => {
-          if (proven) this.host.processOwnerGroupMemberStopped(ownerImage)
+          if (proven) this.host.notifyExecutionStopped(ownerImage)
         })
       }
       settle(!child.group)
@@ -1596,23 +1613,17 @@ export class ProcessImages {
     if (!child.revoked) await settleStop(() => revokeMainAttachments(child), errors)
     if (child.graphics) await settleStop(() => child.graphics!.retired(), errors)
     if (child.notifications) await this.stopNotifications(child, errors)
-    await settleStop(
-      () =>
-        child.workerImage?.terminate(
-          Boolean(child.replacing),
-          child.group,
-          () => this.host.signalStop(child.context.pid),
-          this.attachmentDrain(child),
-        ),
-      errors,
-    )
+    if (child.workerImage) await settleStop(() => this.terminateMain(child), errors)
     await settleStop(
       () => child.controllerStopping?.pending ?? child.capturedControllerStop?.(),
       errors,
     )
     await settleStop(() => child.cleanup?.(), errors)
     for (const stopped of await Promise.allSettled(threadStops))
-      if (stopped.status === "rejected") this.host.report(stopped.reason)
+      if (stopped.status === "rejected") {
+        if (child.replacing) errors.push(stopped.reason)
+        else this.host.report(stopped.reason)
+      }
     if (errors.length) throw new AggregateError(errors, "Child native resource stop failed")
   }
   /** Start the stop of every thread image of `child`'s process; none when it has none. */

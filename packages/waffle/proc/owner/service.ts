@@ -11,6 +11,7 @@ import { controlLoad } from "../control.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
 import { ProcessIdentityAllocator } from "../identity.js"
+import { admitsMainImage, execHoldsMember, execSeal, execCommit } from "./exec.js"
 import { readOutcome } from "../outcome.js"
 import { attachPipePublicationRegistry } from "../pipes.js"
 import {
@@ -58,7 +59,6 @@ import {
   checkSignalCaller,
   clearImagePark,
   encodeSignalMaskReply,
-  serveExecCommit,
   serveGuestKillJob,
   serveGuestKillPid,
   servePageSignalJob,
@@ -79,7 +79,7 @@ import {
   type ForkResumeTarget,
   type OwnerForkHost,
 } from "./fork.js"
-import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./guest-tty.js"
+import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./tty/guest.js"
 import {
   serveSpawn,
   type OwnerImage,
@@ -101,7 +101,7 @@ import {
   serveGuestSignalMask,
   wakeRootTtyWaiters,
 } from "./stop.js"
-import { OwnerHostTtyBridge } from "./host-tty.js"
+import { OwnerHostTtyBridge } from "./tty/host.js"
 import {
   createSpawnStartReceiptStore,
   readSpawnStartReceipt,
@@ -341,9 +341,23 @@ export class ProcessOwnerService {
       case OwnerControlType.RELEASE_ROOT:
         this.releaseRoot(message.key)
         return
-      case OwnerControlType.EXEC_COMMIT:
-        this.handleExecCommit(message)
+      case OwnerControlType.EXEC_SEAL:
+        this.postPageMessage(
+          execSeal(
+            message,
+            this.roots.get(message.root),
+            this.images.get(message.key),
+            this.threadSpawns,
+          ),
+        )
         return
+      case OwnerControlType.EXEC_COMMIT: {
+        const root = this.roots.get(message.root)
+        const reply = execCommit(message, root)
+        if (root && reply.fatal) this.reconcileRootLifecycles(root)
+        this.postPageMessage(reply)
+        return
+      }
       case OwnerControlType.SIGNAL_PID:
         this.handlePageSignal(message.id, message.root, (root) =>
           servePageSignalPid(root, message.pid, message.signal),
@@ -377,17 +391,9 @@ export class ProcessOwnerService {
       case OwnerControlType.RETIRE_IMAGE:
         this.retire(message.key)
         return
-      case OwnerControlType.IMAGE_STOPPED: {
-        const root = this.roots.get(message.root)
-        if (!root) return
-        if (message.key === undefined) root.threads?.epochStopped(message.pid, message.generation)
-        else root.threads?.imageStopped(message.key)
-        // The member leaves only once no image of its epoch still owes a stop witness.
-        if (!root.threads?.epochLive(message.pid, message.generation))
-          removeLogicalMember(root, message.logicalPid, message.pid, message.generation)
-        this.reconcileRootLifecycles(root)
+      case OwnerControlType.IMAGE_STOPPED:
+        this.imageStopped(message)
         return
-      }
       case OwnerControlType.PIPE_REGISTER:
         this.roots.get(message.root)?.pipeDirectory.register(message.pipe)
         this.fence.changed()
@@ -474,6 +480,20 @@ export class ProcessOwnerService {
     }
   }
 
+  private imageStopped(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.IMAGE_STOPPED }>,
+  ): void {
+    const { root: rootKey, key, pid, generation, logicalPid } = message
+    const root = this.roots.get(rootKey)
+    if (!root) return
+    if (key === undefined) root.threads?.epochStopped(pid, generation)
+    else root.threads?.imageStopped(key)
+    // Keep the member until the last stop witness, including the gap before a successor joins.
+    if (!root.threads?.epochLive(pid, generation) && !execHoldsMember(root, pid, generation))
+      removeLogicalMember(root, logicalPid, pid, generation)
+    this.reconcileRootLifecycles(root)
+  }
+
   /** A final report can outrun the doorbell. Sample every image before its row is collectible. */
   private sampleProcessUsage(root: OwnerRoot, pid: number): void {
     for (const image of this.images.values()) {
@@ -512,11 +532,16 @@ export class ProcessOwnerService {
       return
     }
     const image = this.mainImage(root, message)
+    const row = this.liveRow(image)
+    if (message.parkLane && !admitsMainImage(image, row)) {
+      this.refuseImage(message)
+      return
+    }
     if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
       this.refuseImage(message)
       return
     }
-    this.installMain(image, message)
+    this.installMain(image, message, row)
   }
 
   private mainImage(root: OwnerRoot, message: MainRegistration): OwnerImage {
@@ -544,31 +569,28 @@ export class ProcessOwnerService {
     }
   }
 
-  private installMain(image: OwnerImage, message: MainRegistration): void {
+  private installMain(
+    image: OwnerImage,
+    message: MainRegistration,
+    row = this.liveRow(image),
+  ): void {
     const { root, park, lane } = image
     if (park) addImagePark(root, message.pid, park)
     this.images.set(message.key, image)
     this.received.set(message.key, 0)
-    let row: ReturnType<typeof directoryState> | undefined
-    try {
-      row = directoryState(image.handle)
-      if (row.parentPid !== 0) {
-        addLogicalMember(
-          root,
-          row.processIdentity.pid,
-          message.slot,
-          message.pid,
-          message.generation,
-          row,
-        )
-      }
-    } catch {
-      /* Row already collected before registration arrived. */
-    }
+    if (row && row.parentPid !== 0)
+      addLogicalMember(
+        root,
+        row.processIdentity.pid,
+        message.slot,
+        message.pid,
+        message.generation,
+        row,
+      )
     // A launched CPU image (it has a park lane; page-held command and embedder channels do not)
     // has its permit decided in this turn, after the member joined any job stop in progress.
-    if (row && message.parkLane) lane.sampleUsage = imageUsage(image.handle, message.parkLane)
-    if (message.parkLane)
+    if (message.parkLane) {
+      if (row) lane.sampleUsage = imageUsage(image.handle, message.parkLane)
       root.threads?.registerMain({
         key: message.key,
         handle: image.handle,
@@ -576,6 +598,10 @@ export class ProcessOwnerService {
         parkLane: message.parkLane,
         ...(row ? { row } : {}),
       })
+      // A deferred successor is already quiescent. It cannot ring the doorbell
+      // with a stop acknowledgement until the owner grants its permit.
+      reconcilePendingLogicalStops(root)
+    }
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell!.add(message.key, lane, message.kickPort)
   }
@@ -791,49 +817,6 @@ export class ProcessOwnerService {
   private releaseAllSignalAcks(): void {
     for (const pending of Array.from(this.signalAcks.values())) pending.resolve(-WASI_EIO)
     this.signalAcks.clear()
-  }
-
-  private handleExecCommit(
-    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.EXEC_COMMIT }>,
-  ): void {
-    const root = this.roots.get(message.root)
-    if (!root) {
-      this.postPageMessage({
-        type: OwnerPageType.EXEC_COMMITTED,
-        id: message.id,
-        ok: false,
-        fatal: 0,
-        errno: ProcessErrno.SRCH,
-      })
-      return
-    }
-    let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED }>
-    try {
-      const outcome = serveExecCommit(
-        root,
-        message.slot,
-        message.pid,
-        message.generation,
-        message.contextKey,
-      )
-      if (outcome.fatal !== 0) this.reconcileRootLifecycles(root)
-      reply = {
-        type: OwnerPageType.EXEC_COMMITTED,
-        id: message.id,
-        ok: outcome.ok,
-        fatal: outcome.fatal,
-        ...(outcome.errno === undefined ? {} : { errno: outcome.errno }),
-      }
-    } catch (error) {
-      reply = {
-        type: OwnerPageType.EXEC_COMMITTED,
-        id: message.id,
-        ok: false,
-        fatal: 0,
-        errno: spawnError(error).errno,
-      }
-    }
-    this.postPageMessage(reply)
   }
 
   private handlePageSignal(

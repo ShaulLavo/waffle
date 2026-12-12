@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import type { PackageProgram } from "../programs/index.js"
-import { EBADF, ENOTSUP } from "../core/control/errno.js"
+import { EBADF } from "../core/control/errno.js"
 import { O_CLOEXEC, O_CREAT } from "../core/wasi/constants.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_FD_SEEK } from "../core/rights.js"
 import {
@@ -117,7 +117,7 @@ test("a thread spawns a child with a pipe end only main bound, and main reads it
   expect(textAt(READ_BUFFER, OUTPUT.length)).toBe(OUTPUT)
 })
 
-test("a thread's exec of its threaded process is refused, and the process runs on", async () => {
+test("a secondary exec remaps the file only main opened into its successor", async () => {
   const json = request(Start.EXEC)
   const exit = await run(
     [
@@ -132,10 +132,10 @@ test("a thread's exec of its threaded process is refused, and the process runs o
     [awaitWord(GO), keep(1, call(Start.EXEC, json))].join("\n"),
     [await child()],
   )
-  // Exec first ends the other threads, which a threaded process cannot do yet.
-  expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
-  expect(answers(2)).toEqual([0, -ENOTSUP])
-  expect(await guests.program.runtime.filesystem.readText("/o")).toBe("")
+  // Only the successor can write to this file. A return from exec wakes main and exits 5.
+  expect(exit).toMatchObject({ kind: "exited", code: 0 })
+  expect(word(DONE)).toBe(0)
+  expect(await guests.program.runtime.filesystem.readText("/o")).toBe(OUTPUT)
 })
 
 const INHERITED = ROOT_FD + 1

@@ -1,3 +1,4 @@
+import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { afterEach, describe, expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { EFAULT, EINTR, EINVAL } from "../core/control/errno.js"
@@ -640,6 +641,7 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     expect(controlLoad(parentState.sigchldFlags, 0)).toBe(
       SigchldFlags.NOCLDSTOP | SigchldFlags.NOCLDWAIT,
     )
+    claimArbiterExecing(parentState.signals.arbiter, MAIN_THREAD_ID)
     controlStore(parentState.imageAdmission, 0, -env.image.generation)
     const execRes = serveExecCommit(
       env.image.root,
@@ -647,11 +649,12 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
       env.root.pid,
       env.image.generation,
       SUCCESSOR_CONTEXT,
+      false,
     )
     expect(execRes.ok).toBe(true)
     // The commit binds the successor's filesystem context to the row.
     expect(controlLoad(parentState.context, 0)).toBe(SUCCESSOR_CONTEXT)
-    controlStore(parentState.imageAdmission, 0, env.image.generation + 1)
+    expect(controlLoad(parentState.imageAdmission)).toBe(env.image.generation + 1)
     expect(controlLoad(parentState.sigchldFlags, 0)).toBe(0)
     expect(signalDisposition(parentState.signals.signalState, Signal.SIGCHLD)).toBe(
       SignalDisposition.IGNORE,

@@ -104,8 +104,8 @@ export function claimArbiterExecing(arbiter: ControlCells, tid: number): boolean
 }
 
 /**
- * Leave `EXECING(tid)` for `RUNNING`: a rolled-back exec, or a committed one whose successor
- * generation is already installed in `imageAdmission`. Fails when an exit overrode the exec.
+ * Leave `EXECING(tid)` for `RUNNING` only after installing the successor generation in
+ * `imageAdmission`. Fails when an exit overrode the exec.
  */
 export function releaseArbiterExecing(arbiter: ControlCells, tid: number): boolean {
   const execing = ArbiterState.EXECING | checkedThreadId(tid)

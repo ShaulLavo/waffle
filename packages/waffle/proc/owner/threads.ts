@@ -1,9 +1,23 @@
-import { directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js"
+import { controlCas, controlLoad } from "../control.js"
+import {
+  directoryHasProcessSibling,
+  directoryState,
+  isCollectedProcess,
+  type DirectoryHandle,
+} from "../directory.js"
 import { MAX_PROCESS_THREADS, NO_THREAD } from "../directory/admission.js"
-import { epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
+import {
+  ArbiterState,
+  readArbiter,
+  releaseArbiterExecing,
+  claimArbiterExecing,
+  epochAdmits,
+  MAIN_THREAD_ID,
+  THREAD_ID_LIMIT,
+} from "../directory/arbiter.js"
 import { atomicsLoad, atomicsStore, objectFreeze } from "../intrinsics.ts"
 import { ParkLaneWord, PermitState } from "../../core/control/park-lane.js"
-import { JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js"
+import { fenceSignalClaims, JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js"
 import { ProcessErrno, ProcessError } from "../types.js"
 
 type DirectoryProcess = ReturnType<typeof directoryState>
@@ -140,6 +154,16 @@ function acked(ack: Int32Array | undefined, token: number): boolean {
   return value === token || value === JOB_STOP_ACK_FUTEX
 }
 
+/** Open only the successor epoch, in the same turn that admits its main image. */
+export function installExecGeneration(row: DirectoryProcess, generation: number): boolean {
+  const arbiter = row.signals.arbiter
+  const winner = readArbiter(arbiter)
+  if (winner.kind !== ArbiterState.EXECING) return false
+  const sealed = -(generation - 1)
+  if (controlCas(row.imageAdmission, 0, sealed, generation) !== sealed) return false
+  return releaseArbiterExecing(arbiter, winner.tid)
+}
+
 /**
  * The process owner's thread membership: per process row, the images of each incarnation,
  * their start permits, the main image, and tid allocation. Every method runs in an owner turn.
@@ -165,8 +189,45 @@ export class OwnerThreads {
     const set = this.#set(registration.handle, registration.generation, row)
     const image = this.#add(set, MAIN_THREAD_ID, registration.generation, registration)
     if (registration.generation === set.epoch) set.mainImage = registration.key
+    if (row && controlLoad(row.imageAdmission) === -(registration.generation - 1))
+      installExecGeneration(row, registration.generation)
     this.settlePermits(registration.handle.pid, row)
     return image
+  }
+
+  /**
+   * The owner orders the last logical-member check against new spawns. Only a granted
+   * image of this exact incarnation can cross the boundary. The caller supplies no tid.
+   */
+  sealExec(handle: DirectoryHandle, key: number, epoch: number): void {
+    const set = this.#processes.get(handle.pid)
+    const caller = set?.images.get(key)
+    const row = liveRow(handle)
+    if (
+      !set ||
+      set.handle.slot !== handle.slot ||
+      set.epoch !== epoch ||
+      !caller ||
+      caller.epoch !== epoch ||
+      caller.retired ||
+      caller.phase !== ThreadImagePhase.GRANTED ||
+      !row ||
+      row.processKind !== "process" ||
+      !epochOpen(row, epoch)
+    )
+      throw new ProcessError(ProcessErrno.SRCH, "exec source is no longer running")
+    const admission = row.imageAdmission
+    if (controlCas(admission, 0, epoch, -epoch) !== epoch)
+      throw new ProcessError(ProcessErrno.SRCH, "exec admission is closed")
+    if (directoryHasProcessSibling(handle, row.processIdentity.pid)) {
+      controlCas(admission, 0, -epoch, epoch)
+      throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
+    }
+    if (!claimArbiterExecing(row.signals.arbiter, caller.tid))
+      throw new ProcessError(ProcessErrno.SRCH, "process is exiting")
+    fenceSignalClaims(row.signals.signalState)
+    set.reserved.clear()
+    this.settlePermits(handle.pid, row)
   }
 
   /**
@@ -281,7 +342,8 @@ export class OwnerThreads {
     const image = set?.images.get(key)
     if (!set || !image || image.retired || image.epoch !== epoch || set.epoch !== epoch)
       return undefined
-    return image.phase === ThreadImagePhase.GRANTED ? image : undefined
+    if (image.phase !== ThreadImagePhase.GRANTED || !epochOpen(liveRow(set.handle), epoch)) return
+    return image
   }
 
   /**

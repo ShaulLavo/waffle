@@ -1,3 +1,7 @@
+import { ParkLaneWord, PermitState } from "../core/control/park-lane.js"
+import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
+import { GuestClose } from "./fixtures/guest-close.js"
+import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js"
@@ -176,7 +180,7 @@ class ControllableOwnerWorker {
   }
 }
 
-class FakeGuestWorker {
+class FakeGuestWorker extends GuestClose {
   onmessage: ((event: MessageEvent) => void) | null = null
   onerror: ((event: ErrorEvent) => void) | null = null
   request!: RuntimeWorkerRequest
@@ -184,6 +188,7 @@ class FakeGuestWorker {
   private readonly registry: FakeGuestWorker[]
 
   constructor(registry: FakeGuestWorker[]) {
+    super()
     this.registry = registry
     registry.push(this)
   }
@@ -194,6 +199,7 @@ class FakeGuestWorker {
 
   terminate(): void {
     this.terminated = true
+    this.deliverClose()
     const index = this.registry.indexOf(this)
     if (index >= 0) this.registry.splice(index, 1)
   }
@@ -352,7 +358,11 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
   }
 
   function startExec(
-    target: { readonly pid: number; readonly transport: WorkerProcessTransport },
+    target: {
+      readonly pid: number
+      readonly worker: FakeGuestWorker
+      readonly transport: WorkerProcessTransport
+    },
     executable = "successor",
   ) {
     const execNotices: WorkerProcessMessage[] = []
@@ -375,8 +385,13 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
     }
     const completion = client.exec(target.pid, request)
     const promise = (async () => {
-      for (const message of execNotices.splice(0)) await broker.runtimeMessage(message, target.pid)
-      await until(() => readExecCompletion(completion) !== null, `exec completion ${target.pid}`)
+      const record = supervisor.table.require(target.pid)
+      for (const data of execNotices) target.worker.onmessage?.({ data } as MessageEvent)
+      await until(
+        () => record.result !== null || record.image.generation > target.transport.generation,
+        `exec handoff ${target.pid}`,
+      )
+      expect(readExecCompletion(completion)).toBeNull()
     })()
     return { completion, promise }
   }
@@ -667,7 +682,7 @@ test("owner exec-commit claims pending handled SIGTERM and lowest signal SIGINT,
     kind: "signaled",
     code: Signal.SIGTERM,
   })
-  expect(readExecCompletion(execA.completion)?.result).toBeLessThan(0)
+  expect(readExecCompletion(execA.completion)).toBeNull()
 
   // Case B: both SIGINT (2) and SIGTERM (15) handled and pending -> lowest signal SIGINT (2) claims.
   const second = await f.spawnGuest("source")
@@ -691,7 +706,7 @@ test("owner exec-commit claims pending handled SIGTERM and lowest signal SIGINT,
   const execC = f.startExec(third)
   await execC.promise
   expect(readOutcome(thirdSignals.outcome)).toBeNull()
-  expect(readExecCompletion(execC.completion)?.result).toBe(0)
+  expect(readExecCompletion(execC.completion)).toBeNull()
   expect(controlLoad(thirdSignals.signalState, 17)).toBe(SignalDisposition.DEFAULT)
 })
 
@@ -716,7 +731,7 @@ test("owner exec-commit preserves blocked pending signals across reset and claim
 
   const exec = f.startExec(proc)
   await exec.promise
-  expect(readExecCompletion(exec.completion)?.result).toBe(0)
+  expect(readExecCompletion(exec.completion)).toBeNull()
   expect(readOutcome(signals.outcome)).toBeNull()
 
   // All three reset to DEFAULT while preserving SIGNAL_PENDING | SIGNAL_BLOCKED.
@@ -775,7 +790,7 @@ test("owner exec-commit orders catchable signals cleanly before and after the re
   setSignalDisposition(afterSignals.signalState, Signal.SIGTERM, SignalDisposition.HANDLE)
   const execAfter = f.startExec(afterProc)
   await execAfter.promise
-  expect(readExecCompletion(execAfter.completion)?.result).toBe(0)
+  expect(readExecCompletion(execAfter.completion)).toBeNull()
   expect(readOutcome(afterSignals.outcome)).toBeNull()
   await f.broker.kill(afterProc.pid, Signal.SIGTERM)
   expect(readOutcome(afterSignals.outcome)).toMatchObject({
@@ -813,6 +828,60 @@ test("owner exec-commit orders catchable signals cleanly before and after the re
   })
 })
 
+test("a job stop in the exec gap defers the sole successor permit until continue", async () => {
+  const commit = Promise.withResolvers<() => void>()
+  const f = await createBrokerFixture({
+    hooks: {
+      onControl(message, forward) {
+        if (message.type === OwnerControlType.EXEC_COMMIT) commit.resolve(() => forward(message))
+        else forward(message)
+      },
+    },
+  })
+  const source = await f.spawnGuest()
+  const row = workerProcessState(source.transport)
+  const exec = f.startExec(source)
+  const release = await commit.promise
+  expect(source.worker.terminated).toBe(true)
+  await f.broker.kill(source.pid, Signal.SIGSTOP)
+  release()
+  await exec.promise
+  await until(
+    () => f.workers.some((worker) => worker.request.runtimeProcess?.generation === 2),
+    "successor permit",
+  )
+  const newcomer = f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)!
+  const permit = new Int32Array(newcomer.request.parkLane!)
+  expect(controlLoad(row.imageAdmission)).toBe(2)
+  expect(Atomics.load(permit, ParkLaneWord.PERMIT)).toBe(PermitState.PENDING)
+  await f.broker.kill(source.pid, Signal.SIGCONT)
+  expect(Atomics.load(permit, ParkLaneWord.PERMIT)).toBe(PermitState.GRANTED)
+  expect(f.workers).toEqual([newcomer])
+})
+
+test("a lost seal receipt cannot reopen admission or publish an errno", async () => {
+  const sealed = deferred()
+  const f = await createBrokerFixture({
+    hooks: {
+      onPage(message, forward) {
+        if (message.type === OwnerPageType.EXEC_SEALED) sealed.resolve()
+        else forward(message)
+      },
+    },
+  })
+  const source = await f.spawnGuest()
+  const row = workerProcessState(source.transport)
+  const exit = f.supervisor.waitForExit(f.root.pid, source.pid)
+  const exec = f.startExec(source)
+  await sealed.promise
+  expect(controlLoad(row.imageAdmission)).toBe(-source.transport.generation)
+  f.ownerWorker.crash("lost exec seal receipt")
+  expect(await exit).toMatchObject({ kind: "signaled", code: Signal.SIGKILL })
+  await exec.promise
+  expect(readExecCompletion(exec.completion)).toBeNull()
+  expect(f.workers.every((worker) => worker.request.runtimeProcess?.generation === 1)).toBe(true)
+})
+
 test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced closed before and after reset", async () => {
   // Case 1: owner faults before running exec-commit.
   const commitIntercepted = deferred<void>()
@@ -839,13 +908,13 @@ test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced clos
   const watch1 = watchAdmissionReopen(state1.imageAdmission.buffer, startGen1)
 
   f1.ownerWorker.crash("owner died before exec-commit")
-  await until(() => readExecCompletion(exec1.completion) !== null, "pre-reset exec completion")
+  await exec1.promise
   const outcome1 = await exit1
   watch1.restore()
 
   expect(watch1.reopened()).toBe(false)
   if (state1.imageAdmission.valid()) expect(controlLoad(state1.imageAdmission)).toBe(-startGen1)
-  expect(readExecCompletion(exec1.completion)?.result).toBeLessThan(0)
+  expect(readExecCompletion(exec1.completion)).toBeNull()
   expect(outcome1).toMatchObject({ kind: "signaled", code: Signal.SIGKILL })
 
   // Case 2: owner executes the exec-commit reset and claims fatal SIGTERM, but exec-committed is
@@ -885,14 +954,14 @@ test("lost acknowledgement on owner exec-commit keeps imageAdmission fenced clos
   const watch2 = watchAdmissionReopen(state2.imageAdmission.buffer, startGen2)
 
   f2.ownerWorker.crash("owner died after exec-commit reset")
-  await until(() => readExecCompletion(exec2.completion) !== null, "post-reset exec completion")
+  await exec2.promise
   const outcome2 = await exit2
   watch2.restore()
   if (state2.imageAdmission.valid()) expect(controlLoad(state2.imageAdmission)).toBe(-startGen2)
   await f2.broker.dispose()
 
   expect(watch2.reopened()).toBe(false)
-  expect(readExecCompletion(exec2.completion)?.result).toBeLessThan(0)
+  expect(readExecCompletion(exec2.completion)).toBeNull()
   expect(outcome2).toMatchObject({ kind: "signaled", code: Signal.SIGTERM })
 })
 
@@ -1423,9 +1492,11 @@ test("failed owner result and notice posts fault the owner and wake pending page
     vfsAllocator: directVfs,
   })
   const directState = workerProcessState(directRoot)
+  claimArbiterExecing(directState.signals.arbiter, MAIN_THREAD_ID)
   controlStore(directState.imageAdmission, 0, -directRoot.generation)
   directService.handle({
     type: "exec-commit",
+    guest: true,
     id: 1,
     root: 1,
     slot: directRoot.slot,

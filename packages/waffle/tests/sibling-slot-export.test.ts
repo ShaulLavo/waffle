@@ -92,7 +92,7 @@ async function landImage(
     b.fs.connection,
     tokens.map((token) => token.kernelFd),
   )
-  staged.publish()
+  await staged.publish()
   const image = createKernelLane(connection, laneModule, { sibling: true })
   try {
     installWorkerBindings(

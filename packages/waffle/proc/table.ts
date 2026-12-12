@@ -138,17 +138,36 @@ export interface ProcessRecord {
   revocations: Set<() => void>
   waiters: Set<(result: ProcessExit) => void>
 }
+/** Page-captured identity of the Worker which sent an exec. Never part of the guest request. */
+export interface ExecCaller {
+  readonly key: number
+  readonly generation: number
+}
+
+export interface ReplacementAdmission {
+  rollback(): void
+  seal(): Promise<void>
+  sealed(): boolean
+  stopSiblings(): Promise<void>
+}
+
+export const ReplacementPhase = objectFreeze({
+  RESOLVING: "resolving",
+  COMMITTED: "committed",
+  DONE: "done",
+  CANCELLED: "cancelled",
+} as const)
+
 export interface ProcessReplacement {
+  readonly caller?: ExecCaller
   releaseImage?: () => Promise<void> | void
-  admission?: { rollback(): void }
+  admission?: ReplacementAdmission
   readonly image: ProcessImage
   request: Readonly<SpawnRequest>
   populate(): Promise<string | null | undefined>
+  publish(): Promise<void>
   readonly descriptors: DescriptorTable
-  state:
-    | { phase: "resolving" | "launching" | "done" | "cancelled" }
-    | { phase: "committed"; resolved: ResolvedExecutable }
-  complete(result: number, error?: unknown): void
+  state: { phase: (typeof ReplacementPhase)[keyof typeof ReplacementPhase] }
   install(successor: ProcessImage): boolean
   discard(): Promise<void>
   cancel(error?: unknown): Promise<void>

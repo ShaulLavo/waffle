@@ -209,7 +209,7 @@ for (const crossing of Object.values(Crossing)) {
           const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD, end.rights)
           expect(lanes.a.call("fd_close", end.fd)).toBe(SUCCESS)
           const exec = await stageExec(lanes.sharedFs, child.identity, end.rights)
-          exec.staging.publish(exec.successor)
+          await exec.staging.publish(exec.successor)
           // The source image's close goes with the exec; the successor's copy remains.
           expect(await closed(c, CHILD_FD)).toEqual({ errno: SUCCESS })
           await end.stillOpen()

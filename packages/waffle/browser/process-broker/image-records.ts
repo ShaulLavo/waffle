@@ -1,3 +1,4 @@
+import type { ExecCaller } from "../../proc/table.js"
 import type { GraphicsGrant } from "../display/protocol.js"
 import type { MemberLease } from "../../group/state.js"
 import type { Headroom, Ticket } from "../../memory/reservations.js"
@@ -62,14 +63,14 @@ export interface RuntimeChild {
   context: ProcessContext
   readonly workerImage?: WorkerImage
   acknowledged: boolean
-  replacementAcknowledged?: boolean
   failed: boolean
   stopped: boolean
   quiescence?: Promise<void>
   reaped?: void | Promise<void>
   stopping?: Promise<void>
-  /** Pending exit proof for cooperative exec replacement; never blocks `stopping`. */
-  unmapping?: Promise<void>
+  /** Main Worker stop for a secondary exec caller, independent of process teardown. */
+  mainStop?: Promise<void>
+  execExit?: Promise<boolean>
   /** Borrowed Worker stop excludes adapter-owned work and member/process retirement. */
   nativeStopping?: Promise<void>
   /** Exact accepted entry handle, captured before acquisition is published. */
@@ -119,11 +120,11 @@ export interface SharedGuestImages {
   threadAttachment?: (name: string, thread: AttachedThread) => ThreadAttachmentProvider
   /** The backing's retirement, once every image's stop started. */
   retiring?: Promise<void>
-  /** Whether the process's outcome sealed the backing's admission. */
+  /** The process exited or exec closed this epoch to new aliases. */
   sealed: boolean
   /**
-   * Whether the image that ended the process reported its end, after writing its diagnostics:
-   * until then the supervisor does not confirm the exit and revoke the process's filesystem.
+   * Whether the terminating image reported its end or was physically stopped by exec.
+   * Until then the supervisor does not confirm the exit and revoke the process's filesystem.
    */
   ended: boolean
 }
@@ -196,7 +197,7 @@ export interface ImageHost {
   processOwnerImageStopSettled(key: number): void
   /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
   processOwnerImageStopped(key: number, unmapped: boolean): void
-  processOwnerGroupMemberStopped(key: number): void
+  notifyExecutionStopped(key: number): void
   /** What its Worker's terminate waits for on the image's attachment port. */
   processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain
   launchState(context: ProcessContext): ImageLaunch
@@ -210,7 +211,7 @@ export interface ImageHost {
     join: MemoryGroupLaunch,
     ticket: Headroom | null,
   ): MemberLease
-  acknowledgeReplacement(pid: number, generation: number): Promise<void> | undefined
+  sealExec(pid: number, generation: number, key: number): Promise<void>
   checkGroupIntents(pid: number, directory: string, buffer: SharedArrayBuffer): void
   collect(pid: number): void
   closeObservation(pid: number): void
@@ -221,7 +222,7 @@ export interface ImageHost {
   signalStop(pid: number): void
   watch(): void
   report(error: unknown): void
-  runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>
+  runtimeMessage(message: WorkerProcessMessage, pid: number, caller?: ExecCaller): Promise<void>
   rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void
   revokeExecAccess(pid: number, directory: string, generation: number): void
 }

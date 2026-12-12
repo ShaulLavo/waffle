@@ -1,3 +1,4 @@
+import { claimArbiterExecing, MAIN_THREAD_ID } from "../proc/directory/arbiter.js"
 import { afterEach, describe, expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { createNullDevice } from "../core/devices.js"
@@ -221,6 +222,7 @@ test("setpgid on a child is EACCES after exec-commit even before generation 2 in
   const admission = workerProcessState(childTransport).imageAdmission
 
   // Closing the source image (-1) while an exec is staged is not yet committed: setpgid succeeds.
+  claimArbiterExecing(workerProcessState(childTransport).signals.arbiter, MAIN_THREAD_ID)
   controlStore(admission, 0, -1)
   expect(await tree.client(root).setpgidAsync(root, child, 0)).toBe(0)
   expect(tree.membership(child).pgid).toBe(child)
@@ -228,6 +230,7 @@ test("setpgid on a child is EACCES after exec-commit even before generation 2 in
   // Committing exec on the owner while imageAdmission is still -1 makes parent setpgid EACCES.
   tree.harness.service!.handle({
     type: "exec-commit",
+    guest: true,
     id: 1,
     root: 1,
     slot: childTransport.slot,
@@ -254,9 +257,11 @@ test("execCommitted lives on the directory row and resets when a child dies post
   const firstState = workerProcessState(firstTransport)
   expect(controlLoad(firstState.execCommitted)).toBe(0)
 
+  claimArbiterExecing(firstState.signals.arbiter, MAIN_THREAD_ID)
   controlStore(firstState.imageAdmission, 0, -1)
   tree.harness.service!.handle({
     type: "exec-commit",
+    guest: true,
     id: 1,
     root: 1,
     slot: firstTransport.slot,

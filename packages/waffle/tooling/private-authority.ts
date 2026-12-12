@@ -59,6 +59,9 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/backing.ts":
     "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/exec.ts": "Exec control turns run only on the process owner Worker.",
+  "proc/owner/queued-messages.ts":
+    "Page-owned control queue selectors, never reachable in a guest.",
   "proc/owner/procfs.ts":
     "Process-owner Worker only: publishes process counters in the process directory.",
   "proc/owner/doorbell.ts": "Process-owner Worker only: its doorbell scan never runs guest code.",
@@ -70,9 +73,9 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Page-side spawn producer for command roots, not imported by the guest bootstrap.",
   "proc/owner/spawn-validate.ts":
     "Process-owner Worker spawn request validation helpers; guests never import it.",
-  "proc/owner/host-tty.ts":
+  "proc/owner/tty/host.ts":
     "Process-owner Worker host-held PTY master bridge; guests never import it.",
-  "proc/owner/guest-tty.ts":
+  "proc/owner/tty/guest.ts":
     "Process-owner Worker guest TTY dispatch helpers; guests never import it.",
   "proc/owner/sigchld.ts":
     "Process-owner Worker SIGCHLD, zero-window auto-reap, and startup receipt owner; guests never import it.",

@@ -2030,13 +2030,11 @@ test("runtime.dispose settles without hanging while exec waits on an unproven wo
         prepareExec:()=>({data:{}}),
       });
       const completion=childClient.exec(pid,{executable:"/usr/bin/target",argv:["/usr/bin/target"],env:{},cwd:"/",fds:[]});
-      await flush(pid);
+      for(const data of notices.splice(0)) guestWorker.onmessage?.({data});
       const deadline=Date.now()+5000;
-      while (readExecCompletion(completion)===null&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
-      assert.equal(readExecCompletion(completion)?.result,0);
-      guestWorker.onmessage?.({data:{type:"replaced"}});
       while (!guestTerminated&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
       assert.equal(guestTerminated,true);
+      assert.equal(readExecCompletion(completion),null);
       // Dispose the runtime while exec is waiting on the outgoing Worker's exit proof.
       await runtime.dispose();
       assert.equal(successorRan,false);

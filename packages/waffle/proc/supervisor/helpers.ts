@@ -24,7 +24,13 @@ import {
   stopsByDefault,
   SignalAction,
 } from "../signals.js"
-import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js"
+import {
+  createProcessImage,
+  type ProcessRecord,
+  type ProcessTable,
+  type ExecCaller,
+  type ReplacementAdmission,
+} from "../table.js"
 import {
   type CommandPrograms,
   FIRST_IMAGE_GENERATION,
@@ -56,26 +62,27 @@ export interface SupervisorOptions extends ProcessRetirementOptions {
   launchCommand?(context: CommandProcessContext): ProcessHandle | Promise<ProcessHandle>
   table?: ProcessTable
   /** The image owner joins its exact accepted adapter handle and native resources before release. */
-  stopImage?(pid: number, generation: number, active: () => boolean): Promise<void>
+  stopImage?(pid: number, generation: number, signal: AbortSignal): Promise<void>
   /** Ticket a known image plan before the exec snapshot. Releases an unclaimed ticket. */
   reserveReplacement?(
     pid: number,
     executable: string,
     resolved: ResolvedExecutable,
   ): (() => Promise<void> | void) | undefined
-  /** Synchronous owner transition after full resolution, before irreversible signal reset. */
+  /** Final reversible source checks, followed by the owner seal and lane-only quiescence. */
   commitReplacement?(
     pid: number,
     generation: number,
     resolved: ResolvedExecutable,
-  ): { rollback(): void } | undefined
+    caller?: ExecCaller,
+  ): ReplacementAdmission
   /**
    * The image `generation` of `pid` resolved and is about to launch: the argv it runs and the
    * file it leased, if any. A spawn and an exec successor each report once.
    */
   imageResolved?(pid: number, generation: number, argv: readonly string[], exePath?: string): void
   /** Owner-serialized exec-commit for a fenced generation; resolves to fatal signal or 0. */
-  commitExec?(pid: number, generation: number): Promise<number>
+  commitExec?(pid: number, generation: number, guest: boolean): Promise<number>
   /** Owner-serialized catchable signal delivery for a managed directory-backed process. */
   deliverSignal?(pid: number, signal: number): void
   /** Owner-serialized job-wide signal delivery (including SIGKILL) for a directory-backed job. */

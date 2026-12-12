@@ -91,7 +91,7 @@ async function commitOutcome(ok: unknown): Promise<number | ProcessError> {
   const { host, root, key } = registeredRoot({ ok })
   try {
     return await settles(
-      host.commitExec(key, root.slot, root.pid, 1, 0).catch((error: unknown) => {
+      host.commitExec(key, root.slot, root.pid, 1, 0, true).catch((error: unknown) => {
         if (error instanceof ProcessError) return error
         throw error
       }),

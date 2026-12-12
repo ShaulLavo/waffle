@@ -1,5 +1,5 @@
-// The one shared memory of a threaded process's epoch: created with its main image, sealed by the
-// process's outcome, and retired after the `images` fence once every image's Worker stopped.
+// The one shared memory of a threaded process's epoch: created with its main image, sealed by exit
+// or exec, and retired after the `images` fence once every image's Worker stopped.
 
 import { RECHECK_MS } from "../../../core/lifetime.js"
 import type { BrokerPumpClock } from "../../process-broker.js"
@@ -151,11 +151,14 @@ export function retireSharedGuest(
     cleanup: () => {},
   })
   aliasStop.catch(() => {})
-  shared.retiring ??= host.track(fenceSharedGuest(host, child, shared, aliasStop))
+  if (!shared.retiring) {
+    shared.retiring = fenceSharedGuest(child, shared, aliasStop)
+    // Exec needs the rejecting proof itself. Disposal tracks the same promise and reports failure.
+    void host.track(shared.retiring)
+  }
 }
 
 async function fenceSharedGuest(
-  host: SharedMemoryHost,
   child: RuntimeChild,
   shared: SharedGuestImages,
   aliasStop: Promise<unknown>,
@@ -163,14 +166,15 @@ async function fenceSharedGuest(
   const threadStops = Array.from(shared.threads.values(), (record) => record.stopped.promise)
   await Promise.allSettled(threadStops)
   try {
-    if (!shared.sealed) throw new Error("a threaded process stopped without an outcome")
+    if (!shared.sealed) throw new Error("a threaded process stopped without sealing admission")
     await shared.backing.fence({
       kind: "images",
       revoked: Promise.allSettled([child.revocation, aliasStop]),
     })
   } catch (error) {
     shared.backing.fail(error)
-    host.report(error)
+    throw error
+  } finally {
+    shared.backing.retire()
   }
-  shared.backing.retire()
 }

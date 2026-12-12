@@ -30,7 +30,8 @@ import { DescriptorTable, type Resource } from "../core/descriptors.js"
 import { FilesystemError } from "../core/filesystem.js"
 import type { ExecutableCwdContext } from "../vfs/types.js"
 import { claimOutcome, readOutcome } from "./outcome.js"
-import { MAIN_THREAD_ID, releaseArbiterExecing } from "./directory/arbiter.js"
+import type { ExecCaller } from "./table.js"
+import { epochAdmits } from "./directory/arbiter.js"
 import {
   reportProcessAdmission,
   type ProcessAdmissionEvent,
@@ -116,7 +117,7 @@ export interface WorkerProcessBrokerOptions {
   beforeAdmit?(transport: WorkerProcessTransport): void
   transferCleanup?(transport: WorkerProcessTransport, cleanup: () => Promise<void>): Promise<void>
   retireRejected?(transport: WorkerProcessTransport): Promise<void> | undefined
-  canExec?(transport: WorkerProcessTransport): boolean
+  canExec?(transport: WorkerProcessTransport, caller?: ExecCaller): boolean
   /**
    * The filesystem context key `transport`'s process runs in, which an exec-access query for a
    * relative path with an empty cwd resolves against. Without it such a query is unsupported.
@@ -136,7 +137,7 @@ export interface WorkerProcessBrokerOptions {
     image: ImageRecord,
   ): Promise<ReservedExec>
   /** The exec committed: the staged successor may become visible. */
-  publishExec?(transport: WorkerProcessTransport): void
+  publishExec?(transport: WorkerProcessTransport): void | Promise<void>
   /** Release what `reserveExec` staged for an exec that did not commit. */
   discardExec?(transport: WorkerProcessTransport): void | Promise<void>
   /** Route safe child exit confirmation through ProcessOwner (`SIGCHLD` + zero-window auto-reap). */
@@ -550,9 +551,9 @@ export class WorkerProcessBroker {
     )
     return pending
   }
-  handle(message: WorkerProcessMessage, senderPid?: number): Promise<void> {
+  handle(message: WorkerProcessMessage, senderPid?: number, caller?: ExecCaller): Promise<void> {
     if (message.operation === ProcOperation.EXEC) {
-      const pending = this.admission.then(() => this.exec(message, senderPid))
+      const pending = this.admission.then(() => this.exec(message, senderPid, caller))
       this.admission = pending.catch((error) => this.report(error))
       return pending
     }
@@ -653,8 +654,16 @@ export class WorkerProcessBroker {
     result: number,
     error?: unknown,
   ): void {
-    // Success completes only at the commit, so the successor becomes visible exactly then.
-    if (result === 0) this.options.publishExec?.(message.transport)
+    // A competing request can finish its rollback while another exec seals the process.
+    // The old image stays parked once the owner stops admitting this generation.
+    try {
+      const row = workerProcessState(message.transport)
+      const generation = message.transport.generation - 1
+      if (!epochAdmits(row.signals.arbiter, row.imageAdmission, generation)) return
+    } catch (retired) {
+      if (isCollectedProcess(retired)) return
+      throw retired
+    }
     if (
       !isSharedArrayBuffer(message.completion) ||
       message.completion.byteLength !== EXEC_COMPLETION_BYTES
@@ -739,6 +748,7 @@ export class WorkerProcessBroker {
   private async exec(
     message: Extract<WorkerProcessMessage, { operation: typeof ProcOperation.EXEC }>,
     senderPid?: number,
+    caller?: ExecCaller,
   ): Promise<void> {
     const transport = message.transport
     // Until staging succeeds the transport holds nothing a rejection may release: the guest's
@@ -763,9 +773,16 @@ export class WorkerProcessBroker {
         !readOutcome(workerProcessState(sender).signals.outcome)
       if (!sender || !live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
       const state = workerProcessState(transport)
-      if (transport.generation !== sender.generation + 1)
+      if (
+        (caller && caller.generation !== sender.generation) ||
+        transport.generation !== sender.generation + 1
+      )
         throw new ProcessError(ProcessErrno.INVAL, "exec image generation differs from sender")
-      if (state.pid !== sender.pid || state.parentPid === 0 || !this.options.canExec?.(sender))
+      if (
+        state.pid !== sender.pid ||
+        state.parentPid === 0 ||
+        !this.options.canExec?.(sender, caller)
+      )
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires an owned worker image")
       const supervisor = await this.ready()
       this.options.beforeAdmit?.(transport)
@@ -804,6 +821,7 @@ export class WorkerProcessBroker {
         ...(reservedExec.cwdContext ? { cwdContext: reservedExec.cwdContext } : {}),
       }
       supervisor.beginReplacement(transport.pid, {
+        caller,
         request: execRequest,
         descriptors,
         populate: async () => {
@@ -813,11 +831,8 @@ export class WorkerProcessBroker {
           return cwd
         },
         complete: (result, error) => this.completeExec(message, result, error),
+        publish: () => this.options.publishExec?.(transport),
         install: () => {
-          const state = workerProcessState(transport)
-          controlCas(state.imageAdmission, 0, -(transport.generation - 1), transport.generation)
-          // The successor generation is installed: the arbiter is RUNNING for the new epoch.
-          releaseArbiterExecing(state.signals.arbiter!, MAIN_THREAD_ID)
           this.accesses.revoke(
             transport.pid,
             workerProcessDirectoryId(transport),

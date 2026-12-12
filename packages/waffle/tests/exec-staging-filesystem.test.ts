@@ -1,3 +1,11 @@
+import { OwnerRequestLane } from "../proc/owner/lane.js"
+import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.js"
+import { claimBootstrap, enterClaimedReleases } from "../core/control/bootstrap-claim.js"
+import { SlotKind } from "../core/slot-kind.js"
+import { readArbiter, ArbiterState } from "../proc/directory/arbiter.js"
+import { controlLoad } from "../proc/control.js"
+import { WorkerMessageType } from "../browser/worker/message-types.js"
+import { GuestClose } from "./fixtures/guest-close.js"
 import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { collectGarbage } from "./collect-garbage.ts"
@@ -18,14 +26,15 @@ import {
   declareSharedMemoryPlatform,
   type RuntimeReservations,
 } from "../memory/reservations.js"
-import { PARK_LANE_BYTES } from "../core/control/park-lane.js"
+import { PARK_LANE_BYTES, ParkLaneWord, PermitState } from "../core/control/park-lane.js"
 import { runCommand } from "../proc/command-runner.js"
-import { commandTransferBytes } from "../proc/command-transfer.js"
+import { commandExecTransfer, commandTransferBytes } from "../proc/command-transfer.js"
 import type { HostCommand } from "../proc/command.js"
 import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js"
 import { ProcessIdentityAllocator } from "../proc/identity.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessTable } from "../proc/table.js"
+import { selectOutcome } from "../proc/outcome.js"
 import {
   ProcessErrno,
   ProcessError,
@@ -114,21 +123,14 @@ async function fixture(
 ) {
   const workers: FakeWorker[] = []
   const owners: Worker[] = []
-  class FakeWorker {
+  class FakeWorker extends GuestClose {
     onmessage: ((event: MessageEvent) => void) | null = null
     onerror: ((event: ErrorEvent) => void) | null = null
     request!: RuntimeWorkerRequest
-    withholdClose = false
     terminated = false
-    private readonly closeListeners = new Set<(event: Event) => void>()
     constructor() {
+      super()
       workers.push(this)
-    }
-    addEventListener(type: string, listener: (event: Event) => void) {
-      if (type === "close") this.closeListeners.add(listener)
-    }
-    removeEventListener(type: string, listener: (event: Event) => void) {
-      if (type === "close") this.closeListeners.delete(listener)
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value
@@ -139,9 +141,6 @@ async function fixture(
       const index = workers.indexOf(this)
       if (index >= 0) workers.splice(index, 1)
       if (!this.withholdClose) this.deliverClose()
-    }
-    deliverClose() {
-      for (const listener of Array.from(this.closeListeners)) listener({ isTrusted: true } as Event)
     }
     emit(data: unknown) {
       this.onmessage?.({ data } as MessageEvent)
@@ -190,7 +189,9 @@ async function fixture(
       serveKernelEndpoints: () => Promise.resolve(),
       connect: (identity, park) => fs.connect(identity, park),
       connectSibling: (identity, park, creator) => fs.connectSibling(identity, park, creator),
-      detachSibling: (sibling) => fs.detachSibling(sibling),
+      revokeLane: (identity) => fs.revokeLane(identity),
+      retirePredecessor: (identity, successor) => fs.retirePredecessor(identity, successor),
+      detachLane: (sibling) => fs.detachLane(sibling),
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
@@ -310,10 +311,10 @@ async function fixture(
    * Spawn and start one guest source image; returns its process client. Its parent reaps it once
    * it stopped and `reaping` settled.
    */
-  async function source(reaping?: Promise<void>) {
+  async function source(reaping?: Promise<void>, executable = "source") {
     const pid = await spawnFromRoot({
-      executable: "source",
-      argv: ["source"],
+      executable,
+      argv: [executable],
       env: {},
       cwd: "/",
       job: -1,
@@ -371,7 +372,20 @@ async function fixture(
       prepareExec: () => ({ data: {} }),
     })
     const completion = client.exec(image.pid, request)
-    return { completion, admitted: flush(image.pid) }
+    const message = notices.shift()
+    if (message?.operation !== "exec") throw new Error("missing exec notice")
+    const record = supervisor.table.require(image.pid)
+    const prior = record.image
+    image.worker.emit(message)
+    const admitted = until(
+      () =>
+        readExecCompletion(completion) !== null ||
+        record.replacement !== undefined ||
+        record.image !== prior ||
+        record.revoked,
+      "exec admission",
+    )
+    return { completion, admitted, message }
   }
 
   /** Open `path` in the source's kernel table, as the guest's own open would. */
@@ -397,6 +411,7 @@ async function fixture(
     supervisor,
     broker,
     registry,
+    launchImage,
     root,
     workers,
     diagnostics,
@@ -452,14 +467,12 @@ async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
     const kept = request("cmd", [{ parent: 5, child: 1 }])
     const { completion, admitted } = f.exec(image, descriptors, kept)
     await admitted
-    await until(() => readExecCompletion(completion) !== null, "exec completion")
-    const result = readExecCompletion(completion)!.result
-    expect(result === 0).toBe(outcome === "retired")
+    if (outcome === "attach-refused") expect(readExecCompletion(completion)!.result).toBeLessThan(0)
+    else expect(readExecCompletion(completion)).toBeNull()
   } finally {
     f.processTable.claimSpawned = claim
     f.hooks.onRequest = undefined
   }
-  if (outcome === "retired") image.worker.emit({ type: "replaced" })
   if (outcome === "attach-refused") f.supervisor.kill(image.pid, 9)
   if (outcome !== "retired") image.unwound()
   await image.exit
@@ -520,13 +533,12 @@ test("an exec stages its successor's record with the program the exec asked for"
     const kept = { ...request("cmd", [{ parent: 5, child: 1 }]), argv: ["cmd", "--long"] }
     const { completion, admitted } = f.exec(image, descriptors, kept)
     await admitted
-    await until(() => readExecCompletion(completion) !== null, "exec completion")
-    expect(readExecCompletion(completion)!.result).toBe(0)
+    await until(() => image.worker.terminated, "predecessor stop")
+    expect(readExecCompletion(completion)).toBeNull()
     expect(staged).toEqual([requestedImage("cmd", ["cmd", "--long"])])
   } finally {
     f.hooks.onRequest = undefined
   }
-  image.worker.emit({ type: "replaced" })
   await image.exit
   descriptors.dispose()
   await f.fs.drain()
@@ -546,9 +558,8 @@ test("an exec successor's launch publishes its resolved image on the successor's
       argv,
     })
     await admitted
-    await until(() => readExecCompletion(completion) !== null, "exec completion")
-    expect(readExecCompletion(completion)!.result).toBe(0)
-    image.worker.emit({ type: "replaced" })
+    await until(() => image.worker.terminated, "predecessor stop")
+    expect(readExecCompletion(completion)).toBeNull()
     await until(() => published.length > 0, "successor image publish")
     const successor = published[0]!.context
     expect(successor).not.toBe(image.identity.contextKey)
@@ -570,9 +581,8 @@ test("after an exec, /proc shows the successor once the predecessor's context is
     argv,
   })
   await admitted
-  await until(() => readExecCompletion(completion) !== null, "exec completion")
-  expect(readExecCompletion(completion)!.result).toBe(0)
-  image.worker.emit({ type: "replaced" })
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(completion)).toBeNull()
   // The predecessor's filesystem context exits once its successor runs; the row must name the
   // successor's, or /proc would keep the predecessor's name with no argv or descriptors.
   await until(() => !f.alive(image.identity.contextKey), "predecessor context exit")
@@ -777,15 +787,18 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
     kind: "fixed-buffer",
     length: bytes(available - successorBytes),
   })
-  async function attempt(): Promise<number> {
+  async function attempt() {
     const { completion, admitted } = f.exec(
       image,
       descriptors,
       request("cmd", [{ parent: 5, child: 1 }]),
     )
     await admitted
-    await until(() => readExecCompletion(completion) !== null, "exec completion")
-    return readExecCompletion(completion)!.result
+    await until(
+      () => image.worker.terminated || readExecCompletion(completion) !== null,
+      "exec disposition",
+    )
+    return readExecCompletion(completion)?.result
   }
   const claim = f.processTable.claimSpawned
   f.processTable.claimSpawned = () => {
@@ -795,8 +808,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   f.processTable.claimSpawned = claim
   expect(refused).toBe(-ProcessErrno.SRCH)
   // No collection runs in between: the retry takes the rolled-back lane, not new budget.
-  expect(await attempt()).toBe(0)
-  image.worker.emit({ type: "replaced" })
+  expect(await attempt()).toBeUndefined()
   await image.exit
   descriptors.dispose()
   await f.fs.drain()
@@ -938,11 +950,10 @@ test("an exec description naming an unknown resource is refused before any clone
   // The source image is untouched and can still exec.
   const valid = f.exec(image, descriptors, kept)
   await valid.admitted
-  await until(() => readExecCompletion(valid.completion) !== null, "exec completion")
-  expect(readExecCompletion(valid.completion)!.result).toBe(0)
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(valid.completion)).toBeNull()
   expect(staged).toEqual(["reserveExec", "attachSpawnedLane"])
   f.hooks.onRequest = undefined
-  image.worker.emit({ type: "replaced" })
   await image.exit
   descriptors.dispose()
   await f.fs.drain()
@@ -983,9 +994,8 @@ test("a host-command successor appends to an inherited file through its own lane
   ])
   const { completion, admitted } = f.exec(image, descriptors, kept)
   await admitted
-  await until(() => readExecCompletion(completion) !== null, "exec completion")
-  expect(readExecCompletion(completion)!.result).toBe(0)
-  image.worker.emit({ type: "replaced" })
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(completion)).toBeNull()
   expect(await image.exit).toMatchObject({ kind: "exited", code: 0 })
   descriptors.dispose()
   await f.fs.drain()
@@ -1037,9 +1047,8 @@ test("stopping a host-command successor during a pending stdin read releases its
   ])
   const { completion, admitted } = f.exec(image, descriptors, kept)
   await admitted
-  await until(() => readExecCompletion(completion) !== null, "exec completion")
-  expect(readExecCompletion(completion)!.result).toBe(0)
-  image.worker.emit({ type: "replaced" })
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(completion)).toBeNull()
   await reading.promise
   await entered.promise
   f.supervisor.kill(image.pid, 9)
@@ -1095,8 +1104,7 @@ test("a source killed while its successor's attach is held finishes retiring onl
   await admitted
   await until(() => f.supervisor.jobRetired(job), "source retirement")
   expect(f.alive(successor)).toBe(false)
-  await until(() => readExecCompletion(completion) !== null, "exec completion")
-  expect(readExecCompletion(completion)!.result).toBeLessThan(0)
+  expect(readExecCompletion(completion)).toBeNull()
   f.hooks.onRequest = undefined
   await image.exit
   descriptors.dispose()
@@ -1188,12 +1196,6 @@ test("disposal releases an idle spare lane", async () => {
  */
 async function overlappingExecs(f: Fixture, second: "exec" | "replay" = "exec") {
   const { image, descriptors } = await keptSource(f)
-  let posted: Extract<WorkerProcessMessage, { operation: "exec" }> | undefined
-  const runtimeMessage = f.broker.runtimeMessage.bind(f.broker)
-  f.broker.runtimeMessage = (message, sender) => {
-    if (message.operation === "exec") posted ??= message
-    return runtimeMessage(message, sender)
-  }
   const resolving = Promise.withResolvers<void>()
   const resolved = Promise.withResolvers<void>()
   cleanup.push(() => resolved.resolve())
@@ -1220,21 +1222,25 @@ async function overlappingExecs(f: Fixture, second: "exec" | "replay" = "exec") 
     attachHeld = true
     return held.promise
   }
-  const next = second === "exec" ? f.exec(image, descriptors, kept) : replay(f, image.pid, posted!)
+  const next =
+    second === "exec" ? f.exec(image, descriptors, kept) : replay(image.worker, first.message)
   const settled = () => readExecCompletion(next.completion) !== null || attachHeld
   await until(settled, "second exec admission")
   return { image, descriptors, first, second: next, successors, resolved, held }
 }
 
 function replay(
-  f: Fixture,
-  sender: number,
+  worker: { emit(data: unknown): void },
   message: Extract<WorkerProcessMessage, { operation: "exec" }>,
 ) {
   // A separately delivered copy: its own transport object and completion, the same cells.
   const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES)
   const copy = { ...message, transport: { ...message.transport, resources: [] }, completion }
-  return { completion, admitted: f.broker.runtimeMessage(copy, sender) }
+  worker.emit(copy)
+  return {
+    completion,
+    admitted: until(() => readExecCompletion(completion) !== null, "replay refusal"),
+  }
 }
 
 test("a second exec from an image whose first exec is resolving is refused before staging", async () => {
@@ -1251,9 +1257,8 @@ test("a second exec from an image whose first exec is resolving is refused befor
   try {
     // The first exec commits, and its successor image is installed and running.
     run.resolved.resolve()
-    await until(() => readExecCompletion(run.first.completion) !== null, "first exec completion")
-    expect(readExecCompletion(run.first.completion)!.result).toBe(0)
-    run.image.worker.emit({ type: "replaced" })
+    await until(() => run.image.worker.terminated, "predecessor stop")
+    expect(readExecCompletion(run.first.completion)).toBeNull()
     await running.promise
     run.held.resolve()
     await until(() => readExecCompletion(run.second.completion) !== null, "second completion")
@@ -1290,7 +1295,7 @@ test("a source killed while its first exec resolves retires after every staged h
   run.held.resolve()
   await run.first.admitted
   await run.second.admitted
-  expect(readExecCompletion(run.first.completion)!.result).toBeLessThan(0)
+  expect(readExecCompletion(run.first.completion)).toBeNull()
   expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP)
   f.hooks.onRequest = undefined
   await run.image.exit
@@ -1334,7 +1339,7 @@ test("a refused replay of a command exec leaves its handoff, so quiescence waits
   run.resolved.resolve()
   f.hooks.onRequest = undefined
   await run.first.admitted
-  expect(readExecCompletion(run.first.completion)!.result).toBeLessThan(0)
+  expect(readExecCompletion(run.first.completion)).toBeNull()
   run.descriptors.dispose()
 })
 
@@ -1384,8 +1389,7 @@ test("a failed staging rollback after the source is killed fails the source's re
   expect(retirement()).toMatchObject({ errno: 29 })
   expect(f.alive(successor)).toBe(true)
   expect(String(f.diagnostics)).toContain("injected exit failure")
-  await until(() => readExecCompletion(completion) !== null, "exec completion")
-  expect(readExecCompletion(completion)!.result).toBeLessThan(0)
+  expect(readExecCompletion(completion)).toBeNull()
   f.processTable.exitProcess = exit
   f.hooks.onRequest = undefined
   // The source still exits and its parent reaps it; only the retirement carries the failure.
@@ -1450,9 +1454,11 @@ for (const later of ["refused", "committed"] as const)
     const next = request(later === "refused" ? "missing" : "cmd")
     const { completion, admitted } = f.exec(image, descriptors, next)
     await admitted.catch(() => {})
-    await until(() => readExecCompletion(completion) !== null, "second exec completion")
-    expect(readExecCompletion(completion)!.result === 0).toBe(later === "committed")
-    if (later === "committed") image.worker.emit({ type: "replaced" })
+    await until(
+      () => readExecCompletion(completion) !== null || image.worker.terminated,
+      "second exec disposition",
+    )
+    expect(readExecCompletion(completion) === null).toBe(later === "committed")
     // A refused exec leaves the source running: kill it. A committed one runs the host
     // successor, which exits by itself.
     if (later === "refused") f.supervisor.kill(image.pid, 9)
@@ -1855,10 +1861,8 @@ async function startWithheldExec(f: Fixture, target = "cmd") {
   const descriptors = new DescriptorTable()
   const { completion, admitted } = f.exec(image, descriptors, request(target))
   await admitted
-  await until(() => readExecCompletion(completion) !== null, "exec completion")
-  expect(readExecCompletion(completion)!.result).toBe(0)
-  image.worker.emit({ type: "replaced" })
-  await until(() => image.worker.terminated, "outgoing worker native terminate")
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(completion)).toBeNull()
   return { image, descriptors }
 }
 
@@ -1945,29 +1949,23 @@ test("disposal while exec waits on outgoing exit proof settles without hanging a
   }
 })
 
-test("exec with outgoing exit proof withheld past the bound continues without hanging and keeps outgoing charges held", async () => {
+test("a withheld physical exit keeps the caller charged and prevents successor entry", async () => {
   const reservations = withheldFinalization()
   let cmdRuns = 0
-  const f = await fixture(async () => {
-    cmdRuns++
-    return 0
-  }, reservations)
-  const baselineControls = guestControls(reservations)
+  const f = await fixture(async () => ++cmdRuns, reservations)
   const { image, descriptors } = await startWithheldExec(f)
   try {
-    // Without delivering close, the bounded exec wait expires and lets the successor run.
-    const exit = await image.exit
-    expect(exit).toMatchObject({ kind: "exited", code: 0 })
+    await f.fs.drain()
+    expect(cmdRuns).toBe(0)
+    expect(declaredGuestMemories(reservations)).toHaveLength(1)
+    expect(f.alive(image.identity.contextKey)).toBe(true)
+    image.worker.deliverClose()
+    expect(await image.exit).toMatchObject({ kind: "exited", code: 1 })
     expect(cmdRuns).toBe(1)
-    // Timeout is never exit proof: outgoing guest memory, control quota, and lane stay charged.
-    await expectWithheldChargesThenRefund(
-      f,
-      reservations,
-      image,
-      baselineControls,
-      "late proof refund after bounded exec",
-    )
+    expect(f.alive(image.identity.contextKey)).toBe(false)
+    expect(declaredGuestMemories(reservations)).toHaveLength(0)
   } finally {
+    image.worker.deliverClose()
     descriptors.dispose()
   }
 })
@@ -1984,7 +1982,7 @@ function siblingLane(f: Fixture, identity: VfsIdentity) {
   })
   cleanup.push(() => {
     client.close()
-    f.fs.detachSibling(connection)
+    return f.fs.detachLane(connection)
   })
   return client
 }
@@ -1995,6 +1993,7 @@ test("exact exec snapshots kernel descriptors and cwd after executable resolutio
   const context = image.identity.contextKey
   const source = f.processTable.requireProcess(context)
   const kept = await f.openKernelFile(context, "/kept")
+  const keptId = source.fds.require(kept).ofd.id
   const dropped = await f.openKernelFile(context, "/dropped")
   const alias = 17
   const sibling = siblingLane(f, image.identity)
@@ -2016,13 +2015,12 @@ test("exact exec snapshots kernel descriptors and cwd after executable resolutio
     exactDescriptors: true,
   })
   await admitted
-  await until(() => readExecCompletion(completion) !== null, "exact exec completion")
-  expect(readExecCompletion(completion)?.result).toBe(0)
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(completion)).toBeNull()
   const child = f.processTable.requireProcess(successor)
-  expect(child.fds.get(alias)?.ofd.id).toBe(source.fds.require(kept).ofd.id)
+  expect(child.fds.get(alias)?.ofd.id).toBe(keptId)
   expect(child.fds.get(dropped)).toBeUndefined()
   expect(await f.processTable.reconstructCwd(successor)).toBe("/changed")
-  image.worker.emit({ type: "replaced" })
   await until(() => f.workers.some((worker) => worker !== image.worker), "next image")
   const next = f.workers.find((worker) => worker !== image.worker)!
   const transport = next.request.runtimeProcess as WorkerProcessTransport
@@ -2055,9 +2053,8 @@ test("a refused reservation leaves both source lanes usable and the descriptor u
   descriptors.dispose()
   const retry = f.exec(image, new DescriptorTable(), request("cmd"))
   await retry.admitted
-  await until(() => readExecCompletion(retry.completion) !== null, "retry")
-  expect(readExecCompletion(retry.completion)?.result).toBe(0)
-  image.worker.emit({ type: "replaced" })
+  await until(() => image.worker.terminated, "predecessor stop")
+  expect(readExecCompletion(retry.completion)).toBeNull()
   await image.exit
 })
 
@@ -2078,16 +2075,18 @@ test("a Preview 1 ticket refusal precedes populate and leaves the source free to
   const attempt = async (target: string) => {
     const { completion, admitted } = f.exec(image, new DescriptorTable(), request(target))
     await admitted
-    await until(() => readExecCompletion(completion) !== null, "image ticket")
-    return readExecCompletion(completion)!.result
+    await until(
+      () => image.worker.terminated || readExecCompletion(completion) !== null,
+      "image ticket",
+    )
+    return readExecCompletion(completion)?.result
   }
   expect(await attempt("next")).toBe(-ProcessErrno.NOMEM)
   expect(operations).toContain("attachSpawnedLane")
   expect(operations).not.toContain("populateExec")
   expect(image.worker.terminated).toBe(false)
   expect(declaredGuestMemories(reservations)).toHaveLength(1)
-  expect(await attempt("cmd")).toBe(0)
-  image.worker.emit({ type: "replaced" })
+  expect(await attempt("cmd")).toBeUndefined()
   await image.exit
   expect(filler.byteLength).toBe(available - lane)
 })
@@ -2157,14 +2156,18 @@ test("a refused threaded successor can retry the same generation before collecti
   const attempt = async () => {
     const { completion, admitted } = f.exec(image, new DescriptorTable(), request("threaded"))
     await admitted
-    await until(() => readExecCompletion(completion) !== null, "threaded successor")
-    return readExecCompletion(completion)!.result
+    await until(
+      () => image.worker.terminated || readExecCompletion(completion) !== null,
+      "threaded successor",
+    )
+    return readExecCompletion(completion)?.result
   }
   expect(await attempt()).toBe(-ProcessErrno.NOMEM)
   expect(reservations.snapshot().sharedGuests).toMatchObject([
     { phase: "awaiting-collection", fence: "passed" },
   ])
-  expect(await attempt()).toBe(0)
+  image.worker.withholdClose = true
+  expect(await attempt()).toBeUndefined()
   const [first, next] = reservations.snapshot().sharedGuests
   expect(next!.id).not.toBe(first!.id)
   expect(next!.owner).toEqual(first!.owner)
@@ -2172,6 +2175,374 @@ test("a refused threaded successor can retry the same generation before collecti
   expect(next!.aliases.reserved).toBe(1)
   expect(f.diagnostics).toEqual([])
   f.supervisor.kill(image.pid, 9)
+  image.worker.deliverClose()
   image.unwound()
   await image.exit
 })
+
+/** A real owner, lane and permit per Worker. The test controls when each Worker answers. */
+async function threadedSource(f: Fixture, siblings: number) {
+  const bytes = guestModule({ imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }] })
+  const threaded = new WebAssembly.Module(bytes)
+  declareThreadModule(threaded, inspectThreadSource(bytes)!)
+  f.registry.register("parallel", {
+    adapter: "fixture",
+    module: threaded,
+    interruptible: true,
+    execution: { kind: "guest", preview1: true, launch: f.launchImage },
+  })
+  const main = await f.source(undefined, "parallel")
+  claimBootstrap(main.worker.request.runtimeProcess)
+  const owner = main.worker.request.processOwner!
+  const lane = new OwnerRequestLane(owner, owner.doorbell, owner.kick)
+  for (let index = 0; index < siblings; index++) {
+    const id = lane.publish(encodeOwnerThreadSpawn(index))
+    await until(() => f.workers.length === index + 2, "secondary Worker construction")
+    const worker = f.workers[index + 1]!
+    claimBootstrap(worker.request.runtimeProcess)
+    const park = new Int32Array(worker.request.parkLane!)
+    await until(() => Atomics.load(park, ParkLaneWord.PERMIT) === PermitState.GRANTED, "grant")
+    worker.emit({ type: WorkerMessageType.THREAD_STARTED })
+    await until(() => lane.result(id) !== undefined, "spawn reply")
+    expect(lane.result(id)).toBe(worker.request.threadEntry!.tid)
+  }
+  return main
+}
+
+function imageLane(worker: Fixture["workers"][number]) {
+  const connection = worker.request.filesystem
+  const client = new VfsGuestClient({ ...connection, doorbellPort: connection.port })
+  cleanup.push(() => client.close())
+  return client
+}
+
+async function threadedSnapshot(secondary: boolean) {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 2)
+  const caller = secondary ? f.workers[1]! : main.worker
+  const pinned = secondary ? main.worker : f.workers[1]!
+  const changing = f.workers[2]!
+  const pinning = imageLane(pinned)
+  const writer = imageLane(changing)
+  const context = main.identity.contextKey
+  const table = f.processTable.requireProcess(context).fds
+  const kept = await f.openKernelFile(context, "/kept")
+  const original = table.require(kept).ofd.id
+  const target = 17
+  const dropped = await f.openKernelFile(context, "/dropped")
+  const rival = siblingLane(f, (f.root.data as { filesystem: VfsIdentity }).filesystem)
+  const file = await rival.open("/kept", { access: "read" })
+  const other = await rival.open("/dropped", { access: "read" })
+  const lock = { style: "posix", type: "exclusive", start: 0n, length: 8n } as const
+  await writer.fcntlLock(kept, lock)
+  await writer.fcntlLock(dropped, lock)
+  const competing = () => rival.fcntlGetLock(file, lock)
+  expect((await competing())?.pid).toBe(main.pid)
+  const before = f.exec({ ...main, worker: caller }, new DescriptorTable(), request("missing"))
+  await until(() => readExecCompletion(before.completion) !== null, "pre-seal refusal")
+  expect(readExecCompletion(before.completion)?.result).toBe(-44)
+  await writer.mkdir("/changed")
+  expect(await pinning.getcwd()).toEqual(encoder.encode("/"))
+  expect((await competing())?.pid).toBe(main.pid)
+
+  let retired = 0
+  const pipe = new CanonicalOfd(
+    { kind: "pipe-end", endpointId: 101, direction: "write" },
+    { onLastRef: () => retired++ },
+  )
+  table.installAt(target, pipe, { cloexec: true })
+  expect(pinning.pinSlot(target, SlotKind.PIPE)?.descId).toBe(pipe.slotDescId)
+  const resolve = f.registry.resolve.bind(f.registry)
+  f.registry.resolve = async (...args) => {
+    const resolved = await resolve(...args)
+    expect(await writer.dup2(kept, target)).toBe(target)
+    table.setFdFlags(dropped, FD_FLAG_CLOEXEC)
+    await writer.chdir("/changed")
+    return resolved
+  }
+  const detach = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const revoked = new Set<number>()
+  let populated = false
+  f.hooks.onRequest = (req) => {
+    if (req.type === "populateExec") populated = true
+    if (req.type !== "detachLane" || req.releasePin !== false) return
+    revoked.add(req.laneId)
+    if (req.laneId !== changing.request.filesystem.laneId) return
+    detach.resolve()
+    return release.promise
+  }
+  pinned.withholdClose = true
+  const { completion } = f.exec({ ...main, worker: caller }, new DescriptorTable(), {
+    ...request("next"),
+    exactDescriptors: true,
+  })
+  try {
+    await detach.promise
+    await until(() => pinned.terminated, "noncaller native stop")
+    expect(revoked).toEqual(
+      new Set([pinned.request.filesystem.laneId, changing.request.filesystem.laneId]),
+    )
+    expect(readArbiter(workerProcessState(main.transport).signals.arbiter)).toEqual({
+      kind: ArbiterState.EXECING,
+      tid: caller.request.threadEntry?.tid ?? 1,
+    })
+    expect(caller.terminated).toBe(false)
+    expect(retired).toBe(0)
+    expect(populated).toBe(false)
+    pinned.deliverClose()
+    await until(() => retired === 1, "pinned endpoint retirement before snapshot")
+    expect(populated).toBe(false)
+    release.resolve()
+    const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+    await until(() => next() !== undefined, "successor")
+    expect(caller.terminated).toBe(true)
+    expect(readExecCompletion(completion)).toBeNull()
+    const successor = next()!.request.runtimeProcess!
+    expect(successor.bindings.map(({ fd }) => fd)).toEqual([kept, target])
+    expect(successor.cwd).toBe("/changed")
+    expect(
+      f.processTable.requireProcess(next()!.request.filesystem.contextKey).fds.require(target).ofd
+        .id,
+    ).toBe(original)
+    expect((await competing())?.pid).toBe(main.pid)
+    expect(await rival.fcntlGetLock(other, lock)).toBeUndefined()
+    next()!.emit({ type: WorkerMessageType.EXIT, code: 7 })
+    expect(await main.exit).toMatchObject({ code: 7 })
+    expect(await competing()).toBeUndefined()
+    expect(f.diagnostics).toEqual([])
+  } finally {
+    pinned.deliverClose()
+    release.resolve()
+  }
+}
+
+for (const secondary of [false, true])
+  test(`exec snapshots committed sibling dup2 after pin and lane settlement (secondary=${secondary})`, () =>
+    threadedSnapshot(secondary))
+
+test("quiescing a pending sibling dup2 before the kernel claims it keeps the original slot", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const other = f.workers[1]!
+  const lane = imageLane(other)
+  await lane.getcwd()
+  const table = f.processTable.requireProcess(main.identity.contextKey).fds
+  const from = await f.openKernelFile(main.identity.contextKey, "/from")
+  const to = await f.openKernelFile(main.identity.contextKey, "/to")
+  const before = table.require(to).ofd.id
+  const revoke = f.fs.revokeLane.bind(f.fs)
+  const reply = Promise.withResolvers<unknown>()
+  f.fs.revokeLane = (identity) => {
+    if (identity.laneId === other.request.filesystem.laneId) {
+      // The real dispatcher shares this turn's event loop. Publication rings its
+      // doorbell, then detach wins before the dispatcher can claim the request.
+      void lane.dup2(from, to).then(reply.resolve, reply.resolve)
+    }
+    return revoke(identity)
+  }
+  const { completion } = f.exec(main, new DescriptorTable(), {
+    ...request("next"),
+    exactDescriptors: true,
+  })
+  expect(await reply.promise).toBeInstanceOf(Error)
+  const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+  await until(() => next() !== undefined, "successor after cancelled dup2")
+  const record = f.processTable.requireProcess(next()!.request.filesystem.contextKey)
+  expect(record.fds.require(to).ofd.id).toBe(before)
+  expect(readExecCompletion(completion)).toBeNull()
+  next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
+  expect(await main.exit).toMatchObject({ code: 0 })
+})
+
+test("a late competing exec cannot release the sealed command handoff while a sibling stops", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512), "command")
+  const main = await threadedSource(f, 1)
+  const sibling = f.workers[1]!
+  const state = workerProcessState(main.transport)
+  const handoff = commandExecTransfer(main.transport)!
+  let snapshots = 0
+  f.hooks.onRequest = (req) => {
+    if (req.type === "populateExec") snapshots++
+  }
+  sibling.withholdClose = true
+  const first = f.exec(main, new DescriptorTable(), request("next"))
+  try {
+    await until(() => sibling.terminated, "sibling stop before snapshot")
+    expect(readArbiter(state.signals.arbiter).kind).toBe(ArbiterState.EXECING)
+    const replay = new SharedArrayBuffer(EXEC_COMPLETION_BYTES)
+    main.worker.emit({
+      ...first.message,
+      transport: { ...first.message.transport },
+      completion: replay,
+    })
+    await f.readFile("/proc/meminfo")
+    expect(controlLoad(handoff)).toBe(2)
+    expect(readExecCompletion(replay)).toBeNull()
+    expect(snapshots).toBe(0)
+    f.supervisor.kill(main.pid, 9)
+    sibling.deliverClose()
+    expect(await main.exit).toMatchObject({ kind: "signaled", code: 9 })
+    expect(snapshots).toBe(0)
+    expect(readExecCompletion(first.completion)).toBeNull()
+    expect(f.workers).toHaveLength(0)
+  } finally {
+    sibling.deliverClose()
+  }
+})
+
+test("a failed sibling detach after seal kills the process and rolls back its reserved image", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const sibling = f.workers[1]!
+  const detach = f.fs.detachLane.bind(f.fs)
+  f.fs.detachLane = async (identity) => {
+    await detach(identity)
+    if (identity.laneId === sibling.request.filesystem.laneId) throw new Error("lost detach proof")
+  }
+  let successor = 0
+  f.hooks.onRequest = (req) => {
+    if (req.type === "reserveExec") successor = req.childContext
+  }
+  const { completion } = f.exec(main, new DescriptorTable(), request("next"))
+  expect(await main.exit).toMatchObject({ kind: "signaled", code: 9 })
+  expect(readExecCompletion(completion)).toBeNull()
+  expect(successor).toBeGreaterThan(0)
+  expect(f.alive(successor)).toBe(false)
+  expect(f.workers).toHaveLength(0)
+  expect(f.reservations.snapshot().sharedGuests[0]?.phase).toBe("debt")
+})
+
+test("SIGKILL during successor publication joins the kernel acknowledgement before discarding", async () => {
+  const f = await fixture()
+  const image = await f.source()
+  const publishing = Promise.withResolvers<number>()
+  const release = Promise.withResolvers<void>()
+  const record = f.supervisor.table.require(image.pid)
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "publishProcess") return
+    publishing.resolve(req.context)
+    return release.promise
+  }
+  const { completion } = f.exec(image, new DescriptorTable(), request("next"))
+  try {
+    const successor = await publishing.promise
+    expect(image.worker.terminated).toBe(true)
+    f.supervisor.kill(image.pid, 9)
+    await f.readFile("/proc/meminfo")
+    expect(f.alive(successor)).toBe(true)
+    expect(f.workers).toHaveLength(0)
+    release.resolve()
+    expect(await image.exit).toMatchObject({ kind: "signaled", code: 9 })
+    await record.stopping?.complete
+    expect(f.alive(successor)).toBe(false)
+    expect(readExecCompletion(completion)).toBeNull()
+    expect(f.workers).toHaveLength(0)
+  } finally {
+    release.resolve()
+  }
+})
+
+test("proc_exit selected during noncaller settlement wins before snapshot even before exit publication", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const outcome = workerProcessState(main.transport).signals.outcome
+  const sibling = f.workers[1]!
+  const revoke = f.fs.revokeLane.bind(f.fs)
+  let snapshots = 0
+  f.fs.revokeLane = (identity) => {
+    if (identity.laneId === sibling.request.filesystem.laneId)
+      selectOutcome(outcome, { kind: "exited", code: 17 })
+    return revoke(identity)
+  }
+  f.hooks.onRequest = (req) => {
+    if (req.type === "populateExec") snapshots++
+  }
+  const { completion } = f.exec(main, new DescriptorTable(), request("next"))
+  expect(await main.exit).toMatchObject({ kind: "exited", code: 17 })
+  expect(readExecCompletion(completion)).toBeNull()
+  expect(snapshots).toBe(0)
+  expect(f.workers).toHaveLength(0)
+})
+
+test("explicit exec keeps locks through remapped files and releases locks for omitted files", async () => {
+  const f = await fixture()
+  const main = await f.source()
+  const writer = imageLane(main.worker)
+  const rival = siblingLane(f, (f.root.data as { filesystem: VfsIdentity }).filesystem)
+  const context = main.identity.contextKey
+  const kept = await f.openKernelFile(context, "/remapped")
+  const omitted = await f.openKernelFile(context, "/omitted")
+  const lock = { style: "posix", type: "exclusive", start: 0n, length: 4n } as const
+  await writer.fcntlLock(kept, lock)
+  await writer.fcntlLock(omitted, lock)
+  const rivalKept = await rival.open("/remapped", { access: "read" })
+  const rivalOmitted = await rival.open("/omitted", { access: "read" })
+  expect((await rival.fcntlGetLock(rivalOmitted, lock))?.pid).toBe(main.pid)
+  const table = new DescriptorTable()
+  cleanup.push(() => table.dispose())
+  table.openAt(5, { kind: "file", handle: kept, append: true }, ALL_RIGHTS, 0n)
+  const { completion } = f.exec(main, table, request("next", [{ parent: 5, child: 11 }]))
+  const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+  await until(() => next() !== undefined, "explicit successor")
+  expect(readExecCompletion(completion)).toBeNull()
+  expect((await rival.fcntlGetLock(rivalKept, lock))?.pid).toBe(main.pid)
+  expect(await rival.fcntlGetLock(rivalOmitted, lock)).toBeUndefined()
+  next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
+  await main.exit
+})
+
+test("exec cannot pass a lost release to a new image, but positive Worker exits still retire the backing", async () => {
+  const f = await fixture(async () => 0, withheldFinalization(512))
+  const main = await threadedSource(f, 1)
+  const record = f.supervisor.table.require(main.pid)
+  const claim = new Int32Array(f.workers[1]!.request.filesystem.bootstrapClaim!)
+  expect(enterClaimedReleases(claim)).toBe(true)
+  const { completion } = f.exec(main, new DescriptorTable(), request("next"))
+  await until(() => record.result !== null || record.image.generation === 2, "lost release outcome")
+  expect(record.result).toMatchObject({ kind: "signaled", code: 9 })
+  await main.exit
+  await record.stopping?.complete
+  expect(readExecCompletion(completion)).toBeNull()
+  expect(f.workers).toHaveLength(0)
+  expect(f.diagnostics.map(String).join()).toContain("stopped inside its lane's releases")
+  await until(
+    () => f.reservations.snapshot().sharedGuests[0]?.fence === "passed",
+    "alias witnesses",
+  )
+})
+
+for (const secondary of [false, true])
+  test(`exec releases the caller's directory wait before exit proof (secondary=${secondary})`, async () => {
+    const f = await fixture(async () => 0, withheldFinalization(512))
+    const main = secondary ? await threadedSource(f, 1) : await f.source()
+    const caller = secondary ? f.workers[1]! : main.worker
+    const wake = workerProcessState(main.transport).wake
+    const revoke = f.fs.revokeLane.bind(f.fs)
+    let sequence: number | undefined
+    f.fs.revokeLane = async (identity) => {
+      await revoke(identity)
+      if (identity.laneId === caller.request.filesystem.laneId) sequence = Atomics.load(wake, 0)
+    }
+    caller.withholdClose = true
+    const { completion } = f.exec(
+      { ...main, worker: caller },
+      new DescriptorTable(),
+      request("next"),
+    )
+    try {
+      await until(() => caller.terminated, "caller termination")
+      expect(sequence).toBeDefined()
+      expect(Atomics.load(wake, 0)).not.toBe(sequence)
+      expect(readExecCompletion(completion)).toBeNull()
+      expect(f.workers.some((worker) => worker.request.runtimeProcess?.generation === 2)).toBe(
+        false,
+      )
+    } finally {
+      caller.deliverClose()
+    }
+    const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+    await until(() => next() !== undefined, "successor after close")
+    next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
+    expect(await main.exit).toMatchObject({ code: 0 })
+  })

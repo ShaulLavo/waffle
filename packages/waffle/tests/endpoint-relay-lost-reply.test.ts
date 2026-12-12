@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { EAGAIN } from "../core/control/errno.js"
 import type { Stream } from "../core/descriptors.js"
+import { attachPipeEndpoint, type PipeEndpoint } from "../proc/pipes.js"
 import { PipeDirection } from "../core/slot-kind.js"
 import type { KernelLane } from "./fixtures/kernel-lane.js"
 import {
@@ -31,8 +32,13 @@ test(
         const reader = streamOf(c.lane, read)
         // A second reference to the write ring: one release leaves the pipe open, two close it.
         const extra = controller.retain(PIPE_PID, PipeDirection.WRITE)
+        // The page also imported the same lifetime at launch. Stop its proxy
+        // before the kernel claims the uncollected release, as during exec.
+        const held = streamOf(c.lane, write) as PipeEndpoint
+        const page = attachPipeEndpoint(structuredClone(held.handle()))
+        page.close()
         await c.closeUncollected(write)
-        sharedFs.detachSibling(c.connection)
+        await sharedFs.detachLane(c.connection)
         const pipeId = controller.sharedHandle().id
         await eventually(() => unmapped.includes(pipeId), true)
         expect(tryReadStream(reader)).toBe(-EAGAIN)
@@ -60,13 +66,13 @@ test(
         // C reads its close reply, claims it and releases the ring, then goes with no request
         // after it: the kernel still records that reply's release as handed to C.
         expect(c.lane.call("fd_close", first.write)).toBe(0)
-        sharedFs.detachSibling(c.connection)
+        await sharedFs.detachLane(c.connection)
         // D goes after C with a reply it never read, so the kernel releases D's ring. The kernel
         // asks the page for each pipe in the order it releases them, so once it asks for D's
         // pipe it has made every release C's departure would have caused.
         const second = pipe(undefined, d.lane)
         await d.closeUncollected(second.write)
-        sharedFs.detachSibling(d.connection)
+        await sharedFs.detachLane(d.connection)
         await eventually(() => mapped.includes(second.controller.sharedHandle().id), true)
         expect(mapped).not.toContain(first.controller.sharedHandle().id)
         expect(tryReadStream(reader)).toBe(-EAGAIN)
