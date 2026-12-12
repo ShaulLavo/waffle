@@ -391,8 +391,9 @@ export interface EndpointInstallRequest {
   readonly secondary: boolean
   readonly cloexec: boolean
   readonly grant: WasiGrantRequest
-  /** Install at this fd, replacing any slot there, instead of the lowest free one. */
+  /** Install at this fd instead of the lowest free one. */
   readonly targetFd?: number
+  /** Refuse to replace a slot at targetFd. */
   readonly vacantOnly?: boolean
   /** A pipe end's ring, which the kernel then holds for the lane (`relay` in the reply). */
   readonly ring?: PipeRing
