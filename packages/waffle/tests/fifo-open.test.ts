@@ -8,6 +8,8 @@ import {
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js"
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
+import { VfsOpcode } from "../vfs/transport/lane-layout.js"
 import {
   RelayControl,
   RelayLaneOp,
@@ -22,9 +24,11 @@ import {
   readRemoteEventually,
   readText,
   TEST_CAP_MS,
+  tryReadA,
   withRelayLanes,
   writeText,
   type ReadResult,
+  type RelayLanes,
   type RemoteLane,
   type WriteResult,
 } from "./fixtures/relay-lanes.js"
@@ -40,6 +44,65 @@ const WRITE = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE
 const NONBLOCK = { fdflags: FDFLAG_NONBLOCK }
 /** Where a lane's `fd_fdstat_get` writes, clear of the fixture's own buffers. */
 const FDSTAT = 1024
+
+function replaceAtRead(lanes: RelayLanes, source: number, target: number): ReadResult {
+  const { a, sharedFs, identity, control } = lanes
+  const sibling = new VfsRuntimeClient(sharedFs.connectSibling(identity))
+  const client = a.fs.client
+  const invoke = client.invokeSync.bind(client)
+  client.invokeSync = (opcode, ...args) => {
+    if (opcode === VfsOpcode.ENDPOINT_IO) {
+      client.invokeSync = invoke
+      sibling.client.dup2Sync(source, target)
+      // Only a blocking read that would park checks this signal. It returns EINTR
+      // instead of hanging the test if it kept the displaced reader's flags.
+      lanes.signalB()
+    }
+    return invoke(opcode, ...args)
+  }
+  try {
+    return readText(a, target, 4)
+  } finally {
+    client.invokeSync = invoke
+    Atomics.store(control, RelayControl.INTERRUPT, 0)
+    sibling.dispose()
+    sharedFs.detachSibling(sibling.connection)
+  }
+}
+
+test(
+  "a FIFO replaced before the first transfer uses the nonblocking replacement's flags",
+  async () => {
+    await withRelayLanes(
+      async (lanes) => {
+        const { a, b, mkfifo } = lanes
+        expect(mkfifo("first")).toBe(SUCCESS)
+        expect(mkfifo("next")).toBe(SUCCESS)
+        // Both writers stay open. Only the original FIFO has a byte available.
+        const rights = READ | WRITE
+        const first = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "first", rights })
+        const next = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "next",
+          rights,
+          ...NONBLOCK,
+        })
+        expect([first.errno, next.errno]).toEqual([SUCCESS, SUCCESS])
+        expect(writeText(a, first.fd, "a")).toBe(SUCCESS)
+        const target = a.wasi.descriptors.dup(first.fd)
+        expect(fdflags(a, target)).toBe(0)
+        expect(fdflags(a, next.fd)).toBe(FDFLAG_NONBLOCK)
+        const result = replaceAtRead(lanes, next.fd, target)
+        expect(fdflags(a, target)).toBe(FDFLAG_NONBLOCK)
+        expect(tryReadA(a, first.fd)).toBe("a")
+        expect(result).toEqual({ errno: EAGAIN, text: "" })
+        expect(writeText(a, next.fd, "b")).toBe(SUCCESS)
+        expect(readText(a, target, 4)).toEqual({ errno: SUCCESS, text: "b" })
+      },
+      { fifos: true },
+    )
+  },
+  TEST_CAP_MS,
+)
 
 test(
   "a writer meets a reader parked on another lane, and the reader sees its bytes then EOF",
