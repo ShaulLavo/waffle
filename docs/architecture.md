@@ -178,12 +178,16 @@ temporary per-caller hashing snapshots, rewritten output, pending persistence an
 held by registrations. Hashing must finish before a caller can join a producer at the admission
 limit. The cache does not bound total page memory or revoke modules held by consumers.
 
-The loader also reuses admitted byte output across pages through
-an optional Cache Storage store. Keys bind the source hash, rewriter revision and admission
-policy. A hit streams the stored response while verifying its body; a miss uses the normal
-rewrite and compile path. Stored bytes contain no instance or runtime authority. This trusts
-the app's cache writer, not hostile same-origin storage. It saves admission work, not proven
-persistent machine code, and does not stream the original source download into the compiler.
+The loader can reuse admitted bytes across pages through Cache Storage. Keys bind the source
+hash, profile, rewriter revision and admission policy. The opt-in Wafflify path also keys by
+tool revision and stores a checksummed receipt with the Wasm bytes. Custom driver URLs use
+only the in-memory cache.
+
+A hit streams the stored response while verifying its body. A miss uses the normal rewrite and
+compile path. Checksums detect corruption. A same-origin writer can replace both bytes and
+checksums, so the store requires a trusted app writer. Stored bytes carry no instance or
+runtime authority. A hit saves admission work. The engine still controls machine code reuse,
+and the loader still reads the original source before compiling.
 Source, digest, admission, store and compile measures separate those costs without changing
 source errors or the lazy compiler import.
 

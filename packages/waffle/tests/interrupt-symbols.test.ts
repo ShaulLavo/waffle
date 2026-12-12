@@ -14,7 +14,7 @@ import {
   parseSymbolSidecar,
   type WasmSymbolSidecar,
 } from "../interrupt/symbols.js"
-import { MemoryAdmittedStore, emptyWasm } from "./interrupt-admitted-fixture.js"
+import { MemoryAdmittedStore, ordinarySource, emptyWasm } from "./interrupt-admitted-fixture.js"
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { hostileErrorField } from "./fixtures/hostile-error.ts"
 
@@ -259,11 +259,12 @@ test("opt-in diagnostics append a 36-byte CSPRNG nonce, record facts, and keep C
   expect(readSubsection0ModuleName(modMiss)).toBe(factsMiss!.nonce)
 
   // Stored canonical bytes have NO name custom section and differ by exactly 36 bytes.
-  const storedEntry = store.entries.get(sourceSha)!
-  expect(factsMiss!.admittedSha256).toBe(storedEntry.digest)
+  const storedEntry = (await store.open(ordinarySource(sourceSha)))!
+  const storedBytes = await storedEntry.response.arrayBuffer()
+  expect(factsMiss!.admittedSha256).toBe(storedEntry.admittedSha256)
   const compiledInput = compileSpy.mock.calls[0]![0] as Uint8Array
-  expect(compiledInput.byteLength - storedEntry.bytes.byteLength).toBe(36)
-  const rawStoredModule = await WebAssembly.compile(storedEntry.bytes)
+  expect(compiledInput.byteLength - storedBytes.byteLength).toBe(36)
+  const rawStoredModule = await WebAssembly.compile(storedBytes)
   expect(WebAssembly.Module.customSections(rawStoredModule, "name")).toEqual([])
 
   // A second diagnostic cache reuses CacheStorage without re-running WebAssembly.validate,
@@ -278,7 +279,7 @@ test("opt-in diagnostics append a 36-byte CSPRNG nonce, record facts, and keep C
   const factsHit = admittedModuleDiagnostics(modHit)
   expect(factsHit).toBeDefined()
   expect(factsHit!.sourceSha256).toBe(sourceSha)
-  expect(factsHit!.admittedSha256).toBe(storedEntry.digest)
+  expect(factsHit!.admittedSha256).toBe(storedEntry.admittedSha256)
   expect(factsHit!.functions).toEqual([[3, 2, 3]])
   expect(factsHit!.nonce).toMatch(/^w_[0-9a-f]{24}$/)
   expect(factsHit!.nonce).not.toBe(factsMiss!.nonce)
@@ -342,7 +343,7 @@ test("corrupted CacheStorage entry in diagnostic mode is evicted and re-admitted
   const store = new MemoryAdmittedStore()
   const source = emptyWasm()
   const sourceSha = await sha256Hex(source)
-  store.entries.set(sourceSha, { bytes: source, digest: "0".repeat(64) })
+  await store.seed(sourceSha, source, "0".repeat(64))
   const mod = await new InterruptModuleCache(16, store, {}, { symbolDiagnostics: true }).compile(
     source,
   )

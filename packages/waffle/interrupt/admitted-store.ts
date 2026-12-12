@@ -4,10 +4,13 @@ import {
   INTERRUPT_REWRITER_REVISION,
 } from "./rewriter-internal.js"
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
+import { WAFFLIFY_REVISION, parsePreparedReceipt, type PreparedReceipt } from "./prepared.js"
 
 export { INTERRUPT_INTERVAL, INTERRUPT_POLICY }
 export const ADMITTED_CACHE_PREFIX = "waffle-admitted:"
 export const ADMITTED_DIGEST_HEADER = "x-waffle-admitted-sha256"
+export const RECEIPT_HEADER = "x-waffle-prepared-receipt"
+export const RECEIPT_DIGEST_HEADER = "x-waffle-prepared-receipt-sha256"
 export const ADMITTED_STORE_LIMITS = Object.freeze({
   maxEntries: 32,
   maxEntryBytes: 48 * 1024 * 1024,
@@ -22,6 +25,12 @@ export function interruptTransformId(
   return `interrupt-r${INTERRUPT_REWRITER_REVISION}-${INTERRUPT_POLICY}-${INTERRUPT_INTERVAL}-${profile}-e${limits.maxEntries}-b${limits.maxEntryBytes}-t${limits.maxTotalBytes}`
 }
 
+export interface AdmittedSource {
+  readonly hash: string
+  readonly profile: InterruptRewriteProfile
+  readonly wafflify?: boolean
+}
+
 export interface AdmittedEntry {
   readonly response: Response
   readonly admittedSha256: string
@@ -33,13 +42,13 @@ export interface AdmittedEntry {
  * No guest or process authority belongs in this store.
  */
 export interface AdmittedModuleStore {
-  open(sourceSha256: string, profile?: InterruptRewriteProfile): Promise<AdmittedEntry | undefined>
+  open(source: AdmittedSource): Promise<AdmittedEntry | undefined>
   put(
-    sourceSha256: string,
+    source: AdmittedSource,
     admitted: Uint8Array<ArrayBuffer>,
-    profile?: InterruptRewriteProfile,
+    receipt?: PreparedReceipt,
   ): Promise<void>
-  evict(sourceSha256: string, profile?: InterruptRewriteProfile): Promise<void>
+  evict(source: AdmittedSource): Promise<void>
 }
 
 export function programTime(): number | undefined {
@@ -82,11 +91,21 @@ export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string>
 
 export function admittedKey(
   origin: string,
-  sourceSha256: string,
+  source: AdmittedSource,
   limits: StoreLimits = ADMITTED_STORE_LIMITS,
-  profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
 ): string {
-  return `${origin}/__waffle/admitted/${interruptTransformId(limits, profile)}/${sourceSha256}.wasm`
+  const transform = interruptTransformId(limits, source.profile)
+  const path = source.wafflify ? `wafflify-r${WAFFLIFY_REVISION}/` : ""
+  return `${origin}/__waffle/admitted/${transform}/${path}${source.hash}.wasm`
+}
+
+// The body hash cannot detect a damaged but still well-formed symbol map.
+export async function storedReceipt(response: Response): Promise<PreparedReceipt> {
+  const text = response.headers.get(RECEIPT_HEADER)
+  const expected = response.headers.get(RECEIPT_DIGEST_HEADER)
+  if (!text || !expected || (await sha256Hex(new TextEncoder().encode(text))) !== expected)
+    throw new Error("Missing or corrupt Wafflify receipt")
+  return parsePreparedReceipt(JSON.parse(text))
 }
 
 function entrySize(response: Response, limits: StoreLimits): number | undefined {
@@ -137,18 +156,15 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     }
   }
 
-  async open(
-    hash: string,
-    profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
-  ): Promise<AdmittedEntry | undefined> {
+  async open(source: AdmittedSource): Promise<AdmittedEntry | undefined> {
     const start = programTime()
     try {
       await this.initialize()
-      const cache = await this.storage.open(this.name(profile))
-      const response = await cache.match(admittedKey(this.origin, hash, this.limits, profile))
+      const cache = await this.storage.open(this.name(source.profile))
+      const response = await cache.match(admittedKey(this.origin, source, this.limits))
       if (!response) return undefined
       const entry = admittedEntry(response, this.limits)
-      if (!entry) await this.evict(hash, profile)
+      if (!entry) await this.evict(source)
       return entry
     } catch (error) {
       this.initialized = undefined
@@ -158,37 +174,37 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
   }
 
   put(
-    hash: string,
+    source: AdmittedSource,
     admitted: Uint8Array<ArrayBuffer>,
-    profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
+    receipt?: PreparedReceipt,
   ): Promise<void> {
     if (admitted.byteLength > this.limits.maxEntryBytes) return Promise.resolve()
-    const pending = this.maintenance.then(() => this.write(hash, admitted, profile))
+    const pending = this.maintenance.then(() => this.write(source, admitted, receipt))
     this.maintenance = pending
     return pending
   }
 
   private async write(
-    hash: string,
+    source: AdmittedSource,
     admitted: Uint8Array<ArrayBuffer>,
-    profile: InterruptRewriteProfile,
+    receipt?: PreparedReceipt,
   ): Promise<void> {
     const start = programTime()
     try {
       await this.initialize()
-      const digest = await sha256Hex(admitted)
-      const cache = await this.storage.open(this.name(profile))
-      const key = admittedKey(this.origin, hash, this.limits, profile)
-      await cache.put(
-        key,
-        new Response(admitted, {
-          headers: {
-            "content-type": "application/wasm",
-            "content-length": String(admitted.byteLength),
-            [ADMITTED_DIGEST_HEADER]: digest,
-          },
-        }),
-      )
+      const headers: Record<string, string> = {
+        "content-type": "application/wasm",
+        "content-length": String(admitted.byteLength),
+        [ADMITTED_DIGEST_HEADER]: receipt?.output.sha256 ?? (await sha256Hex(admitted)),
+      }
+      if (receipt) {
+        const text = JSON.stringify(receipt)
+        headers[RECEIPT_HEADER] = text
+        headers[RECEIPT_DIGEST_HEADER] = await sha256Hex(new TextEncoder().encode(text))
+      }
+      const cache = await this.storage.open(this.name(source.profile))
+      const key = admittedKey(this.origin, source, this.limits)
+      await cache.put(key, new Response(admitted, { headers }))
       await this.trim(cache)
       programStage("store-put", start, { bytes: admitted.byteLength })
     } catch (error) {
@@ -219,17 +235,17 @@ export class CacheStorageAdmittedStore implements AdmittedModuleStore {
     }
   }
 
-  evict(hash: string, profile: InterruptRewriteProfile = InterruptProfile.Ordinary): Promise<void> {
-    const pending = this.maintenance.then(() => this.remove(hash, profile))
+  evict(source: AdmittedSource): Promise<void> {
+    const pending = this.maintenance.then(() => this.remove(source))
     this.maintenance = pending
     return pending
   }
 
-  private async remove(hash: string, profile: InterruptRewriteProfile): Promise<void> {
+  private async remove(source: AdmittedSource): Promise<void> {
     const start = programTime()
     try {
-      const cache = await this.storage.open(this.name(profile))
-      await cache.delete(admittedKey(this.origin, hash, this.limits, profile))
+      const cache = await this.storage.open(this.name(source.profile))
+      await cache.delete(admittedKey(this.origin, source, this.limits))
     } catch (error) {
       storeError("evict", start, error)
     }

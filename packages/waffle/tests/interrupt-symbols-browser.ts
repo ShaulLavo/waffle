@@ -123,19 +123,19 @@ export async function runInterruptSymbolsBrowser(
   let putsForA = 0
   let openHitsForA = 0
   const store: AdmittedModuleStore = {
-    async open(hash, profile) {
-      const entry = await backing.open(hash, profile)
-      if (entry && hash === sourceASha && profile === "ordinary") openHitsForA++
+    async open(source) {
+      const entry = await backing.open(source)
+      if (entry && source.hash === sourceASha && source.profile === "ordinary") openHitsForA++
       return entry
     },
-    async put(hash, admitted, profile) {
-      await backing.put(hash, admitted, profile)
-      if (hash === sourceASha && profile === "ordinary") {
+    async put(source, admitted, receipt) {
+      await backing.put(source, admitted, receipt)
+      if (source.hash === sourceASha && source.profile === "ordinary") {
         putsForA++
         firstPutDone.resolve()
       }
     },
-    evict: (hash, profile) => backing.evict(hash, profile),
+    evict: (source) => backing.evict(source),
   }
 
   try {
@@ -147,7 +147,7 @@ export async function runInterruptSymbolsBrowser(
     check(admittedModuleDiagnostics(disabledMod) === undefined, "disabled miss recorded facts")
 
     // Verify stored canonical CacheStorage bytes carry no diagnostic name custom section.
-    const storedEntry = await backing.open(sourceASha, "ordinary")
+    const storedEntry = await backing.open({ hash: sourceASha, profile: "ordinary" })
     check(storedEntry !== undefined, "canonical CacheStorage entry missing after put")
     const storedBytes = new Uint8Array(await storedEntry.response.arrayBuffer())
     const storedModule = await WebAssembly.compile(storedBytes)

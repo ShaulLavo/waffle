@@ -1,3 +1,4 @@
+import { WAFFLIFY_ASSETS } from "../tooling/program-tools-package.js"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { existsSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -193,6 +194,34 @@ async function harness<T>(page: Page, call: keyof AdmittedHarness, argument?: un
   ) as Promise<T>
 }
 
+const toolPath = "/" + WAFFLIFY_ASSETS.module
+
+async function compareReloads(page: Page, observedStreams: StreamObservation[]) {
+  let requests = 0
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === toolPath) requests++
+  })
+  const orders = []
+  type Comparison = Awaited<ReturnType<AdmittedHarness["compareBackends"]>>
+  for (const rustFirst of [false, true]) {
+    await harness(page, "clearProfiles")
+    await page.reload()
+    const before = requests
+    const cold = await harness<Comparison>(page, "compareBackends", { rustFirst, prime: true })
+    check(requests === before + 1, "cold comparison must fetch one tool")
+    const streams = observedStreams.length
+    await page.reload()
+    const warm = await harness<Comparison>(page, "compareBackends", { rustFirst, prime: false })
+    check(requests === before + 1, "reload fetched the Wasm driver")
+    const streamed = observedStreams.length - streams
+    check(streamed === 6, "expected three streaming hits per backend")
+    for (const [index, arm] of warm.results.entries())
+      check(arm.nonce !== cold.results[index]!.nonce, "stored a diagnostic nonce")
+    orders.push({ rustFirst, cold, warm, streamed, requests: requests - before })
+  }
+  return orders
+}
+
 async function runEngine(name: Engine, url: string) {
   const observedStreams: StreamObservation[] = []
   const traces: Record<string, number> = {}
@@ -239,6 +268,7 @@ async function runEngine(name: Engine, url: string) {
   const structuredCloneReadAfterBrowserRestart = await harness(page, "readModuleControl")
   const restarted = await run(true)
   check(admits(restarted.stages) === 0, "persistent bytes lost across browser restart")
+  const reloads = await compareReloads(page, observedStreams)
   await closeContext()
   return {
     browser,
@@ -248,6 +278,7 @@ async function runEngine(name: Engine, url: string) {
     deleted,
     structuredCloneWrite,
     structuredCloneReadAfterBrowserRestart,
+    reloads,
     restarted,
     traces,
     observedStreams,
@@ -285,6 +316,17 @@ try {
         "cross-origin-embedder-policy": "require-corp",
         "cache-control": "public, max-age=3600",
       }
+      if (path === toolPath)
+        return new Response(
+          Bun.file(resolve(import.meta.dir, "../interrupt", WAFFLIFY_ASSETS.module)),
+          {
+            headers: {
+              ...headers,
+              "content-type": "application/wasm",
+              "cache-control": "no-store",
+            },
+          },
+        )
       if (path === ADMITTED_PROGRAM_PATH)
         return new Response(program, {
           headers: { ...headers, "content-type": "application/wasm" },
