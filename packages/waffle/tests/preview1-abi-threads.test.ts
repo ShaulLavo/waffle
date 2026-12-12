@@ -230,7 +230,6 @@ function rawRegistry(files: ReadonlyMap<string, Uint8Array>): ExecutableRegistry
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => ({ terminate() {} }),
     }),
   })
@@ -253,10 +252,8 @@ test("a threaded raw VFS module with a bad import is refused by the ABI before e
       ["/bin/bad-spawn", threadedModule({ imports: [{ ...spawn, results: [] }] })],
     ]),
   )
-  // A well-formed threaded module passes the ABI; only the launcher's thread refusal stops it.
-  const refused = await resolveError(registry, "/bin/threaded")
-  expect(refused).toBeInstanceOf(ExecutableFormatError)
-  expect(String(refused)).toContain("the default launcher cannot start threads")
+  // A well-formed threaded module passes the ABI and resolves for the default launcher.
+  ;(await registry.resolve("/bin/threaded")).lease?.release()
   for (const [path, reason] of [
     ["/bin/bad-import", "unsupported import wasi_snapshot_preview1.mystery"],
     ["/bin/bad-spawn", "invalid import signature for wasi.thread-spawn"],

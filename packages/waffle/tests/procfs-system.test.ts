@@ -54,6 +54,8 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
     comm: new Uint8Array(0),
     cmdline: new Uint8Array(0),
     started: 0,
+    memoryPages: 0,
+    terminal: undefined,
     fds: [],
   }
 }

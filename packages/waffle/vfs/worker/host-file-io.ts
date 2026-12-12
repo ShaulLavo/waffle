@@ -2,6 +2,7 @@ import { NodeKinds } from "../../core/node-kinds.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { encodeBytePath } from "../bytes.js"
 import { DiskfsDriver } from "../diskfs/engine.js"
+import { assertProgramMount } from "../engine-host-ops.js"
 import type { VfsEngine } from "../engine.js"
 import type { VfsOpenFile } from "../ofd.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
@@ -24,6 +25,7 @@ import {
   symlinkReferent,
   type HostPublish,
 } from "./conditional-write.js"
+import type { KernelRequestType, KernelWorkerRequest } from "./protocol.js"
 
 const MAX_WRITE_SYMLINK_HOPS = 40
 
@@ -115,16 +117,13 @@ function grown(bytes: Uint8Array, length: number): Uint8Array<ArrayBuffer> {
  */
 export async function writeWholeFile(
   engine: VfsEngine,
-  path: string,
-  bytes: Uint8Array,
-  durable: boolean,
-  mode: number,
-  exclusive = false,
+  request: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.WRITE_FILE }>,
 ): Promise<{
   readonly durable: boolean
   readonly file?: FileIdentity
   readonly contentVersion?: ContentVersion
 }> {
+  const { path, bytes, durable = false, mode = 0o644, exclusive = false } = request
   const target = await writeTarget(engine, path, exclusive)
   if (isDirectoryLeaf(lastComponent(target))) {
     await engine.statPath(target)
@@ -134,6 +133,7 @@ export async function writeWholeFile(
   try {
     if (parent.trailingSlash) throw new VfsErrnoError(Errno.EISDIR, `Not a file path: ${path}`)
     const driver = engine.getDriverForMount(parent.mountId)
+    if (request.programMarker) assertProgramMount(driver)
     if (durable && !(driver instanceof DiskfsDriver)) {
       throw new VfsErrnoError(Errno.ENOTSUP, `A ${driver?.kind} mount cannot commit durably`)
     }

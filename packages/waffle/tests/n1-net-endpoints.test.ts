@@ -11,6 +11,7 @@ import {
 import { NetHelper } from "../browser/net/helper.js"
 import { SOCKET_DROP_SEQUENCE_BYTES } from "../browser/net/socket-drop-fence.js"
 import { BACKLOG_FULL, NetNamespace, TCP_REFUSED } from "../browser/net/namespace.js"
+import { ConnectOutcome } from "../browser/net/net-constants.js"
 import type { NetConnect } from "../browser/net/outbound.js"
 import { Kind } from "../browser/net/protocol.js"
 import { createRing, RingReader } from "../browser/net/ring.js"
@@ -41,6 +42,13 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER } from "../vfs/types.js"
 import { SocketScopeRegistry } from "../vfs/worker/socket-scopes.js"
+
+// A loopback connect the namespace refused: an attempt that already failed, as Linux's connect
+// returns before the reset to its SYN arrives.
+const REFUSED_ATTEMPT = {
+  kind: ConnectOutcome.Pending,
+  attempt: { outcome: { kind: ConnectOutcome.Failed, errno: ECONNREFUSED } },
+}
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -109,12 +117,11 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
     expect(server.setV6Only(true)).toBe(EINVAL)
     expect(dupBind.setV6Only(true)).toBe(ENOPROTOOPT)
 
-    // Connect before listen() fails ECONNREFUSED without allocating a pair.
+    // Connect before listen() is refused without allocating a pair.
     const earlyClient = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0))
-    expect(table.connectTcp(earlyClient, { domain: 1, address: "127.0.0.1", port })).toEqual({
-      kind: "error",
-      errno: ECONNREFUSED,
-    })
+    expect(table.connectTcp(earlyClient, { domain: 1, address: "127.0.0.1", port })).toEqual(
+      REFUSED_ATTEMPT,
+    )
 
     // listen() commits generation; dual-stack (v6only=false default) accepts both IPv4 and IPv6.
     expect(table.listen(server, 4)).toBe(0)
@@ -178,10 +185,9 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
     expect(table.listen(v6Only, 4)).toBe(0)
 
     const v4Blocked = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0))
-    expect(table.connectTcp(v4Blocked, { domain: 1, address: "127.0.0.1", port: v6Port })).toEqual({
-      kind: "error",
-      errno: ECONNREFUSED,
-    })
+    expect(table.connectTcp(v4Blocked, { domain: 1, address: "127.0.0.1", port: v6Port })).toEqual(
+      REFUSED_ATTEMPT,
+    )
     for (const mapped of [
       "::ffff:127.0.0.1",
       "::ffff:7f00:1",
@@ -191,7 +197,7 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
       const blocked = mustEndpoint(table.createSocket(NetDomain.INET6, NetType.STREAM, 0))
       expect(
         table.connectTcp(blocked, { domain: 2, address: mapped, port: v6Port, scopeId: 0 }),
-      ).toEqual({ kind: "error", errno: ECONNREFUSED })
+      ).toEqual(REFUSED_ATTEMPT)
       expect(ns.connect(v6Port, { data() {}, end() {} }, mapped)).toBe(TCP_REFUSED)
     }
 
@@ -754,10 +760,11 @@ test("bound TCP sockets reserve one port on loopback connect and reject unhonora
     const boundPort = 49001
     const client = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0))
     expect(table.bindTcp(client, { domain: 1, address: "127.0.0.1", port: boundPort })).toBe(0)
-    expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: 49999 })).toEqual({
-      kind: "error",
-      errno: ECONNREFUSED,
-    })
+    expect(table.connectTcp(client, { domain: 1, address: "127.0.0.1", port: 49999 })).toEqual(
+      REFUSED_ATTEMPT,
+    )
+    // A blocking connect takes the refusal back, leaving the socket ready for the next connect.
+    expect(client.disconnectFailedConnect()).toBe(ECONNREFUSED)
     expect(client.state).toBe("bound")
     expect(client.localAddr).toEqual({ domain: 1, address: "127.0.0.1", port: boundPort })
     const contender = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0))

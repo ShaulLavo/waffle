@@ -3,7 +3,6 @@ import {
   commandDisposalSignal,
   commandOwners,
   trustedLaunchers,
-  interpreterLaunchers,
   runtimeInterpreterLaunchers,
   type CommandOwner,
 } from "./browser/command-owner.js"
@@ -289,16 +288,6 @@ function stopFailures(results: readonly PromiseSettledResult<void>[]): unknown[]
 }
 
 /** The page is the sole owner. Duplicate bundles share only the guard, not a service locator. */
-/** Waffle's own Preview 1 launch has no thread workers; its script launchers defer to it. */
-function launcherThreads(
-  launch: GuestLauncher,
-  trusted: boolean,
-): AdapterExecution["threads"] | undefined {
-  if (trusted) return "refuse"
-  if (interpreterLaunchers.has(launch)) return "interpreter"
-  return undefined
-}
-
 export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const observeOperations = options.observeOperations === true
   // Read once: the hand-out latch and the hand-out itself must see the same embedder code.
@@ -407,7 +396,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         const rawWasmLaunch = programLauncher(runtime)
         const rawWasmExecution: AdapterExecution = Object.freeze({
           kind: "guest",
-          threads: "refuse",
           launch: (context: ProcessContext) =>
             ownLaunch(() =>
               rawWasmLaunch(
@@ -529,7 +517,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     name: string,
     kind: AdapterExecution["kind"],
     launch: GuestLauncher,
-    threads?: AdapterExecution["threads"],
   ): (() => void) => {
     assertLive()
     if (!name || typeof launch !== "function")
@@ -541,7 +528,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         ownLaunch(() =>
           launch({ ...context, identity: createProcessIdentity(context, hostIdentity) }, service!),
         ),
-      ...(threads ? { threads } : {}),
     })
     adapters.set(name, execution)
     let registered = true
@@ -796,7 +782,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       // Only `installPrograms`' own Preview 1 launcher keeps the service inside the runtime.
       const trusted = trustedLaunchers.has(launch)
       if (!trusted) handOutProcesses()
-      return registerAdapter(name, "guest", launch, launcherThreads(launch, trusted))
+      return registerAdapter(name, "guest", launch)
     },
     registerHostAdapter(name, launch) {
       assertLive()

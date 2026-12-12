@@ -299,20 +299,20 @@ function ledger(value: unknown, liveCount: number, consumed?: number) {
   )
 }
 function retiredProof(native: Record<string, unknown>, acknowledged: boolean) {
-  proof(
+  const terminalClosed =
     native.state === "terminal" &&
-      native.terminalReason === 1 &&
-      native.readerDisposed === true &&
-      native.devices === 0 &&
-      native.created === 1 &&
-      native.destroyed === 1 &&
-      native.pending === 0 &&
-      native.payloadBytes === 0 &&
-      native.replayBusy === false &&
-      native.partial === false &&
-      native.presenter === false &&
-      native.frame === false &&
-      native.retiredAck === acknowledged,
+    native.terminalReason === 1 &&
+    native.readerDisposed === true &&
+    native.retiredAck === acknowledged
+  const deviceDestroyed = native.devices === 0 && native.created === 1 && native.destroyed === 1
+  const replayDrained =
+    native.pending === 0 &&
+    native.payloadBytes === 0 &&
+    native.replayBusy === false &&
+    native.partial === false
+  const presentationReleased = native.presenter === false && native.frame === false
+  proof(
+    terminalClosed && deviceDestroyed && replayDrained && presentationReleased,
     "normal close terminal or retirement differs",
   )
   for (const key of ["commands", "replies"])

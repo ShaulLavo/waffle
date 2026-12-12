@@ -12,6 +12,7 @@ import { okResponse as ok, type HandledRequest } from "./page-replies.js"
 function serializeExecutableProbe(probe: VfsExecutableProbe) {
   return {
     path: probe.path,
+    ...(probe.hostMount ? { hostMount: true } : {}),
     fileIdentity: probe.fileIdentity,
     contentVersion: probe.contentVersion,
     metadataVersion: probe.metadataVersion,

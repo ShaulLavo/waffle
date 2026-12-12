@@ -336,7 +336,6 @@ export async function buildNodeModules(
     "group",
     "link",
     "memory",
-    "thread",
     "programs",
     "preview",
     "runtime",

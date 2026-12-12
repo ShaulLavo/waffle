@@ -28,9 +28,11 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js"
 import { readOutcome } from "../proc/outcome.js"
-import { ParkLaneWord, PermitState } from "../core/control/park-lane.js"
+import { captureProcRow } from "../proc/directory/procfs-rows.js"
 import { failFirstWorkerImport } from "./first-worker-import.js"
-import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js"
+import { OwnerLaneView } from "../proc/owner/lane.js"
+import { namedMemoryImportGuest } from "./fixtures/memory-observation-guest.js"
+import { ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js"
 import { onAbandonedTest, swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { SignalClaim } from "../proc/signals.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
@@ -84,6 +86,7 @@ async function fixture(
   module: WebAssembly.Module,
   failure?: { at: "connect" | "construct" | "post"; error: unknown },
   stopping?: Promise<void>,
+  processKind: "thread" | "process" = "process",
 ) {
   const ports: MessagePort[] = [],
     workers: TestWorker[] = [],
@@ -117,8 +120,8 @@ async function fixture(
     identities,
     table,
     registry,
-    // The owner stays out of the swapped Worker constructor.
-    processOwnerWorker: inProcessOwner().source,
+    // Bootstrap blocks this thread until the independent owner grants the start permit.
+    processOwnerWorker: ownerWorker(),
     filesystem: spawnableFilesystem({
       connect(identity) {
         if (failure?.at === "connect") throw failure.error
@@ -193,6 +196,7 @@ async function fixture(
       processOwner: broker.processOwner(root.pid),
     })
     const pid = await publishHostSpawn(parent, parent.pid, {
+      processKind,
       executable: "fixture",
       argv: [],
       env: {},
@@ -238,23 +242,8 @@ async function fixture(
   }
 }
 
-/**
- * This harness runs the Worker bootstrap on the owner's thread, where parking on the start
- * permit would block the turn that grants it: wait for the owner's decision first.
- */
-async function ownerDecided(request: RuntimeWorkerRequest): Promise<void> {
-  if (!request.parkLane || !request.processOwner) return
-  const permit = new Int32Array(request.parkLane, ParkLaneWord.PERMIT * 4, 1)
-  const deadline = performance.now() + 10_000
-  while (Atomics.load(permit, 0) === PermitState.PENDING) {
-    if (performance.now() > deadline) throw new Error("the owner never decided the start permit")
-    await Bun.sleep(1)
-  }
-}
-
 async function runWorker(request: RuntimeWorkerRequest, executor: Partial<WorkerExecutor> = {}) {
   const messages: RuntimeWorkerMessage[] = []
-  await ownerDecided(request)
   await bootstrap(
     request,
     {
@@ -385,6 +374,48 @@ test("worker bootstrap and broker preserve nested original errors through a real
   }
 })
 
+for (const kind of ["thread", "process"] as const)
+  test(`a ${kind} samples diagnostics on bind and growth, only a leader reports pages`, async () => {
+    const f = await fixture(namedMemoryImportGuest(), undefined, undefined, kind)
+    try {
+      const { memoryObservation, processOwner } = f.worker.request
+      const lane = new OwnerLaneView(processOwner!)
+      const observed = new BigInt64Array(memoryObservation!)
+      const samples: [number, bigint, number | undefined][] = []
+      const { directory } = f.worker.request.runtimeProcess!
+      const sample = () =>
+        samples.push([
+          lane.published(),
+          Atomics.load(observed, 0),
+          captureProcRow(directory, f.pid)?.memoryPages,
+        ])
+      const request = lane.published()
+      let memory: WebAssembly.Memory
+      const ping = () => {
+        memory.grow(2)
+        return 42
+      }
+      const bound = (instance: WebAssembly.Instance) => {
+        memory = instance.exports.memory as WebAssembly.Memory
+        sample()
+      }
+      await runWorker(f.worker.request, {
+        namespaces: () => ({ env: { ping } }),
+        instantiated: (context) => bound(context.instance),
+        run: () => {
+          sample()
+          return 0
+        },
+      })
+      expect(samples).toEqual([
+        [request, 65536n, kind === "thread" ? undefined : 1],
+        [request, 196608n, kind === "thread" ? undefined : 3],
+      ])
+    } finally {
+      await f.dispose()
+    }
+  }, 30_000)
+
 test("a runnable guest still advertises readiness and completes with its ordinary exit", async () => {
   const f = await fixture(guest("valid"))
   let ready = 0,
@@ -392,6 +423,8 @@ test("a runnable guest still advertises readiness and completes with its ordinar
   try {
     const messages = await runWorker(f.worker.request, {
       instantiated() {
+        const row = captureProcRow(f.worker.request.runtimeProcess!.directory, f.pid)
+        expect(row?.memoryPages).toBe(1)
         ready++
       },
       run() {
@@ -441,6 +474,11 @@ for (const origin of ["first-import", "after-binding"] as const)
         for (const message of messages) if (message.type === "phase") f.worker.emit(message)
         const terminal = messages.find((message) => message.type === "error")!
         expect(terminal).toMatchObject({ type: "error", code: 126 })
+        expect(terminal.diagnostic).toContain(
+          origin === "first-import"
+            ? "first worker-client import rejected"
+            : "bootstrap hook failed",
+        )
         f.child.exit({ kind: "exited", code: 126 })
         expect(readOutcome(f.state.signals.outcome)).toEqual(expectedFailure)
         expect(f.supervisor.wait(f.parent.pid, f.pid)).toBeNull()

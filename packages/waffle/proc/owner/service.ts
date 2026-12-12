@@ -6,7 +6,12 @@ import {
 } from "../../core/worker-exit-lock.js"
 import type { CallerContext } from "../../vfs/types.js"
 import { controlLoad, controlStore } from "../control.js"
-import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
+import {
+  directoryState,
+  isCollectedProcess,
+  peekDirectoryProcess,
+  wakeDirectory,
+} from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
 import {
@@ -103,6 +108,7 @@ import {
   serveChildConfirmed,
 } from "./sigchld.js"
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js"
+import type { OwnerThreadSpawns, ThreadLaunchPayload } from "./thread-spawns.ts"
 import { OwnerThreads, refuseStartPermit } from "./threads.js"
 
 /** Refuse an image or thread the owner cannot admit: fail its start permit, close its kick port. */
@@ -251,12 +257,18 @@ export type OwnerControlMessage =
       readonly type: typeof OwnerControlType.ADMIT_THREAD
       readonly key: number
       readonly mainImage: number
+      /** The `thread-spawn` whose reservation the image binds (`ThreadLaunchPayload.ticket`). */
+      readonly ticket: number
       readonly lane: SharedArrayBuffer
       readonly body: SharedArrayBuffer
       readonly parkLane: SharedArrayBuffer
       readonly kickPort?: MessagePort
     }
   | { readonly type: typeof OwnerControlType.RETIRE_IMAGE; readonly key: number }
+  /** Thread image `key` ran its start section: its `thread-spawn` caller gets the thread id. */
+  | { readonly type: typeof OwnerControlType.THREAD_READY; readonly key: number }
+  /** The page could not build the image for spawn `ticket`: the reservation is dropped. */
+  | { readonly type: typeof OwnerControlType.THREAD_FAILED; readonly ticket: number }
   | {
       readonly type: typeof OwnerControlType.IMAGE_STOPPED
       readonly root: number
@@ -353,6 +365,7 @@ export type PipeNoticeDisposition = "accepted" | "closed" | "rejected"
 export type OwnerPageMessage =
   | WorkerLifetimeReply
   | { readonly type: typeof OwnerPageType.LAUNCH; readonly payload: OwnerLaunchPayload }
+  | { readonly type: typeof OwnerPageType.THREAD_LAUNCH; readonly payload: ThreadLaunchPayload }
   | { readonly type: typeof OwnerPageType.REFUSED; readonly key: number; readonly id: number }
   | {
       readonly type: typeof OwnerPageType.FORK_DISPOSED
@@ -436,12 +449,20 @@ export interface OwnerPage {
   reportError?(error: unknown): void
 }
 
-/**
- * The process owner's realm-independent state: adopted roots, registered images and the
- * kernel's authority lane. Each message is one turn; a spawn yields only around its kernel call.
- * A launch that cannot be posted to the page is a fault: the owner reports it and serves
- * nothing more, and the page terminates it.
- */
+function publishControllingTty(
+  directory: SharedArrayBuffer,
+  pid: number,
+  slot: number | undefined,
+): void {
+  const row = peekDirectoryProcess(directory, pid)
+  if (!row) return
+  try {
+    controlStore(row.controllingTty, 0, slot === undefined ? 0 : slot + 1)
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error
+  }
+}
+
 /** The root's row names the filesystem context its image runs in, as a spawn's row does. */
 function bindRootContext(
   directory: SharedArrayBuffer,
@@ -457,6 +478,12 @@ function bindRootContext(
   }
 }
 
+/**
+ * The process owner's realm-independent state: adopted roots, registered images and the
+ * kernel's authority lane. Each message is one turn; a spawn yields only around its kernel call.
+ * A launch that cannot be posted to the page is a fault: the owner reports it and serves
+ * nothing more, and the page terminates it.
+ */
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>()
   private readonly images = new Map<number, OwnerImage>()
@@ -483,6 +510,7 @@ export class ProcessOwnerService {
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false
   private faulted = false
+  private threadSpawns?: OwnerThreadSpawns
 
   constructor(
     private readonly page: OwnerPage,
@@ -592,6 +620,7 @@ export class ProcessOwnerService {
           allocateTransferId: () => this.nextTtyTransferId++,
           resolveCaller: (imageKey) => this.resolveLiveTtyCaller(imageKey),
           onSlotNotify: () => wakeRootTtyWaiters(this.roots.get(message.key)),
+          onControllingTty: (pid, slot) => publishControllingTty(message.directory, pid, slot),
         })
         const root: OwnerRoot = {
           key: message.key,
@@ -654,6 +683,12 @@ export class ProcessOwnerService {
         return
       case OwnerControlType.ADMIT_THREAD:
         this.admitThread(message)
+        return
+      case OwnerControlType.THREAD_READY:
+        this.threadSpawns?.ready(message.key)
+        return
+      case OwnerControlType.THREAD_FAILED:
+        this.threadSpawns?.failed(message.ticket)
         return
       case OwnerControlType.RETIRE_IMAGE:
         this.retire(message.key)
@@ -841,15 +876,13 @@ export class ProcessOwnerService {
     const main = this.images.get(message.mainImage)
     const threads = main?.root.threads
     const row = main && !main.retired ? this.liveRow(main) : undefined
-    if (!main || !row || !threads || !this.doorbell) {
+    if (!main || !row || !threads || !this.doorbell || !this.threadSpawns) {
       refuseImage(message)
       return
     }
+    const admission = { key: message.key, parkLane: message.parkLane }
     try {
-      threads.admitThread(main.handle, main.generation, {
-        key: message.key,
-        parkLane: message.parkLane,
-      })
+      this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error
       refuseImage(message)
@@ -1152,6 +1185,7 @@ export class ProcessOwnerService {
     if (image) {
       image.retired = true
       image.root.threads?.retire(key)
+      this.threadSpawns?.retired(key)
       clearImagePark(image, true)
     }
     this.doorbell?.delete(key)
@@ -1296,6 +1330,10 @@ export class ProcessOwnerService {
           replyPayload = ttyReply.replyPayload
           break
         }
+        case OwnerRequestKind.THREAD_SPAWN:
+          emitRefused = false
+          result = await this.threadSpawn(image, frame.startArg)
+          break
         case OwnerRequestKind.FORK_RESERVE:
           emitRefused = false
           result = await serveForkReserve(image, this.forkHost())
@@ -1483,6 +1521,26 @@ export class ProcessOwnerService {
     const named = namedPipeIds(request)
     if (named.length) await this.fence.wait(image, lane, named)
     return this.spawn(image, request, { id })
+  }
+
+  /**
+   * `thread-spawn`: reserve a thread id in the caller's epoch and ask the page for its image. The
+   * caller's reply waits for the image's start report (`THREAD_READY`) or its failure.
+   */
+  private async threadSpawn(image: OwnerImage, startArg: number): Promise<number> {
+    const threads = image.root.threads
+    if (!threads) throw new ProcessError(ProcessErrno.NOTSUP, "the process runs no thread set")
+    if (!this.threadSpawns) {
+      const { OwnerThreadSpawns } = await import("./thread-spawns.ts")
+      // A concurrent first spawn may already have issued tickets. Keep that same table.
+      this.threadSpawns ??= new OwnerThreadSpawns()
+      if (!this.isImageCurrent(image)) return -ProcessErrno.SRCH
+    }
+    checkSignalCaller(image)
+    const { payload, result } = this.threadSpawns.begin(threads, image, startArg)
+    if (!this.postPageMessage({ type: OwnerPageType.THREAD_LAUNCH, payload }))
+      throw new OwnerFaulted()
+    return result
   }
 
   private async claimedForkExec(

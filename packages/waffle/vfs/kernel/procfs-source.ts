@@ -1,3 +1,4 @@
+import type { TtyTableView } from "../../proc/tty/table.js"
 import type { ProcfsHooks } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
@@ -47,6 +48,7 @@ export class ProcfsSource implements ProcfsHooks {
   constructor(
     private readonly contexts: FsContextTable,
     private readonly left = new Map<number, ProcIdentity>(),
+    private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
   ) {
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
@@ -135,6 +137,8 @@ export class ProcfsSource implements ProcfsHooks {
       pgid: row.pgid,
       sid: row.sid,
       state: row.state,
+      memoryPages: zombie ? 0 : row.memoryPages,
+      terminal: zombie ? undefined : this.terminal(row, view),
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,
@@ -183,6 +187,12 @@ export class ProcfsSource implements ProcfsHooks {
       version: parentRow.context,
       borrowed: true,
     }
+  }
+
+  private terminal(row: ProcRow, view: RowView): ProcfsProcessSnapshot["terminal"] {
+    if (row.ttySlot === undefined) return undefined
+    const group = this.ttyTables?.get(view.version)?.foregroundGroup(row.ttySlot, row.sid)
+    return group === undefined ? undefined : { slot: row.ttySlot, foreground: group }
   }
 
   private contextOf(rows: ProcRows, context: number): FsContext | undefined {

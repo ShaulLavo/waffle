@@ -17,13 +17,15 @@ type RelayedTerminalTransport = Pick<OwnerTtyTransport, "describe" | "wrapEndpoi
  */
 export function installRelayedTerminals(
   table: DescriptorTable,
-  tty: RelayedTerminalTransport,
+  tty: RelayedTerminalTransport | (() => RelayedTerminalTransport),
 ): void {
-  table.setSlotMaterializer(SlotKind.TTY, (slot) => relayedTerminal(slot, tty))
+  table.setSlotMaterializer(SlotKind.TTY, (slot) => {
+    if (!slot.relay) return undefined
+    return relayedTerminal(slot, typeof tty === "function" ? tty() : tty)
+  })
 }
 
 function relayedTerminal(slot: AdoptedSlot, tty: RelayedTerminalTransport): Stream | undefined {
-  if (!slot.relay) return undefined
   let info: DecodedTtyEndpoint
   try {
     info = tty.describe(slot.endpointId)

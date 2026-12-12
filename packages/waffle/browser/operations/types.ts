@@ -25,6 +25,8 @@ export interface OperationSummary {
 export interface OperationImage {
   readonly pid: number
   readonly generation: number
+  /** The image's thread: 1 for the main thread, a spawned thread's id otherwise. */
+  readonly tid: number
   readonly captureId: number
   /** Omitted when the guest is updating this operation's cells. */
   readonly pipeReadWait?: OperationSummary

@@ -1,8 +1,7 @@
 import { EACCES, ELOOP, ENOENT, ENOTDIR, ESTALE } from "../core/control/errno.js"
 import { ErrnoName } from "../core/control/errno-name.ts"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
-import { threadModuleDeclaration } from "../memory/declarations.js"
-import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js"
+import type { ExecutableCwdContext } from "../vfs/types.js"
 import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js"
 import type { ExecutableBindingStore } from "./bindings.js"
 import type { HostCommand, HostCommandDefinition } from "./command.js"
@@ -25,22 +24,16 @@ export type ExecutionKind = (typeof ExecutionKind)[keyof typeof ExecutionKind]
 export interface AdapterExecution {
   readonly kind: ExecutionKind
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>
-  /**
-   * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
-   * script launcher that runs the runtime's own dispatch to its interpreter's adapter.
-   */
-  readonly threads?: "refuse" | "interpreter"
 }
 
+/** Admission uses the same fields for an access probe and a pinned lease. */
+type ExecutableTarget = Omit<
+  HostExecutableProbe,
+  "metadataVersion" | "entryVersion" | "verifiedDigest"
+>
+
 /** Page-side refcounted handle to a VFS kernel executable revision lease. */
-export interface ExecutableLeaseHandle {
-  readonly path: string
-  readonly fileIdentity: FileIdentity
-  readonly contentVersion: ContentVersion
-  readonly size: number
-  /** As `ContentRoot.reusable`: `false` when `fileIdentity` and `contentVersion` do not prove the bytes. */
-  readonly reusable?: boolean
-  readonly prefix: Uint8Array
+export interface ExecutableLeaseHandle extends ExecutableTarget {
   retain(): void
   readAll(maxBytes: number): Promise<Uint8Array<ArrayBuffer>>
   release(): void
@@ -82,6 +75,7 @@ export function createExecutableLeaseHandle(
   let released = false
   return {
     path: acquired.path,
+    ...(acquired.hostMount ? { hostMount: true } : {}),
     fileIdentity: acquired.fileIdentity,
     contentVersion: acquired.contentVersion,
     size: acquired.size,
@@ -298,11 +292,6 @@ function validateResolvedModulePrecommit(name: string, resolved: ResolvedModule)
         `${name}: ${summary?.reason ?? "missing static Preview 1 ABI summary"}`,
       )
     }
-  }
-  if (resolved.execution?.threads === "refuse" && threadModuleDeclaration(resolved.module)) {
-    throw new ExecutableFormatError(
-      `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
-    )
   }
 }
 
@@ -880,7 +869,7 @@ export class ExecutableRegistry {
   ): Promise<
     | {
         readonly kind: "stable"
-        readonly probe: HostExecutableProbe
+        readonly probe: ExecutableTarget
         readonly bound: RegisteredExecutable | ScriptExecutable | undefined
         readonly holder: ExecutableLeaseHolder
       }
@@ -903,6 +892,16 @@ export class ExecutableRegistry {
       // Capture the bound definition in the same synchronous turn as the stability check so a
       // rebind settling before the caller resumes cannot delete the selected revision key.
       const bound = vfs.bindings.lookup(probe.fileIdentity, probe.contentVersion)
+      // A hard link can reach a direct registration by revision. A covering mount instead
+      // hides the registered revision and leaves only the path reservation visible.
+      if (
+        probe.hostMount &&
+        (bound ||
+          vfs.bindings.hasPath(probe.path) ||
+          (lookupPath.startsWith("/") && vfs.bindings.hasPath(lookupPath)))
+      ) {
+        throw new ExecutableNotRunnable(probe.path, false, ErrnoName.EACCES)
+      }
       keep = true
       return { kind: "stable", probe, bound, holder }
     } finally {
@@ -916,7 +915,7 @@ export class ExecutableRegistry {
     activeCwdContext: ExecutableCwdContext | undefined,
     ctx: AdmitContext,
   ): Promise<{
-    readonly probe: HostExecutableProbe
+    readonly probe: ExecutableTarget
     readonly bound: RegisteredExecutable | ScriptExecutable | undefined
     readonly holder: ExecutableLeaseHolder
   }> {
@@ -979,7 +978,7 @@ export class ExecutableRegistry {
     cwdContext: ExecutableCwdContext | undefined,
     ctx: AdmitContext,
   ): Promise<
-    { readonly probe: HostExecutableProbe; readonly lease?: ExecutableLeaseHandle } | undefined
+    { readonly probe: ExecutableTarget; readonly lease?: ExecutableLeaseHandle } | undefined
   > {
     try {
       if (ctx.lookupOnly) {
@@ -994,18 +993,7 @@ export class ExecutableRegistry {
         (abandoned) => abandoned?.release(),
       )
       if (!lease) return undefined
-      return {
-        lease,
-        probe: {
-          path: lease.path,
-          fileIdentity: lease.fileIdentity,
-          contentVersion: lease.contentVersion,
-          metadataVersion: "",
-          entryVersion: "",
-          size: lease.size,
-          prefix: lease.prefix,
-        },
-      }
+      return { lease, probe: lease }
     } catch (error) {
       if (ctx.signal?.aborted) throw error
       ctx.assertActive()
@@ -1026,7 +1014,7 @@ export class ExecutableRegistry {
 
   private async admitUnboundVfs(
     vfs: VfsExecutableProvider,
-    probe: HostExecutableProbe,
+    probe: ExecutableTarget,
     holder: ExecutableLeaseHolder,
     argv: readonly string[] | undefined,
     depth: number,
@@ -1202,7 +1190,7 @@ export class ExecutableRegistry {
       const entry: RegisteredModule = Object.freeze({
         ...selected,
         adapter: executable.adapter,
-        execution: scriptExecution(executable.execution, selected.execution),
+        execution: executable.execution,
         interpreter: Object.freeze({
           adapter: selected.adapter,
           execution: selected.execution,
@@ -1225,7 +1213,7 @@ export class ExecutableRegistry {
       },
       interruptible: true,
       adapter: executable.adapter,
-      execution: scriptExecution(executable.execution, admitted.execution),
+      execution: executable.execution,
       interpreter: Object.freeze({
         adapter: admitted.adapter,
         execution: admitted.execution,
@@ -1297,15 +1285,6 @@ function awaitAbortable<T>(
 function joinSearchCandidate(dir: string, name: string): string {
   if (dir.length === 0) return name
   return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`
-}
-
-/** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
-function scriptExecution(
-  script: AdapterExecution | undefined,
-  interpreter: AdapterExecution | undefined,
-): AdapterExecution | undefined {
-  if (script?.threads !== "interpreter" || interpreter?.threads !== "refuse") return script
-  return Object.freeze({ ...script, threads: "refuse" })
 }
 
 interface Shebang {

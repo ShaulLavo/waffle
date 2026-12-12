@@ -17,7 +17,7 @@ export function preparedFixture(stripped: Uint8Array): {
   readonly operation: WafflifyProcessOperation
 } {
   const { prepared, rewriter } = preparingRuntime()
-  const profile = programProfile(stripped, false)
+  const profile = programProfile(stripped)
   const bytes = rewriter.rewriteInterruptsOwned(new Uint8Array(stripped), { profile })
   const source = programFunctionLayout(stripped)
   const output = programFunctionLayout(bytes)

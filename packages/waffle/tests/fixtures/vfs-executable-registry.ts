@@ -44,6 +44,8 @@ function wrapEngineLease(lease: VfsExecutableLease): ExecutableLeaseHandle {
   let released = false
   return {
     path: lease.path,
+    hostMount: lease.hostMount,
+    reusable: lease.reusable,
     fileIdentity: lease.fileIdentity,
     contentVersion: lease.contentVersion,
     size: Number(lease.size),
@@ -123,16 +125,7 @@ export function createEngineExecutableRegistry(
             )
           : await engine.probeExecutable(path, caller)
       if (!p) return undefined
-      return {
-        path: p.path,
-        fileIdentity: p.fileIdentity,
-        contentVersion: p.contentVersion,
-        metadataVersion: p.metadataVersion,
-        entryVersion: p.entryVersion,
-        size: Number(p.size),
-        ...(p.verifiedDigest !== undefined ? { verifiedDigest: p.verifiedDigest } : {}),
-        prefix: p.prefix,
-      }
+      return { ...p, size: Number(p.size) }
     } catch (err) {
       normalizeVfsError(err)
     }
@@ -147,7 +140,6 @@ export function createEngineExecutableRegistry(
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => {
         throw new Error("raw wasm launch not configured in engine test fixture")
       },
@@ -262,7 +254,6 @@ export function createMockVfsExecutableRegistry(options: {
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => {
         throw new Error("raw wasm launch not configured in mock fixture")
       },
