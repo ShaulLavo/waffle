@@ -24,6 +24,7 @@ import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import { decodeOwnerRequestFrame, OwnerRequestKind } from "../proc/owner/request-codec.ts"
 import { encodeOwnerThreadIdOf, encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import { OwnerThreads, ThreadImagePhase, type ThreadCaller } from "../proc/owner/threads.ts"
+import { readOutcome } from "../proc/outcome.ts"
 import { SignalClaim } from "../proc/signals.ts"
 import { ProcessError } from "../proc/types.ts"
 import {
@@ -351,6 +352,18 @@ describe("the owner's thread_id_of request", () => {
     expect(await ask(f.main, 2)).toBe(-ESRCH)
     expect(await ask(f.main, MAIN_THREAD_ID)).toBe(f.child.pid)
     expect(f.pages.some((m) => m.type === OwnerPageType.REFUSED)).toBe(false)
+  })
+
+  test("the exec seal alone closes peer lookup before admission changes", async () => {
+    const f = await ownerWithThread()
+    const { row, epoch } = process(f.child)
+    const lookup = () => f.result(f.main, f.main.publish(encodeOwnerThreadIdOf(2)))
+    expect(await lookup()).toBe(f.task)
+    // The owner can run between the exec claim and the separate admission update.
+    expect(claimArbiterExecing(row.signals.arbiter, MAIN_THREAD_ID)).toBe(true)
+    expect(controlLoad(row.imageAdmission, 0)).toBe(epoch)
+    expect(readOutcome(row.signals.outcome)).toBeNull()
+    expect(await lookup()).toBe(-ESRCH)
   })
 
   test("an undecodable frame keeps the attachment refusal", async () => {
