@@ -29,6 +29,7 @@ import {
 import { guestModule } from "../packages/waffle/tests/threads-guest-module.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
 import {
+  loadWafflifyPreparation,
   stagedProgramFiles,
   stageProgram,
   wasiBuildConfiguration,
@@ -36,16 +37,15 @@ import {
 } from "./program-build-tools.ts"
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
+import { preparedReference, type WafflifyProcessOperation } from "./program-preparation.ts"
 import {
   assertPreparedRevisions,
   cargoExecutable,
   preparedImportsOf,
   preparedReceiptOf,
-  preparedReference,
   wafflifyCacheIdentity,
   wafflifyExecutable,
   wafflifyPreparation,
-  type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
 
 // Build the native CLI before any test runs; see `wafflifyExecutable`.
@@ -229,8 +229,11 @@ function guestWithTable(table: Buffer) {
 
 const unbounded = Buffer.from([4, 4, 1, 0x70, 0, 1])
 
-test("direct Wafflify preparation rejects an unbounded table", () => {
-  assert.throws(() => wafflifyPreparation.prepare(guestWithTable(unbounded)), /signal sentinels/)
+test("both Wafflify backends reject an unbounded output table", async () => {
+  const wasm = await loadWafflifyPreparation()
+  for (const backend of [wafflifyPreparation, wasm]) {
+    assert.throws(() => backend.prepare(guestWithTable(unbounded)), /signal sentinels/)
+  }
 })
 
 test("matching Wafflify hashes cannot admit an unbounded final table", () => {
@@ -342,6 +345,35 @@ test("a prepared program's symbols bind through the receipt's function map", () 
         parsed.names[sourceOf(index) - parsed.importedFunctions],
         names[Number(name.slice(1))],
         name,
+      )
+  })
+})
+
+test("Wasm and CLI staging publish interchangeable programs, symbols and receipts", async () => {
+  const prepare = await loadWafflifyPreparation()
+  const threaded = guestModule({
+    imports: [{ module: WasiThreads.Module, name: WasiThreads.Spawn, params: [WasmValType.I32] }],
+  })
+  const supervised = prepare.prepare(threaded)
+  assert.equal(supervised.operation.receipt.profile, InterruptProfile.Supervised)
+  assert.deepEqual(supervised, wafflifyPreparation.prepare(threaded))
+  scratch((directory) => {
+    const native = staged(directory, namedWasiFixture(["_start", "helper"]), true)
+    const target = resolve(directory, "wasm")
+    mkdirSync(target)
+    const path = resolve(target, "program.wasm")
+    const receipt = stageProgram(resolve(directory, "input.wasm"), path, {}, undefined, {
+      prepare,
+      emitSymbols: true,
+    })
+    const sidecar = readFileSync(resolve(target, "program-symbols.json"))
+    validateProgramDerivation(receipt, readFileSync(path), undefined, sidecar, wafflifyPreparation)
+    validateProgramDerivation(native.receipt, native.bytes, undefined, sidecar, prepare)
+    assert.deepEqual(receipt, native.receipt)
+    for (const file of stagedProgramFiles("program", { prepare, emitSymbols: true }))
+      assert.deepEqual(
+        readFileSync(resolve(target, file)),
+        readFileSync(resolve(dirname(native.output), file)),
       )
   })
 })

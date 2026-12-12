@@ -14,6 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { createRequire } from "node:module"
 import { basename, dirname, resolve } from "node:path"
 import { assertSeparateSource, optimizeProgram, verifyCommandTables } from "./program-optimize.ts"
 import {
@@ -37,6 +38,11 @@ import {
   programSymbolsOperation,
   programSymbolsReference,
 } from "./program-symbols.ts"
+import {
+  preparationContract,
+  type PreparationRuntime,
+  type ProcessProgram,
+} from "./program-preparation.ts"
 import { verifyForkProfile, type ForkProfileVerification } from "./program-fork-verifier.ts"
 import {
   assertWasiSdkMatchesPin,
@@ -49,6 +55,8 @@ import {
   type WasiLibcPin,
   type WasiTarget,
 } from "./wasi-libc-install.ts"
+export { validateProgramDerivation, type ProgramPreparation }
+export type { WafflifyProcessOperation } from "./program-preparation.ts"
 export type { ForkProfileVerification, WasiLibcPin, WasiTarget }
 export { hasSysrootOutputs, readWasiLibcPin, wasiSysrootOutputs }
 import { fileURLToPath } from "node:url"
@@ -559,6 +567,25 @@ export function separateWasmNames(bytes: Uint8Array) {
   }
   const stripped = nameOffset === undefined ? bytes : Buffer.concat(retained)
   return { stripped, nameOffset }
+}
+
+/**
+ * Resolve the runtime's own modules beside its selected entry (Bun source or Node dist).
+ * The explicit load keeps imports and unprepared staging free of compiler work.
+ */
+export async function loadWafflifyPreparation() {
+  const runtime = createRequire(import.meta.resolve("@waffle-os/runtime"))
+  const { loadWafflify }: { loadWafflify(): Promise<ProcessProgram> } =
+    runtime("./interrupt/wafflify.js")
+  const process = await loadWafflify()
+  const source: PreparationRuntime = {
+    format: runtime("./memory/wasm-format.js"),
+    profiles: runtime("./core/interrupt-profile.js"),
+    declarations: runtime("./memory/declarations.js"),
+    prepared: runtime("./interrupt/prepared.js"),
+    rewriter: runtime("./interrupt/rewriter-internal.js"),
+  }
+  return preparationContract(() => source, process).wafflifyPreparation
 }
 
 export interface StageProgramOptions {

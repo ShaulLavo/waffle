@@ -38,7 +38,8 @@ import {
   type CorrespondingSourceReceipt,
   type TarEntry,
 } from "./program-source-archive.ts"
-import { preparedReference, wafflifyPreparation } from "./program-wafflify.ts"
+import { preparedReference } from "./program-preparation.ts"
+import { wafflifyPreparation } from "./program-wafflify.ts"
 
 const repository = resolve(import.meta.dirname, "..")
 let scratch = ""
@@ -1859,6 +1860,8 @@ describe("content-addressed corresponding source archive", () => {
       return existsSync(full) && statSync(full).isFile() ? readFileSync(full) : undefined
     }).files
     for (const path of [
+      "tools/program-preparation.ts",
+      "tools/wasm-function-imports.ts",
       "tools/runtime-source.ts",
       "packages/waffle/interrupt/prepared.ts",
       "packages/waffle/interrupt/rewriter-internal.ts",
@@ -2708,7 +2711,7 @@ describe("content-addressed corresponding source archive", () => {
       inputs.workspace,
       crateFiles,
     )
-    for (const rel of copied) {
+    for (const rel of new Set(copied)) {
       mkdirSync(resolve(repo, rel, ".."), { recursive: true })
       cpSync(resolve(repository, rel), resolve(repo, rel), { dereference: true })
     }
@@ -2717,7 +2720,8 @@ describe("content-addressed corresponding source archive", () => {
     cpSync(resolve(repository, "packages/coreutils/LICENSE"), resolve(pkgDir, "LICENSE"))
     writeFileSync(
       resolve(pkgDir, "scripts/prepare.ts"),
-      'export { preparedReference, wafflifyPreparation } from "../../../tools/program-wafflify.ts";\n',
+      'export { preparedReference } from "../../../tools/program-preparation.ts";\n' +
+        'export { wafflifyPreparation } from "../../../tools/program-wafflify.ts";\n',
     )
     writeFileSync(resolve(pkgDir, "src/guest.wasm"), cappedWasiFixture)
     const pkgManifest = {
@@ -2818,6 +2822,7 @@ describe("content-addressed corresponding source archive", () => {
         verifyCorrespondingSourceBytes(outer, pkgManifest.name, forgedReceipt, artifacts, spdx)
     }
     expect(verifyWithout("tools/program-wafflify.ts")).toThrow(/missing the preparing step/)
+    expect(verifyWithout("tools/program-preparation.ts")).toThrow("tools/program-preparation.ts")
     for (const path of [
       "tools/runtime-source.ts",
       "packages/waffle/memory/declarations.ts",

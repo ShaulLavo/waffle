@@ -33,6 +33,9 @@ import { WorkerMessageType } from "../worker/message-types.js"
  */
 const DEFAULT_STOP_UNWIND_MS = 1000
 
+/** A posted sibling may still be loading its script. No guest has to unwind to report its lifetime. */
+const SIBLING_BOOTSTRAP_MS = 10_000
+
 export interface WorkerImageOptions {
   /** The grace-period cap; `DEFAULT_STOP_UNWIND_MS` unless a test shortens it. */
   readonly stopUnwindMs?: number
@@ -131,17 +134,16 @@ export class WorkerExitObserver {
   }
 
   /**
-   * A Worker posted its bootstrap moments ago may not have reported its lifetime yet, and one
-   * ended before it does can never prove its exit. Wait, within `boundMs`, for that report; no
-   * wait when there is no lifetime to report or it already came.
+   * Filesystem quiescence, sibling stop and termination join one wait. The first caller sets
+   * the deadline. Expiry lets retirement proceed but never identifies the Worker or proves exit.
    */
   awaitIdentified(boundMs: number): Promise<void> | undefined {
     if (!this.watch || this.watch.ready) return undefined
-    this.identified ??= Promise.withResolvers<void>()
-    const bounded = Promise.withResolvers<void>()
-    const cap = setTimeout(bounded.resolve, boundMs)
-    void this.identified.promise.then(bounded.resolve)
-    return bounded.promise.finally(() => clearTimeout(cap))
+    if (this.identified) return this.identified.promise
+    const wait = (this.identified = Promise.withResolvers<void>())
+    const cap = setTimeout(wait.resolve, boundMs)
+    void wait.promise.then(() => clearTimeout(cap))
+    return wait.promise
   }
 
   /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
@@ -394,12 +396,12 @@ export class WorkerImage {
   }
 
   /**
-   * A sibling's bootstrap carries the process backing. Give a browser its usual bounded
-   * chance to identify the Worker before detaching any peer. If it still has not claimed
-   * the ports, retire it synchronously. An unidentified exit still earns no unmapping proof.
+   * A sibling's bootstrap carries the process backing. Wait for its lifetime report on the
+   * startup deadline before detaching any peer. If the ports are still unclaimed, retire the
+   * image synchronously. An unidentified exit still earns no unmapping proof.
    */
   async settleBootstrap(): Promise<void> {
-    const identifying = this.#exit.awaitIdentified(this.#stopUnwindMs)
+    const identifying = this.#exit.awaitIdentified(SIBLING_BOOTSTRAP_MS)
     if (identifying) await identifying
     this.retireUnstarted()
   }
