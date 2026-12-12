@@ -79,6 +79,15 @@ async function testProcesses(bytes: Uint8Array<ArrayBuffer>) {
       expect(new TextDecoder().decode(run.stderr.bytes)).toBe("")
       expect(run.exit).toMatchObject(ok)
       expect(new TextDecoder().decode(run.stdout.bytes)).toBe("process ok\n")
+      await runtime.filesystem.writeFile("/work/child/tool", bytes, { mode: 0o755 })
+      const search = await runtime.run(path, ["search"], {
+        cwd: "/work",
+        env: { PATH: "/missing" },
+        deadlineMs: 90_000,
+      })
+      expect(new TextDecoder().decode(search.stderr.bytes)).toBe("")
+      expect(search.exit).toMatchObject(ok)
+      expect(new TextDecoder().decode(search.stdout.bytes)).toBe("search ok\n")
     },
     {
       processHost: (options) =>
@@ -90,6 +99,7 @@ async function testProcesses(bytes: Uint8Array<ArrayBuffer>) {
     { code: ErrnoName.ENOENT },
     { code: ErrnoName.EACCES },
     { code: ErrnoName.ENOEXEC },
+    { code: ErrnoName.EACCES },
   ])
 }
 

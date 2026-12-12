@@ -1,6 +1,7 @@
 #![feature(process_chroot, process_setsid, setgroups)]
 
 mod descriptors;
+mod search;
 
 use std::env;
 use std::fs::{self, Permissions};
@@ -17,6 +18,8 @@ const PAYLOAD: usize = 128 * 1024;
 
 fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
+        Some("search") => search::check()?,
+        Some("check-path") => search::child()?,
         Some("return") => process::exit(STATUS),
         Some("streams") => write_streams()?,
         Some("hold") => {
