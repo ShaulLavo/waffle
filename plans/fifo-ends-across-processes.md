@@ -41,10 +41,14 @@ checks that both child writers reach the parent before end of file.
 
 ## 3. Tests through real programs
 
-- On the default launcher, a guest spawns a child with a FIFO reader as its stdin, and the child
-  reads the writer's bytes and then end of file. The page's descriptor codec, which registers a
-  guest's spawn, refuses an endpoint token today ("endpoint import requires a relaying lane"), so
-  this lands once that codec records the token for the child's lane to adopt.
+The default launcher case is covered in `tests/wasi-libc.test.ts`. The parent opens both FIFO
+ends, unlinks the path and spawns a child with the reader as stdin. After closing its own reader,
+the parent writes the payload and closes the last writer. The child checks the bytes and EOF.
+The page records the endpoint passively and the child’s filesystem lane serves it. The same
+`libc-pipe-fstat.c` fixture runs on Linux, Node and the three browser engines.
+
+Still open:
+
 - `cat < fifo` in bash reads a writer's bytes, and `exec 3<fifo; child` reads through fd 3.
 - A spawn file action that opens a FIFO (`posix_spawn_file_actions_addopen`) parks until a writer
   arrives, as Linux's does in the child.
