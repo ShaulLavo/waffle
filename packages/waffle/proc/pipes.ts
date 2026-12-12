@@ -552,7 +552,7 @@ export class PipeState {
     atomicsOr(this.selection, 0, RELAY_SELECTION)
     // Revoke the old direct consumer's lease BEFORE publishing relay mode. A delayed direct
     // read cannot advance a ring's cursor after the supervisor takes over consumption.
-    ringForEach(this.writers, (ring) => ring.freezeReader())
+    ringForEach(this.writers, (ring) => ring.freezeForRelay())
     atomicsStore(this.control, PipeControl.RELAY, PipeFlag.SET)
     this.signal()
   }
