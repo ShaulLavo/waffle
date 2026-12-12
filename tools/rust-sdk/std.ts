@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { runOwned } from "../../packages/waffle/scripts/owned-command.ts"
-import { WASI_THREADS_TARGET, type WasiTarget } from "../wasi-libc-install.ts"
+import type { WasiTarget } from "../wasi-libc-install.ts"
 import { commandToolchain, verifyLink } from "./build.ts"
 import { stageLibrary } from "./library.ts"
 
@@ -18,11 +18,7 @@ interface Command {
 
 export async function stdCommands(directory: string, target: WasiTarget) {
   const { cargo, rustc, libc } = await stageLibrary(directory)
-  const local =
-    target === WASI_THREADS_TARGET
-      ? process.env.WAFFLE_DEV_THREADS_SYSROOT
-      : process.env.WAFFLE_DEV_SYSROOT
-  const { spec, stem, env, map, lib } = await commandToolchain(directory, target, local)
+  const { spec, stem, env, map, lib } = await commandToolchain(directory, target)
   const build = [
     cargo,
     "-Zjson-target-spec",
