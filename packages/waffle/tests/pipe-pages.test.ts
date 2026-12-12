@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import {
   PipeController,
   PipeErrno,
+  pipeLayoutOf,
   pipeReservationBytes,
   pipeSharedPagesInUse,
   type PipeEndpoint,
@@ -101,6 +102,44 @@ test("small and large writes return every shared page once drained", () => {
   drain(reader, streams)
   // An idle writer may keep the one partly used page it wrote last, but a reserved one.
   expect(pipeSharedPagesInUse(reader.handle())).toEqual({ bytes: 0, records: 0 })
+})
+
+test("drained idle writers retain at most one page per pool and release it on reuse", () => {
+  const pipe = controller()
+  const reader = pipe.retain(1, "read")
+  const handle = reader.handle()
+  const { pageBytes, recordPage } = pipeLayoutOf(handle)
+  const idle = Array.from({ length: handle.maxWriters - 1 }, (_, i) => pipe.retain(i + 2, "write"))
+  const active = pipe.retain(handle.maxWriters + 1, "write")
+  const streams = new Streams(1)
+  const write = (writer: PipeEndpoint, length: number) => {
+    const count = writer.tryWrite([streams.payload(0, length)])
+    expect(count).toBe(length)
+    streams.wrote(0, count)
+  }
+
+  // Fill both private pages and a shared page in both pools, then start a fourth page.
+  for (const [index, writer] of idle.entries()) {
+    const before = pipeSharedPagesInUse(handle)
+    for (let record = 0; record < 3 * recordPage; record++) write(writer, pageBytes / recordPage)
+    write(writer, 1)
+    const loaded = pipeSharedPagesInUse(handle)
+    expect(loaded.bytes).toBeGreaterThanOrEqual(before.bytes + 2)
+    expect(loaded.records).toBeGreaterThanOrEqual(before.records + 2)
+    drain(reader, streams)
+    const drained = pipeSharedPagesInUse(handle)
+    expect(drained.bytes).toBeLessThanOrEqual(index + 1)
+    expect(drained.records).toBeLessThanOrEqual(index + 1)
+  }
+
+  // The last writer still has two private pages and at least one shared page.
+  write(active, 3 * pageBytes)
+  drain(reader, streams)
+  for (const writer of idle) write(writer, 1)
+  drain(reader, streams)
+  expect(pipeSharedPagesInUse(handle)).toEqual({ bytes: 0, records: 0 })
+  write(active, handle.capacity)
+  drain(reader, streams)
 })
 
 test("a writer can always write PIPE_BUF bytes while others hold every shared page", () => {
