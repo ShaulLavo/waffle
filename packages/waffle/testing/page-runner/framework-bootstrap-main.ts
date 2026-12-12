@@ -1,18 +1,12 @@
 import { installFrameworkBootstrap } from "./framework-bootstrap.js"
 const config: unknown = Reflect.get(window, "__waffleFrameworkConfiguration")
-if (
-  typeof config !== "object" ||
-  config === null ||
-  !("run" in config) ||
-  !("token" in config) ||
-  !("kind" in config) ||
-  !("url" in config) ||
-  typeof config.run !== "string" ||
-  typeof config.token !== "string" ||
-  typeof config.url !== "string" ||
-  (config.kind !== "orchestrator" && config.kind !== "tester")
-)
-  throw new Error("Missing framework bootstrap configuration")
+const missingConfiguration = () => new Error("Missing framework bootstrap configuration")
+if (typeof config !== "object" || config === null) throw missingConfiguration()
+if (!("run" in config) || !("token" in config) || !("kind" in config) || !("url" in config))
+  throw missingConfiguration()
+if (typeof config.run !== "string" || typeof config.token !== "string") throw missingConfiguration()
+if (typeof config.url !== "string") throw missingConfiguration()
+if (config.kind !== "orchestrator" && config.kind !== "tester") throw missingConfiguration()
 installFrameworkBootstrap({
   run: config.run,
   token: config.token,

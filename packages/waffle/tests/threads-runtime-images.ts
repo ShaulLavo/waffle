@@ -42,12 +42,24 @@ export class ThreadImageWorkers {
   readonly parkLanes = new Map<Worker, SharedArrayBuffer>()
   /** Each thread image's bootstrap claim word, by tid, as its filesystem lane carries it. */
   readonly claims = new Map<number, SharedArrayBuffer>()
+  /** An unchanged claim word still names a bootstrap neither accepted nor retired. */
+  readonly #unclaimed = new Map<SharedArrayBuffer, number>()
+
+  get pendingBootstrap(): boolean {
+    for (const [claim, initial] of this.#unclaimed)
+      if (Atomics.load(new Int32Array(claim), 0) === initial) return true
+    return false
+  }
+
   /** Worker constructions to refuse once a process image's bootstrap was posted (a fault seam). */
   refusedConstructions = 0
   /** Thread image bootstrap posts to refuse (a fault seam). */
   refusedThreadPosts = 0
   /** Called when the page posts a thread image's bootstrap, before its guest runs. */
   onThreadBootstrap: ((tid: number) => void) | undefined
+
+  /** Interpose a message queue on a thread's attachment port. */
+  interceptAttachments?: (port: MessagePort) => MessagePort
 
   /** Replace `globalThis.Worker` with an observed one; the result restores it. */
   install(): () => void {
@@ -66,6 +78,19 @@ export class ThreadImageWorkers {
       throw new Error("Worker post refused")
     }
     const posted = (worker: Worker, message: unknown) => this.#posted(worker, message)
+    const intercept = (message: unknown, transfer: Transferable[]) => {
+      if (!this.interceptAttachments) return transfer
+      const request = bootstrapRequest(message)
+      const owner = request?.processOwner
+      if (!request?.threadEntry || !owner) return transfer
+      const attachments = this.interceptAttachments(owner.attachments)
+      request.processOwner = { ...owner, attachments }
+      return transfer.map((port) => (port === owner.attachments ? attachments : port))
+    }
+    const afterPost = (worker: Worker) => {
+      const tid = this.tids.get(worker)
+      if (tid !== undefined) this.onThreadBootstrap?.(tid)
+    }
     const stopped = (worker: Worker) => this.stopped.add(worker)
     return swapGlobalWorker(
       class extends NativeWorker {
@@ -81,9 +106,9 @@ export class ThreadImageWorkers {
         ): void {
           refusePost(message)
           posted(this, message)
-          if (transfer === undefined) return super.postMessage(message)
-          if (Array.isArray(transfer)) return super.postMessage(message, transfer)
-          return super.postMessage(message, transfer)
+          if (Array.isArray(transfer)) super.postMessage(message, intercept(message, transfer))
+          else super.postMessage(message, transfer)
+          afterPost(this)
         }
         override terminate(): void {
           stopped(this)
@@ -150,8 +175,9 @@ export class ThreadImageWorkers {
     this.tids.set(worker, tid)
     this.#postedAt.set(worker, performance.now())
     const claim = request.filesystem?.bootstrapClaim
-    if (claim) this.claims.set(tid, claim)
-    this.onThreadBootstrap?.(tid)
+    if (!claim) return
+    this.claims.set(tid, claim)
+    this.#unclaimed.set(claim, Atomics.load(new Int32Array(claim), 0))
   }
 
   #received(worker: Worker, data: unknown): void {

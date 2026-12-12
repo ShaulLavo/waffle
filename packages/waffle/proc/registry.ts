@@ -1,3 +1,4 @@
+import { EACCES, ELOOP, ENOENT, ENOTDIR, ESTALE } from "../core/control/errno.js"
 import { ErrnoName } from "../core/control/errno-name.ts"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
 import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js"
@@ -116,12 +117,14 @@ const MAX_SHEBANG_BYTES = 256
 const MAX_BINDING_FENCE_RETRIES = 8
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const
 
-const VFS_ERRNO = {
-  EACCES: 2,
-  ELOOP: 32,
-  ENOENT: 44,
-  ENOTDIR: 54,
-} as const
+/** The WASI errno values a filesystem error carries to the registry. */
+const VFS_ERRNO = { EACCES, ELOOP, ENOENT, ENOTDIR, ESTALE } as const
+
+/** Whether `error` says an executable's revision changed while it was read. */
+function isStaleRevision(error: unknown): boolean {
+  if (error === null || typeof error !== "object" || !("errno" in error)) return false
+  return error.errno === VFS_ERRNO.ESTALE
+}
 
 /** The registered interpreter that admission selected for a script, carried to its launch. */
 export interface AdmittedInterpreter {
@@ -480,7 +483,43 @@ export class ExecutableRegistry {
     }
   }
 
+  /**
+   * Admit and load `name`, looking it up and capturing it once more if the attempt fails
+   * `ESTALE`: a revision that changed while it was read, as a host directory mount reports, or a
+   * walk whose inode kept vanishing. A second `ESTALE` fails the spawn, and an aborted spawn is
+   * not retried.
+   */
   private async admitAndLoad(
+    name: string,
+    cwd: string | null,
+    assertActive: () => void,
+    argv: readonly string[] | undefined,
+    commandPrograms: CommandPrograms | undefined,
+    searchPath: string | undefined,
+    cwdContext: ExecutableCwdContext | undefined,
+    options: ExecutableResolveOptions | undefined,
+  ): Promise<ResolvedExecutable> {
+    const attempt = () =>
+      this.admitAndLoadOnce(
+        name,
+        cwd,
+        assertActive,
+        argv,
+        commandPrograms,
+        searchPath,
+        cwdContext,
+        options,
+      )
+    try {
+      return await attempt()
+    } catch (error) {
+      if (options?.signal?.aborted || !isStaleRevision(error)) throw error
+      assertActive()
+      return attempt()
+    }
+  }
+
+  private async admitAndLoadOnce(
     name: string,
     cwd: string | null,
     assertActive: () => void,

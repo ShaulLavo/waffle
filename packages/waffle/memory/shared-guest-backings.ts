@@ -158,11 +158,7 @@ export class SharedGuestBackings {
       id: record.id,
       owner: record.owner,
       alias: (tid: number) => this.sharedGuestAlias(record, tid),
-      seal: (_winner: ProcessExit) => {
-        if (record.phase !== ChargeState.Live) return
-        record.phase = ChargeState.Draining
-        record.holder.state = ChargeState.Draining
-      },
+      seal: (_winner: ProcessExit) => sealSharedGuest(record),
       fence: (input: SharedGuestFence) => this.sharedGuestFence(record, input),
       fail: (_cause: unknown) => this.failSharedGuest(record),
       retire: () => this.retireSharedGuest(record),
@@ -292,6 +288,8 @@ export class SharedGuestBackings {
     input: SharedGuestFence,
   ): Promise<SharedGuestSafetyReceipt> {
     if (record.safety) return record.safety
+    // A rollback ends admission itself: no outcome seals a launch that never ran.
+    if (input.kind === "no-agent") sealSharedGuest(record)
     if (record.phase !== ChargeState.Draining)
       throw new Error("Shared guest safety requires sealed admission")
     if (input.kind === "images") assertSharedGuestImagesStopping(record)
@@ -377,6 +375,13 @@ export class SharedGuestBackings {
       chargedBytes: record.holder.chargedBytes,
     }
   }
+}
+
+/** End admission: no alias may be reserved, admitted or transferred from here. */
+function sealSharedGuest(record: SharedGuestRecord): void {
+  if (record.phase !== ChargeState.Live) return
+  record.phase = ChargeState.Draining
+  record.holder.state = ChargeState.Draining
 }
 
 /**

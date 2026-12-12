@@ -132,7 +132,12 @@ export async function runThreadsRuntime(
   const errors: string[] = []
   const images = new ThreadImageWorkers()
   const restore = images.install()
-  const runtime = createThreadRuntime(local, errors)
+  let checkedBootstrap = false
+  const runtime = createThreadRuntime(local, errors, () => {
+    if (selected !== "kill-start" || !images.claims.size) return
+    checkedBootstrap = true
+    if (images.pendingBootstrap) errors.push("filesystem detached before sibling bootstrap settled")
+  })
   // The ledger is the page's: in one realm, earlier runs' collected backings may still show.
   const earlier = new Set(runtime.sharedMemory.snapshot().sharedGuests.map((backing) => backing.id))
   const backings = () =>
@@ -173,6 +178,10 @@ export async function runThreadsRuntime(
       deadline(command.result, `Runtime ${selected} deadline`),
       driving,
     ])
+    if (selected === "kill-start") {
+      check(checkedBootstrap, "no posted sibling at the filesystem fence")
+      check(!errors.length, errors.join("\n"))
+    }
     let regression = driven
     const output = decoder.decode(result.stdout.bytes)
     checkExit(selected, result.exit, output, decoder.decode(result.stderr.bytes), errors)

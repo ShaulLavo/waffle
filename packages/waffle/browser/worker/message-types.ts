@@ -14,3 +14,10 @@ export const WorkerMessageType = objectFreeze({
   THREAD_STARTED: "thread-started",
   THREAD_RETURNED: "thread-returned",
 })
+
+/** The two output streams a guest process writes to the host. */
+export const OutputStream = objectFreeze({
+  STDOUT: "stdout",
+  STDERR: "stderr",
+} as const)
+export type OutputStream = (typeof OutputStream)[keyof typeof OutputStream]

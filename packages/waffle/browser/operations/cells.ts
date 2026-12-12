@@ -30,8 +30,7 @@ export const Result = {
   processStop: 3,
   pollError: 4,
 } as const
-export type ResultName = keyof typeof Result
-export type ResultCode = (typeof Result)[ResultName]
+export type ResultCode = (typeof Result)[keyof typeof Result]
 
 const perfNow = performance.now.bind(performance)
 const timeOrigin = performance.timeOrigin

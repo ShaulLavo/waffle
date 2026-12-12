@@ -393,6 +393,17 @@ export class WorkerImage {
     return true
   }
 
+  /**
+   * A sibling's bootstrap carries the process backing. Give a browser its usual bounded
+   * chance to identify the Worker before detaching any peer. If it still has not claimed
+   * the ports, retire it synchronously. An unidentified exit still earns no unmapping proof.
+   */
+  async settleBootstrap(): Promise<void> {
+    const identifying = this.#exit.awaitIdentified(this.#stopUnwindMs)
+    if (identifying) await identifying
+    this.retireUnstarted()
+  }
+
   async terminate(
     replacing: boolean,
     group: MemberLease | undefined,

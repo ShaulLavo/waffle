@@ -245,11 +245,13 @@ function required(name: string): string {
 }
 
 async function ci(): Promise<void> {
+  // An empty PR_HEAD, as a push run sets it, means no pull request head.
+  const prHead = process.env.PR_HEAD
   const report = await artifactSizeReport({
     workspace: resolve(required("GITHUB_WORKSPACE")),
     temp: resolve(required("RUNNER_TEMP")),
     base: required("BASE"),
-    prHead: process.env.PR_HEAD || undefined,
+    prHead: prHead === "" ? undefined : prHead,
   })
   await appendFile(required("GITHUB_STEP_SUMMARY"), `${report}\n`)
 }
