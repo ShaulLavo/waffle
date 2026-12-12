@@ -132,7 +132,11 @@ export const PROCESS_RUN_STATE = PROCESS_ID + 13
 export const PROCESS_CONTEXT = PROCESS_ID + 14
 /** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
 export const NO_CONTEXT = 0
-export const PROCESS_WORDS = PROCESS_ID + 15
+/** Secondary images share the process row. Each has one owner-published task id. */
+export const PROCESS_THREAD_IDS = PROCESS_CONTEXT + 1
+export const MAX_PROCESS_THREADS = 4
+export const NO_THREAD = 0
+export const PROCESS_WORDS = PROCESS_THREAD_IDS + MAX_PROCESS_THREADS
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({

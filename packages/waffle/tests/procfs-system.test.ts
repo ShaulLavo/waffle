@@ -43,6 +43,7 @@ afterEach(async () => {
 function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProcessSnapshot {
   return {
     pid,
+    tids: [pid],
     ppid: 1,
     pgid: 1,
     sid: 1,

@@ -7,11 +7,12 @@ import type { ProcState } from "../proc/directory/procfs-rows.js"
  */
 export interface ProcfsProcessSnapshot {
   readonly pid: number
+  readonly tids: readonly number[]
   readonly ppid: number
   readonly pgid: number
   readonly sid: number
   readonly state: ProcState
-  /** Exited and not yet reaped: only `status` remains. */
+  /** Exited and not yet reaped. */
   readonly zombie: boolean
   readonly uid: number
   readonly gid: number
@@ -40,8 +41,8 @@ export const MS_PER_SECOND = 1000
 /** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
 const NORMAL_PRIORITY = 20
 const NORMAL_NICE = 0
-/** Until threads reach the filesystem kernel, `stat` counts each process as one thread. */
-const ONE_THREAD = 1
+/** Non-leader tasks do not signal the parent on exit. */
+const NO_EXIT_SIGNAL = -1
 /** `RLIM_INFINITY` as `stat` prints an unlimited resident-set limit. */
 const RLIM_INFINITY = 18446744073709551615n
 /** No controlling terminal: `stat` prints `tty_nr` 0 and `tpgid` -1. */
@@ -74,16 +75,17 @@ const STATE_NAMES: Readonly<Record<ProcState, string>> = {
 }
 
 /** `status`, as Linux's `proc_pid_status` prints the fields Waffle has. */
-export function renderStatus(proc: ProcfsProcessSnapshot): Uint8Array {
+export function renderStatus(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8Array {
   const rest =
     `\nState:\t${proc.state} (${STATE_NAMES[proc.state]})\n` +
     `Tgid:\t${proc.pid}\n` +
-    `Pid:\t${proc.pid}\n` +
+    `Pid:\t${tid}\n` +
     `PPid:\t${proc.ppid}\n` +
     `Uid:\t${proc.uid}\t${proc.uid}\t${proc.uid}\t${proc.uid}\n` +
     `Gid:\t${proc.gid}\t${proc.gid}\t${proc.gid}\t${proc.gid}\n` +
     `NSpgid:\t${proc.pgid}\n` +
-    `NSsid:\t${proc.sid}\n`
+    `NSsid:\t${proc.sid}\n` +
+    `Threads:\t${proc.tids.length}\n`
   return concatBytes([STATUS_NAME_FIELD, escapeComm(proc.comm), utf8Encoder.encode(rest)])
 }
 
@@ -91,7 +93,7 @@ export function renderStatus(proc: ProcfsProcessSnapshot): Uint8Array {
  * `stat`: Linux's `do_task_stat` line of 52 fields. The name goes between parentheses unescaped,
  * so a reader splits the line after the last `)`. Fields Waffle has no source for print 0.
  */
-export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
+export function renderStat(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8Array {
   // `wchan` is 1 for a task that is not running, as Linux reports it to the task's owner.
   const waiting = isRunning(proc) ? 0 : 1
   const fields: readonly (number | bigint)[] = [
@@ -103,21 +105,27 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   ].concat(
     // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
     Array<number>(9).fill(UNKNOWN),
-    [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, clockTicks(proc.started)],
+    [NORMAL_PRIORITY, NORMAL_NICE, proc.tids.length, UNKNOWN, clockTicks(proc.started)],
     // vsize and rss: no memory source yet.
     [UNKNOWN, UNKNOWN],
   )
   const tail: readonly (number | bigint)[] = [RLIM_INFINITY].concat(
     // startcode, endcode, startstack, kstkesp, kstkeip, signal, blocked, sigignore, sigcatch
     Array<bigint>(9).fill(0n),
-    [BigInt(waiting), 0n, 0n, BigInt(EXIT_SIGNAL_SIGCHLD), BigInt(FIRST_CPU)],
+    [
+      BigInt(waiting),
+      0n,
+      0n,
+      BigInt(tid === proc.pid ? EXIT_SIGNAL_SIGCHLD : NO_EXIT_SIGNAL),
+      BigInt(FIRST_CPU),
+    ],
     // rt_priority, policy, delayacct_blkio_ticks, guest_time, cguest_time, seven mm addresses,
     // exit_code.
     Array<bigint>(13).fill(0n),
   )
   const numbers = fields.concat(tail).join(" ")
   return concatBytes([
-    utf8Encoder.encode(`${proc.pid} (`),
+    utf8Encoder.encode(`${tid} (`),
     proc.comm,
     utf8Encoder.encode(`) ${proc.state} ${numbers}\n`),
   ])

@@ -273,7 +273,7 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 `/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
 and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
-directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/` and, once the program is
+directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/`, `task/` and, once the program is
 known, `exe`. `/proc` reads
 the process owner's rows directly, so a process appears as soon as its row is live and leaves when
 its parent reaps it.
@@ -289,11 +289,18 @@ the process's row. The state is one of:
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
-publishes a state only when it changes the process, not on every blocking call. `/proc` lists
-processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
-thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
-directory holds only `comm`, `stat`, `statm` and `status`, which keep its name, ids and start
-time until its parent reaps it. A `cmdline` opened before the exit reads empty from then on, as
+publishes a state only when it changes the process, not on every blocking call.
+
+`/proc/<pid>/task/` lists the leader under its pid and each live sibling under its task id.
+Each directory holds `comm`, `stat` and `status`. In these files the pid identifies the thread
+and `Tgid:` identifies its process. Threads share the process's name, state, credentials and
+start time. The kernel assigns every task a unique id. The number returned by
+`wasi.thread-spawn` is local to the Wasm image and can differ from the task id.
+A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
+
+`stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
+A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
+A `cmdline` opened before the exit reads empty from then on, as
 Linux's does once the image is gone.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
@@ -301,9 +308,8 @@ between parentheses unescaped, so a reader splits the line after the last `)`, a
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
 or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
-`stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
-thread. A process's controlling terminal and its foreground group live in the process layer's
-TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
+`stat` reports those fields as 0 and `statm` reports seven zeros. A process's controlling
+terminal and its foreground group live in the process layer's TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
 `ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
 but `/proc` is read-only, so writing it fails with `EROFS`.
 
@@ -333,8 +339,10 @@ A pid is never reused, so each `/proc/<pid>` entry belongs to one process for it
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
 up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
 `exec`, `/proc` keeps showing the old program until the new image binds its context. A render
-captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
-renders once more from a fresh capture, so a render never mixes two states of the process.
+captures the leader and its threads together. If either the leader or the membership changed
+while the kernel built the file, the kernel takes a fresh snapshot and renders it again.
+If all eight attempts race a change, the call returns `EAGAIN` so other filesystem requests
+can run.
 
 An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
 whole file, and every later read of that open file, ranged or not, serves the same bytes until the

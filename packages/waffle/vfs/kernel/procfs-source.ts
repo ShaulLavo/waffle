@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js"
 import type { ProcfsHooks } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
@@ -9,6 +10,8 @@ type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow
 
 const utf8Encoder = new TextEncoder()
 const EMPTY_BYTES = new Uint8Array(0)
+/** Continuous thread churn cannot pin the filesystem Worker in a synchronous read. */
+const MAX_CAPTURE_ATTEMPTS = 8
 
 /** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
 export interface ProcIdentity {
@@ -90,18 +93,20 @@ export class ProcfsSource implements ProcfsHooks {
     return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
   }
 
-  getProcess(pid: number): ProcfsProcessSnapshot | undefined {
+  getProcess(pid: number, task = false): ProcfsProcessSnapshot | undefined {
     const rows = this.rows
     if (!rows) return undefined
     for (const directory of this.directories.values()) {
-      const first = rows.captureProcRow(directory, pid)
-      if (!first) continue
-      const snapshot = this.render(rows, directory, first)
-      if (rows.procRowCurrent(directory, first)) return snapshot
-      // The row moved while it was read: render once more from a fresh capture. Only a row that
-      // is gone, or not yet shown, answers nothing.
-      const second = rows.captureProcRow(directory, pid)
-      return second ? this.render(rows, directory, second) : undefined
+      let row = rows.captureProcRow(directory, pid, task)
+      if (!row) continue
+      for (let attempt = 0; attempt < MAX_CAPTURE_ATTEMPTS; attempt++) {
+        const snapshot = this.render(rows, directory, row)
+        const next = rows.captureProcRow(directory, row.pid)
+        if (!next || (task && !next.tids.includes(pid))) return undefined
+        if (rows.sameProcRow(row, next)) return snapshot
+        row = next
+      }
+      throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
     }
     return undefined
   }
@@ -122,6 +127,7 @@ export class ProcfsSource implements ProcfsHooks {
     const image = context?.image
     return {
       pid: row.pid,
+      tids: row.tids,
       ppid: row.ppid,
       pgid: row.pgid,
       sid: row.sid,

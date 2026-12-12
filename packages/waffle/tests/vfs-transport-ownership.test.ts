@@ -564,6 +564,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
           pid === 42
             ? {
                 pid: 42,
+                tids: [42],
                 ppid: 1,
                 uid: 0,
                 gid: 0,

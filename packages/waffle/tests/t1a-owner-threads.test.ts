@@ -135,7 +135,10 @@ function lane() {
 
 function owner() {
   const gate = { stopped: false }
-  return Object.assign(gate, { threads: new OwnerThreads({ jobStopped: () => gate.stopped }) })
+  let nextTask = 100
+  return Object.assign(gate, {
+    threads: new OwnerThreads({ allocateTaskId: () => nextTask++, jobStopped: () => gate.stopped }),
+  })
 }
 
 function sealExec(p: Process): void {
@@ -558,6 +561,7 @@ describe("T-I2: owner-granted start permits", () => {
       const decided = await parkAndDecide((p, parkLane) => {
         let sealed = false
         const threads = new OwnerThreads({
+          allocateTaskId: () => 100,
           jobStopped: () => {
             if (!sealed) seal(p)
             sealed = true

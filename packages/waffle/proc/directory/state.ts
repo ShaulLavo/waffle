@@ -16,6 +16,8 @@ import {
   PROCESS_ARBITER,
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
+  PROCESS_THREAD_IDS,
+  MAX_PROCESS_THREADS,
   PROCESS_JOB_STOP_ACK,
   PROCESS_SIGCHLD_FLAGS,
   PROCESS_SIGCHLD_INFO,
@@ -311,6 +313,10 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     /** The filesystem context key of the image on this row; `NO_CONTEXT` names none. */
     get context() {
       return liveCells(raw, pid, PROCESS_CONTEXT)
+    },
+    /** Public task ids of secondary images. Only OwnerThreads publishes these. */
+    get threadIds() {
+      return liveCells(raw, pid, PROCESS_THREAD_IDS, MAX_PROCESS_THREADS)
     },
     /** Owner-owned SIGCHLD flags (`SA_NOCLDSTOP | SA_NOCLDWAIT`); zeroed on exec and reuse. */
     get sigchldFlags() {

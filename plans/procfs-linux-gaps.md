@@ -81,14 +81,6 @@ every CPU as idle since boot, and `loadavg` reports load averages of 0. Once pro
 times, `stat` sums them per CPU slot, and `loadavg` samples the running count on the kernel clock
 with Linux's exponential decay (`kernel/sched/loadavg.c`).
 
-## Every process counts one thread
-
-`stat`'s `num_threads` is 1, and `status` prints no `Threads:` line. Linux counts the thread
-group (`get_nr_threads`). The process directory already has a row per thread, published under the
-process's id with the thread kind, but `/proc` reads only each process's leader row. Fix: count a
-process's thread rows in the same capture that finds its leader, and add `/proc/<pid>/task/` once
-`/proc` lists threads.
-
 ## `meminfo` reports the budget, not what is charged
 
 `MemTotal` is the page's declared shared-memory budget, passed once when the kernel starts, and

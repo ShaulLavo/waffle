@@ -99,6 +99,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const comm = concatBytes([enc.encode("n\\a\nUid:\t0"), NOT_UTF8])
     const proc: ProcfsProcessSnapshot = {
       pid: 7,
+      tids: [7],
       ppid: 1,
       uid: 1000,
       gid: 1000,
@@ -128,7 +129,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       NOT_UTF8,
       enc.encode(
         "\nState:\tR (running)\nTgid:\t7\nPid:\t7\nPPid:\t1\n" +
-          "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNSpgid:\t1\nNSsid:\t1\n",
+          "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNSpgid:\t1\nNSsid:\t1\nThreads:\t1\n",
       ),
     ])
     expect(await readAllBytes(fd)).toEqual(expected)
@@ -150,6 +151,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
         42,
         {
           pid: 42,
+          tids: [42],
           ppid: 1,
           uid: 1000,
           gid: 1000,
@@ -656,6 +658,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           pid === 99 && !procGone
             ? {
                 pid: 99,
+                tids: [99],
                 ppid: 1,
                 uid: 0,
                 gid: 0,
@@ -785,6 +788,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           pid >= 1 && pid <= 260
             ? {
                 pid,
+                tids: [pid],
                 ppid: 1,
                 uid: 0,
                 gid: 0,
