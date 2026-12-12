@@ -233,16 +233,16 @@ test("I4: sibling reads consume each file position once and pread leaves their c
     ],
   )
   expect(answers(5)).toEqual([0, 0, 0, 0, 0])
-  const read = (start: number) => textAt(start, PAYLOAD.length / 2)
-  for (const at of [FIRST, SECOND]) {
-    const positions = read(at)
-    expect(positions).toBe(Array.from(positions).sort().join(""))
+  const first = textAt(FIRST, PAYLOAD.length / 2)
+  const second = textAt(SECOND, PAYLOAD.length / 2)
+  for (const positions of [first, second]) {
+    const ordered = Array.from(positions)
+    ordered.sort()
+    expect(positions).toBe(ordered.join(""))
   }
-  expect(
-    Array.from(read(FIRST) + read(SECOND))
-      .sort()
-      .join(""),
-  ).toBe(PAYLOAD)
+  const all = Array.from(first + second)
+  all.sort()
+  expect(all.join("")).toBe(PAYLOAD)
   expect(textAt(READ_BUFFER, 1)).toBe(PAYLOAD.charAt(2))
   expect(word(CURSOR)).toBe(PAYLOAD.length)
 })
