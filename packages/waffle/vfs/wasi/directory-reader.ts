@@ -1,3 +1,4 @@
+import { EINVAL } from "../../core/control/errno.js"
 import { FilesystemError } from "../../core/filesystem.js"
 import { decodeDirectoryEntries } from "../transport/codec.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
@@ -34,7 +35,7 @@ export class DirectoryReader {
   ) {}
 
   /** Every entry of directory `fd`, opened in descriptor scope `scope`. */
-  entries(fd: number, scope: number | undefined): VfsDirectoryEntry[] {
+  entries(fd: number, scope: number): VfsDirectoryEntry[] {
     const epoch = this.lookups.sync()
     const hit = this.lookups.readdirHit(scope, epoch)
     if (hit) return hit
@@ -88,7 +89,7 @@ export class DirectoryReader {
   ): void {
     const cursor = this.cursor(scope)
     let after = cookie < 3n ? undefined : cursor.names.get(cookie)
-    if (cookie >= 3n && after === undefined) throw new FilesystemError(28, "Unknown dir cookie")
+    if (cookie >= 3n && after === undefined) throw new FilesystemError(EINVAL, "Unknown dir cookie")
     for (;;) {
       const wanted = Math.min(PAGE_ENTRIES, Math.ceil(room / MIN_DIRENT_BYTES) + 1)
       const page = this.readPage(fd, after, wanted)
@@ -98,12 +99,11 @@ export class DirectoryReader {
     }
   }
 
-  /** Scope 0 is an untracked descriptor: its cursor lives for one page only. */
   private cursor(scope: number): DirCursor {
     let cursor = this.cursors.get(scope)
     if (cursor) return cursor
     cursor = { names: new Map(), cookies: new Map(), next: 3n }
-    if (scope !== 0) this.cursors.set(scope, cursor)
+    this.cursors.set(scope, cursor)
     return cursor
   }
 

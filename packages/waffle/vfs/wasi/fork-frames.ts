@@ -14,10 +14,8 @@ export interface ForkFrame {
    * the parent's are its first `queued` entries, and the child evicts only the ones after them.
    */
   readonly queued: number
-  /** The first incarnation scope the child made. */
-  readonly firstScope: number
   readonly preopens: ReadonlyMap<string, FileHandle>
-  readonly incarnations: ReadonlyMap<number, number>
+  readonly incarnations: ReadonlyMap<number, FileHandle>
 }
 
 /** Outside a fork child every queued handle is the realm's own. */

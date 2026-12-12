@@ -182,7 +182,9 @@ test("listener close resets queued accepts but preserves accepted sockets and ot
       () => b.host.read(client, 1),
       (v) => v === 0,
     )
-    expect(b.host.write(client, bytes("late"))).toBe(ERROR)
+    expect(b.host.write(client, bytes("late"))).toBe(4)
+    expect(b.host.write(client, bytes("again"))).toBe(ERROR)
+    expect(errorCode(b.host, client)).toBe("EPIPE")
     expect(b.host.connect("localhost", 32125)).toBeGreaterThan(0)
     expect(c.host.localPort(foreignListener)).toBe(32125)
   } finally {
@@ -496,11 +498,13 @@ test("aborting a streaming preview request closes the guest's connection and sil
     expect(events).toEqual(["head:200", "data:first\n"])
 
     controller.abort()
-    // The guest server sees its client go away: its next read is the end of the stream.
+    // The queued request precedes the reset. Only one read takes the abort.
     await until(
       () => server.host.read(conn, 1024),
-      (value) => value === 0,
+      (value) => value === ERROR,
     )
+    expect(errorCode(server.host, conn)).toBe("ECONNRESET")
+    expect(server.host.read(conn, 1024)).toBe(0)
     // Whatever it still sends reaches no one, and no terminal callback follows the abort.
     server.host.write(conn, bytes("7\r\nsecond\n\r\n"))
     server.host.close(conn)
@@ -899,36 +903,44 @@ test("host disposal revokes a news callback already queued by a local pipe", asy
   }
 })
 
-test("host-side async sink receipts retain credit and wake the shared writer", async () => {
-  const f = await fixture()
-  const receipt = Promise.withResolvers<void>()
-  try {
-    const server = f.add(),
-      client = f.add()
-    const listener = server.host.listen("localhost", 32211)
-    const connection = client.helper.connect(32211, {
-      data: () => receipt.promise,
-      end() {},
-      error() {},
-    })
-    expect(connection).not.toBeNull()
-    const accepted = await until(
-      () => server.host.accept(listener),
-      (id) => id > 0,
-    )
-    expect(server.host.write(accepted, new Uint8Array(1 << 20))).toBe(1 << 20)
-    expect(server.host.write(accepted, bytes("blocked"))).toBe(AGAIN)
-    while (server.host.poll(0)) {}
-    receipt.resolve()
-    await until(
-      () => server.host.poll(0),
-      (value) => value === 1,
-    )
-    expect(server.host.write(accepted, bytes("resumed"))).toBe(7)
-    connection!.close()
-    expect(server.host.write(accepted, bytes("closed"))).toBe(ERROR)
-  } finally {
-    receipt.resolve()
-    f.close()
-  }
-})
+test.each([false, true])(
+  "host-side receipts wake the writer until close (dispose %s)",
+  async (dispose) => {
+    const f = await fixture()
+    const receipt = Promise.withResolvers<void>()
+    try {
+      const server = f.add(),
+        client = f.add()
+      const listener = server.host.listen("localhost", 32211)
+      const connection = client.helper.connect(32211, {
+        data: () => receipt.promise,
+        end() {},
+        error() {},
+      })
+      expect(connection).not.toBeNull()
+      const accepted = await until(
+        () => server.host.accept(listener),
+        (id) => id > 0,
+      )
+      expect(server.host.write(accepted, new Uint8Array(1 << 20))).toBe(1 << 20)
+      expect(server.host.write(accepted, bytes("blocked"))).toBe(AGAIN)
+      while (server.host.poll(0)) {}
+      receipt.resolve()
+      await until(
+        () => server.host.poll(0),
+        (value) => value === 1,
+      )
+      expect(server.host.write(accepted, bytes("resumed"))).toBe(7)
+      if (dispose) client.helper.dispose()
+      else connection!.close()
+      const sent = server.host.write(accepted, bytes("closed"))
+      expect(sent).toBe(dispose ? ERROR : 6)
+      if (dispose) expect(errorCode(server.host, accepted)).toBe("ECONNRESET")
+      expect(server.host.write(accepted, bytes("again"))).toBe(ERROR)
+      expect(errorCode(server.host, accepted)).toBe("EPIPE")
+    } finally {
+      receipt.resolve()
+      f.close()
+    }
+  },
+)
