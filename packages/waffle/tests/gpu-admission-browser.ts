@@ -266,23 +266,28 @@ function normalStop(value: unknown, guest: Record<string, unknown>) {
   authority(stop)
   return stop
 }
+function ringsTerminal(owner: Record<string, unknown>, reason: unknown) {
+  return record(owner.commands).terminal === reason && record(owner.replies).terminal === reason
+}
 function retired(native: Record<string, unknown>) {
-  requireProof(
+  const terminalAcknowledged =
     native.state === "terminal" &&
-      native.terminalReason === 1 &&
-      native.readerDisposed === true &&
-      native.retiredAck === true &&
-      native.devices === 0 &&
-      native.created === 1 &&
-      native.destroyed === 1 &&
-      native.pending === 0 &&
-      native.payloadBytes === 0 &&
-      native.replayBusy === false &&
-      native.partial === false &&
-      native.presenter === false &&
-      native.frame === false &&
-      record(native.commands).terminal === 1 &&
-      record(native.replies).terminal === 1,
+    native.terminalReason === 1 &&
+    native.readerDisposed === true &&
+    native.retiredAck === true
+  const deviceDestroyed = native.devices === 0 && native.created === 1 && native.destroyed === 1
+  const replayDrained =
+    native.pending === 0 &&
+    native.payloadBytes === 0 &&
+    native.replayBusy === false &&
+    native.partial === false
+  const presentationReleased = native.presenter === false && native.frame === false
+  requireProof(
+    terminalAcknowledged &&
+      deviceDestroyed &&
+      replayDrained &&
+      presentationReleased &&
+      ringsTerminal(native, 1),
     "unretired admitted owner",
   )
 }
@@ -306,19 +311,20 @@ function refusedAttempt(
   heap: number,
 ) {
   const attempt = attemptFor(service, guest.surface)
+  const grantedWithoutOwner =
+    attempt.owner === null && attempt.connection === 1 && integer(attempt.grant) > 0
+  const refusedAtServiceCap =
+    attempt.status === -48 && attempt.reason === 3 && attempt.arenaTerminal === 3
+  const connectionsAtCap = attempt.beforeConnections === 8 && attempt.afterConnections === 8
+  const heapUnchanged = attempt.beforeHeap === heap && attempt.afterHeap === heap
+  const nativeRequestsUnchanged =
+    attempt.beforeNativeRequests === 9 && attempt.afterNativeRequests === 9
   requireProof(
-    attempt.owner === null &&
-      attempt.connection === 1 &&
-      integer(attempt.grant) > 0 &&
-      attempt.status === -48 &&
-      attempt.reason === 3 &&
-      attempt.arenaTerminal === 3 &&
-      attempt.beforeConnections === 8 &&
-      attempt.afterConnections === 8 &&
-      attempt.beforeHeap === heap &&
-      attempt.afterHeap === heap &&
-      attempt.beforeNativeRequests === 9 &&
-      attempt.afterNativeRequests === 9,
+    grantedWithoutOwner &&
+      refusedAtServiceCap &&
+      connectionsAtCap &&
+      heapUnchanged &&
+      nativeRequestsUnchanged,
     "wrong correlated service cap or refusal",
   )
   for (const name of ["commands", "replies"]) {
@@ -347,22 +353,27 @@ type Observation = {
   at: number
   readonly responses: Set<unknown>
 }
+function advancesObservation(service: Record<string, unknown>, observed: Observation) {
+  return integer(service.serial) > observed.serial && number(service.at) > observed.at
+}
 function snapshotProof(service: Record<string, unknown>, observed: Observation) {
-  requireProof(
+  const sameRealm =
     typeof service.realm === "string" &&
-      service.realm.length > 0 &&
-      service.realm === observed.realm &&
-      service.token === observed.token &&
-      service.mode === "admission" &&
-      service.armed === false &&
-      service.held === false &&
-      service.released === false &&
-      service.nativeHeld === false &&
-      integer(service.serial) > observed.serial &&
-      number(service.at) > observed.at &&
-      typeof service.responseId === "string" &&
-      service.responseId.length > 0 &&
-      !observed.responses.has(service.responseId),
+    service.realm.length > 0 &&
+    service.realm === observed.realm &&
+    service.token === observed.token
+  const admissionIdle =
+    service.mode === "admission" &&
+    service.armed === false &&
+    service.held === false &&
+    service.released === false &&
+    service.nativeHeld === false
+  const freshResponse =
+    typeof service.responseId === "string" &&
+    service.responseId.length > 0 &&
+    !observed.responses.has(service.responseId)
+  requireProof(
+    sameRealm && admissionIdle && advancesObservation(service, observed) && freshResponse,
     "stale or uncorrelated snapshot",
   )
   observed.serial = integer(service.serial)
@@ -552,6 +563,18 @@ function cohortProof(service: Record<string, unknown>, cohort: Cohort) {
     "unretired service heap credit",
   )
 }
+function openedOneConnection(attempt: Record<string, unknown>) {
+  return (
+    integer(attempt.afterConnections) === integer(attempt.beforeConnections) + 1 &&
+    integer(attempt.beforeConnections) < 8
+  )
+}
+function heapGrewWithoutNativeRequest(attempt: Record<string, unknown>) {
+  return (
+    integer(attempt.afterHeap) > integer(attempt.beforeHeap) &&
+    attempt.afterNativeRequests === attempt.beforeNativeRequests
+  )
+}
 function admittedAttempts(
   service: Record<string, unknown>,
   all: readonly Identity[],
@@ -561,20 +584,21 @@ function admittedAttempts(
     const attempt = attemptFor(service, expected.guest.surface)
     const active = live.includes(expected),
       reason = active ? 0 : 1
-    requireProof(
+    const expectedOwner =
       attempt.owner === expected.native.id &&
-        attempt.grant === expected.native.grant &&
-        attempt.connection === 1 &&
-        attempt.status === (active ? 1 : -64) &&
-        attempt.reason === reason &&
-        attempt.arenaTerminal === reason &&
-        attempt.retiredAck === !active &&
-        record(attempt.commands).terminal === reason &&
-        record(attempt.replies).terminal === reason &&
-        integer(attempt.afterConnections) === integer(attempt.beforeConnections) + 1 &&
-        integer(attempt.beforeConnections) < 8 &&
-        integer(attempt.afterHeap) > integer(attempt.beforeHeap) &&
-        attempt.afterNativeRequests === attempt.beforeNativeRequests,
+      attempt.grant === expected.native.grant &&
+      attempt.connection === 1
+    const settledForLiveness =
+      attempt.status === (active ? 1 : -64) &&
+      attempt.reason === reason &&
+      attempt.arenaTerminal === reason &&
+      attempt.retiredAck === !active
+    requireProof(
+      expectedOwner &&
+        settledForLiveness &&
+        ringsTerminal(attempt, reason) &&
+        openedOneConnection(attempt) &&
+        heapGrewWithoutNativeRequest(attempt),
       "wrong admitted original open observation",
     )
   }

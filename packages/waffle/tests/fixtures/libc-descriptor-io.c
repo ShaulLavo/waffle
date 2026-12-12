@@ -148,7 +148,30 @@ static void renumber_and_close(int file) {
   say("read after close: %zd %s\n", count, error_name(errno));
 }
 
+// A generated file can report size zero without being empty.
+static void positioned_reads(void) {
+  int fd = open("/proc/self/status", O_RDONLY);
+  check(fd >= 0, "open status");
+  struct stat st;
+  check(fstat(fd, &st) == 0 && st.st_size == 0, "status has no stored size");
+  char text[5];
+  check(pread(fd, text, 5, 0) == 5 && !memcmp(text, "Name:", 5), "pread status start");
+  check(pread(fd, text, 3, 2) == 3 && !memcmp(text, "me:", 3), "pread status range");
+  check(pread(fd, text, 1, 1 << 20) == 0, "pread past status");
+  check(close(fd) == 0, "close status");
+  fd = open("empty", O_CREAT | O_RDWR | O_TRUNC, 0600);
+  check(fd >= 0, "create empty file");
+  check(pread(fd, text, 1, 0) == 0 && pread(fd, text, 1, 1) == 0, "pread empty file");
+  check(write(fd, "abc", 3) == 3, "fill file");
+  check(pread(fd, text, 5, 0) == 3 && !memcmp(text, "abc", 3), "whole file");
+  check(pread(fd, text, 3, 1) == 2 && !memcmp(text, "bc", 2), "cached range");
+  check(pread(fd, text, 1, 3) == 0, "ordinary EOF");
+  check(close(fd) == 0, "close file");
+  say("pread: generated, empty and regular files match\n");
+}
+
 int main(void) {
+  positioned_reads();
   paths();
   int file = file_flags();
   mixed_poll(file);

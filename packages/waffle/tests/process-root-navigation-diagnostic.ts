@@ -201,23 +201,24 @@ export function correlateWire(text: string, receipt: RootReceipt): WireResult {
 export function captureRecordsIntact(state: ReturnType<typeof navigationCaptureSnapshot>): boolean {
   try {
     const count = /(?:^|\n)(\d+) packets captured\n/.exec(state.diagnostics.text)
-    return (
+    const capturedCleanly =
       state.ready &&
       state.snaplen === 0 &&
       state.stopped &&
       state.exitCode === 0 &&
       state.durable &&
       !state.unexpectedExit &&
-      state.failureCount === 0 &&
+      state.failureCount === 0
+    const nothingEvicted =
       state.output.evictedBytes === 0 &&
       state.diagnostics.evictedBytes === 0 &&
-      state.errors.evictedBytes === 0 &&
+      state.errors.evictedBytes === 0
+    const ethernetWithoutDrops =
       state.format === "ethernet-hex" &&
       state.diagnostics.text.includes("link-type EN10MB") &&
-      /(?:^|\n)0 packets dropped by kernel\n/.test(state.diagnostics.text) &&
-      count !== null &&
-      decodeWire(state.output.text).length === Number(count[1])
-    )
+      /(?:^|\n)0 packets dropped by kernel\n/.test(state.diagnostics.text)
+    if (!capturedCleanly || !nothingEvicted || !ethernetWithoutDrops || count === null) return false
+    return decodeWire(state.output.text).length === Number(count[1])
   } catch {
     return false
   }
@@ -1276,18 +1277,7 @@ export function finalizeCollection(root: string, status: number, primary: Primar
       primary.kind === "none" &&
       status === 0 &&
       terminal &&
-      typeof child === "object" &&
-      child !== null &&
-      "classification" in child &&
-      child.classification === "NONREPRODUCTION" &&
-      "primaryPresent" in child &&
-      child.primaryPresent === false &&
-      "cleanupErrors" in child &&
-      Array.isArray(child.cleanupErrors) &&
-      child.cleanupErrors.length === 0 &&
-      "unresolvedOwnership" in child &&
-      Array.isArray(child.unresolvedOwnership) &&
-      child.unresolvedOwnership.length === 0 &&
+      cleanNonreproduction(child) &&
       hasProtocolCollection(readFileSync(join(root, "stderr.bin"), "utf8"))
     )
       classification = "NONREPRODUCTION"
@@ -1305,7 +1295,38 @@ export function finalizeCollection(root: string, status: number, primary: Primar
   }
 }
 
+function emptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 0
+}
+
+function cleanNonreproduction(child: unknown): boolean {
+  if (typeof child !== "object" || child === null) return false
+  const nonreproduced =
+    "classification" in child &&
+    child.classification === "NONREPRODUCTION" &&
+    "primaryPresent" in child &&
+    child.primaryPresent === false
+  const nothingLeftOwned =
+    "cleanupErrors" in child &&
+    emptyArray(child.cleanupErrors) &&
+    "unresolvedOwnership" in child &&
+    emptyArray(child.unresolvedOwnership)
+  return nonreproduced && nothingLeftOwned
+}
+
 type DiagnosticOwner = { pid: number; executable: string; source: string }
+
+function positiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+}
+
+function parsedDiagnosticOwner(owner: unknown): DiagnosticOwner | undefined {
+  if (!owner || typeof owner !== "object") return
+  if (!("pid" in owner) || !positiveSafeInteger(owner.pid)) return
+  if (!("executable" in owner) || typeof owner.executable !== "string") return
+  if (!("source" in owner) || typeof owner.source !== "string") return
+  return { pid: owner.pid, executable: owner.executable, source: owner.source }
+}
 
 function diagnosticOwner(
   root: string,
@@ -1313,52 +1334,33 @@ function diagnosticOwner(
   child: unknown,
 ): DiagnosticOwner | undefined {
   if (!child || typeof child !== "object" || !("pid" in child) || !("exitStatus" in child)) return
-  const owner: unknown = JSON.parse(readFileSync(join(root, "diagnostic-owner.json"), "utf8"))
-  if (
-    !owner ||
-    typeof owner !== "object" ||
-    !("pid" in owner) ||
-    typeof owner.pid !== "number" ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    !("executable" in owner) ||
-    typeof owner.executable !== "string" ||
-    !("source" in owner) ||
-    typeof owner.source !== "string" ||
-    owner.pid !== child.pid ||
-    child.exitStatus !== status
+  const owner = parsedDiagnosticOwner(
+    JSON.parse(readFileSync(join(root, "diagnostic-owner.json"), "utf8")),
   )
-    return
-  return { pid: owner.pid, executable: owner.executable, source: owner.source }
+  if (!owner || owner.pid !== child.pid || child.exitStatus !== status) return
+  return owner
 }
 
 function collectedStreamsMatch(root: string, status: number): boolean {
   const collector: unknown = JSON.parse(readFileSync(join(root, "collector-result.json"), "utf8"))
   const tracer: unknown = JSON.parse(readFileSync(join(root, "collector-owner.json"), "utf8"))
-  if (
-    !tracer ||
-    typeof tracer !== "object" ||
-    !("pid" in tracer) ||
-    !collector ||
-    typeof collector !== "object" ||
-    !("pid" in collector) ||
-    collector.pid !== tracer.pid ||
-    !("status" in collector) ||
-    collector.status !== status ||
-    !("signalCode" in collector) ||
-    collector.signalCode !== null ||
-    !("primaryPresent" in collector) ||
-    collector.primaryPresent !== false ||
-    !("cleanupErrors" in collector) ||
-    !Array.isArray(collector.cleanupErrors) ||
-    collector.cleanupErrors.length ||
-    !("unresolvedOwnership" in collector) ||
-    !Array.isArray(collector.unresolvedOwnership) ||
-    collector.unresolvedOwnership.length ||
-    !("stdoutSHA256" in collector) ||
-    !("stderrSHA256" in collector)
-  )
-    return false
+  if (!tracer || typeof tracer !== "object" || !("pid" in tracer)) return false
+  if (!collector || typeof collector !== "object" || !("pid" in collector)) return false
+  const exitedCleanly =
+    collector.pid === tracer.pid &&
+    "status" in collector &&
+    collector.status === status &&
+    "signalCode" in collector &&
+    collector.signalCode === null &&
+    "primaryPresent" in collector &&
+    collector.primaryPresent === false
+  const nothingLeftOwned =
+    "cleanupErrors" in collector &&
+    emptyArray(collector.cleanupErrors) &&
+    "unresolvedOwnership" in collector &&
+    emptyArray(collector.unresolvedOwnership)
+  if (!exitedCleanly || !nothingLeftOwned) return false
+  if (!("stdoutSHA256" in collector) || !("stderrSHA256" in collector)) return false
   return (
     collector.stdoutSHA256 === sha256(readFileSync(join(root, "stdout.bin"))) &&
     collector.stderrSHA256 === sha256(readFileSync(join(root, "stderr.bin")))

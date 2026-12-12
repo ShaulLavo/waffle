@@ -36,23 +36,11 @@ async function boundedExit(running: Awaited<ReturnType<FamilyAcceptanceSession["
 
 async function cancellation(session: FamilyAcceptanceSession, duration: string) {
   const running = await session.spawn(request([duration], "/bin/sleep"))
-  let exited = false
-  void running.exit.then(() => {
-    exited = true
-  })
-  const timer = setTimeout(() => {
-    if (!exited) running.interrupt()
-  }, 150)
-  try {
-    await new Promise((resolve) => setTimeout(resolve, 75))
-    assert.equal(exited, false, "long sleep returned before interruption")
-    const exit = await boundedExit(running)
-    assert.equal(exit.status, 130, JSON.stringify(exit))
-  } finally {
-    clearTimeout(timer)
-    if (!exited) running.interrupt()
-    await running.exit
-  }
+  const early = await Promise.race([running.exit, Bun.sleep(150)])
+  assert.equal(early, undefined, "long sleep returned before interruption")
+  await running.interrupt()
+  const exit = await boundedExit(running)
+  assert.equal(exit.status, 130, JSON.stringify(exit))
 }
 
 async function selectedSleep(session: FamilyAcceptanceSession, fetches: string[]) {
@@ -93,10 +81,10 @@ async function selectedSleep(session: FamilyAcceptanceSession, fetches: string[]
   assert.equal(after.exit.status, 0, "interruption poisoned the next launch")
   assert.equal(fetches.length, 1, "aliases reloaded sleep")
   const supervisor = await (await runtime.processes()).ready()
-  assert.ok(
-    Array.from(supervisor.table.values()).every((entry) => entry.request === null),
-    "sleep left a live child",
-  )
+  const liveChildren = Array.from(supervisor.table.values()).filter(
+    (entry) => entry.image.request !== null,
+  ).length
+  assert.equal(liveChildren, 0, "sleep left a live child")
   assert.deepEqual(session.descriptors.inheritable(), [0, 1, 2])
   await handle.remove()
   assert.equal(handle.state.kind, "removed")
@@ -110,8 +98,7 @@ async function selectedSleep(session: FamilyAcceptanceSession, fetches: string[]
       summedWaitMilliseconds: elapsed,
       cancellations: 2,
       sourceFetches: fetches.length,
-      liveChildren: Array.from(supervisor.table.values()).filter((entry) => entry.request !== null)
-        .length,
+      liveChildren,
       inheritedDescriptors: session.descriptors.inheritable(),
       removedPaths: ["/usr/bin/sleep", "/bin/sleep"],
     }),

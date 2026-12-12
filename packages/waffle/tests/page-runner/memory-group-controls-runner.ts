@@ -41,20 +41,21 @@ function originalResults(actual: unknown): void {
 }
 
 export function checkedMemoryGroupControl(result: SuiteResult, mode: Mode): void {
-  if (
-    result.suite !== "memory-group" ||
-    result.required.length !== 1 ||
-    JSON.stringify(result.selected) !== JSON.stringify(result.required) ||
-    result.omitted.length ||
-    !result.runComplete ||
-    result.failures.length ||
-    result.documents.length !== 3 ||
-    !result.documents.every((doc) => doc.doc && doc.cutoff !== null) ||
-    result.ledger.length ||
-    !result.storageRemaining ||
-    result.storageRemaining.length ||
-    result.cleanup.storage.status !== "not-created"
-  )
+  const ranOnlyMemoryGroup =
+    result.suite === "memory-group" &&
+    result.required.length === 1 &&
+    JSON.stringify(result.selected) === JSON.stringify(result.required) &&
+    result.omitted.length === 0 &&
+    result.runComplete
+  const everyDocumentCutOff =
+    result.failures.length === 0 &&
+    result.documents.length === 3 &&
+    result.documents.every((doc) => doc.doc && doc.cutoff !== null)
+  const noStorageLeft =
+    result.ledger.length === 0 &&
+    result.storageRemaining?.length === 0 &&
+    result.cleanup.storage.status === "not-created"
+  if (!ranOnlyMemoryGroup || !everyDocumentCutOff || !noStorageLeft)
     throw new Error(`Memory group ${mode} accounting failed: ${JSON.stringify(result)}`)
   const cleanup = result.cleanup
   if (
