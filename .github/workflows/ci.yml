@@ -231,8 +231,6 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
-              - ".github/workflows/findutils-xargs.yml"
-              - ".github/workflows/coreutils-echo.yml"
               - ".github/actions/program-optimizer/action.yml"
               - "packages/waffle/**"
               - "packages/coreutils/**"
@@ -261,6 +259,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -310,6 +309,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/staged-cache-primitives.ts"
               - "tools/staged-cache-snapshot.ts"
@@ -380,6 +380,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -404,7 +405,6 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
-              - ".github/workflows/findutils-xargs.yml"
               - ".github/actions/program-optimizer/action.yml"
               - "packages/waffle/**"
               - "packages/findutils/**"
@@ -432,6 +432,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -480,6 +481,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -561,6 +563,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
             diffutils:
               - ".github/workflows/ci.yml"
               - ".github/actions/wasi-libc-cache/**"
@@ -588,6 +591,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -647,6 +651,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -709,6 +714,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -753,6 +759,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -795,6 +802,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -924,6 +932,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-notices.ts"
@@ -1131,6 +1140,21 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
+              - ".github/workflows/release.yml"
+              - ".github/actions/wafflify-wasm/**"
+              - "packages/waffle/scripts/build-wafflify.ts"
+              - "packages/waffle/tooling/program-tools-package.ts"
+              - "packages/waffle/prepare.ts"
+              - "packages/waffle/memory/charges.ts"
+              - "packages/waffle/memory/wafflify-limits.ts"
+              - "packages/waffle/memory/wafflify.ts"
+              - "packages/waffle/tests/wafflify.test.ts"
+              - "tools/wafflify-wasm.test.ts"
+              - "tools/program-wafflify.ts"
+              - "packages/waffle/tests/fixtures/n1-wasm-programs.ts"
+              - "packages/waffle/tests/fixtures/wasi-cat.ts"
+              - "packages/waffle/tests/threads-guest-module.ts"
+              - "packages/waffle/core/wasi/preview1-flags.ts"
               # The interrupt pass's differential test runs the TypeScript rewriter it ports, and
               # the CLI's prepared test loads the tool's output through the runtime's prepared path.
               - "packages/waffle/interrupt/**"
@@ -1276,6 +1300,18 @@ jobs:
             packages/waffle/browser/net/network.buffer.sha256
             packages/waffle/browser/net/network.growth.json
           key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
+      - name: Identify Wafflify Wasm inputs
+        id: wafflify-key
+        run: node packages/waffle/scripts/build-wafflify.ts --cache-key >> "$GITHUB_OUTPUT"
+      - name: Cache exact-input Wafflify Wasm
+        uses: actions/cache@v4
+        id: wafflify-artifact
+        with:
+          path: |
+            packages/waffle/interrupt/wafflify.wasm
+            packages/waffle/interrupt/wafflify.sha256
+            packages/waffle/interrupt/wafflify.input-hash
+          key: ${{ steps.wafflify-key.outputs.key }}
       # The staged binary depends only on these inputs, so a change elsewhere restores it instead
       # of compiling, and a change with no relay consumers skips it even on a cache miss.
       - uses: actions/cache@v4
@@ -1310,10 +1346,25 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.network-artifact.outputs.cache-hit != 'true' || steps.wafflify-artifact.outputs.cache-hit != 'true'
         with:
           toolchain: 1.98.1
           targets: wasm32-unknown-unknown
+      - name: Build Wafflify Wasm on a cache miss
+        if: steps.wafflify-artifact.outputs.cache-hit != 'true'
+        run: node packages/waffle/scripts/build-wafflify.ts
+      - name: Verify Wafflify Wasm before upload
+        run: node packages/waffle/scripts/build-wafflify.ts --verify
+      - name: Upload Wafflify Wasm
+        uses: actions/upload-artifact@v4
+        with:
+          name: waffle-wafflify-wasm
+          path: |
+            packages/waffle/interrupt/wafflify.wasm
+            packages/waffle/interrupt/wafflify.sha256
+            packages/waffle/interrupt/wafflify.input-hash
+          if-no-files-found: error
+          retention-days: 7
       - name: Build exact-input network artifact once
         if: steps.network-artifact.outputs.cache-hit != 'true'
         env:
@@ -1418,6 +1469,7 @@ jobs:
         continue-on-error: true
         working-directory: site
         run: bun run test
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -1723,6 +1775,7 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -1828,10 +1881,14 @@ jobs:
       - uses: actions/cache@v4
         if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: checksum-cache
+        # Each post-job save sees every target. Keep Cargo outputs separate, but restore
+        # the small manifests and patched sources with each recipe so Cargo sees their mtimes.
         with:
           path: |
             .build/coreutils-checksums
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/coreutils-checksums
             packages/coreutils/.sources/checksums
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
@@ -2036,7 +2093,9 @@ jobs:
         with:
           path: |
             .build/sed
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/sed
           key: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-${{ hashFiles('bun.lock', 'rust-toolchain.toml', 'packages/sed/Cargo.toml', 'packages/sed/Cargo.lock', 'packages/sed/src/**', 'packages/sed/third-party/**', 'packages/sed/scripts/**', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-
       - name: Verify and restore staged sed snapshot
@@ -2399,7 +2458,7 @@ jobs:
           node tools/program-package.ts pack packages/git-wasi
           GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts
 
-      # findutils-xargs and coreutils-echo (direct same-runner handoff without artifact round-trip)
+      # findutils xargs and coreutils echo (direct same-runner handoff without artifact round-trip)
       - name: Compute exact-input findutils staged cache key
         if: needs.artifacts.outputs.xargs_or_echo == 'true'
         id: findutils-staged-key
@@ -2425,7 +2484,10 @@ jobs:
           path: |
             .build/findutils
             .build/coreutils
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/findutils
+            .build/program-locales/cargo/*/coreutils
           key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/coreutils/vendor/uutils-ls/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-
       - name: Verify and restore staged findutils snapshot
@@ -2502,7 +2564,9 @@ jobs:
         with:
           path: |
             .build/coreutils-utilities
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/coreutils-utilities
             packages/coreutils/.sources/utilities
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-
@@ -2783,6 +2847,7 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -2956,6 +3021,7 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -3357,6 +3423,7 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.wafflify == 'true'
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/wafflify-wasm
       - name: Cache Rust toolchain, Cargo registry and wafflify builds
         uses: actions/cache@v4
         with:
@@ -3364,7 +3431,7 @@ jobs:
             ~/.rustup/toolchains
             ~/.cargo/registry
             crates/target
-          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/wafflify/**', 'crates/wafflify-cli/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/Cargo.toml', 'crates/wafflify/**', 'crates/wafflify-cli/**', 'crates/wafflify-wasm/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -3377,15 +3444,16 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      # One job builds and tests both forms: the native CLI and the wasm32-unknown-unknown core.
+      # cargo test builds the native CLI used below. Shared CI artifacts built the Wasm module.
       - name: Format, lint and test wafflify natively and for wasm32-unknown-unknown
         working-directory: crates
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings
           cargo test --locked -p wafflify -p wafflify-cli
-          cargo clippy --locked -p wafflify --target wasm32-unknown-unknown -- -D warnings
-          cargo build --locked --release -p wafflify --target wasm32-unknown-unknown
+          cargo clippy --locked -p wafflify -p wafflify-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: Compare the shared Wafflify module with the tested native CLI
+        run: WAFFLIFY_EXECUTABLE="$PWD/crates/target/debug/wafflify" bun test tools/wafflify-wasm.test.ts
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
@@ -3544,8 +3612,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.16"
-          STANDARDS_INTEGRITY: "sha512-/9SU/8LPybLMnLeCC6GdVwCpMa5L4/FxQgS4rUuj4ejdMqijNAuQ23f422xqvdJI0+4p8JEjwtDyIS93e5JJ8g=="
+          STANDARDS_VERSION: "0.2.17"
+          STANDARDS_INTEGRITY: "sha512-pTafL0hpHMjaloLz+aDg+EdaxcTXikXo3/3ph1+0Ji2GkiieJF2WkEk/mey1+XZDuAe0J/TRWOZASzBK8w66fA=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"

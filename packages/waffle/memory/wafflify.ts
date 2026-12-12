@@ -1,8 +1,6 @@
 import { pages } from "./platform.js"
 import { GroupPlan, type RuntimeReservations } from "./reservations.js"
-
-/** Linker limit and page reservation for a private tool instance. */
-export const WAFFLIFY_MAXIMUM_PAGES = 4096
+import { WAFFLIFY_MAXIMUM_PAGES } from "./wafflify-limits.js"
 
 export type WafflifyReservations = Pick<RuntimeReservations, "admit">
 const NO_PROCESS = 0

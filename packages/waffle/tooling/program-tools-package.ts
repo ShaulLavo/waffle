@@ -89,13 +89,20 @@ export function packageProgramTools(root: string): void {
   )
 }
 
+/** The source tree retains the producer stamp. Node also needs its own relative module URL. */
+export const WAFFLIFY_ASSETS = {
+  module: "wafflify.wasm",
+  checksum: "wafflify.sha256",
+  inputHash: "wafflify.input-hash",
+} as const
+
 /** A prepared archive has no Rust workspace and never launches a compiler. */
 export function verifyWafflify(root: string): void {
   const digest = createHash("sha256")
-    .update(readFileSync(join(root, "interrupt/wafflify.wasm")))
+    .update(readFileSync(join(root, "interrupt", WAFFLIFY_ASSETS.module)))
     .digest("hex")
   assert.equal(
-    readFileSync(join(root, "interrupt/wafflify.sha256"), "utf8"),
+    readFileSync(join(root, "interrupt", WAFFLIFY_ASSETS.checksum), "utf8"),
     digest,
     "Wafflify artifact checksum mismatch",
   )

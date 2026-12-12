@@ -42,6 +42,7 @@ import {
   type WasiEngineHost,
 } from "./engine-helpers.js"
 export type { RetainedDirRef, WasiEngineHost } from "./engine-helpers.js"
+import { fenceUnmount, type UnmountOptions } from "./engine-unmount.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
 import { VfsLockManager } from "./locks.js"
 import {
@@ -124,14 +125,6 @@ export interface MountDriverOptions {
   readonly createMountPoint?: boolean
 }
 
-/** Options for {@link VfsEngine.unmount}. */
-interface UnmountOptions {
-  /** Detach a referenced mount instead of failing with EBUSY. */
-  readonly detach?: boolean
-  /** Runs inside the mutation, after new references are fenced, when nothing references the mount. */
-  readonly beforeDriverRelease?: () => Promise<void>
-}
-
 export interface VfsEngineOptions {
   readonly tmpfsBudget?: TmpfsBudget
   readonly locks?: VfsLockManager
@@ -150,7 +143,8 @@ export class VfsEngine {
 
   private readonly mounts = new Map<MountId, MountNode>()
   private readonly detachedMounts = new Map<MountId, MountNode>()
-  private readonly driverAttachments = new Map<FilesystemDriver, DriverAttachment>()
+  // Remember release for as long as a caller can supply the same driver again.
+  private readonly driverAttachments = new WeakMap<FilesystemDriver, DriverAttachment>()
   private readonly registeredRoots = new WeakMap<VfsRootedFilesystem, RootedRegistration>()
   private readonly entryBoundRoots = new Set<RootedRegistration>()
   private readonly namespaceListeners = new Set<() => void>()
@@ -363,23 +357,8 @@ export class VfsEngine {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id)
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id")
-      if (node.children.size > 0) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount has active child mounts")
-      }
-      if (node.refCount > 0 && !options?.detach) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)")
-      }
-      // Fence new references BEFORE awaiting flush so ordinary opens cannot pin the mount mid-flush;
-      // if flush fails, reopen admission leaving the mount intact for retries!
-      node.unmounting = true
-      if (node.refCount === 0 && options?.beforeDriverRelease) {
-        try {
-          await options.beforeDriverRelease()
-        } catch (err) {
-          node.unmounting = false
-          throw err
-        }
-      }
+      const commit = fenceUnmount(node, options)
+      if (commit) await commit
       if (node.refCount > 0 && !options?.detach) {
         node.unmounting = false
         throw new VfsErrnoError(Errno.EBUSY, "Mount became busy during unmount")
@@ -1058,6 +1037,9 @@ export class VfsEngine {
 
   private retainDriverAttachment(driver: FilesystemDriver): DriverAttachment {
     let attachment = this.driverAttachments.get(driver)
+    if (attachment?.released) {
+      throw new VfsErrnoError(Errno.EBUSY, "Driver release has started. Mount a fresh driver")
+    }
     if (!attachment) {
       const unsubRollback = driver.onRollback?.(() => {
         this.rollbackSeq++
@@ -1081,7 +1063,6 @@ export class VfsEngine {
     if (attachment.refCount > 0 || attachment.released) return
     attachment.released = true
     attachment.unsubRollback?.()
-    this.driverAttachments.delete(attachment.driver)
     await attachment.driver.release()
   }
 

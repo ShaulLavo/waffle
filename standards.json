@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
-  "minVersion": "0.2.16",
+  "minVersion": "0.2.17",
   "exclude": [
     "**/dist/**",
     "**/.astro/**",
@@ -45,6 +45,8 @@
       "complexity": ["error", { "max": 30, "variant": "modified" }],
       "max-nested-callbacks": ["error", 3],
       "max-depth": ["error", 3],
+      // forEach and for…of are both accepted; the standards preset drops this rule in its next release.
+      "unicorn/no-array-for-each": "off",
       "no-restricted-globals": [
         "error",
         {
