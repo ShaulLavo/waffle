@@ -163,7 +163,6 @@ import {
   typedArrayLength,
   reflectApply,
   SetConstructor,
-  isInstance,
 } from "../proc/intrinsics.ts"
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
@@ -1311,7 +1310,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         memory: () => boundMemory,
         descriptors,
         checkActive,
-        stopped: (error) => isInstance(error, WasiExit) || isInstance(error, RuntimeWorkerSignal),
       })
       process = new ProcessABI({
         memory: () => {
