@@ -123,6 +123,9 @@ class MountTableChangedError extends Error {
   }
 }
 
+/** Delivery state for the owning filesystem, including a possibly delivered wrapper post. */
+export let kernelInitSent: (client: VfsWorkerHostClient | undefined) => boolean
+
 /**
  * Page-side async client for `VfsKernelWorker` (never blocks UI thread, owns no FS tree).
  */
@@ -144,6 +147,9 @@ export class VfsWorkerHostClient {
   private nextId = 1
   private disposed = false
   private initSent = false
+  static {
+    kernelInitSent = (client) => client?.initSent ?? false
+  }
   private admission?: Promise<void>
   private stopping = false
   private fatal: Error | undefined
@@ -1579,14 +1585,15 @@ export class VfsWorkerHostClient {
       Reflect.apply(send, this.worker, [{ ...body, id }, transfer])
     } catch (error) {
       this.pending.delete(id)
-      if (send && !postSendsOrThrows(send)) {
-        if (error !== null && (typeof error === "object" || typeof error === "function")) {
-          ambiguousWorkerSends.add(error)
-          throw error
-        }
-        throw new AmbiguousWorkerSendError(error)
+      if (!send || postSendsOrThrows(send)) {
+        if (body.type === KernelRequestType.INIT) this.initSent = false
+        throw error
       }
-      throw error
+      if (error !== null && (typeof error === "object" || typeof error === "function")) {
+        ambiguousWorkerSends.add(error)
+        throw error
+      }
+      throw new AmbiguousWorkerSendError(error)
     }
     this.onKernelWait?.(this.awaiting, false)
     return reply

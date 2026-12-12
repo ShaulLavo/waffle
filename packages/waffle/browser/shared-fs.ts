@@ -31,7 +31,6 @@ import {
   type ChargedLanes,
 } from "./shared-fs-lanes.js"
 import { bytes, type RuntimeReservations } from "../memory/reservations.js"
-import { runtimeBudgetBytes } from "../memory/runtime-budget.js"
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js"
 import { Errno, isVfsErrnoError } from "../vfs/errno.js"
 import type {
@@ -89,7 +88,11 @@ import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownershi
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js"
 import type { ImageRecord } from "../vfs/kernel/image-record.js"
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js"
-import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js"
+import {
+  kernelInitSent,
+  VfsWorkerHostClient,
+  type KernelEndpointServer,
+} from "../vfs/worker/host-client.js"
 import {
   ReplySendError,
   type Entry,
@@ -230,14 +233,6 @@ export function runtimeKernelWorker<T extends URL | (() => Worker)>(source: T): 
 export function isEmbedderKernel(source: WorkerSource | undefined): boolean {
   if (source === undefined) return false
   return typeof source === "string" || !runtimeKernels.has(source)
-}
-
-/** The shared-memory budget declared when this runtime opened, if it has one. */
-function memoryBudget(reservations: RuntimeReservations | undefined): {
-  readonly memoryBytes?: number
-} {
-  const budget = reservations ? runtimeBudgetBytes(reservations) : null
-  return budget === null ? {} : { memoryBytes: budget }
 }
 
 /**
@@ -450,8 +445,8 @@ export class SharedFilesystem {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
       opfsIo?.mount.opfsPort.close()
       opfsIo?.mount.opfsControl.close()
-      stopAfterFailure(error, () => opfsIo?.stop(false))
       buffers.releaseUnpublished()
+      stopAfterFailure(error, () => opfsIo?.stop(false))
       throw error
     }
     this.kernelWorker = worker
@@ -463,7 +458,7 @@ export class SharedFilesystem {
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
-          ...memoryBudget(this.reservations),
+          ...buffers.kernelMemory(),
           ...(onBusy !== undefined ? { onBusy } : {}),
           ...(ownership?.reloadGraceMs !== undefined
             ? { reloadGraceMs: ownership.reloadGraceMs }
@@ -1331,7 +1326,9 @@ export class SharedFilesystem {
 
   /** An owned kernel awaiting admission has received no backing and need not answer shutdown. */
   cancelUnsentStartup(): void {
-    this.host.cancelUnsentStartup()
+    // A startup failure can reach stopWorkers before the host client exists.
+    this.host?.cancelUnsentStartup()
+    if (!kernelInitSent(this.host)) this.filesystemBuffers.releaseKernelMemory(false)
   }
 
   stopWatches(): void {
@@ -1487,6 +1484,7 @@ export class SharedFilesystem {
     if (this.kernelStopped) return
     if (this.kernelExit) return this.kernelExit
     if (this.opfsStopAttempt) return this.opfsStopAttempt
+    this.cancelUnsentStartup()
     // A failed or unproven OPFS stop leaves the kernel, and the workspace lock it holds, alive
     // (#911): the I/O Worker may still hold the workspace's handles.
     const opfsExit = this.opfsIo?.stop()
@@ -1553,6 +1551,7 @@ export class SharedFilesystem {
 
   private finishKernelStop(): void {
     this.kernelStopped = true
+    this.filesystemBuffers.releaseKernelMemory(this.embedderKernel)
     this.kernelRetirement.resolve()
     this.spareLanes.length = 0
     this.spareSlotTables.length = 0

@@ -1,4 +1,5 @@
 import { issueGraphicsRetention, type GraphicsControlRetention } from "./graphics-retention.js"
+import { ReservationHolders } from "./reservation-holders.js"
 import { withRuntimeBudget } from "./runtime-budget.js"
 import {
   CONTROL_GRANT_BYTES,
@@ -292,7 +293,7 @@ function refundable(holder: Holder, unprovenGroup: boolean): boolean {
 
 export class SharedMemoryLedger {
   private next = 1
-  private readonly holders = new Map<number, Holder>()
+  private readonly holders = new ReservationHolders()
   private readonly sharedGuests: SharedGuestBackings
   private readonly runtimes = new Set<symbol>()
   private readonly weakReceipts = new Map<number, Holder>()
@@ -338,7 +339,7 @@ export class SharedMemoryLedger {
     if (holder.receipts || holder.state === ChargeState.Debt || holder.deferred || holder.unproven)
       return
     if (holder.scope === "shared-guest" && holder.state !== ChargeState.AwaitingCollection) return
-    this.holders.delete(holder.id)
+    this.holders.delete(holder)
     this.sharedGuests.forget(holder)
   }
 
@@ -355,7 +356,7 @@ export class SharedMemoryLedger {
           ? { kind: "fixed", pages: pages(maximum ?? BOUNDED_GROUP_MAXIMUM_PAGES) }
           : { kind: "growable", maximumPages: pages(maximum ?? UNBOUNDED_GROUP_MAXIMUM_PAGES) },
     }
-    return withRuntimeBudget(platform, {
+    const reservations: RuntimeReservations = {
       sizing,
       groups: {
         control: (length) =>
@@ -415,10 +416,18 @@ export class SharedMemoryLedger {
         idle.clear()
         this.disposeRuntime(runtime)
       },
-    })
+    }
+    return withRuntimeBudget(
+      platform,
+      (publish) => {
+        if (!this.runtimes.has(runtime)) throw new Error("Reservation runtime is disposed")
+        return this.holders.subscribe(runtime, publish)
+      },
+      reservations,
+    )
   }
   snapshot(): SharedMemorySnapshot {
-    const reserved = this.total()
+    const reserved = this.holders.reservedBytes
     const budget = this.platform.kind === "bounded" ? this.platform.budgetBytes : null
     const effective = this.effectiveBudget()
     return {
@@ -442,10 +451,10 @@ export class SharedMemoryLedger {
       })),
     }
   }
-  private total(state?: ChargeState): number {
+  private total(state: ChargeState): number {
     let total = 0
     for (const holder of this.holders.values())
-      if (!state || holder.state === state) total += holder.chargedBytes
+      if (holder.state === state) total += holder.chargedBytes
     return total
   }
   private effectiveBudget(): number | null {
@@ -455,7 +464,7 @@ export class SharedMemoryLedger {
   private capacity(requested: number): void {
     const budget = this.effectiveBudget()
     if (budget === null) return
-    const available = Math.max(0, budget - this.total())
+    const available = Math.max(0, budget - this.holders.reservedBytes)
     if (requested <= available) return
     throw new SharedMemoryAdmissionError({
       kind: SharedMemoryRefusalKind.BUDGET,
@@ -472,9 +481,6 @@ export class SharedMemoryLedger {
     declaredBytes: number,
     chargedBytes: number,
     scope: Holder["scope"],
-    value?: SharedArrayBuffer,
-    memory?: WebAssembly.Memory,
-    state: ChargeState = ChargeState.Live,
   ): Holder {
     const holder: Holder = {
       id: this.next++,
@@ -484,21 +490,23 @@ export class SharedMemoryLedger {
       scope,
       declaredBytes,
       chargedBytes,
-      state,
+      state: ChargeState.Live,
       receipts: 0,
       exposed: false,
       deferred: false,
       unproven: false,
-      ...(memory ? { memory: new WeakRef(memory) } : {}),
-      ...(value ? { value: new WeakRef(value) } : {}),
     }
-    this.holders.set(holder.id, holder)
-    if (value) {
-      this.values.set(value, holder)
-      this.registerReceipt(holder, memory ?? value)
-      if (memory) this.values.set(memory, holder)
-    }
+    this.holders.add(holder)
     return holder
+  }
+  private bindBacking(holder: Holder, value: SharedArrayBuffer, memory?: WebAssembly.Memory): void {
+    holder.value = new WeakRef(value)
+    this.values.set(value, holder)
+    if (memory) {
+      holder.memory = new WeakRef(memory)
+      this.values.set(memory, holder)
+    }
+    this.registerReceipt(holder, memory ?? value)
   }
   private promiseCapacity(runtime: symbol, root: SharedArrayBuffer, amount: number): () => void {
     const owner = this.values.get(root)
@@ -524,12 +532,10 @@ export class SharedMemoryLedger {
     try {
       this.registerReceipt(holder, root)
     } catch (error) {
-      this.holders.delete(holder.id)
+      this.holders.delete(holder)
       throw error
     }
-    return () => {
-      if (this.holders.get(holder.id) === holder) this.holders.delete(holder.id)
-    }
+    return () => this.holders.delete(holder)
   }
   private headroom(runtime: symbol, shape: GroupMemoryShape): Headroom {
     const charged = chargeBytes(this.platform, shape)
@@ -544,7 +550,7 @@ export class SharedMemoryLedger {
     if (!headroom) return
     const holder = this.headrooms.get(headroom)
     if (!holder) return
-    this.holders.delete(holder.id)
+    this.holders.delete(holder)
     this.headrooms.delete(headroom)
   }
   private construct<T extends SharedArrayBuffer | WebAssembly.Memory>(
@@ -554,41 +560,34 @@ export class SharedMemoryLedger {
     headroom: Headroom | null,
     create: () => T,
   ): T {
-    this.release(headroom)
     const charged = chargeBytes(this.platform, shape)
-    this.capacity(charged)
-    const provisional = this.record(
-      runtime,
-      label,
-      shape,
-      shapeBytes(shape),
-      charged,
-      label === "memory-group" ? "pooled" : "runtime",
-    )
+    const reserve = () => {
+      this.release(headroom)
+      this.capacity(charged)
+      return this.record(
+        runtime,
+        label,
+        shape,
+        shapeBytes(shape),
+        charged,
+        label === "memory-group" ? "pooled" : "runtime",
+      )
+    }
+    const provisional = headroom ? this.holders.transfer(reserve) : reserve()
     let constructed = false
     try {
       const value = create()
       constructed = true
       const buffer = value instanceof WebAssembly.Memory ? value.buffer : value
       if (!(buffer instanceof SharedArrayBuffer)) throw new TypeError("shared backing required")
-      this.holders.delete(provisional.id)
-      this.record(
-        runtime,
-        label,
-        shape,
-        shapeBytes(shape),
-        charged,
-        provisional.scope,
-        buffer,
-        value instanceof WebAssembly.Memory ? value : undefined,
-      )
+      this.bindBacking(provisional, buffer, value instanceof WebAssembly.Memory ? value : undefined)
       return value
     } catch (error) {
       if (constructed) {
         if (this.holders.has(provisional.id)) provisional.state = ChargeState.Debt
         throw error
       }
-      this.holders.delete(provisional.id)
+      this.holders.delete(provisional)
       if (!(error instanceof RangeError)) throw error
       if (charged === 0)
         throw new SharedMemoryAdmissionError({
@@ -694,7 +693,7 @@ export class SharedMemoryLedger {
       control = this.controlGrant(runtime, plan.controls, stopUnmaps)
     } catch (error) {
       this.release(group)
-      if (guest) this.holders.delete(guest.id)
+      if (guest) this.holders.delete(guest)
       throw error
     }
     let phase: Exclude<AliasAdmission, typeof AliasAdmission.Unclaimed> = AliasAdmission.Admitted
@@ -707,7 +706,7 @@ export class SharedMemoryLedger {
         if (alias && !alias.physicalStop) throw new Error("Shared alias requires physical stop")
         phase = AliasAdmission.Settled
         release()
-        if (guest && (!stopUnmaps || unmapped)) this.holders.delete(guest.id)
+        if (guest && (!stopUnmaps || unmapped)) this.holders.delete(guest)
         else if (guest) {
           guest.unproven = true
           guest.state = ChargeState.Debt
@@ -743,7 +742,7 @@ export class SharedMemoryLedger {
         if (phase !== AliasAdmission.Admitted) return
         phase = AliasAdmission.Settled
         release()
-        if (guest) this.holders.delete(guest.id)
+        if (guest) this.holders.delete(guest)
         control.stopped(true)
         if (alias) {
           alias.admission = AliasAdmission.Settled
@@ -793,17 +792,16 @@ export class SharedMemoryLedger {
             if (retention) existing.state = ChargeState.Debt
             return
           }
-          this.record(
+          const holder = this.record(
             runtime,
             "guest-control",
             { kind: "fixed-buffer", length: bytes(buffer.byteLength) },
             buffer.byteLength,
             charge(buffer.byteLength),
             "runtime",
-            buffer,
-            undefined,
-            retention ? ChargeState.Debt : ChargeState.Live,
           )
+          if (retention) holder.state = ChargeState.Debt
+          this.bindBacking(holder, buffer)
         },
       }
     const shape: BufferShape = { kind: "fixed-buffer", length: bytes(CONTROL_GRANT_BYTES) }
@@ -825,13 +823,30 @@ export class SharedMemoryLedger {
         this.allocations.buffer(stateShape),
       )
     } catch (error) {
-      this.holders.delete(holder.id)
+      this.holders.delete(holder)
       throw error
     }
     const grant: SharedControlGrant = { kind: "bounded", state, limit: CONTROL_GRANT_BYTES }
     const seen = new WeakSet<SharedArrayBuffer>()
     let settled = false
     let received = 0
+    const settle = () => {
+      this.holders.delete(holder)
+      // The grant's state word went only to the stopped Worker. Without exit proof (a memory
+      // group member), its Worker may still map the word.
+      if (stopUnmaps) this.releaseProven(state, runtime, "control")
+      const consumed = consumedControlBytes(grant)
+      if (!consumed) return
+      const debt = this.record(
+        runtime,
+        "guest-control",
+        { kind: "fixed-buffer", length: bytes(consumed) },
+        consumed,
+        charge(consumed),
+        "worker",
+      )
+      debt.state = ChargeState.Debt
+    }
     return {
       retain,
       grant,
@@ -852,21 +867,7 @@ export class SharedMemoryLedger {
           holder.state = ChargeState.Debt
           return
         }
-        this.holders.delete(holder.id)
-        // The grant's state word went only to the stopped Worker. Without exit proof (a memory
-        // group member), its Worker may still map the word.
-        if (stopUnmaps && unmapped) this.releaseProven(state, runtime, "control")
-        const consumed = consumedControlBytes(grant)
-        if (!consumed) return
-        const debt = this.record(
-          runtime,
-          "guest-control",
-          { kind: "fixed-buffer", length: bytes(consumed) },
-          consumed,
-          charge(consumed),
-          "worker",
-        )
-        debt.state = ChargeState.Debt
+        this.holders.transfer(settle)
       },
       failed: () => {
         settled = true
@@ -906,6 +907,7 @@ export class SharedMemoryLedger {
    */
   private disposeRuntime(runtime: symbol): void {
     this.runtimes.delete(runtime)
+    this.holders.detach(runtime)
     this.sharedGuests.disposeRuntime(runtime)
     const owned = Array.from(this.holders.values()).filter(
       (holder) => holder.runtime === runtime && holder.scope !== "shared-guest",
@@ -948,7 +950,7 @@ export class SharedMemoryLedger {
         if (holders.get(holder.id) !== holder) return
         holder.deferred = false
         if (!holder.receipts && holder.state !== ChargeState.Debt && !holder.unproven)
-          holders.delete(holder.id)
+          holders.delete(holder)
       },
       unproven: () => {
         if (holders.get(holder.id) !== holder) return
@@ -970,7 +972,7 @@ export class SharedMemoryLedger {
     this.releaseOwned(holder)
   }
   private releaseOwned(holder: Holder): void {
-    this.holders.delete(holder.id)
+    this.holders.delete(holder)
     holder.state = ChargeState.AwaitingCollection
     // Only page-constructed backing can outlive the release; a promise or headroom has none.
     if (holder.receipts && (holder.value || holder.memory)) this.uncollected.add(holder)
@@ -987,7 +989,7 @@ export class SharedMemoryLedger {
     if (budget === null) return
     // Backing the engine has not reclaimed yet still occupies it, so it counts toward the cap:
     // once collected, its bytes return below the cap instead of being lost to it.
-    const totalChargedBytesAfterRefund = this.total() + this.uncollectedBytes()
+    const totalChargedBytesAfterRefund = this.holders.reservedBytes + this.uncollectedBytes()
     this.ceiling = Math.min(budget, totalChargedBytesAfterRefund)
     this.contradictions.push(Object.freeze({ label, requestedBytes, totalChargedBytesAfterRefund }))
   }

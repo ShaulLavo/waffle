@@ -381,10 +381,11 @@ from the following sources.
   including a page-hosted command root, counts once in the denominator only. The last pid,
   which `stat` also reports as `processes`, is the highest pid the kernel has run a process
   for. The kernel issues pids in order and never reuses them.
-- `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
-  and available, and 0 for the fields Waffle does not count. A page that declares no budget
-  reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
-  per-process limit, not the host's memory.
+- `meminfo` reports the runtime's declared shared-memory budget as `MemTotal`. Each render
+  subtracts the page's current reservations from that budget, with a minimum of zero, then
+  rounds down to whole KiB. `MemFree` and `MemAvailable` both report this amount because Waffle
+  has no estimate of reclaimable memory. Without a declared budget, all three fields report
+  4 GiB, the address space of one wasm32 process. Other memory fields report zero.
 - The filesystem kernel reads `navigator.hardwareConcurrency` once at startup in both
   browsers and Node. On Node 26 this equals `os.availableParallelism()`. `stat` lists one
   `cpuN` row per processor after the aggregate row. Each `cpuinfo` block contains only the

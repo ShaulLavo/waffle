@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
 import linux from "./fixtures/linux-proc-system.json"
-import { SharedFilesystem } from "../browser/shared-fs.js"
+import { SharedFilesystem, VfsKernelWorkerHost, VfsWorkerHostClient } from "../adapter/host.js"
 import {
+  SharedMemoryAdmissionError,
   SharedMemoryLedger,
   bytes,
   declareSharedMemoryPlatform,
@@ -15,10 +16,11 @@ import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import { ProcfsDriver } from "../vfs/procfs.js"
 import type { ProcfsProcessSnapshot } from "../vfs/procfs-files.js"
 import type { ProcfsSystem } from "../vfs/procfs-system.js"
+import { VfsGuestClient } from "../vfs/transport/guest-client.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER } from "../vfs/types.js"
 import { PID_MAX as KERNEL_PID_MAX } from "../proc/identity.js"
-import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
+import type { OwnedKernelInit } from "../vfs/worker/protocol.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
 // `/proc`'s machine-wide files follow Linux's `fs/proc/{uptime,loadavg,stat,meminfo}.c`. The
@@ -72,7 +74,7 @@ function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProc
  * `/proc` over three processes, one running, one sleeping and one a zombie, on `SYSTEM`. The
  * kernel's last pid is 0: it has staged no context, so the listed pids alone name the last one.
  */
-async function machine(ticks = Array<number>(CPUS).fill(0)) {
+async function machine(ticks = Array<number>(CPUS).fill(0), system = SYSTEM) {
   const engine = new VfsEngine()
   await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
   const processes = [process(1, "R"), process(5, "S"), process(9, "Z")]
@@ -92,7 +94,7 @@ async function machine(ticks = Array<number>(CPUS).fill(0)) {
         tasks: processes.length,
       }),
     },
-    { system: SYSTEM },
+    { system },
   )
   await engine.mount({ at: "/proc", driver, createMountPoint: true })
   const open = async (path: string, access: "read" | "write" = "read") => {
@@ -130,7 +132,7 @@ const words = (line: string) => line.trim().split(/\s+/)
 
 /** A `meminfo` line as Linux's `show_val_kb` prints it: a 16-wide label and an 8-wide value. */
 const meminfoLine = (label: string, bytes: number) =>
-  `${label}:`.padEnd(16) + String(bytes / 1024).padStart(8) + " kB"
+  `${label}:`.padEnd(16) + String(Math.floor(bytes / 1024)).padStart(8) + " kB"
 
 test("uptime, loadavg, stat and cpuinfo have Linux's layouts, from the kernel clock and the process list", async () => {
   const m = await machine()
@@ -194,7 +196,7 @@ test("a listed pid stays the last pid after its row is reaped, before the kernel
   expect(await m.text("/proc/stat")).toContain("\nprocesses 9\n")
 })
 
-test("meminfo reports the budget as total, free and available, in Linux's columns and order", async () => {
+test("meminfo without a publisher reports all memory free in Linux's columns and order", async () => {
   const m = await machine()
   const meminfo = await m.text("/proc/meminfo")
   const lines = meminfo.trimEnd().split("\n")
@@ -326,22 +328,27 @@ test("without a page budget, MemTotal is a wasm32 address space, and a budget th
   expect(response).toMatchObject({ ok: false, errno: Errno.EINVAL })
 })
 
-function memoryPlatform(budgetBytes: number | null) {
+function memoryPlatform(budgetBytes: number | null, fixedBuffer = true) {
   if (budgetBytes === null) return declareSharedMemoryPlatform({ kind: "unbounded" })
   return declareSharedMemoryPlatform({
     kind: "bounded",
     budgetBytes: bytes(budgetBytes),
-    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+    counts: { fixedBuffer, sharedMemory: true, privateMemory: true },
   })
 }
 
-async function readMemTotal(reservations: RuntimeReservations) {
+function memoryFilesystem(reservations: RuntimeReservations) {
   const fs = new SharedFilesystem(
     { storage: "memory", worker: new URL("../browser/fs-worker.ts", import.meta.url) },
     undefined,
     reservations,
   )
   cleanup.push(() => fs.dispose())
+  return fs
+}
+
+async function readMemTotal(reservations: RuntimeReservations) {
+  const fs = memoryFilesystem(reservations)
   const meminfo = decoder.decode(await fs.readFile("/proc/meminfo"))
   return meminfo.split("\n")[0]
 }
@@ -357,6 +364,149 @@ test("the page passes its declared memory budget, and /proc/meminfo reports it",
 const smallBudget = 32 * 2 ** 20
 const largeBudget = 6 * 2 ** 30
 
+function memoryFields(data: Uint8Array | undefined) {
+  if (!data) throw new Error("Missing /proc/meminfo")
+  return decoder.decode(data).split("\n").slice(0, 3)
+}
+
+function expectedFields(total: number, reserved: number) {
+  const free = Math.max(0, total - reserved)
+  return [
+    meminfoLine("MemTotal", total),
+    meminfoLine("MemFree", free),
+    meminfoLine("MemAvailable", free),
+  ]
+}
+
+test("meminfo samples once per render across partial reads and resamples on rewind", async () => {
+  let samples = 0
+  const system = { ...SYSTEM, reservedBytes: () => ++samples * 1024 }
+  const m = await machine(undefined, system)
+  const file = await m.open("/proc/meminfo")
+  const buffer = new Uint8Array(4096)
+  const head = await file.read(buffer.subarray(0, 1))
+  expect(head).toBe(1)
+  const tail = await file.read(buffer.subarray(head))
+  expect(memoryFields(buffer.subarray(0, head + tail))).toEqual(expectedFields(MEMORY_BYTES, 1024))
+  expect(samples).toBe(1)
+  await file.seek(0n, "start")
+  const next = await file.read(buffer)
+  expect(memoryFields(buffer.subarray(0, next))).toEqual(expectedFields(MEMORY_BYTES, 2048))
+  expect(samples).toBe(2)
+})
+
+test("meminfo tracks a peer charge, refusal and release when reopened", async () => {
+  const platform = memoryPlatform(smallBudget)
+  const ledger = new SharedMemoryLedger(platform)
+  const owner = ledger.openRuntime(platform)
+  const peer = ledger.openRuntime(memoryPlatform(largeBudget))
+  cleanup.push(
+    () => owner.dispose(),
+    () => peer.dispose(),
+  )
+  const fs = memoryFilesystem(owner)
+  const read = async () => memoryFields(await fs.readFile("/proc/meminfo"))
+  const initial = owner.snapshot()
+  expect(initial.reservedBytes).toBe(initial.holders.reduce((sum, h) => sum + h.declaredBytes, 0))
+  const startup = await read()
+  const length = bytes(4097)
+  const backing = peer.buffer("control", { kind: "fixed-buffer", length })
+  const active = await read()
+  expect(() =>
+    peer.buffer("control", { kind: "fixed-buffer", length: bytes(largeBudget) }),
+  ).toThrow(SharedMemoryAdmissionError)
+  const refused = await read()
+  peer.release("control", backing)
+  peer.release("control", backing)
+  const restored = await read()
+  const baseline = expectedFields(smallBudget, initial.reservedBytes)
+  const charged = expectedFields(smallBudget, initial.reservedBytes + length)
+  expect([startup, active, refused, restored]).toEqual([baseline, charged, charged, baseline])
+})
+
+test("meminfo sees reservations above 4 GiB synchronously on a guest lane", async () => {
+  const platform = memoryPlatform(smallBudget, false)
+  const ledger = new SharedMemoryLedger(platform)
+  const first = ledger.openRuntime(platform)
+  const second = ledger.openRuntime(memoryPlatform(largeBudget, false))
+  cleanup.push(
+    () => first.dispose(),
+    () => second.dispose(),
+  )
+  const small = memoryFilesystem(first)
+  const large = memoryFilesystem(second)
+  const connection = large.fork()
+  const guest = new VfsGuestClient({ ...connection, doorbellPort: connection.port })
+  cleanup.push(() => guest.close())
+  const path = "/proc/meminfo"
+  await guest.readFile(path)
+  const amount = bytes(2 ** 32 + 1)
+  // No page turn between changing the ledger and the independent kernel's read.
+  const refund = first.dataCapacity(small.rootIdentity.sab, amount)
+  expect(memoryFields(guest.readFileSync(path).bytes)).toEqual(expectedFields(largeBudget, amount))
+  expect(memoryFields(await small.readFile(path))).toEqual(expectedFields(smallBudget, amount))
+  refund()
+  expect(memoryFields(guest.readFileSync(path).bytes)).toEqual(expectedFields(largeBudget, 0))
+  expect(memoryFields(await small.readFile(path))).toEqual(expectedFields(smallBudget, 0))
+})
+
+test("meminfo honors the public host adapter's budget without a private counter", async () => {
+  const worker = new Worker(new URL("../browser/fs-worker.ts", import.meta.url), { type: "module" })
+  cleanup.push(() => worker.terminate())
+  const client = await VfsWorkerHostClient.open(
+    {
+      mounts: [
+        { at: "/", type: "tmpfs" },
+        { at: "/proc", type: "procfs", createMountPoint: true },
+      ],
+      memoryBytes: smallBudget,
+    },
+    { worker },
+  )
+  cleanup.push(() => client.dispose())
+  expect("sentInit" in client).toBe(false)
+  expect(memoryFields(await client.readFile("/proc/meminfo"))).toEqual(
+    expectedFields(smallBudget, 0),
+  )
+})
+
+test("meminfo rejects invalid budgets and counters outside a single fixed shared word", async () => {
+  const length = BigUint64Array.BYTES_PER_ELEMENT
+  const view = (size: number) => new BigUint64Array(new SharedArrayBuffer(size))
+  const growable = new SharedArrayBuffer(length, { maxByteLength: length * 2 })
+  const cases: Pick<OwnedKernelInit, "memoryBytes" | "reservedBytes">[] = [
+    { memoryBytes: -1 },
+    { memoryBytes: 1.5 },
+    { memoryBytes: Number.MAX_SAFE_INTEGER + 1 },
+    { reservedBytes: view(length) },
+    { memoryBytes: smallBudget, reservedBytes: view(0) },
+    { memoryBytes: smallBudget, reservedBytes: view(length * 2) },
+    { memoryBytes: smallBudget, reservedBytes: view(length * 2).subarray(1) },
+    { memoryBytes: smallBudget, reservedBytes: new BigUint64Array(growable) },
+  ]
+  for (const memory of cases) {
+    const host = new VfsKernelWorkerHost()
+    cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }))
+    const config: OwnedKernelInit = { mounts: [{ at: "/", type: "tmpfs" }], ...memory }
+    const { response } = await host.handleRequest({ id: 1, type: "init", config })
+    expect(response).toMatchObject({ ok: false, errno: Errno.EINVAL })
+  }
+})
+
+test("meminfo leaves an unbounded handle at 4 GiB after a bounded handle opens", async () => {
+  const platform = memoryPlatform(null)
+  const ledger = new SharedMemoryLedger(platform)
+  const first = ledger.openRuntime(platform)
+  const second = ledger.openRuntime(memoryPlatform(largeBudget))
+  cleanup.push(
+    () => first.dispose(),
+    () => second.dispose(),
+  )
+  const fs = memoryFilesystem(first)
+  expect(first.snapshot().reservedBytes).toBeGreaterThan(0)
+  expect(memoryFields(await fs.readFile("/proc/meminfo"))).toEqual(expectedFields(2 ** 32, 0))
+})
+
 test("MemTotal uses the snapshot supplied by an external reservation adapter", async () => {
   const platform = memoryPlatform(null)
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
@@ -365,7 +515,8 @@ test("MemTotal uses the snapshot supplied by an external reservation adapter", a
     ...reservations,
     snapshot: () => ({ ...reservations.snapshot(), budgetBytes: smallBudget }),
   }
-  expect(await readMemTotal(adapter)).toBe(meminfoLine("MemTotal", smallBudget))
+  const fs = memoryFilesystem(adapter)
+  expect(memoryFields(await fs.readFile("/proc/meminfo"))).toEqual(expectedFields(smallBudget, 0))
 })
 
 for (const [order, firstBudget, secondBudget] of [

@@ -24,15 +24,6 @@ sibling through its task path and check that the leader’s name stays unchanged
 the leader and check that the sibling keeps its name. Compare `comm`, `stat` and `status`
 for both tasks and the process. Repeat through `pthread_setname_np` when available.
 
-## `meminfo` reports the budget, not what is charged
-
-`MemTotal` is the page's declared shared-memory budget, passed once when the kernel starts, and
-`MemFree` and `MemAvailable` equal it. Linux's `si_meminfo` (`meminfo.c`) reports what is in use,
-so `free` here always shows nothing used. The page's reservation ledger knows the charged total.
-Fix: the page posts that total to the kernel whenever a charge changes, on the request path it
-already uses for the kernel, and `meminfo` reports `MemFree` as the budget minus the charged total.
-A page that declares no budget keeps reporting 4 GiB.
-
 ## `cpuinfo` lists only processor numbers
 
 Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU. The browser
