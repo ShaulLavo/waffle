@@ -99,7 +99,9 @@ last snapshot, since a closed page may exit before sending an update.
   through the stopped hook. Caller request accessors are read before admission;
   revocation from an accessor or hook cannot create a new listener or connection.
 - Shutdown sends EOF in one direction; replies can still travel in the other.
-  Full close makes later peer writes fail. Bytes already written precede EOF.
+  After a clean TCP close the first nonempty peer write succeeds and draws a reset. Later
+  writes fail with `EPIPE`. Cancelling a virtual fetch still stops writes immediately. Bytes
+  already written precede EOF.
 - Closing a listener resets queued accepts, which read `ECONNRESET` as in Linux, but does not
   close accepted sockets.
   Closing an accepted socket does not stop its listener.

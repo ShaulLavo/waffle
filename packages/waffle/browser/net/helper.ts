@@ -294,7 +294,7 @@ export class NetHelper {
         failures.push(error)
       }
     }
-    for (const { socket, reset } of sockets) attempt(() => socket.close(reset))
+    for (const retire of sockets) attempt(retire)
     for (const socket of outbound) attempt(() => socket.reset())
     for (const job of fetches) {
       attempt(() => job.controller.abort())
@@ -574,7 +574,7 @@ export class NetHelper {
             void receipt.then(
               () => socket?.consumed(bytes.length),
               (error: unknown) => {
-                socket?.close()
+                socket?.cancel()
                 sink.error(String(error))
               },
             )
@@ -612,7 +612,7 @@ export class NetHelper {
         live = false
         this.sockets.delete(id)
         this.connections.delete(id)
-        ownedSocket.close()
+        ownedSocket.cancel()
       },
     }
   }
@@ -1250,9 +1250,12 @@ export class NetHelper {
     const account = this.reads.get(id)
     this.sockets.delete(id)
     this.reads.delete(id)
-    if ((backlog ?? account?.backlog)?.delete(id)) return { socket, reset: true }
+    // Host-side preview sinks are withdrawn immediately, including on helper disposal.
+    if (this.connections.has(id)) return () => socket.cancel()
+    const pending = (backlog ?? account?.backlog)?.delete(id)
     const read = account?.read ? Atomics.load(account.read, 0) : 0
-    return { socket, reset: account !== undefined && account.delivered !== read }
+    const reset = pending || (account !== undefined && account.delivered !== read)
+    return () => socket.close(reset)
   }
 
   private close(id: number, backlog?: Set<number>): void {
@@ -1266,8 +1269,8 @@ export class NetHelper {
     if (this.closePath(id) || this.closeAbstract(id)) return
     const socket = this.sockets.get(id)
     if (socket) {
-      const { reset } = this.retireSocket(id, socket, backlog)
-      socket.close(reset)
+      const retire = this.retireSocket(id, socket, backlog)
+      retire()
       return
     }
     const outbound = this.outbound.get(id)
