@@ -116,24 +116,21 @@ export function desktopArmed(value: unknown, identity: Identity) {
   assertRetired(armed)
   const state = desktopObservation(armed),
     coverage = desktopObservation({ fairness: armed.coverage })
-  if (
-    !Number.isSafeInteger(state.epoch) ||
-    state.epoch < 1 ||
-    !state.armed ||
-    state.overflow ||
-    coverage.epoch !== state.epoch - 1 ||
-    coverage.armed ||
-    coverage.overflow ||
-    !coverage.slices.some((slice) => slice.draws > 0) ||
-    !coverage.presents.length ||
-    !coverage.queue.length ||
-    coverage.queue.some((sample) => sample.settlement.kind !== "completed") ||
-    !coverage.slices.some((slice) =>
-      ["draw", "finish", "submit", "transferToImageBitmap", "transferFromImageBitmap"].every(
-        (name) => (coverage.native[`${slice.connection}:${name}`]?.count ?? 0) > 0,
-      ),
-    )
+  const stateArmed =
+    Number.isSafeInteger(state.epoch) && state.epoch >= 1 && state.armed && !state.overflow
+  const coverageFromPreviousEpoch =
+    coverage.epoch === state.epoch - 1 && !coverage.armed && !coverage.overflow
+  const coverageWorkCompleted =
+    coverage.slices.some((slice) => slice.draws > 0) &&
+    coverage.presents.length > 0 &&
+    coverage.queue.length > 0 &&
+    coverage.queue.every((sample) => sample.settlement.kind === "completed")
+  const nativeCallsCovered = coverage.slices.some((slice) =>
+    ["draw", "finish", "submit", "transferToImageBitmap", "transferFromImageBitmap"].every(
+      (name) => (coverage.native[`${slice.connection}:${name}`]?.count ?? 0) > 0,
+    ),
   )
+  if (!stateArmed || !coverageFromPreviousEpoch || !coverageWorkCompleted || !nativeCallsCovered)
     throw new Error("Missing desktop native positive coverage/epoch")
   const ready = desktopService(item.ready, identity.caps),
     snapshot = desktopObservation(ready)

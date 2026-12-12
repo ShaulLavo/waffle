@@ -220,21 +220,13 @@ async function runPhase(
   return { result, exit: result.exit, confirmed: completePhase(result) }
 }
 function completePhase(value: unknown): boolean {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    !("exit" in value) ||
-    value.exit !== 0 ||
-    !("runComplete" in value) ||
-    value.runComplete !== true ||
-    !("omitted" in value) ||
-    !Array.isArray(value.omitted) ||
-    value.omitted.length !== 0 ||
-    !("cleanup" in value) ||
-    !value.cleanup ||
-    typeof value.cleanup !== "object"
-  )
-    return false
+  if (!value || typeof value !== "object") return false
+  const runCompletedCleanly =
+    "exit" in value && value.exit === 0 && "runComplete" in value && value.runComplete === true
+  const nothingOmitted =
+    "omitted" in value && Array.isArray(value.omitted) && value.omitted.length === 0
+  if (!runCompletedCleanly || !nothingOmitted) return false
+  if (!("cleanup" in value) || !value.cleanup || typeof value.cleanup !== "object") return false
   const cleanup = value.cleanup
   return ["session", "launcher", "server", "storage", "scratch", "fixture", "callbacks"].every(
     (key) => {

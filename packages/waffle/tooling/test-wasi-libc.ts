@@ -49,6 +49,7 @@ import {
 import {
   buildForkFixtures,
   forkCachedArtifacts,
+  forkProcFixtures,
   optimizeForkArtifact,
   verifyForkArtifactSet,
   verifyForkFixtures,
@@ -319,18 +320,28 @@ function assertCompleted(result: OwnedResult): void {
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
 const nativeComparedFixtures = [
   "libc-posix-wiring",
+  "libc-proc",
   "libc-pipe-fstat",
   "libc-descriptor-io",
   "libc-socket-poll",
+  "libc-socket-unconnected",
+  "libc-socket-refused-connect",
+  "libc-poll-fd-state",
 ] as const
 // The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
 // process object.
 const processComparedFixtures: ReadonlySet<string> = new Set([
   "libc-pipe-fstat",
   "libc-descriptor-io",
+  "libc-poll-fd-state",
 ])
 // The native-compared fixtures that open sockets, so their Waffle build links the sockets object.
-const socketComparedFixtures: ReadonlySet<string> = new Set(["libc-socket-poll"])
+const socketComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-socket-poll",
+  "libc-socket-unconnected",
+  "libc-socket-refused-connect",
+  "libc-poll-fd-state",
+])
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj"
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`
@@ -986,6 +997,9 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
         source,
       ].concat(objects, ["-o", join(root, `${name}.wasm`)]),
     )
+  }
+  for (const name of (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures)) {
+    const source = join(repo, `tests/fixtures/${name}.c`)
     await run([
       process.env.CC ?? "cc",
       "-O2",
@@ -1078,7 +1092,7 @@ async function verifySplitLtoSjljFixtures(): Promise<void> {
 /** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
  * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
 async function runNativeComparedOracles(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat([
+  const compared = (nativeComparedFixtures as readonly string[]).concat(forkProcFixtures, [
     sjljFixture,
     s1bSignalFixture,
     s2aSignalFixture,

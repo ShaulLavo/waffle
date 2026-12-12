@@ -206,6 +206,8 @@ test("regex subset handles anchors, classes, ranges, dot, escapes and quantifier
     ["^$", "", true],
     ["\\$", "cost$", true],
     ["^a?$", "", true],
+    ["^a+$", "aaa", true],
+    ["^a?$", "aaa", false],
     ["^a+$", "", false],
   ]
   for (const [pattern, text, expected] of cases)

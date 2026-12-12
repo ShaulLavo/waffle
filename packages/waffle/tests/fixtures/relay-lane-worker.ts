@@ -6,11 +6,11 @@ import {
   type Stream,
 } from "../../core/descriptors.js"
 import type { EndpointRelay } from "../../core/relay/endpoint.js"
+import type { TerminalOutputConnection } from "../../browser/terminal-output.js"
 import {
+  createRuntimeTerminalCodec,
   installRuntimeTerminals,
-  type TerminalOutputConnection,
-} from "../../browser/terminal-output.js"
-import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js"
+} from "../../browser/runtime-terminals.js"
 import { processBindingOptions } from "../../browser/worker/process-bindings.js"
 import { hostOutputWriter } from "../../browser/worker/stdio.js"
 import {
@@ -210,9 +210,11 @@ function processClient(
     transport,
     descriptors: target.wasi.descriptors,
     // A thread's codec exports terminals through its own owner transport, as a launched one does.
-    codec: createWorkerPipeCodec({
-      fallback: createFilesystemDescriptorCodec(target.fs),
-      ...(tty ? { ttyTransport: tty } : {}),
+    codec: createRuntimeTerminalCodec({
+      fallback: createWorkerPipeCodec({
+        fallback: createFilesystemDescriptorCodec(target.fs),
+        ...(tty ? { ttyTransport: tty } : {}),
+      }),
     }),
     postMessage: (message) => posted.push(message),
     registerRevocation: () => () => {},

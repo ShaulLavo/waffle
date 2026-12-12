@@ -20,6 +20,7 @@
   "include": [
     "*.ts",
     "program-locales/**/*.ts",
+    "wafflify/**/*.ts",
     "../packages/base/src",
     "../packages/coreutils/src/index.ts",
     "../packages/coreutils/scripts/artifacts.ts",
@@ -74,6 +75,8 @@
     "../packages/git-wasi/scripts",
     "../packages/git-wasi/tests",
     "../packages/coreutils/tests/date-wasi.test.ts",
+    "../packages/coreutils/tests/df-capacity.test.ts",
+    "../packages/coreutils/tests/sleep-wasi.test.ts",
     "../packages/coreutils/scripts/build-date.ts",
     "../packages/coreutils/scripts/date-oracle.ts",
     "../packages/coreutils/scripts/date-source.test.ts",

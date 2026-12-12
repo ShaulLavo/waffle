@@ -10,11 +10,18 @@ import type { WorkerPipeBroker } from "../../../proc/worker-pipes.js"
 import type { RuntimeHostIdentity } from "../../process-context.js"
 import { processStartRecord } from "../../process-start.js"
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../../worker/contracts.js"
-import { WorkerMessageType } from "../../worker/message-types.js"
+import { OutputStream, WorkerMessageType } from "../../worker/message-types.js"
+import { WorkerLifetimeType } from "../../../core/worker-exit-lock.js"
 import { claimBootstrapCapabilities } from "../bootstrap-claims.js"
 import type { ProcessFilesystem } from "../contracts.js"
 import type { ProcessOwnerChannel } from "../process-owner.js"
-import type { ImageHost, RuntimeChild, ThreadImageRecord } from "../image-records.js"
+import type {
+  ImageHost,
+  RuntimeChild,
+  SharedGuestImages,
+  ThreadImageRecord,
+} from "../image-records.js"
+import type { ProcessEgress } from "../network-egress.js"
 import type { SocketLaneManager } from "../socket-lanes.js"
 import type { TerminalOutputs } from "../terminal-outputs.js"
 import {
@@ -48,6 +55,8 @@ export interface ThreadLaunchHost {
   readonly reservations: RuntimeReservations
   readonly threadParks: ThreadParkManager
   readonly socketLanes: SocketLaneManager
+  /** The page-owned outbound records: each image runs with its process's. */
+  readonly egress: Pick<ProcessEgress, "of" | "acceptImage">
   readonly filesystem: ProcessFilesystem
   readonly workers: ReadyWorkerPool
   readonly pipes: WorkerPipeBroker
@@ -111,21 +120,10 @@ async function buildThreadImage(
   shared.threadAttachment ??= (name, thread) => threadAttachment(host, main, name, thread)
   const { backing } = shared
   const alias = backing.alias(payload.tid)
-  let ticket: ReturnType<RuntimeReservations["admit"]>
-  try {
-    ticket = host.reservations.admit({
-      pid: payload.pid,
-      executable: main.context.request.executable,
-      guest: { kind: "shared-alias", alias, owner: backing.owner },
-      group: GroupPlan.NONE,
-      connection: true,
-      controls: true,
-    })
-  } catch (error) {
-    alias.abortBeforeTransfer()
-    throw error
-  }
-  const { memory, claim, threadPark } = allocateThreadImageBuffers(host.threadParks, payload.pid)
+  const { ticket, memory, claim, threadPark } = admitThreadImage(host, main, payload, {
+    alias,
+    owner: backing.owner,
+  })
   const record: ThreadImageRecord = {
     tid: payload.tid,
     spawnTicket: payload.ticket,
@@ -184,6 +182,34 @@ async function buildThreadImage(
   }
 }
 
+/**
+ * Charge the image's alias plan and allocate its control buffers. A refusal of either returns the
+ * admission and aborts the alias, which no Worker received.
+ */
+function admitThreadImage(
+  host: ThreadLaunchHost,
+  main: RuntimeChild,
+  payload: ThreadLaunchPayload,
+  { alias, owner }: Pick<SharedGuestImages, "alias"> & Pick<SharedGuestImages["backing"], "owner">,
+) {
+  let ticket: ReturnType<RuntimeReservations["admit"]> | undefined
+  try {
+    ticket = host.reservations.admit({
+      pid: payload.pid,
+      executable: main.context.request.executable,
+      guest: { kind: "shared-alias", alias, owner },
+      group: GroupPlan.NONE,
+      connection: true,
+      controls: true,
+    })
+    return { ticket, ...allocateThreadImageBuffers(host.threadParks, payload.pid) }
+  } catch (error) {
+    ticket?.abort()
+    alias.abortBeforeTransfer()
+    throw error
+  }
+}
+
 /** Post the thread image its start: from here its stop is its own return or its process's. */
 function publishThreadImage(
   host: ThreadLaunchHost,
@@ -231,7 +257,7 @@ function publishThreadImage(
     false,
     sibling,
     record.ownerImage,
-    undefined,
+    host.egress.of(main.context.pid),
     record.threadPark,
   )
 }
@@ -269,7 +295,14 @@ function threadMessage(
     case WorkerMessageType.CLEANUP_ERROR:
       host.processEnded(main, data)
       return
-    default:
+    // WorkerImage observes lifetime and startup. Siblings share the process outcome,
+    // cannot replace it and deliver output through the terminal buffer.
+    case WorkerLifetimeType.REPORT:
+    case WorkerMessageType.PHASE:
+    case WorkerMessageType.DEFAULT_SIGNAL:
+    case WorkerMessageType.REPLACED:
+    case OutputStream.STDOUT:
+    case OutputStream.STDERR:
       return
   }
 }
@@ -339,8 +372,19 @@ async function stopThreadImageNow(
   record: ThreadImageRecord,
 ): Promise<void> {
   const thread = { tid: record.tid }
+  // As main's stop does, an unstarted bootstrap is retired before any of its ports' peers close.
+  await record.workerImage.settleBootstrap()
   record.revocation ??= revokeThread(main, thread)
-  await record.revocation.catch((error) => host.images.report(error))
+  // The revoked owner attachment closed the image to new claims: what it counted is drained.
+  let retired = false
+  await record.revocation.then(
+    () => void (retired = true),
+    (error) => host.images.report(error),
+  )
+  const drain =
+    record.ownerImage === undefined
+      ? undefined
+      : host.images.processOwnerImageDrain(record.ownerImage, () => retired)
   let proven = false
   try {
     await record.alias.stop({
@@ -348,8 +392,11 @@ async function stopThreadImageNow(
       terminate: async () => {
         // A thread that returned has no guest code left to unwind; one its process stops does.
         const returned = record.workerImage.guestEnded
-        await record.workerImage.terminate(returned, undefined, () =>
-          host.images.signalStop(main.context.pid),
+        await record.workerImage.terminate(
+          returned,
+          undefined,
+          () => host.images.signalStop(main.context.pid),
+          drain,
         )
         if (record.ownerImage !== undefined)
           host.images.processOwnerImageStopSettled(record.ownerImage)
@@ -457,6 +504,9 @@ function registerThreadOwner(
       thread: { mainImage, ticket: record.spawnTicket, parkLane: record.threadPark.sab },
     }),
   )
-  if (owner) record.ownerImage = owner.key
+  if (!owner) return undefined
+  record.ownerImage = owner.key
+  // A child the thread spawns takes the process's record, as one main spawns does.
+  host.egress.acceptImage(owner.key, main.identity.pid)
   return owner
 }

@@ -23,20 +23,12 @@ function readLock(): SourceLockShape {
   )
   assert.ok(parsed && typeof parsed === "object" && "upstream" in parsed)
   const upstream = parsed.upstream
-  assert.ok(
-    upstream &&
-      typeof upstream === "object" &&
-      "name" in upstream &&
-      typeof upstream.name === "string" &&
-      "version" in upstream &&
-      typeof upstream.version === "string" &&
-      "revision" in upstream &&
-      typeof upstream.revision === "string" &&
-      "licensePath" in upstream &&
-      typeof upstream.licensePath === "string" &&
-      "licenseSha256" in upstream &&
-      typeof upstream.licenseSha256 === "string",
-  )
+  assert.ok(upstream && typeof upstream === "object")
+  assert.ok("name" in upstream && typeof upstream.name === "string")
+  assert.ok("version" in upstream && typeof upstream.version === "string")
+  assert.ok("revision" in upstream && typeof upstream.revision === "string")
+  assert.ok("licensePath" in upstream && typeof upstream.licensePath === "string")
+  assert.ok("licenseSha256" in upstream && typeof upstream.licenseSha256 === "string")
   return { upstream }
 }
 

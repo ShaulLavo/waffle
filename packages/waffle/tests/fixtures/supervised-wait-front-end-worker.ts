@@ -30,13 +30,13 @@ if (!port) throw new Error("missing owned parent port")
 let checks = 0
 let parks = 0
 const terminal = () => {
-  // The waiter reads its terminal state, then sits in the window before it sleeps.
+  // The first terminal check follows the stop reread. Only the window test holds it here.
   const value = terminalInterrupt(input.outcome)
   checks++
-  if (!input.window || checks !== 1) return value
+  if (checks !== 1) return value
   Atomics.store(input.gate, 0, 1)
   Atomics.notify(input.gate, 0)
-  Atomics.wait(input.gate, 1, 0)
+  if (input.window) Atomics.wait(input.gate, 1, 0)
   return value
 }
 // The outcome word stands in for the fatal interrupt word here. The front-end's fatal check does

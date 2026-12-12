@@ -8,6 +8,7 @@ import {
   ProcessKindWord,
   ProcessRow,
   PROCESS_CONTEXT,
+  PROCESS_MEMORY_PAGES,
   PROCESS_ID,
   PROCESS_KIND,
   PROCESS_PARENT,
@@ -18,6 +19,7 @@ import {
   RunState,
   phaseToken,
 } from "./admission.js"
+import { readMemoryPages } from "./memory-pages.js"
 import { slotTable, slotToken, slotWord, type SlotTable } from "./state.js"
 import { atomicsLoad, objectFreeze } from "../intrinsics.ts"
 
@@ -40,10 +42,13 @@ export interface ProcRow {
   readonly state: ProcState
   /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
+  readonly memoryPages: number
   /** Every word the capture read, compared whole by `procRowCurrent`. */
   readonly words: readonly bigint[]
 }
 
+/** Token and outcome precede the PID-tagged fields. */
+const CAPTURE_HEADER_WORDS = 2
 const CAPTURED_WORDS = [
   0,
   ProcessRow.OUTCOME,
@@ -52,6 +57,7 @@ const CAPTURED_WORDS = [
   PROCESS_SID,
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
+  PROCESS_MEMORY_PAGES,
 ] as const
 
 function rowWords(table: SlotTable, slot: number): bigint[] {
@@ -59,9 +65,14 @@ function rowWords(table: SlotTable, slot: number): bigint[] {
   return CAPTURED_WORDS.map((index) => atomicsLoad(table.words, base + index))
 }
 
-function isAnchor(table: SlotTable, slot: number, pid: number): boolean {
+function isAnchor(
+  table: SlotTable,
+  slot: number,
+  pid: number,
+  token = slotToken(table, slot),
+): boolean {
   return (
-    slotToken(table, slot) === phaseToken(pid, RowPhase.LIVE) &&
+    token === phaseToken(pid, RowPhase.LIVE) &&
     slotWord(table, slot, PROCESS_ID, pid) === pid &&
     slotWord(table, slot, PROCESS_KIND, pid) === ProcessKindWord.LEADER
   )
@@ -81,19 +92,18 @@ function stateOf(outcome: bigint, runState: number): ProcState {
 }
 
 function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | undefined {
-  const [token, outcome, parent, pgid, sid, runState, context] = words as [
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-  ]
-  if (token !== phaseToken(pid, RowPhase.LIVE)) return undefined
-  const fields = [parent, pgid, sid, runState, context].map((word) => tagged(word, pid))
-  if (fields.some((value) => value === undefined)) return undefined
-  const [ppid, group, session, run, key] = fields as number[]
+  const [token, outcome] = words
+  if (token !== phaseToken(pid, RowPhase.LIVE) || outcome === undefined) return undefined
+  const fields: number[] = []
+  for (let i = CAPTURE_HEADER_WORDS; i < words.length; i++) {
+    const value =
+      CAPTURED_WORDS[i] === PROCESS_MEMORY_PAGES
+        ? readMemoryPages(words[i]!, pid)
+        : tagged(words[i]!, pid)
+    if (value === undefined) return undefined
+    fields.push(value)
+  }
+  const [ppid, group, session, run, key, pages] = fields
   return {
     slot,
     pid,
@@ -102,6 +112,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     sid: session!,
     state: stateOf(outcome, run!),
     context: key!,
+    memoryPages: pages!,
     words,
   }
 }
@@ -135,4 +146,27 @@ export function captureProcRow(directory: SharedArrayBuffer, pid: number): ProcR
 export function procRowCurrent(directory: SharedArrayBuffer, row: ProcRow): boolean {
   const now = rowWords(slotTable(directory, false), row.slot)
   return now.every((word, index) => word === row.words[index])
+}
+
+/**
+ * A fork child leaves the filesystem before its reserved row goes live. Read the token once:
+ * the reservation protects the child's pid, then publication protects its context. Scanning
+ * the two phases separately could miss both during that transition.
+ */
+export function collectProcIdentities(
+  directory: SharedArrayBuffer,
+  contexts: Set<number>,
+  reserved: Set<number>,
+): void {
+  const table = slotTable(directory, false)
+  for (let slot = 0; slot < table.used; slot++) {
+    const token = slotToken(table, slot)
+    const pid = Number(token >> 32n)
+    if (pid <= 0) continue
+    if (token === phaseToken(pid, RowPhase.RESERVED)) reserved.add(pid)
+    // Only a published leader supplies a process identity. Thread rows cannot keep one.
+    if (!isAnchor(table, slot, pid, token)) continue
+    const context = slotWord(table, slot, PROCESS_CONTEXT, pid)
+    if (context !== undefined) contexts.add(context)
+  }
 }

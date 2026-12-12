@@ -20,31 +20,29 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("waffle-reactor-cwd-control")?.status, "standalone-stock-wasi")
   assert.equal(byId.get("waffle-proof-c-command-cwd")?.status, "shared-crt")
   assert.equal(byId.get("waffle-proof-rust-command-cwd")?.status, "shared-crt")
-  const tarRoute = byId.get("tar-libarchive-c")
-  assert.equal(tarRoute?.producer, "c-command")
-  assert.equal(tarRoute?.status, "shared-crt")
-  if (tarRoute?.status === "shared-crt") {
-    assert.equal(tarRoute.linkedAdmission, "waffle-command-cwd.o")
+  for (const id of ["tar-libarchive-c", "git-wasi-upstream-c"]) {
+    const route = byId.get(id)
+    assert.equal(route?.producer, "c-command", id)
+    assert.ok(route?.status === "shared-crt", id)
+    assert.equal(route.linkedAdmission, "waffle-command-cwd.o", id)
   }
-  const gitWasiRoute = byId.get("git-wasi-upstream-c")
-  assert.equal(gitWasiRoute?.producer, "c-command")
-  assert.equal(gitWasiRoute?.status, "shared-crt")
-  if (gitWasiRoute?.status === "shared-crt") {
-    assert.equal(gitWasiRoute.linkedAdmission, "waffle-command-cwd.o")
+  for (const id of [
+    "coreutils-utilities-crate-rust",
+    "coreutils-file-ops-rust",
+    "coreutils-ls-rust",
+    "coreutils-sort-uniq-rust",
+    "coreutils-which-rust",
+    "coreutils-env-rust",
+    "coreutils-checksums-crate-rust",
+    "coreutils-cut-crate-rust",
+    "coreutils-wc-crate-rust",
+    "coreutils-date-crate-rust",
+    "coreutils-clear-ncurses-c",
+    "coreutils-stateless-crates-rust",
+  ]) {
+    assert.equal(byId.get(id)?.status, "shared-crt", id)
   }
-  assert.equal(byId.get("coreutils-utilities-crate-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-file-ops-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-ls-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-sort-uniq-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-which-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-env-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-checksums-crate-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-cut-crate-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-wc-crate-rust")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-date-crate-rust")?.status, "shared-crt")
   assert.equal(byId.get("coreutils-clear-ncurses-c")?.producer, "c-command")
-  assert.equal(byId.get("coreutils-clear-ncurses-c")?.status, "shared-crt")
-  assert.equal(byId.get("coreutils-stateless-crates-rust")?.status, "shared-crt")
   assert.deepEqual(byId.get("coreutils-stateless-crates-rust")?.commands, ["echo", "tr"])
   for (const draftId of [
     "coreutils-tee-crate-rust",
