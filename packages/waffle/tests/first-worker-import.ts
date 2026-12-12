@@ -19,6 +19,7 @@ import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
 import { ProcessReplaced } from "../proc/exec.js"
 import { ExecutionUnwind } from "../core/unwind.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js"
+import { memoryPublisher } from "../proc/directory/memory-pages.js"
 import * as processIntrinsics from "../proc/intrinsics.ts"
 import { controlLoad, controlWait } from "../proc/control.js"
 import { readFileSync } from "node:fs"
@@ -100,6 +101,7 @@ export async function failFirstWorkerImport(
     Atomics,
     TextEncoder,
     directoryState,
+    memoryPublisher,
     isCollectedProcess,
     wakeDirectory,
     controlLoad,
