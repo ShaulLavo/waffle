@@ -1174,6 +1174,17 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       setSnapshotBytes: (bytes) => memorySampler?.setExtraBytes(bytes),
       onForkRestore: () => signalDispatcher?.resetCritical(),
     })
+    // Thread failures count from the grant, but CPU accounting starts only at guest entry.
+    const startClock = () => {
+      if (req.parkLane && req.processOwner)
+        stopClock = startWorkerClock(
+          req.parkLane,
+          req.filesystem.laneId,
+          req.processOwner.doorbell,
+          req.processOwner.kick,
+          perfNow,
+        )
+    }
     const enter = () => {
       checkFatal()
       if (!started) {
@@ -1182,14 +1193,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         else if (outcome) committed = markStarted(outcome)
         if (!committed) checkFatal()
         started = true
-        if (req.parkLane && req.processOwner)
-          stopClock = startWorkerClock(
-            req.parkLane,
-            req.filesystem.laneId,
-            req.processOwner.doorbell,
-            req.processOwner.kick,
-            perfNow,
-          )
+        startClock()
       }
       parkWhileJobStopped()
       checkFatal()
@@ -1440,7 +1444,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
             reportStarted: () => postToHost({ type: WorkerMessageType.THREAD_STARTED }),
             checkFatal,
             entering: () => {
-              started = true
+              startClock()
               parkWhileJobStopped()
               checkFatal()
             },

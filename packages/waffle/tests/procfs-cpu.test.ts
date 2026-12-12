@@ -14,13 +14,15 @@ import {
 import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
 import { atomicsWait } from "../proc/intrinsics/core.js"
 import { allocateOwnerRequestArea } from "../proc/owner/lane.js"
-import { OwnerControlType } from "../proc/owner/message-types.js"
+import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
+import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.js"
 import { imageUsage } from "../proc/owner/procfs.js"
 import { serveExecCommit } from "../proc/owner/signals.js"
 import { WaitIdOptions, WaitIdType } from "../proc/types.js"
 import { ProcLoad } from "../vfs/kernel/proc-load.js"
 import { ProcfsSource } from "../vfs/kernel/procfs-source.js"
 import { procRows } from "./fixtures/proc-rows.js"
+import { eventually, TEST_CAP_MS } from "./fixtures/relay-lanes.js"
 import { makeS2a2OwnerEnv, mountS2a2OwnerService } from "./fixtures/s2a2-harness.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
@@ -53,28 +55,48 @@ test("a worker carries fractions across waits and excludes parked wall time", ()
   expect(Atomics.load(parkLaneUserTicks(lane), 0)).toBe(2)
 })
 
-test("owner retirement drains a thread before its last doorbell and drops the lane", () => {
-  const env = makeS2a2OwnerEnv()
-  const main = new SharedArrayBuffer(PARK_LANE_BYTES)
-  const thread = new SharedArrayBuffer(PARK_LANE_BYTES)
-  const { service } = mountS2a2OwnerService(env, { parkLane: main, includeTtyTable: true })
-  cleanup.push(() => service.stop())
-  service.handle({
-    type: OwnerControlType.ADMIT_THREAD,
-    key: 3,
-    mainImage: 2,
-    parkLane: thread,
-    ...allocateOwnerRequestArea(),
-  })
-  const ticks = () => captureProcRow(env.root.directory, env.root.pid)?.userTicks
-  Atomics.store(parkLaneUserTicks(thread), 0, 11)
-  service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: 3 })
-  expect(ticks()).toBe(11)
-  Atomics.store(parkLaneUserTicks(thread), 0, 25)
-  Atomics.store(parkLaneUserTicks(main), 0, 7)
-  service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: 2 })
-  expect(ticks()).toBe(18)
-})
+test(
+  "owner retirement drains a thread before its last doorbell and drops the lane",
+  async () => {
+    const env = makeS2a2OwnerEnv()
+    const main = new SharedArrayBuffer(PARK_LANE_BYTES)
+    const thread = new SharedArrayBuffer(PARK_LANE_BYTES)
+    const { service, messages } = mountS2a2OwnerService(env, {
+      parkLane: main,
+      includeTtyTable: true,
+    })
+    cleanup.push(() => service.stop())
+    const launch = () => messages.find((message) => message.type === OwnerPageType.THREAD_LAUNCH)
+    const spawn = env.guestLane.publish(encodeOwnerThreadSpawn(0))
+    await eventually(
+      () => launch() !== undefined || env.guestLane.result(spawn) !== undefined,
+      true,
+    )
+    const request = launch()
+    if (!request) throw new Error("thread spawn did not request an image")
+    const { mainImage, ticket, tid } = request.payload
+    const threadImage = 3
+    service.handle({
+      type: OwnerControlType.ADMIT_THREAD,
+      key: threadImage,
+      mainImage,
+      ticket,
+      parkLane: thread,
+      ...allocateOwnerRequestArea(),
+    })
+    service.handle({ type: OwnerControlType.THREAD_READY, key: threadImage })
+    await eventually(() => env.guestLane.result(spawn), tid)
+    const ticks = () => captureProcRow(env.root.directory, env.root.pid)?.userTicks
+    Atomics.store(parkLaneUserTicks(thread), 0, 11)
+    service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: threadImage })
+    expect(ticks()).toBe(11)
+    Atomics.store(parkLaneUserTicks(thread), 0, 25)
+    Atomics.store(parkLaneUserTicks(main), 0, 7)
+    service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: mainImage })
+    expect(ticks()).toBe(18)
+  },
+  TEST_CAP_MS,
+)
 
 test("typed thread rows charge their logical process even with separate memories", () => {
   const rows = procRows(1, 1)

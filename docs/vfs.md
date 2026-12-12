@@ -345,9 +345,12 @@ from the following sources.
   fifteen-minute averages with Linux's exponential decay. A delayed sample uses the current
   count for the elapsed intervals. The current numerator and `stat`'s `procs_running` count
   each executing thread once. A synchronous wait, including a blocked network call, stops
-  that thread contributing to load. Each process with no active guest still counts once in
-  the denominator. A host command without a guest park lane contributes no runnable task. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
-  has run a process for; pids are issued in order and never reused, so it never goes down.
+  that thread contributing to load. A guest reading these files waits for the filesystem
+  reply, so the running count can be zero even for the reader. An asynchronous adapter
+  waiting on a JavaScript promise still counts as runnable. A process with no active guest,
+  including a page-hosted command root, counts once in the denominator only. The last pid,
+  which `stat` also reports as `processes`, is the highest pid the kernel has run a process
+  for. The kernel issues pids in order and never reuses them.
 - `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
