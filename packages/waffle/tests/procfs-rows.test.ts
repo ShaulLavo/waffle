@@ -274,7 +274,7 @@ async function heldLinks() {
     const fd = k.table.getProcess(FIRST)!.fds.install(ofd)
     links.push(await hold(fds, String(fd), access, "/target"))
   }
-  return { k, driver, fds, exe, links }
+  return { k, driver, dir, fds, exe, links }
 }
 
 test("exe reports size zero and readlink still returns the full path", async () => {
@@ -395,6 +395,33 @@ test("held links distinguish a zombie from a reaped process", async () => {
   k.rows.reap(k.child)
   await check(linuxLinks[5]!)
   expect(await k.errno({ type: "readlink", path: `/proc/${CHILD}/exe` })).toBe(Errno.ENOENT)
+})
+
+test("a held fd directory counts open descriptors and loses its task on reap", async () => {
+  const { k, fds, links, dir } = await heldLinks()
+  const rows: string[] = []
+  const path = `/proc/${CHILD}/fd`
+  const checkCount = async (count: number) => {
+    const size = BigInt(count)
+    expect((await k.engine.statPath(path)).size).toBe(size)
+    expect((await fds.stat()).size).toBe(size)
+    expect(await fds.seek(0n, "end")).toBe(0n)
+  }
+  await checkCount(links.length)
+  k.table.requireProcess(FIRST).fds.close(Number(links[0]!.name))
+  await checkCount(links.length - 1)
+  rows.push("live count")
+  k.rows.exit(k.child)
+  rows.push(`zombie ${(await fds.stat()).size}`)
+  k.rows.reap(k.child)
+  await expect(fds.stat()).rejects.toMatchObject({ errno: Errno.ENOENT })
+  expect(await dir.stat()).toMatchObject({ uid: 0, gid: 0, size: 0n })
+  expect(await fds.seek(0n, "end")).toBe(0n)
+  rows.push("reaped ENOENT root")
+  const expected = await Bun.file(
+    new URL("./fixtures/procfs-fd-stat.expected", import.meta.url),
+  ).text()
+  expect(rows.join("\n") + "\n").toBe(expected)
 })
 
 test("a zombie's fd directory is empty even mid-listing and fails ENOENT after reap", async () => {

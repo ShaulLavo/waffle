@@ -266,14 +266,14 @@ export class ProcfsDriver implements FilesystemDriver {
     const binding = this.requireBinding(inode)
     const proc = this.hooks.getProcess(binding.pid, context)
     const shape = ENTRY_SHAPES[binding.tag]
-    // Linux's pid_getattr falls back to root for directories. Files and links instead use
+    // Linux's pid_getattr falls back to root for the pid directory alone. Files and links use
     // generic_fillattr on the inode whose owner proc_pid_make_inode recorded.
-    if (proc) return this.shapedRecord(inode, shape, proc.uid, proc.gid, proc.image)
+    if (proc) return this.liveRecord(inode, binding.tag, proc)
     const owner = this.held.get(inode)
     if (owner) return this.shapedRecord(inode, shape, owner.uid, owner.gid, GONE_VERSION)
-    if (shape.kind === NodeKinds.DIRECTORY)
+    if (binding.tag === "dir")
       return this.shapedRecord(inode, shape, ROOT_ID, ROOT_ID, GONE_VERSION)
-    throw new VfsErrnoError(Errno.ENOENT, "Process inode is no longer held")
+    throw new VfsErrnoError(Errno.ENOENT, "Process entry no longer exists")
   }
 
   async readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
@@ -310,8 +310,8 @@ export class ProcfsDriver implements FilesystemDriver {
 
   /**
    * `status`, `stat`, `statm` and `comm` are Linux `seq_file`s, whose `seq_lseek` refuses
-   * `SEEK_END`. `cmdline` and the directories use `generic_file_llseek`, which seeks from their
-   * size of 0. Each machine-wide entry says which it is.
+   * `SEEK_END`. `cmdline` and the directories use `generic_file_llseek`, which seeks from the
+   * inode size of 0, even when stat reports a descriptor count. Each machine-wide entry says which it is.
    */
   isSequenceFile(inode: InodeId): boolean {
     const system = systemEntry(inode)
@@ -483,7 +483,7 @@ export class ProcfsDriver implements FilesystemDriver {
     if (!proc) return undefined
     const ino = encodeProcIno(pid, "dir", 0)
     return {
-      inode: this.shapedRecord(ino, ENTRY_SHAPES.dir, proc.uid, proc.gid, proc.image),
+      inode: this.liveRecord(ino, "dir", proc),
       entryVersion: `proc:pid:${pid}`,
     }
   }
@@ -535,7 +535,7 @@ export class ProcfsDriver implements FilesystemDriver {
     if (!tag) return undefined
     const ino = encodeProcIno(proc.pid, tag, 0)
     return {
-      inode: this.shapedRecord(ino, ENTRY_SHAPES[tag], proc.uid, proc.gid, proc.image),
+      inode: this.liveRecord(ino, tag, proc),
       entryVersion: `proc:${proc.pid}:${tag}`,
     }
   }
@@ -548,9 +548,16 @@ export class ProcfsDriver implements FilesystemDriver {
     if (!entry) return undefined
     const ino = fdIno(proc.pid, entry)
     return {
-      inode: this.shapedRecord(ino, ENTRY_SHAPES.fd_entry, proc.uid, proc.gid, proc.image),
+      inode: this.liveRecord(ino, "fd_entry", proc),
       entryVersion: `proc:${proc.pid}:fd:${fdNum}`,
     }
+  }
+
+  /** Like Linux proc_fd_getattr, count open descriptors from the current snapshot. */
+  private liveRecord(ino: InodeId, tag: ProcTag, proc: ProcfsProcessSnapshot): InodeRecord {
+    const shape = ENTRY_SHAPES[tag]
+    const size = tag === "fd_dir" ? BigInt(proc.fds.length) : shape.size
+    return this.shapedRecord(ino, shape, proc.uid, proc.gid, proc.image, size)
   }
 
   private shapedRecord(
@@ -559,6 +566,7 @@ export class ProcfsDriver implements FilesystemDriver {
     uid: number,
     gid: number,
     version: bigint,
+    size = shape.size ?? 0n,
   ): InodeRecord {
     // Like pid_revalidate, refresh the shared inode when a lookup or stat sees new credentials.
     const held = this.held.get(ino)
@@ -566,7 +574,7 @@ export class ProcfsDriver implements FilesystemDriver {
       held.uid = uid
       held.gid = gid
     }
-    const { kind, nlink, magicLink, size = 0n } = shape
+    const { kind, nlink, magicLink } = shape
     const mode = typeof shape.mode === "number" ? shape.mode : shape.mode(ino)
     return this.makeRecord(ino, kind, mode, uid, gid, size, nlink, version, magicLink)
   }

@@ -7,6 +7,7 @@ import { absoluteLockRange, LockStyle, taskLessLockOwner, type VfsLockManager } 
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js"
 import {
   WatchChangeKind,
+  DriverKind,
   MutationKind,
   BLOCK_SIZE,
   MAX_FILE_SIZE,
@@ -609,6 +610,8 @@ async function seekTarget(
 ): Promise<bigint> {
   if (whence === SeekWhence.Current) return shared.offset + offset
   if (whence !== SeekWhence.End) return offset
+  // proc_fd_getattr supplies a count for stat only. Linux seeks against i_size, still zero.
+  if (shared.directory && shared.mount.driver.kind === DriverKind.PROCFS) return offset
   if (shared.mount.driver.isSequenceFile?.(shared.inode))
     throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
   const { size } = await shared.mount.driver.getattr(caller, shared.inode)
