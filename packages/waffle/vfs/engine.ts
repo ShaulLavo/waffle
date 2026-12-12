@@ -607,7 +607,7 @@ export class VfsEngine {
   private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
     this.retainMountRef(mount.id)
     try {
-      retainWalkedInode(mount.driver, inode.ino)
+      retainWalkedInode(mount.driver, inode)
       try {
         return (await useWalkedInode(mount.driver.readlink(caller, inode.ino))).target
       } finally {
@@ -1547,7 +1547,7 @@ export class VfsEngine {
     let inodeRetained = false
     let admission: DescriptionAdmission | undefined
     try {
-      retainWalkedInode(target.mount.driver, target.inode.ino)
+      retainWalkedInode(target.mount.driver, target.inode)
       inodeRetained = true
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino))
