@@ -713,7 +713,10 @@ applies its explicit `cwd` and descriptor bindings.
 - `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
   (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
   named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the
-  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked.
+  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked. An own-memory
+  member's child inherits from the leader while its row is retained. If collection wins
+  before inheritance finishes, the child starts with default dispositions and an empty mask
+  unless the spawn supplies an explicit mask.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned

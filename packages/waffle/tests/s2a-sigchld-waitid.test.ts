@@ -53,11 +53,13 @@ import {
   SIGNAL_SEALED,
   SignalDisposition,
   signalDisposition,
+  signalMask,
+  type SpawnSignalInit,
   SignalMaskHow,
   takeSignalWithInfo,
   SignalClaim,
 } from "../proc/signals.js"
-import { ProcessErrno, Signal, WaitIdOptions, WaitIdType } from "../proc/types.js"
+import { ProcessErrno, ProcessError, Signal, WaitIdOptions, WaitIdType } from "../proc/types.js"
 import { WorkerProcessClient } from "../proc/worker-client.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts"
 import { TestVfs } from "./vfs-test-fs.js"
@@ -363,6 +365,109 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     }
   })
 
+  test.each([undefined, 1n << BigInt(Signal.SIGUSR1 - 1)])(
+    "a member can spawn when waitid collects its confirmed leader during signal inheritance (mask %s)",
+    (override) => {
+      const env = makeS2a2OwnerEnv({ capacity: 5 })
+      const leader = spawnChildRow(env, { newJob: true })
+      const { job, jobSlot } = leader.state
+      const member = reserveDirectorySpawn(
+        leader.handle,
+        env.identities.pid(),
+        job,
+        env.root.pid,
+        jobSlot,
+        false,
+        "independent",
+        "thread",
+      )
+      const image = { ...env.image, handle: leader.handle }
+      const blocked = 1n << BigInt(Signal.SIGUSR2 - 1)
+      serveGuestSignalMask(image, SignalMaskHow.BLOCK, blocked)
+      serveGuestSignalDisposition(image, Signal.SIGINT, SignalDisposition.IGNORE)
+      serveGuestSignalDisposition(image, Signal.SIGTERM, SignalDisposition.IGNORE)
+      claimOutcome(leader.state.signals.outcome, { kind: "exited", code: 7 })
+      returnDirectoryProcess(leader.handle)
+      serveChildConfirmed(image.root, leader.handle.slot, leader.pid)
+      expect(controlLoad(leader.state.jobConfirmed)).toBe(1)
+      expect(controlLoad(leader.state.confirmed)).toBe(1)
+      expect(controlLoad(leader.state.jobPending)).toBe(1)
+
+      const spawn = (signalInit: SpawnSignalInit) =>
+        directoryState(
+          reserveDirectorySpawn(
+            member,
+            env.identities.pid(),
+            job,
+            env.root.pid,
+            jobSlot,
+            false,
+            "independent",
+            "process",
+            undefined,
+            { signalInit },
+          ),
+        )
+      const unrelated = new ProcessError(ProcessErrno.SRCH, "unrelated lookup failed")
+      const failingPolicy: SpawnSignalInit = {
+        get inheritIgnored(): boolean {
+          throw unrelated
+        },
+      }
+      expect(() => spawn(failingPolicy)).toThrow(unrelated)
+      expect(controlLoad(leader.state.jobPending)).toBe(1)
+
+      const retained = spawn({
+        inheritIgnored: true,
+        signalDefault: 1n << BigInt(Signal.SIGTERM - 1),
+      })
+      expect(signalMask(retained.signals.signalState)).toBe(blocked)
+      expect(signalDisposition(retained.signals.signalState, Signal.SIGINT)).toBe(
+        SignalDisposition.IGNORE,
+      )
+      expect(signalDisposition(retained.signals.signalState, Signal.SIGTERM)).toBe(
+        SignalDisposition.DEFAULT,
+      )
+
+      // The spawn has resolved the leader before it consults the inheritance policy.
+      // The leader's parent can consume its exit from another guest at this point.
+      const child = spawn({
+        signalMask: override,
+        get inheritIgnored() {
+          const exit = waitIdDirectory(
+            env.root.directory,
+            env.root.pid,
+            WaitIdType.P_PID,
+            leader.pid,
+            WaitIdOptions.WEXITED,
+            () => 0,
+            () => {},
+          )
+          expect(exit).toMatchObject({ pid: leader.pid, status: 7 })
+          return true
+        },
+      })
+      expect(findDirectoryProcess(env.root, leader.pid)).toBeUndefined()
+      expect(child.parentPid).toBe(member.pid)
+      expect(signalMask(child.signals.signalState)).toBe(override ?? 0n)
+      expect(signalDisposition(child.signals.signalState, Signal.SIGINT)).toBe(
+        SignalDisposition.DEFAULT,
+      )
+      expect(signalDisposition(child.signals.signalState, Signal.SIGTERM)).toBe(
+        SignalDisposition.DEFAULT,
+      )
+      expect(controlLoad(child.jobPending)).toBe(3)
+
+      // Reusing the leader's slot cannot resurrect any inherited state.
+      const next = spawn({ inheritIgnored: true })
+      expect(next.slot).toBe(leader.handle.slot)
+      expect(signalMask(next.signals.signalState)).toBe(0n)
+      expect(signalDisposition(next.signals.signalState, Signal.SIGINT)).toBe(
+        SignalDisposition.DEFAULT,
+      )
+    },
+  )
+
   test("a member's child inherits the leader's signal state and reports SIGCHLD to the leader", () => {
     const { image, identities } = makeS2a2OwnerEnv()
     const leader = directoryState(image.handle)
@@ -379,12 +484,15 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
         undefined,
         { signalInit: { inheritIgnored: true } },
       )
+    const blocked = 1n << BigInt(Signal.SIGUSR2 - 1)
+    serveGuestSignalMask(image, SignalMaskHow.BLOCK, blocked)
     serveGuestSignalDisposition(image, Signal.SIGINT, SignalDisposition.IGNORE)
     serveGuestSignalDisposition(image, Signal.SIGCHLD, SignalDisposition.HANDLE)
     const member = reserve(image.handle, "thread")
     const memberState = directoryState(member)
     expect(controlLoad(memberState.signals.signalState, Signal.SIGINT)).toBe(SIGNAL_SEALED)
     const child = directoryState(reserve(member, "process"))
+    expect(signalMask(child.signals.signalState)).toBe(blocked)
     expect(signalDisposition(child.signals.signalState, Signal.SIGINT)).toBe(
       SignalDisposition.IGNORE,
     )

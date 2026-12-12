@@ -455,19 +455,17 @@ export function initializeSpawnSignals(
   child: ControlCells,
   parentMask: bigint,
   init?: SpawnSignalInit,
-  parentState?: ControlCells,
+  parentIgnored = 0n,
 ): void {
   for (let signal = 1; signal <= 64; signal++) {
     if (signalCell(signal) && controlLoad(child, signal) & SIGNAL_ANY_PENDING)
       throw new ProcessError(ProcessErrno.INVAL, "spawn signal state has pending deliveries")
   }
-  if (init?.inheritIgnored && parentState) {
-    const defaults = init.signalDefault ?? 0n
+  if (parentIgnored !== 0n) {
+    const inherited = parentIgnored & ~(init?.signalDefault ?? 0n)
     for (let signal = 1; signal <= 64; signal++) {
       if (!signalCell(signal) || !isCatchableSignal(signal)) continue
-      if ((defaults & signalBit(signal)) !== 0n) continue
-      if ((controlLoad(parentState, signal) & DISPOSITION_MASK) !== SignalDisposition.IGNORE)
-        continue
+      if ((inherited & signalBit(signal)) === 0n) continue
       updateCell(child, signal, (cell) => (cell & ~DISPOSITION_MASK) | SignalDisposition.IGNORE)
     }
   }

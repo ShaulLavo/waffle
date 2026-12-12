@@ -164,6 +164,7 @@ import {
   requestSignal,
   SIGNAL_SEALED,
   signalMask,
+  snapshotForkExecSignals,
   type SpawnSignalInit,
   SignalAction,
 } from "./signals.js"
@@ -633,8 +634,28 @@ function unwindRowReservation(
   releaseUncommittedProcessRow(reserved.raw, pid)
 }
 
-/** Only leaders own catchable cells. Seal a member's unused range before publication.
- * An ordinary child of a member inherits from the logical process's leader. */
+/** A member can outlive its leader. A consuming wait can collect that leader even in
+ * the middle of this turn, so finish all tagged reads before changing the child's cells. */
+function inheritedSignalSets(
+  handle: DirectoryHandle,
+  parent: DirectoryCaller,
+  init?: SpawnSignalInit,
+) {
+  const member = parent?.processKind === "thread"
+  const source = member ? findDirectoryProcess(handle, parent.processIdentity.pid) : parent
+  if (!source) return
+  const state = source.signals.signalState
+  const inheritIgnored = init?.inheritIgnored
+  try {
+    if (inheritIgnored) return snapshotForkExecSignals(state)
+    return { signalMask: signalMask(state), signalIgnore: 0n }
+  } catch (error) {
+    if (!member || state.valid()) throw error
+    rethrowUnlessCollected(error)
+  }
+}
+
+/** Only leaders own catchable cells. Seal a member's unused range before publication. */
 function initializeRowSignals(
   raw: BigInt64Array,
   pid: number,
@@ -644,16 +665,12 @@ function initializeRowSignals(
   init?: SpawnSignalInit,
 ): void {
   if (kind === "thread") return sealDirectorySignals(raw, pid)
-  const source =
-    parent?.processKind === "thread"
-      ? findDirectoryProcess(handle, parent.processIdentity.pid)
-      : parent
-  const state = source?.signals.signalState
+  const inherited = inheritedSignalSets(handle, parent, init)
   initializeSpawnSignals(
     cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
-    state ? signalMask(state) : 0n,
+    inherited?.signalMask ?? 0n,
     init,
-    state,
+    inherited?.signalIgnore,
   )
 }
 
