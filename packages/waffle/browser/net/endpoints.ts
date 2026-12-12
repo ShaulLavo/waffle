@@ -448,6 +448,17 @@ export class KernelSocketEndpoint {
     return this.backlogLimit
   }
 
+  /** A failed TCP attempt still owns the socket after SO_ERROR is read. Only connect can
+   * acknowledge it, and shutdown after refusal prevents reuse altogether (Linux inet_listen). */
+  canListen(): boolean {
+    if (this.connectFailed || this.connectShut) return false
+    return (
+      this.state === SocketState.Unbound ||
+      this.state === SocketState.Bound ||
+      this.state === SocketState.Listening
+    )
+  }
+
   /** Atomically return and clear sticky pending `SO_ERROR`. */
   takeSoError(): number {
     const err = this.soError
@@ -1313,8 +1324,7 @@ export class KernelSocketTable {
   listen(endpoint: KernelSocketEndpoint, backlog: number): number {
     if (this.disposed || endpoint.fdsClosed) return EBADF
     if (endpoint.datagram) return ENOTSUP
-    if (endpoint.state === SocketState.Connected || endpoint.state === SocketState.Connecting)
-      return EINVAL
+    if (!endpoint.canListen()) return EINVAL
     if (endpoint.state === SocketState.Unbound) {
       if (endpoint.domain === NetDomain.UNIX) return EINVAL
       const autoBindAddr: KernelSocketAddr =

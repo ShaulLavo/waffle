@@ -130,6 +130,27 @@ static void nonblocking_reconnect_rows(const struct sockaddr_in *address) {
   close(fd);
 }
 
+// Reading SO_ERROR consumes the errno. Only connect acknowledges the failed attempt.
+static void listen_rows(const struct sockaddr_in *address) {
+  int fd = tcp_socket(SOCK_NONBLOCK);
+  connect_line("listen-connect", fd, address);
+  poll_line("listen-poll", fd, POLLOUT, HANG_MS);
+  result_line("listen-pending", listen(fd, 1));
+  so_error_line("listen-so-error", fd);
+  result_line("listen-after-so-error", listen(fd, 1));
+  connect_line("listen-ack", fd, address);
+  result_line("listen-reopened", listen(fd, 1));
+  close(fd);
+
+  fd = tcp_socket(SOCK_NONBLOCK);
+  connect_line("listen-direct-connect", fd, address);
+  poll_line("listen-direct-poll", fd, POLLOUT, HANG_MS);
+  result_line("listen-direct-pending", listen(fd, 1));
+  connect_line("listen-direct-ack", fd, address);
+  result_line("listen-direct-reopened", listen(fd, 1));
+  close(fd);
+}
+
 static void blocking_rows(const struct sockaddr_in *address) {
   int fd = tcp_socket(0);
   connect_line("blocking-connect", fd, address);
@@ -147,8 +168,10 @@ static void shutdown_rows(const struct sockaddr_in *address) {
   connect_line("shut-connect", fd, address);
   poll_line("shut-poll", fd, POLLOUT, HANG_MS);
   result_line("shut-shutdown", shutdown(fd, SHUT_RDWR));
+  result_line("shut-listen", listen(fd, 1));
   connect_line("shut-connect-again", fd, address);
   so_error_line("shut-so-error", fd);
+  result_line("shut-listen-after-so-error", listen(fd, 1));
   poll_line("shut-poll-after", fd, POLLIN | POLLOUT, 0);
   recv_line("shut-recv", fd);
   connect_line("shut-connect-third", fd, address);
@@ -172,6 +195,7 @@ int main(void) {
   nonblocking_rows(&address);
   nonblocking_recv_rows(&address);
   nonblocking_reconnect_rows(&address);
+  listen_rows(&address);
   blocking_rows(&address);
   shutdown_rows(&address);
   port_zero_rows();

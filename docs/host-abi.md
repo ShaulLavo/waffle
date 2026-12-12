@@ -286,8 +286,10 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   Once refused, a nonblocking TCP socket reports `IN | OUT | ERR | HUP`. The first send, read or
   `SO_ERROR` query takes `ECONNREFUSED` and clears `ERR`. Reads then return EOF and sends fail with
   `EPIPE`. The next connect reports the refusal, or `ECONNABORTED` if the error was already taken,
-  and leaves the socket unconnected. An intervening shutdown instead returns `ENOTCONN`, preserves
-  the pending error and makes later connects fail with `EINVAL`, as in `inet_shutdown`.
+  and leaves the socket unconnected. Until that connect, `listen` fails with `EINVAL` even after a
+  read of `SO_ERROR`. It neither binds the socket nor consumes the refusal. An intervening shutdown
+  returns `ENOTCONN`, preserves the pending error and makes later connects and listens fail with
+  `EINVAL`, as in `inet_shutdown`.
   A blocking connect returns the refusal directly and leaves the socket unconnected. A full
   loopback backlog refuses immediately without a pending error. A retry can connect as soon as
   the listener has room.

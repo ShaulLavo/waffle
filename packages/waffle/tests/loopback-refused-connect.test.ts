@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import {
+  decodeWireSockAddr,
   encodeWireSockAddr,
   NET_DOMAIN_INET4,
   NET_PROTO_TCP,
@@ -109,6 +110,57 @@ test("a blocking connect to a closed loopback port takes the refusal back", asyn
   }
 }, 30_000)
 
+async function listen(worker: SocketWorkerRig, fd: number): Promise<number> {
+  return (await worker.call<Reply>({ op: "listen", fd, backlog: 1 })).errno
+}
+
+async function localPort(worker: SocketWorkerRig, fd: number): Promise<number> {
+  const name = await worker.call<Reply & { addr: Uint8Array }>({
+    op: "getsockname",
+    fd,
+    bufLen: 32,
+  })
+  expect(name.errno).toBe(SUCCESS)
+  const addr = decodeWireSockAddr(name.addr)
+  if (addr?.domain !== NET_DOMAIN_INET4) throw new Error("expected IPv4 socket")
+  return addr.port
+}
+
+test.each([false, true])(
+  "listen requires connect to acknowledge refusal (bound %s)",
+  async (bound) => {
+    const h = await createNetHarness()
+    try {
+      const worker = await h.spawnWorker()
+      const addr = await closedPort(worker)
+      const fd = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+      if (bound) {
+        const local = encodeWireSockAddr({
+          domain: NET_DOMAIN_INET4,
+          address: "127.0.0.1",
+          port: 0,
+        })
+        if (!local) throw new Error("no IPv4 bind address")
+        expect(await worker.call({ op: "bind", fd, addr: local })).toMatchObject({ errno: SUCCESS })
+      }
+      const port = await localPort(worker, fd)
+      const revision = h.ns.revision
+      expect(await connect(worker, fd, addr)).toBe(EINPROGRESS)
+      expect(await listen(worker, fd)).toBe(EINVAL)
+      expect(await soError(worker, fd)).toBe(ECONNREFUSED)
+      expect(await listen(worker, fd)).toBe(EINVAL)
+      expect(h.ns.revision).toBe(revision)
+      expect(await localPort(worker, fd)).toBe(port)
+      expect(await connect(worker, fd, addr)).toBe(ECONNABORTED)
+      expect(await listen(worker, fd)).toBe(SUCCESS)
+      expect(h.ns.activeListener(await localPort(worker, fd))).toBeDefined()
+    } finally {
+      await h.dispose()
+    }
+  },
+  30_000,
+)
+
 test("a shutdown after a refused connect keeps the refusal and fails every later connect", async () => {
   const h = await createNetHarness()
   try {
@@ -118,8 +170,11 @@ test("a shutdown after a refused connect keeps the refusal and fails every later
     expect(await connect(worker, fd, addr)).toBe(EINPROGRESS)
     const shut = await worker.call<Reply>({ op: "shutdown", fd, how: NET_SHUT_RDWR })
     expect(shut.errno).toBe(ENOTCONN)
+    expect(await listen(worker, fd)).toBe(EINVAL)
     expect(await connect(worker, fd, addr)).toBe(EINVAL)
     expect(await soError(worker, fd)).toBe(ECONNREFUSED)
+    expect(await listen(worker, fd)).toBe(EINVAL)
+    expect(await localPort(worker, fd)).toBe(0)
     expect(await connect(worker, fd, addr)).toBe(EINVAL)
   } finally {
     await h.dispose()
