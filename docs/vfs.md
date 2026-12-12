@@ -299,9 +299,9 @@ A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows
 publishes a state only when it changes the process, not on every blocking call. `/proc` lists
 processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
 thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
-directory holds only `comm`, `stat`, `statm` and `status`, which keep its name, ids and start
-time until its parent reaps it. A `cmdline` opened before the exit reads empty from then on, as
-Linux's does once the image is gone.
+directory keeps `comm`, `stat`, `statm` and `status` until its parent reaps it. Its `fd`
+directory lists only `.` and `..`, even through a descriptor opened before exit. A `cmdline`
+opened before exit reads empty from then on, as Linux's does once the image is gone.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
@@ -375,10 +375,14 @@ the open file and its render. To see the process again, seek back to 0 or open t
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
 with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
 every state of its process. While the process lives or is a zombie, the entry is owned by the
-process. A zombie's `cmdline`, `exe`, `fd` and `fd/N` used to fail with `ENOENT` and now stat
-too. An `fd/N` whose descriptor has closed reports size 0. Once the process is reaped, the entry
-keeps its kind and mode and reports root ownership and size 0, so `SEEK_END` on `cmdline`
-returns 0. A path lookup of a reaped pid fails with `ENOENT`.
+process. After reap, a held entry keeps its kind and mode and reports root
+ownership and size 0, so `SEEK_END` on `cmdline` returns 0.
+
+An `exe` link reports size 0. An open descriptor's `fd/N` link reports size 64 and mode
+0500 for read, 0300 for write or 0700 for both. Neither size measures the target.
+After close, a held descriptor link reports size 0. Reading either held link fails with
+`ENOENT` for a zombie and `EACCES` after reap, following Linux 6.18. Linux 7.2 returns
+`ENOENT` in both cases. A fresh path lookup after reap fails with `ENOENT`.
 
 Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
 an offset other than where the last read stopped; Waffle serves the kept render for every offset

@@ -140,7 +140,6 @@ export function createEngineExecutableRegistry(
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => {
         throw new Error("raw wasm launch not configured in engine test fixture")
       },
@@ -255,7 +254,6 @@ export function createMockVfsExecutableRegistry(options: {
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: Object.freeze({
       kind: "guest",
-      threads: "refuse",
       launch: () => {
         throw new Error("raw wasm launch not configured in mock fixture")
       },

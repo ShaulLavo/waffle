@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { NETWORK_ASSETS } from "./build-network.js"
-import { packageProgramTools } from "./program-tools-package.js"
+import { packageProgramTools, prepareWafflify } from "./program-tools-package.js"
 
 async function rawNetworkInstall(root = join(import.meta.dir, "..")): Promise<void> {
   const programTools = join(root, "tooling/program")
@@ -15,6 +15,7 @@ async function rawNetworkInstall(root = join(import.meta.dir, "..")): Promise<vo
   )
   try {
     assertNoAncestorDependencies(rawScratch)
+    prepareWafflify(root)
     packageProgramTools(root)
     const archive = join(rawScratch, "source.tgz")
     execFileSync(process.execPath, ["pm", "pack", "--ignore-scripts", "--filename", archive], {

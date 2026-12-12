@@ -173,7 +173,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           childTicks: 0,
           terminal: undefined,
           exePath: enc.encode("/app.wasm"),
-          fds: [{ fd: 0, label: enc.encode("/dev/null") }],
+          fds: [{ fd: 0, access: "read", label: enc.encode("/dev/null") }],
         },
       ],
     ])

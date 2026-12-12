@@ -187,19 +187,6 @@ known calls, and check that real process lifecycles expose zero private values.
 
 Delegated command signals are broker-created closures bound to the actual admitted holder, its root record, the root controller's captured package grant, and the target found at delivery. No command field supplies an anchor or a caller PID. Installation alone grants nothing. Root-local copied queries and a `send` method are the only process operations in the command context. The existing guest authority checks are unchanged.
 
-## Internal threaded process boundary
-
-The source-admitted threaded path keeps `thread/runtime-owner.ts` on the page and
-`thread/service-worker.ts` with `thread/service.ts` in the dedicated canonical service
-Worker. Neither executes guest code. The guest entry, imports, terminal adapter and
-lane implementation are checked through the `thread/guest-bootstrap.ts` root. This
-classification does not exempt their buffers, collections or callbacks.
-
-Argument and environment byte arrays are copied immutable launch payload, not process
-controls. Their construction and byte-length reads still use captured array and typed-array
-operations. Terminal wait timers use captured scheduling and cancellation functions because
-the callbacks retain private wait ownership. No payload exception is added for either path.
-
 ## Operation diagnostics
 
 The broker gives the built-in Preview 1 Worker a private recorder binding in

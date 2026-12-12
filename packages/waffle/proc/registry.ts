@@ -1,7 +1,6 @@
 import { EACCES, ELOOP, ENOENT, ENOTDIR, ESTALE } from "../core/control/errno.js"
 import { ErrnoName } from "../core/control/errno-name.ts"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
-import { threadModuleDeclaration } from "../memory/declarations.js"
 import type { ExecutableCwdContext } from "../vfs/types.js"
 import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js"
 import type { ExecutableBindingStore } from "./bindings.js"
@@ -25,11 +24,6 @@ export type ExecutionKind = (typeof ExecutionKind)[keyof typeof ExecutionKind]
 export interface AdapterExecution {
   readonly kind: ExecutionKind
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>
-  /**
-   * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
-   * script launcher that runs the runtime's own dispatch to its interpreter's adapter.
-   */
-  readonly threads?: "refuse" | "interpreter"
 }
 
 /** Admission uses the same fields for an access probe and a pinned lease. */
@@ -298,11 +292,6 @@ function validateResolvedModulePrecommit(name: string, resolved: ResolvedModule)
         `${name}: ${summary?.reason ?? "missing static Preview 1 ABI summary"}`,
       )
     }
-  }
-  if (resolved.execution?.threads === "refuse" && threadModuleDeclaration(resolved.module)) {
-    throw new ExecutableFormatError(
-      `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
-    )
   }
 }
 
@@ -1201,7 +1190,7 @@ export class ExecutableRegistry {
       const entry: RegisteredModule = Object.freeze({
         ...selected,
         adapter: executable.adapter,
-        execution: scriptExecution(executable.execution, selected.execution),
+        execution: executable.execution,
         interpreter: Object.freeze({
           adapter: selected.adapter,
           execution: selected.execution,
@@ -1224,7 +1213,7 @@ export class ExecutableRegistry {
       },
       interruptible: true,
       adapter: executable.adapter,
-      execution: scriptExecution(executable.execution, admitted.execution),
+      execution: executable.execution,
       interpreter: Object.freeze({
         adapter: admitted.adapter,
         execution: admitted.execution,
@@ -1296,15 +1285,6 @@ function awaitAbortable<T>(
 function joinSearchCandidate(dir: string, name: string): string {
   if (dir.length === 0) return name
   return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`
-}
-
-/** A script launcher that runs the runtime's interpreter dispatch inherits its refusal. */
-function scriptExecution(
-  script: AdapterExecution | undefined,
-  interpreter: AdapterExecution | undefined,
-): AdapterExecution | undefined {
-  if (script?.threads !== "interpreter" || interpreter?.threads !== "refuse") return script
-  return Object.freeze({ ...script, threads: "refuse" })
 }
 
 interface Shebang {

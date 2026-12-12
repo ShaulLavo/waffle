@@ -1,4 +1,3 @@
-import { fileURLToPath } from "node:url"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { runIsolatedPages } from "./isolated-page-runner.js"
 import { runnerPort } from "./runner-port.js"
@@ -12,6 +11,7 @@ import {
   isRuntimeThreadRegression,
   runtimeThreadCases,
   runtimeThreadRegressions,
+  THREADS_FIXTURE_ROUTE,
   type BrowserRuntimeThreadCase,
 } from "./threads-runtime-cases.js"
 
@@ -22,19 +22,6 @@ type RuntimeThreadCommand =
 
 const browserCases: readonly BrowserRuntimeThreadCase[] =
   Array.from<BrowserRuntimeThreadCase>(runtimeThreadCases).concat(runtimeThreadRegressions)
-
-const browserRuntimeSources = {
-  ...runtimeSafariSources,
-  "/thread-fd-filesystem.js": fileURLToPath(
-    new URL("./threads-runtime-fd-filesystem.ts", import.meta.url),
-  ),
-  "/thread-fd-service.js": fileURLToPath(
-    new URL("./threads-runtime-fd-service.ts", import.meta.url),
-  ),
-  "/thread-growth.js": fileURLToPath(
-    new URL("./threads-runtime-growth-worker.ts", import.meta.url),
-  ),
-}
 
 export function parseRuntimeThreadCommand(args: readonly string[]): RuntimeThreadCommand {
   if (args[0] === "ios-safari") return { kind: "native", args: args.slice(1) }
@@ -87,8 +74,7 @@ async function main(): Promise<void> {
     return
   }
   const directory = process.env.THREAD_FIXTURE_DIR
-  if (!directory)
-    throw new Error("set THREAD_FIXTURE_DIR to an existing reviewed producer artifact")
+  if (!directory) throw new Error("set THREAD_FIXTURE_DIR to a built Rust sysroot fixture bundle")
   if (command.kind === "prepare") {
     console.log(JSON.stringify(await prepareThreadsRuntimeSafari(command.directory, directory)))
     return
@@ -99,9 +85,9 @@ async function main(): Promise<void> {
     scratchRoot: process.env.PROCESS_SCRATCH_ROOT,
     port: runnerPort("THREAD_RUNTIME_PORT"),
     names: command.engines,
-    sources: browserRuntimeSources,
+    sources: runtimeSafariSources,
     route: (path, headers) =>
-      path === "/threads.wasm"
+      path === THREADS_FIXTURE_ROUTE
         ? new Response(fixture.wasm, {
             headers: { ...headers, "content-type": "application/wasm" },
           })

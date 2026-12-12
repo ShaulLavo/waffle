@@ -6,7 +6,7 @@ import {
   type AttachedThread,
   type ProviderWitness,
   type ThreadAttachmentProvider,
-} from "../browser/process-broker/thread-attachments.js"
+} from "../browser/process-broker/threads/attachments.js"
 
 // T-I6, attachment half: the W3 graphics seam on the thread attachment lifecycle, proven with a
 // fake connection. One primary connection per epoch; one facade per attached thread.

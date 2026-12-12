@@ -118,6 +118,7 @@ export function runOwnerFrameBlocking(
   ctx: ForkLaneContext,
   body: Uint8Array,
   failureMessage?: string,
+  parkIfStopped?: () => void,
 ): number {
   const waitWord = ctx.park ?? ctx.wake
   const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage)
@@ -125,6 +126,7 @@ export function runOwnerFrameBlocking(
     for (;;) {
       const sequence = atomicsLoad(waitWord, 0)
       const result = ticket.poll()
+      parkIfStopped?.()
       if (result !== undefined) return result
       ctx.checkAlive()
       atomicsWait(waitWord, 0, sequence)

@@ -207,6 +207,7 @@ export class ProcfsSource implements ProcfsHooks {
         context && !zombie && !view.borrowed
           ? context.fds.listEntries().map((entry) => ({
               fd: entry.fd,
+              access: entry.ofd.access,
               label: utf8Encoder.encode(entry.ofd.label),
             }))
           : [],

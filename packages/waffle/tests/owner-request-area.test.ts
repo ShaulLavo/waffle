@@ -310,6 +310,7 @@ describe("owner request codec", () => {
       "TIMER_GETOVERRUN",
       "TIMER_DELETE",
       "CLAIM_TIMER_SIGNAL",
+      "THREAD_SPAWN",
     ])
 
     const spawnBytes = encodeOwnerRequest(body())

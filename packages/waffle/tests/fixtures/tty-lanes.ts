@@ -1,7 +1,13 @@
 import { PARK_LANE_BYTES, parkLaneStopAck, ParkLaneWord } from "../../core/control/park-lane.js"
-import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../../proc/owner/lane.js"
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerRequestLane,
+} from "../../proc/owner/lane.js"
 import { OwnerControlType, OwnerPageType } from "../../proc/owner/message-types.js"
 import type { OwnerControlMessage, OwnerPageMessage } from "../../proc/owner/service.js"
+import { encodeOwnerThreadSpawn } from "../../proc/owner/thread-codec.js"
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.js"
 import { PipePublicationRegistry } from "../../proc/pipe/registry.js"
 import {
   setSignalDisposition,
@@ -15,7 +21,12 @@ import { allocateTtyTable, TtyTableView } from "../../proc/tty/table.js"
 import { createWorkerProcessTransport } from "../../proc/worker-client.js"
 import type { KernelLane } from "./kernel-lane.js"
 import { openLaneCtty, openLanePty, openLaneSlave, ttyHost, type LanePty } from "./lane-pty.js"
-import { withRelayLanes, type RelayLaneOptions, type RelayLanes } from "./relay-lanes.js"
+import {
+  eventually,
+  withRelayLanes,
+  type RelayLaneOptions,
+  type RelayLanes,
+} from "./relay-lanes.js"
 import {
   ownerTtyTransport,
   TTY_OWNER_ECHO,
@@ -49,6 +60,7 @@ class TtyOwner {
   #nextEcho = 1
   readonly #transfers = new Map<number, (retained: RetainedTransfer) => void>()
   #nextTransfer = 1
+  readonly #launches: ((payload: ThreadLaunchPayload) => void)[] = []
 
   constructor() {
     this.#worker.onmessage = ({ data }: MessageEvent<OwnerPageMessage | TtyOwnerMessage>) => {
@@ -58,6 +70,7 @@ class TtyOwner {
         return
       }
       if (data.type === OwnerPageType.FAULT) this.faults.push(data.message)
+      if (data.type === OwnerPageType.THREAD_LAUNCH) this.#launches.shift()?.(data.payload)
       if (data.type !== OwnerPageType.TTY_TRANSFER_RETAINED) return
       const retained: RetainedTransfer = data.transfer
         ? { transferId: data.transfer.transferId }
@@ -85,6 +98,20 @@ class TtyOwner {
         resolve()
       })
       this.#worker.postMessage({ type: TTY_OWNER_ECHO, id } satisfies TtyOwnerMessage)
+    })
+  }
+
+  /** The next thread launch the owner asks the page for, as the page's thread images receive it. */
+  nextThreadLaunch(): Promise<ThreadLaunchPayload> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("the owner launched no thread")),
+        OWNER_CAP_MS,
+      )
+      this.#launches.push((payload) => {
+        clearTimeout(timer)
+        resolve(payload)
+      })
     })
   }
 
@@ -200,23 +227,36 @@ function imageMessage(
   } as const
 }
 
-/** The process's two images on `owner`: the epoch's main image (lane A) and a thread (lane B). */
-function admitImages(
+/**
+ * The process's two images on `owner`: the epoch's main image (lane A), and a thread (lane B) that
+ * binds the reservation main's `thread-spawn` holds and reports its start, as a launched thread
+ * image does.
+ */
+async function admitImages(
   owner: TtyOwner,
   process: ReturnType<typeof createWorkerProcessTransport>,
   contextKey: number,
   main: TtyLaneArea,
   thread: TtyLaneArea,
-): void {
+): Promise<void> {
   owner.send({ ...imageMessage(process, contextKey, main), parkLane: main.park })
+  const spawner = new OwnerRequestLane({ lane: main.lane, body: main.body }, main.doorbell)
+  const launched = owner.nextThreadLaunch()
+  const spawn = spawner.publish(encodeOwnerThreadSpawn(0))
+  const { ticket } = await launched
   owner.send({
     type: OwnerControlType.ADMIT_THREAD,
     key: THREAD_IMAGE,
     mainImage: MAIN_IMAGE,
+    ticket,
     lane: thread.lane,
     body: thread.body,
     parkLane: thread.park,
   })
+  owner.send({ type: OwnerControlType.THREAD_READY, key: THREAD_IMAGE })
+  await eventually(() => spawner.result(spawn) !== undefined, true)
+  const tid = spawner.result(spawn)!
+  if (tid <= 0) throw new Error(`the thread spawn answered ${tid}`)
 }
 
 /**
@@ -303,8 +343,7 @@ export async function withTtyLanes(
   try {
     await withRelayLanes(
       async (lanes) => {
-        admitImages(owner, process, lanes.identity.contextKey, main, thread)
-        await owner.settled()
+        await admitImages(owner, process, lanes.identity.contextKey, main, thread)
         const tty = ownerTtyTransport(main)
         const admitSuccessor = async (transfers: readonly number[]) => {
           const successor = laneArea({

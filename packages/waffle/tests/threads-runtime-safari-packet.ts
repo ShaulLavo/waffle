@@ -2,7 +2,12 @@ import { fileURLToPath } from "node:url"
 import { createHash } from "node:crypto"
 import { copyFile, mkdir, readdir, lstat, rm } from "node:fs/promises"
 import { join, relative, resolve } from "node:path"
-import { verifiedThreadFixture } from "../scripts/build-thread-fixture.js"
+import {
+  RUST_SYSROOT_FIXTURE_RECEIPT,
+  RUST_THREADS_WASM,
+  rustSysrootFixtureFiles,
+  verifiedRustSysrootFixtures,
+} from "../scripts/build-rust-sysroot-fixtures.js"
 import { runtimeHostRoutes } from "./runtime-host-sources.js"
 
 declare const THREAD_RUNTIME_PACKET_IDENTITY: RuntimePacketIdentity | undefined
@@ -10,12 +15,6 @@ declare const THREAD_RUNTIME_PACKET_IDENTITY: RuntimePacketIdentity | undefined
 export const runtimeSafariSources = {
   "/runtime-page.js": fileURLToPath(new URL("./threads-runtime-browser.ts", import.meta.url)),
   ...runtimeHostRoutes,
-  "/preview1-worker.js": fileURLToPath(new URL("../browser/preview1-worker.ts", import.meta.url)),
-  "/thread-barrier.js": fileURLToPath(
-    new URL("./threads-runtime-service-barrier.ts", import.meta.url),
-  ),
-  "/thread-service.js": fileURLToPath(new URL("../thread/service-worker.ts", import.meta.url)),
-  "/thread-guest.js": fileURLToPath(new URL("../thread/guest-bootstrap.ts", import.meta.url)),
 } as const
 
 export const runtimeNativeSources = {
@@ -82,10 +81,13 @@ async function buildBrowserAsset(source: string): Promise<Uint8Array> {
   return new Uint8Array(await build.outputs[0].arrayBuffer())
 }
 
+/** The thread fixture's bytes from a verified Rust sysroot bundle, with the bundle receipt's digest. */
 export async function runtimeFixture(directory: string) {
-  const wasm = verifiedThreadFixture(directory)
+  const bundle = resolve(directory)
+  const wasm = verifiedRustSysrootFixtures(bundle).get(RUST_THREADS_WASM)
+  if (!wasm) throw new Error(`the Rust sysroot bundle lacks ${RUST_THREADS_WASM}`)
   const receipt = new Uint8Array(
-    await Bun.file(join(directory, "threads.receipt.json")).arrayBuffer(),
+    await Bun.file(join(bundle, RUST_SYSROOT_FIXTURE_RECEIPT)).arrayBuffer(),
   )
   return { wasm, fixtureSha256: digest(wasm), receiptSha256: digest(receipt) }
 }
@@ -101,7 +103,7 @@ async function currentIdentity(receiptDirectory: string) {
   }
   if (runtimeProductionSource() !== source)
     throw new Error("Runtime Safari source changed during identity capture")
-  return { identity, wasm: fixture.wasm }
+  return identity
 }
 
 async function buildRuntimeAssets(directory?: string) {
@@ -119,10 +121,10 @@ export async function prepareThreadsRuntimeSafari(
   directory: string,
   receiptDirectory: string,
 ): Promise<RuntimeSafariManifest> {
-  const { identity, wasm } = await currentIdentity(receiptDirectory)
+  const identity = await currentIdentity(receiptDirectory)
   await mkdir(directory)
   try {
-    return await writeRuntimePacket(directory, receiptDirectory, identity, wasm)
+    return await writeRuntimePacket(directory, receiptDirectory, identity)
   } catch (error) {
     await rm(directory, { recursive: true, force: true })
     throw error
@@ -133,14 +135,13 @@ async function writeRuntimePacket(
   directory: string,
   receiptDirectory: string,
   identity: Omit<RuntimePacketIdentity, "assets">,
-  wasm: Uint8Array,
 ): Promise<RuntimeSafariManifest> {
   const { source, fixtureSha256, receiptSha256 } = identity
-  const receiptPath = join(receiptDirectory, "threads.receipt.json")
   const assets = await buildRuntimeAssets(directory)
   const packetIdentity: RuntimePacketIdentity = { ...identity, assets }
-  await Bun.write(join(directory, "threads.wasm"), wasm)
-  await copyFile(receiptPath, join(directory, "threads.receipt.json"))
+  // The whole bundle travels, so the packet's own receipt verifies its thread fixture.
+  for (const name of rustSysrootFixtureFiles())
+    await copyFile(join(receiptDirectory, name), join(directory, name))
   const runner = await Bun.build({
     entrypoints: [fileURLToPath(new URL("./threads-runtime-safari-runner.ts", import.meta.url))],
     target: "bun",
@@ -161,7 +162,7 @@ async function writeRuntimePacket(
     throw new AggregateError(native.logs, "Runtime iOS runner bundle")
   const nativeBytes = new Uint8Array(await native.outputs[0].arrayBuffer())
   await Bun.write(join(directory, "ios-runner.mjs"), nativeBytes)
-  const latest = (await currentIdentity(receiptDirectory)).identity
+  const latest = await currentIdentity(receiptDirectory)
   if (JSON.stringify(latest) !== JSON.stringify(identity))
     throw new Error("Runtime Safari sources changed during packet preparation")
   const manifest: RuntimeSafariManifest = {
@@ -226,7 +227,7 @@ export async function assertRuntimeSafariPacket(
   const identity =
     expectedIdentity ??
     (typeof THREAD_RUNTIME_PACKET_IDENTITY === "undefined"
-      ? { ...(await currentIdentity(directory)).identity, assets: await buildRuntimeAssets() }
+      ? { ...(await currentIdentity(directory)), assets: await buildRuntimeAssets() }
       : THREAD_RUNTIME_PACKET_IDENTITY)
   if (
     identity &&
@@ -247,13 +248,7 @@ export async function assertRuntimeSafariPacket(
   )
     throw new Error("Runtime Safari packet identity mismatch")
   const allowed = new Set(
-    expected.concat([
-      "manifest.json",
-      "runner.mjs",
-      "ios-runner.mjs",
-      "threads.wasm",
-      "threads.receipt.json",
-    ]),
+    expected.concat(["manifest.json", "runner.mjs", "ios-runner.mjs"], rustSysrootFixtureFiles()),
   )
   const entries = await readdir(directory)
   if (entries.length !== allowed.size || entries.some((entry) => !allowed.has(entry)))
@@ -267,13 +262,13 @@ export async function assertRuntimeSafariPacket(
     if (digest(bytes) !== asset.sha256) throw new Error(`packet digest mismatch ${asset.path}`)
   }
   if (
-    digest(new Uint8Array(await Bun.file(join(directory, "threads.wasm")).arrayBuffer())) !==
+    digest(new Uint8Array(await Bun.file(join(directory, RUST_THREADS_WASM)).arrayBuffer())) !==
     manifest.fixtureSha256
   )
     throw new Error("fixture digest mismatch")
   if (
     digest(
-      new Uint8Array(await Bun.file(join(directory, "threads.receipt.json")).arrayBuffer()),
+      new Uint8Array(await Bun.file(join(directory, RUST_SYSROOT_FIXTURE_RECEIPT)).arrayBuffer()),
     ) !== manifest.receiptSha256
   )
     throw new Error("receipt digest mismatch")

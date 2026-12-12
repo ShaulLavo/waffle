@@ -4,6 +4,11 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import {
+  RUST_SYSROOT_FIXTURE_RECEIPT,
+  RUST_THREADS_WASM,
+  rustSysrootFixtureFiles,
+} from "../scripts/build-rust-sysroot-fixtures.ts"
+import {
   assertRuntimeSafariPacket,
   runtimeNativeSources,
   runtimeProductionSource,
@@ -24,19 +29,14 @@ async function packetControl(
   try {
     const files = Object.keys(runtimeNativeSources).map((path) => path.slice(1))
     const assets = files.map((path) => ({ path, sha256: digest(path) }))
-    for (const path of files.concat([
-      "threads.wasm",
-      "threads.receipt.json",
-      "runner.mjs",
-      "ios-runner.mjs",
-    ]))
+    for (const path of files.concat(rustSysrootFixtureFiles(), ["runner.mjs", "ios-runner.mjs"]))
       await Bun.write(join(directory, path), path)
     const manifest: RuntimeSafariManifest = {
       schema: 1,
       source: "a".repeat(40),
       sourceFiles: { "packages/waffle/tests/threads-runtime-browser.ts": digest("source") },
-      receiptSha256: digest("threads.receipt.json"),
-      fixtureSha256: digest("threads.wasm"),
+      receiptSha256: digest(RUST_SYSROOT_FIXTURE_RECEIPT),
+      fixtureSha256: digest(RUST_THREADS_WASM),
       assets,
       runnerSha256: digest("runner.mjs"),
       nativeRunnerSha256: digest("ios-runner.mjs"),
@@ -150,8 +150,8 @@ test(
 
 for (const path of [
   "runtime-page.js",
-  "threads.wasm",
-  "threads.receipt.json",
+  RUST_THREADS_WASM,
+  RUST_SYSROOT_FIXTURE_RECEIPT,
   "runner.mjs",
   "ios-runner.mjs",
 ]) {

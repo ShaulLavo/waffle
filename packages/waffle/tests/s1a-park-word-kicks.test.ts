@@ -17,7 +17,7 @@ import {
   subscribeVfsRuntimeHooks,
   ThreadParkHold,
   ThreadParkManager,
-} from "../browser/process-broker/thread-park.js"
+} from "../browser/process-broker/threads/park.js"
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js"
 import {
   KernelSocketEndpoint,
