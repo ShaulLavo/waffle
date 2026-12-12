@@ -29,7 +29,7 @@ use wasmparser::{BlockType, MemArg, Operator};
 /// Wasm's `-1` as the unsigned i32 operand `memory.atomic.notify` reads as "wake every waiter".
 const WAKE_ALL: i64 = u32::MAX as i64;
 /// The guard word: 0 before the first instance starts, 1 while it copies, 2 once complete.
-pub(crate) const GUARD_COMPLETE: i64 = 2;
+const GUARD_COMPLETE: i64 = 2;
 const GUARD_UNSTARTED: i64 = 0;
 const GUARD_COPYING: i64 = 1;
 /// `memory.atomic.wait32`'s timeout for "no timeout".
@@ -283,9 +283,9 @@ fn is_branch_to_drop(op: &Operator<'_>) -> bool {
     matches!(op, Operator::Br { relative_depth: 1 })
 }
 
-/// Checks that a stretch has exactly the expected effects and leaves `stack` operands.
-fn exactly(stretch: &Stretch, ops: &[Op<'_>], stack: usize) -> Result<(), ShapeError> {
-    if stretch.stack.len() == stack {
+/// Each initializer path must leave the operand stack empty.
+fn empty_stack(stretch: &Stretch, ops: &[Op<'_>]) -> Result<(), ShapeError> {
+    if stretch.stack.is_empty() {
         return Ok(());
     }
     Err(ShapeError {
@@ -295,7 +295,13 @@ fn exactly(stretch: &Stretch, ops: &[Op<'_>], stack: usize) -> Result<(), ShapeE
 }
 
 fn guard_of(exchange: &Stretch, ops: &[Op<'_>]) -> Result<i64, ShapeError> {
-    exactly(exchange, ops, 1)?;
+    // The branch must consume the exchange result, not a replacement constant.
+    if exchange.stack != [None] {
+        return Err(ShapeError {
+            reason: Reason::Guard,
+            offset: offset_at(ops, exchange.end),
+        });
+    }
     match exchange.effects.as_slice() {
         [
             Effect::Exchange {
@@ -325,11 +331,11 @@ pub(super) fn match_initializer(
     at = expect(ops, exchange.end, is_dispatch)?;
     at = expect(ops, at, is_end)?;
     let init = stretch(ops, at, constants)?;
-    exactly(&init, ops, 0)?;
+    empty_stack(&init, ops)?;
     at = expect(ops, init.end, is_branch_to_drop)?;
     at = expect(ops, at, is_end)?;
     let wait = stretch(ops, at, constants)?;
-    exactly(&wait, ops, 0)?;
+    empty_stack(&wait, ops)?;
     let waits = [Effect::Wait {
         address: guard,
         expected: GUARD_COPYING,
@@ -344,7 +350,7 @@ pub(super) fn match_initializer(
     }
     at = expect(ops, wait.end, is_end)?;
     let drop = stretch(ops, at, constants)?;
-    exactly(&drop, ops, 0)?;
+    empty_stack(&drop, ops)?;
     at = expect(ops, drop.end, is_end)?;
     if at != ops.len() {
         return Err(ShapeError {

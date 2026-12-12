@@ -156,25 +156,18 @@ struct Segment {
     offset: u64,
 }
 
-struct Export<'a> {
-    name: &'a str,
-    kind: ExternalKind,
-    index: u32,
-}
-
 /// The section facts [`Module`] does not keep.
 #[derive(Default)]
-struct Sections<'a> {
+struct Sections {
     memories: Vec<wasmparser::MemoryType>,
     defined_memories: u32,
     /// Per global index: the value of an immutable global with a constant initializer.
     constants: Vec<Option<i64>>,
     /// Per global index: whether it is a defined mutable i32.
     mutable_i32: Vec<bool>,
-    exports: Vec<Export<'a>>,
+    thread_entry: Option<u32>,
     start: Option<(u32, u64)>,
     segments: Vec<Segment>,
-    bodies: Vec<FunctionBody<'a>>,
 }
 
 fn constant(expr: &wasmparser::ConstExpr<'_>) -> Option<i64> {
@@ -187,8 +180,8 @@ fn constant(expr: &wasmparser::ConstExpr<'_>) -> Option<i64> {
     matches!(reader.read().ok()?, Operator::End).then_some(value)
 }
 
-impl<'a> Sections<'a> {
-    fn read(bytes: &'a [u8]) -> Result<Sections<'a>, ShapeError> {
+impl Sections {
+    fn read(bytes: &[u8]) -> Result<Sections, ShapeError> {
         let mut sections = Sections::default();
         for payload in Parser::new(0).parse_all(bytes) {
             sections.payload(payload?)?;
@@ -196,52 +189,46 @@ impl<'a> Sections<'a> {
         Ok(sections)
     }
 
-    fn payload(&mut self, payload: Payload<'a>) -> Result<(), ShapeError> {
+    fn payload(&mut self, payload: Payload<'_>) -> Result<(), ShapeError> {
         match payload {
-            Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
-                    self.import(import?.ty);
-                }
-            }
-            Payload::MemorySection(reader) => {
-                for memory in reader {
-                    self.memories.push(memory?);
-                    self.defined_memories += 1;
-                }
-            }
-            Payload::GlobalSection(reader) => {
-                for global in reader {
-                    let global = global?;
-                    let ty = global.ty;
-                    let fixed = (!ty.mutable).then(|| constant(&global.init_expr));
-                    self.constants.push(fixed.flatten());
-                    self.mutable_i32
-                        .push(ty.mutable && ty.content_type == ValType::I32);
-                }
-            }
-            Payload::ExportSection(reader) => {
-                for export in reader {
-                    let export = export?;
-                    let (name, kind, index) = (export.name, export.kind, export.index);
-                    self.exports.push(Export { name, kind, index });
-                }
-            }
+            Payload::ImportSection(reader) => self.imports(reader)?,
+            Payload::MemorySection(reader) => self.defined_memories = reader.count(),
+            Payload::GlobalSection(reader) => self.globals(reader)?,
+            Payload::ExportSection(reader) => self.thread_entry = thread_entry(reader)?,
             Payload::StartSection { func, range } => self.start = Some((func, range.start)),
-            Payload::DataSection(reader) => {
-                for data in reader {
-                    let data = data?;
-                    let passive = matches!(data.kind, DataKind::Passive);
-                    let len = data.data.len() as u32;
-                    let offset = data.range.start;
-                    self.segments.push(Segment {
-                        passive,
-                        len,
-                        offset,
-                    });
-                }
-            }
-            Payload::CodeSectionEntry(body) => self.bodies.push(body),
+            Payload::DataSection(reader) => self.data(reader)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn globals(&mut self, reader: wasmparser::GlobalSectionReader<'_>) -> Result<(), ShapeError> {
+        for global in reader {
+            let global = global?;
+            let ty = global.ty;
+            let fixed = (!ty.mutable).then(|| constant(&global.init_expr));
+            self.constants.push(fixed.flatten());
+            self.mutable_i32
+                .push(ty.mutable && ty.content_type == ValType::I32);
+        }
+        Ok(())
+    }
+
+    fn data(&mut self, reader: wasmparser::DataSectionReader<'_>) -> Result<(), ShapeError> {
+        for data in reader {
+            let data = data?;
+            self.segments.push(Segment {
+                passive: matches!(data.kind, DataKind::Passive),
+                len: data.data.len() as u32,
+                offset: data.range.start,
+            });
+        }
+        Ok(())
+    }
+
+    fn imports(&mut self, reader: wasmparser::ImportSectionReader<'_>) -> Result<(), ShapeError> {
+        for import in reader.into_imports() {
+            self.import(import?.ty);
         }
         Ok(())
     }
@@ -256,16 +243,23 @@ impl<'a> Sections<'a> {
             _ => {}
         }
     }
-
-    fn body(&self, module: &Module<'_>, function: u32) -> Option<&FunctionBody<'a>> {
-        let defined = function.checked_sub(module.imported_functions())?;
-        self.bodies.get(defined as usize)
+}
+fn thread_entry(reader: wasmparser::ExportSectionReader<'_>) -> Result<Option<u32>, ShapeError> {
+    for export in reader {
+        let export = export?;
+        if export.kind == ExternalKind::Func && export.name == THREAD_ROOT_EXPORT {
+            return Ok(Some(export.index));
+        }
     }
+    Ok(None)
+}
 
-    fn export(&self, name: &str) -> Option<u32> {
-        let export = self.exports.iter().find(|export| export.name == name)?;
-        matches!(export.kind, ExternalKind::Func | ExternalKind::FuncExact).then_some(export.index)
-    }
+fn body<'m, 'a>(module: &'m Module<'a>, function: u32) -> Option<&'m FunctionBody<'a>> {
+    let defined = function.checked_sub(module.imported_functions())?;
+    module
+        .bodies
+        .get(defined as usize)
+        .map(|pending| &pending.body)
 }
 
 fn operators<'a>(body: &FunctionBody<'a>) -> Result<Vec<Op<'a>>, ShapeError> {
@@ -288,7 +282,7 @@ fn signature<'m>(module: &'m Module<'_>, function: u32) -> Option<(&'m [ValType]
 }
 
 /// The one imported shared 32-bit memory with a maximum: (initial, maximum) pages.
-fn shared_memory(sections: &Sections<'_>) -> Result<(u64, u64), ShapeError> {
+fn shared_memory(sections: &Sections) -> Result<(u64, u64), ShapeError> {
     let [memory] = sections.memories.as_slice() else {
         return Err(error(Reason::Memory, 0));
     };
@@ -308,7 +302,7 @@ struct Layout {
 
 struct LayoutCheck<'s> {
     segments: &'s [Segment],
-    sections: &'s Sections<'s>,
+    sections: &'s Sections,
     initial_bytes: i64,
     offset: u64,
     layout: Layout,
@@ -404,7 +398,12 @@ impl LayoutCheck<'_> {
 }
 
 /// Initialized ranges never overlap, and the guard lies outside all of them.
-fn check_ranges(layout: &Layout, guard: i64, offset: u64) -> Result<u32, ShapeError> {
+fn check_ranges(
+    layout: &Layout,
+    guard: i64,
+    initial_bytes: i64,
+    offset: u64,
+) -> Result<u32, ShapeError> {
     let placed = layout
         .placements
         .iter()
@@ -420,7 +419,7 @@ fn check_ranges(layout: &Layout, guard: i64, offset: u64) -> Result<u32, ShapeEr
     let clear = ranges.iter().all(|&(address, len)| {
         guard + GUARD_BYTES <= i64::from(address) || i64::from(address) + i64::from(len) <= guard
     });
-    if !clear || guard % GUARD_BYTES != 0 || guard < 0 || guard > i64::from(u32::MAX) {
+    if !clear || guard % GUARD_BYTES != 0 || guard < 0 || guard + GUARD_BYTES > initial_bytes {
         return Err(error(Reason::Guard, offset));
     }
     Ok(guard as u32)
@@ -446,18 +445,17 @@ fn check_drops(
 /// Every function but the start function may copy only the template and drops nothing.
 fn template_copies(
     module: &Module<'_>,
-    sections: &Sections<'_>,
     start: u32,
     template: Option<u32>,
 ) -> Result<Vec<u32>, ShapeError> {
     let imported = module.imported_functions();
     let mut copies = Vec::new();
-    for (defined, body) in sections.bodies.iter().enumerate() {
+    for (defined, pending) in module.bodies.iter().enumerate() {
         let function = imported + defined as u32;
         if function == start {
             continue;
         }
-        let mut reader = body.get_operators_reader()?;
+        let mut reader = pending.body.get_operators_reader()?;
         let mut copied = false;
         while !reader.eof() {
             let (op, offset) = reader.read_with_offset()?;
@@ -487,12 +485,11 @@ fn segment_use(
 
 fn root(
     module: &Module<'_>,
-    sections: &Sections<'_>,
+    function: Option<u32>,
     closure: &Closure,
     name: &'static str,
     params: &[ValType],
 ) -> Result<Root, ShapeError> {
-    let function = sections.export(name);
     let defined = function.filter(|&function| function >= module.imported_functions());
     let function = defined.ok_or_else(|| error(Reason::MissingRoot(name), 0))?;
     if signature(module, function) != Some((params, &[])) {
@@ -512,7 +509,7 @@ fn root(
 
 /// The stack and TLS setup at the head of `wasi_thread_start`:
 /// `local.get 1; i32.load; global.set SP; local.get 1; i32.load offset=4; global.set TLS`.
-fn thread_prefix(ops: &[Op<'_>], sections: &Sections<'_>) -> Option<(u32, u32, u64)> {
+fn thread_prefix(ops: &[Op<'_>], sections: &Sections) -> Option<(u32, u32, u64)> {
     let [
         first,
         load_stack,
@@ -544,18 +541,18 @@ fn thread_prefix(ops: &[Op<'_>], sections: &Sections<'_>) -> Option<(u32, u32, u
 
 fn thread_root(
     module: &Module<'_>,
-    sections: &Sections<'_>,
+    sections: &Sections,
     closure: &Closure,
     template: Option<Template>,
 ) -> Result<ThreadRoot, ShapeError> {
     let root = root(
         module,
-        sections,
+        sections.thread_entry,
         closure,
         THREAD_ROOT_EXPORT,
         &[ValType::I32; 2],
     )?;
-    let body = sections.body(module, root.function);
+    let body = body(module, root.function);
     let ops = body.map(operators).transpose()?.unwrap_or_default();
     let prefix = thread_prefix(&ops, sections);
     let base_matches = |tls: u32| template.is_none_or(|template| template.base == tls);
@@ -587,14 +584,15 @@ pub(crate) fn analyze(bytes: &[u8]) -> Result<Shape, ShapeError> {
         return Err(error(Reason::ActiveData, active.offset));
     }
     let (start, start_offset) = sections.start.ok_or_else(|| error(Reason::Start, 0))?;
-    let body = sections.body(&module, start);
+    let body = body(&module, start);
     let body = body.filter(|_| signature(&module, start) == Some((&[], &[])));
     let body = body.ok_or_else(|| error(Reason::Start, start_offset))?;
     let initializer = initializer::match_initializer(&operators(body)?, &sections.constants)?;
+    let initial_bytes = (initial_pages * PAGE_BYTES) as i64;
     let check = LayoutCheck {
         segments: &sections.segments,
         sections: &sections,
-        initial_bytes: (initial_pages * PAGE_BYTES) as i64,
+        initial_bytes,
         offset: body.range().start,
         layout: Layout {
             placements: Vec::new(),
@@ -609,7 +607,7 @@ pub(crate) fn analyze(bytes: &[u8]) -> Result<Shape, ShapeError> {
     if let Some(segment) = unplaced {
         return Err(error(Reason::Segment(segment), offset));
     }
-    let guard = check_ranges(&layout, initializer.guard, offset)?;
+    let guard = check_ranges(&layout, initializer.guard, initial_bytes, offset)?;
     let dropped = check_drops(
         &initializer.drops,
         sections.segments.len(),
@@ -617,9 +615,9 @@ pub(crate) fn analyze(bytes: &[u8]) -> Result<Shape, ShapeError> {
         offset,
     )?;
     let kept = layout.template.map(|template| template.placement.segment);
-    let template_copies = template_copies(&module, &sections, start, kept)?;
+    let template_copies = template_copies(&module, start, kept)?;
     let closure = Closure::compute(&module, leaf(&module), Refinement::Canonical);
-    let main = root(&module, &sections, &closure, abi::ROOT_EXPORT, &[])?;
+    let main = root(&module, module.root, &closure, abi::ROOT_EXPORT, &[])?;
     let thread = thread_root(&module, &sections, &closure, layout.template)?;
     Ok(Shape {
         initial_pages,

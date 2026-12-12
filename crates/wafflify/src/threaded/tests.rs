@@ -240,6 +240,18 @@ fn rejects_initializer_effects() {
 }
 
 #[test]
+fn guard_is_in_the_initial_memory_and_selects_the_path() {
+    // The memory has two pages. An aligned guard one word past the last slot cannot work.
+    let beyond = OPTIMIZED.replace("i32.const 70000", "i32.const 131072");
+    assert_eq!(rejected(&beyond), Reason::Guard);
+    let ignored = edit(
+        "          br_table",
+        "          drop\n          i32.const 0\n          br_table",
+    );
+    assert_eq!(rejected(&ignored), Reason::Guard);
+}
+
+#[test]
 fn rejects_segment_layouts() {
     let partial = edit(
         "        i32.const 4\n        memory.init $rodata\n",
@@ -273,6 +285,8 @@ fn rejects_later_segment_changes() {
 
 #[test]
 fn rejects_roots() {
+    let no_command = edit(r#"(export "_start" (func $_start))"#, "");
+    assert_eq!(rejected(&no_command), Reason::MissingRoot("_start"));
     let missing = edit(
         r#"(export "wasi_thread_start" (func $wasi_thread_start))"#,
         "",
@@ -302,7 +316,15 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// Checks one build of the real fixture and returns its shape.
 fn real_shape(name: &str) -> Shape {
-    let shape = analyze(&fixture(name)).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    let bytes = fixture(name);
+    let admission = crate::analyze(&bytes, &crate::AnalyzeOptions::input(None)).expect("analysis");
+    assert!(
+        admission
+            .rejections
+            .iter()
+            .any(|r| r.rule == Rule::SharedMemory)
+    );
+    let shape = analyze(&bytes).unwrap_or_else(|error| panic!("{name}: {error:?}"));
     std::eprintln!("{name}: {shape:#?}");
     let template = shape.template.expect("a TLS template");
     assert!(!shape.dropped.contains(&template.placement.segment));
@@ -326,9 +348,9 @@ fn real_shape(name: &str) -> Shape {
 fn real_sdk_fixture() {
     let linked = real_shape("linked.wasm");
     let optimized = real_shape("optimized.wasm");
-    let layout = |shape: &Shape| {
-        let lens: Vec<u32> = shape.placements.iter().map(|p| p.len).collect();
-        (lens, shape.fills.clone(), shape.guard, shape.template)
-    };
-    assert_eq!(layout(&linked), layout(&optimized));
+    assert_eq!(linked.placements, optimized.placements);
+    assert_eq!(linked.fills, optimized.fills);
+    assert_eq!(linked.guard, optimized.guard);
+    assert_eq!(linked.template, optimized.template);
+    assert_eq!(linked.dropped, optimized.dropped);
 }

@@ -1,7 +1,6 @@
-// Forks from the main thread and from a pthread, the two patterns Git uses with pthreads: a
-// filter started from an async callback, and a helper started while another thread reads. Each
-// child uses only async-signal-safe calls before exec or _exit. The file is compiled for its
-// optimized bytes; no test runs it.
+// Exercise the two entry roots used by a threaded command. The main function and a
+// pthread both reach fork through run_child. Tests inspect the linked and optimized
+// modules without executing the guest.
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
