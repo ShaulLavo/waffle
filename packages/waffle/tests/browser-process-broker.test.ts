@@ -761,6 +761,13 @@ test("a rejected filesystem fence does not stop consumers or force relay disposa
   }
 })
 
+test("a kill after disposal stays harmless when the supervisor never started", async () => {
+  const { broker } = lazyBroker()
+  const pid = broker.reserveRoot({})
+  await broker.dispose()
+  await expect(broker.kill(pid, 15)).resolves.toBeUndefined()
+})
+
 for (const operation of ["process", "job"] as const)
   test(`a ${operation} kill tolerates disposal while awaiting activation`, async () => {
     const identities = new ProcessIdentityAllocator(),
@@ -2228,7 +2235,9 @@ test("suspension reports a failed fence that no retirement takes", async () => {
   const failure = new Error("unsupervised fence failed")
   broker.reserveRoot({}, { quiesce: () => Promise.reject(failure) })
   await expect(bounded(broker.dispose())).rejects.toBe(failure)
-  await expect(broker.ready()).rejects.toThrow(/disposed/)
+  // A late supervisor must not attach this root and retire the failed fence again.
+  const supervisor = await broker.ready()
+  expect(Array.from(supervisor.table.values())).toHaveLength(0)
   expect(reported).toEqual([failure])
 })
 

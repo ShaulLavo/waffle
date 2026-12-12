@@ -511,9 +511,9 @@ export class BrowserProcessBroker {
     )
   }
   ready(): Promise<ProcessSupervisor> {
-    // A new supervisor could claim fences that suspension has already reported.
-    if (this.suspended && !this.activation)
-      return Promise.reject(new Error("Process broker is disposed"))
+    // Signal delivery can request a supervisor after suspension. It must not attach
+    // roots whose fences suspension already owns. An activation in flight still retires them.
+    const attachRoots = !this.suspended
     return (this.activation ??= (this.options.activate?.() ?? import("../proc/index.js")).then(
       (proc) => {
         const supervisor = (this.supervisor = new proc.ProcessSupervisor({
@@ -571,7 +571,7 @@ export class BrowserProcessBroker {
           this.membership.settleStopping()
         })
         supervisor.onJobReap(() => this.retireRoots())
-        this.rootDirectories.activateExisting(supervisor)
+        if (attachRoots) this.rootDirectories.activateExisting(supervisor)
         if (this.suspended) supervisor.dispose()
         return supervisor
       },
