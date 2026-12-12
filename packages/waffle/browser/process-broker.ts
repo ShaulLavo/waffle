@@ -1,5 +1,6 @@
 import type { WorkerSource } from "./worker/source.js"
 
+import { SharedMemoryHost } from "./process-broker/threads/shared-memory.js"
 import { StartupDiagnostics } from "./process-broker/startup-diagnostics.js"
 import {
   buildProcessFence,
@@ -123,6 +124,7 @@ type CollectRuntimeProcess = (pid: number, directory?: string) => void
 /** What a test may replace in one broker. Each is resolved once, at construction. */
 interface BrokerStrategies {
   readonly pumpClock?: BrokerPumpClock
+  readonly retirementClock?: BrokerPumpClock
   /** Wraps the broker's process collection, so a test can fail or observe it. */
   readonly collectProcess?: (collect: CollectRuntimeProcess) => CollectRuntimeProcess
   /** Proves the process-owner Worker's exit through these locks instead of the host's own. */
@@ -181,6 +183,7 @@ export class BrowserProcessBroker {
   /** The page's pipes and the cursor cells guests posted, as the fs kernel maps them. */
   private readonly served: ServedAttachments
   private readonly images: ProcessImages
+  private readonly sharedGuests: SharedMemoryHost
   private readonly fences = new Map<number, Promise<void>>()
   /** Fences the supervisor took for a retirement, which reports their failure itself. */
   private readonly retirementFences = new WeakSet<Promise<void>>()
@@ -203,6 +206,11 @@ export class BrowserProcessBroker {
   constructor(private readonly options: BrowserProcessBrokerOptions) {
     const strategies = takeStrategies(options)
     this.pumpClock = strategies?.pumpClock ?? hostPumpClock
+    this.sharedGuests = new SharedMemoryHost(
+      options.reservations,
+      (error) => this.report(error),
+      strategies?.retirementClock ?? hostPumpClock,
+    )
     // The host's collection is the method itself, called with the broker as its receiver.
     this.collectRuntimeProcess =
       strategies?.collectProcess?.((pid, directory) => this.collectFromRoots(pid, directory)) ??
@@ -392,6 +400,7 @@ export class BrowserProcessBroker {
       options,
       {
         transport: this.transport,
+        sharedGuests: this.sharedGuests,
         workers: this.workers,
         pipes: this.pipes,
         rootDirectories: this.rootDirectories,
@@ -1326,6 +1335,7 @@ export class BrowserProcessBroker {
       },
       disposePipes: () => this.pipes.dispose(),
       imageStops: () => this.images.stops(),
+      joinSharedGuests: () => this.sharedGuests.joinRetirements(),
       finalizeProcess: (pid) => this.finalizeProcess(pid),
       observationOwners: () => this.observationOwners.values(),
       retireDisposedControllers: (failed, errors) =>
