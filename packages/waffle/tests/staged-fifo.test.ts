@@ -7,6 +7,7 @@ import { StageCompletions } from "../vfs/kernel/stage-completions.js"
 import { pipeFixture, PARENT } from "./fixtures/continuation-pipe.js"
 import { FORK_TASK } from "./fixtures/continuation-stage.js"
 import { until } from "./owner-spawn-vfs-fixture.js"
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { OfdResourceKind } from "../vfs/kernel/ofd-resource-kind.js"
 import { pipeReservation } from "../vfs/worker/pipe-ring-relay.js"
 import { tryReadStream } from "./fixtures/relay-lanes.js"
@@ -38,6 +39,8 @@ const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const dispose of cleanup.splice(0)) await dispose()
 })
+
+useGlobalWorkerRestore(afterEach)
 
 const setup = (barriers?: Parameters<typeof stagedFifo>[1]) => stagedFifo(cleanup, barriers)
 
