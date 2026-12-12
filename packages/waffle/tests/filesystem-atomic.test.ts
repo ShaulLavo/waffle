@@ -549,27 +549,57 @@ test("a WASI fd_write returns ENOSPC when the tmpfs budget is full and leaves th
   expect((await lane.stat("/shared")).size).toBe(0n)
 })
 
-test("a write parked between frames is invisible to other processes until it commits", async () => {
-  const { filesystem } = await pageFixture()
+const WriteGate = { CLOSED: 0, OPEN: 1 } as const
+
+test("a parked write stays invisible and lets empty writes finish before it commits", async () => {
+  const { filesystem, client } = await pageFixture()
   await filesystem.writeFile("/shared", "seed")
+  const lane = client().client
+  const plain = await lane.open("/shared", { access: "write" })
+  const append = await lane.open("/shared", { access: "write", append: true })
   const worker = startGuest()
-  const gate = new SharedArrayBuffer(4)
+  const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+  const release = () => {
+    Atomics.store(gate, 0, WriteGate.OPEN)
+    Atomics.notify(gate, 0)
+  }
   const parked = nextMessage<{ writing: boolean }>(worker)
   const guest = filesystem.fork()
   const size = LANE_PAYLOAD_BYTES * 3
-  worker.postMessage({ connection: guest, scenario: "parkwrite", sizes: [size], gate }, [
-    guest.port,
-  ])
+  worker.postMessage(
+    { connection: guest, scenario: "parkwrite", sizes: [size], gate: gate.buffer },
+    [guest.port],
+  )
   expect(await parked).toEqual({ writing: true })
+  const sibling = new VfsRuntimeClient(filesystem.connectSibling(guest))
+  cleanups.push(() => sibling.dispose())
+  const shared = await sibling.client.stat("/shared")
+  const writers: number[] = []
+  for (const fd of sibling.client.listSlots()) {
+    const stat = await sibling.client.fstat(fd)
+    if (stat.dev === shared.dev && stat.ino === shared.ino) writers.push(fd)
+  }
+  expect(writers).toHaveLength(1)
   // The kernel keeps serving everyone else, and nobody observes a torn write.
   await filesystem.mkdirp("/inspect")
   expect(await filesystem.readText("/shared")).toBe("seed")
   const finished = nextMessage<{ error: number; written: number; errors: string[] }>(worker)
-  Atomics.store(new Int32Array(gate), 0, 1)
-  Atomics.notify(new Int32Array(gate), 0)
+  const hangCap = setTimeout(release, 10_000)
+  try {
+    const empty = new Uint8Array()
+    expect(await lane.write(plain, empty)).toBe(0)
+    expect(await lane.write(append, empty)).toBe(0)
+    expect(await sibling.client.write(writers[0]!, empty)).toBe(0)
+    expect(Atomics.load(gate, 0)).toBe(WriteGate.CLOSED)
+  } finally {
+    clearTimeout(hangCap)
+    release()
+  }
   expect(await finished).toEqual({ error: 0, written: size, errors: [] })
+  await lane.closeFd(plain)
+  await lane.closeFd(append)
   expect(await filesystem.readFile("/shared")).toEqual(new Uint8Array(size).fill(90))
-})
+}, 30_000)
 
 test("killing a writer parked between frames leaves the kernel serving and the file writable", async () => {
   const { filesystem } = await pageFixture()

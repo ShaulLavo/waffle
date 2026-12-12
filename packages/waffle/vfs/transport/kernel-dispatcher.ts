@@ -1215,7 +1215,7 @@ export class VfsKernelDispatcher {
     entry: ProcessFdEntry,
   ): Promise<void> {
     const ofd = entry.ofd
-    const totalExpected = decodeWriteCount(req, ofd.resource.kind === OfdResourceKind.VFS)
+    const totalExpected = decodeWriteCount(req, ofd.resource)
     if (totalExpected === undefined) {
       this.finishOk(state, 0n, 0)
       return

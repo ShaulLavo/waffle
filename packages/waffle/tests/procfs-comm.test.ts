@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
+import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
@@ -9,6 +10,7 @@ const ROOT = 20
 const CHILD = 21
 const CONTEXT = 31
 const encoder = new TextEncoder()
+const empty = new Uint8Array()
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
   for (const step of cleanup.splice(0).toReversed()) await step()
@@ -55,7 +57,6 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   const self = await k.open(child.caller, "/proc/self/comm", true)
   expect(await k.text(path)).toBe("child\n")
   const observer = await k.open(k.parent.caller, path)
-  const empty = new Uint8Array()
   const deniedEmpty = () => errorOf(observer.write(empty))
   const emptyLive = `empty live ${await deniedEmpty()} self cleared\n`
   expect(await self.writeFramed(async () => undefined)).toBe(0)
@@ -87,6 +88,29 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   ).text()
   expect(emptyLive + live + zombie + emptyReaped + reaped).toBe(expected)
 })
+
+const placedWrites = {
+  positioned: (file: VfsOpenFile) => file.write(empty, { offset: 0n }),
+  framed: (file: VfsOpenFile) => file.writeFramed(async () => empty, { offset: 0n }),
+  append: (file: VfsOpenFile) => file.writeFramed(async () => empty, { append: true }),
+}
+
+for (const [mode, write] of Object.entries(placedWrites)) {
+  test(`empty ${mode} writes to comm leave the name intact`, async () => {
+    const k = await fixture()
+    const path = `/proc/${ROOT}/comm`
+    expect(await write(await k.open(k.parent.caller, path))).toBe(0)
+    expect(await k.text(path)).toBe("parent\n")
+    const child = k.table.createProcess({
+      context: CONTEXT,
+      task: { taskPid: CHILD },
+      caller: k.parent.caller,
+    })
+    k.rows.add(CHILD, CONTEXT)
+    expect(await write(await k.open(child.caller, path))).toBe(0)
+    expect(await k.text(path)).toBe("parent\n")
+  })
+}
 
 test("a task comm follows live group membership and rejects writers outside the group", async () => {
   const k = await fixture()
