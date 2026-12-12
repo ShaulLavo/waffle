@@ -106,6 +106,8 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 
 The SDK applies `tools/rust-sdk/std.patch` to [Rust 574ff7d98, library](https://github.com/rust-lang/rust/tree/574ff7d98bd6d037e5236a8453029173b32631fd/library), the rust-src component for nightly-2026-09-15. The changes in `std/src/os` and `std/src/sys` select Unix file descriptors, raw paths, metadata, clocks, entropy and the private Wasm synchronization primitives. Waffle uses the existing NuttX metadata accessors because both C layouts store timestamps in nested timespecs. Startup fills vacant standard descriptors through libc even when the child has no filesystem preopen. Process creation uses the libc spawn path and rejects requests that require a fork fallback.
 
+For shared memory, `library/std/src/sys/thread_local/mod.rs` selects Rust's Unix pthread key and destructor guard. The generic Wasm guard skips destructors when a pthread returns. Both C and Rust threads now run Rust TLS cleanup on normal exit. In `library/std/src/sys/thread/unix.rs`, Waffle uses a 1 MiB default stack and reports one available CPU until libc can report the process allowance. Programs can still request parallel work.
+
 The changes in `unwind` and `backtrace` select Wasm panic handling without native stack unwinding. `library.patch` pins the SDK libc in the private library workspace manifest and lock. The application workspace keeps its own dependency resolution.
 
 ## Rust libc bindings
