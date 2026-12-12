@@ -1,4 +1,3 @@
-import { THREAD_MAX_MEMORY_PAGES } from "./wasm-pages.ts"
 import {
   WASM_MEMORY_NAME,
   WasmCustomSection,
@@ -7,7 +6,7 @@ import {
   WasmValType,
 } from "./wasm-format.ts"
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts"
-import { pages, type WasmPages } from "./platform.js"
+import { pages, THREAD_MAX_MEMORY_PAGES, type WasmPages } from "./platform.js"
 import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js"
 
 export { decodeWasmLimits, type WasmLimits }
