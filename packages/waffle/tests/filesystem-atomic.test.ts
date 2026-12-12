@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
+import { ENOSPC } from "../core/control/errno.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import { DiskfsDriver } from "../vfs/diskfs/engine.js"
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js"
@@ -404,10 +405,11 @@ test("WASI append uses the atomic end offset, refreshes grown guest memory, and 
   const { fd } = host.open("shared", 0, 1)
   const duplicate = host.wasi.descriptors.dup(fd)
   host.iovecs([encode("a"), encode("bc")])
-  const append = fs.append.bind(fs)
-  let appendCalls = 0
-  fs.append = (handle, chunks) => {
-    appendCalls++
+  const write = fs.write.bind(fs)
+  let sequentialWrites = 0
+  fs.write = (handle, chunks, offset) => {
+    if (offset !== undefined) return write(handle, chunks, offset)
+    sequentialWrites++
     // Another writer got there first. The caller must use the offset selected inside append.
     const root = other.preopen("/")
     const path = other.resolve(root, "shared")
@@ -415,7 +417,7 @@ test("WASI append uses the atomic end offset, refreshes grown guest memory, and 
     other.retain(path.node)
     expect(other.append(path.node, [encode("other")])).toEqual({ written: 5, offset: 9 })
     other.release(path.node)
-    const result = append(handle, chunks)
+    const result = write(handle, chunks)
     host.memory.grow(1)
     return result
   }
@@ -423,13 +425,13 @@ test("WASI append uses the atomic end offset, refreshes grown guest memory, and 
     throw new Error("append must not sample EOF in a separate stat")
   }
   expect(host.calls.fd_write!(duplicate, 0, 2, 1024)).toBe(0)
-  expect(appendCalls).toBe(1)
+  expect(sequentialWrites).toBe(1)
   expect(host.view().getUint32(1024, true)).toBe(3)
   expect(host.tell(fd)).toBe(12)
   expect(await filesystem.readText("/shared")).toBe("seedotherabc")
   host.iovecs([encode("P")])
   expect(host.calls.fd_pwrite!(fd, 0, 1, 0n, 1024)).toBe(0)
-  expect(appendCalls).toBe(1)
+  expect(sequentialWrites).toBe(1)
   expect(host.tell(fd)).toBe(12)
   expect(await filesystem.readText("/shared")).toBe("Peedotherabc")
   expect(host.errors).toEqual([])
@@ -442,13 +444,13 @@ test("WASI failed and empty appends preserve the description offset and failed o
   const host = atomicHost(fs)
   cleanups.push(() => host.wasi.descriptors.dispose())
   const { fd } = host.open("shared", 0, 1)
-  fs.append = () => -51
+  fs.write = () => -ENOSPC
   host.iovecs([encode("no")])
   host.view().setUint32(1024, 1234, true)
-  expect(host.calls.fd_write!(fd, 0, 1, 1024)).toBe(51)
+  expect(host.calls.fd_write!(fd, 0, 1, 1024)).toBe(ENOSPC)
   expect(host.view().getUint32(1024, true)).toBe(1234)
   expect(host.tell(fd)).toBe(0)
-  fs.append = () => {
+  fs.write = () => {
     throw new Error("zero-length append must not run")
   }
   host.iovecs([new Uint8Array()])
