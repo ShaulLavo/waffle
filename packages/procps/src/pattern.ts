@@ -116,7 +116,7 @@ function quantify(previous: Atom | undefined, character: string): Atom {
 
 function advance(atom: Atom, positions: Uint8Array, next: Uint8Array, text: string): void {
   for (let index = 0; index < text.length; index++) {
-    const reachable = positions[index] || (atom.repeat && next[index])
+    const reachable = Boolean(positions[index]) || (atom.repeat && Boolean(next[index]))
     if (reachable && atom.accepts(text[index]!)) next[index + 1] = 1
   }
 }

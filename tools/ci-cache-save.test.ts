@@ -186,6 +186,35 @@ test("every cache save in .github runs last and only after the job passed", () =
   expect(cacheSaveFindings(repositorySources())).toEqual([])
 })
 
+function localeCachePaths(step: Step): string[] {
+  if (!uses(step).startsWith("actions/cache") || !isRecord(step.with)) return []
+  const paths = step.with.path
+  if (typeof paths !== "string") return []
+  return paths
+    .trim()
+    .split("\n")
+    .filter((path) => path.includes("program-locales"))
+}
+
+test("Programs shares locale build inputs but caches each Cargo target once", () => {
+  const ci = repositorySources().find((file) => file.path === ".github/workflows/ci.yml")?.document
+  if (!isRecord(ci) || !isRecord(ci.jobs) || !isRecord(ci.jobs.programs))
+    throw new Error("Missing Programs job")
+
+  const entries = stepsOf(ci.jobs.programs.steps).flatMap((step) => {
+    const paths = localeCachePaths(step)
+    return paths.length > 0 ? [[step.id, paths]] : []
+  })
+  const inputs = [".build/program-locales/*/*.inputs", ".build/program-locales/*/sources"]
+  const cargo = ".build/program-locales/cargo/*"
+  expect(entries).toEqual([
+    ["checksum-cache", inputs.concat(`${cargo}/coreutils-checksums`)],
+    ["sed-cache", inputs.concat(`${cargo}/sed`)],
+    ["xargs-echo-cache", inputs.concat(`${cargo}/findutils`, `${cargo}/coreutils`)],
+    ["utilities-cache", inputs.concat(`${cargo}/coreutils-utilities`)],
+  ])
+})
+
 test("a job that saves its caches last on success passes", () => {
   expect(
     cacheSaveFindings(workflow([{ uses: restoreAction }, gate, toolSave, releaseSave])),

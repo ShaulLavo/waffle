@@ -51,9 +51,9 @@ function runNativeHarness(
   return result
 }
 
-async function loadPackedSed(archive: string, extractDir: string): Promise<ProgramPackage> {
+function loadPackedSed(archive: string, extractDir: string): ProgramPackage {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const sed = await readPackedProgram(extractDir, "sed")
+  const sed = readPackedProgram(extractDir, "sed")
   return {
     name: "sed-packed",
     programs: [
@@ -187,7 +187,7 @@ test("packed sed performs relative worker reads, scripts and writes with absent 
       },
     })
     try {
-      const packed = await loadPackedSed(archive, scratch)
+      const packed = loadPackedSed(archive, scratch)
       await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedSedCases)
     } finally {
       await runtime.dispose()

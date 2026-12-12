@@ -278,8 +278,11 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
-  open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
-  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  open, as a FIN does: its next write succeeds and draws the reset. A TCP send on a socket that
+  never connected, bound and listening ones included, fails with `EPIPE` after any pending error,
+  as `sk_stream_wait_connect` does, where a Unix stream send fails with `ENOTCONN`. A fresh or
+  unconnected socket, neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after
+  a refused connect.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
@@ -2649,10 +2652,18 @@ Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYP
 `SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`; on datagram sockets `SO_BROADCAST` `6`, which reads `0` and
 refuses `1` with `EOPNOTSUPP`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`, TCP only), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
-non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non-empty broken pipe
-or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
-`runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
-discarded on non-main threads and host diagnostic writes).
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. A send whose socket's
+sends are shut fails with `EPIPE` even when it is empty, as Linux checks that before the size;
+a connected socket's empty send returns 0. Broken socket writes and non-empty broken pipe writes
+through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and `runtime_net.send` without
+`MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are discarded on non-main threads
+and host diagnostic writes). An empty write on such a socket through `Wasi.fd_write`,
+`Wasi.sock_send` or `runtime_net.send` fails with `EPIPE` and raises `SIGPIPE` as well, as Linux's
+`write` on a socket reaches `sendmsg`; an empty pipe write returns 0, as `pipe_write` does for no
+bytes. `runtime_proc.write` returns 0 for any empty write before it looks at the descriptor, so it
+neither fails nor raises `SIGPIPE`. `Wasi.fd_write` cannot tell an empty `writev` from an empty
+`write`: Linux returns 0 for a `writev` whose vectors hold no bytes, while `fd_write` fails it with
+`EPIPE` and raises `SIGPIPE` on a socket whose sends are shut.
 
 ### Outbound egress
 
