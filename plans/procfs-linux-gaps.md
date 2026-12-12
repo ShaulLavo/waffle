@@ -111,7 +111,7 @@ or reap. Waffle clears the association at exit, so `ps` shows `?` for the zombie
 numeric association through zombie state without holding a descriptor or filesystem lane.
 Check that reattaching or reusing the same terminal leaves a detached zombie detached.
 
-## Run upstream procps-ng against the kernel
+## Replace `@waffle-os/procps` with upstream procps-ng built for Waffle, reading `/proc`
 
 Unassigned follow-up. The current `packages/procps` host commands read a copied process snapshot.
 They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that package with upstream
