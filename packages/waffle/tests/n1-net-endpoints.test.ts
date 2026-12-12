@@ -10,10 +10,10 @@ import {
 } from "../browser/net/endpoints.js"
 import { NetHelper } from "../browser/net/helper.js"
 import { SOCKET_DROP_SEQUENCE_BYTES } from "../browser/net/socket-drop-fence.js"
-import { BACKLOG_FULL, NetNamespace, TCP_REFUSED } from "../browser/net/namespace.js"
+import { BACKLOG_FULL, NetNamespace, TCP_INVALID, TCP_REFUSED } from "../browser/net/namespace.js"
 import { ConnectOutcome } from "../browser/net/net-constants.js"
 import type { NetConnect } from "../browser/net/outbound.js"
-import { Kind } from "../browser/net/protocol.js"
+import { Kind, READ_COUNT_BYTES } from "../browser/net/protocol.js"
 import { createRing, RingReader } from "../browser/net/ring.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import {
@@ -829,6 +829,13 @@ test("bound TCP sockets reserve one port on loopback connect and reject unhonora
   })
 })
 
+function registerAccept(helper: NetHelper, listener: number, id: number, bytes: number) {
+  const reply = new SharedArrayBuffer(12)
+  const read = new SharedArrayBuffer(bytes)
+  helper.handle({ type: "tcp-accept", listener, id, read, reply })
+  return Array.from(new Int32Array(reply))
+}
+
 test("blocking POSIX AF_UNIX connect parks on a full NetHelper listener and wakes on accept or close", async () => {
   await withSocketTable(async (table, ns) => {
     const ring = createRing()
@@ -870,7 +877,7 @@ test("blocking POSIX AF_UNIX connect parks on a full NetHelper listener and wake
       waiter1.parkOnBacklogListener(res1.listener, (reason) => wakes.push(`w1:${reason}`))
       waiter2.parkOnBacklogListener(res1.listener, (reason) => wakes.push(`w2:${reason}`))
 
-      // Pull the first announced connection from the ring and notify NetHelper of tcp-accept!
+      // A failed registration must leave this child queued and both waiters parked.
       let rec: ReturnType<RingReader["drain"]>[number] | undefined
       await waitUntil(() => {
         rec = reader.drain()[0]
@@ -879,6 +886,18 @@ test("blocking POSIX AF_UNIX connect parks on a full NetHelper listener and wake
       expect(rec?.kind).toBe(Kind.Conn)
       const { conn } = JSON.parse(dec.decode(rec!.payload)) as { conn: number }
       helper.handle({ type: "tcp-accept", listener: listenerId, id: conn })
+      expect(registerAccept(helper, listenerId, conn, READ_COUNT_BYTES - 1)).toEqual([
+        1,
+        TCP_INVALID,
+        0,
+      ])
+      expect(wakes).toEqual([])
+      expect(registerAccept(helper, listenerId, conn, READ_COUNT_BYTES)).toEqual([1, 0, 0])
+      expect(registerAccept(helper, listenerId, conn, READ_COUNT_BYTES)).toEqual([
+        1,
+        TCP_INVALID,
+        0,
+      ])
       expect(wakes).toEqual(["w1:space"])
       expect(table.connectUnixAbstract(waiter1, name)).toEqual({ kind: "connected" })
 

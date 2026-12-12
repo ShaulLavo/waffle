@@ -1990,7 +1990,7 @@ until it. Kind 7 is `-EINVAL` in a process that is not a group member.
 
 The network helper performs injected `fetch` operations and writes responses to a shared ring. The host side exposes nonblocking handles and preview HTTP framing. Preview routing and service-worker registration are consumer policies; Waffle exports the routing and protocol services without choosing a URL scope.
 
-Shared hosts also carry pathname stream sockets through `listenPath` and `connectPath`. Their wire requests are `unix-listen`, `unix-connect` and the acknowledged `unix-close`, answered in the same 12-byte reply cell with a WASI errno on failure. Socket nodes report Preview1 filetype 6 (`SOCKET_STREAM`). See [Unix-domain stream sockets](unix-sockets.md).
+Shared hosts also carry pathname and abstract Unix stream sockets through `listenPath` and `connectPath`. The helper acknowledges `unix-listen`, `unix-connect`, `unix-shutdown-read` and `unix-close` through the same 12-byte reply cell. Socket nodes report Preview1 filetype 6 (`SOCKET_STREAM`). See [Unix-domain stream sockets](unix-sockets.md).
 
 ### Outbound connector
 
@@ -2010,17 +2010,26 @@ The helper limits unread inbound bytes and unsettled outbound writes to 1 MiB pe
 Target EOF is `Kind.End` and does not prevent guest writes. Shutdown closes only the local write
 side, while full close closes the write side gracefully and cancels reads.
 
-### Loopback TCP close
+### Loopback stream read counts
 
-Shared hosts pass a four-byte `read` cell with `tcp-connect` and `tcp-accept`. The guest's control
-grant pays for it. Both requests wait for the helper to register the cell before the guest can
-read. The guest publishes the number of bytes it read before returning each read. The helper
-compares that count with the bytes it delivered, even if the guest exits before the last
-`tcp-read` credit reaches the helper.
+Shared hosts pass a four-byte `read` cell with loopback `tcp-connect`, `unix-connect` and both
+families' `tcp-accept` requests. The guest's control grant pays for it. The helper counts deliveries
+from the moment the connection opens, including data sent before accept. Connect and accept wait
+for the helper to register the cell before the guest can read. The guest updates the count
+before each read returns. The helper compares that count with the bytes it delivered, even if
+the guest exits before the last `tcp-read` credit reaches the helper.
 
 Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller than a full turn.
 Once `SHUT_RD` drops a byte, the guest stores −1 permanently. Returning credit for discarded
 bytes can then let the sender run through any number of turns without hiding an unread byte.
+
+On a Unix stream, `SHUT_RD` waits for the helper to stop the peer's writes
+(`unix-shutdown-read`). Later writes fail with `EPIPE` and add no unread bytes.
+The reverse direction stays open. Closing with unread bytes resets the peer. Its writes fail
+with `EPIPE` and leave `ECONNRESET` for one read after any queued bytes. Later reads return EOF.
+A fully drained close goes straight to EOF after the queued bytes.
+
+### Loopback TCP close
 
 A listener close or helper disposal resets every unaccepted TCP connection, even with no data.
 A connection stays unaccepted until the helper registers the accept. On an established connection,

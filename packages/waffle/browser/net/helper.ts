@@ -45,7 +45,7 @@ import {
   type SocketLease,
   type SocketScope,
 } from "./unix-paths.js"
-import { EBADF, ECANCELED, ECONNREFUSED, ENOBUFS, ENOTCAPABLE } from "./unix-status.js"
+import { EBADF, ECANCELED, ECONNREFUSED, EINVAL, ENOBUFS, ENOTCAPABLE } from "./unix-status.js"
 import { RingWriter } from "./ring.js"
 import { TCP_INVALID, TCP_REFUSED } from "./tcp-status.js"
 import type { NetConnect } from "./outbound.js"
@@ -62,6 +62,7 @@ import {
 import {
   type NetNamespace,
   type LoopbackSocket,
+  type SocketKey,
   BACKLOG_FULL,
   BacklogWaitQueue,
   tcpReply,
@@ -85,6 +86,7 @@ type UnixRequest = TcpRequest & {
     | typeof NetRequestType.UNIX_CONNECT
     | typeof NetRequestType.UNIX_CLOSE
 }
+type UnixConnect = UnixRequest & { type: typeof NetRequestType.UNIX_CONNECT }
 type UnixOpen = UnixRequest & {
   type: typeof NetRequestType.UNIX_LISTEN | typeof NetRequestType.UNIX_CONNECT
 }
@@ -196,12 +198,7 @@ export class NetHelper {
   private nextConn = CONN_BASE
   private disposed = false
   private sockets = new Map<number, LoopbackSocket>()
-  /**
-   * Each loopback TCP connection's bytes put on the ring and the guest's shared read count. A
-   * close with the two apart resets the peer, as Linux's `tcp_close` does for received bytes never
-   * read. Unix connections have no entry: their reset needs the host's write to fail EPIPE and
-   * leave ECONNRESET for the read, which it does not yet.
-   */
+  /** A loopback stream resets its peer on close if delivery ran ahead of the guest's reads. */
   private reads = new Map<number, ReadAccount>()
   private outbound = new Map<number, OutboundSocket>()
   private pending = new Map<number, Set<number>>()
@@ -250,8 +247,8 @@ export class NetHelper {
         if (!this.claimed(req.id)) this.listen(req.id, req.port, req.host)
         return
       case NetRequestType.TCP_ACCEPT:
-        if (this.pending.get(req.listener)?.delete(req.id))
-          this.pathBacklog.get(req.listener)?.wake(1)
+        // Only standalone hosts accept without registering a read count.
+        if (!this.pathBacklog.has(req.listener)) this.pending.get(req.listener)?.delete(req.id)
         return
       case NetRequestType.TCP_READ:
         this.sockets.get(req.id)?.consumed(req.bytes)
@@ -706,11 +703,11 @@ export class NetHelper {
     return ERROR
   }
 
-  private socketSink(id: number, account?: ReadAccount) {
+  private socketSink(id: number, account: ReadAccount) {
     let sending = Promise.resolve()
     return {
       data: (bytes: Uint8Array) => {
-        if (account) account.delivered = advanceReadCount(account.delivered, bytes.byteLength)
+        account.delivered = advanceReadCount(account.delivered, bytes.byteLength)
         sending = sending.then(() => this.writeChunks(id, bytes))
       },
       end: () => {
@@ -740,8 +737,9 @@ export class NetHelper {
     const conn = this.nextConn++
     this.sockets.set(conn, socket)
     const backlog = this.pending.get(listener)
-    const account = peer.family === UNIX_FAMILY ? undefined : { delivered: 0, backlog }
-    if (account) this.reads.set(conn, account)
+    // Bytes can arrive before accept registers the guest's cell.
+    const account = { family: peer.family, delivered: 0, backlog }
+    this.reads.set(conn, account)
     backlog?.add(conn)
     void this.ring.write(listener, Kind.Conn, json({ conn, peer, local } satisfies NewConn))
     socket.receive(this.socketSink(conn, account))
@@ -828,7 +826,7 @@ export class NetHelper {
     if (!this.current(req.id, operation)) return ECANCELED
     if (req.type === NetRequestType.UNIX_LISTEN)
       return paths.cleanup.use(scope, () => this.listenPath(paths, scope, req, operation))
-    return paths.cleanup.use(scope, () => this.connectPath(scope, req.id, req.path, operation))
+    return paths.cleanup.use(scope, () => this.connectPath(scope, req, operation))
   }
 
   private open(): boolean {
@@ -885,17 +883,13 @@ export class NetHelper {
 
   private async connectPath(
     scope: SocketScope,
-    id: number,
-    path: string,
+    req: UnixConnect,
     operation: object,
   ): Promise<number> {
-    const key = await scope.target(path)
-    if (!this.current(id, operation)) return ECANCELED
+    const key = await scope.target(req.path)
+    if (!this.current(req.id, operation)) return ECANCELED
     if (typeof key === "number") return key
-    const socket = this.namespace.connectPath(key, this.socketSink(id))
-    if (typeof socket === "number") return socket === BACKLOG_FULL ? ECONNREFUSED : socket
-    this.sockets.set(id, socket)
-    return 0
+    return this.connectUnix(req, key)
   }
 
   /** Stop routing at once; the unlink settles through the runtime-retained cleanup. */
@@ -916,7 +910,7 @@ export class NetHelper {
     const invalid = abstractNameError(req.path)
     if (invalid) return invalid
     if (this.claimed(req.id)) return EBADF
-    if (req.type === NetRequestType.UNIX_CONNECT) return this.connectAbstract(req.id, req.path)
+    if (req.type === NetRequestType.UNIX_CONNECT) return this.connectUnix(req, req.path)
     const id = req.id
     const local: SocketAddr = { family: "Unix", path: req.path }
     const backlog = new BacklogWaitQueue()
@@ -934,10 +928,18 @@ export class NetHelper {
     return 0
   }
 
-  private connectAbstract(id: number, name: string): number {
-    const socket = this.namespace.connectAbstract(name, this.socketSink(id))
+  private connectUnix(req: UnixConnect, target: SocketKey | string): number {
+    const read = readCountCell(req.read)
+    if (!read) return EINVAL
+    const account: ReadAccount = { family: UNIX_FAMILY, delivered: 0, read }
+    const sink = this.socketSink(req.id, account)
+    const socket =
+      typeof target === "string"
+        ? this.namespace.connectAbstract(target, sink)
+        : this.namespace.connectPath(target, sink)
     if (typeof socket === "number") return socket === BACKLOG_FULL ? ECONNREFUSED : socket
-    this.sockets.set(id, socket)
+    this.sockets.set(req.id, socket)
+    this.reads.set(req.id, account)
     return 0
   }
 
@@ -961,8 +963,9 @@ export class NetHelper {
 
   private writeStream(id: number, data: Uint8Array): number {
     const socket = this.sockets.get(id)
-    // Only loopback TCP has read accounts. Unix writes keep their immediate EPIPE.
-    if (socket) return this.reads.has(id) ? socket.writeTcp(data) : socket.write(data)
+    // A Unix write fails immediately with EPIPE even after a clean close.
+    if (socket)
+      return this.reads.get(id)?.family === UNIX_FAMILY ? socket.write(data) : socket.writeTcp(data)
     const outbound = this.outbound.get(id)
     if (outbound) return outbound.write(data)
     const sink = this.connections.get(id)
@@ -978,6 +981,13 @@ export class NetHelper {
       if (!account || !read || !this.pending.get(req.listener)?.delete(req.id))
         return [TCP_INVALID, 0]
       account.read = read
+      this.pathBacklog.get(req.listener)?.wake(1)
+      return [OK, 0]
+    }
+    if (req.type === NetRequestType.UNIX_SHUTDOWN_READ) {
+      const socket = this.sockets.get(req.id)
+      if (!socket || this.reads.get(req.id)?.family !== UNIX_FAMILY) return [BADF, 0]
+      socket.shutdownRead()
       return [OK, 0]
     }
     if (req.type === NetRequestType.TCP_READY) {
@@ -994,7 +1004,7 @@ export class NetHelper {
     if (!this.live()) return [ERROR, 0]
     const loopback = tcpAddress(req.host)
     if (loopback) {
-      const account = { delivered: 0, read: readCountCell(req.read) }
+      const account = { family: loopback.family, delivered: 0, read: readCountCell(req.read) }
       const connected = this.namespace.connect(req.port, this.socketSink(req.id, account), req.host)
       if (typeof connected === "number")
         return [connected === BACKLOG_FULL ? TCP_REFUSED : connected, 0]
@@ -1363,15 +1373,16 @@ function snapshotSink(sink: PreviewSink): PreviewSink {
   }
 }
 
-/** A loopback TCP connection's bytes put on the ring, and the guest's shared count of read ones. */
+/** A loopback stream's bytes put on the ring, and the guest's shared count of read ones. */
 interface ReadAccount {
+  readonly family: SocketAddr["family"]
   /** The listener's actual pending set. Registration removes the child from it. */
   readonly backlog?: Set<number>
   delivered: number
   read?: Int32Array
 }
 
-/** The read count a request names. Anything else reads as nothing read, so a close resets. */
+/** A shared read count must hold at least one complete counter. */
 function readCountCell(value: unknown): Int32Array | undefined {
   if (!(value instanceof SharedArrayBuffer) || value.byteLength < READ_COUNT_BYTES) return
   return new Int32Array(value, 0, 1)
@@ -1393,6 +1404,7 @@ function snapshotRequest(req: NetRequest): NetRequest {
       return { type, id, reply: req.reply, port: req.port, host: req.host, read: req.read }
     case NetRequestType.TCP_WRITE:
       return { type, id, reply: req.reply, data: req.data }
+    case NetRequestType.UNIX_SHUTDOWN_READ:
     case NetRequestType.TCP_READY:
       return { type, id, reply: req.reply }
     case NetRequestType.UNIX_LISTEN: {
@@ -1401,7 +1413,7 @@ function snapshotRequest(req: NetRequest): NetRequest {
       return { type, id, reply: req.reply, path: req.path, unlinkOnClose: unlinkOnClose !== false }
     }
     case NetRequestType.UNIX_CONNECT:
-      return { type, id, reply: req.reply, path: req.path }
+      return { type, id, reply: req.reply, path: req.path, read: req.read }
     case NetRequestType.UNIX_CLOSE:
       return { type, id, reply: req.reply }
     case NetRequestType.LISTEN:

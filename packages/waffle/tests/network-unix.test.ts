@@ -131,9 +131,9 @@ function guest(
   return new Guest(helper, ring)
 }
 
-async function connected(
+async function pendingConnection(
   network: Awaited<ReturnType<typeof runtime>>["network"],
-  path = "/run/s.sock",
+  path: string,
 ) {
   const server = guest(network)
   const client = guest(network)
@@ -141,8 +141,16 @@ async function connected(
   expect(listener).toBeGreaterThan(0)
   const conn = await client.call("connectPath", path)
   expect(conn).toBeGreaterThan(0)
-  const accepted = await server.accept(listener)
-  return { server, client, listener, conn, accepted }
+  return { server, client, listener, conn }
+}
+
+async function connected(
+  network: Awaited<ReturnType<typeof runtime>>["network"],
+  path = "/run/s.sock",
+) {
+  const pending = await pendingConnection(network, path)
+  const accepted = await pending.server.accept(pending.listener)
+  return { ...pending, accepted }
 }
 
 test("path streams carry FIFO bytes both ways with Unix addresses", async () => {
@@ -210,16 +218,100 @@ test("half-close orders bytes before EOF and keeps the reverse direction", async
   expect(await client.readAll(conn, 2)).toEqual(new Uint8Array([9, 8]))
 })
 
-test("full close delivers earlier bytes then EOF, and the peer's next write fails EPIPE", async () => {
-  const { network } = await runtime()
-  const { server, client, conn, accepted } = await connected(network)
-  expect(await client.call("write", conn, new Uint8Array([7, 7]))).toBe(2)
-  expect(await server.call("write", accepted, new Uint8Array([5]))).toBe(1)
-  expect(await client.call("close", conn)).toBe(OK)
-  expect(await server.readAll(accepted, 2)).toEqual(new Uint8Array([7, 7]))
-  expect(await server.call("write", accepted, new Uint8Array([1]))).toBe(ERROR)
-  expect((await server.error(accepted)).code).toBe("EPIPE")
-})
+// Linux AF_UNIX: a write sees EPIPE without consuming the reset waiting behind the reply.
+async function expectFullClose(
+  departing: Guest,
+  fd: number,
+  peer: Guest,
+  other: number,
+  consumed: number,
+) {
+  const reply = new Uint8Array([7, 7])
+  const request = new Uint8Array([5, 6])
+  expect(await departing.call("write", fd, reply)).toBe(reply.length)
+  expect(await peer.call("write", other, request)).toBe(request.length)
+  expect(await departing.readAll(fd, consumed)).toEqual(request.slice(0, consumed))
+  const unread = request.length - consumed
+  expect(await departing.call<{ nbytes: number }>("socketState", fd)).toMatchObject({
+    nbytes: unread,
+  })
+  expect(await departing.call("close", fd)).toBe(OK)
+  expect(await peer.readAll(other, reply.length)).toEqual(reply)
+  expect(await peer.call("write", other, new Uint8Array([1]))).toBe(ERROR)
+  expect((await peer.error(other)).code).toBe("EPIPE")
+  if (unread) {
+    expect(await readEnd(peer, other)).toBe(ERROR)
+    expect((await peer.error(other)).code).toBe("ECONNRESET")
+  }
+  expect(await readEnd(peer, other)).toBe(0)
+}
+
+const ABSTRACT = "\0nuxt-vite-node-a.sock"
+for (const [kind, path] of [
+  ["pathname", "/run/s.sock"],
+  ["abstract", ABSTRACT],
+] as const) {
+  test.each([0, 1, 2])(
+    `${kind} client full close after reading %i of 2 bytes`,
+    async (consumed) => {
+      const { network } = await runtime()
+      const { server, client, conn, accepted } = await connected(network, path)
+      await expectFullClose(client, conn, server, accepted, consumed)
+    },
+  )
+
+  test.each([0, 1, 2])(
+    `${kind} accepted full close after reading %i of 2 bytes`,
+    async (consumed) => {
+      const { network } = await runtime()
+      const { server, client, conn, accepted } = await connected(network, path)
+      await expectFullClose(server, accepted, client, conn, consumed)
+    },
+  )
+
+  test.each([0, 1])(
+    `${kind} helper disposal with %i bytes read from the pre-accept queue`,
+    async (consumed) => {
+      const { network } = await runtime()
+      const { server, client, listener, conn } = await pendingConnection(network, path)
+      const request = new Uint8Array([9])
+      expect(await client.call("write", conn, request)).toBe(1)
+      const accepted = await server.accept(listener)
+      expect(await server.readAll(accepted, consumed)).toEqual(request.slice(0, consumed))
+      const pending = await client.call("connectPath", path)
+      expect(pending).toBeGreaterThan(0)
+      server.helper.dispose()
+      expect(await readEnd(client, pending)).toBe(ERROR)
+      expect((await client.error(pending)).code).toBe("ECONNRESET")
+      if (!consumed) {
+        expect(await readEnd(client, conn)).toBe(ERROR)
+        expect((await client.error(conn)).code).toBe("ECONNRESET")
+      }
+      expect(await readEnd(client, conn)).toBe(0)
+    },
+  )
+}
+
+for (const unread of [false, true]) {
+  test(`Unix SHUT_RD refuses new writes and resets only for earlier unread bytes (unread=${unread})`, async () => {
+    const { network } = await runtime()
+    const { server, client, conn, accepted } = await connected(network)
+    const data = Uint8Array.of(5)
+    if (unread) expect(await client.call("write", conn, data)).toBe(1)
+    expect(await server.call("shutdownRead", accepted)).toBe(OK)
+    expect(await server.call("read", accepted, 1)).toBe(0)
+    expect(await client.call("write", conn, data)).toBe(ERROR)
+    expect((await client.error()).code).toBe("EPIPE")
+    expect(await server.call("write", accepted, data)).toBe(1)
+    expect(await client.readAll(conn, 1)).toEqual(data)
+    expect(await server.call("close", accepted)).toBe(OK)
+    if (unread) {
+      expect(await readEnd(client, conn)).toBe(ERROR)
+      expect((await client.error(conn)).code).toBe("ECONNRESET")
+    }
+    expect(await readEnd(client, conn)).toBe(0)
+  })
+}
 
 test("listener close keeps accepted streams, resets unaccepted peers, and unlinks by default", async () => {
   const { network, tree } = await runtime()
@@ -443,24 +535,24 @@ test("literal unix-* requests and reply cells", async () => {
   // Snapshot each completed reply before another call can reuse its backing.
   expect(await client.replies[0]).toEqual([1, 0, 0])
   expect(await client.call("connectPath", "/missing")).toBe(ERROR)
-  await server.accept(listener)
+  const accepted = await server.accept(listener)
   expect(await server.replies[0]).toEqual([1, 0, 0])
   expect(await server.call("close", listener)).toBe(OK)
-  expect(
-    server.requests.filter((r) => String((r as { type: string }).type).startsWith("unix")),
-  ).toEqual([
+  expect(server.requests).toEqual([
     { type: "unix-listen", id: listener, path: "/w.sock", unlinkOnClose: true },
+    { type: "tcp-accept", id: accepted, listener, read: expect.any(SharedArrayBuffer) },
     { type: "unix-close", id: listener },
   ])
   expect(client.requests.slice(0, 2)).toEqual([
-    { type: "unix-connect", id: conn, path: "/w.sock" },
-    { type: "unix-connect", id: conn + 1, path: "/missing" },
+    { type: "unix-connect", id: conn, path: "/w.sock", read: expect.any(SharedArrayBuffer) },
+    { type: "unix-connect", id: conn + 1, path: "/missing", read: expect.any(SharedArrayBuffer) },
   ])
   expect(await Promise.all(client.replies)).toEqual([
     [1, 0, 0],
     [1, ERROR, 44],
   ])
   expect(await Promise.all(server.replies)).toEqual([
+    [1, 0, 0],
     [1, 0, 0],
     [1, 0, 0],
   ])
@@ -482,8 +574,6 @@ test("a scope attach that never answers does not hold owner disposal", async () 
   ])
   expect(settled).toBe("disposed")
 })
-
-const ABSTRACT = "\0nuxt-vite-node-a.sock"
 
 async function failsWith(guest: Guest, call: Promise<number>, code: string, syscall: string) {
   expect(await call).toBe(ERROR)

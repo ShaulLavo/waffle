@@ -41,6 +41,7 @@ export const NetRequestType = objectFreeze({
   UNIX_LISTEN: "unix-listen",
   UNIX_CONNECT: "unix-connect",
   UNIX_CLOSE: "unix-close",
+  UNIX_SHUTDOWN_READ: "unix-shutdown-read",
 } as const)
 
 /** Event kinds in the ring. */
@@ -138,14 +139,15 @@ export type TcpCommand =
       type: typeof NetRequestType.TCP_ACCEPT
       id: number
       listener: number
-      /** Register the shared TCP read count before the guest can read and exit. */
+      /** Register the shared stream read count before the guest can read and exit. */
       read: SharedArrayBuffer
     }
   | { type: typeof NetRequestType.TCP_WRITE; id: number; data: Uint8Array }
   /** Descriptor-only readiness query; reply status is 1 when writable, 0 while blocked. */
   | { type: typeof NetRequestType.TCP_READY; id: number }
   | { type: typeof NetRequestType.UNIX_LISTEN; id: number; path: string; unlinkOnClose: boolean }
-  | { type: typeof NetRequestType.UNIX_CONNECT; id: number; path: string }
+  | { type: typeof NetRequestType.UNIX_CONNECT; id: number; path: string; read: SharedArrayBuffer }
+  | { type: typeof NetRequestType.UNIX_SHUTDOWN_READ; id: number }
   /** Acknowledged path-listener close: replies after the requested unlink settles. */
   | { type: typeof NetRequestType.UNIX_CLOSE; id: number }
 
@@ -160,7 +162,7 @@ export type NetRequest =
       options: NetLookupOptions
     }
   | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
-  /** Unix and standalone hosts only notify the listener to release backlog credit. */
+  /** Standalone hosts only notify the listener to release backlog credit. */
   | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }
   | { type: typeof NetRequestType.SHUTDOWN; id: number }
   | {
