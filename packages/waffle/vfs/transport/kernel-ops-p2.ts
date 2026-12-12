@@ -204,6 +204,11 @@ function handleInstallEndpoint(
 ): void {
   const proc = host.processTable.requireProcess(context)
   const exact = (req.flags & EndpointInstallFlag.EXACT_FD) !== 0
+  const target = exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined
+  if (req.flags & EndpointInstallFlag.VACANT_ONLY) {
+    if (target === undefined) throw new VfsErrnoError(Errno.EINVAL, "Missing endpoint target")
+    if (proc.fds.get(target)) throw new VfsErrnoError(Errno.EEXIST, "Descriptor already open")
+  }
   const kind = (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue
   const endpointId = Number(BigInt.asUintN(32, req.arg0))
   const fd = proc.fds.installEndpoint(
@@ -216,7 +221,7 @@ function handleInstallEndpoint(
       grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
       ...installPayload(kind, endpointId, req.flags, req.payload, context),
     },
-    exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
+    target,
   )
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()))
 }

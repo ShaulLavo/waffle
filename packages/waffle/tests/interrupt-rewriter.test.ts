@@ -485,6 +485,7 @@ test("admits exact runtime_proc imports and rejects forged or malformed imports"
     ["dup", type([0x7f], [0x7f])],
     ["fd_dup", type([0x7f, 0x7f, 0x7f], [0x7f])],
     ["fd_cloexec", type([0x7f, 0x7f], [0x7f])],
+    ["fill_stdio", type([0x7f], [0x7f])],
     ["inherited_fd", type([0x7f], [0x7f])],
     ["read", type([0x7f, 0x7f, 0x7f], [0x7f])],
     ["write", type([0x7f, 0x7f, 0x7f], [0x7f])],

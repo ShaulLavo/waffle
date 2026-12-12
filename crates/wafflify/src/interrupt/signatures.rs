@@ -44,6 +44,7 @@ pub const RUNTIME_PROC_SIGNATURES: &[Signature] = &[
     import("dup", &[I32]),
     import("fd_dup", &[I32, I32, I32]),
     import("fd_cloexec", &[I32, I32]),
+    import("fill_stdio", &[I32]),
     import("fd_kind", &[I32]),
     import("inherited_fd", &[I32]),
     import("fd_reopen", &[I32, I32, I32, I64, I32]),

@@ -393,6 +393,7 @@ export interface EndpointInstallRequest {
   readonly grant: WasiGrantRequest
   /** Install at this fd, replacing any slot there, instead of the lowest free one. */
   readonly targetFd?: number
+  readonly vacantOnly?: boolean
   /** A pipe end's ring, which the kernel then holds for the lane (`relay` in the reply). */
   readonly ring?: PipeRing
   /** A terminal endpoint whose hold the kernel then keeps for the lane (`relay` in the reply). */
@@ -413,6 +414,7 @@ export function installEndpointSlot(
   if (request.secondary) flags |= EndpointInstallFlag.SECONDARY
   if (request.held) flags |= EndpointInstallFlag.HELD
   if (request.viaCtty) flags |= EndpointInstallFlag.VIA_CTTY
+  if (request.vacantOnly) flags |= EndpointInstallFlag.VACANT_ONLY
   let arg0 = BigInt(request.endpointId >>> 0)
   if (request.targetFd !== undefined) {
     flags |= EndpointInstallFlag.EXACT_FD

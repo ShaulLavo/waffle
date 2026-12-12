@@ -494,6 +494,8 @@ export const EndpointInstallFlag = objectFreeze({
   HELD: 0x80,
   /** A terminal opened through `/dev/tty`: the slot's description keeps that identity. */
   VIA_CTTY: 0x100,
+  /** An exact install must leave a slot won by another lane untouched. */
+  VACANT_ONLY: 0x200,
 } as const)
 
 /**

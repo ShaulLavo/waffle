@@ -1,4 +1,6 @@
 import { reopenDescriptor } from "../core/fd-reopen.js"
+import { createNullDevice } from "../core/devices.js"
+import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
 import {
   arrayAppend,
   atomicsAdd,
@@ -456,6 +458,7 @@ export class ProcessABI {
       },
       fd_dup: (fd, target, flags) => this.result(() => this.fdDup(fd!, target!, flags!)),
       fd_cloexec: (fd, mode) => this.result(() => this.fdCloexec(fd!, mode!)),
+      fill_stdio: (fd) => this.result(() => this.fillStdio(fd! >>> 0)),
       fd_kind: (fd) => {
         this.assertNotLanding()
         return options.descriptors.kind(fd! >>> 0)
@@ -1016,6 +1019,14 @@ export class ProcessABI {
     if (target > descriptors.highestDescriptor) return -ProcessErrno.BADF
     if (target === fd) return -ProcessErrno.INVAL
     return descriptors.dupTo(fd, target, cloexec)
+  }
+  private fillStdio(fd: number): number {
+    if (fd >= FIRST_PREOPEN_FD) return -ProcessErrno.INVAL
+    return this.options.descriptors.fillStream(
+      fd,
+      createNullDevice(),
+      READ | WRITE | FILESTAT_GET | FDSTAT_SET_FLAGS | POLL,
+    )
   }
   /** Mode 0 clears, 1 sets, 2 queries (returns 0 or 1). */
   private fdCloexec(fd: number, mode: number): number {
