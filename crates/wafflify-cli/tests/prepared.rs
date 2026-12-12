@@ -4,14 +4,13 @@
 //!
 //! The names the runtime gives each output function are checked against the fork transform's own
 //! name section, which names each rewind copy after its function, so the map is checked against
-//! an account that doesn't use it. The runtime's receipt constants are checked against the
-//! crate's.
+//! an account that doesn't use it. The runtime's continuation ABI is checked against
+//! `wafflify abi --json`.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use wafflify::abi;
 use wafflify::runtime::{OUTLINED_SUFFIX, RESUME_BODY_SUFFIX, REWIND_COPY_SUFFIX};
 use wasmparser::{KnownCustom, Name, Parser, Payload, TypeRef};
 
@@ -186,8 +185,11 @@ fn lookups(report: &Value) -> Vec<Option<String>> {
 fn the_runtime_loads_a_prepared_fork_module_and_names_its_copies() {
     let (report, expected) = prepare_and_load("fork", FORK, true);
     assert_eq!(report["revision"], wafflify::REVISION);
-    assert_eq!(report["forkProfile"], abi::FORK_PROFILE);
-    assert_eq!(report["forkAbiExport"], abi::ABI_GLOBAL_EXPORT);
+    let abi = run(Command::new(env!("CARGO_BIN_EXE_wafflify")).args(["abi", "--json"]));
+    assert_eq!(
+        report["continuationAbi"],
+        serde_json::from_str::<Value>(&abi).unwrap()
+    );
     let names = lookups(&report);
     assert_eq!(names, expected);
     // The copies are named after their functions: `$work` and `$outer` appear twice.
