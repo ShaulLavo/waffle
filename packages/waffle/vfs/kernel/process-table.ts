@@ -523,6 +523,7 @@ export class FsContextTable {
     source: FsContext,
     child: FsContext,
     keep?: readonly number[],
+    fork = false,
   ): Promise<void> {
     try {
       await source.fds.inheritHolds(child.fds, child.taskPid, keep)
@@ -531,8 +532,7 @@ export class FsContextTable {
       }
     } catch (err) {
       child.fds.retireHolds()
-      await this.retireContext(child.context).catch(() => {})
-      throw err
+      return rejectStage(err, this.retireContext(child.context), fork)
     }
   }
 
@@ -602,7 +602,8 @@ export class FsContextTable {
     const lineage = req.sameTask
       ? inheritedLineage(parent)
       : spawnLineage(req.childContext, req.task)
-    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner)
+    const fork = isPrivateForkStage(req)
+    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner, fork)
     childFds.setStaged(true)
     let childCwd: RetainedDirRef | undefined
     let staged: FsContext
@@ -621,11 +622,10 @@ export class FsContextTable {
       )
       staged.pendingPort = req.port
     } catch (err) {
-      if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
-      void childFds.retireContext().catch(() => {})
-      throw err
+      const cleanup = joinReleases([this.releaseCwdSnapshot(childCwd), childFds.retireContext()])
+      return rejectStage(err, cleanup, fork)
     }
-    await this.inheritHolds(parent, staged, stagedEndpointFds(req))
+    await this.inheritHolds(parent, staged, fork ? undefined : stagedEndpointFds(req), fork)
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
@@ -666,8 +666,7 @@ export class FsContextTable {
         ...(stagedCwd === undefined ? {} : { stagedCwd }),
       }
     } catch (err) {
-      await this.retireContext(staged.context).catch(() => {})
-      throw err
+      return rejectStage(err, this.retireContext(staged.context), fork)
     }
   }
 
@@ -1492,13 +1491,18 @@ export class FsContextTable {
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
     const pending = this.exiting.get(proc)
-    if (pending || !proc.alive) return pending ?? Promise.resolve()
+    if (pending) return pending
+    if (!proc.alive) return this.retiringByKey.get(proc.contextKey) ?? Promise.resolve()
     const { promise, resolve, reject } = Promise.withResolvers<void>()
-    const tracked = promise.finally(() => {
-      this.exiting.delete(proc)
-      if (this.retiringByKey.get(proc.contextKey) === tracked) {
+    // A failed stage reply may be followed by rollback by key. Keep failed cleanup
+    // joinable on the tombstone so the second caller cannot mistake it for success.
+    const tracked = promise.finally(() => this.exiting.delete(proc))
+    const forget = () => {
+      if (this.retiringByKey.get(proc.contextKey) === tracked)
         this.retiringByKey.delete(proc.contextKey)
-      }
+    }
+    void tracked.then(forget, () => {
+      if (!proc.staged) forget()
     })
     this.exiting.set(proc, tracked)
     this.retiringByKey.set(proc.contextKey, tracked)
@@ -1559,7 +1563,7 @@ export class FsContextTable {
 
   async exitAll(): Promise<void> {
     const exits = Array.from(this.processes.keys(), (context) => this.exitProcess(context))
-    await Promise.all(exits.concat(Array.from(this.exiting.values())))
+    await joinReleases(exits.concat(Array.from(this.exiting.values())))
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
@@ -1586,6 +1590,23 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.EEXIST, `Context ${context} already exists`)
     }
   }
+}
+
+async function joinReleases(releases: readonly Promise<void>[]): Promise<void> {
+  const settled = await Promise.allSettled(releases)
+  const failed = settled.find((result) => result.status === "rejected")
+  if (failed) throw failed.reason
+}
+
+/** Spawn reports the operation's errno. A fork cannot report a recoverable error
+ * without proof of rollback. Failed retirements stay joinable by context key. */
+async function rejectStage(error: unknown, cleanup: Promise<void>, fork: boolean): Promise<never> {
+  try {
+    await cleanup
+  } catch (failure) {
+    if (fork) throw failure
+  }
+  throw error
 }
 
 /** The task a context runs for, the owner of its POSIX locks, and a kept start time. */
@@ -1618,6 +1639,20 @@ function contextOfKey(key: bigint): number {
   return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
 }
 
+/** Only a new task keeping its whole table and close-on-exec flags continues the same image. */
+function isPrivateForkStage(req: StageContextRequest): boolean {
+  return (
+    req.dropCloexec === false &&
+    !req.sameTask &&
+    req.task !== undefined &&
+    req.image === undefined &&
+    !req.actions?.length &&
+    !req.preopens?.length &&
+    req.sourceFds === undefined &&
+    req.endpointFds === undefined
+  )
+}
+
 /** The fds whose held pipe ends a staged child keeps by slot (`StageContextRequest.endpointFds`). */
 function stagedEndpointFds(req: StageContextRequest): readonly number[] {
   if (req.endpointFds !== undefined) return req.endpointFds
@@ -1630,8 +1665,9 @@ function cloneStageFds(
   parentFds: ProcessFdTable,
   req: StageContextRequest,
   lockOwnerPid: number,
+  keepReservations: boolean,
 ): ProcessFdTable {
-  const options = { lockOwnerPid }
+  const options = { lockOwnerPid, keepReservations }
   if (req.sourceFds === undefined) return parentFds.cloneForFork(options)
   if (req.heldFds) return parentFds.cloneHeld(req.sourceFds, options)
   return parentFds.cloneSelectedExact(req.sourceFds, options)

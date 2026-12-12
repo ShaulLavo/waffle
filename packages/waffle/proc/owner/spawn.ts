@@ -5,7 +5,6 @@ import type {
   StageContextResult,
   StageExpectedGrant,
   StageFileAction,
-  StageGuestFdSpec,
   StagePreopenSpec,
   StageVfsEntry,
 } from "../../vfs/kernel/process-table.js"
@@ -53,7 +52,7 @@ import {
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js"
 import { IdentityCounter, MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js"
 import { resolveSpawnMembership } from "./groups.js"
-import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js"
+import { KernelLaneLost, type LaneKernel, type LaneStageContextOptions } from "./kernel-lane.js"
 import type { OwnerLaneView } from "./lane.js"
 import {
   isKernelSlotResource,
@@ -324,37 +323,39 @@ export async function runStagePhase(
   cwdStaged: boolean,
   host: OwnerSpawnHost,
   out: PreparedStage,
+  options?: Pick<LaneStageContextOptions, "dropCloexec">,
 ): Promise<void> {
+  if (
+    options?.dropCloexec === false &&
+    (!prepared.exactDescriptors ||
+      forkChild ||
+      prepared.stageActions?.length ||
+      prepared.stagePreopens?.length)
+  )
+    throw fail(ProcessErrno.INVAL, "fork requires the unchanged descriptor table")
   await host.barrier?.("prepared")
   if (prepared.exactDescriptors) {
-    const exactPlan = planExactStage(prepared.bindings, prepared.resources, prepared.stageActions)
+    const exactPlan = planExactStage(
+      prepared.bindings,
+      prepared.resources,
+      prepared.stageActions,
+      options,
+    )
     out.exactPlan = exactPlan
     if (forkChild !== undefined || exactPlan.needsKernelStage || host.kernel !== undefined) {
-      out.staged = await stageKernelContext(
-        image,
-        prepared,
-        forkChild,
-        cwdStaged,
-        host.kernel,
-        exactPlan.kernelActions,
-        exactPlan.sourceKernelFds,
-        exactPlan.initialGuestFds,
-      )
+      out.staged = await stageKernelContext(image, prepared, forkChild, cwdStaged, host.kernel, {
+        dropCloexec: options?.dropCloexec,
+        actions: exactPlan.kernelActions,
+        sourceFds: exactPlan.sourceKernelFds,
+        guestFds: exactPlan.initialGuestFds,
+      })
     }
     if (exactPlan.deferredError) throw exactPlan.deferredError
   } else if (usesLegacyStageContext(prepared, forkChild)) {
-    out.staged = await stageKernelContext(
-      image,
-      prepared,
-      forkChild,
-      cwdStaged,
-      host.kernel,
-      prepared.stageActions,
-      undefined,
-      undefined,
-      // A fork child keeps every descriptor; a spawn only the ones it names.
-      forkChild === undefined ? stageHeldFds(prepared) : undefined,
-    )
+    out.staged = await stageKernelContext(image, prepared, forkChild, cwdStaged, host.kernel, {
+      actions: prepared.stageActions,
+      heldFds: forkChild === undefined ? stageHeldFds(prepared) : undefined,
+    })
   } else if (prepared.kernelFds.length > 0) {
     // A child with no kernel fds to clone costs the spawn no kernel trip: the page creates its
     // record, with its image, when it attaches the child's lane.
@@ -489,10 +490,10 @@ function stageKernelContext(
   forkChild: OwnerActiveChildContext | undefined,
   includeCwd: boolean,
   kernel: LaneKernel | undefined,
-  actions: readonly StageFileAction[] | undefined,
-  sourceFds?: readonly number[],
-  guestFds?: readonly StageGuestFdSpec[],
-  heldFds?: readonly number[],
+  options: Pick<
+    LaneStageContextOptions,
+    "actions" | "sourceFds" | "guestFds" | "heldFds" | "dropCloexec"
+  >,
 ): Promise<StageContextResult> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel")
   const expectedGrants: StageExpectedGrant[] = []
@@ -502,6 +503,16 @@ function stageKernelContext(
       expectedGrants.push({ fd: prepared.kernelFds[i]!, slotIncarnation })
     }
   }
+  if (options.dropCloexec === false) {
+    return kernel.stageContext({
+      parentContext: image.contextKey,
+      childContext: prepared.contextKey,
+      task: spawnTask(prepared),
+      dropCloexec: false,
+      expectedGrants,
+    })
+  }
+  const { actions, sourceFds, guestFds, heldFds } = options
   return kernel.stageContext({
     ...(forkChild
       ? { parentContextKey: forkChild.childContextKey }
@@ -574,17 +585,32 @@ function failure(error: unknown): number {
   return -spawnError(error).errno
 }
 
-/** Release pipe reservations, TTY transfers, pipe enrollment, and optional staged kernel context. */
+/** Report every cleanup failure. Only a complete release permits a fork to return its credit. */
 export async function releasePreparedResources(
   prepared: PreparedSpawn,
   cloned: boolean,
   stagedContextKey: bigint | undefined,
-  sameTask: boolean,
-  host: OwnerSpawnHost,
-): Promise<void> {
-  for (const held of prepared.reservations) releaseQuietly(held, host)
+  retireContext: boolean,
+  host: Pick<OwnerSpawnHost, "kernel" | "report">,
+): Promise<boolean> {
+  let released = true
+  const report = (error: unknown) => {
+    released = false
+    host.report(error)
+  }
+  for (const held of prepared.reservations) {
+    try {
+      held.pipe.release(held.reservation)
+    } catch (error) {
+      report(error)
+    }
+  }
   for (const transferId of prepared.ttyTransfers) {
-    releaseTtyTransferQuietly(prepared.ttys, transferId, host)
+    try {
+      prepared.ttys.releaseTransfer(transferId)
+    } catch (error) {
+      report(error)
+    }
   }
   if (prepared.hostTerminalCtty) {
     prepared.ttys.releaseHostSessionAttach(
@@ -593,12 +619,21 @@ export async function releasePreparedResources(
     )
   }
   try {
-    // The prepare turn registered the pid, so collection releases exactly its enrollment.
     prepared.pipes.collectProcess(prepared.pid)
   } catch (error) {
-    host.report(error)
+    report(error)
   }
-  if (cloned) await unwindKernelContext(prepared, stagedContextKey, sameTask, host)
+  if (cloned) {
+    const target =
+      stagedContextKey === undefined
+        ? { context: prepared.contextKey }
+        : { contextKey: stagedContextKey }
+    const release = retireContext
+      ? host.kernel!.retireContext(target)
+      : host.kernel!.exitProcess(prepared.contextKey)
+    await release.catch(report)
+  }
+  return released
 }
 
 /** Undo the prepare turn, then the kernel record, and release the active unit last. */
@@ -621,43 +656,6 @@ async function rollback(
     } else {
       releaseUnarmedDirectoryActive(directory)
     }
-  }
-}
-
-async function unwindKernelContext(
-  prepared: PreparedSpawn,
-  stagedContextKey: bigint | undefined,
-  sameTask: boolean,
-  host: OwnerSpawnHost,
-): Promise<void> {
-  if (!sameTask) {
-    await host.kernel!.exitProcess(prepared.contextKey).catch((error) => host.report(error))
-    return
-  }
-  const target =
-    stagedContextKey !== undefined
-      ? { contextKey: stagedContextKey }
-      : { context: prepared.contextKey }
-  await host.kernel!.retireContext(target).catch((error) => host.report(error))
-}
-
-function releaseTtyTransferQuietly(
-  ttys: TtyController,
-  transferId: number,
-  host: OwnerSpawnHost,
-): void {
-  try {
-    ttys.releaseTransfer(transferId)
-  } catch (error) {
-    host.report(error)
-  }
-}
-
-function releaseQuietly(held: HeldPipeReservation, host: OwnerSpawnHost): void {
-  try {
-    held.pipe.release(held.reservation)
-  } catch (error) {
-    host.report(error)
   }
 }
 
