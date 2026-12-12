@@ -35,6 +35,8 @@ import {
 } from "./lane-layout.js"
 import { KickFlag } from "../../proc/intrinsics/host.js"
 import { OpenAccess } from "../../core/open-access.js"
+import type { CanonicalOfdResource } from "../kernel/ofd.js"
+import { OfdResourceKind } from "../kernel/ofd-resource-kind.js"
 
 const EMPTY_PAYLOAD = new Uint8Array(0)
 
@@ -131,6 +133,27 @@ export function callersEqual(a: CallerContext, b: CallerContext): boolean {
     if (ag[i] !== bg[i]) return false
   }
   return true
+}
+
+/** An absent count means the dispatcher can reply immediately without starting a transfer. */
+export function decodeWriteCount(
+  req: RequestSnapshot,
+  resource: CanonicalOfdResource,
+): number | undefined {
+  const count = Number(req.arg2)
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count")
+  }
+  if (req.opcode === VfsOpcode.APPEND_FD) {
+    if (resource.kind !== OfdResourceKind.VFS) {
+      throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor")
+    }
+    return count
+  }
+  if (count > 0) return count
+  // Ordinary empty writes must not wait behind a parked cursor or inode writer.
+  if (req.opcode === VfsOpcode.PWRITE || resource.kind !== OfdResourceKind.VFS) return undefined
+  return resource.file.control ? count : undefined
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {

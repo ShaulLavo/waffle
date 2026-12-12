@@ -1,13 +1,16 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { directoryProcesses } from "../proc/directory.js"
+import { Signal } from "../proc/types.js"
 import {
   guestRequest,
   ownerVfsFixture,
+  until,
   type OwnerVfsFixture,
   type OwnerVfsImage,
 } from "./owner-spawn-vfs-fixture.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { Errno } from "../vfs/errno.js"
+import { OfdResourceKind } from "../vfs/kernel/ofd-resource-kind.js"
 import { VfsGuestClient } from "../vfs/transport/guest-client.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
@@ -158,6 +161,10 @@ test("the guest lane writes its own comm as bytes and refuses another process's"
   const original = await procText(parent.lane, "/proc/self/comm")
   const other = await child.lane.open(`/proc/${parent.pid}/comm`, { access: "write" })
   const bytes = new TextEncoder().encode("0123456789abcdé")
+  const empty = new Uint8Array()
+  await expect(child.lane.write(inherited.kernelFd, empty)).rejects.toMatchObject({
+    errno: Errno.EINVAL,
+  })
   await expect(child.lane.write(inherited.kernelFd, bytes)).rejects.toMatchObject({
     errno: Errno.EINVAL,
   })
@@ -166,11 +173,48 @@ test("the guest lane writes its own comm as bytes and refuses another process's"
   expect(await procText(parent.lane, "/proc/self/comm")).toBe(original)
   const own = await child.lane.open("/proc/self/comm", { access: "write", truncate: true })
   expect(await child.lane.write(own, bytes)).toBe(bytes.byteLength)
-  await child.lane.closeFd(own)
   const named = await parent.lane.readFile(`/proc/${child.pid}/comm`)
   // The byte limit cuts the final UTF-8 character in half.
   expect(named.bytes.slice(0, -1)).toEqual(bytes.slice(0, 15))
   expect(named.bytes.at(-1)).toBe(10)
+  expect(await child.lane.writev(own, [])).toBe(0)
+  expect(await child.lane.writev(own, [empty, empty])).toBe(0)
+  expect((await child.lane.readFile("/proc/self/comm")).bytes).toEqual(named.bytes)
+  expect(await child.lane.write(own, empty)).toBe(0)
+  expect(await procText(parent.lane, `/proc/${child.pid}/comm`)).toBe("\n")
+  await child.lane.closeFd(own)
+})
+
+test("interrupting a pinned empty comm write before its first frame preserves the name", async () => {
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const { lane, identity } = await f.source()
+  const path = "/proc/self/comm"
+  const fd = await lane.open(path, { access: "write" })
+  await lane.write(fd, new TextEncoder().encode("unchanged"))
+  const proc = f.processTable.requireProcess(identity.contextKey)
+  const ofd = proc.fds.get(fd)!.ofd
+  if (ofd.resource.kind !== OfdResourceKind.VFS) throw new Error("missing comm file")
+
+  // Hold the cursor until the guest write is admitted and its signal has arrived.
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<undefined>()
+  const blocker = ofd.resource.file.writeFramed(() => {
+    entered.resolve()
+    return release.promise
+  })
+  await entered.promise
+  const pending = lane.write(fd, new Uint8Array())
+  try {
+    await until(() => ofd.pinned, "comm write admission")
+    f.processTable.deliverSignal(proc.context, Signal.SIGUSR1)
+  } finally {
+    release.resolve(undefined)
+    await blocker
+  }
+  await expect(pending).rejects.toMatchObject({ errno: Errno.EINTR })
+  expect(await procText(lane, path)).toBe("unchanged\n")
+  await lane.closeFd(fd)
 })
 
 test("/proc/self names the caller's owner task, and an embedder identity has none", async () => {

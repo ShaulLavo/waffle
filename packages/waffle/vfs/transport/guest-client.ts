@@ -519,7 +519,7 @@ export class VfsGuestClient {
 
   writevSync(fd: number, iovecs: readonly Uint8Array[], offset?: bigint): number {
     const total = totalIovecBytes(iovecs)
-    if (total === 0) return 0
+    if (total === 0 && (iovecs.length !== 1 || offset !== undefined)) return 0
     const opcode = offset !== undefined ? VfsOpcode.PWRITE : VfsOpcode.WRITE
     return this.withLaneSync((inc) =>
       Number(this.streamWriteSync(inc, opcode, fd, offset ?? 0n, iovecs, total).res),
@@ -644,7 +644,7 @@ export class VfsGuestClient {
 
   async writev(fd: number, iovecs: readonly Uint8Array[], offset?: bigint): Promise<number> {
     const total = totalIovecBytes(iovecs)
-    if (total === 0) return 0
+    if (total === 0 && (iovecs.length !== 1 || offset !== undefined)) return 0
     const opcode = offset !== undefined ? VfsOpcode.PWRITE : VfsOpcode.WRITE
     return this.withLaneAsync(async (inc) =>
       Number((await this.streamWriteAsync(inc, opcode, fd, offset ?? 0n, iovecs, total)).res),

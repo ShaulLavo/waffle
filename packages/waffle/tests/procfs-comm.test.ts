@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test"
+import { OpenAccess } from "../core/open-access.js"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
+import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
@@ -9,6 +11,7 @@ const ROOT = 20
 const CHILD = 21
 const CONTEXT = 31
 const encoder = new TextEncoder()
+const empty = new Uint8Array()
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
   for (const step of cleanup.splice(0).toReversed()) await step()
@@ -54,10 +57,18 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   const path = `/proc/${CHILD}/comm`
   const self = await k.open(child.caller, "/proc/self/comm", true)
   expect(await k.text(path)).toBe("child\n")
+  const observer = await k.open(k.parent.caller, path)
+  const deniedEmpty = () => errorOf(observer.write(empty))
+  const emptyLive = `empty live ${await deniedEmpty()} self cleared\n`
+  expect(await self.writeFramed(async () => undefined)).toBe(0)
+  expect(await k.text(path)).toBe("child\n")
+  expect(await self.write(empty)).toBe(0)
+  expect(await k.text(path)).toBe("\n")
+  expect(await k.text(`/proc/${CHILD}/status`)).toContain("Name:\t\n")
+  expect(await k.text(`/proc/${CHILD}/stat`)).toContain("()")
   expect(await self.write(encoder.encode("short\0tail"))).toBe(10)
   await self.truncate(9n)
   expect(await k.text(path)).toBe("short\n")
-  const observer = await k.open(k.parent.caller, path)
   const denied = () => errorOf(observer.write(encoder.encode("other")))
   const live = `live ${await denied()} ${await k.text(path)}`
   const own = await k.open(child.caller, path)
@@ -67,15 +78,49 @@ test("comm writes match Linux for a live, zombie and reaped child", async () => 
   expect(await k.text(`/proc/${CHILD}/cmdline`)).toBe("child\0arg\0")
   expect(await k.engine.readlinkPath(`/proc/${CHILD}/exe`)).toEqual(encoder.encode("/bin/child"))
   k.rows.exit(row)
+  expect(await deniedEmpty()).toBe("EINVAL")
   const zombie = `zombie ${await denied()} ${await k.text(path)}`
   k.rows.reap(row)
   await observer.truncate(0n)
+  const emptyReaped = `empty reaped ${await deniedEmpty()}\n`
   const reaped = `reaped ${await denied()} ${await errorOf(k.open(k.parent.caller, path))}\n`
   const expected = await Bun.file(
     new URL("./fixtures/procfs-comm.expected", import.meta.url),
   ).text()
-  expect(live + zombie + reaped).toBe(expected)
+  expect(emptyLive + live + zombie + emptyReaped + reaped).toBe(expected)
 })
+
+const placedWrites = {
+  positioned: (file: VfsOpenFile) => file.write(empty, { offset: 0n }),
+  framed: (file: VfsOpenFile) => file.writeFramed(async () => empty, { offset: 0n }),
+  append: (file: VfsOpenFile) => file.writeFramed(async () => empty, { append: true }),
+}
+
+test("empty placed writes still validate the procfs inode", async () => {
+  const k = await fixture()
+  const dir = await k.engine.openPath("/proc", { access: OpenAccess.SEARCH }, k.parent.caller)
+  cleanup.push(() => dir.close())
+  for (const write of Object.values(placedWrites)) {
+    await expect(write(dir)).rejects.toMatchObject({ errno: Errno.EROFS })
+  }
+})
+
+for (const [mode, write] of Object.entries(placedWrites)) {
+  test(`empty ${mode} writes to comm leave the name intact`, async () => {
+    const k = await fixture()
+    const path = `/proc/${ROOT}/comm`
+    expect(await write(await k.open(k.parent.caller, path))).toBe(0)
+    expect(await k.text(path)).toBe("parent\n")
+    const child = k.table.createProcess({
+      context: CONTEXT,
+      task: { taskPid: CHILD },
+      caller: k.parent.caller,
+    })
+    k.rows.add(CHILD, CONTEXT)
+    expect(await write(await k.open(child.caller, path))).toBe(0)
+    expect(await k.text(path)).toBe("parent\n")
+  })
+}
 
 test("a task comm follows live group membership and rejects writers outside the group", async () => {
   const k = await fixture()

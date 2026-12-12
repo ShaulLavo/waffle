@@ -430,15 +430,17 @@ export class ProcfsDriver implements FilesystemDriver {
   ): Promise<number> {
     const binding = decodeProcIno(inode)
     if (binding?.tag !== "comm") throw new VfsErrnoError(Errno.EROFS, "Read-only procfs entry")
+    let frame = typeof source === "function" ? await source() : source
+    // An interrupted transfer can end before its first frame. An empty frame clears comm.
+    if (frame === undefined) return 0
     const prefix = new Uint8Array(COMM_BYTES)
     let count = 0
-    let frame = typeof source === "function" ? await source() : source
     while (frame?.byteLength) {
       if (count < COMM_BYTES) prefix.set(frame.subarray(0, COMM_BYTES - count), count)
       count += frame.byteLength
       frame = typeof source === "function" ? await source() : undefined
     }
-    if (count) this.hooks.setComm(writer, binding.pid, prefix, binding.task)
+    this.hooks.setComm(writer, binding.pid, prefix, binding.task)
     return count
   }
 

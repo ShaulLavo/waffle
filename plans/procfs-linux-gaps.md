@@ -46,22 +46,3 @@ Unassigned follow-up. The current `packages/procps` host commands read a copied 
 They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that package with upstream
 procps-ng running as a guest. Check its output against the Linux commands, including
 `ps -t pts/0` after acquiring and detaching a controlling terminal.
-
-## Empty writes to `comm`
-
-Status: **Approved**. Owner: procfs.
-
-Three native Linux 7.2 runs of `write(fd, "", 0)` on `comm` cleared the caller's own name
-and returned 0. The same call on another live process's descriptor failed with `EINVAL`
-and, after reap, with `ESRCH`. A read after clearing returns just the newline. By contrast,
-`truncate` and `ftruncate` at zero or a positive size leave the name and reported size
-unchanged. These are separate operations.
-
-The guest currently returns 0 without changing the name or checking the writer. Follow a
-single empty iovec through `Wasi.writeOut` in `core/wasi.ts`, `VfsGuestClient.writevSync`
-and `writev` in `vfs/transport/guest-client.ts`, the zero-count paths in `handleWrite` and
-`writeVfsOfd` in `vfs/transport/kernel-dispatcher.ts`, and the count guard in
-`ProcfsDriver.writeControl`. Preserve the difference between an empty write and an interrupted
-transfer that delivered no frames. Keep the existing behavior of ordinary files, pipes,
-sockets and append writes. Add the three cases to `tests/fixtures/procfs-comm.c` and its
-expected output so Linux and the fork guest run the same checks.
