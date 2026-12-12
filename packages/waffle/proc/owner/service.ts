@@ -79,7 +79,7 @@ import {
   type ForkResumeTarget,
   type OwnerForkHost,
 } from "./fork.js"
-import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./guest-tty.js"
+import { buildOwnerTtyCaller, serveGuestTtyRequest } from "./tty/guest.js"
 import {
   serveSpawn,
   type OwnerImage,
@@ -101,7 +101,7 @@ import {
   serveGuestSignalMask,
   wakeRootTtyWaiters,
 } from "./stop.js"
-import { OwnerHostTtyBridge } from "./host-tty.js"
+import { OwnerHostTtyBridge } from "./tty/host.js"
 import {
   createSpawnStartReceiptStore,
   readSpawnStartReceipt,

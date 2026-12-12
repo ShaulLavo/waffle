@@ -1,10 +1,10 @@
-import { spawnError } from "../start-failure.js"
-import { HOST_TTY_CALLER } from "../tty/caller.js"
-import type { TtyParkContext } from "../tty/controller.js"
-import { ProcessErrno } from "../types.js"
-import { type OwnerControlType, OwnerPageType } from "./message-types.js"
-import type { OwnerControlMessage, OwnerPage } from "./service.js"
-import type { OwnerRoot } from "./spawn.js"
+import { spawnError } from "../../start-failure.js"
+import { HOST_TTY_CALLER } from "../../tty/caller.js"
+import type { TtyParkContext } from "../../tty/controller.js"
+import { ProcessErrno } from "../../types.js"
+import { type OwnerControlType, OwnerPageType } from "../message-types.js"
+import type { OwnerControlMessage, OwnerPage } from "../service.js"
+import type { OwnerRoot } from "../spawn.js"
 
 const WASI_EIO = 29
 const EMPTY_TTY_REPLY = new Uint8Array(0)

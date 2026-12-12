@@ -788,10 +788,8 @@ describe("I8: one authenticated exec caller", () => {
     const main = threads.registerMain({ key: 81, handle, generation: epoch, parkLane: lane().lane })
     const caller = { key: main.key, holder: main.key, handle, generation: epoch }
     const starting = spawns.begin(threads, caller, 1)
-    const thread = spawns.bind(starting.payload.ticket, handle.pid, {
-      key: 82,
-      parkLane: lane().lane,
-    })
+    spawns.bind(starting.payload.ticket, handle.pid, { key: 82, parkLane: lane().lane })
+    const thread = threads.image(82)!
     threads.grantPermit(thread.key)
     const pending = lane()
     const unbound = spawns.begin(threads, caller, 2)

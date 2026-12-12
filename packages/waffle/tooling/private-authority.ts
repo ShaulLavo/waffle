@@ -73,9 +73,9 @@ const trustedModules: Readonly<Record<string, string>> = {
     "Page-side spawn producer for command roots, not imported by the guest bootstrap.",
   "proc/owner/spawn-validate.ts":
     "Process-owner Worker spawn request validation helpers; guests never import it.",
-  "proc/owner/host-tty.ts":
+  "proc/owner/tty/host.ts":
     "Process-owner Worker host-held PTY master bridge; guests never import it.",
-  "proc/owner/guest-tty.ts":
+  "proc/owner/tty/guest.ts":
     "Process-owner Worker guest TTY dispatch helpers; guests never import it.",
   "proc/owner/sigchld.ts":
     "Process-owner Worker SIGCHLD, zero-window auto-reap, and startup receipt owner; guests never import it.",

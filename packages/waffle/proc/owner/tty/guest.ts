@@ -1,15 +1,15 @@
-import { readOutcome } from "../outcome.js"
-import type { TtyCaller } from "../tty/caller.js"
+import { readOutcome } from "../../outcome.js"
+import type { TtyCaller } from "../../tty/caller.js"
 import {
   encodeTtyDescriptorReply,
   TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET,
   type TtyParkContext,
-} from "../tty/controller.js"
-import { TtyIoctl, TtyOpenFlag } from "../tty/table.js"
-import { ProcessErrno, ProcessError } from "../types.js"
-import { readOwnerCallerMembership } from "./groups.js"
-import { OwnerRequestKind, type DecodedOwnerRequest } from "./request-codec.js"
-import type { OwnerImage } from "./spawn.js"
+} from "../../tty/controller.js"
+import { TtyIoctl, TtyOpenFlag } from "../../tty/table.js"
+import { ProcessErrno, ProcessError } from "../../types.js"
+import { readOwnerCallerMembership } from "../groups.js"
+import { OwnerRequestKind, type DecodedOwnerRequest } from "../request-codec.js"
+import type { OwnerImage } from "../spawn.js"
 
 export type DecodedTtyOwnerRequest = Extract<
   DecodedOwnerRequest,
