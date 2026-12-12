@@ -33,6 +33,7 @@ export const NODE_HOST_LIBC_FIXTURES = [
   "libc-pipe-fstat",
   "libc-descriptor-io",
   "libc-socket-poll",
+  "libc-socket-unconnected",
   "libc-poll-fd-state",
   "libc-sjlj",
   "s1b-signal-dispatch",
