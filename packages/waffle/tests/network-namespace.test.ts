@@ -498,11 +498,13 @@ test("aborting a streaming preview request closes the guest's connection and sil
     expect(events).toEqual(["head:200", "data:first\n"])
 
     controller.abort()
-    // The guest server sees its client go away: its next read is the end of the stream.
+    // The queued request precedes the reset. Only one read takes the abort.
     await until(
       () => server.host.read(conn, 1024),
-      (value) => value === 0,
+      (value) => value === ERROR,
     )
+    expect(errorCode(server.host, conn)).toBe("ECONNRESET")
+    expect(server.host.read(conn, 1024)).toBe(0)
     // Whatever it still sends reaches no one, and no terminal callback follows the abort.
     server.host.write(conn, bytes("7\r\nsecond\n\r\n"))
     server.host.close(conn)
@@ -902,7 +904,7 @@ test("host disposal revokes a news callback already queued by a local pipe", asy
 })
 
 test.each([false, true])(
-  "host-side receipts wake the writer until cancellation (dispose %s)",
+  "host-side receipts wake the writer until close (dispose %s)",
   async (dispose) => {
     const f = await fixture()
     const receipt = Promise.withResolvers<void>()
@@ -931,7 +933,10 @@ test.each([false, true])(
       expect(server.host.write(accepted, bytes("resumed"))).toBe(7)
       if (dispose) client.helper.dispose()
       else connection!.close()
-      expect(server.host.write(accepted, bytes("closed"))).toBe(ERROR)
+      const sent = server.host.write(accepted, bytes("closed"))
+      expect(sent).toBe(dispose ? ERROR : 6)
+      if (dispose) expect(errorCode(server.host, accepted)).toBe("ECONNRESET")
+      expect(server.host.write(accepted, bytes("again"))).toBe(ERROR)
       expect(errorCode(server.host, accepted)).toBe("EPIPE")
     } finally {
       receipt.resolve()

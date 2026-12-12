@@ -198,16 +198,11 @@ function target(host: string | undefined, local: PeerAddr): number {
   if (!address) return 0
   return address.family === IpFamily.V4 ? 4 : 6
 }
-// Cancelling a virtual stream withdraws its receiver immediately. Only a socket close
-// leaves TCP able to send once into the closed peer.
-const CloseKind = { Socket: "socket", Cancelled: "cancelled" } as const
-type CloseKind = (typeof CloseKind)[keyof typeof CloseKind]
-
 /** Event/ring edge only. Rust owns bytes, credit, half-close and token validity. */
 export class LoopbackSocket {
   private peer: LoopbackSocket | null = null
   private sink: SocketSink | null = null
-  private closed?: CloseKind
+  private closed = false
   private ended = false
   /** The peer closed with a reset, which takes the place of this end's `end()`. */
   private resetByPeer = false
@@ -254,11 +249,10 @@ export class LoopbackSocket {
     this.wakeWriters()
     return sink
   }
-  /** A clean TCP close accepts one nonempty write and answers with a reset after FIN.
-   * A half-closed peer is still open and receives the bytes normally. */
+  /** The first nonempty send after a clean TCP close succeeds and draws a reset.
+   * A half-closed peer still accepts data. Unix streams use write() directly. */
   writeTcp(bytes: Uint8Array): number {
-    if (this.closed || this.failed || this.peer?.closed !== CloseKind.Socket || !bytes.length)
-      return this.write(bytes)
+    if (this.closed || this.failed || !this.peer?.closed || !bytes.length) return this.write(bytes)
     if (this.resetByPeer) return this.ended ? TCP_PIPE : TCP_RESET
     this.resetByPeer = true
     this.closedByPeer(true)
@@ -311,14 +305,8 @@ export class LoopbackSocket {
    * received bytes it never read.
    */
   close(reset = false): void {
-    this.finish(CloseKind.Socket, reset)
-  }
-  cancel(): void {
-    this.finish(CloseKind.Cancelled, false)
-  }
-  private finish(kind: CloseKind, reset: boolean): void {
     if (this.closed) return
-    this.closed = kind
+    this.closed = true
     this.release()
     if (!this.failed) this.guard(() => this.module.call("net_close", this.id), 0)
     if (reset && this.peer) this.peer.resetByPeer = true

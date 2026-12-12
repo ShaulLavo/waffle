@@ -294,7 +294,7 @@ export class NetHelper {
         failures.push(error)
       }
     }
-    for (const retire of sockets) attempt(retire)
+    for (const { socket, reset } of sockets) attempt(() => socket.close(reset))
     for (const socket of outbound) attempt(() => socket.reset())
     for (const job of fetches) {
       attempt(() => job.controller.abort())
@@ -413,7 +413,7 @@ export class NetHelper {
       error: (message) => {
         if (finished) return
         finished = true
-        connection?.close()
+        connection?.cancel()
         error(message)
       },
     }
@@ -499,11 +499,8 @@ export class NetHelper {
     if (expected && this.namespace.activeListener(port)?.local !== expected) return null
     const listener = this.listenerFor(port)
     if (!this.live()) return null
-    if (listener === undefined || this.sharedListeners.has(listener)) {
-      const socket = this.connectNamespace(port, captured, host)
-      // A namespace socket's close already drops what it has not written yet.
-      return socket && { ...socket, cancel: () => socket.close() }
-    }
+    if (listener === undefined || this.sharedListeners.has(listener))
+      return this.connectNamespace(port, captured, host)
     sink = captured
     const bind = this.namespace.address(port)
     if (!bind) return null
@@ -562,8 +559,23 @@ export class NetHelper {
     port: number,
     sink: ConnectionSink,
     host?: string,
-  ): PreviewConnection | null {
-    let socket: LoopbackSocket | undefined = undefined
+  ): CancellableConnection | null {
+    let socket: LoopbackSocket | undefined
+    const id = this.nextConn++
+    let live = true
+    const close = (reset: boolean) => {
+      if (!live) return
+      live = false
+      this.connections.delete(id)
+      const current = socket
+      socket = undefined
+      current?.close(reset)
+    }
+    const fail = (message: string) => {
+      if (!live) return
+      close(true)
+      sink.error(message)
+    }
     const connected = this.namespace.connect(
       port,
       {
@@ -573,47 +585,37 @@ export class NetHelper {
           else
             void receipt.then(
               () => socket?.consumed(bytes.length),
-              (error: unknown) => {
-                socket?.cancel()
-                sink.error(String(error))
-              },
+              (error: unknown) => fail(String(error)),
             )
         },
         end: () => sink.end(),
-        reset: () => sink.error("the network stopped"),
+        reset: () => fail("the network stopped"),
         // A server that resets sends no end: the request fails in its place.
         peerClosed: (reset) => {
-          if (reset) sink.error("the server reset the connection")
+          if (reset) fail("the server reset the connection")
         },
       },
       host,
     )
     if (typeof connected === "number") return null
-    const id = this.nextConn++
+    if (!live || this.disposed) {
+      connected.socket.close(true)
+      return null
+    }
     socket = connected.socket
-    this.sockets.set(id, socket)
-    // The guest reaches a namespace connection through its socket, never as ring data.
-    this.connections.set(id, {
-      data: () => {},
-      end: () => sink.end(),
-      error: (message) => sink.error(message),
-    })
+    // The preview client has one owner. Disposal withdraws its sink through fail().
+    this.connections.set(id, { data: () => {}, end: () => sink.end(), error: fail })
     const ownedSocket = socket
-    let live = true
     let sending = Promise.resolve()
     return {
       write: (bytes) => {
         const owned = bytes.slice()
         sending = sending.then(() =>
-          this.sendSocket(ownedSocket, owned, () => live && !this.disposed, sink),
+          this.sendSocket(ownedSocket, owned, () => live && !this.disposed, fail),
         )
       },
-      close: () => {
-        live = false
-        this.sockets.delete(id)
-        this.connections.delete(id)
-        ownedSocket.cancel()
-      },
+      close: () => close(false),
+      cancel: () => close(true),
     }
   }
 
@@ -621,7 +623,7 @@ export class NetHelper {
     socket: LoopbackSocket,
     bytes: Uint8Array,
     live: () => boolean,
-    sink: ConnectionSink,
+    fail: (message: string) => void,
   ): Promise<void> {
     let at = 0
     while (live() && at < bytes.length) {
@@ -631,7 +633,7 @@ export class NetHelper {
         continue
       }
       if (count < 0) {
-        sink.error("the server stopped")
+        fail("the server stopped")
         return
       }
       at += count
@@ -1160,20 +1162,20 @@ export class NetHelper {
     const stream = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>()
     const writer = stream.writable.getWriter()
     const url = new URL(req.url)
-    let connection: PreviewConnection | null = null
+    let connection: CancellableConnection | null = null
     let sending = Promise.resolve()
-    const close = () => {
+    const cancel = () => {
       signal.removeEventListener("abort", abort)
-      connection?.close()
+      connection?.cancel()
     }
     const fail = (error: unknown) => {
       result.reject(error)
       void sending.then(() => writer.abort(error)).catch(() => {})
-      close()
+      cancel()
     }
     const abort = () => fail(signal.reason)
     // Cancelling a redirect body must close its virtual peer even if the server never ends it.
-    void writer.closed.catch(close)
+    void writer.closed.catch(cancel)
     connection = this.requestConnection(
       port,
       {
@@ -1198,10 +1200,10 @@ export class NetHelper {
           }),
         data: (chunk) => {
           sending = sending.then(() => writer.write(chunk))
-          return sending.catch(close)
+          return sending.catch(cancel)
         },
         end: () => {
-          close()
+          signal.removeEventListener("abort", abort)
           void sending.then(() => writer.close()).catch(() => {})
         },
         error: (message) => fail(new TypeError(message)),
@@ -1250,12 +1252,9 @@ export class NetHelper {
     const account = this.reads.get(id)
     this.sockets.delete(id)
     this.reads.delete(id)
-    // Host-side preview sinks are withdrawn immediately, including on helper disposal.
-    if (this.connections.has(id)) return () => socket.cancel()
-    if ((backlog ?? account?.backlog)?.delete(id)) return () => socket.close(true)
+    if ((backlog ?? account?.backlog)?.delete(id)) return { socket, reset: true }
     const read = account?.read ? Atomics.load(account.read, 0) : 0
-    const reset = account !== undefined && account.delivered !== read
-    return () => socket.close(reset)
+    return { socket, reset: account !== undefined && account.delivered !== read }
   }
 
   private close(id: number, backlog?: Set<number>): void {
@@ -1269,8 +1268,8 @@ export class NetHelper {
     if (this.closePath(id) || this.closeAbstract(id)) return
     const socket = this.sockets.get(id)
     if (socket) {
-      const retire = this.retireSocket(id, socket, backlog)
-      retire()
+      const { reset } = this.retireSocket(id, socket, backlog)
+      socket.close(reset)
       return
     }
     const outbound = this.outbound.get(id)

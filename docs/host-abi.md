@@ -1918,6 +1918,9 @@ pending. Later reads reach EOF and writes fail with `EPIPE`.
 A peer that only shuts down its writes can still read more data. After a clean full close, the
 first nonempty TCP write succeeds and draws a reset. An empty write leaves that first write
 available. The next write fails with `EPIPE` and reads stay at EOF after any queued data.
+The ring and kernel sockets share this decision. A preview client that cancels a request,
+rejects a receipt or is disposed resets its TCP connection immediately. A completed HTTP
+response or an orderly raw connection close ends it gracefully.
 
 A pending reset takes precedence over local read or write shutdown. If the peer already sent FIN,
 reads stay at EOF and a reset leaves `EPIPE` for a write. A reset after peer FIN and local write

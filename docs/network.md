@@ -100,8 +100,10 @@ last snapshot, since a closed page may exit before sending an update.
   revocation from an accessor or hook cannot create a new listener or connection.
 - Shutdown sends EOF in one direction; replies can still travel in the other.
   After a clean TCP close the first nonempty peer write succeeds and draws a reset. Later
-  writes fail with `EPIPE`. Cancelling a virtual fetch still stops writes immediately. Bytes
-  already written precede EOF.
+  writes fail with `EPIPE`. Normal HTTP completion and orderly WebSocket close use this path.
+  Cancelling a virtual fetch, rejecting a receipt or disposing the client resets the connection.
+  The server sees `ECONNRESET` once, or `EPIPE` if it received FIN first. A partial send still
+  returns the number of bytes accepted.
 - Closing a listener resets queued accepts, which read `ECONNRESET` as in Linux, but does not
   close accepted sockets.
   Closing an accepted socket does not stop its listener.
