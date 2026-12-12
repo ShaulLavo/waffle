@@ -72,10 +72,13 @@ export const ParkLaneWord = objectFreeze({
   USER_TICKS: WAIT_WORD + WAIT_REGISTRATION_WORDS + 1,
   /** The executing filesystem lane ID, negated during a park. An inactive image stores zero. */
   ACTIVITY: WAIT_WORD + WAIT_REGISTRATION_WORDS + 2,
+  /** Public secondary task id, written by the owner before the permit. Zero on the main image. */
+  SECONDARY_TASK: WAIT_WORD + WAIT_REGISTRATION_WORDS + 3,
 } as const)
 
 export const IMAGE_INACTIVE = 0
-const PARK_LANE_WORDS = ParkLaneWord.ACTIVITY + 1
+export const MAIN_IMAGE = 0
+const PARK_LANE_WORDS = ParkLaneWord.SECONDARY_TASK + 1
 export const PARK_LANE_BYTES = PARK_LANE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT
 
 /**

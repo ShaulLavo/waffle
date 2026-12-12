@@ -103,9 +103,13 @@ export function renderStatus(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8
  * `stat`: Linux's `do_task_stat` line of 52 fields. The name goes between parentheses unescaped,
  * so a reader splits the line after the last `)`. Fields Waffle has no source for print 0.
  */
-export function renderStat(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8Array {
-  // `wchan` is 1 for a task that is not running, as Linux reports it to the task's owner.
-  const waiting = isRunning(proc) ? 0 : 1
+export function renderStat(
+  proc: ProcfsProcessSnapshot,
+  tid = proc.pid,
+  nested = false,
+): Uint8Array {
+  // Linux suppresses wchan for a whole process with more than one thread.
+  const waiting = proc.state !== RUNNING && (nested || proc.tids.length === 1) ? 1 : 0
   const fields: readonly (number | bigint)[] = [
     proc.ppid,
     proc.pgid,
@@ -152,11 +156,6 @@ export function renderStatm(proc: ProcfsProcessSnapshot): Uint8Array {
 /** `comm`: the name unescaped and a newline, as Linux's `comm_show` prints it. */
 export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
   return concatBytes([proc.comm, NEWLINE])
-}
-
-/** The state letter used by `wchan`. Load counts executing lanes separately. */
-function isRunning(proc: ProcfsProcessSnapshot): boolean {
-  return proc.state === RUNNING
 }
 
 /**

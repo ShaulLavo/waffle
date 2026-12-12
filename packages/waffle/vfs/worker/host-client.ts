@@ -21,7 +21,7 @@ import type {
   RootedFilesystem,
   RuntimeViewGrants,
 } from "../public/types.js"
-import { VfsOwnerLostError } from "../transport/lane-layout.js"
+import { type CreatorLane, VfsOwnerLostError } from "../transport/lane-layout.js"
 import type {
   BytePath,
   CallerContext,
@@ -123,6 +123,25 @@ class MountTableChangedError extends Error {
   }
 }
 
+/** Keep private kernel controls out of structural caller configurations. */
+function publicKernelConfig(
+  config: KernelWorkerInitConfig,
+  mounts: KernelWorkerInitConfig["mounts"],
+): KernelWorkerInitConfig {
+  return {
+    mounts,
+    devfsBootTimeNs: config.devfsBootTimeNs,
+    onBusy: config.onBusy,
+    reloadGraceMs: config.reloadGraceMs,
+    tmpfsBytes: config.tmpfsBytes,
+    memoryBytes: config.memoryBytes,
+    releaseTimeoutMs: config.releaseTimeoutMs,
+  }
+}
+
+/** Delivery state for the owning filesystem, including a possibly delivered wrapper post. */
+export let kernelInitSent: (client: VfsWorkerHostClient | undefined) => boolean
+
 /**
  * Page-side async client for `VfsKernelWorker` (never blocks UI thread, owns no FS tree).
  */
@@ -144,6 +163,9 @@ export class VfsWorkerHostClient {
   private nextId = 1
   private disposed = false
   private initSent = false
+  static {
+    kernelInitSent = (client) => client?.initSent ?? false
+  }
   private admission?: Promise<void>
   private stopping = false
   private fatal: Error | undefined
@@ -606,28 +628,31 @@ export class VfsWorkerHostClient {
     const client = new VfsWorkerHostClient(worker, retainExitWatch, locks)
     client.watchExit()
     const transfer: MessagePort[] = []
-    for (const m of config.mounts) {
-      if (m.opfsPort) transfer.push(m.opfsPort)
-      if (m.opfsControl) transfer.push(m.opfsControl)
-    }
-    const init = () => {
+    const init = async () => {
+      // Option getters may throw. Reject ready while the unsent ports still belong to us.
+      const mounts = config.mounts
+      for (const mount of mounts) {
+        const port = mount.opfsPort
+        if (port) transfer.push(port)
+        const control = mount.opfsControl
+        if (control) transfer.push(control)
+      }
+      const input = retainExitWatch ? config : publicKernelConfig(config, mounts)
+      // A browser facade that stops before the handshake has sent no backing to the kernel.
+      client.admission = client.lifetimeWatch?.ready.promise
+      if (client.admission) {
+        await client.admission
+        client.admission = undefined
+      }
       if (!client.accepting || client.stopping) throw client.fatal ?? disposedError()
       client.initSent = true
       return client.callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(
-        { type: KernelRequestType.INIT, config },
+        { type: KernelRequestType.INIT, config: input },
         (init, page) => appendPage(init.mounts, page.mounts),
         transfer,
       )
     }
-    // A browser facade that stops before the handshake has sent no backing to the kernel.
-    client.admission = client.lifetimeWatch?.ready.promise
-    const starting = client.admission
-      ? client.admission.then(() => {
-          client.admission = undefined
-          return init()
-        })
-      : init()
-    const ready = starting.then(
+    const ready = init().then(
       (init) => {
         client.publishMountTable(init.mounts)
         return init.value
@@ -668,10 +693,12 @@ export class VfsWorkerHostClient {
     generation?: number,
     slotTable?: SharedArrayBuffer,
     park?: SharedArrayBuffer,
+    creator?: CreatorLane,
   ): Promise<void> {
     return this.call(
       {
         type: KernelRequestType.ATTACH_LANE,
+        ...(creator ? { creator } : {}),
         laneId,
         context,
         sab,
@@ -1587,14 +1614,15 @@ export class VfsWorkerHostClient {
       Reflect.apply(send, this.worker, [{ ...body, id }, transfer])
     } catch (error) {
       this.pending.delete(id)
-      if (send && !postSendsOrThrows(send)) {
-        if (error !== null && (typeof error === "object" || typeof error === "function")) {
-          ambiguousWorkerSends.add(error)
-          throw error
-        }
-        throw new AmbiguousWorkerSendError(error)
+      if (!send || postSendsOrThrows(send)) {
+        if (body.type === KernelRequestType.INIT) this.initSent = false
+        throw error
       }
-      throw error
+      if (error !== null && (typeof error === "object" || typeof error === "function")) {
+        ambiguousWorkerSends.add(error)
+        throw error
+      }
+      throw new AmbiguousWorkerSendError(error)
     }
     this.onKernelWait?.(this.awaiting, false)
     return reply

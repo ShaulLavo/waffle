@@ -1,3 +1,4 @@
+import type { CreatorLane } from "../../vfs/transport/lane-layout.js"
 import type { ExecSelection, ExecSnapshot } from "../../vfs/kernel/exec-successor.js"
 import type {
   VfsConnection as FilesystemConnection,
@@ -160,7 +161,11 @@ export interface ProcessFilesystem {
   /** Resolve the context owning an attached guest lane id, if still live. */
   contextForLane?(laneId: number): number | undefined
   connect(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection
-  connectSibling?(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection
+  connectSibling?(
+    identity: FilesystemIdentity,
+    park?: ParkKernelHold,
+    creator?: CreatorLane,
+  ): FilesystemConnection
   detachLane?(sibling: FilesystemIdentity): void | Promise<void>
   /** Settle one lane, retaining its direct-plane pins until physical stop. */
   revokeLane?(identity: FilesystemIdentity): Promise<void>

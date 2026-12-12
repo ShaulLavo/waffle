@@ -110,6 +110,8 @@ export interface SharedGuestImages {
   memory?: WebAssembly.Memory
   /** The main image's launch; every thread image's start request is built from it. */
   launch?: WorkerLaunchOptions
+  /** The main image's connection, captured before its Worker receives the port. */
+  mainAttachGeneration?: number
   readonly threads: Map<number, ThreadImageRecord>
   /**
    * The providers of a secondary thread's attachments, installed by the thread component when
@@ -132,6 +134,7 @@ export interface ThreadImageRecord {
   readonly tid: number
   /** The `thread-spawn` whose reservation the image binds. */
   readonly spawnTicket: number
+  readonly creator: number
   readonly ticket: Ticket
   readonly alias: SharedGuestAlias
   readonly workerImage: WorkerImage

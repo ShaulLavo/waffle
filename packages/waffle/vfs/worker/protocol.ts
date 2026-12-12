@@ -1,3 +1,4 @@
+import type { CreatorLane } from "../transport/lane-layout.js"
 import type { ExecSelection } from "../kernel/exec-successor.js"
 import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js"
 import type { LastRefDrop } from "../kernel/ofd.js"
@@ -84,6 +85,11 @@ export interface KernelWorkerInitConfig {
    * counting the silence as a decline. Without it, a takeover releases at once.
    */
   readonly releaseTimeoutMs?: number
+}
+
+/** Private to a filesystem that owns its kernel. Never sent on a guest lane. */
+export interface OwnedKernelInit extends KernelWorkerInitConfig {
+  readonly reservedBytes?: BigUint64Array<SharedArrayBuffer>
 }
 
 /** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
@@ -300,6 +306,7 @@ export type KernelWorkerRequest =
   | {
       readonly id: number
       readonly type: typeof KernelRequestType.ATTACH_LANE
+      readonly creator?: CreatorLane
       readonly laneId: number
       readonly context: number
       readonly sab: SharedArrayBuffer

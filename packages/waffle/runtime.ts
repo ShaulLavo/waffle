@@ -588,7 +588,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         hostIdentity,
         filesystem: {
           connect: (identity, park) => filesystem.connect(identity, park),
-          connectSibling: (identity, park) => filesystem.connectSibling(identity, park),
+          connectSibling: (identity, park, creator) =>
+            filesystem.connectSibling(identity, park, creator),
           revokeLane: (identity) => filesystem.revokeLane(identity),
           retirePredecessor: (identity, successor) =>
             filesystem.retirePredecessor(identity, successor),

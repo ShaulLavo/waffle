@@ -368,6 +368,7 @@ test("ABI scalar queries capture immutable admission without memory, service or 
   pair.pid = 99
   pair.parentPid = 98
   expect(abi.imports.getpid!()).toBe(47)
+  expect(abi.imports.thread_id!()).toBe(47)
   expect(abi.imports.process_id!()).toBe(31)
   expect(abi.imports.parent_process_id!()).toBe(7)
 })

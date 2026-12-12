@@ -952,6 +952,8 @@ export class ProcessImages {
               filesystem,
               launch.preAttachedVfs ? undefined : park.vfsHold(),
             )
+            if (child.sharedGuest)
+              child.sharedGuest.mainAttachGeneration = connection.attachGeneration
             this.#workerLanes.add(filesystem.contextKey)
             return connection
           },

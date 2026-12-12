@@ -1,0 +1,44 @@
+empty main start: -
+empty t1 start: -
+empty t1 block USR1: USR1
+empty main after t1: -
+empty main block USR2: USR2
+empty t1 after main: USR1
+empty t2 start: USR1
+empty t2 set empty: -
+empty t2 block KILL STOP TERM: TERM
+empty t2 unblock TERM: -
+empty t2 fill: INT USR1 USR2 PIPE TERM CHLD
+empty t2 restore: -
+empty t2 invalid how: EINVAL
+empty t2 after invalid: -
+empty t2 child default: TERM
+empty t2 child explicit empty: -
+empty t2 end: TERM
+empty t1 after t2: USR1
+empty main after t1 exit: USR2
+empty t3 start: USR2
+empty main child: USR2
+empty main end: USR2
+sigpipe main start: PIPE
+sigpipe t1 start: PIPE
+sigpipe t1 block USR1: USR1 PIPE
+sigpipe main after t1: PIPE
+sigpipe main block USR2: USR2 PIPE
+sigpipe t1 after main: USR1 PIPE
+sigpipe t2 start: USR1 PIPE
+sigpipe t2 set empty: -
+sigpipe t2 block KILL STOP TERM: TERM
+sigpipe t2 unblock TERM: -
+sigpipe t2 fill: INT USR1 USR2 PIPE TERM CHLD
+sigpipe t2 restore: -
+sigpipe t2 invalid how: EINVAL
+sigpipe t2 after invalid: -
+sigpipe t2 child default: TERM
+sigpipe t2 child explicit empty: -
+sigpipe t2 end: TERM
+sigpipe t1 after t2: USR1 PIPE
+sigpipe main after t1 exit: USR2 PIPE
+sigpipe t3 start: USR2 PIPE
+sigpipe main child: USR2 PIPE
+sigpipe main end: USR2 PIPE

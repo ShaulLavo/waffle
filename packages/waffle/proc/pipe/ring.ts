@@ -38,7 +38,7 @@ import { CELL_INDEX, CELL_TAG_SHIFT, CellWord, type PipePublicationRegistry } fr
 export const HEADER = 48
 /** Bump with any change to the pipe header or ring layout. Version 1 was the unversioned
  * 40-byte header, which had no layout word. */
-const PIPE_LAYOUT_VERSION = 3
+const PIPE_LAYOUT_VERSION = 4
 const LAYOUT_MAGIC = 0x5750_0000 // "WP"
 const LAYOUT_AT = 44
 export const RING_HEADER = 48
@@ -543,6 +543,8 @@ function distance(written: bigint, read: bigint): number {
 
 /** Ring mapping word after its pipe retired: the ring's local cursors hold the frozen copy. */
 const RETIRED = -1
+/** Relay owns the local consumed cursor. A delayed direct-reader bind must lose. */
+const RELAY_LOCAL = -2
 /** Ring mapping word before any pipe cell is mapped for the cursor. */
 const UNMAPPED = 0
 /** Page-table entry and process-reservation words while nothing occupies them. */
@@ -878,6 +880,12 @@ export class Ring {
   }
   freezeReader(): void {
     this.freeze(1)
+  }
+  freezeForRelay(): void {
+    // Pin the choice of cursor before the supervisor can advance it. If a bind won,
+    // freeze its cell instead. Neither cursor can be replaced by a late bind.
+    if (this.registry) atomicsCompareExchange(this.mapping, CONSUMED_CURSOR, UNMAPPED, RELAY_LOCAL)
+    this.freezeReader()
   }
   request(count: number): boolean {
     return (

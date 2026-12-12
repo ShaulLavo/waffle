@@ -272,6 +272,7 @@ export const enforcedModules = [
   "proc/owner/request-codec.ts",
   "proc/owner/timer-codec.ts",
   "proc/owner/thread-codec.ts",
+  "proc/owner/thread-masks.ts",
   "proc/owner/wire-io.ts",
   "proc/owner/worker-transport.ts",
   "proc/owner/attachment.ts",

@@ -151,66 +151,114 @@ export function captureProcRows(directory: SharedArrayBuffer, includeThreads = f
 /** A leader and its visible tasks. Raw rows used for CPU accounting stay independent. */
 export interface ProcTaskGroup extends ProcRow {
   readonly tids: readonly number[]
+  /** The selected task and the execution row that hosts it, which can differ from the leader. */
+  readonly tid: number
+  readonly taskRow: number
+  readonly taskContext: number
 }
 
-/** One live row can host several images. A typed thread also has its own row. */
-function addTasks(table: SlotTable, slot: number, id: number, tids: number[]): void {
-  const outcome = atomicsLoad(table.words, table.base + slot * table.stride + ProcessRow.OUTCOME)
-  if ((outcome & OUTCOME_TAG_MASK) !== 0n) return
-  if (slotWord(table, slot, PROCESS_KIND, id) === ProcessKindWord.THREAD) tids.push(id)
-  for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
-    const tid = slotWord(table, slot, PROCESS_THREAD_IDS + index, id)
-    if (tid !== undefined && tid !== NO_THREAD) tids.push(tid)
-  }
-}
+/** The filesystem supplies the live context and attachment half of task membership. */
+type VisibleTask = (context: number, row: number, tid: number) => boolean
 
-/**
- * Walk the used slots once. A reused low slot can hold a thread of a leader later in the
- * table, so collect by logical pid independently of when its anchor appears.
- */
-function taskGroups(directory: SharedArrayBuffer, onlyPid?: number): ProcTaskGroup[] {
-  const table = slotTable(directory, false)
-  const rows: ProcTaskGroup[] = []
-  const groups = new Map<number, number[]>()
+/** Find the group without decoding unrelated leaders or consulting their filesystem lanes. */
+function groupOf(table: SlotTable, tid: number): number | undefined {
+  if (tid <= 0) return undefined
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot)
     const id = Number(token >> 32n)
     if (id <= 0 || token !== phaseToken(id, RowPhase.LIVE)) continue
-    const pid = slotWord(table, slot, PROCESS_ID, id)
-    if (pid === undefined || (onlyPid !== undefined && onlyPid !== pid)) continue
-    let tids = groups.get(pid)
-    if (!tids) {
-      tids = [pid]
-      groups.set(pid, tids)
+    if (id === tid) return slotWord(table, slot, PROCESS_ID, id)
+    for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
+      if (slotWord(table, slot, PROCESS_THREAD_IDS + index, id) === tid)
+        return slotWord(table, slot, PROCESS_ID, id)
     }
-    addTasks(table, slot, id, tids)
-    if (id !== pid || !isAnchor(table, slot, pid, token)) continue
-    const row = decode(slot, pid, rowWords(table, slot))
-    if (row) rows.push({ ...row, tids })
   }
-  for (const row of rows) {
-    const tids = groups.get(row.pid)!
-    if (row.state === ProcState.ZOMBIE) tids.length = 1
-  }
-  return rows
+  return undefined
 }
 
-/** A task inode names a globally unique tid. A top-level lookup accepts leaders only. */
+/** Add this row's visible tasks and report whether it hosts the requested tid. */
+function addTasks(
+  table: SlotTable,
+  slot: number,
+  id: number,
+  context: number,
+  tids: number[],
+  tid: number,
+  visible?: VisibleTask,
+): boolean {
+  const outcome = atomicsLoad(table.words, table.base + slot * table.stride + ProcessRow.OUTCOME)
+  // The final membership check drops exited threads and retains the zombie leader.
+  if ((outcome & OUTCOME_TAG_MASK) !== 0n) return id === tid
+  if (slotWord(table, slot, PROCESS_KIND, id) === ProcessKindWord.THREAD) {
+    if (visible && !visible(context, id, id)) return false
+    tids.push(id)
+  }
+  let selected = id === tid
+  for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
+    const secondary = slotWord(table, slot, PROCESS_THREAD_IDS + index, id)
+    if (secondary === undefined || secondary === NO_THREAD) continue
+    if (visible && !visible(context, id, secondary)) continue
+    tids.push(secondary)
+    if (secondary === tid) selected = true
+  }
+  return selected
+}
+
+/** A reused slot can precede the leader, so collect the entire selected group in slot order. */
+function captureGroup(
+  directory: SharedArrayBuffer,
+  tid: number,
+  knownPid?: number,
+  visible?: VisibleTask,
+): ProcTaskGroup | undefined {
+  const table = slotTable(directory, false)
+  const pid = knownPid ?? groupOf(table, tid)
+  if (pid === undefined) return undefined
+  const tids = [pid]
+  let leader: ProcRow | undefined
+  let taskRow = NO_THREAD
+  let taskContext: number | undefined
+  for (let slot = 0; slot < table.used; slot++) {
+    const token = slotToken(table, slot)
+    const id = Number(token >> 32n)
+    if (id <= 0 || token !== phaseToken(id, RowPhase.LIVE)) continue
+    if (slotWord(table, slot, PROCESS_ID, id) !== pid) continue
+    const context = slotWord(table, slot, PROCESS_CONTEXT, id)
+    if (context === undefined) continue
+    if (addTasks(table, slot, id, context, tids, tid, visible)) {
+      taskRow = id
+      taskContext = context
+    }
+    if (id === pid && isAnchor(table, slot, pid, token))
+      leader = decode(slot, pid, rowWords(table, slot))
+  }
+  if (!leader || taskContext === undefined) return undefined
+  if (leader.state === ProcState.ZOMBIE) tids.length = 1
+  if (!tids.includes(tid)) return undefined
+  return { ...leader, tids, tid, taskRow, taskContext }
+}
+
+/** Directory-only readers request a leader. Procfs can resolve any visible task. */
 export function captureProcRow(
   directory: SharedArrayBuffer,
   id: number,
-  task = false,
+  visible?: VisibleTask,
 ): ProcTaskGroup | undefined {
-  if (!task) return taskGroups(directory, id)[0]
-  return taskGroups(directory).find((row) => row.tids.includes(id))
+  return captureGroup(directory, id, visible ? undefined : id, visible)
 }
 
 /** Check membership as well as the leader. Even a new thread in a previously free slot matters. */
-export function procRowCurrent(directory: SharedArrayBuffer, row: ProcTaskGroup): boolean {
-  const now = captureProcRow(directory, row.pid)
+export function procRowCurrent(
+  directory: SharedArrayBuffer,
+  row: ProcTaskGroup,
+  visible?: VisibleTask,
+): boolean {
+  const now = captureGroup(directory, row.tid, row.pid, visible)
   if (!now) return false
   return (
     now.slot === row.slot &&
+    now.taskRow === row.taskRow &&
+    now.taskContext === row.taskContext &&
     now.words.every((word, index) => word === row.words[index]) &&
     now.tids.length === row.tids.length &&
     now.tids.every((tid, index) => tid === row.tids[index])

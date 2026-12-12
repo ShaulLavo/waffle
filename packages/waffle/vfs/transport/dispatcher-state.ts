@@ -1,4 +1,3 @@
-import { IMAGE_INACTIVE, ParkLaneWord } from "../../core/control/park-lane.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { CallerContext, OpenOptions } from "../types.js"
 import type { AuthorityServer } from "./authority-lane.js"
@@ -36,6 +35,8 @@ import {
 } from "./lane-layout.js"
 import { KickFlag } from "../../proc/intrinsics/host.js"
 import { OpenAccess } from "../../core/open-access.js"
+import type { CanonicalOfdResource } from "../kernel/ofd.js"
+import { OfdResourceKind } from "../kernel/ofd-resource-kind.js"
 
 const EMPTY_PAYLOAD = new Uint8Array(0)
 
@@ -69,6 +70,8 @@ export interface AttachedLaneState {
   processGeneration: bigint
   activeContextKey: bigint
   readonly attachGeneration: number
+  /** Only a managed secondary has a name here. Renames replace these immutable bytes. */
+  comm?: Uint8Array
   lastIncarnation: number
   activeIncarnation: number
   active: boolean
@@ -132,6 +135,27 @@ export function callersEqual(a: CallerContext, b: CallerContext): boolean {
     if (ag[i] !== bg[i]) return false
   }
   return true
+}
+
+/** An absent count means the dispatcher can reply immediately without starting a transfer. */
+export function decodeWriteCount(
+  req: RequestSnapshot,
+  resource: CanonicalOfdResource,
+): number | undefined {
+  const count = Number(req.arg2)
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count")
+  }
+  if (req.opcode === VfsOpcode.APPEND_FD) {
+    if (resource.kind !== OfdResourceKind.VFS) {
+      throw new VfsErrnoError(Errno.EINVAL, "append requires a VFS file descriptor")
+    }
+    return count
+  }
+  if (count > 0) return count
+  // Ordinary empty writes must not wait behind a parked cursor or inode writer.
+  if (req.opcode === VfsOpcode.PWRITE || resource.kind !== OfdResourceKind.VFS) return undefined
+  return resource.file.control ? count : undefined
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
@@ -252,28 +276,4 @@ export function resetLaneControlForAttach(ctrl: Int32Array): void {
   Atomics.store(ctrl, WORD_PIN_DESC_ID, PIN_DESC_NONE)
   // Preserve monotonic WORD_DOORBELL_SEQ across re-attaches so a waiting reader never sees wrap/rewind.
   Atomics.add(ctrl, WORD_DOORBELL_SEQ, 1)
-}
-
-export interface ExecutionCounts {
-  tasks: number
-  running: number
-}
-
-/** Only the lane named by the image can count it. A cloned handle on another lane is an alias. */
-export function executionCounts(
-  lanes: Iterable<AttachedLaneState>,
-  current: (state: AttachedLaneState) => boolean,
-): Map<number, ExecutionCounts> {
-  const counts = new Map<number, ExecutionCounts>()
-  for (const lane of lanes) {
-    const words = lane.park
-    if (!words || words.length <= ParkLaneWord.ACTIVITY || !current(lane)) continue
-    const activity = Atomics.load(words, ParkLaneWord.ACTIVITY)
-    if (activity === IMAGE_INACTIVE || Math.abs(activity) !== lane.view.laneId) continue
-    const entry = counts.get(lane.baseContext) ?? { tasks: 0, running: 0 }
-    entry.tasks++
-    if (activity > IMAGE_INACTIVE) entry.running++
-    counts.set(lane.baseContext, entry)
-  }
-  return counts
 }

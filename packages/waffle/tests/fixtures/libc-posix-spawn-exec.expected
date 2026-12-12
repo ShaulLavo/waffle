@@ -4,6 +4,7 @@ escape: ok
 actions-out: cwd=sub1 closed=1,1,1
 fchdir: cwd=sub2
 selfdup: AB
+addopen: target ENOENT, duplicate AB, EOF
 late-action-fail: ENOENT
 missing-exec: ENOENT
 signals: hup=1 usr2=0 int_ign=1 usr1_dfl=1 term_dfl=1

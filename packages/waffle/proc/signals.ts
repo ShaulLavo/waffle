@@ -342,14 +342,17 @@ export const CATCHABLE_SIGNALS_MASK: bigint = (() => {
   }
   return mask
 })()
-/** Secondary images and own-memory members always block every catchable signal. */
+/** Own-memory members and their shared secondaries always block every catchable signal. */
 export function fixedSignalMask(how: number, set: bigint | undefined): bigint {
   if (set === undefined || how === SignalMaskHow.BLOCK) return CATCHABLE_SIGNALS_MASK
   if (how !== SignalMaskHow.UNBLOCK && how !== SignalMaskHow.SETMASK)
     throw new ProcessError(ProcessErrno.INVAL, "invalid signal mask operation")
   const kept = how === SignalMaskHow.UNBLOCK ? CATCHABLE_SIGNALS_MASK & ~set : set
   if ((kept & CATCHABLE_SIGNALS_MASK) !== CATCHABLE_SIGNALS_MASK)
-    throw new ProcessError(ProcessErrno.INVAL, "only the main image can unblock signals")
+    throw new ProcessError(
+      ProcessErrno.INVAL,
+      "an own-memory member cannot unblock catchable signals",
+    )
   return CATCHABLE_SIGNALS_MASK
 }
 

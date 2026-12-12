@@ -2,17 +2,19 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { PAGE_BYTES } from "../memory/reservations.js"
 
 import {
+  ParkLaneWord,
   parkLaneStopAck,
   PermitState,
   WAIT32_BYTES,
   WAIT64_BYTES,
 } from "../core/control/park-lane.js"
 import { RuntimeSignalMode } from "../core/control/signal-restart.js"
-import { EINVAL } from "../core/control/errno.js"
+import { EAGAIN, EINVAL } from "../core/control/errno.js"
 import { RunState } from "../proc/directory/admission.js"
 import { hasWaitStopEvent, selectOutcome } from "../proc/outcome.js"
 import { JOB_STOP_ACK_FUTEX } from "../proc/signals.js"
 import { Signal } from "../proc/types.js"
+import { WORD_ATTACH_GENERATION, WORD_REQUEST_INCARNATION } from "../vfs/transport/lane-layout.js"
 import { Gate, LaunchObserver } from "./fixtures/launch-observer.js"
 import { eventually, TEST_CAP_MS } from "./fixtures/relay-lanes.js"
 import {
@@ -60,6 +62,12 @@ test(
   async () => {
     const command = await launch.start(await startSection(""), Gate.ADMISSION)
     expect(launch.held()).toBe(true)
+    const connection = launch.sibling!.filesystem
+    const ctrl = new Int32Array(connection.sab)
+    await eventually(() => Atomics.load(ctrl, WORD_ATTACH_GENERATION), connection.attachGeneration!)
+    await siblingParked()
+    // The filesystem is ready, but the pending sibling cannot adopt the main image's slots.
+    expect(Atomics.load(ctrl, WORD_REQUEST_INCARNATION)).toBe(0)
     await command.signal(Signal.SIGSTOP)
     launch.release()
     // A second signal traverses the same owner channel after the admission request.
@@ -69,6 +77,110 @@ test(
     await command.signal(Signal.SIGCONT)
     expect((await launch.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
     expect([started(), word(FINISHED), didEnter()]).toEqual([1, 1, 1])
+  },
+  TEST_CAP_MS,
+)
+
+/** Observe the actual park with a harmless wake. The held gate prevents forward progress. */
+function siblingParked() {
+  const lane = new Int32Array(launch.sibling!.parkLane!)
+  return eventually(() => Atomics.notify(lane, ParkLaneWord.PARK, 1), 1)
+}
+
+async function heldAttachment(source: Uint8Array<ArrayBuffer>) {
+  const command = await launch.start(source, Gate.ATTACH)
+  expect(launch.held()).toBe(true)
+  await eventually(() => launch.permit, PermitState.GRANTED)
+  await siblingParked()
+  return command
+}
+
+function expectNoEntry() {
+  expect([started(), word(FINISHED), didEnter(), launch.images.started.size]).toEqual([0, 0, 0, 0])
+}
+
+function expectRetired() {
+  expect(launch.images.pendingBootstrap).toBe(false)
+  expect(launch.images.finished.size).toBe(2)
+  for (const image of launch.images.images) expect(launch.images.stopped.has(image)).toBe(true)
+  for (const backing of launch.program.backings()) {
+    expect(backing.fence).toBe("passed")
+    expect(backing.aliases).toMatchObject({ reserved: 0, retained: 0, transferred: 0 })
+  }
+}
+
+test(
+  "a granted sibling acknowledges a stop while its filesystem attachment is held",
+  async () => {
+    const command = await heldAttachment(await startSection(""))
+    await command.signal(Signal.SIGSTOP)
+    try {
+      // The owner stores STOPPED before publishing the wait event.
+      await eventually(() => hasWaitStopEvent(launch.signals.outcome), true)
+      expect(launch.state).toBe(RunState.STOPPED)
+      const ack = (buffer: SharedArrayBuffer) => Atomics.load(parkLaneStopAck(buffer), 0)
+      const token = ack(launch.main!.parkLane!)
+      expect(token).toBeGreaterThan(0)
+      expect(ack(launch.sibling!.parkLane!)).toBe(token)
+      expect(launch.held()).toBe(true)
+      expectNoEntry()
+      await command.signal(Signal.SIGCONT)
+      await eventually(() => ack(launch.sibling!.parkLane!), 0)
+      await siblingParked()
+      expectNoEntry()
+    } finally {
+      launch.release()
+    }
+    expect((await launch.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
+    expect([started(), word(FINISHED), didEnter()]).toEqual([1, 1, 1])
+    expectRetired()
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "a kill wakes a stopped sibling before its filesystem attachment arrives",
+  async () => {
+    const command = await heldAttachment(await startSection(""))
+    await command.signal(Signal.SIGSTOP)
+    await eventually(() => launch.state, RunState.STOPPED)
+    const killed = command.kill()
+    try {
+      await eventually(() => launch.images.returned.size, 1)
+      expect(launch.held()).toBe(true)
+      expectNoEntry()
+    } finally {
+      launch.release()
+    }
+    await killed
+    expect((await launch.program.settled(command)).exit).toMatchObject({
+      kind: "signaled",
+      code: Signal.SIGKILL,
+    })
+    expectNoEntry()
+    expectRetired()
+  },
+  TEST_CAP_MS,
+)
+
+test.each([
+  { reason: "a superseded attachment", release: () => launch.supersedeAttachment() },
+  { reason: "a stale creator", release: () => launch.invalidateCreator() },
+])(
+  "$reason refuses only that sibling before guest entry",
+  async ({ release }) => {
+    const source = await threaded(
+      [set(MAIN_READY), keep(0, "(call $thread_spawn (i32.const 0))"), set(READY)].join("\n"),
+      set(ENTERED),
+      "",
+      `(func $init (if ${loaded(MAIN_READY)} (then ${set(STARTED)}))) (start $init)`,
+    )
+    const command = await heldAttachment(source)
+    release()
+    expect((await launch.program.settled(command)).exit).toMatchObject({ kind: "exited", code: 0 })
+    expect([word(answer(0)), word(READY)]).toEqual([-EAGAIN, 1])
+    expectNoEntry()
+    expectRetired()
   },
   TEST_CAP_MS,
 )

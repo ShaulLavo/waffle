@@ -5,6 +5,7 @@ import {
   CONTROL_GRANT_STATE_BYTES,
 } from "../memory/control.js"
 import { afterEach, expect, test } from "bun:test"
+import { reservationUpdates } from "../memory/runtime-budget.js"
 import { AliasAdmission } from "../memory/shared-guest-phases.js"
 import { collectGarbage } from "./collect-garbage.ts"
 import {
@@ -19,6 +20,7 @@ import {
   pages,
   declareSharedMemoryPlatform,
   PAGE_BYTES,
+  type RuntimeReservations,
   type ReservationAllocator,
   type ProcessPlan,
 } from "../memory/reservations.js"
@@ -215,6 +217,167 @@ function withheldFinalization(platform: ReturnType<typeof bounded>, source = all
   }
   return { ledger, collect }
 }
+
+function observeCharges(owner: RuntimeReservations) {
+  const subscribe = reservationUpdates(owner)
+  if (!subscribe) throw new Error("Expected a bounded handle")
+  const changes: number[] = []
+  subscribe((total) => changes.push(total))
+  return changes
+}
+
+test("meminfo publishes no intermediate refund for a headroom transfer, only a pool hit", () => {
+  const platform = bounded()
+  const owner = new SharedMemoryLedger(platform).openRuntime(platform)
+  const changes = observeCharges(owner)
+  const shape = owner.sizing.groupShape(2)
+  const request = { ...plan(0), group: { create: shape } }
+  const first = owner.admit(request)
+  const group = owner.groups.create(shape, first.group)
+  first.abort()
+  expect(changes).toEqual([0, 2 * PAGE_BYTES])
+  owner.groups.retire(group, true)
+  const second = owner.admit(request)
+  expect(owner.groups.create(shape, second.group)).toBe(group)
+  second.abort()
+  expect(changes).toEqual([0, 2 * PAGE_BYTES, 4 * PAGE_BYTES, 2 * PAGE_BYTES])
+  owner.groups.retire(group, true)
+  owner.dispose()
+  expect(owner.snapshot().reservedBytes).toBe(0)
+  expect(changes.at(-1)).toBe(2 * PAGE_BYTES)
+})
+
+test("meminfo publishes one net update per resized or refused group conversion", () => {
+  const platform = bounded(3 * PAGE_BYTES)
+  const owner = new SharedMemoryLedger(platform).openRuntime(platform)
+  const changes = observeCharges(owner)
+  const request = { ...plan(0), group: { create: owner.sizing.groupShape(1) } }
+  const larger = owner.sizing.groupShape(2)
+  const first = owner.admit(request)
+  const group = owner.groups.create(larger, first.group)
+  first.abort()
+  const next = owner.admit(request)
+  expect(() => owner.groups.create(larger, next.group)).toThrow(SharedMemoryAdmissionError)
+  next.abort()
+  expect(changes).toEqual([0, PAGE_BYTES, 2 * PAGE_BYTES, 3 * PAGE_BYTES, 2 * PAGE_BYTES])
+  owner.groups.retire(group, true)
+  owner.dispose()
+})
+
+test("meminfo refunds headroom once when native construction fails", () => {
+  const platform = bounded()
+  const owner = new SharedMemoryLedger(platform, {
+    ...allocations,
+    memory() {
+      throw new RangeError("native refusal")
+    },
+  }).openRuntime(platform)
+  const changes = observeCharges(owner)
+  const shape = owner.sizing.groupShape(2)
+  const ticket = owner.admit({ ...plan(0), group: { create: shape } })
+  expect(() => owner.groups.create(shape, ticket.group)).toThrow(SharedMemoryAdmissionError)
+  ticket.abort()
+  expect(changes).toEqual([0, 2 * PAGE_BYTES, 0])
+  owner.dispose()
+})
+
+test("meminfo failed resized construction keeps provisional admission private", () => {
+  const platform = bounded(2 * PAGE_BYTES)
+  let provisional: number | undefined
+  const ledger = new SharedMemoryLedger(platform, {
+    ...allocations,
+    memory() {
+      provisional = ledger.snapshot().reservedBytes
+      expect(owner.check(plan()).kind).toBe("refused")
+      throw new RangeError("resized native refusal")
+    },
+  })
+  const owner = ledger.openRuntime(platform)
+  const changes = observeCharges(owner)
+  const ticket = owner.admit({ ...plan(0), group: { create: owner.sizing.groupShape(1) } })
+  expect(() => owner.groups.create(owner.sizing.groupShape(2), ticket.group)).toThrow(
+    SharedMemoryAdmissionError,
+  )
+  ticket.abort()
+  expect(provisional).toBe(2 * PAGE_BYTES)
+  expect(ledger.snapshot().reservedBytes).toBe(0)
+  expect(changes).toEqual([0, PAGE_BYTES, 0])
+  owner.dispose()
+})
+
+test("meminfo keeps the consumed part of a control grant charged throughout settlement", () => {
+  const platform = bounded()
+  const owner = new SharedMemoryLedger(platform).openRuntime(platform)
+  const ticket = owner.admit({ ...plan(0), controls: true })
+  const running = ticket.launched()
+  createSharedControlAllocator(ticket.control, running.controlAllocated)(PAGE_BYTES)
+  const changes = observeCharges(owner)
+  running.stopped()
+  expect(changes).toEqual([CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES, PAGE_BYTES])
+  expect(owner.snapshot().debtBytes).toBe(PAGE_BYTES)
+  owner.dispose()
+})
+
+test("meminfo recovers exact withdrawals from oversized promises before bounded admission", () => {
+  const ledger = new SharedMemoryLedger(unlimited)
+  const owner = ledger.openRuntime(unlimited)
+  const root = owner.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(0) })
+  const large = owner.dataCapacity(root, bytes(Number.MAX_SAFE_INTEGER))
+  const small = owner.dataCapacity(root, bytes(2))
+  large()
+  large()
+  expect(owner.snapshot().reservedBytes).toBe(2)
+  small()
+  expect(owner.snapshot().reservedBytes).toBe(0)
+  const next = ledger.openRuntime(bounded(PAGE_BYTES - 1))
+  expect(next.snapshot().availableBytes).toBe(PAGE_BYTES - 1)
+  expect(next.check(plan()).kind).toBe("refused")
+  next.dispose()
+  owner.dispose()
+})
+
+test("meminfo saturates above every valid budget even at an unbounded peer's 64-bit wrap", () => {
+  const platform = bounded(Number.MAX_SAFE_INTEGER)
+  const ledger = new SharedMemoryLedger(platform)
+  const owner = ledger.openRuntime(platform)
+  const changes = observeCharges(owner)
+  const peer = ledger.openRuntime(unlimited)
+  const root = peer.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(0) })
+  // 2048 promises of 2^53 - 1 bytes plus the remainder reach exactly 2^64 bytes.
+  const count = 2048
+  const refunds = Array.from({ length: count }, () =>
+    peer.dataCapacity(root, bytes(Number.MAX_SAFE_INTEGER)),
+  )
+  const remainder = peer.dataCapacity(root, bytes(count))
+  expect(changes.at(-1)).toBe(Number.MAX_SAFE_INTEGER)
+  for (const refund of refunds) refund()
+  expect(changes.at(-1)).toBe(count)
+  remainder()
+  expect(changes.at(-1)).toBe(0)
+  peer.dispose()
+  owner.dispose()
+})
+
+test("meminfo retains pending collection and debt and stops publishing on disposal", () => {
+  const platform = bounded()
+  const { ledger, collect } = withheldFinalization(platform)
+  const owner = ledger.openRuntime(platform)
+  const peer = ledger.openRuntime(platform)
+  const buffer = peer.buffer("control", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) })
+  const changes = observeCharges(owner)
+  const guest = peer.admit(plan(2)).launched()
+  peer.dispose()
+  expect(peer.snapshot()).toMatchObject({
+    awaitingReleaseBytes: PAGE_BYTES,
+    debtBytes: 2 * PAGE_BYTES,
+  })
+  expect(changes).toEqual([PAGE_BYTES, 3 * PAGE_BYTES])
+  collect(buffer)
+  owner.dispose()
+  guest.stopped()
+  expect(ledger.snapshot().reservedBytes).toBe(0)
+  expect(changes).toEqual([PAGE_BYTES, 3 * PAGE_BYTES, 2 * PAGE_BYTES])
+})
 
 test("disposal returns what only the runtime held, with no finalization callback", () => {
   const platform = bounded(PAGE_BYTES * 5)

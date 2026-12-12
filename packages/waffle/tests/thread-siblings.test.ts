@@ -9,7 +9,7 @@ import {
 } from "../core/rights.js"
 import { WASI_AT_FDCWD } from "../core/wasi/constants.js"
 import { O_CREAT } from "../core/wasi/preview1-flags.js"
-import { CATCHABLE_SIGNALS_MASK, SignalMaskHow } from "../proc/signals.js"
+import { SignalMaskHow } from "../proc/signals.js"
 import { Signal } from "../proc/types.js"
 import { eventually } from "./fixtures/relay-lanes.js"
 import {
@@ -275,44 +275,65 @@ test("a renumber in main racing its thread's writes moves them to the new file, 
   expect(sizes).toBe(RACING_WRITES * 2)
 })
 
-test("a thread's mask blocks every catchable signal, cannot unblock one, and claims none", async () => {
-  const unblocked = sigbit(Signal.SIGUSR1)
+/** Where the nested thread reports, and the words its creator waits on. */
+const NESTED_DONE = 84
+const FIRST_AFTER_NESTED = 1872
+const NESTED_START = 1880
+const NESTED_EMPTY = 1888
+const NESTED_SIGSET = 1896
+const NESTED_ARG = 1
+
+const readMask = (address: number) =>
+  BigInt(word(address) >>> 0) | (BigInt(word(address + 4) >>> 0) << 32n)
+const storeMask = (address: number, mask: bigint) =>
+  `(i64.store (i32.const ${address}) (i64.const ${mask}))`
+const queryMask = (out: number) =>
+  `(drop (call $signal_mask (i32.const ${SignalMaskHow.BLOCK}) (i32.const 0) (i32.const ${out})))`
+const changeMask = (slot: number, how: number, setAddress = SIGSET) =>
+  keep(slot, `(call $signal_mask (i32.const ${how}) (i32.const ${setAddress}) (i32.const 0))`)
+
+test("a thread starts with its creator's mask, a nested thread with its creator's, and each changes only its own", async () => {
+  const pipe = sigbit(Signal.SIGPIPE)
+  const usr1 = sigbit(Signal.SIGUSR1)
+  const nested = [
+    queryMask(NESTED_START),
+    storeMask(NESTED_SIGSET, 0n),
+    changeMask(3, SignalMaskHow.SETMASK, NESTED_SIGSET),
+    queryMask(NESTED_EMPTY),
+    // Only main claims or waits for a catchable signal, whatever the thread's own mask.
+    keep(4, `(call $claim_signal (i32.const ${SIGINFO}))`),
+    keep(5, `(call $sigsuspend (i32.const ${NESTED_SIGSET}) (i32.const 8))`),
+    set(NESTED_DONE),
+    "(return)",
+  ].join("\n")
   const exit = await run(
-    [spawnThread(), awaitWord(DONE)]
-      .concat(
-        keep(
-          5,
-          `(call $signal_mask (i32.const ${SignalMaskHow.BLOCK}) (i32.const 0) (i32.const ${MAIN_MASK}))`,
-        ),
-      )
-      .join("\n"),
     [
-      keep(
-        0,
-        `(call $signal_mask (i32.const ${SignalMaskHow.BLOCK}) (i32.const 0) (i32.const ${THREAD_MASK}))`,
-      ),
-      `(i64.store (i32.const ${SIGSET}) (i64.const ${unblocked}))`,
-      keep(
-        1,
-        `(call $signal_mask (i32.const ${SignalMaskHow.UNBLOCK}) (i32.const ${SIGSET}) (i32.const 0))`,
-      ),
-      keep(
-        2,
-        `(call $signal_mask (i32.const ${SignalMaskHow.BLOCK}) (i32.const ${SIGSET}) (i32.const 0))`,
-      ),
-      keep(3, `(call $claim_signal (i32.const ${SIGINFO}))`),
-      keep(4, `(call $sigsuspend (i32.const ${SIGSET}) (i32.const 8))`),
+      storeMask(SIGSET, pipe),
+      changeMask(0, SignalMaskHow.SETMASK),
+      spawnThread(),
+      awaitWord(DONE),
+      queryMask(MAIN_MASK),
+    ].join("\n"),
+    [
+      `(if (i32.eq (local.get $arg) (i32.const ${NESTED_ARG})) (then ${nested}))`,
+      queryMask(THREAD_MASK),
+      storeMask(SIGSET, usr1),
+      changeMask(1, SignalMaskHow.BLOCK),
+      keep(2, `(i32.gt_s (call $thread_spawn (i32.const ${NESTED_ARG})) (i32.const 0))`),
+      awaitWord(NESTED_DONE),
+      queryMask(FIRST_AFTER_NESTED),
     ].join("\n"),
   )
   expect(exit).toMatchObject({ kind: "exited", code: 0 })
-  expect(answers(6)).toEqual([0, -EINVAL, 0, -EINVAL, -EINVAL, 0])
-  const mask = (address: number) =>
-    BigInt(word(address) >>> 0) | (BigInt(word(address + 4) >>> 0) << 32n)
-  expect(mask(THREAD_MASK)).toBe(CATCHABLE_SIGNALS_MASK)
-  expect(mask(MAIN_MASK)).toBe(0n)
+  expect(answers(6)).toEqual([0, 0, 1, 0, -EINVAL, -EINVAL])
+  expect(readMask(THREAD_MASK)).toBe(pipe)
+  expect(readMask(NESTED_START)).toBe(pipe | usr1)
+  expect(readMask(NESTED_EMPTY)).toBe(0n)
+  expect(readMask(FIRST_AFTER_NESTED)).toBe(pipe | usr1)
+  expect(readMask(MAIN_MASK)).toBe(pipe)
 })
 
-test("a signal pending for main is never claimed by its running thread", async () => {
+test("a signal pending for main is never claimed by its running thread, whatever its own mask", async () => {
   const command = await start(
     await threaded(
       [
@@ -334,6 +355,11 @@ test("a signal pending for main is never claimed by its running thread", async (
         ),
       ].join("\n"),
       [
+        // The thread starts with SIGUSR1 blocked, as main had it, and empties its own mask.
+        queryMask(THREAD_MASK),
+        storeMask(NESTED_SIGSET, 0n),
+        changeMask(5, SignalMaskHow.SETMASK, NESTED_SIGSET),
+        queryMask(NESTED_EMPTY),
         set(READY),
         awaitWord(GO),
         keep(1, `(call $claim_signal (i32.const ${SIGINFO}))`),
@@ -346,8 +372,12 @@ test("a signal pending for main is never claimed by its running thread", async (
   guests.workers.signal(GO)
   const { exit } = await guests.program.settled(command)
   expect(exit).toMatchObject({ kind: "signaled", code: Signal.SIGUSR1 })
-  expect(answers(4)).toEqual([0, -EINVAL, word(answer(2)), 0])
-  expect(BigInt(word(MAIN_PENDING) >>> 0) & sigbit(Signal.SIGUSR1)).toBe(sigbit(Signal.SIGUSR1))
+  expect(answers(6)).toEqual([0, -EINVAL, 0, 0, word(answer(4)), 0])
+  expect(readMask(THREAD_MASK)).toBe(sigbit(Signal.SIGUSR1))
+  expect(readMask(NESTED_EMPTY)).toBe(0n)
+  // signal_pending reports the process's blocked pending signals in either image.
+  for (const pending of [MAIN_PENDING, THREAD_PENDING])
+    expect(BigInt(word(pending) >>> 0) & sigbit(Signal.SIGUSR1)).toBe(sigbit(Signal.SIGUSR1))
 })
 
 test("a catchable signal a thread raises is discarded", async () => {
@@ -391,22 +421,30 @@ test("a job-control signal a thread raises acts on its process: main has it pend
 })
 
 test.each([
-  ["default", RuntimeSignalMode.DEFAULT],
-  ["ignored", RuntimeSignalMode.IGNORE],
+  ["default", RuntimeSignalMode.DEFAULT, 0n],
+  ["ignored", RuntimeSignalMode.IGNORE, 0n],
+  ["blocked", RuntimeSignalMode.DEFAULT, sigbit(Signal.SIGPIPE)],
 ])(
   "a thread's write to a pipe with no reader fails EPIPE under %s SIGPIPE, and nothing ends",
-  async (_disposition, mode) => {
+  async (_disposition, mode, mainMask) => {
     const exit = await run(
       [
         keep(0, `(call $signal (i32.const ${Signal.SIGPIPE}) (i32.const ${mode}))`),
         keep(1, `(call $pipe (i32.const ${PIPE}))`),
         keep(2, `(call $fd_close ${loaded(PIPE)})`),
         bytes(BUFFER, "x"),
+        storeMask(SIGSET, mainMask),
+        changeMask(5, SignalMaskHow.SETMASK),
         spawnThread(),
         awaitWord(DONE),
+        // A SIGPIPE raised for the write would be pending here while main blocks it.
+        keep(6, `(call $signal_pending (i32.const ${MAIN_PENDING}))`),
         `(call $proc_exit (i32.const ${MAIN_EXIT}))`,
       ].join("\n"),
       [
+        // The thread's own mask leaves SIGPIPE unblocked, whatever main blocks.
+        storeMask(NESTED_SIGSET, 0n),
+        changeMask(4, SignalMaskHow.SETMASK, NESTED_SIGSET),
         iovec(THREAD_IOV, BUFFER, 1),
         keep(
           3,
@@ -416,7 +454,8 @@ test.each([
     )
     expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
     expect(word(answer(0))).toBeGreaterThanOrEqual(0)
-    expect(answers(4).slice(1)).toEqual([0, 0, EPIPE])
+    expect(answers(7).slice(1)).toEqual([0, 0, EPIPE, 0, 0, 0])
+    expect(readMask(MAIN_PENDING)).toBe(0n)
   },
 )
 

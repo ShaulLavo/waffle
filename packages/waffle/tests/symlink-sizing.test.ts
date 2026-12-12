@@ -1,3 +1,4 @@
+import * as fc from "@shaulavo/standards/dist/fast-check.js"
 import { expect, test } from "bun:test"
 import type { FileHandle } from "../core/filesystem.js"
 import { encodePathBytes, pathByteLength } from "../core/path-bytes.js"
@@ -75,22 +76,35 @@ test("empty, NUL-bearing and over-PATH_MAX link targets are refused without an e
 })
 
 test("symlink size charges each escaped byte once alongside UTF-8 scalars", () => {
-  const fs = new TestVfs()
-  try {
-    let seed = 68
-    for (let sample = 0; sample < 256; sample++) {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-      // Code point 0 is not a pathname byte; every other scalar is.
-      const text = String.fromCodePoint(seed % 0xd800 || 1, 0x10000 + (seed >>> 16), sample || 1)
-      const target = text + String.fromCharCode(0xdc80 + (sample % 128))
-      expect(link(fs, `s${sample}`, target)).toBe(0)
-      const handle = linkHandle(fs, `s${sample}`)
-      expect(fs.stat(handle).size).toBe(encoder.encode(text).length + 1)
-      expect(fs.readlink(handle)).toBe(target)
-    }
-  } finally {
-    fs.close()
-  }
+  const scalar = fc.oneof(
+    fc.integer({ min: 1, max: 0xd7ff }),
+    fc.integer({ min: 0xe000, max: 0x10ffff }),
+  )
+  const text = fc.array(scalar, { maxLength: 32 }).map((points) => String.fromCodePoint(...points))
+  const escaped = fc.integer({ min: 0xdc80, max: 0xdcff })
+  fc.assert(
+    fc.property(text, escaped, text, (before, unit, after) => {
+      const fs = new TestVfs()
+      try {
+        const target = before + String.fromCharCode(unit) + after
+        expect(link(fs, "l", target)).toBe(0)
+        const handle = linkHandle(fs, "l")
+        expect(fs.stat(handle).size).toBe(encoder.encode(before + after).length + 1)
+        expect(fs.readlink(handle)).toBe(target)
+      } finally {
+        fs.close()
+      }
+    }),
+    {
+      seed: 68,
+      numRuns: 384,
+      examples: Array.from({ length: 128 }, (_, i): [string, number, string] => [
+        "😀",
+        0xdc80 + i,
+        "",
+      ]),
+    },
+  )
 })
 
 test("file and directory sizing keeps logical file sizes", () => {

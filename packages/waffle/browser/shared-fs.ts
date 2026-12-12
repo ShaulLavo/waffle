@@ -1,3 +1,4 @@
+import type { CreatorLane } from "../vfs/transport/lane-layout.js"
 import type { ExecSelection } from "../vfs/kernel/exec-successor.js"
 import { KernelEndpointLedger } from "../vfs/worker/kernel-endpoint-ledger.js"
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
@@ -88,7 +89,11 @@ import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownershi
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js"
 import type { ImageRecord } from "../vfs/kernel/image-record.js"
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js"
-import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js"
+import {
+  kernelInitSent,
+  VfsWorkerHostClient,
+  type KernelEndpointServer,
+} from "../vfs/worker/host-client.js"
 import {
   ReplySendError,
   type Entry,
@@ -229,14 +234,6 @@ export function runtimeKernelWorker<T extends URL | (() => Worker)>(source: T): 
 export function isEmbedderKernel(source: WorkerSource | undefined): boolean {
   if (source === undefined) return false
   return typeof source === "string" || !runtimeKernels.has(source)
-}
-
-/** The page's declared shared-memory budget, which `/proc/meminfo` reports, if it has one. */
-function memoryBudget(reservations: RuntimeReservations | undefined): {
-  readonly memoryBytes?: number
-} {
-  const budget = reservations?.snapshot().budgetBytes
-  return budget === null || budget === undefined ? {} : { memoryBytes: budget }
 }
 
 /**
@@ -397,6 +394,7 @@ export class SharedFilesystem {
     )
     // Read once, before any Worker exists: a getter that throws then owns nothing to stop.
     const ownershipSignal = ownership?.signal
+    const workerSource = options.worker
     this.reservations = reservations
     this.allocateLane = reservations
       ? () =>
@@ -424,7 +422,9 @@ export class SharedFilesystem {
     // and return what was charged: nothing received it.
     let opfsIo: PageOpfsIo | undefined
     let mounts: ReturnType<typeof kernelMounts>
-    const buffers = new FilesystemBuffers(reservations)
+    // The init view goes directly to this source, even for callers outside createRuntime
+    // that never hand out process lanes. Classify the same source we actually start.
+    const buffers = new FilesystemBuffers(reservations, isEmbedderKernel(workerSource))
     this.filesystemBuffers = buffers
     try {
       this.allocator = createIdentityAllocator(buffers.allocator("control"))
@@ -434,7 +434,7 @@ export class SharedFilesystem {
       // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
       opfsIo =
         storage === StorageBackend.OPFS && !options.mounts
-          ? deriveOpfsWorker(options.worker)
+          ? deriveOpfsWorker(workerSource)
           : undefined
       mounts = kernelMounts(options.mounts, storage, workspace, opfsIo?.mount)
     } catch (error) {
@@ -444,13 +444,13 @@ export class SharedFilesystem {
     this.opfsIo = opfsIo
     let worker: Worker
     try {
-      worker = createModuleWorker(serviceWorkerSource(RuntimeService.Filesystem, options.worker))
+      worker = createModuleWorker(serviceWorkerSource(RuntimeService.Filesystem, workerSource))
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
       opfsIo?.mount.opfsPort.close()
       opfsIo?.mount.opfsControl.close()
-      stopAfterFailure(error, () => opfsIo?.stop(false))
       buffers.releaseUnpublished()
+      stopAfterFailure(error, () => opfsIo?.stop(false))
       throw error
     }
     this.kernelWorker = worker
@@ -462,7 +462,7 @@ export class SharedFilesystem {
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
-          ...memoryBudget(this.reservations),
+          ...buffers.kernelMemory(),
           ...(onBusy !== undefined ? { onBusy } : {}),
           ...(ownership?.reloadGraceMs !== undefined
             ? { reloadGraceMs: ownership.reloadGraceMs }
@@ -1180,7 +1180,11 @@ export class SharedFilesystem {
     this.stagedPorts.delete(laneId)
   }
 
-  connectSibling(identity: VfsIdentity, park?: ParkKernelHold): VfsConnection {
+  connectSibling(
+    identity: VfsIdentity,
+    park?: ParkKernelHold,
+    creator?: CreatorLane,
+  ): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       park?.release()
       throw new FilesystemError(11, "Filesystem is revoked or disposed")
@@ -1208,6 +1212,7 @@ export class SharedFilesystem {
       attachGeneration,
       sibling.slotTable,
       parkSab,
+      creator,
     )
     this.parks.bindSiblingAttach(attach, sibling.laneId, park, (error) => {
       const releasable = this.canReleaseRefusedAttach(error)
@@ -1348,7 +1353,9 @@ export class SharedFilesystem {
 
   /** An owned kernel awaiting admission has received no backing and need not answer shutdown. */
   cancelUnsentStartup(): void {
-    this.host.cancelUnsentStartup()
+    // A startup failure can reach stopWorkers before the host client exists.
+    this.host?.cancelUnsentStartup()
+    if (!kernelInitSent(this.host)) this.filesystemBuffers.releaseKernelMemory(false)
   }
 
   stopWatches(): void {
@@ -1504,6 +1511,7 @@ export class SharedFilesystem {
     if (this.kernelStopped) return
     if (this.kernelExit) return this.kernelExit
     if (this.opfsStopAttempt) return this.opfsStopAttempt
+    this.cancelUnsentStartup()
     // A failed or unproven OPFS stop leaves the kernel, and the workspace lock it holds, alive
     // (#911): the I/O Worker may still hold the workspace's handles.
     const opfsExit = this.opfsIo?.stop()
@@ -1570,6 +1578,7 @@ export class SharedFilesystem {
 
   private finishKernelStop(): void {
     this.kernelStopped = true
+    this.filesystemBuffers.releaseKernelMemory(kernelInitSent(this.host))
     this.kernelRetirement.resolve()
     this.spareLanes.length = 0
     this.spareSlotTables.length = 0

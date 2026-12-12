@@ -326,7 +326,6 @@ struct Facts<'a> {
     tables: u32,
     /// Defined mutable numeric globals: the globals image, in index order.
     saved_globals: Vec<(u32, ValType)>,
-    exports: Vec<(&'a str, ExternalKind, u32)>,
     /// Function types the pass may reuse: singleton, final, without a supertype.
     plain_types: Vec<(u32, Vec<ValType>, Vec<ValType>)>,
     module_name: Option<&'a str>,
@@ -342,12 +341,6 @@ fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
             Payload::TypeSection(reader) => type_facts(reader, &mut facts)?,
             Payload::TableSection(reader) => facts.tables += reader.count(),
             Payload::GlobalSection(reader) => global_facts(reader, &mut facts)?,
-            Payload::ExportSection(reader) => {
-                for export in reader {
-                    let export = export?;
-                    facts.exports.push((export.name, export.kind, export.index));
-                }
-            }
             Payload::CustomSection(reader) if reader.name() == "name" => {
                 let names = wasmparser::NameSectionReader::new(wasmparser::BinaryReader::new(
                     reader.data(),
@@ -434,17 +427,6 @@ fn name_facts<'a>(reader: wasmparser::NameSectionReader<'a>, facts: &mut Facts<'
             _ => {}
         }
     }
-}
-
-/// The root: the defined function exported as `_start`. Admission rejects a module without one
-/// (`missing-root`).
-fn root_of(module: &Module<'_>, facts: &Facts<'_>) -> Option<u32> {
-    facts
-        .exports
-        .iter()
-        .find(|(name, kind, _)| *name == abi::ROOT_EXPORT && *kind == ExternalKind::Func)
-        .map(|(_, _, index)| *index)
-        .filter(|index| *index >= module.imported_functions())
 }
 
 /// The transformed code of every defined function.
@@ -1023,6 +1005,7 @@ impl Limits {
     fn of(&self, input_bytes: usize) -> emit::Thresholds {
         let compact = self.compact_captures_up_to;
         emit::Thresholds {
+            input_over_cutoff: over_cutoff(input_bytes),
             split_above: self.split_copies_above,
             outline_above: self.outline_above,
             compact_up_to: (input_bytes <= compact as usize).then_some(compact),
@@ -1054,7 +1037,6 @@ pub(crate) fn transform_before(
         .ok_or(TransformError::NoSuspend)? as u32;
     let facts = facts(bytes)?;
     let mut admission = core::mem::take(&mut module.admission);
-    let root = root_of(&module, &facts);
     let closure = Closure::compute(&module, suspend, Refinement::Canonical);
     let levers = options.levers;
     let originals = module.function_count() - 1;
@@ -1088,7 +1070,7 @@ pub(crate) fn transform_before(
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
     let image_bytes = runtime::record_bytes(&globals_image)?;
-    let (Some(root), true) = (root, admission.is_admitted()) else {
+    let (Some(root), true) = (module.root, admission.is_admitted()) else {
         admission.name_functions(|function| module.name(function).map(String::from));
         return Err(TransformError::Rejected {
             rejections: Vec::from(admission.rejections()),

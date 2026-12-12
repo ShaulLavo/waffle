@@ -497,7 +497,10 @@ export class PipeState {
       selectionHigh = high(selection)
     const relayHigh = selectionHigh & RELAY_HIGH,
       relay = relayHigh ? RELAY_SELECTION : 0n
-    if (!supervisor && relayHigh) return undefined
+    if (!supervisor && relayHigh) {
+      this.switchToRelay()
+      return undefined
+    }
     const selected = (selectionLow & 0x1ffff) - 1
     if (selected >= 0) {
       const ring = this.writers[selected]!,
@@ -548,12 +551,20 @@ export class PipeState {
     if (moved) atomicsCompareExchange(this.selection, 0, source.pin, source.pin & RELAY_SELECTION)
     return result
   }
+  /** A stopped reader can leave the selection bit set before publishing relay mode.
+   * The next direct read or supervisor pump can finish the same one-way switch. */
+  relayReady(): boolean {
+    if (this.relay) return true
+    if (!(atomicsLoad(this.selection, 0) & RELAY_SELECTION)) return false
+    this.switchToRelay()
+    return true
+  }
   switchToRelay(): void {
     if (this.relay) return
     atomicsOr(this.selection, 0, RELAY_SELECTION)
     // Revoke the old direct consumer's lease BEFORE publishing relay mode. A delayed direct
     // read cannot advance a ring's cursor after the supervisor takes over consumption.
-    ringForEach(this.writers, (ring) => ring.freezeReader())
+    ringForEach(this.writers, (ring) => ring.freezeForRelay())
     atomicsStore(this.control, PipeControl.RELAY, PipeFlag.SET)
     this.signal()
   }
@@ -1327,7 +1338,7 @@ export class PipeController {
    * later writes. Its canonical consumption cursor decides the guest/reclaimer CAS winner.
    */
   pumpRelay(): void {
-    if (this.stopped || !this.state.relay || this.state.disposed) return
+    if (this.stopped || this.state.disposed || !this.state.relayReady()) return
     this.claimRelay()
     // A writer returned after `endDelivery`, and may already have written and closed again:
     // restart the held readers before delivering to them.

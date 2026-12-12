@@ -153,6 +153,7 @@ async function buildThreadImage(
   const record: ThreadImageRecord = {
     tid: payload.tid,
     spawnTicket: payload.ticket,
+    creator: payload.creator,
     ticket,
     alias,
     workerImage: new WorkerImage(
@@ -488,6 +489,20 @@ function threadAttachment(
   }
 }
 
+/** Resolve against this epoch only. Local thread numbers can collide with public task IDs. */
+function creatorLane(main: RuntimeChild, key: number) {
+  const shared = main.sharedGuest!
+  if (main.ownerImage === key && shared.mainAttachGeneration !== undefined)
+    return { laneId: main.filesystem.laneId, generation: shared.mainAttachGeneration }
+  for (const thread of shared.threads.values()) {
+    if (thread.ownerImage !== key || thread.stopping) continue
+    const lane = thread.sibling
+    if (lane?.attachGeneration !== undefined)
+      return { laneId: lane.laneId, generation: lane.attachGeneration }
+  }
+  throw new ProcessError(ProcessErrno.AGAIN, "the thread's creator has no current filesystem lane")
+}
+
 /** A sibling shares its context. Only its lane is revoked, then unpinned after proof. */
 function siblingLane(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadImageRecord) {
   const filesystem = host.filesystem
@@ -495,7 +510,12 @@ function siblingLane(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadI
     connect: () => {
       if (!filesystem.connectSibling)
         throw new ProcessError(ProcessErrno.AGAIN, "filesystem has no sibling lanes")
-      record.sibling = filesystem.connectSibling(main.filesystem, record.threadPark.vfsHold())
+      const creator = creatorLane(main, record.creator)
+      record.sibling = filesystem.connectSibling(
+        main.filesystem,
+        record.threadPark.vfsHold(),
+        creator,
+      )
       return record.sibling
     },
     revoke: () => {

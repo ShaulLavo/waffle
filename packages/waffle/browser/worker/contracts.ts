@@ -115,10 +115,10 @@ export type RuntimeWorkerMessage =
   | { type: typeof WorkerMessageType.DEFAULT_SIGNAL; signal: number }
   /** A secondary thread image ran its start section and waits for the owner to let it enter. */
   | { type: typeof WorkerMessageType.THREAD_STARTED }
-  /** A secondary thread returned from `wasi_thread_start` and released its own resources. */
+  /** A secondary thread returned or stopped during bootstrap and released its own resources. */
   | {
       type: typeof WorkerMessageType.THREAD_RETURNED
-      /** The image failed before its start permit was granted; the process goes on. */
+      /** The image failed before guest entry. The process goes on. */
       error?: string
       cleanupErrors?: string[]
     }

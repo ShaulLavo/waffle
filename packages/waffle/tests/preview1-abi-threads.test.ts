@@ -119,6 +119,35 @@ test("the threaded Preview 1 shape validates from source and after the supervise
   expect(reasonOf(source(rewritten))).toContain("unsupported import runtime_proc.__waffle_fatal")
 })
 
+test("thread_id takes no argument and returns one i32 before and after rewriting", () => {
+  const identity = { module: "runtime_proc", name: "thread_id", params: [], results: [I32] }
+  const bytes = threadedModule({ imports: [spawn, identity] })
+  expect(source(bytes)).toEqual({ valid: true })
+  expect(admitted(supervised(bytes))).toEqual({ valid: true })
+  for (const shape of [{ params: [I32] }, { results: [I64] }, { results: [] }]) {
+    const invalid = threadedModule({ imports: [spawn, { ...identity, ...shape }] })
+    expect(reasonOf(source(invalid))).toBe("invalid import signature for runtime_proc.thread_id")
+    expect(() => supervised(invalid)).toThrow("invalid runtime_proc.thread_id signature")
+  }
+})
+
+test("thread_id_of takes one i32 selector and returns one i32 before and after rewriting", () => {
+  const lookup = { module: "runtime_proc", name: "thread_id_of", params: [I32], results: [I32] }
+  const bytes = threadedModule({ imports: [spawn, lookup] })
+  expect(source(bytes)).toEqual({ valid: true })
+  expect(admitted(supervised(bytes))).toEqual({ valid: true })
+  for (const shape of [
+    { params: [] },
+    { params: [I64] },
+    { params: [I32, I32] },
+    { results: [] },
+  ]) {
+    const invalid = threadedModule({ imports: [spawn, { ...lookup, ...shape }] })
+    expect(reasonOf(source(invalid))).toBe("invalid import signature for runtime_proc.thread_id_of")
+    expect(() => supervised(invalid)).toThrow("invalid runtime_proc.thread_id_of signature")
+  }
+})
+
 test("supervised wait imports must be rewritten bytes of a threaded image, in pairs, typed exactly", () => {
   const wait32 = {
     module: "runtime_proc",

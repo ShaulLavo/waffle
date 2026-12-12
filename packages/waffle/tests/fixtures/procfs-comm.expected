@@ -1,3 +1,5 @@
+empty live EINVAL self cleared
 live EINVAL short
 zombie EINVAL 0123456789abcde
+empty reaped ESRCH
 reaped ESRCH ENOENT

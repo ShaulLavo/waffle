@@ -414,6 +414,34 @@ fn site_in_dead_code_is_left_alone() {
     );
 }
 
+/// Model a pthread entry with the existing private-memory root. The two setup loads
+/// must not run again after the caller has reused the argument block.
+#[test]
+fn rewind_keeps_entry_arguments_and_skips_stack_and_tls_setup() {
+    let input = program(
+        r#"(global $sp (mut i32) (i32.const 0))
+          (global $tls (mut i32) (i32.const 0))
+          (data (i32.const 64) "\10\00\00\00\20\00\00\00")
+          (func (export "_start") (param $tid i32) (param $arg i32)
+            (global.set $sp (i32.load (local.get $arg)))
+            (global.set $tls (i32.load offset=4 (local.get $arg)))
+            (call $log (local.get $tid))
+            (i64.store (local.get $arg) (i64.const 0))
+            (drop (call $fork))
+            (call $log (global.get $sp))
+            (call $log (global.get $tls))
+            (call $log (local.get $tid))
+            (call $log (local.get $arg)))"#,
+    );
+    let (result, captures) = oracle::round_trip_with_args(&input, Some(&[7, 64]));
+    assert_eq!(captures, 1);
+    assert_eq!(result.end, End::Returned(Vec::new()));
+    assert_eq!(
+        result.logs,
+        ["i32 7", "i32 16", "i32 32", "i32 7", "i32 64"]
+    );
+}
+
 #[test]
 fn root_with_results() {
     let (expected, forks) = round_trip(&program(
@@ -504,6 +532,44 @@ fn without_suspend_there_is_nothing_to_do() {
     ));
 }
 
+fn export_indices(bytes: &[u8]) -> std::collections::BTreeMap<&str, u32> {
+    wasmparser::Parser::new(0)
+        .parse_all(bytes)
+        .find_map(|payload| match payload.expect("parse output") {
+            wasmparser::Payload::ExportSection(reader) => Some(reader),
+            _ => None,
+        })
+        .expect("output exports")
+        .into_iter()
+        .map(|export| {
+            let export = export.expect("valid export");
+            (export.name, export.index)
+        })
+        .collect()
+}
+
+#[test]
+fn only_the_command_export_uses_the_root_wrapper() {
+    // The thread-shaped export is an ordinary function in this private-memory module.
+    let body = r#"(func (export "wasi_thread_start") (param i32 i32))
+        (func (export "alias") (export "_start") (call $log (call $fork)))"#;
+    check(body, 1);
+
+    let input = program(body);
+    let original = export_indices(&input);
+    let output = transform(&input, &TransformOptions::default()).expect("transform");
+    let exports = export_indices(&output.bytes);
+    for name in ["alias", "wasi_thread_start"] {
+        let index = exports[name];
+        assert!(
+            index < output.stats.copy_base,
+            "{name} must name an original body"
+        );
+        assert_eq!(output.functions.source(index), Some(original[name]));
+    }
+    assert_eq!(output.functions.source(exports["_start"]), None);
+}
+
 #[test]
 fn output_has_no_intrinsic_and_exports_the_abi() {
     let output = transform(
@@ -511,16 +577,7 @@ fn output_has_no_intrinsic_and_exports_the_abi() {
         &TransformOptions::default(),
     )
     .expect("transform");
-    let exports: Vec<String> = wasmparser::Parser::new(0)
-        .parse_all(&output.bytes)
-        .filter_map(Result::ok)
-        .filter_map(|payload| match payload {
-            wasmparser::Payload::ExportSection(reader) => Some(reader),
-            _ => None,
-        })
-        .flat_map(|reader| reader.into_iter().filter_map(Result::ok))
-        .map(|export| String::from(export.name))
-        .collect();
+    let exports = export_indices(&output.bytes);
     for name in [
         "memory",
         "_start",
@@ -529,10 +586,7 @@ fn output_has_no_intrinsic_and_exports_the_abi() {
         "__wafflify_rewind",
         "__wafflify_abi",
     ] {
-        assert!(
-            exports.iter().any(|export| export == name),
-            "{name} in {exports:?}"
-        );
+        assert!(exports.contains_key(name), "{name} in {exports:?}");
     }
 }
 
@@ -1057,12 +1111,21 @@ fn a_throw_to_a_handler_keeps_the_writes_before_it() {
     };
     let resume = TransformOptions {
         split_copies_above: 0,
-        outline_above: 20_000,
-        ..TransformOptions::default()
+        ..normal
     };
-    for options in [normal, resume] {
+    // The protected body alone exceeds this limit. Cutting around it would add
+    // bytes without bringing another body under the optimizing cutoff.
+    let fallback = TransformOptions {
+        outline_above: 20_000,
+        ..resume
+    };
+    for options in [normal, resume, fallback] {
         let output = transform(&input, &options).expect("transform");
-        assert!(output.stats.outlined_functions + output.stats.normal_outlined_functions > 0);
+        assert_eq!(
+            output.stats.normal_outlined_functions > 0,
+            options != fallback
+        );
+        assert_eq!(output.stats.outlined_functions > 0, options == resume);
         assert_bodies_fit(&input, &output);
         let comparison = oracle::compare(&engines, &input, &output.bytes, &expected)
             .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));

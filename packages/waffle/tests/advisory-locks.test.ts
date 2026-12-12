@@ -1,3 +1,4 @@
+import * as fc from "@shaulavo/standards/dist/fast-check.js"
 import { closeProcess } from "./fixtures/dispatcher-probes.js"
 import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js"
 import { describe, expect, test } from "bun:test"
@@ -117,6 +118,30 @@ function conflict(
     start: BigInt(start),
     length: BigInt(length),
   })
+}
+
+const lockChange = fc.record({
+  type: fc.constantFrom("shared", "exclusive", "unlock"),
+  start: fc.integer({ min: 0, max: 15 }),
+  length: fc.integer({ min: 0, max: 16 }),
+})
+
+async function checkRangeChanges(
+  changes: readonly { type: LockRequest["type"]; start: number; length: number }[],
+) {
+  const locks = new VfsLockManager()
+  const owner = holder(101)
+  const observer = holder(202)
+  // Byte 31 lies beyond every finite range. Only a zero length extends through it.
+  const bytes = Array<LockRequest["type"]>(32).fill("unlock")
+  for (const { type, start, length } of changes) {
+    expect(await range(locks, 7, owner, type, start, length)).toBe(0)
+    bytes.fill(type, start, length === 0 ? bytes.length : start + length)
+    for (const [offset, mode] of bytes.entries()) {
+      const found = conflict(locks, 7, observer, "exclusive", offset, 1)
+      expect(found?.type ?? "unlock").toBe(mode)
+    }
+  }
 }
 
 /** A pending lock wait plus a race-free check that it is still parked. */
@@ -445,6 +470,11 @@ describe("VfsLockManager semantics", () => {
     })
     // Invalid ranges are rejected before touching the table.
     expect(await range(locks, 7, p1, "exclusive", -5, 10)).toBe(Errno.EINVAL)
+  })
+
+  test("POSIX range replacements agree with a byte map after each change", async () => {
+    const changes = fc.array(lockChange, { minLength: 1, maxLength: 32, size: "max" })
+    await fc.assert(fc.asyncProperty(changes, checkRangeChanges), { seed: 101, numRuns: 64 })
   })
 
   test("POSIX F_SETLKW detects 2-way and 3-way deadlocks with EDEADLK", async () => {
