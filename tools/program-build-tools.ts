@@ -499,13 +499,14 @@ export function wasiCargoEnvironment(
   return result
 }
 
-/** Cargo's and the `cc` crate's per-target variable names for one pinned WASI triple. */
-export function cargoTargetVariables(target: WasiTarget) {
+/** Cargo's and the `cc` crate's per-target variable names for a Rust target name. */
+export function cargoTargetVariables(target: string) {
   const cargo = target.toUpperCase().replaceAll("-", "_")
   const cc = target.replaceAll("-", "_")
   return {
     linker: `CARGO_TARGET_${cargo}_LINKER`,
     rustflags: `CARGO_TARGET_${cargo}_RUSTFLAGS`,
+    ar: `AR_${cc}`,
     cc: `CC_${cc}`,
     cflags: `CFLAGS_${cc}`,
   } as const
