@@ -1,10 +1,23 @@
 import { expect, test } from "bun:test"
-import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs"
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER } from "../vfs/index.js"
-import type { InodeId } from "../vfs/types.js"
+import { MutationKind, type InodeId } from "../vfs/types.js"
 import { HostDirectoryDriver } from "../vfs/hostfs/driver.js"
-import { hostCallsWith, rejectsWith } from "./support/hostfs-harness.js"
+import { HandleKind } from "../vfs/hostfs/host-calls.js"
+import { hostCallsWith, rejectsWith, reportingInode } from "./support/hostfs-harness.js"
 import { makeHostScratch } from "./support/host-tree.js"
 
 const enc = new TextEncoder()
@@ -24,6 +37,12 @@ const CONCURRENT_LISTINGS = 3
 const SMALL_BUDGET = 10
 /** The mount root's handle and two files' read handles. */
 const HELD_WITH_TWO_READS = 3
+/** Lookups that race one host replacement. */
+const RACING_LOOKUPS = 2
+/** The root, two pinned directories and one read handle: every descriptor in use. */
+const FULL_BUDGET = 4
+/** The file that takes a removed file's inode number. */
+const NEW_NAME = new Set(["new"])
 
 /** A case on a fresh scratch directory, removed when it ends. */
 function hostTest(title: string, body: (path: string) => Promise<void>): void {
@@ -37,9 +56,21 @@ function hostTest(title: string, body: (path: string) => Promise<void>): void {
   })
 }
 
-/** Descriptors this process has open, as the kernel counts them. */
-function processDescriptors(): number {
-  return readdirSync("/proc/self/fd").length
+function scratchDescriptorTargets(root: string): string[] {
+  const targets: string[] = []
+  const directory = "/proc/self/fd"
+  for (const fd of readdirSync(directory)) {
+    try {
+      const target = readlinkSync(join(directory, fd))
+      if (target === root || target.startsWith(`${root}/`)) targets.push(target)
+    } catch (error) {
+      // A descriptor can close between readdir and readlink, including readdir's own.
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue
+      throw error
+    }
+  }
+  targets.sort()
+  return targets
 }
 
 async function lookupIno(
@@ -59,7 +90,7 @@ function listAll(driver: HostDirectoryDriver, dir: InodeId) {
 hostTest("lookups past a full record table leak no host descriptors", async (path) => {
   for (let index = 0; index < PINNED_FILES; index++) writeFileSync(join(path, `f${index}`), "x")
   mkdirSync(join(path, "d0"))
-  const baseline = processDescriptors()
+  const root = realpathSync(path)
   const driver = await HostDirectoryDriver.open(path, {
     maxUnpinnedRecords: SMALL_RECORD_CAP,
     maxHostDescriptors: CHURN_DESCRIPTORS,
@@ -76,12 +107,13 @@ hostTest("lookups past a full record table leak no host descriptors", async (pat
     }
     // The root and the one held handle of d0.
     expect(await driver.hostDescriptorCount()).toBe(before + 1)
+    expect(scratchDescriptorTargets(root)).toEqual([root, join(root, "d0")])
     expect((await driver.getattr(ROOT_CALLER, last)).kind).toBe("directory")
   } finally {
     await driver.release()
   }
   expect(await driver.hostDescriptorCount()).toBe(0)
-  expect(processDescriptors()).toBe(baseline)
+  expect(scratchDescriptorTargets(root)).toEqual([])
 })
 
 hostTest("lookups keep the record table at its cap", async (path) => {
@@ -228,7 +260,7 @@ hostTest("a stat racing the last close of a file's handle still succeeds", async
   })
   const calls = hostCallsWith(({ base }) => ({
     fstat: async (handle) => {
-      if ("kind" in handle && handle.kind === "data" && pause === undefined) {
+      if ("kind" in handle && handle.kind === HandleKind.DATA && pause === undefined) {
         await new Promise<void>((resolve) => {
           pause = resolve
           reached()
@@ -397,4 +429,168 @@ hostTest("a lookup during a directory's reopen leaves the reopen its handle", as
   await inside
   await driver.release()
   expect(await driver.hostDescriptorCount()).toBe(0)
+})
+
+hostTest(
+  "a record that holds a descriptor survives a changed birth time and leaks none",
+  async (path) => {
+    writeFileSync(join(path, "f"), "x")
+    let shifted = false
+    // overlayfs reports a new birth time after copy-up; the open descriptor proves the same file.
+    const calls = hostCallsWith(({ base, nameOf }) => ({
+      fstat: async (handle) => {
+        const stat = await base.fstat(handle)
+        if (!shifted || nameOf(handle) !== "f") return stat
+        return { ...stat, birthtimeNs: stat.birthtimeNs + 1n }
+      },
+    }))
+    const driver = await HostDirectoryDriver.open(path, { calls })
+    try {
+      const before = await driver.hostDescriptorCount()
+      const ino = await lookupIno(driver, driver.rootInode, "f")
+      driver.retainOpen(ino)
+      await driver.openDescription(ROOT_CALLER, ino, READ)
+      shifted = true
+      expect(await lookupIno(driver, driver.rootInode, "f")).toBe(ino)
+      driver.closeDescription(ino, READ)
+      driver.releaseOpen(ino)
+      expect(await driver.hostDescriptorCount()).toBe(before)
+    } finally {
+      await driver.release()
+    }
+  },
+)
+
+hostTest(
+  "a reused host number gives the new object its own inode while the old one is held",
+  async (path) => {
+    writeFileSync(join(path, "old"), "old")
+    const original = statSync(join(path, "old"), { bigint: true })
+    const calls = hostCallsWith((tools) => reportingInode(tools, NEW_NAME, original.ino))
+    const driver = await HostDirectoryDriver.open(path, { calls })
+    try {
+      const oldIno = await lookupIno(driver, driver.rootInode, "old")
+      // A search-only open pins the record without a host descriptor, so the inode can be freed.
+      driver.retainOpen(oldIno)
+      // Another type tells the objects apart on every filesystem, birth times or not.
+      unlinkSync(join(path, "old"))
+      mkdirSync(join(path, "new"))
+      const newIno = await lookupIno(driver, driver.rootInode, "new")
+      expect(newIno).not.toBe(oldIno)
+      expect(await lookupIno(driver, driver.rootInode, "new")).toBe(newIno)
+      expect((await driver.getattr(ROOT_CALLER, newIno)).kind).toBe("directory")
+      await rejectsWith(driver.getattr(ROOT_CALLER, oldIno), Errno.ENOENT)
+      driver.releaseOpen(oldIno)
+    } finally {
+      await driver.release()
+    }
+  },
+)
+
+hostTest("lookups racing a host replacement give the new object one inode number", async (path) => {
+  writeFileSync(join(path, "old"), "old")
+  const original = statSync(join(path, "old"), { bigint: true })
+  let arrived = 0
+  let release: () => void = () => undefined
+  const together = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  // Each lookup of the new object waits at its mount check until both have reached it.
+  const calls = hostCallsWith((tools) => ({
+    ...reportingInode(tools, NEW_NAME, original.ino),
+    mountId: async (handle) => {
+      const id = await tools.base.mountId(handle)
+      if (tools.nameOf(handle) !== "new") return id
+      if (++arrived === RACING_LOOKUPS) release()
+      await together
+      return id
+    },
+  }))
+  const driver = await HostDirectoryDriver.open(path, { calls })
+  try {
+    const before = await driver.hostDescriptorCount()
+    const oldIno = await lookupIno(driver, driver.rootInode, "old")
+    driver.retainOpen(oldIno)
+    unlinkSync(join(path, "old"))
+    mkdirSync(join(path, "new"))
+    const [first, second] = await Promise.all([
+      lookupIno(driver, driver.rootInode, "new"),
+      lookupIno(driver, driver.rootInode, "new"),
+    ])
+    expect(first).not.toBe(oldIno)
+    expect(second).toBe(first)
+    expect(await lookupIno(driver, driver.rootInode, "new")).toBe(first)
+    // The root's handle and the new directory's one held handle.
+    expect(await driver.hostDescriptorCount()).toBe(before + 1)
+    driver.releaseOpen(oldIno)
+  } finally {
+    await driver.release()
+  }
+})
+
+hostTest("a link the host made succeeds with every descriptor in use", async (path) => {
+  mkdirSync(join(path, "a"))
+  mkdirSync(join(path, "b"))
+  writeFileSync(join(path, "a/f"), "f")
+  const driver = await HostDirectoryDriver.open(path, { maxHostDescriptors: FULL_BUDGET })
+  try {
+    const a = await lookupIno(driver, driver.rootInode, "a")
+    driver.retainOpen(a)
+    const f = await lookupIno(driver, a, "f")
+    driver.retainOpen(f)
+    await driver.openDescription(ROOT_CALLER, f, READ)
+    const b = await lookupIno(driver, driver.rootInode, "b")
+    driver.retainOpen(b)
+    expect(await driver.hostDescriptorCount()).toBe(FULL_BUDGET)
+    const revision = (await driver.getattr(ROOT_CALLER, b)).dirRevision
+    const linked = await driver.apply(ROOT_CALLER, {
+      kind: MutationKind.LINK,
+      parent: b,
+      name: enc.encode("g"),
+      targetIno: f,
+    })
+    expect(linked.inode?.ino).toBe(f)
+    expect(linked.mutationSeq).toBe(1n)
+    expect(readFileSync(join(path, "b/g"), "utf8")).toBe("f")
+    expect((await driver.getattr(ROOT_CALLER, b)).dirRevision).not.toBe(revision)
+    // A symlink needs a descriptor to read back what it made, so it fails before it makes it.
+    const symlink = driver.apply(ROOT_CALLER, {
+      kind: MutationKind.SYMLINK,
+      parent: b,
+      name: enc.encode("s"),
+      target: enc.encode("g"),
+      uid: ROOT_CALLER.uid,
+      gid: ROOT_CALLER.gid,
+    })
+    await rejectsWith(symlink, Errno.ENFILE)
+    expect(readdirSync(join(path, "b"))).toEqual(["g"])
+    driver.closeDescription(f, READ)
+    driver.releaseOpen(f)
+    driver.releaseOpen(b)
+    driver.releaseOpen(a)
+  } finally {
+    await driver.release()
+  }
+})
+
+hostTest("a link never goes through a name the host has given to another object", async (path) => {
+  writeFileSync(join(path, "f"), "original")
+  linkSync(join(path, "f"), join(path, "f2"))
+  const driver = await HostDirectoryDriver.open(path)
+  try {
+    const f = await lookupIno(driver, driver.rootInode, "f")
+    expect(await lookupIno(driver, driver.rootInode, "f2")).toBe(f)
+    // The first name the record knows now names a symlink, another object on every filesystem.
+    unlinkSync(join(path, "f"))
+    symlinkSync("elsewhere", join(path, "f"))
+    await driver.apply(ROOT_CALLER, {
+      kind: MutationKind.LINK,
+      parent: driver.rootInode,
+      name: enc.encode("g"),
+      targetIno: f,
+    })
+    expect(readFileSync(join(path, "g"), "utf8")).toBe("original")
+  } finally {
+    await driver.release()
+  }
 })

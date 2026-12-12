@@ -114,7 +114,6 @@ function createFixture(options: FixtureOptions = {}) {
     rawWasmAdapter: "waffle-preview1",
     rawWasmExecution: {
       kind: "guest",
-      threads: "refuse",
       launch() {
         throw new Error("unused")
       },
@@ -191,7 +190,7 @@ function createFixture(options: FixtureOptions = {}) {
     supervisor: () => Promise.resolve(supervisor),
     codec,
     canExec: () => true,
-    stageExec: async () => ({ resources: [] }),
+    reserveExec: async () => ({ populate: async () => undefined }),
     ...(options.filesystemContextKey === undefined
       ? {}
       : { filesystemContextKey: () => options.filesystemContextKey }),

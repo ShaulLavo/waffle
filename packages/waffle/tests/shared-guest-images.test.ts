@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
+import { SharedMemoryHost } from "../browser/process-broker/threads/shared-memory.js"
+import { RECHECK_MS } from "../core/lifetime.js"
 import { CONTROL_GRANT_BYTES, CONTROL_GRANT_STATE_BYTES } from "../memory/control.js"
 import {
   bytes,
@@ -89,7 +91,7 @@ const stopsAtOnce: SharedGuestStop = { idle() {}, terminate() {}, cleanup() {} }
 
 /** Reserve, admit, launch and transfer image `tid`, as the page does before posting its start. */
 function launchImage(runtime: RuntimeReservations, backing: SharedGuestBacking, tid: number) {
-  const alias = backing.alias({ kind: "image", thread: { ...owner, tid } })
+  const alias = backing.alias(tid)
   const ticket = runtime.admit(imagePlan(alias))
   ticket.launched()
   const { memory } = alias.transfer()
@@ -123,7 +125,7 @@ test("an image without its own connection is refused before admission charges an
   const { ledger } = observedLedger()
   const runtime = open(ledger)
   const backing = runtime.sharedGuests.create({ owner, ...shape })
-  const alias = backing.alias({ kind: "image", thread: { ...owner, tid: 1 } })
+  const alias = backing.alias(1)
   const before = runtime.snapshot().reservedBytes
   expect(() => runtime.admit(imagePlan(alias, false))).toThrow("independent controls")
   expect(() => runtime.admit({ ...imagePlan(alias), controls: false })).toThrow(
@@ -155,7 +157,7 @@ test("an images fence before every image began stopping is refused and changes n
   const backing = runtime.sharedGuests.create({ owner, ...shape })
   const main = launchImage(runtime, backing, 1)
   const sibling = launchImage(runtime, backing, 2)
-  const unposted = backing.alias({ kind: "image", thread: { ...owner, tid: 3 } })
+  const unposted = backing.alias(3)
   const unpostedTicket = runtime.admit(imagePlan(unposted))
   backing.seal(exit)
   await main.alias.stop(stopsAtOnce)
@@ -172,6 +174,50 @@ test("an images fence before every image began stopping is refused and changes n
   expect(await fence()).toEqual({ backing: backing.id, kind: "fenced" })
   expect(backing.retire()).toEqual({ kind: "awaiting-collection" })
   expect(runtime.snapshot().debtBytes).toBe(0)
+})
+
+test("one disposal deadline covers all outstanding retirements and never proves exit", async () => {
+  const { ledger } = observedLedger()
+  const runtime = open(ledger)
+  const backing = runtime.sharedGuests.create({ owner, ...shape })
+  const main = launchImage(runtime, backing, 1)
+  backing.seal(exit)
+  const close = Promise.withResolvers<void>()
+  const stopping = main.alias.stop({ ...stopsAtOnce, terminate: () => close.promise })
+  const fence = backing.fence({ kind: "images", revoked: Promise.resolve() })
+  const errors: unknown[] = []
+  const delays: number[] = []
+  let cleared = 0
+  const host = new SharedMemoryHost(runtime, (error) => errors.push(error), {
+    set(expire, ms) {
+      delays.push(ms)
+      return setTimeout(expire, 0)
+    },
+    clear(timer) {
+      clearTimeout(timer)
+      cleared++
+    },
+  })
+  const retiring = host.track(
+    fence.then(() => {
+      backing.retire()
+    }),
+  )
+  const other = host.track(close.promise)
+  try {
+    await host.joinRetirements()
+    expect(delays).toEqual([RECHECK_MS])
+    expect(cleared).toBe(1)
+    expect(backing.retire().kind).toBe("pending")
+    runtime.dispose()
+    expect(backing.retire().kind).toBe("debt")
+  } finally {
+    close.resolve()
+    await Promise.all([stopping, retiring, other])
+  }
+  expect(errors).toHaveLength(1)
+  expect(backing.retire().kind).toBe("debt")
+  expect(ledger.snapshot().debtBytes).toBeGreaterThanOrEqual(declaredBytes)
 })
 
 test("an image stop that fails under the fence keeps the whole backing as debt", async () => {
@@ -237,7 +283,7 @@ test("the fence joins the revoke settlement and in-flight stops, then retires to
   const backing = runtime.sharedGuests.create({ owner, ...shape })
   const main = launchImage(runtime, backing, 1)
   const sibling = launchImage(runtime, backing, 2)
-  const unposted = backing.alias({ kind: "image", thread: { ...owner, tid: 3 } })
+  const unposted = backing.alias(3)
   runtime.admit(imagePlan(unposted)).abort()
   backing.seal(exit)
   const revoke = Promise.withResolvers<void>()
@@ -267,34 +313,12 @@ test("the fence joins the revoke settlement and in-flight stops, then retires to
   expect(runtime.snapshot().debtBytes).toBe(0)
 })
 
-test("a backing refuses to mix image aliases with other roles at reservation", () => {
-  const { ledger } = observedLedger()
-  const runtime = open(ledger)
-  const images = runtime.sharedGuests.create({ owner, ...shape })
-  images.alias({ kind: "image", thread: { ...owner, tid: 1 } })
-  expect(() => images.alias({ kind: "service", incarnation: 1 })).toThrow(
-    "image aliases cannot share a backing",
-  )
-  expect(() => images.alias({ kind: "guest", thread: { ...owner, tid: 2 } })).toThrow(
-    "image aliases cannot share a backing",
-  )
-  const service = runtime.sharedGuests.create({ owner: { ...owner, pid: 5 }, ...shape })
-  service.alias({ kind: "service", incarnation: 1 })
-  expect(() => service.alias({ kind: "image", thread: { ...owner, pid: 5, tid: 1 } })).toThrow(
-    "image aliases cannot share a backing",
-  )
-  expect(runtime.snapshot().sharedGuests.map((guest) => guest.aliases.reserved)).toEqual([1, 1])
-})
-
-test("the images fence refuses a backing of other roles and leaves it as it was", () => {
+test("each image tid reserves one alias per backing", () => {
   const { ledger } = observedLedger()
   const runtime = open(ledger)
   const backing = runtime.sharedGuests.create({ owner, ...shape })
-  backing.alias({ kind: "service", incarnation: 1 }).abortBeforeTransfer()
-  backing.seal(exit)
-  expect(() => backing.fence({ kind: "images", revoked: Promise.resolve() })).toThrow(
-    "covers only image aliases",
-  )
-  expect(backing.retire()).toEqual({ kind: "pending" })
-  expect(runtime.snapshot().debtBytes).toBe(0)
+  backing.alias(1)
+  expect(() => backing.alias(1)).toThrow("already reserved")
+  expect(() => backing.alias(-1)).toThrow("Invalid shared guest image tid")
+  expect(runtime.snapshot().sharedGuests[0]?.aliases.reserved).toBe(1)
 })

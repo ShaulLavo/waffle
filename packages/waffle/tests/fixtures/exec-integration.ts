@@ -110,7 +110,6 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
       localFs.stagePark(identity.laneId, park)
       return {
         identity,
-        kernelFds: [],
         publish: () => table.publishProcess(child.contextKey),
         rollback: async () => {
           revokeVfsIdentity(identity)
@@ -223,6 +222,7 @@ export async function runExecIntegration(options: {
         labels.set(this, launching)
         events.push(`worker:${launching}`)
       }
+      // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
       override terminate() {
         const complete = () => {
           stopped.add(this)
@@ -255,6 +255,12 @@ export async function runExecIntegration(options: {
     driver: new TmpfsDriver({ volumeId: "exec-integration", budget, rootMode: 0o755 }),
     type: "tmpfs",
   })
+  const rootDirectory = await engine.openRoot("/", {}, ROOT_CALLER)
+  try {
+    await rootDirectory.mkdir("next", { mode: 0o755 })
+  } finally {
+    await rootDirectory.close()
+  }
   const seedFile = await engine.openPath(
     encodeBytePath("/exec-file"),
     { access: "write", create: true, truncate: true, mode: 0o644 },

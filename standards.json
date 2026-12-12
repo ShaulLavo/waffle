@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
-  "minVersion": "0.2.16",
+  "minVersion": "0.2.19",
+  "structure": { "booleanChain": { "maxOperands": 10 } },
   "exclude": [
     "**/dist/**",
     "**/.astro/**",
@@ -236,12 +237,13 @@
           "tests/fixtures/{exec,kernel-dispose,kernel-exit}-node-control.ts",
           "tests/fixtures/{lifetime-live,group-member}-node-control.ts",
           "tests/fixtures/lifetime-node-worker.ts",
-          "tests/fixtures/hostfs-{escapes-node,namespace-child}.ts",
+          "tests/fixtures/hostfs-{escapes-node,namespace-child,overlay-child}.ts",
           // The interrupt pass's differential test (crates/wafflify) runs the rewriter through it,
           // and the CLI's prepared test (crates/wafflify-cli) the prepared load path.
           "tests/fixtures/{interrupt-oracle,prepared-check}.ts",
           // The Node host conformance run's bundle entries (tests/node-host/conformance.ts).
           "tests/node-host/{runner,load-hooks}.ts",
+          "tests/pthread-conformance/runner.ts",
           "tests/fixtures/node-worker-scope-entry.ts",
           "tests/fixtures/{browser-cell-clone,private-authority-cases}.ts",
           "tests/fixtures/wait-async-{waiter,notifier}.ts",
@@ -260,7 +262,7 @@
         ],
         "project": [
           "*.ts",
-          "{browser,core,vfs,group,thread,proc,interrupt,runtime,scripts,tooling,tests,testing}/**/*.{ts,js}"
+          "{browser,core,vfs,group,proc,interrupt,runtime,scripts,tooling,tests,testing}/**/*.{ts,js}"
         ]
       }
     }

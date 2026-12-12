@@ -25,6 +25,8 @@ export const programToolSources = [
   "wasm-format.ts",
   "program-optimize.ts",
   "program-derivation.ts",
+  "program-preparation.ts",
+  "wasm-function-imports.ts",
   "program-symbols.ts",
 ] as const
 
@@ -85,4 +87,32 @@ export function packageProgramTools(root: string): void {
       optimizerSourceSha256: hash("program-optimize.ts"),
     }) + "\n",
   )
+}
+
+/** The source tree retains the producer stamp. Node also needs its own relative module URL. */
+export const WAFFLIFY_ASSETS = {
+  module: "wafflify.wasm",
+  checksum: "wafflify.sha256",
+  inputHash: "wafflify.input-hash",
+} as const
+
+/** A prepared archive has no Rust workspace and never launches a compiler. */
+export function verifyWafflify(root: string): void {
+  const digest = createHash("sha256")
+    .update(readFileSync(join(root, "interrupt", WAFFLIFY_ASSETS.module)))
+    .digest("hex")
+  assert.equal(
+    readFileSync(join(root, "interrupt", WAFFLIFY_ASSETS.checksum), "utf8"),
+    digest,
+    "Wafflify artifact checksum mismatch",
+  )
+}
+
+export function prepareWafflify(root: string): void {
+  const repository = resolve(root, "../..")
+  if (resolve(root) === join(repository, "packages/waffle") && canonicalRepository(repository)) {
+    execFileSync(process.execPath, [join(root, "scripts/build-wafflify.ts")], { stdio: "inherit" })
+    return
+  }
+  verifyWafflify(root)
 }

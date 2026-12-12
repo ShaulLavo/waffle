@@ -48,10 +48,11 @@ function recordingHooks(events: string[]) {
   const ended: bigint[] = []
   const hooks: EndpointHoldHooks = {
     holdsEndpoints: () => true,
-    retire: (retirement) => {
+    retire: async (retirement) => {
       retired.push(retirement)
       const end = retirement.kind === HeldEndpointKind.PIPE_RING ? retirement.direction : "terminal"
-      void retirement.unpinned.then(() => events.push(`unpinned:${end}`))
+      await retirement.unpinned
+      events.push(`unpinned:${end}`)
     },
     ended: (holdId) => ended.push(holdId),
     inherit: (source, pid, holdId) => {

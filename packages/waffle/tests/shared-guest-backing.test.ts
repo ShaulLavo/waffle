@@ -1,4 +1,3 @@
-import { fileURLToPath } from "node:url"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { Worker } from "node:worker_threads"
 import {
@@ -19,24 +18,17 @@ import {
   CONTROL_GRANT_STATE_BYTES,
   createSharedControlAllocator,
 } from "../memory/control.js"
-import {
-  waitForVfsQuiescence as waitForFilesystemQuiescence,
-  reapVfsIdentity as reapFilesystem,
-} from "../vfs/runtime-bridge.js"
-import { FilesystemSection } from "../core/filesystem-section.js"
-import { createTestIdentity } from "./fixtures/vfs-test-identity.js"
 import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts"
 
 /**
- * Each owned backing Worker compiles `core/filesystem-section.ts` as it starts, which a loaded host
- * can stretch to seconds. Every reply it owes gets `CHILD_LIMIT_MS`, and a test covers the most
- * replies any test here waits for in turn: L1 launches three Workers and idles each before its stop.
+ * A loaded host can stretch an owned backing Worker's start to seconds. Every reply it owes gets
+ * `CHILD_LIMIT_MS`, and a test covers the most replies any test here waits for in turn: L1
+ * launches three Workers and idles each before its stop.
  */
 const WORKER_REPLIES = 6
 setDefaultTimeout(testCap(WORKER_REPLIES))
 
 const owner = { directory: "ledger-test-directory", pid: 1, generation: 1 }
-const thread = { ...owner, tid: 1 }
 const exit = { kind: "exited", code: 0, status: 0 } as const
 const heapBytes = 512 * PAGE_BYTES
 const workerBytes = CONTROL_GRANT_BYTES + CONTROL_GRANT_STATE_BYTES
@@ -69,42 +61,26 @@ function setup(ledger = new SharedMemoryLedger(platform)) {
   const backing = runtime.sharedGuests.create({ owner, ...shape })
   return { ledger, runtime, backing }
 }
-function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
-  const buffer = memory.buffer
-  if (!(buffer instanceof SharedArrayBuffer)) throw new TypeError("Shared Memory required")
-  return buffer
-}
-function plan(alias: SharedGuestAlias, service = false): ProcessPlan {
+function plan(alias: SharedGuestAlias): ProcessPlan {
   return {
     pid: owner.pid,
     executable: "shared-guest-test",
     guest: { kind: "shared-alias", alias, owner },
     group: "none",
     controls: true,
-    connection: service,
+    connection: true,
   }
-}
-function guest(backing: SharedGuestBacking, tid: number): SharedGuestAlias {
-  return backing.alias({ kind: "guest", thread: { ...owner, tid } })
 }
 const workerSource = `
 const { parentPort } = require("node:worker_threads");
-const { FilesystemSection } = require(${JSON.stringify(fileURLToPath(new URL("../core/filesystem-section.ts", import.meta.url)))});
 let memory;
-let section;
 parentPort.on("message", message => {
   if (message === "idle") {
-    section?.exit();
-    section = undefined;
     memory = undefined;
     parentPort.postMessage("idle");
     return;
   }
   memory = message.memory;
-  if (message.filesystem) {
-    section = new FilesystemSection(message.filesystem);
-    section.enter();
-  }
   new Uint8Array(memory.buffer)[0] = 73;
   parentPort.postMessage(memory.buffer.byteLength);
 });
@@ -133,8 +109,8 @@ function message(worker: Worker): Promise<unknown> {
     worker.once("error", failed)
   })
 }
-async function launched(runtime: RuntimeReservations, alias: SharedGuestAlias, service = false) {
-  const ticket = runtime.admit(plan(alias, service))
+async function launched(runtime: RuntimeReservations, alias: SharedGuestAlias) {
+  const ticket = runtime.admit(plan(alias))
   const worker = new Worker(workerSource, { eval: true })
   workers.add(worker)
   const running = ticket.launched()
@@ -156,32 +132,25 @@ async function launched(runtime: RuntimeReservations, alias: SharedGuestAlias, s
   }
   return { worker, ticket, running, lifecycle, memory: borrowed.memory }
 }
-function serviceFence(backing: SharedGuestBacking, alias: SharedGuestAlias) {
-  return backing.fence({ kind: "service", alias, drain() {}, filesystem() {}, dispose() {} })
-}
-function deferred() {
-  let finish = () => {}
-  const promise = new Promise<void>((resolve) => {
-    finish = resolve
-  })
-  return { promise, finish }
+function imagesFence(backing: SharedGuestBacking) {
+  return backing.fence({ kind: "images", revoked: Promise.resolve() })
 }
 
 test("L1 native initial 17 grows to 512 under one 32 MiB charge and initial-first physical stop", async () => {
   const { runtime, backing } = setup()
-  const service = backing.alias({ kind: "service", incarnation: 8 })
-  const initial = guest(backing, 1)
-  const child = guest(backing, 2)
-  const serviceWorker = await launched(runtime, service, true)
+  const initial = backing.alias(1)
+  const first = backing.alias(2)
+  const second = backing.alias(3)
   const initialWorker = await launched(runtime, initial)
-  const childWorker = await launched(runtime, child)
-  expect(serviceWorker.memory).toBe(initialWorker.memory)
-  expect(initialWorker.memory).toBe(childWorker.memory)
+  const firstWorker = await launched(runtime, first)
+  const secondWorker = await launched(runtime, second)
+  expect(firstWorker.memory).toBe(initialWorker.memory)
+  expect(initialWorker.memory).toBe(secondWorker.memory)
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes + 3 * workerBytes)
   expect(runtime.snapshot().sharedGuests[0]).toMatchObject({ ...shape, chargedBytes: heapBytes })
-  expect(serviceWorker.memory.grow(495)).toBe(17)
-  expect(serviceWorker.memory.buffer.byteLength).toBe(heapBytes)
-  expect(() => serviceWorker.memory.grow(1)).toThrow(RangeError)
+  expect(firstWorker.memory.grow(495)).toBe(17)
+  expect(firstWorker.memory.buffer.byteLength).toBe(heapBytes)
+  expect(() => firstWorker.memory.grow(1)).toThrow(RangeError)
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes + 3 * workerBytes)
   expect(
     runtime.snapshot().holders.find((holder) => holder.scope === "shared-guest"),
@@ -192,88 +161,17 @@ test("L1 native initial 17 grows to 512 under one 32 MiB charge and initial-firs
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes + 2 * workerBytes)
   expect(runtime.snapshot().sharedGuests[0]?.aliases.transferred).toBe(2)
   backing.seal(exit)
-  await child.stop(childWorker.lifecycle)
-  await serviceFence(backing, service)
-  await service.stop(serviceWorker.lifecycle)
+  await first.stop(firstWorker.lifecycle)
+  await second.stop(secondWorker.lifecycle)
+  await imagesFence(backing)
   expect(backing.retire()).toEqual({ kind: "awaiting-collection" })
   expect(runtime.snapshot().awaitingReleaseBytes).toBe(heapBytes)
   expect(runtime.snapshot().debtBytes).toBe(0)
 })
 
-test("L2 real asynchronous call, queued wait-buffer delivery, and ordered filesystem fence hold retirement", async () => {
-  const { runtime, backing } = setup()
-  const service = backing.alias({ kind: "service", incarnation: 3 })
-  const initial = guest(backing, 1)
-  const serviceWorker = await launched(runtime, service, true)
-  const initialWorker = await launched(runtime, initial)
-  const call = backing.continuation({ thread, sequence: 1 })
-  const controlDelivery = backing.continuation({ thread, sequence: 2 })
-  const old = sharedBuffer(serviceWorker.memory)
-  serviceWorker.memory.grow(1)
-  expect(serviceWorker.memory.buffer).not.toBe(old)
-  const releaseWait = controlDelivery.retain(old)
-  const response = deferred()
-  const closing = call.settle(() => response.promise)
-  const filesystem = createTestIdentity()
-  const section = new FilesystemSection(filesystem)
-  section.enter()
-  resources.add(() => section.exit())
-  const filesystemStarted = deferred()
-  const events: string[] = []
-  backing.seal(exit)
-  const releaseLateWait = controlDelivery.retain(structuredClone(old))
-  await initial.stop(initialWorker.lifecycle)
-  expect(backing.retire().kind).toBe("pending")
-  const fence = backing.fence({
-    kind: "service",
-    alias: service,
-    async drain() {
-      events.push("drain-start")
-      await closing
-      releaseWait()
-      releaseWait()
-      releaseLateWait()
-      await controlDelivery.settle(() => {
-        events.push("queued-control-retired")
-      })
-      events.push("drain-finished")
-    },
-    async filesystem() {
-      events.push("filesystem-start")
-      filesystemStarted.finish()
-      await waitForFilesystemQuiescence(filesystem)
-      reapFilesystem(filesystem)
-      events.push("filesystem-finished")
-    },
-    dispose() {
-      events.push("canonical-disposed")
-    },
-  })
-  expect(() => service.stop(serviceWorker.lifecycle)).toThrow("safety fence")
-  expect(backing.retire().kind).toBe("pending")
-  expect(Atomics.load(new Int32Array(filesystem.revocations[0]!), 0)).toBe(0)
-  response.finish()
-  await closing
-  await filesystemStarted.promise
-  expect(events).toEqual([
-    "drain-start",
-    "queued-control-retired",
-    "drain-finished",
-    "filesystem-start",
-  ])
-  expect(backing.retire().kind).toBe("pending")
-  section.exit()
-  resources.clear()
-  await fence
-  expect(events.at(-1)).toBe("canonical-disposed")
-  expect(Atomics.load(new Int32Array(filesystem.ownerStates), filesystem.owner)).toBe(2)
-  await service.stop(serviceWorker.lifecycle)
-  expect(backing.retire().kind).toBe("awaiting-collection")
-})
-
 test("L3 kill before transfer cancels reserved admission, never a launched possible recipient", async () => {
   const { runtime, backing } = setup()
-  const initial = guest(backing, 1)
+  const initial = backing.alias(1)
   const ticket = runtime.admit(plan(initial))
   expect(() => runtime.admit(plan(initial))).toThrow("already admitted")
   backing.seal(exit)
@@ -286,9 +184,19 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes)
 })
 
+test("a no-agent rollback seals admission and retires without a process outcome", async () => {
+  const { runtime, backing } = setup()
+  // The main image's admission was refused after its backing was created: nothing launched.
+  backing.alias(1).abortBeforeTransfer()
+  await backing.fence({ kind: "no-agent" })
+  expect(() => backing.alias(2)).toThrow("sealed")
+  expect(backing.retire()).toEqual({ kind: "awaiting-collection" })
+  expect(runtime.snapshot()).toMatchObject({ awaitingReleaseBytes: heapBytes, debtBytes: 0 })
+})
+
 test("L3 uncertain transfer cannot abort, repeated failure retains only one heap holder", async () => {
   const { runtime, backing } = setup()
-  const initial = guest(backing, 1)
+  const initial = backing.alias(1)
   const worker = await launched(runtime, initial)
   expect(() => initial.abortBeforeTransfer()).toThrow("cannot abort")
   initial.failed(new Error("postMessage may have transferred"))
@@ -303,35 +211,18 @@ test("L3 uncertain transfer cannot abort, repeated failure retains only one heap
   ).toHaveLength(1)
 })
 
-test("L4 failed actual stop and fence retain heap once plus independent Worker-control debt", async () => {
+test("L4 a failed stop retains the heap once plus independent Worker-control debt", async () => {
   const { ledger, runtime, backing } = setup()
-  const service = backing.alias({ kind: "service", incarnation: 7 })
-  const initial = guest(backing, 1)
-  const serviceWorker = await launched(runtime, service, true)
+  const initial = backing.alias(1)
+  const sibling = backing.alias(2)
   const initialWorker = await launched(runtime, initial)
-  const outstanding = backing.continuation({ thread, sequence: 1 })
+  const siblingWorker = await launched(runtime, sibling)
   const allocate = createSharedControlAllocator(
-    serviceWorker.ticket.control,
-    serviceWorker.running.controlAllocated,
+    siblingWorker.ticket.control,
+    siblingWorker.running.controlAllocated,
   )
   allocate(16)
   backing.seal(exit)
-  const failure = backing.fence({
-    kind: "service",
-    alias: service,
-    drain() {
-      throw new Error("transport retirement failed")
-    },
-    filesystem() {
-      throw new Error("must not run")
-    },
-    dispose() {
-      throw new Error("must not run")
-    },
-  })
-  const fenceError: unknown = await failure.catch((error: unknown) => error)
-  expect(fenceError).toBeInstanceOf(Error)
-  expect(backing.fence({ kind: "no-agent" })).toBe(failure)
   const stopped = initial.stop({
     ...initialWorker.lifecycle,
     async terminate() {
@@ -342,74 +233,17 @@ test("L4 failed actual stop and fence retain heap once plus independent Worker-c
   const stopError: unknown = await stopped.catch((error: unknown) => error)
   expect(stopError).toBeInstanceOf(AggregateError)
   expect(initial.stop(initialWorker.lifecycle)).toBe(stopped)
-  expect(() => service.stop(serviceWorker.lifecycle)).toThrow("safety fence")
-  expect(serviceWorker.worker.threadId).not.toBe(-1)
-  expect(runtime.snapshot().sharedGuests[0]?.fence).toBe("failed")
+  // The failed stop already retained the backing as debt, so no fence can release it.
+  expect(() => imagesFence(backing)).toThrow("requires sealed admission")
+  expect(siblingWorker.worker.threadId).not.toBe(-1)
+  expect(runtime.snapshot().sharedGuests[0]?.fence).toBe("pending")
   expect(runtime.snapshot().debtBytes).toBe(heapBytes + CONTROL_GRANT_BYTES)
   runtime.dispose()
   const fresh = ledger.openRuntime(platform)
   runtimes.add(fresh)
   expect(fresh.snapshot().debtBytes).toBe(heapBytes + 2 * CONTROL_GRANT_BYTES)
-  await outstanding.settle(() => {})
-  expect(fresh.snapshot().debtBytes).toBe(heapBytes + 2 * CONTROL_GRANT_BYTES)
   expect(backing.retire().kind).toBe("debt")
 })
-
-async function attemptUnfencedServiceStop(
-  alias: SharedGuestAlias,
-  worker: Worker,
-  events: string[],
-): Promise<unknown> {
-  try {
-    await alias.stop({
-      idle() {
-        events.push("idle-refused")
-        throw new Error("Service still owns filesystem work")
-      },
-      terminate() {
-        events.push("native-terminate")
-        return worker.terminate()
-      },
-      cleanup() {
-        events.push("cleanup")
-      },
-    })
-  } catch (error) {
-    return error
-  }
-}
-
-async function serviceDebtKeepsFilesystemOwner(dispose: boolean) {
-  const { runtime, backing } = setup()
-  const service = backing.alias({ kind: "service", incarnation: 12 })
-  const running = await launched(runtime, service, true)
-  const filesystem = createTestIdentity()
-  const inside = message(running.worker)
-  running.worker.postMessage({ memory: running.memory, filesystem })
-  try {
-    expect(await inside).toBe(shape.initialPages * PAGE_BYTES)
-    expect(Atomics.load(new Int32Array(filesystem.sections), 0)).toBe(1)
-    backing.seal(exit)
-    if (dispose) runtime.dispose()
-    else backing.fail(new Error("Independent guest stop failed"))
-    const events: string[] = []
-    const error = await attemptUnfencedServiceStop(service, running.worker, events)
-    expect(error).toBeInstanceOf(Error)
-    expect(String(error)).toContain("requires its safety fence")
-    expect(events).toEqual([])
-    expect(running.worker.threadId).not.toBe(-1)
-    expect(Atomics.load(new Int32Array(filesystem.sections), 0)).toBe(1)
-    expect(backing.retire().kind).toBe("debt")
-    expect(runtime.snapshot().sharedGuests[0]?.fence).toBe("pending")
-  } finally {
-    if (running.worker.threadId !== -1) await running.lifecycle.idle()
-    reapFilesystem(filesystem)
-  }
-}
-
-for (const dispose of [false, true])
-  test(`service safety before native stop survives ${dispose ? "runtime disposal" : "aggregate debt"}`, () =>
-    serviceDebtKeepsFilesystemOwner(dispose))
 
 test("L5 counted bounded constructor refusal refunds provisional holder and preserves contradiction cap", () => {
   const bounded = declareSharedMemoryPlatform({
@@ -457,7 +291,7 @@ test("L5 counted bounded constructor refusal refunds provisional holder and pres
 
 test("same-ledger scope, directory, PID, exact alias and separate controls authenticate admission", () => {
   const { ledger, runtime, backing } = setup()
-  const alias = guest(backing, 1)
+  const alias = backing.alias(1)
   const original = plan(alias)
   const before = runtime.snapshot().reservedBytes
   const fresh = ledger.openRuntime(platform)
@@ -478,8 +312,8 @@ test("same-ledger scope, directory, PID, exact alias and separate controls authe
   ).toThrow("scope mismatch")
   expect(() => runtime.admit({ ...original, controls: false })).toThrow("independent controls")
   expect(() => runtime.admit({ ...original, group: "join" })).toThrow("independent controls")
-  expect(() => runtime.admit({ ...original, connection: true })).toThrow(
-    "a connection unless a thread-route guest",
+  expect(() => runtime.admit({ ...original, connection: false })).toThrow(
+    "independent controls and a connection",
   )
   expect(runtime.snapshot().reservedBytes).toBe(before)
   expect(runtime.check(original)).toEqual({ kind: "admitted" })
@@ -488,12 +322,12 @@ test("same-ledger scope, directory, PID, exact alias and separate controls authe
   expect(() => alias.abortBeforeTransfer()).toThrow("cannot abort")
   ticket.abort()
   expect(() => runtime.admit(original)).toThrow("already admitted")
-  expect(() => backing.alias({ kind: "guest", thread })).toThrow("already reserved")
+  expect(() => backing.alias(1)).toThrow("already reserved")
 })
 
 test("a cross-runtime alias is refused before the plan's owner or PID is read", () => {
   const { ledger, runtime, backing } = setup()
-  const alias = guest(backing, 1)
+  const alias = backing.alias(1)
   const reads: string[] = []
   const watched: ProcessPlan = {
     ...plan(alias),
@@ -580,58 +414,16 @@ test("shape and same-incarnation validation precede constructor, and budget refu
   expect(constrained.snapshot().sharedGuests).toHaveLength(1)
 })
 
-test("duplicate and stale calls cannot settle a successor or admit an unknown thread", async () => {
-  const { runtime, backing } = setup()
-  const initial = guest(backing, 1)
-  const worker = await launched(runtime, initial)
-  const call = backing.continuation({ thread, sequence: 7 })
-  expect(() => backing.continuation({ thread, sequence: 7 })).toThrow("already admitted")
-  expect(() => backing.continuation({ thread: { ...thread, tid: 99 }, sequence: 1 })).toThrow(
-    "live thread alias",
-  )
-  expect(() =>
-    backing.continuation({ thread: { ...thread, directory: "other" }, sequence: 1 }),
-  ).toThrow("incarnation")
-  let closes = 0
-  const pending = deferred()
-  const first = call.settle(async () => {
-    closes++
-    await pending.promise
-  })
-  expect(
-    call.settle(() => {
-      throw new Error("duplicate close must not run")
-    }),
-  ).toBe(first)
-  pending.finish()
-  await first
-  expect(closes).toBe(1)
-  expect(() => backing.continuation({ thread, sequence: 6 })).toThrow("already admitted")
-  const successor = backing.continuation({ thread, sequence: 8 })
-  await call.settle(() => {
-    throw new Error("stale close must not run")
-  })
-  call.failed(new Error("stale failure after settlement"))
-  expect(runtime.snapshot().sharedGuests[0]?.continuations.active).toBe(1)
-  expect(runtime.snapshot().sharedGuests[0]?.phase).toBe("live")
-  await successor.settle(() => {})
-  await initial.stop(worker.lifecycle)
-})
-
-test("retained wait-reference release failure and unfinished runtime disposal never become release", async () => {
+test("a failed image and unfinished runtime disposal never become release", async () => {
   const { ledger, runtime, backing } = setup()
-  const initial = guest(backing, 1)
+  const initial = backing.alias(1)
   const worker = await launched(runtime, initial)
-  const call = backing.continuation({ thread, sequence: 1 })
-  const release = call.retain(sharedBuffer(worker.memory))
   backing.seal(exit)
-  const error: unknown = await call.settle(() => {}).catch((error: unknown) => error)
-  expect(error).toBeInstanceOf(Error)
-  expect(runtime.snapshot().sharedGuests[0]?.continuations).toEqual({ active: 0, retained: 1 })
-  release()
-  release()
+  initial.failed(new Error("transfer outcome unknown"))
+  expect(runtime.snapshot().sharedGuests[0]?.aliases).toMatchObject({ retained: 1 })
   expect(backing.retire().kind).toBe("debt")
   await initial.stop(worker.lifecycle)
+  expect(backing.retire().kind).toBe("debt")
   runtime.dispose()
   const fresh = ledger.openRuntime(platform)
   runtimes.add(fresh)
@@ -639,7 +431,7 @@ test("retained wait-reference release failure and unfinished runtime disposal ne
   const next = fresh.sharedGuests.create({ owner, ...shape })
   expect(next.id).not.toBe(backing.id)
   expect(() => fresh.admit(plan(initial))).toThrow("scope mismatch")
-  call.failed(new Error("late wait release failure"))
+  initial.failed(new Error("late failure of the old incarnation"))
   expect(fresh.snapshot().sharedGuests.find((entry) => entry.id === next.id)?.phase).toBe("live")
   fresh.dispose()
   expect(fresh.snapshot().sharedGuests.every((entry) => entry.phase === "debt")).toBe(true)
@@ -648,7 +440,7 @@ test("retained wait-reference release failure and unfinished runtime disposal ne
 
 test("successful stop is cached before reentrant hooks and no-entry Workers can roll back", async () => {
   const { runtime, backing } = setup()
-  const alias = guest(backing, 1)
+  const alias = backing.alias(1)
   const ticket = runtime.admit(plan(alias))
   const worker = new Worker(workerSource, { eval: true })
   workers.add(worker)
@@ -722,21 +514,15 @@ async function retireWithCapturedBuffers(
   runtime: RuntimeReservations,
   backing: SharedGuestBacking,
 ) {
-  const service = backing.alias({ kind: "service", incarnation: 4 })
-  const initial = guest(backing, 1)
+  const initial = backing.alias(1)
+  const sibling = backing.alias(2)
   const worker = await launched(runtime, initial)
-  const serviceWorker = await launched(runtime, service, true)
-  const call = backing.continuation({ thread, sequence: 1 })
-  const release = call.retain(sharedBuffer(worker.memory))
+  const siblingWorker = await launched(runtime, sibling)
   worker.memory.grow(1)
-  const releaseCurrent = call.retain(sharedBuffer(worker.memory))
-  release()
-  releaseCurrent()
-  await call.settle(() => {})
   backing.seal(exit)
   await initial.stop(worker.lifecycle)
-  await serviceFence(backing, service)
-  await service.stop(serviceWorker.lifecycle)
+  await sibling.stop(siblingWorker.lifecycle)
+  await imagesFence(backing)
   expect(backing.retire().kind).toBe("awaiting-collection")
 }
 
@@ -748,15 +534,15 @@ test("failure recording the final grown buffer retains the same heap debt withou
     },
   }))
   const { runtime, backing } = setup(ledger)
-  const service = backing.alias({ kind: "service", incarnation: 1 })
-  const initial = guest(backing, 1)
-  const serviceWorker = await launched(runtime, service, true)
+  const initial = backing.alias(1)
+  const sibling = backing.alias(2)
   const initialWorker = await launched(runtime, initial)
-  serviceWorker.memory.grow(1)
+  const siblingWorker = await launched(runtime, sibling)
+  siblingWorker.memory.grow(1)
   backing.seal(exit)
   await initial.stop(initialWorker.lifecycle)
-  await serviceFence(backing, service)
-  await service.stop(serviceWorker.lifecycle)
+  await sibling.stop(siblingWorker.lifecycle)
+  await imagesFence(backing)
   refuseReceipt = true
   expect(() => backing.retire()).toThrow("receipt registration failed")
   expect(backing.retire().kind).toBe("debt")
@@ -802,4 +588,34 @@ test("uncounted shared Memory refusal does not lower the existing policy cap", (
   expect(() => runtime.sharedGuests.create({ owner, ...shape })).toThrow(SharedMemoryAdmissionError)
   expect(runtime.snapshot()).toEqual(before)
   expect(attempts).toBe(1)
+})
+
+test("an unposted exec backing retires its identity independently of its collection charge", async () => {
+  const ids: number[] = []
+  let collect: (id: number) => void = () => {}
+  const ledger = new SharedMemoryLedger(platform, undefined, (receive) => {
+    collect = receive
+    return { register: (_target, id) => void ids.push(id) }
+  })
+  const { runtime, backing } = setup(ledger)
+  const alias = backing.alias(1)
+  const ticket = runtime.admit(plan(alias))
+  const retry = () => runtime.sharedGuests.create({ owner, ...shape })
+  expect(retry).toThrow("incarnation already owns")
+  ticket.abort()
+  backing.seal(exit)
+  await backing.fence({ kind: "no-agent" })
+  expect(retry).toThrow("incarnation already owns")
+  expect(backing.retire().kind).toBe("awaiting-collection")
+  const firstReceipts = ids.splice(0)
+  const next = retry()
+  expect(runtime.snapshot().reservedBytes).toBe(2 * heapBytes)
+  expect(runtime.snapshot().awaitingReleaseBytes).toBe(heapBytes)
+  expect(retry).toThrow("incarnation already owns")
+  alias.failed(new Error("late failure of the old image"))
+  backing.retire()
+  for (const id of firstReceipts) collect(id)
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes)
+  expect(runtime.snapshot().sharedGuests).toMatchObject([{ id: next.id, phase: "live" }])
+  expect(retry).toThrow("incarnation already owns")
 })

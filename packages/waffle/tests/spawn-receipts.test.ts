@@ -98,7 +98,6 @@ function receiptHostDefaults() {
     filesystem: {
       attachSpawned: async () => ({
         identity: {},
-        kernelFds: [],
         publish() {},
         rollback: async () => {},
       }),
@@ -202,7 +201,6 @@ test("an early refusal while attaching keeps raw reservations off the transport 
         await attachGate.promise
         return {
           identity: {},
-          kernelFds: [],
           publish() {},
           rollback: async () => {},
         }

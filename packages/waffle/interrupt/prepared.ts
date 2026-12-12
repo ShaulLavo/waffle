@@ -3,16 +3,11 @@
 // the bytes and the profile against the receipt. See docs/host-abi.md#prepared-programs.
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
 import { ExecutableFormatError } from "../proc/start-errno.js"
+import { ContinuationAbi } from "./continuation-abi.js"
 import type { FunctionRun } from "./functions.js"
 
 /** Revision of the tool's output this runtime loads (`wafflify::REVISION`). */
 export const WAFFLIFY_REVISION = 4
-
-/** The fork profile a receipt names when the fork transform ran (`wafflify::abi::FORK_PROFILE`). */
-export const FORK_PROFILE = "continuation"
-
-/** The immutable global a fork-transformed module exports (`wafflify::abi::ABI_GLOBAL_EXPORT`). */
-export const FORK_ABI_EXPORT = "__wafflify_abi"
 
 /** Size and SHA-256 of a module's bytes. */
 interface PreparedIdentity {
@@ -26,7 +21,7 @@ export interface PreparedReceipt {
   readonly source: PreparedIdentity
   readonly output: PreparedIdentity
   readonly profile: InterruptRewriteProfile
-  readonly fork: typeof FORK_PROFILE | null
+  readonly fork: typeof ContinuationAbi.fork_profile | null
   /** Where each output function came from: the source's definitions and their rewind copies,
    * sorted by output index. */
   readonly functions: readonly FunctionRun[]
@@ -97,7 +92,7 @@ export function parsePreparedReceipt(value: unknown): PreparedReceipt {
         `revision ${WAFFLIFY_REVISION}. Rebuild the program package for this runtime.`,
     )
   }
-  if (fork !== null && fork !== FORK_PROFILE)
+  if (fork !== null && fork !== ContinuationAbi.fork_profile)
     refuse(`unknown fork profile ${typeof fork === "string" ? fork : typeof fork}`)
   return Object.freeze({
     revision: WAFFLIFY_REVISION,

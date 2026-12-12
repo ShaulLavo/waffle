@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { createNullDevice } from "../core/devices.js"
 import { descriptorKernelFd } from "../core/descriptors.js"
 import {
   RIGHTS_ALL,
@@ -25,7 +26,6 @@ import {
   createWorkerProcessTransport,
   installWorkerBindings,
 } from "../proc/worker-client.js"
-import { ThreadService } from "../thread/service.js"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
 import {
   FD_RIGHT_IOCTL,
@@ -222,6 +222,25 @@ function createWasiHarness(existing?: {
     dispose,
   }
 }
+
+test("a vacant-only install preserves a sibling's binding even before local adoption", () => {
+  withWasiHarness((h) => {
+    const table = h.wasi.descriptors
+    const file = h.openFile("/winner", "held")
+    const kernelFd = descriptorKernelFd(table.get(file)!)!
+    table.close(0)
+    expect(table.peek(0)).toBeUndefined()
+    h.fs.client.dup2Sync(kernelFd, 0)
+    const winner = h.fs.client.readSlot(0)!
+    expect(table.fillStream(0, createNullDevice(), RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(0)
+    expect(h.fs.client.readSlot(0)!.slotIncarnation).toBe(winner.slotIncarnation)
+    expect(h.readBytes(0, 4)).toEqual({ errno: 0, text: "held" })
+    table.close(0)
+    expect(table.fillStream(0, createNullDevice(), RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(0)
+    expect(h.readBytes(0, 4)).toEqual({ errno: 0, text: "" })
+    expect(h.writeBytes(0, "discard")).toEqual({ errno: 0, written: 7 })
+  })
+})
 
 test("I2: kernel slotIncarnation guards close, DUP2, and pinSlot even when a sibling of the same OFD reuses the numeric slot", () => {
   withWasiHarness((h) => {
@@ -795,78 +814,6 @@ test("kernel fd limit (EMFILE) and thrown transport errors in dupTo leave descri
     } finally {
       for (const extra of opened) if (extra !== 55) h.fs.client.closeFdSync(extra)
     }
-  })
-})
-
-test("ThreadService keeps a closed primary or duplicate binding handle alive for parked sequential reads", async () => {
-  await withAsyncWasiHarness(async (h) => {
-    const memory = new WebAssembly.Memory({ initial: 1 })
-    const service = new ThreadService({
-      directory: "test-dir",
-      pid: 1,
-      memory,
-      filesystem: h.fs,
-      descriptors: h.wasi.descriptors,
-    })
-    const origReadAsync = h.fs.readAsync.bind(h.fs)
-
-    const runCloseDuringParkedRead = async (closeDuplicate: boolean) => {
-      const fdPrimary = h.openFile(
-        closeDuplicate ? "/thread-dup.txt" : "/thread-primary.txt",
-        "AABBCCDD",
-      )
-      const fdDup = h.wasi.descriptors.dup(fdPrimary)
-      const targetFd = closeDuplicate ? fdDup : fdPrimary
-      const survivorFd = closeDuplicate ? fdPrimary : fdDup
-      const targetKfd = descriptorKernelFd(h.wasi.descriptors.get(targetFd)!)!
-      const survivorKfd = descriptorKernelFd(h.wasi.descriptors.get(survivorFd)!)!
-
-      const gate = Promise.withResolvers<void>()
-      const entered = Promise.withResolvers<void>()
-      let gatedOnce = false
-      h.fs.readAsync = async (handle, count, position, client) => {
-        if (!gatedOnce) {
-          gatedOnce = true
-          entered.resolve()
-          await gate.promise
-        }
-        return await origReadAsync(handle, count, position, client)
-      }
-      try {
-        const firstRead = service.submit(
-          { thread: { directory: "test-dir", pid: 1, tid: 1 }, sequence: closeDuplicate ? 10 : 1 },
-          { kind: "read", fd: targetFd, spans: [{ address: 0, length: 2 }] },
-        )
-        const parkedRead = service.submit(
-          { thread: { directory: "test-dir", pid: 1, tid: 2 }, sequence: closeDuplicate ? 10 : 1 },
-          { kind: "read", fd: targetFd, spans: [{ address: 16, length: 2 }] },
-        )
-        await entered.promise
-
-        // Close the binding while both the active and queued sequential reads are in flight.
-        expect(h.call("fd_close", targetFd)).toBe(0)
-        // The closed binding's kernel slot must stay open until its held operations complete.
-        expect(h.fs.client.readSlotStatus(targetKfd)).not.toBe("closed")
-
-        gate.resolve()
-        expect(await firstRead).toEqual({ kind: "ok", value: 2 })
-        expect(await parkedRead).toEqual({ kind: "ok", value: 2 })
-        expect(utf8Decode.decode(new Uint8Array(memory.buffer, 0, 2))).toBe("AA")
-        expect(utf8Decode.decode(new Uint8Array(memory.buffer, 16, 2))).toBe("BB")
-
-        // Once both operations finish, the closed binding's kernel fd is closed while the sibling lives.
-        expect(h.fs.client.readSlotStatus(targetKfd)).toBe("closed")
-        expect(h.fs.client.readSlotStatus(survivorKfd)).not.toBe("closed")
-        expect(h.readBytes(survivorFd, 2)).toEqual({ errno: 0, text: "CC" })
-        expect(h.call("fd_close", survivorFd)).toBe(0)
-        expect(h.fs.client.readSlotStatus(survivorKfd)).toBe("closed")
-      } finally {
-        h.fs.readAsync = origReadAsync
-      }
-    }
-
-    await runCloseDuringParkedRead(false)
-    await runCloseDuringParkedRead(true)
   })
 })
 

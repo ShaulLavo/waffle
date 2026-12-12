@@ -1,0 +1,13 @@
+[package]
+name = "mixed-command"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[target.'cfg(all(unix, target_family = "wasm", target_os = "waffle"))'.dependencies]
+cfg-if = "=1.0.4"
+
+[build-dependencies]
+cc = "1.2.62"

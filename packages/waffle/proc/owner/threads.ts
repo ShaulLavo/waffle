@@ -1,4 +1,5 @@
 import { directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js"
+import { MAX_PROCESS_THREADS, NO_THREAD } from "../directory/admission.js"
 import { epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
 import { atomicsLoad, atomicsStore, objectFreeze } from "../intrinsics.ts"
 import { ParkLaneWord, PermitState } from "../../core/control/park-lane.js"
@@ -17,11 +18,10 @@ export const ThreadImagePhase = objectFreeze({
 } as const)
 export type ThreadImagePhase = (typeof ThreadImagePhase)[keyof typeof ThreadImagePhase]
 
-/** Worker-count policy: secondary threads per process. */
-const MAX_PROCESS_THREADS = 4
-
 export interface ThreadImage {
   readonly tid: number
+  /** The public task id is unique across processes and execs. The Wasm tid is local. */
+  task?: { readonly id: number; readonly index: number }
   readonly key: number
   /** The process incarnation's image generation the image belongs to. */
   readonly epoch: number
@@ -76,8 +76,9 @@ export interface ThreadAdmission {
   readonly parkLane: SharedArrayBuffer
 }
 
-/** What permit decisions read: the process's job-stop state, owned by `stop.ts`. */
+/** The root assigns public task ids and owns the process's job-stop state. */
 export interface ThreadGate {
+  allocateTaskId(): number
   jobStopped(logicalPid: number): boolean
 }
 
@@ -184,19 +185,28 @@ export class OwnerThreads {
     const set = this.#processes.get(reservation.pid)
     if (!set?.reserved.delete(reservation))
       throw new ProcessError(ProcessErrno.AGAIN, "thread reservation was dropped")
-    if (!epochOpen(liveRow(set.handle), reservation.epoch))
+    const row = liveRow(set.handle)
+    if (!row || !epochOpen(row, reservation.epoch))
       throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads")
-    return this.#add(set, reservation.tid, reservation.epoch, admission)
+    const id = this.gate.allocateTaskId()
+    const image = this.#add(set, reservation.tid, reservation.epoch, admission)
+    try {
+      const ids = row.threadIds
+      for (let index = 0; index < MAX_PROCESS_THREADS; index++) {
+        if (!ids.compareExchangeCommitted(index, NO_THREAD, id)) continue
+        image.task = { id, index }
+        return image
+      }
+      throw new ProcessError(ProcessErrno.AGAIN, "no free thread slot")
+    } catch (error) {
+      this.imageStopped(image.key)
+      throw error
+    }
   }
 
   /** Drop a reservation no image will bind; its thread id is not reused. */
   dropReservation(reservation: ThreadReservation): void {
     this.#processes.get(reservation.pid)?.reserved.delete(reservation)
-  }
-
-  /** Reserve and bind in one owner turn: the page built the image before asking. */
-  admitThread(handle: DirectoryHandle, epoch: number, admission: ThreadAdmission): ThreadImage {
-    return this.bindThread(this.reserveThread(handle, epoch), admission)
   }
 
   /** Decide every `PENDING` permit of row `pid` with `grantPermit`. */
@@ -239,6 +249,16 @@ export class OwnerThreads {
   }
 
   /**
+   * Let a granted thread image enter `wasi_thread_start`, once its spawn caller has its thread id.
+   * Its phase stays `GRANTED`: it is still in the stop quorum and teardown's join set.
+   */
+  enter(image: ThreadImage): void {
+    if (image.phase !== ThreadImagePhase.GRANTED || !image.permit) return
+    atomicsStore(image.permit, 0, PermitState.ENTERED)
+    wakeParkWord(image.park)
+  }
+
+  /**
    * The page retired the image. A permit still pending is refused, and every park-lane view is
    * dropped before this turn returns, so the owner's settlement can report the lane unmapped. A
    * granted image keeps only its quorum entry until its stop witness.
@@ -248,6 +268,7 @@ export class OwnerThreads {
     if (!image) return
     if (image.phase === ThreadImagePhase.STARTING)
       writePermit(image, PermitState.REVOKED, ThreadImagePhase.REVOKED)
+    this.#unpublish(key)
     image.retired = true
     image.permit = undefined
     image.park = undefined
@@ -258,10 +279,25 @@ export class OwnerThreads {
   imageStopped(key: number): void {
     const set = this.#byKey.get(key)
     if (!set) return
+    this.#unpublish(key)
     this.#byKey.delete(key)
     set.images.delete(key)
     if (set.mainImage === key) set.mainImage = undefined
     if (set.images.size === 0) this.#processes.delete(set.handle.pid)
+  }
+
+  /**
+   * Whether image `key` shares its epoch with another image without a stop witness or with a
+   * reserved thread: a process with live sibling threads does not fork.
+   */
+  hasSiblings(key: number): boolean {
+    const set = this.#byKey.get(key)
+    const image = set?.images.get(key)
+    if (!set || !image) return false
+    if (set.reserved.size) return true
+    for (const other of set.images.values())
+      if (other.key !== key && other.epoch === image.epoch) return true
+    return false
   }
 
   /** Whether an image of `(pid, epoch)` is registered and has no stop witness yet. */
@@ -308,6 +344,19 @@ export class OwnerThreads {
     return registered ? true : undefined
   }
 
+  #unpublish(key: number): void {
+    const set = this.#byKey.get(key)
+    const image = set?.images.get(key)
+    if (!set || !image?.task) return
+    const { index, id } = image.task
+    image.task = undefined
+    try {
+      liveRow(set.handle)?.threadIds.compareExchangeCommitted(index, id, NO_THREAD)
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error
+    }
+  }
+
   #set(
     handle: DirectoryHandle,
     generation: number,
@@ -317,6 +366,8 @@ export class OwnerThreads {
     if (existing && existing.handle.slot === handle.slot && existing.epoch >= generation) {
       return existing
     }
+    // The predecessor can still owe a stop witness when the successor registers.
+    if (existing) for (const key of existing.images.keys()) this.#unpublish(key)
     const set: ProcessThreadSet = {
       handle,
       logicalPid: row?.processIdentity.pid ?? handle.pid,

@@ -1,4 +1,9 @@
-import type { ProcfsHooks } from "../procfs.js"
+import { ProcLoad } from "./proc-load.js"
+import { workerClock, type KernelClock } from "./kernel-clock.js"
+import type { TtyTableView } from "../../proc/tty/table.js"
+import type { ExecutionCounts } from "../transport/dispatcher-state.js"
+import { Errno, VfsErrnoError } from "../errno.js"
+import type { ProcfsHooks, ProcfsLookup } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
 import type { FsContext, FsContextTable } from "./process-table.js"
@@ -9,9 +14,12 @@ type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow
 
 const utf8Encoder = new TextEncoder()
 const EMPTY_BYTES = new Uint8Array(0)
+/** Continuous thread churn cannot pin the filesystem Worker in a synchronous read. */
+const MAX_CAPTURE_ATTEMPTS = 8
 
 /** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
 export interface ProcIdentity {
+  readonly taskPid: number
   readonly comm: Uint8Array
   readonly uid: number
   readonly gid: number
@@ -36,37 +44,78 @@ interface RowView {
  * Each root's process directory is mapped here read-only while the root lives.
  */
 export class ProcfsSource implements ProcfsHooks {
+  /** Final CPU counts by slot. Each retired root folds into the same bounded array. */
+  private readonly retiredTicks: number[] = []
+  private readonly load: ProcLoad
   private readonly directories = new Map<number, SharedArrayBuffer>()
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined
   /**
-   * @param left The identities of contexts that left while a row still names them. A process
-   * frees its descriptors at exit but, as Linux keeps `comm` and credentials until reap, its
-   * zombie keeps its name. Each context exit drops the entries no row names any more, so the map
-   * never holds more than the rows plus the context that just left.
+   * @param left Identity only, without descriptors. A published leader names the context
+   * of its zombie. Before publication a fork reservation holds the child's pid instead.
    */
   constructor(
     private readonly contexts: FsContextTable,
     private readonly left = new Map<number, ProcIdentity>(),
+    private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
+    clock: KernelClock = workerClock,
+    private readonly activity: () => ReadonlyMap<number, ExecutionCounts> = () => new Map(),
   ) {
+    this.load = new ProcLoad(clock, () => this.taskCounts().running)
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
 
   /** Map `root`'s process directory, or drop it with `null`. */
   async setDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    const previous = this.directories.get(root)
+    if (previous && previous !== directory) this.rows?.addSlotTicks(previous, this.retiredTicks)
     if (!directory) {
       this.directories.delete(root)
+      if (!this.directories.size) this.load.stop()
       return
     }
     // Mapped before the first load yields, so a drop that arrives meanwhile is never undone.
     this.directories.set(root, directory)
     this.rows ??= await import("../../proc/directory/procfs-rows.js")
+    if (this.directories.size) this.load.start()
   }
 
   /** Drop every mapping, as the kernel Worker stops. */
   clear(): void {
+    this.load.stop()
+    this.retiredTicks.length = 0
     this.directories.clear()
     this.left.clear()
+  }
+
+  cpuTicks(cpus: number): number[] {
+    const ticks = Array<number>(cpus).fill(0)
+    for (const [slot, count] of this.retiredTicks.entries()) {
+      const cpu = slot % cpus
+      ticks[cpu] = ticks[cpu]! + count
+    }
+    for (const directory of this.directories.values())
+      this.rows?.addSlotTicks(directory, ticks, cpus)
+    return ticks
+  }
+
+  loadAverages(): string {
+    return this.load.read()
+  }
+
+  taskCounts(): ExecutionCounts {
+    const totals = { running: 0, tasks: 0 }
+    if (!this.rows) return totals
+    const active = this.activity()
+    for (const directory of this.directories.values()) {
+      for (const row of this.rows.captureProcRows(directory, true)) {
+        const images =
+          row.state === this.rows.ProcState.ZOMBIE ? undefined : active.get(row.context)
+        totals.tasks += images?.tasks ?? 1
+        if (row.state === this.rows.ProcState.RUNNING) totals.running += images?.running ?? 0
+      }
+    }
+    return totals
   }
 
   listPids(): readonly number[] {
@@ -91,18 +140,35 @@ export class ProcfsSource implements ProcfsHooks {
     return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
   }
 
-  getProcess(pid: number): ProcfsProcessSnapshot | undefined {
+  setComm(caller: CallerContext, pid: number, bytes: Uint8Array, task?: boolean): void {
+    const target = this.getProcess(pid, { caller, task })
+    if (!target) throw new VfsErrnoError(Errno.ESRCH, "Process was reaped")
+    const writer = this.contexts.getProcess(caller.contextKey)
+    if (writer?.taskPid !== target.pid) {
+      throw new VfsErrnoError(Errno.EINVAL, "Cannot rename another process")
+    }
+    if (target.zombie || target.image !== writer.contextKey) {
+      throw new VfsErrnoError(Errno.ESRCH, "Process image has exited")
+    }
+    this.contexts.setComm(writer.context, bytes)
+  }
+
+  getProcess(pid: number, { caller, task }: ProcfsLookup = {}): ProcfsProcessSnapshot | undefined {
     const rows = this.rows
     if (!rows) return undefined
+    const fork = caller && this.contexts.activeForkCaller(caller.contextKey, pid)
+    const anchor = fork?.parent.taskPid ?? pid
+    // The private child is its own sole task. Only a published tid needs a group lookup.
+    const member = task === true && !fork
     for (const directory of this.directories.values()) {
-      const first = rows.captureProcRow(directory, pid)
-      if (!first) continue
-      const snapshot = this.render(rows, directory, first)
-      if (rows.procRowCurrent(directory, first)) return snapshot
-      // The row moved while it was read: render once more from a fresh capture. Only a row that
-      // is gone, or not yet shown, answers nothing.
-      const second = rows.captureProcRow(directory, pid)
-      return second ? this.render(rows, directory, second) : undefined
+      for (let attempt = 0; ; attempt++) {
+        const row = rows.captureProcRow(directory, anchor, member)
+        if (!row) break
+        const snapshot = this.render(rows, directory, row, fork)
+        if (rows.procRowCurrent(directory, row)) return snapshot
+        if (attempt + 1 === MAX_CAPTURE_ATTEMPTS)
+          throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
+      }
     }
     return undefined
   }
@@ -114,8 +180,24 @@ export class ProcfsSource implements ProcfsHooks {
   private render(
     rows: ProcRows,
     directory: SharedArrayBuffer,
-    row: ProcRow,
+    anchor: import("../../proc/directory/procfs-rows.js").ProcTaskGroup,
+    fork: ReturnType<FsContextTable["activeForkCaller"]>,
   ): ProcfsProcessSnapshot | undefined {
+    // The child inherits membership and run state, but has its own image and descriptors.
+    if (fork && (anchor.context !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE))
+      return undefined
+    const row = fork
+      ? {
+          ...anchor,
+          pid: fork.child.taskPid,
+          tids: [fork.child.taskPid],
+          ppid: anchor.pid,
+          context: fork.child.context,
+          // The child borrows the parent's execution image until exec, never its CPU history.
+          userTicks: 0,
+          childTicks: 0,
+        }
+      : anchor
     const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
     if (!view) return undefined
     const zombie = row.state === rows.ProcState.ZOMBIE
@@ -123,10 +205,15 @@ export class ProcfsSource implements ProcfsHooks {
     const image = context?.image
     return {
       pid: row.pid,
+      tids: row.tids,
       ppid: row.ppid,
       pgid: row.pgid,
       sid: row.sid,
       state: row.state,
+      userTicks: row.userTicks,
+      childTicks: row.childTicks,
+      memoryPages: zombie ? 0 : row.memoryPages,
+      terminal: this.terminal(rows, directory, row, view),
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,
@@ -140,6 +227,7 @@ export class ProcfsSource implements ProcfsHooks {
         context && !zombie && !view.borrowed
           ? context.fds.listEntries().map((entry) => ({
               fd: entry.fd,
+              access: entry.ofd.access,
               label: utf8Encoder.encode(entry.ofd.label),
             }))
           : [],
@@ -149,8 +237,8 @@ export class ProcfsSource implements ProcfsHooks {
   /**
    * What `row` shows: its own context, live or kept past its exit. A row with no record of its
    * own yet shows its parent's, as a Linux child shows its parent's image between `clone` and
-   * `execve`: a spawned child before the page attaches its lane, a fork child that exits without
-   * exec. Unlike Linux, that view's start time is its parent's too, until the child's own record
+   * `execve`: a spawned child before the page attaches its lane.
+   * That view also shows the parent's start time until the child's own record
    * is published. The parent word is written once, at publication, so it names the spawner. With no live
    * parent, such as a root before the owner binds its context, the row is not shown yet.
    */
@@ -176,32 +264,52 @@ export class ProcfsSource implements ProcfsHooks {
     }
   }
 
+  private terminal(
+    rows: ProcRows,
+    directory: SharedArrayBuffer,
+    row: ProcRow,
+    view: RowView,
+  ): ProcfsProcessSnapshot["terminal"] {
+    if (row.ttySlot === undefined) return undefined
+    let context = view.version
+    if (row.state === rows.ProcState.ZOMBIE) {
+      // The child's filesystem context has left. Its live session leader still maps the table.
+      if (row.pid === row.sid) return undefined
+      const leader = rows.captureProcRow(directory, row.sid)
+      if (!leader || leader.state === rows.ProcState.ZOMBIE || leader.ttySlot !== row.ttySlot)
+        return undefined
+      context = leader.context
+    }
+    const group = this.ttyTables?.get(context)?.foregroundGroup(row.ttySlot, row.sid)
+    return group === undefined ? undefined : { slot: row.ttySlot, foreground: group }
+  }
+
   private contextOf(rows: ProcRows, context: number): FsContext | undefined {
     return context === rows.NO_CONTEXT ? undefined : this.contexts.getProcess(context)
   }
 
   /**
-   * Keep a leaving context's identity, and drop every kept one no row names any more. The kernel
-   * does not see a reap, so a reaped zombie's entry goes here, at the next context exit, not at
-   * the reap itself; the map holds at most the rows plus the context that just left.
+   * Keep an identity while a published leader names its context or a reservation holds its
+   * pid. The kernel sees neither the reap nor the reservation release. The next context exit
+   * sweeps both, so the map stays bounded by the directory rows.
    */
   private keepLeaving(proc: Readonly<FsContext>): void {
     const rows = this.rows
     if (!rows) return
     this.left.set(proc.context, identityOf(proc))
-    const named = new Set(
-      Array.from(this.directories.values()).flatMap((directory) =>
-        rows.captureProcRows(directory).map((row) => row.context),
-      ),
-    )
-    for (const context of this.left.keys()) {
-      if (!named.has(context)) this.left.delete(context)
+    const named = new Set<number>()
+    const reserved = new Set<number>()
+    for (const directory of this.directories.values())
+      rows.collectProcIdentities(directory, named, reserved)
+    for (const [context, identity] of this.left) {
+      if (!named.has(context) && !reserved.has(identity.taskPid)) this.left.delete(context)
     }
   }
 }
 
 function identityOf(proc: Readonly<FsContext>): ProcIdentity {
   return {
+    taskPid: proc.taskPid,
     comm: proc.image?.comm ?? EMPTY_BYTES,
     uid: proc.caller.uid,
     gid: proc.caller.gid,

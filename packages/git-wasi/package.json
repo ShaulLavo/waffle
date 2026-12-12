@@ -35,7 +35,7 @@
     "notices": "node scripts/notices.ts",
     "prepare:package": "bun run build && bun run notices",
     "test:source": "node --test tests/source.test.ts",
-    "test:wasi": "bun test tests/git-local-wasi.test.ts",
+    "test:wasi": "bun test --parallel=2 tests/git-foreground-wasi.test.ts tests/git-local-wasi.test.ts",
     "typecheck": "tsc -p .",
     "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check"

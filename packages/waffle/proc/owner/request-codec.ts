@@ -1,3 +1,4 @@
+import type { WorkerDescriptorBinding } from "./worker-transport.js"
 import {
   arrayAppend,
   arrayIsArray,
@@ -9,7 +10,8 @@ import {
   reflectGet,
   typedArrayByteLength,
 } from "../intrinsics.ts"
-import { OWNER_BODY_MAX_BYTES } from "./lane.ts"
+import { EAGAIN, ENOMEM } from "../../core/control/errno.js"
+import { OWNER_BODY_MAX_BYTES, OWNER_MAX_REQUEST_ID } from "./lane.ts"
 import { isInteger, Reader, Writer } from "./wire-io.js"
 import { PipeDirection } from "../../core/slot-kind.js"
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js"
@@ -38,6 +40,12 @@ import {
   TimerOwnerRequestKind,
   type DecodedTimerOwnerRequest,
 } from "./timer-codec.ts"
+import {
+  decodeThreadOwnerRequestFrame,
+  isThreadOwnerRequestKind,
+  ThreadOwnerRequestKind,
+  type DecodedThreadOwnerRequest,
+} from "./thread-codec.ts"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-files.js"
@@ -54,14 +62,7 @@ import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
  * its items; optional fields are announced by bits in the leading flags word.
  */
 
-export interface OwnerWireBinding {
-  readonly fd: number
-  readonly reference: number
-  readonly rightsBase: bigint
-  readonly rightsInheriting: bigint
-  readonly preopen?: string
-  readonly cloexec?: boolean
-}
+export type OwnerWireBinding = Readonly<WorkerDescriptorBinding>
 
 /** Everything the owner needs in its turns, and nothing that holds a reference. */
 export interface OwnerRequestBody {
@@ -137,6 +138,9 @@ export const OwnerRequestKind = objectFreeze({
   TIMER_GETOVERRUN: TimerOwnerRequestKind.TIMER_GETOVERRUN,
   TIMER_DELETE: TimerOwnerRequestKind.TIMER_DELETE,
   CLAIM_TIMER_SIGNAL: TimerOwnerRequestKind.CLAIM_TIMER_SIGNAL,
+  THREAD_SPAWN: ThreadOwnerRequestKind.THREAD_SPAWN,
+  CONTINUATION_RESERVE: 34,
+  CONTINUATION_FINISH: 35,
 } as const)
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -252,6 +256,13 @@ export type DecodedOwnerRequest =
   | { readonly kind: typeof OwnerRequestKind.START_STATUS; readonly pid: number }
   | { readonly kind: typeof OwnerRequestKind.RELEASE_START_STATUS; readonly pid: number }
   | DecodedTimerOwnerRequest
+  | DecodedThreadOwnerRequest
+  | { readonly kind: typeof OwnerRequestKind.CONTINUATION_RESERVE; readonly body: OwnerRequestBody }
+  | {
+      readonly kind: typeof OwnerRequestKind.CONTINUATION_FINISH
+      readonly reserveId: number
+      readonly errno: number
+    }
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn
@@ -936,12 +947,37 @@ function writeSpawnPayload(writer: Writer, request: OwnerRequestBody): void {
   writeBindingsAndTail(writer, request, optional)
 }
 
-export function encodeOwnerRequest(request: OwnerRequestBody): Uint8Array {
+export function encodeOwnerRequest(
+  request: OwnerRequestBody,
+  kind:
+    | typeof OwnerRequestKind.SPAWN
+    | typeof OwnerRequestKind.CONTINUATION_RESERVE = OwnerRequestKind.SPAWN,
+): Uint8Array {
   const writer = new Writer()
   writer.u8(REQUEST_VERSION)
-  writer.u8(OwnerRequestKind.SPAWN)
+  writer.u8(kind)
   writeSpawnPayload(writer, request)
   return writer.finish()
+}
+
+function checkFinish(reserveId: number, errno: number): void {
+  if (!isInteger(reserveId) || reserveId < 1 || reserveId >= OWNER_MAX_REQUEST_ID) throw malformed()
+  if (errno !== 0 && errno !== EAGAIN && errno !== ENOMEM) throw malformed()
+}
+
+/** The snapshot travels separately. Finish fits the lane even if the copy failed. */
+export function writeContinuationFinish(
+  scratch: Uint8Array,
+  view: DataView,
+  reserveId: number,
+  errno: number,
+): number {
+  checkFinish(reserveId, errno)
+  scratch[0] = REQUEST_VERSION
+  scratch[1] = OwnerRequestKind.CONTINUATION_FINISH
+  dataViewSetUint32(view, 2, reserveId, true)
+  scratch[6] = errno
+  return 7
 }
 
 /** Write fixed-frame `FORK_RESERVE` (2 bytes) directly into a preallocated scratch buffer. */
@@ -1117,7 +1153,15 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
   const kind = reader.u8()
   switch (kind) {
     case OwnerRequestKind.SPAWN:
-      return { kind: OwnerRequestKind.SPAWN, body: readSpawnBody(reader) }
+    case OwnerRequestKind.CONTINUATION_RESERVE:
+      return { kind, body: readSpawnBody(reader) }
+    case OwnerRequestKind.CONTINUATION_FINISH: {
+      const reserveId = reader.u32()
+      const errno = reader.u8()
+      reader.end()
+      checkFinish(reserveId, errno)
+      return { kind, reserveId, errno }
+    }
     case OwnerRequestKind.KILL_PID: {
       const pid = reader.i32()
       const signal = reader.i32()
@@ -1302,6 +1346,7 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       if (isTimerOwnerRequestKind(kind)) {
         return decodeTimerOwnerRequestFrame(kind, bytes, frameLength)
       }
+      if (isThreadOwnerRequestKind(kind)) return decodeThreadOwnerRequestFrame(bytes, frameLength)
       throw malformed()
   }
 }

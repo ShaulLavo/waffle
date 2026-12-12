@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import {
   KernelSocketEndpoint,
-  KernelSocketTable,
+  type KernelSocketTable,
   NetDomain,
   NetShutdownHow,
   NetType,
@@ -9,7 +9,7 @@ import {
 import { ConnectOutcome, SocketCallResult, SocketState } from "../browser/net/net-constants.js"
 import type { NetConnect } from "../browser/net/outbound.js"
 import { NET_SOL_SOCKET, NET_SO_ERROR } from "../browser/net/socket-lane-layout.js"
-import { ECONNREFUSED, ECONNRESET } from "../core/control/errno.js"
+import { ECONNABORTED, ECONNREFUSED, ECONNRESET } from "../core/control/errno.js"
 import { PollEvent } from "../core/wasi/poll-event.js"
 import { socketPollState } from "../core/wasi/poll-state.js"
 import { sendTo, udp, v4, withTable } from "./datagram-table.js"
@@ -17,6 +17,12 @@ import { sendTo, udp, v4, withTable } from "./datagram-table.js"
 // A kernel socket's poll state, as Linux's tcp_poll, unix_poll and datagram_poll compute it:
 // tests/fixtures/libc-socket-poll.expected holds the rows a real Linux prints for the same steps.
 const { POLLIN, POLLOUT, POLLERR, POLLHUP } = PollEvent
+// A loopback connect the namespace refused: an attempt that already failed, as Linux's connect
+// returns before the reset to its SYN arrives.
+const REFUSED_ATTEMPT = {
+  kind: ConnectOutcome.Pending,
+  attempt: { outcome: { kind: ConnectOutcome.Failed, errno: ECONNREFUSED } },
+}
 const LOOPBACK = "127.0.0.1"
 // A TEST-NET-1 address: the injected connector answers, so nothing is sent.
 const DOCUMENTATION_ADDRESS = "192.0.2.1"
@@ -158,18 +164,38 @@ test("a fresh socket is writable and hung up, and a refused connect shuts both d
     table.onLastRef(server.id)
     const client = stream(table)
     expect(state(client)).toBe(POLLOUT | POLLHUP)
-    expect(table.connectTcp(client, v4(LOOPBACK, port))).toEqual({
-      kind: SocketCallResult.Error,
-      errno: ECONNREFUSED,
-    })
+    expect(table.connectTcp(client, v4(LOOPBACK, port))).toEqual(REFUSED_ATTEMPT)
+    expect(state(client)).toBe(POLLIN | POLLOUT | POLLERR | POLLHUP)
+    expect(client.takeSoError()).toBe(ECONNREFUSED)
     expect(state(client)).toBe(POLLIN | POLLOUT | POLLHUP)
 
-    // A later connect that succeeds opens both directions again.
+    // The next connect reports the failure, ECONNABORTED once SO_ERROR took it, and reopens both
+    // directions; the one after that connects.
     const reopened = listener(table)
+    expect(table.connectTcp(client, v4(LOOPBACK, reopened.port))).toEqual({
+      kind: SocketCallResult.Error,
+      errno: ECONNABORTED,
+    })
+    expect(state(client)).toBe(POLLOUT | POLLHUP)
     expect(table.connectTcp(client, v4(LOOPBACK, reopened.port))).toEqual({
       kind: SocketState.Connected,
     })
     expect(state(client)).toBe(POLLOUT)
+  })
+})
+
+test("a connect after a refused one reports the pending refusal", async () => {
+  await withTable((table) => {
+    const { server, port } = listener(table)
+    table.onLastRef(server.id)
+    const client = stream(table)
+    expect(table.connectTcp(client, v4(LOOPBACK, port))).toEqual(REFUSED_ATTEMPT)
+    expect(table.connectTcp(client, v4(LOOPBACK, port))).toEqual({
+      kind: SocketCallResult.Error,
+      errno: ECONNREFUSED,
+    })
+    expect(client.peekSoError()).toBe(0)
+    expect(state(client)).toBe(POLLOUT | POLLHUP)
   })
 })
 

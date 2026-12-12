@@ -7,11 +7,8 @@ import {
   stagePythonPayload,
   withPythonWorkspace,
 } from "./build-python.ts"
-import {
-  preparedModuleSuffix,
-  preparedReference,
-  wafflifyPreparation,
-} from "../../../tools/program-wafflify.ts"
+import { preparedModuleSuffix, preparedReference } from "../../../tools/program-preparation.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 // Configures, compiles and links python.wasm against the pinned Waffle sysroot, verifies the
 // guest, prepares it with the wafflify CLI, and writes it with its prepared receipt module, the

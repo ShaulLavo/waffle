@@ -9,6 +9,7 @@ import {
   type Stream,
 } from "../core/descriptors.js"
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts"
+import { ENOTSUP } from "../core/control/errno.js"
 import { isSlotRelayedEndpoint } from "../core/descriptor-adopt.js"
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
@@ -19,6 +20,7 @@ import {
   arrayAppend,
   isInstance,
   isSharedArrayBuffer,
+  objectHasOwn,
   MapConstructor,
   mapForEach,
   mapGet,
@@ -58,18 +60,12 @@ function isOptionalSlotIncarnation(token: object): boolean {
 }
 
 export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKernelFdToken {
-  return (
-    typeof token === "object" &&
-    token !== null &&
-    "kind" in token &&
-    token.kind === "filesystem" &&
-    "resource" in token &&
-    (token.resource === NodeKinds.FILE || token.resource === NodeKinds.DIRECTORY) &&
-    "kernelFd" in token &&
-    Number.isSafeInteger(token.kernelFd) &&
-    (token.kernelFd as number) >= 0 &&
-    isOptionalSlotIncarnation(token)
-  )
+  if (typeof token !== "object" || token === null) return false
+  if (!("kind" in token) || token.kind !== "filesystem") return false
+  if (!("resource" in token)) return false
+  if (token.resource !== NodeKinds.FILE && token.resource !== NodeKinds.DIRECTORY) return false
+  if (!("kernelFd" in token) || !Number.isSafeInteger(token.kernelFd)) return false
+  return (token.kernelFd as number) >= 0 && isOptionalSlotIncarnation(token)
 }
 
 export interface SocketKernelFdToken {
@@ -116,15 +112,14 @@ export interface FilesystemDescriptorCodecOptions {
   /**
    * The description of the endpoint slot a spawn or exec staged at `kernelFd` in this process's
    * table, adopted and served through the lane's relay (`DescriptorTable.adoptEndpoint`). Without
-   * it the codec refuses endpoint tokens.
+   * it a guest lane's codec refuses endpoint tokens.
    */
   readonly importEndpoint?: (kernelFd: number) => OpenDescription
 }
 
 /**
- * A socket a realm holds without a socket lane: the thread service and page-side hosts. A guest
- * import resolves the socket's type once, when it adopts the descriptor, so `filetype()` stays a
- * constant on the thread service's non-blocking fast path.
+ * A socket a realm holds without a socket lane, as page-side hosts do. A guest import resolves the
+ * socket's type once, when it adopts the descriptor, so `filetype()` stays a constant.
  */
 function passiveKernelSocketStream(handle: number, datagram?: boolean): Stream {
   const stream: Stream = {
@@ -198,13 +193,7 @@ export function createFilesystemDescriptorCodec(
     },
     import(token: unknown): OpenDescription {
       if (!client) requireBootstrapClaim(identity)
-      if (isEndpointKernelFdToken(token)) {
-        // Only a guest lane with the relay reaches the endpoint; the page holds no lane for it.
-        if (!client || !options?.importEndpoint) {
-          throw new ProcessError(ProcessErrno.NOTSUP, "endpoint import requires a relaying lane")
-        }
-        return options.importEndpoint(token.kernelFd)
-      }
+      if (isEndpointKernelFdToken(token)) return importEndpoint(token, client, options)
       if (isSocketKernelFdToken(token)) {
         if (!identity) throw new TypeError("socket import requires a process identity")
         if (!client) {
@@ -244,6 +233,33 @@ export function createFilesystemDescriptorCodec(
   }
 }
 
+/**
+ * The page's copy of a spawned child's table records an endpoint slot without serving it: the
+ * kernel record holds the endpoint's reference, and the child's own lane adopts the slot through
+ * its relay when it installs the same bindings.
+ */
+function importEndpoint(
+  token: EndpointKernelFdToken,
+  client: VfsRuntimeClient | undefined,
+  options: FilesystemDescriptorCodecOptions | undefined,
+): OpenDescription {
+  if (!client) return new OpenDescription(passiveKernelEndpointStream())
+  if (!options?.importEndpoint) {
+    throw new ProcessError(ProcessErrno.NOTSUP, "endpoint import requires a relaying lane")
+  }
+  return options.importEndpoint(token.kernelFd)
+}
+
+/** A pipe end the page records for a child whose lane serves it; the page never does I/O on it. */
+function passiveKernelEndpointStream(): Stream {
+  return {
+    kind: NodeKinds.PIPE,
+    read: () => -ENOTSUP,
+    write: () => -ENOTSUP,
+    readiness: () => ({ readable: false, writable: false, hangup: false }),
+  }
+}
+
 /** An endpoint relayed by slot travels as that slot: its kernel fd and incarnation. */
 function exportEndpoint(
   descriptor: Descriptor,
@@ -279,7 +295,7 @@ function importedResource(
 }
 
 /** Validate every child binding before importing or replacing a descriptor. */
-function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
+export function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
   requireBootstrapClaim(transport)
   const targets = new SetConstructor<number>()
   for (let index = 0; index < transport.bindings.length; index++) {
@@ -298,6 +314,8 @@ function validateWorkerBindings(transport: WorkerProcessTransport, highest: numb
         `descriptor binding ${binding.fd} is above the per-process limit`,
       )
     setAdd(targets, binding.fd)
+    if (objectHasOwn(binding, "cloexec") && typeof binding.cloexec !== "boolean")
+      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred close-on-exec flag")
     if (binding.preopen !== undefined && typeof binding.preopen !== "string")
       throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name")
     if (
@@ -377,8 +395,12 @@ export function installWorkerBindings(
         rightsBase: binding.rightsBase,
         rightsInheriting: binding.rightsInheriting,
       }
-      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target)
-      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen })
+      const cloexec = objectHasOwn(binding, "cloexec") && binding.cloexec === true
+      if (binding.preopen === undefined && !cloexec) descriptors.inherit(binding.fd, target)
+      else {
+        const restored = { ...target, preopen: binding.preopen, cloexec }
+        descriptors.restore(binding.fd, restored)
+      }
       arrayAppend(installed, binding.fd)
     }
   } catch (error) {

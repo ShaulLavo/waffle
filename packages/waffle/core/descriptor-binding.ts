@@ -4,6 +4,7 @@ import {
   FilesystemError,
   type FileHandle,
   type KernelEndpoint,
+  type SlotCacheSnapshot,
   type SlotGrantView,
 } from "./filesystem.js"
 import { EMFILE, ENFILE } from "./control/errno.js"
@@ -80,6 +81,45 @@ export interface ForkTableSnapshot {
   readonly boundHandles: Map<FileHandle, number>
   readonly boundDescriptions: Map<OpenDescription, number>
   readonly next: number
+}
+
+/** Whether the child adopted the same slot with no access beyond the parent's grant. */
+export function matchesForkParentGrant(
+  parentEntry: Binding,
+  childSnap: SlotCacheSnapshot | undefined,
+): boolean {
+  if (!childSnap) return false
+  if (
+    parentEntry.slotIncarnation !== undefined &&
+    parentEntry.slotIncarnation !== 0 &&
+    childSnap.slotIncarnation !== parentEntry.slotIncarnation
+  ) {
+    return false
+  }
+  if (parentEntry.slotDescId !== undefined && childSnap.descId !== parentEntry.slotDescId) {
+    return false
+  }
+  if (
+    parentEntry.slotKind !== undefined &&
+    childSnap.slotKind !== undefined &&
+    childSnap.slotKind !== parentEntry.slotKind
+  ) {
+    return false
+  }
+  if (
+    parentEntry.endpointId !== undefined &&
+    childSnap.endpointId !== undefined &&
+    childSnap.endpointId !== parentEntry.endpointId
+  ) {
+    return false
+  }
+  if (
+    parentEntry.slotAccess !== undefined &&
+    (childSnap.access & parentEntry.slotAccess) !== childSnap.access
+  ) {
+    return false
+  }
+  return true
 }
 
 /** Whether `resource` is a pipe end the kernel installs in `INSTALL_PIPE`'s `secondary` role. */

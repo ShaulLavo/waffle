@@ -77,6 +77,7 @@ import {
   type RawItimerspec,
   type RawItimerval,
 } from "./owner/timer-codec.js"
+import { encodeOwnerThreadSpawn } from "./owner/thread-codec.ts"
 import {
   allocateForkCompletion,
   buildCompletionContext,
@@ -108,7 +109,7 @@ import {
   directoryControls,
   isCollectedProcess,
   readDirectoryMembership,
-  collectDirectoryProcess,
+  collectWaitedProcess,
   collectDirectoryJob,
   settleDirectoryJobLifetimes,
 } from "./directory.js"
@@ -137,11 +138,18 @@ import {
   readStartDiagnostic,
   OutcomeCell,
 } from "./outcome.js"
-import { hasLiveDirectoryLeader, terminateDirectorySiblings } from "./owner/directory-siblings.js"
+import { RuntimeSignalMode } from "../core/control/signal-restart.js"
+import {
+  hasLiveDirectoryLeader,
+  memberDisposition,
+  terminateDirectorySiblings,
+} from "./owner/directory-siblings.js"
 import {
   applySignalDisposition,
   changeSignalMask,
   defaultSignalTerminates,
+  fixedSignalMask,
+  isCatchableSignal,
   isJobControlSignal,
   registerLocalSignalScope,
   requestSignal,
@@ -198,6 +206,7 @@ import {
   type WorkerProcessOwner,
   type WorkerProcessTransport,
   type WorkerSpawnDescription,
+  WORKER_PROCESS_MESSAGE,
 } from "./owner/worker-transport.js"
 import { ProcOperation } from "./owner/proc-operation.js"
 export {
@@ -364,7 +373,7 @@ export class WorkerProcessClient {
         throw new ProcessError(ProcessErrno.NOTSUP, "an exec transfer is already pending")
       published = true
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.EXEC,
         transport: staged,
         request: {
@@ -438,7 +447,7 @@ export class WorkerProcessClient {
     }
     try {
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.EXEC_ACCESS,
         transport: this.options.transport,
         path,
@@ -711,7 +720,7 @@ export class WorkerProcessClient {
       () => this.getpgid(parentPid, 0),
       () => {
         this.options.postMessage({
-          type: "runtime-proc",
+          type: WORKER_PROCESS_MESSAGE,
           operation: ProcOperation.REAP_PROCESS,
           transport: this.options.transport,
         })
@@ -724,13 +733,13 @@ export class WorkerProcessClient {
     const checked = checkedWaitFlags(flags)
     const target = this.child(parentPid, pid)
     if (controlLoad(target.confirmed) && controlLoad(target.jobConfirmed)) {
-      const result = collectDirectoryProcess({
+      const result = collectWaitedProcess({
         directory: this.options.transport.directory,
         slot: target.slot,
         pid,
       })
       this.options.postMessage({
-        type: "runtime-proc",
+        type: WORKER_PROCESS_MESSAGE,
         operation: ProcOperation.REAP_PROCESS,
         transport: this.options.transport,
       })
@@ -790,7 +799,7 @@ export class WorkerProcessClient {
     if (!this.jobIsEmpty(group)) return null
     const result = collectDirectoryJob(this.options.transport.directory, group.slot, job)
     this.options.postMessage({
-      type: "runtime-proc",
+      type: WORKER_PROCESS_MESSAGE,
       operation: ProcOperation.REAP_JOB,
       transport: this.options.transport,
       job,
@@ -875,15 +884,19 @@ export class WorkerProcessClient {
     const sig = this.tryDirectKill(pid, signal)
     if (sig !== undefined) await this.runOwnerAsync(encodeOwnerKillPid(pid, sig), "signal refused")
   }
-  signalDisposition(pid: number, signal: number, mode: number): void {
+  signalDisposition(pid: number, signal: number, mode: number): number {
     this.admit()
     if (pid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process")
     if (this.options.processOwner) {
-      this.runOwnerBlocking(
+      return this.runOwnerBlocking(
         encodeOwnerSignalDisposition(signal, mode),
         "signal disposition refused",
       )
-      return
+    }
+    if (this.completion.processKind === "thread") {
+      if (mode !== RuntimeSignalMode.QUERY)
+        throw new ProcessError(ProcessErrno.INVAL, "a member cannot set a signal disposition")
+      return memberDisposition(this.options.transport, this.processIdentity.pid, signal)
     }
     const outcome = applySignalDisposition(
       this.signals.signalState,
@@ -893,6 +906,7 @@ export class WorkerProcessClient {
     )
     if (outcome === SignalDispositionOutcome.FATAL) this.defaultSignal(pid, signal)
     else if (outcome === SignalDispositionOutcome.STOP) this.deliverDirect(this.find(pid), signal)
+    return 0
   }
   signalMask(pid: number, how: number, set?: bigint): bigint {
     this.admit()
@@ -909,6 +923,7 @@ export class WorkerProcessClient {
         true,
       )
     }
+    if (this.completion.processKind === "thread") return fixedSignalMask(how, set)
     if (set === undefined) return signalMask(this.signals.signalState)
     const change = changeSignalMask(this.signals.signalState, how, set, this.signals.interrupt)
     if (change.fatal) this.defaultSignal(pid, change.fatal)
@@ -984,6 +999,21 @@ export class WorkerProcessClient {
       "claim_timer_signal refused",
     )
     return typedArrayByteLength(reply) === 0 ? null : decodeClaimTimerSignalReply(reply)
+  }
+  /**
+   * `wasi.thread-spawn`: the owner reserves a thread id and the page launches its image. Returns
+   * the thread id once the image ran its start section, or a negated errno.
+   */
+  threadSpawn(startArg: number): number {
+    if (!this.options.processOwner) return -ProcessErrno.NOTSUP
+    // A stopped sibling cannot finish its start section. Acknowledge the stop while
+    // waiting for that same spawn reply, so the caller joins the stop quorum too.
+    return runOwnerFrameBlocking(
+      this.forkLaneContext(true),
+      encodeOwnerThreadSpawn(startArg),
+      undefined,
+      this.options.parkIfStopped,
+    )
   }
   killJob(job: number, signal: number): void {
     const sig = checkedKillSignal(signal)
@@ -1088,6 +1118,7 @@ export class WorkerProcessClient {
   /** Direct self-delivery or direct single-PID SIGKILL to an already-identified target. */
   private deliverDirect(target: ReturnType<WorkerProcessClient["find"]>, signal: number): void {
     this.admit()
+    if (target.processKind === "thread" && isCatchableSignal(signal)) return
     const localSignal =
       target.processKind === "thread" &&
       hasLiveDirectoryLeader(
@@ -1101,7 +1132,7 @@ export class WorkerProcessClient {
       this.options.revokeProcess?.(target.pid, this.options.transport)
     wakeWorkerProcess(this.options.transport)
     this.options.postMessage({
-      type: "runtime-proc",
+      type: WORKER_PROCESS_MESSAGE,
       operation: ProcOperation.SIGNAL,
       transport: this.options.transport,
       targets: [target.pid],
@@ -1298,7 +1329,12 @@ export class WorkerProcessClient {
     const { pid, transport, notify } = this.completion
     wakeWorkerProcess(transport)
     settleDirectoryJobLifetimes(transport.directory)
-    notify({ type: "runtime-proc", operation: ProcOperation.EXIT, transport, targets: [pid] })
+    notify({
+      type: WORKER_PROCESS_MESSAGE,
+      operation: ProcOperation.EXIT,
+      transport,
+      targets: [pid],
+    })
   }
   /**
    * Select this process's ordinary terminal outcome, an exit status or a terminating signal, and

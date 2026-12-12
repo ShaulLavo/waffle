@@ -169,28 +169,22 @@ export function stopManagedController(options: {
 
 /**
  * A process's fence. Every part it begins is joined, even when a later part throws synchronously:
- * the throw is the fence's rejection, and an earlier part's own rejection is still observed. A
- * threaded process's fence is its thread fence alone; any other joins its command exec last.
+ * the throw is the fence's rejection, and an earlier part's own rejection is still observed. The
+ * command exec joins last.
  */
 export function buildProcessFence(options: {
   readonly revokeController: () => void
-  /** Begins a threaded process's fence parts; false for a process without threads. */
-  readonly threadFence: (pending: StartedPart[]) => boolean
   readonly adapterQuiesce: () => StartedPart
   readonly controllerFilesystemFence: () => StartedPart
   readonly imageFilesystemFence: () => StartedPart
   readonly joinCommandExec: () => StartedPart
 }): void | Promise<void> {
-  const fence = { threaded: false }
   const started = joinStarted((pending) => {
     options.revokeController()
-    fence.threaded = options.threadFence(pending)
-    if (fence.threaded) return
     pending.push(options.adapterQuiesce())
     pending.push(options.controllerFilesystemFence())
     pending.push(options.imageFilesystemFence())
   })
-  if (fence.threaded) return started
   const join = options.joinCommandExec
   return started ? started.then(() => join()) : join()
 }
@@ -256,16 +250,20 @@ export function collectDisposalStopTasks(options: {
   return stops
 }
 
+/**
+ * Begins every pending fence on suspension. `report` receives each fence that fails with its
+ * failure, so the caller can leave a fence another owner reports to that owner.
+ */
 export function runSuspendFences(
   pids: Iterable<number>,
   quiesce: (pid: number) => void | Promise<void>,
   fences: Map<number, Promise<void>>,
-  report: (error: unknown) => void,
+  report: (fence: Promise<void>, error: unknown) => void,
 ): void {
   for (const pid of pids) {
     try {
       const pending = quiesce(pid)
-      if (pending) void pending.catch(report)
+      if (pending) void pending.catch((error) => report(pending, error))
     } catch (error) {
       fences.set(pid, Promise.reject(error))
     }
@@ -569,6 +567,7 @@ export interface BrokerDisposalContext {
     failed: Set<ProcessController>,
   ) => Promise<void>[]
   readonly disposePipes: () => void
+  readonly joinSharedGuests: () => Promise<void>
   readonly imageStops: () => Iterable<number>
   readonly finalizeProcess: (pid: number) => Promise<void>
   readonly observationOwners: () => Iterable<NativeObservationOwner>
@@ -623,6 +622,7 @@ export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promis
     errors.push(error)
   }
   await finalizeDisposedStops(ctx.imageStops(), ctx.finalizeProcess, errors)
+  await ctx.joinSharedGuests()
   await stopObservationOwners(ctx.observationOwners(), errors)
   ctx.retireDisposedControllers(failedControllers, errors)
   const unsettled = ctx.unsettledGroupMembers()

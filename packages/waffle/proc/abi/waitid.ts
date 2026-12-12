@@ -8,7 +8,7 @@ import {
 import { type ControlCells, controlLoad, controlWait } from "../control.js"
 import { SigchldCode } from "../directory/admission.js"
 import {
-  collectDirectoryProcess,
+  collectWaitedProcess,
   directoryProcesses,
   directoryState,
   isCollectedProcess,
@@ -121,7 +121,7 @@ function tryConsumeDirectoryChild(
     controlLoad(child.jobConfirmed) !== 0
   ) {
     const handle = { directory, slot: child.slot, pid: child.pid }
-    const exit = nowait ? peekConfirmedDirectoryProcess(handle) : collectDirectoryProcess(handle)
+    const exit = nowait ? peekConfirmedDirectoryProcess(handle) : collectWaitedProcess(handle)
     if (exit) {
       if (!nowait) onReaped()
       return waitIdResultFromExit(child.processIdentity.pid, exit)

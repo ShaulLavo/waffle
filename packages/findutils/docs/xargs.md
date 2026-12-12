@@ -48,8 +48,7 @@ until runtime disposal; assertions separately require no surviving xargs-owned
 jobs, child PIDs or leaked parent descriptors.
 
 The qualification command does not rebuild find, another program family, the
-runtime network module or the SDK. The reusable `findutils-xargs.yml` workflow restores the shared network artifact,
-caches the pinned SDK and patched libc, and runs the WASI/type checks. Root CI
-calls it after the network producer; native/source/route checks stay in the
-existing programs job, without duplicate execution. Historical Bash receipts and oracle fixtures
+runtime network module or the SDK. The programs job in root CI restores the shared network artifact,
+caches the pinned SDK and patched libc, and runs the WASI/type checks next to
+the native/source/route checks, without duplicate execution. Historical Bash receipts and oracle fixtures
 under `provenance/bash` stay unchanged.

@@ -36,7 +36,7 @@ import {
   encodeSlotDescription,
   packGenerationStep,
 } from "./slot-description.js"
-import { decodePathBytes } from "../../core/path-bytes.js"
+import { decodePathBytes, writePathBytes } from "../../core/path-bytes.js"
 import { OfdResourceKind } from "../kernel/ofd.js"
 import type { EndpointRelease, PipeRingBinding, TerminalBinding } from "../kernel/endpoint-holds.js"
 
@@ -115,6 +115,11 @@ export async function dispatchPhase2Op(
     case VfsOpcode.GETCWD:
       await handleGetcwd(host, context)
       return true
+    case VfsOpcode.SYSTEM_INFO: {
+      const { cpus, release } = host.processTable.systemInfo
+      host.finishOk(BigInt(cpus), writePathBytes(release, host.getPayloadView()))
+      return true
+    }
     case VfsOpcode.UMASK:
       host.finishOk(BigInt(host.processTable.exchangeUmask(context, Number(req.arg0 & 0o777n))), 0)
       return true
@@ -199,6 +204,11 @@ function handleInstallEndpoint(
 ): void {
   const proc = host.processTable.requireProcess(context)
   const exact = (req.flags & EndpointInstallFlag.EXACT_FD) !== 0
+  const target = exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined
+  if (req.flags & EndpointInstallFlag.VACANT_ONLY) {
+    if (target === undefined) throw new VfsErrnoError(Errno.EINVAL, "Missing endpoint target")
+    if (proc.fds.get(target)) throw new VfsErrnoError(Errno.EEXIST, "Descriptor already open")
+  }
   const kind = (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue
   const endpointId = Number(BigInt.asUintN(32, req.arg0))
   const fd = proc.fds.installEndpoint(
@@ -211,7 +221,7 @@ function handleInstallEndpoint(
       grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
       ...installPayload(kind, endpointId, req.flags, req.payload, context),
     },
-    exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
+    target,
   )
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()))
 }

@@ -32,7 +32,7 @@ const WaitResult = {
   TRAP: -1,
 } as const
 const TRAP = WaitResult.TRAP
-export interface CapturedWaitRegistration extends WaitRegistration {
+interface CapturedWaitRegistration extends WaitRegistration {
   readonly buffer: SharedArrayBuffer
 }
 /** How the image around a supervised wait takes part in stops. */

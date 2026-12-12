@@ -1,12 +1,31 @@
 import { expect, test } from "bun:test"
 import { NetHelper, NetNamespace } from "../browser/net/helper.js"
+import { ProcessError } from "../core/control/errors.js"
 import { NetHost } from "../browser/net/host.js"
-import { AGAIN, BADF, ERROR, OK, UNSUPPORTED, type NetRequest } from "../browser/net/protocol.js"
+import {
+  AGAIN,
+  BADF,
+  ERROR,
+  OK,
+  UNSUPPORTED,
+  advanceReadCount,
+  READ_COUNT_BYTES,
+  READ_DISCARDED,
+  type NetRequest,
+} from "../browser/net/protocol.js"
+import {
+  CONTROL_GRANT_STATE_BYTES,
+  consumedControlBytes,
+  createSharedControlAllocator,
+  installSharedControlAllocator,
+} from "../memory/control.js"
+import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js"
 import { createRing, RingReader } from "../browser/net/ring.js"
 
 function peer(namespace: NetNamespace) {
   const ring = createRing()
   const requests: unknown[] = []
+  const counters: SharedArrayBuffer[] = []
   const replies: number[][] = []
   const helper = new NetHelper(
     ring,
@@ -22,6 +41,7 @@ function peer(namespace: NetNamespace) {
       const captured: { [field: string]: unknown; reply?: unknown } = { ...request }
       delete captured.reply
       requests.push(captured)
+      if ("read" in request && request.read) counters.push(request.read)
       helper.handle(request)
       if ("reply" in request) replies.push(Array.from(new Int32Array(request.reply)))
     },
@@ -31,6 +51,7 @@ function peer(namespace: NetNamespace) {
   return {
     ring,
     requests,
+    counters,
     replies,
     helper,
     host,
@@ -105,17 +126,26 @@ test("literal TCP requests, reply cells, ring records, JSON and guest handles st
     expect(client.host.close(1)).toBe(-3)
     expect(server.requests).toEqual([
       { type: "tcp-listen", id: 1, host: "127.0.0.1", port: 32158 },
-      { type: "tcp-accept", id: 1073741824, listener: 1 },
+      { type: "tcp-accept", id: 1073741824, listener: 1, read: expect.any(SharedArrayBuffer) },
       { type: "tcp-read", id: 1073741824, bytes: 65536 },
       { type: "tcp-read", id: 1073741824, bytes: 1 },
     ])
     expect(client.requests).toEqual([
-      { type: "tcp-connect", id: 1, host: "127.0.0.1", port: 32158 },
+      {
+        type: "tcp-connect",
+        id: 1,
+        host: "127.0.0.1",
+        port: 32158,
+        read: expect.any(SharedArrayBuffer),
+      },
       { type: "tcp-write", id: 1, data },
       { type: "shutdown", id: 1 },
       { type: "close", id: 1 },
     ])
-    expect(server.replies).toEqual([[1, 0, 32158]])
+    expect(server.replies).toEqual([
+      [1, 0, 32158],
+      [1, 0, 0],
+    ])
     expect(client.replies).toEqual([
       [1, 0, 49152],
       [1, 65537, 0],
@@ -128,6 +158,96 @@ test("literal TCP requests, reply cells, ring records, JSON and guest handles st
       '{"name":"Error","message":"loopback TCP: ECONNREFUSED","code":"ECONNREFUSED"}',
     )
     expect(server.replies.at(-1)).toEqual([1, -11, 0])
+  } finally {
+    server.close()
+    client.close()
+    namespace.dispose()
+  }
+})
+
+test("connect and accept charge both read counters to the guest control grant", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(256 * 1024 * 1024),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  })
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
+  const ticket = reservations.admit({
+    pid: 1,
+    executable: "tcp",
+    guest: { kind: "declared", memories: [] },
+    group: "none",
+    connection: false,
+    controls: true,
+  })
+  const launched = ticket.launched()
+  const namespace = await NetNamespace.create()
+  const server = peer(namespace)
+  const client = peer(namespace)
+  const receipts = new Set<SharedArrayBuffer>()
+  const restore = installSharedControlAllocator(
+    createSharedControlAllocator(ticket.control, (buffer) => {
+      receipts.add(buffer)
+      launched.controlAllocated(buffer)
+    }),
+  )
+  try {
+    const listener = server.host.listen("127.0.0.1", 32162)
+    const conn = client.host.connect("127.0.0.1", 32162)
+    await published(server.ring, 1)
+    const deny = installSharedControlAllocator(() => {
+      throw new Error("no control budget")
+    })
+    try {
+      expect(() => server.host.accept(listener)).toThrow("no control budget")
+    } finally {
+      deny()
+    }
+    const accepted = server.host.accept(listener)
+    expect(accepted).toBeGreaterThan(0)
+    const counters = client.counters.concat(server.counters)
+    expect(new Set(counters).size).toBe(2)
+    for (const cell of counters) {
+      expect(cell.byteLength).toBe(READ_COUNT_BYTES)
+      expect(receipts.has(cell)).toBe(true)
+    }
+    const charged = consumedControlBytes(ticket.control)
+    server.host.close(accepted)
+    client.host.close(conn)
+    expect(consumedControlBytes(ticket.control)).toBe(charged)
+    launched.stopped()
+    expect(reservations.snapshot().debtBytes).toBe(charged)
+  } finally {
+    restore()
+    server.close()
+    client.close()
+    namespace.dispose()
+    launched.stopped()
+    reservations.dispose()
+  }
+})
+
+test("a discarded byte can never match the wrapped delivery count", async () => {
+  const wrap = 2 ** 31
+  expect(advanceReadCount(wrap - 2, 3)).toBe(1)
+  expect(advanceReadCount(wrap - 1, 1)).toBe(0)
+  const namespace = await NetNamespace.create()
+  const server = peer(namespace)
+  const client = peer(namespace)
+  try {
+    const listener = server.host.listen("127.0.0.1", 32163)
+    const conn = client.host.connect("127.0.0.1", 32163)
+    await published(server.ring, 1)
+    const accepted = server.host.accept(listener)
+    const read = new Int32Array(server.counters[0]!)
+    Atomics.store(read, 0, wrap - 1)
+    expect(client.host.write(conn, new Uint8Array([1, 2]))).toBe(2)
+    await published(server.ring, 2)
+    expect(server.host.read(accepted, 1)).toEqual(new Uint8Array([1]))
+    expect(Atomics.load(read, 0)).toBe(0)
+    server.host.shutdownRead(accepted)
+    expect(Atomics.load(read, 0)).toBe(READ_DISCARDED)
+    expect(advanceReadCount(0, 2 * wrap)).not.toBe(READ_DISCARDED)
   } finally {
     server.close()
     client.close()
@@ -190,6 +310,51 @@ test("literal writable ring event releases credit and revocation drops queued pu
     await Promise.resolve()
     expect(new RingReader(server.ring).generation()).toBe(generation)
     expect(client.host.write(1, new Uint8Array([2]))).toBe(-1)
+  } finally {
+    server.close()
+    client.close()
+    namespace.dispose()
+  }
+})
+
+test("connect and accept admit only a read count and keep the same child on refusal", async () => {
+  const namespace = await NetNamespace.create()
+  const server = peer(namespace)
+  const client = peer(namespace)
+  const received: SharedArrayBuffer[] = []
+  function admit(limit: number, run: () => number) {
+    const grant = {
+      kind: "bounded" as const,
+      limit,
+      state: new SharedArrayBuffer(CONTROL_GRANT_STATE_BYTES),
+    }
+    const restore = installSharedControlAllocator(
+      createSharedControlAllocator(grant, (buffer) => received.push(buffer)),
+    )
+    try {
+      return run()
+    } finally {
+      restore()
+      expect(consumedControlBytes(grant)).toBe(limit === READ_COUNT_BYTES ? limit : 0)
+    }
+  }
+  try {
+    const listener = server.host.listen("localhost", 0)
+    const connect = () => client.host.connect("localhost", server.host.localPort(listener))
+    expect(() => admit(READ_COUNT_BYTES - 1, connect)).toThrow(ProcessError)
+    expect(received).toEqual([])
+    expect(client.requests).toEqual([])
+    expect(admit(READ_COUNT_BYTES, connect)).toBe(1)
+    await published(server.ring, 1)
+    const accept = () => server.host.accept(listener)
+    const before = server.requests.length
+    expect(() => admit(READ_COUNT_BYTES - 1, accept)).toThrow(ProcessError)
+    expect(server.requests).toHaveLength(before)
+    expect(received).toHaveLength(1)
+    expect(admit(READ_COUNT_BYTES, accept)).toBeGreaterThan(0)
+    expect(received).toHaveLength(2)
+    expect(received[0]).toBe(client.counters[0])
+    expect(received[1]).toBe(server.counters[0])
   } finally {
     server.close()
     client.close()

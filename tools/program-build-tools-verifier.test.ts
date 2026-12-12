@@ -109,6 +109,96 @@ for (const [description, limits] of [
   })
 }
 
+const SHARED_CAPPED_LIMITS = 3
+const UNSHARED_CAPPED_LIMITS = 1
+
+// A wasm32-wasip1-threads guest: the scanner's two probes, `wasi.thread-spawn`, one imported
+// `env.memory` and a defined scanner function exported as `wasi_thread_start`.
+function threadedModuleBytes(
+  options: { limits?: number; maximum?: number; threadStart?: boolean } = {},
+) {
+  const memory = text("env").concat(
+    text("memory"),
+    [2, options.limits ?? SHARED_CAPPED_LIMITS, 1],
+    integer(options.maximum ?? 4096),
+  )
+  const functions = ["fd_prestat_get", "fd_fdstat_get"].map((name) =>
+    text("wasi_snapshot_preview1").concat(text(name), [0, 0]),
+  )
+  const spawn = text("wasi").concat(text("thread-spawn"), [0, 0])
+  const imports = [4].concat(...functions, spawn, memory)
+  const names = [3].concat(
+    [0],
+    text("__wasi_fd_prestat_get"),
+    [1],
+    text("__wasi_fd_fdstat_get"),
+    [3],
+    text("__wasilibc_populate_preopens"),
+  )
+  const exports = options.threadStart === false ? [] : [1].concat(text("wasi_thread_start"), [0, 3])
+  return new Uint8Array(
+    [0, 97, 115, 109, 1, 0, 0, 0].concat(
+      section(1, [1, 0x60, 0, 0]),
+      section(2, imports),
+      section(3, [1, 0]),
+      exports.length ? section(7, exports) : [],
+      section(10, [1, 6, 0, 0x10, 0, 0x10, 1, 0x0b]),
+      section(0, text("name").concat(section(1, names))),
+    ),
+  )
+}
+
+test("a threads guest imports one shared capped env.memory and carries the wasi-threads ABI", () => {
+  fixture((path, sdk) => {
+    const target = "wasm32-wasip1-threads"
+    writeFileSync(path, threadedModuleBytes())
+    verifyWasiGuest(path, { sdk, target })
+    assert.throws(() => verifyWasiGuest(path, { sdk }), /guest memory must not be imported/)
+    writeFileSync(path, threadedModuleBytes({ maximum: 8192 }))
+    assert.throws(() => verifyWasiGuest(path, { sdk, target }), /guest memory cap changed/)
+    writeFileSync(path, threadedModuleBytes({ limits: UNSHARED_CAPPED_LIMITS }))
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, target }),
+      /threaded guest memory must be shared with a maximum/,
+    )
+    writeFileSync(path, threadedModuleBytes({ threadStart: false }))
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, target }),
+      /threaded guest must export wasi_thread_start/,
+    )
+    writeFileSync(path, moduleBytes(4096))
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, target }),
+      /threaded guest must not define a memory/,
+    )
+  })
+})
+
+test("a lower threaded cap is exact and cannot raise the program ceiling", () => {
+  fixture((path, sdk) => {
+    const target = "wasm32-wasip1-threads"
+    const threadMaximumPages = 512
+    const recipe = { sdk, target, threadMaximumPages } as const
+    writeFileSync(path, threadedModuleBytes({ maximum: threadMaximumPages }))
+    verifyWasiGuest(path, recipe)
+    assert.throws(() => verifyWasiGuest(path, { sdk, target }), /guest memory cap changed/)
+    for (const maximum of [256, 4096]) {
+      writeFileSync(path, threadedModuleBytes({ maximum }))
+      assert.throws(() => verifyWasiGuest(path, recipe), /guest memory cap changed/)
+    }
+    writeFileSync(path, threadedModuleBytes({ maximum: 8192 }))
+    assert.throws(
+      () => verifyWasiGuest(path, { ...recipe, threadMaximumPages: 8192 }),
+      /invalid threaded cap/,
+    )
+    writeFileSync(path, moduleBytes(4096))
+    assert.throws(
+      () => verifyWasiGuest(path, { sdk, threadMaximumPages }),
+      /requires a threads target/,
+    )
+  })
+})
+
 test("deadstripped libc is accepted only when no filesystem imports remain", () => {
   fixture((path, sdk) => {
     writeFileSync(
@@ -540,7 +630,7 @@ function forkBinaryModule(options: {
     .map((name) => text("runtime_proc").concat(text(name), [0, importTypeOf(name)]))
     .concat(extraRawImports.map((entry) => Array.from(entry)))
   const imports = integer(importEntries.length).concat(...importEntries)
-  const tableSection = includeTable ? section(4, [1, 0x70, 0, 1]) : []
+  const tableSection = includeTable ? section(4, [1, 0x70, 1, 1, 1]) : []
   const globals: number[] = []
   for (let index = 0; index < mutableGlobals; index++) {
     globals.push(0x7f, 1, 0x41, 0x80, 0x80, 0x04, 0x0b) // i32.const 65536

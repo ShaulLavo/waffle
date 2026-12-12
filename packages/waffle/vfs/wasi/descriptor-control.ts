@@ -239,6 +239,7 @@ export function createVfsDescriptorControl(
       }
       return requirements.length === 0 ? run() : client.withGrantRights(requirements, run)
     },
+    rerunReplaced: (call, args) => client.rerunReplaced(call, args),
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
     releaseHandles: (handles) => host.releaseOpenHandles(handles),
@@ -275,7 +276,7 @@ export function createVfsDescriptorControl(
         return bindingFor(srcHandle, target, undefined, description)
       })
     },
-    installEndpoint: (endpoint, grant, cloexec, targetFd) =>
+    installEndpoint: (endpoint, grant, cloexec, targetFd, vacantOnly = false) =>
       slotCall(() => {
         const description = installWithCursor(host, endpoint, (cursor) =>
           installEndpointSlot(client, {
@@ -285,6 +286,7 @@ export function createVfsDescriptorControl(
             cloexec,
             grant,
             ...(targetFd === undefined ? {} : { targetFd }),
+            vacantOnly,
             ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
             ...(heldTerminal(endpoint) ? { held: true } : {}),
             ...(endpoint.viaCtty ? { viaCtty: true } : {}),

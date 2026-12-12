@@ -269,7 +269,8 @@ export const VfsOpcode = {
   NARROW_GRANT: 74,
   /**
    * Install a direct-plane endpoint slot at the calling process's lowest free fd, or with
-   * `EndpointInstallFlag.EXACT_FD` at fd `arg0 >> 32`, replacing any slot there: kind
+   * `EndpointInstallFlag.EXACT_FD` at fd `arg0 >> 32`. An occupied target is replaced unless
+   * `VACANT_ONLY` requests an atomic refusal with EEXIST. The endpoint kind is
    * `flags & EndpointInstallFlag.KIND_MASK` (`SlotKind.PIPE`, `TTY` or `DEVICE`), endpoint
    * `arg0 & 0xffffffff` (`0` for a pipe end asks the kernel to allocate one), WASI grant base
    * `arg1` and inheriting `arg2`, which the kernel bounds by what the kind can serve. `res` is the
@@ -313,10 +314,54 @@ export const VfsOpcode = {
    * permission bits `arg1`, under the caller's umask. `ROOTED` resolves it as `MKDIR_AT` does.
    */
   MKFIFO_AT: 80,
+  /** No arguments. The online CPU count in `res` and the UTF-8 kernel release in the payload. */
+  SYSTEM_INFO: 81,
 } as const
 
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode)
+
+/**
+ * Whether a request with `opcode` and `flags` changes nothing another request can observe: it reads
+ * a slot, a file's bytes at an offset, a directory page by cookie or the namespace. Every other
+ * request is a side effect. A switch rather than a module-level set, so bundles that never classify
+ * requests, such as the kernel Worker, drop it.
+ */
+function readOnlyRequest(opcode: number, flags: number): boolean {
+  switch (opcode) {
+    case VfsOpcode.FSTAT:
+    case VfsOpcode.PREAD:
+    case VfsOpcode.GETCWD:
+    case VfsOpcode.SYSTEM_INFO:
+    case VfsOpcode.POLL:
+    case VfsOpcode.READDIR_FD:
+    case VfsOpcode.PROBE:
+    case VfsOpcode.REALPATH:
+    case VfsOpcode.STAT_AT:
+    case VfsOpcode.READLINK_AT:
+    case VfsOpcode.ACCESS_AT:
+    case VfsOpcode.DESCRIBE_SLOT:
+      return true
+    case VfsOpcode.FCNTL_FD:
+      return flags === FcntlFdCmd.F_GETFD || flags === FcntlFdCmd.F_GETFL
+    case VfsOpcode.ENDPOINT_IO:
+      return flags === EndpointIoOp.POLL || flags === EndpointIoOp.TELL
+    default:
+      return false
+  }
+}
+
+/**
+ * Whether a completed request with `opcode` and `flags` that answered `errno` may have changed
+ * state another request can observe (a file's bytes or offset, the namespace, a slot, a lock). A
+ * request that failed acted on nothing, except `CLOSE_MANY`, which closes every slot it can before
+ * it answers the first failure. A call whose requests changed nothing can run again from the
+ * start and answer as if it began later.
+ */
+export function requestChangedState(opcode: number, flags: number, errno: number): boolean {
+  if (errno !== ERRNO_NONE && opcode !== VfsOpcode.CLOSE_MANY) return false
+  return !readOnlyRequest(opcode, flags)
+}
 
 /** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
 export const READDIR_HAS_MORE_BIT = 1n << 32n
@@ -450,6 +495,8 @@ export const EndpointInstallFlag = objectFreeze({
   HELD: 0x80,
   /** A terminal opened through `/dev/tty`: the slot's description keeps that identity. */
   VIA_CTTY: 0x100,
+  /** An exact install must leave a slot won by another lane untouched. */
+  VACANT_ONLY: 0x200,
 } as const)
 
 /**

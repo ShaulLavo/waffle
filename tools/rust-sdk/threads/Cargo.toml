@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "waffle-threads"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libc = { version = "=0.2.189", default-features = false }
+
+[build-dependencies]
+cc = "=1.10.0"
+
+[profile.release]
+opt-level = "z"
+strip = "debuginfo"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

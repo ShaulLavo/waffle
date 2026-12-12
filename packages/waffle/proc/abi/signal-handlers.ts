@@ -27,6 +27,8 @@ import {
   checkedSignalNumber,
   clearTimerPendingBit,
   defaultSignalTerminates,
+  fixedSignalMask,
+  isCatchableSignal,
   isJobControlSignal,
   isLocalSignalScopeFor,
   JOB_CONTROL_SIGNALS_MASK,
@@ -35,6 +37,7 @@ import {
   signalDisposition,
   signalMask,
   SignalMaskHow,
+  SignalClaim,
   signalPending,
   stopsByDefault,
   takeSignalWithInfo,
@@ -168,7 +171,7 @@ export function isSignalImportName(name: string): name is SignalImportName {
 interface ManagedSignalService {
   kill(pid: number, signal: number): void
   defaultSignal(pid: number, signal: number): void
-  signalDisposition?(pid: number, signal: number, mode: number): void
+  signalDisposition?(pid: number, signal: number, mode: number): number
   signalMask?(pid: number, how: number, set?: bigint): bigint
   claimTimerSignal?(pid: number, signo: number): ClaimedTimerSignal | null
 }
@@ -182,7 +185,11 @@ export interface ManagedSignalBackendOptions {
   readonly park?: Int32Array
   readonly wake?: Int32Array
   readonly wait?: (milliseconds: number, word: ControlCells, expected: number) => void
-  readonly threadMember?: boolean
+  /**
+   * Which pending signals the image takes. An image other than its process's main image takes no
+   * catchable signal: it blocks every one, raises none, and cannot claim or wait for one.
+   */
+  readonly signalClaim?: SignalClaim
   readonly inChildMode: () => boolean
   readonly hasPendingLanding: () => boolean
   readonly assertNotLanding: () => void
@@ -195,6 +202,16 @@ export interface ManagedSignalBackendOptions {
   readonly runResult: (operation: () => number) => number
   readonly exitWasi: (status: number) => never
   readonly exitSignal: (signal: number) => never
+}
+
+/**
+ * `signal_mask` for an image that takes no catchable signal: its mask always blocks every one, so
+ * blocking more changes nothing and unblocking any is `EINVAL`.
+ */
+function processWideMask(baseHow: number, set: bigint | undefined, old?: DataView): number {
+  const mask = fixedSignalMask(baseHow, set)
+  if (old) dataViewSetBigUint64(old, 0, mask, true)
+  return 0
 }
 
 function applyManagedMaskSet(
@@ -249,6 +266,8 @@ export function createManagedSignalBackend(
   const dispatchIfDeliverable = (): void => {
     if (!host.hasPendingLanding()) host.dispatcher?.dispatchPendingSignals()
   }
+  const member = host.signalClaim === SignalClaim.MEMBER
+  const processWide = (host.signalClaim ?? SignalClaim.MAIN) !== SignalClaim.MAIN
 
   const defaultSignal = (signal: number): number => {
     checkedSignalNumber(signal)
@@ -360,9 +379,21 @@ export function createManagedSignalBackend(
   const interrupted = (): number => {
     host.parkIfStopped?.()
     host.checkFatal()
+    if (processWide) return 0
     const claimed = claimNextSignal()
     host.checkFatal()
     return claimed ? claimed.signal : 0
+  }
+
+  /**
+   * Only a shared-memory thread forwards raised job-control signals to its process.
+   * An own-memory member discards every directed catchable signal.
+   */
+  const raiseProcessWide = (sig: number): number => {
+    if (member || !isJobControlSignal(sig)) return 0
+    host.service.kill(host.pid, sig)
+    host.afterJobControlAction()
+    return 0
   }
 
   const signal = (sig: number, mode: number): number =>
@@ -370,9 +401,15 @@ export function createManagedSignalBackend(
       checkedSignalNumber(sig)
       const parsed = parseSignalMode(sig, mode)
       if (!parsed) return -ProcessErrno.INVAL
+      if (member && parsed.baseMode !== RuntimeSignalMode.RAISE) {
+        if (parsed.baseMode !== RuntimeSignalMode.QUERY) return -ProcessErrno.INVAL
+        return host.service.signalDisposition?.(host.pid, sig, parsed.baseMode) ?? -ENOSYS
+      }
       if (parsed.baseMode === RuntimeSignalMode.QUERY) {
         return signalDisposition(host.signalView.signals.signalState, sig)
       }
+      if (processWide && parsed.baseMode === RuntimeSignalMode.RAISE && isCatchableSignal(sig))
+        return raiseProcessWide(sig)
       if (!host.inChildMode() && isJobControlSignal(sig)) {
         return jobControlSignal(sig, parsed.baseMode)
       }
@@ -428,7 +465,6 @@ export function createManagedSignalBackend(
 
   const signalMaskImport = (how: number, setPtr: number, oldPtr: number): number =>
     host.runResult(() => {
-      if (host.threadMember) return -ENOSYS
       host.checkFatal()
       const noDispatch = (how & RuntimeSigmaskFlags.NO_DISPATCH) !== 0
       const baseHow = how & ~RuntimeSigmaskFlags.NO_DISPATCH
@@ -445,6 +481,7 @@ export function createManagedSignalBackend(
       const old = oldPtr === 0 ? undefined : host.view(oldPtr, SIGSET_BYTES)
       const set =
         setPtr === 0 ? undefined : dataViewGetBigUint64(host.view(setPtr, SIGSET_BYTES), 0, true)
+      if (processWide) return processWideMask(baseHow, set, old)
       const { result } = applyManagedMaskSet(host, baseHow, set, oldPtr, old, defaultSignal)
       if (result !== 0) return result
       if (set !== undefined && !noDispatch) dispatchIfDeliverable()
@@ -453,7 +490,7 @@ export function createManagedSignalBackend(
 
   const claimSignal = (infoPtr: number): number =>
     host.runResult(() => {
-      if (host.threadMember) return -ENOSYS
+      if (processWide) return -ProcessErrno.INVAL
       // Validate output span before consuming any signal.
       host.view(infoPtr, RAW_SIGINFO_BYTES)
       host.parkIfStopped?.()
@@ -484,7 +521,7 @@ export function createManagedSignalBackend(
 
   const sigsuspend = (maskPtr: number, maskLen: number): number =>
     host.runResult(() => {
-      if (host.threadMember) return -ENOSYS
+      if (processWide) return -ProcessErrno.INVAL
       const len = maskLen >>> 0
       if (len !== 0 && len !== SIGSET_BYTES) return -ProcessErrno.INVAL
       host.checkFatal()
@@ -549,7 +586,7 @@ export function createManagedSignalBackend(
         dataViewSetBigUint64(
           host.view(ptr, SIGSET_BYTES),
           0,
-          blockedPendingSignals(host.signalView.signals.signalState),
+          member ? 0n : blockedPendingSignals(host.signalView.signals.signalState),
           true,
         )
         return 0

@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { ProcessABI } from "../proc/abi.js"
+import { Signal } from "../proc/types.js"
 import { TestVfs } from "./vfs-test-fs.js"
 import { TaggedCells, controlLoad } from "../proc/control.js"
 import { outcomeWord, readOutcome } from "../proc/outcome.js"
+import { RuntimeSignalMode } from "../proc/abi/signal-handlers.js"
 import {
+  CATCHABLE_SIGNALS_MASK,
+  SignalClaim,
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
   SignalDisposition,
@@ -345,7 +349,10 @@ test("a spawned child inherits the parent's mask with default dispositions", () 
   expect(controlLoad(child, 15)).toBe(DEFAULT)
 })
 
-function processABI(threadMember: boolean) {
+function processABI(
+  signalClaim: SignalClaim = SignalClaim.MAIN,
+  kill?: (pid: number, signal: number) => void,
+) {
   const signals = transport()
   const memory = new WebAssembly.Memory({ initial: 1 })
   const descriptors = new DescriptorTable()
@@ -359,7 +366,7 @@ function processABI(threadMember: boolean) {
     fs: new TestVfs(),
     pid: 1,
     signals,
-    threadMember,
+    signalClaim,
     service: {
       cwd: unused,
       startStatus: unused,
@@ -369,7 +376,7 @@ function processABI(threadMember: boolean) {
       wait: unused,
       waitid: unused,
       childExited: unused,
-      kill: unused,
+      kill: kill ?? unused,
       killJob: unused,
       jobOf: unused,
       defaultSignal: unused,
@@ -379,7 +386,7 @@ function processABI(threadMember: boolean) {
 }
 
 test("runtime_proc.signal mode 5 reads the kernel disposition", () => {
-  const f = processABI(false)
+  const f = processABI()
   try {
     expect(f.abi.imports.signal!(15, 5)).toBe(DEFAULT)
     setSignalDisposition(f.signals.signalState, 15, IGNORE)
@@ -396,13 +403,15 @@ test("runtime_proc.signal mode 5 reads the kernel disposition", () => {
   }
 })
 
-test("signal_mask answers ENOSYS on a typed-thread member's row and leaves the mask alone", () => {
-  const member = processABI(true)
-  const leader = processABI(false)
+test("a member always blocks catchable signals and cannot write the leader mask", () => {
+  const member = processABI(SignalClaim.MEMBER)
+  const leader = processABI()
   try {
     member.words[1] = set(2)
-    expect(member.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(-52)
-    expect(member.abi.imports.signal_mask!(BLOCK, 0, 16)).toBe(-52)
+    expect(member.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(0)
+    expect(member.abi.imports.signal_mask!(BLOCK, 0, 16)).toBe(0)
+    expect(member.words[2]).toBe(CATCHABLE_SIGNALS_MASK)
+    expect(member.abi.imports.signal_mask!(UNBLOCK, 8, 16)).toBe(EINVAL)
     expect(signalMask(member.signals.signalState)).toBe(0n)
     leader.words[1] = set(2)
     expect(leader.abi.imports.signal_mask!(BLOCK, 8, 16)).toBe(0)
@@ -411,5 +420,77 @@ test("signal_mask answers ENOSYS on a typed-thread member's row and leaves the m
   } finally {
     member.descriptors.dispose()
     leader.descriptors.dispose()
+  }
+})
+
+// A thread other than its process's main image takes no catchable signal (SignalClaim.PROCESS_WIDE).
+const SIGUSR1 = 10
+const SIGKILL = 9
+const EINVAL = -28
+const MASK_IN = 8
+const MASK_OUT = 16
+const SIGINFO_OUT = 64
+
+test("a thread image's mask blocks every catchable signal and cannot unblock one", () => {
+  const thread = processABI(SignalClaim.PROCESS_WIDE)
+  try {
+    const mask = (how: number, value?: bigint) => {
+      if (value !== undefined) thread.words[MASK_IN / 8] = value
+      return thread.abi.imports.signal_mask!(how, value === undefined ? 0 : MASK_IN, MASK_OUT)
+    }
+    expect(mask(BLOCK)).toBe(0)
+    expect(thread.words[MASK_OUT / 8]).toBe(CATCHABLE_SIGNALS_MASK)
+    expect(mask(BLOCK, set(SIGUSR1))).toBe(0)
+    expect(mask(SETMASK, CATCHABLE_SIGNALS_MASK)).toBe(0)
+    expect(mask(UNBLOCK, set(SIGKILL))).toBe(0)
+    expect(mask(UNBLOCK, set(SIGUSR1))).toBe(EINVAL)
+    expect(mask(SETMASK, set(SIGUSR1))).toBe(EINVAL)
+    // The process's own mask, which its main image owns, never changes.
+    expect(signalMask(thread.signals.signalState)).toBe(0n)
+  } finally {
+    thread.descriptors.dispose()
+  }
+})
+
+test.each([SignalClaim.PROCESS_WIDE, SignalClaim.MEMBER])(
+  "%s raises, claims and waits for no catchable signal",
+  (claim) => {
+    const thread = processABI(claim)
+    const main = processABI()
+    try {
+      for (const f of [thread, main])
+        setSignalDisposition(f.signals.signalState, SIGUSR1, HANDLE, f.signals.interrupt)
+      expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)
+      expect(controlLoad(thread.signals.signalState, SIGUSR1) & SIGNAL_PENDING).toBe(0)
+      // A signal sent to the process stays pending for its main image.
+      for (const f of [thread, main]) requestSignal(f.signals, SIGUSR1)
+      expect(thread.abi.imports.interrupted!()).toBe(0)
+      expect(thread.abi.imports.claim_signal!(SIGINFO_OUT)).toBe(EINVAL)
+      expect(thread.abi.imports.sigsuspend!(0, 0)).toBe(EINVAL)
+      expect(signalPending(thread.signals)).toBe(true)
+      expect(main.abi.imports.interrupted!()).toBe(SIGUSR1)
+    } finally {
+      thread.descriptors.dispose()
+      main.descriptors.dispose()
+    }
+  },
+)
+
+test("a thread image sends a raised job-control signal to its whole process", () => {
+  const sent: number[][] = []
+  const thread = processABI(SignalClaim.PROCESS_WIDE, (pid, signal) => {
+    sent.push([pid, signal])
+  })
+  try {
+    // A stop signal stops the whole process, as it stops a thread group; SIGCONT continues it.
+    const jobControl: number[] = [Signal.SIGTSTP, Signal.SIGTTIN, Signal.SIGTTOU, Signal.SIGCONT]
+    for (const signal of jobControl)
+      expect(thread.abi.imports.signal!(signal, RuntimeSignalMode.RAISE)).toBe(0)
+    expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)
+    expect(sent).toEqual(jobControl.map((signal) => [1, signal]))
+    for (const signal of jobControl.concat(SIGUSR1))
+      expect(controlLoad(thread.signals.signalState, signal) & SIGNAL_PENDING).toBe(0)
+  } finally {
+    thread.descriptors.dispose()
   }
 })

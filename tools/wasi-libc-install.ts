@@ -19,6 +19,8 @@ import { readDeterministicTarGzEntries } from "./tar-gz.ts"
 export const WASI_TARGETS = ["wasm32-wasip1", "wasm32-wasip1-threads"] as const
 export type WasiTarget = (typeof WASI_TARGETS)[number]
 export const DEFAULT_WASI_TARGET: WasiTarget = "wasm32-wasip1"
+/** The threads triple: one imported shared memory and the wasi-threads ABI. */
+export const WASI_THREADS_TARGET: WasiTarget = "wasm32-wasip1-threads"
 
 export function isWasiTarget(value: string): value is WasiTarget {
   return (WASI_TARGETS as readonly string[]).includes(value)
@@ -335,10 +337,9 @@ function publishDirectoryNoReplace(
       stdio: "pipe",
     })
   } catch (error) {
+    const output = error instanceof Error && "stderr" in error ? error.stderr : undefined
     const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String((error as { stderr?: unknown }).stderr ?? "").trim()
-        : ""
+      typeof output === "string" || Buffer.isBuffer(output) ? output.toString().trim() : ""
     if (/^(EEXIST|ENOTEMPTY)\b/.test(stderr)) {
       throw new Error(`Sysroot output path already exists: ${destination}`, { cause: error })
     }

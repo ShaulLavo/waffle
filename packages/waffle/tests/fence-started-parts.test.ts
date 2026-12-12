@@ -54,7 +54,6 @@ test("a process fence observes its adapter fence when a filesystem fence throws"
   let joined = 0
   const fence = buildProcessFence({
     revokeController() {},
-    threadFence: () => false,
     adapterQuiesce: () => laterRejection(adapter),
     controllerFilesystemFence() {
       throw thrown
@@ -71,19 +70,19 @@ test("a process fence observes its adapter fence when a filesystem fence throws"
   expect(joined).toBe(0)
 })
 
-test("a threaded process fence observes its thread parts when one throws", async () => {
-  const thrown = new Error("thread filesystem fence threw")
-  const adapter = new Error("thread adapter fence failed")
+// A threaded process takes the ordinary fence: its images' parts are the image filesystem fence.
+test("a process fence observes every part it began when its image filesystem fence throws", async () => {
+  const thrown = new Error("image filesystem fence threw")
+  const adapter = new Error("adapter fence failed")
+  const controller = new Error("controller filesystem fence failed")
   let joined = 0
   const fence = buildProcessFence({
     revokeController() {},
-    threadFence(pending) {
-      pending.push(laterRejection(adapter))
+    adapterQuiesce: () => laterRejection(adapter),
+    controllerFilesystemFence: () => laterRejection(controller),
+    imageFilesystemFence() {
       throw thrown
     },
-    adapterQuiesce: () => undefined,
-    controllerFilesystemFence: () => undefined,
-    imageFilesystemFence: () => undefined,
     joinCommandExec: () => {
       joined++
     },
@@ -99,7 +98,6 @@ test("a fence that begins nothing joins its command exec synchronously", () => {
   let joined = 0
   const fence = buildProcessFence({
     revokeController() {},
-    threadFence: () => false,
     adapterQuiesce: () => undefined,
     controllerFilesystemFence: () => undefined,
     imageFilesystemFence: () => undefined,

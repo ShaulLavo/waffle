@@ -1,3 +1,13 @@
+diff --git i/Cargo.toml w/Cargo.toml
+--- i/Cargo.toml
++++ w/Cargo.toml
+@@ -74,5 +74,6 @@
+ [features]
+ pcre2 = ["grep/pcre2"]
++wasi-threads = []
+ 
+ [profile.release]
+ debug = 1
 diff --git i/crates/cli/Cargo.toml w/crates/cli/Cargo.toml
 index 73bdb9c..919b09a 100644
 --- i/crates/cli/Cargo.toml
@@ -36,7 +46,7 @@ index 86d0a46..3eb3613 100644
          log::debug!("on non-{{Unix,Windows}}, assuming stdin is not readable");
          false
 diff --git i/crates/core/flags/hiargs.rs w/crates/core/flags/hiargs.rs
-index 3498b10..d4e09d6 100644
+index 3498b10..a0c8695 100644
 --- i/crates/core/flags/hiargs.rs
 +++ w/crates/core/flags/hiargs.rs
 @@ -114,6 +114,8 @@ impl HiArgs {
@@ -48,17 +58,21 @@ index 3498b10..d4e09d6 100644
          // If the sorting mode isn't supported, then we bail loudly. I'm not
          // sure if this is the right thing to do. We could silently "not sort"
          // as well. If we wanted to go that route, then we could just set
-@@ -1478,3 +1480,30 @@ binary detection is enabled and matching a NUL byte is impossible.",
+@@ -1478,3 +1480,33 @@ binary detection is enabled and matching a NUL byte is impossible.",
          msg
      }
  }
 +
 +#[cfg(target_os = "wasi")]
 +fn validate_wasi_options(low: &mut LowArgs) -> anyhow::Result<()> {
-+    anyhow::ensure!(
-+        low.threads.unwrap_or(1) <= 1,
-+        "WASI supports only one search thread; use --threads 1"
-+    );
++    #[cfg(not(feature = "wasi-threads"))]
++    {
++        anyhow::ensure!(
++            low.threads.unwrap_or(1) <= 1,
++            "WASI supports only one search thread; use --threads 1"
++        );
++        low.threads = Some(1);
++    }
 +    anyhow::ensure!(
 +        !matches!(low.mmap, MmapMode::AlwaysTryMmap),
 +        "WASI does not support --mmap; use --no-mmap"
@@ -75,7 +89,61 @@ index 3498b10..d4e09d6 100644
 +        low.hostname_bin.is_none(),
 +        "WASI does not support --hostname-bin subprocesses"
 +    );
-+    low.threads = Some(1);
 +    low.mmap = MmapMode::Never;
 +    Ok(())
 +}
+diff --git i/crates/ignore/src/walk.rs w/crates/ignore/src/walk.rs
+index f04f53a..884bf17 100644
+--- i/crates/ignore/src/walk.rs
++++ w/crates/ignore/src/walk.rs
+@@ -371,18 +371,15 @@ impl DirEntryRaw {
+         })
+     }
+ 
+-    // Placeholder implementation to allow compiling on non-standard platforms
+-    // (e.g. wasm32).
++    // Portable implementation for platforms without inode or Windows
++    // metadata, such as WASI. The parallel walker needs it.
+     #[cfg(not(any(windows, unix)))]
+     fn from_entry_os(
+         depth: usize,
+         ent: &fs::DirEntry,
+         ty: fs::FileType,
+     ) -> Result<DirEntryRaw, Error> {
+-        Err(Error::Io(io::Error::new(
+-            io::ErrorKind::Other,
+-            "unsupported platform",
+-        )))
++        Ok(DirEntryRaw { path: ent.path(), ty, follow_link: false, depth })
+     }
+ 
+     #[cfg(windows)]
+@@ -421,18 +418,22 @@ impl DirEntryRaw {
+         })
+     }
+ 
+-    // Placeholder implementation to allow compiling on non-standard platforms
+-    // (e.g. wasm32).
++    // Portable implementation for platforms without inode or Windows
++    // metadata, such as WASI. The parallel walker needs it.
+     #[cfg(not(any(windows, unix)))]
+     fn from_path(
+         depth: usize,
+         pb: PathBuf,
+         link: bool,
+     ) -> Result<DirEntryRaw, Error> {
+-        Err(Error::Io(io::Error::new(
+-            io::ErrorKind::Other,
+-            "unsupported platform",
+-        )))
++        let md = fs::metadata(&pb)
++            .map_err(|err| Error::Io(err).with_depth(depth).with_path(&pb))?;
++        Ok(DirEntryRaw {
++            path: pb,
++            ty: md.file_type(),
++            follow_link: link,
++            depth,
++        })
+     }
+ }
+ 
