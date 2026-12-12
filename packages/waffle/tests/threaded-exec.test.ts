@@ -14,3 +14,8 @@ for (const secondary of [false, true]) {
     expect(result.exit).toMatchObject({ kind: "exited", code: successorCode })
   }, 30000)
 }
+
+test("a parked main replaces three sleeping siblings and returns only the successor's status", async () => {
+  const { parkedExec } = await import("./fixtures/parked-exec.js")
+  expect(await parkedExec(3, () => () => true)).toBe(true)
+}, 30000)
