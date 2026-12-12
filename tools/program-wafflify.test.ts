@@ -17,7 +17,8 @@ import { createRuntime } from "@waffle-os/runtime"
 import { defineProgramPackage, installPrograms } from "@waffle-os/runtime/programs"
 import { ENOSYS } from "../packages/waffle/core/control/errno.ts"
 import { InterruptProfile } from "../packages/waffle/core/interrupt-profile.ts"
-import { FORK_PROFILE, WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
+import { ContinuationAbi } from "../packages/waffle/interrupt/continuation-abi.ts"
+import { WAFFLIFY_REVISION } from "../packages/waffle/interrupt/prepared.ts"
 import { rewriteInterrupts } from "../packages/waffle/interrupt/rewriter.ts"
 import { INTERRUPT_REWRITER_REVISION } from "../packages/waffle/interrupt/rewriter-internal.ts"
 import {
@@ -123,7 +124,7 @@ int main(void) {
 // A cold build downloads and verifies the pinned sysroot before linking the guest.
 test("a prepared continuation fork returns -1 with ENOSYS", { timeout: 300_000 }, async () => {
   const { bytes, step } = scratch(forkFixture)
-  assert.equal(step.receipt.fork, FORK_PROFILE)
+  assert.equal(step.receipt.fork, ContinuationAbi.fork_profile)
   const program = { path: "/bin/fork", source: async () => bytes, prepared: step.receipt }
   const runtime = createRuntime()
   try {
