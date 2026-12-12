@@ -107,7 +107,8 @@ export class ProcfsSource implements ProcfsHooks {
     const active = this.activity()
     for (const directory of this.directories.values()) {
       for (const row of this.rows.captureProcRows(directory, true)) {
-        const images = row.state === this.rows.ProcState.ZOMBIE ? undefined : active.get(row.context)
+        const images =
+          row.state === this.rows.ProcState.ZOMBIE ? undefined : active.get(row.context)
         totals.tasks += images?.tasks ?? 1
         if (row.state === this.rows.ProcState.RUNNING) totals.running += images?.running ?? 0
       }

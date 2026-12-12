@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import { TcpReplyCell, TcpReplyDone } from "../browser/net/net-constants.js"
 import { createRing, RingReader } from "../browser/net/ring.js"
-import { IMAGE_INACTIVE, PARK_LANE_BYTES, ParkLaneWord, parkLaneUserTicks } from "../core/control/park-lane.js"
+import {
+  IMAGE_INACTIVE,
+  PARK_LANE_BYTES,
+  ParkLaneWord,
+  parkLaneUserTicks,
+} from "../core/control/park-lane.js"
 import { RunState } from "../proc/directory/admission.js"
 import { VfsEngine } from "../vfs/engine.js"
 import { FsContextTable } from "../vfs/kernel/process-table.js"
@@ -27,13 +32,23 @@ async function machine() {
   const supervisor = new LaneSupervisor()
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable: table })
   cleanup.push(() => dispatcher.close())
-  const source = new ProcfsSource(table, undefined, undefined, clock, () => dispatcher.executionCounts())
+  const source = new ProcfsSource(table, undefined, undefined, clock, () =>
+    dispatcher.executionCounts(),
+  )
   cleanup.push(() => source.clear())
   const rows = procRows(1, 1)
-  table.createProcess({ context: 1, task: { taskPid: 1 }, caller: { ...ROOT_CALLER, contextKey: 1 } })
+  table.createProcess({
+    context: 1,
+    task: { taskPid: 1 },
+    caller: { ...ROOT_CALLER, contextKey: 1 },
+  })
   await source.setDirectory(1, rows.directory)
   const system = { clock, cpus: 2, memoryBytes: 65536, pidMax: 65536, release: "0.0.0" }
-  await engine.mount({ at: "/proc", driver: new ProcfsDriver(source, { system }), createMountPoint: true })
+  await engine.mount({
+    at: "/proc",
+    driver: new ProcfsDriver(source, { system }),
+    createMountPoint: true,
+  })
   const text = async (file: string) => {
     const fd = await engine.openPath(`/proc/${file}`, { access: "read" }, ROOT_CALLER)
     try {

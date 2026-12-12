@@ -13,10 +13,21 @@ interface Request {
 
 self.onmessage = ({ data }: MessageEvent<Request>) => {
   const { laneId, lane, ring, time } = data
-  const host = new NetHost(ring, (message) => {
-    if (message.type === NetRequestType.TCP_CONNECT) self.postMessage(message.reply)
-  }, undefined, { shared: true })
-  const finish = startWorkerClock(lane, laneId, new SharedArrayBuffer(OWNER_DOORBELL_BYTES), undefined, () => Atomics.load(time, 0))
+  const host = new NetHost(
+    ring,
+    (message) => {
+      if (message.type === NetRequestType.TCP_CONNECT) self.postMessage(message.reply)
+    },
+    undefined,
+    { shared: true },
+  )
+  const finish = startWorkerClock(
+    lane,
+    laneId,
+    new SharedArrayBuffer(OWNER_DOORBELL_BYTES),
+    undefined,
+    () => Atomics.load(time, 0),
+  )
   try {
     host.connect("127.0.0.1", 8501)
     // Run without a park or a tick report until the test releases this phase.

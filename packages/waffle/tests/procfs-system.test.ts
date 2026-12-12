@@ -78,7 +78,10 @@ async function machine(ticks = Array<number>(CPUS).fill(0)) {
       lastPid: () => 0,
       cpuTicks: () => ticks,
       loadAverages: () => "0.00 0.00 0.00",
-      taskCounts: () => ({ running: processes.filter((task) => task.state === "R").length, tasks: processes.length }),
+      taskCounts: () => ({
+        running: processes.filter((task) => task.state === "R").length,
+        tasks: processes.length,
+      }),
     },
     { system: SYSTEM },
   )

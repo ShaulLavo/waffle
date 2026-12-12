@@ -744,9 +744,13 @@ export class VfsKernelDispatcher {
   }
 
   executionCounts() {
-    return executionCounts(this.attached.values(), (lane) =>
-      !lane.authority && this.canAdmit(lane) &&
-      this.processTable.isIncarnationAlive(lane.baseContext, lane.baseGeneration))
+    return executionCounts(
+      this.attached.values(),
+      (lane) =>
+        !lane.authority &&
+        this.canAdmit(lane) &&
+        this.processTable.isIncarnationAlive(lane.baseContext, lane.baseGeneration),
+    )
   }
 
   private canAdmit(state: AttachedLaneState): boolean {
