@@ -97,8 +97,8 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
         const control = fs.descriptorControl!
         const installEndpoint = control.installEndpoint.bind(control)
         const dupHandle = control.dupHandle.bind(control)
-        control.installEndpoint = (endpoint, grant, cloexec) => {
-          const binding = installEndpoint(endpoint, grant, cloexec)
+        control.installEndpoint = (...args) => {
+          const binding = installEndpoint(...args)
           if (typeof binding !== "number") created++
           return binding
         }
