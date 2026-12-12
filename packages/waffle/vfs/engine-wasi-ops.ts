@@ -486,9 +486,9 @@ export async function realpathAt(
   const caller = options.caller ?? ROOT_CALLER
   const rooted = options.rooted ?? true
   const target = await resolveRealpathTarget(host, rawPath, caller, options.cwd, rooted)
-  const canonical = await formatCanonicalTarget(target)
+  const canonical = await formatCanonicalTarget(target, caller)
   if (rooted || !options.cwd) return canonical
-  return stripConfinedPrefix(host, options.cwd, canonical)
+  return stripConfinedPrefix(host, options.cwd, canonical, caller)
 }
 
 interface RealpathTarget {
@@ -551,8 +551,11 @@ async function resolveLeafThroughSymlinks(
   throw new VfsErrnoError(Errno.ELOOP, "Too many symbolic links")
 }
 
-async function formatCanonicalTarget(target: RealpathTarget): Promise<Uint8Array> {
-  const dirPath = await reconstructCanonicalDirPath(target.mount, target.dirIno)
+async function formatCanonicalTarget(
+  target: RealpathTarget,
+  caller: CallerContext,
+): Promise<Uint8Array> {
+  const dirPath = await reconstructCanonicalDirPath(target.mount, target.dirIno, caller)
   if (!target.leaf) return dirPath
   const isRoot = dirPath.byteLength === 1 && dirPath[0] === 0x2f
   const out = new Uint8Array(dirPath.byteLength + (isRoot ? 0 : 1) + target.leaf.byteLength)
@@ -567,9 +570,10 @@ async function stripConfinedPrefix(
   host: WasiEngineHost,
   cwd: RetainedDirRef,
   canonical: Uint8Array,
+  caller: CallerContext,
 ): Promise<Uint8Array> {
   const mount = requireMount(host, cwd.mountId)
-  const base = await reconstructCanonicalDirPath(mount, cwd.dirIno)
+  const base = await reconstructCanonicalDirPath(mount, cwd.dirIno, caller)
   if (bytesEqualSlice(canonical, base, 0, canonical.byteLength)) return DOT_BYTES
   const isBaseRoot = base.byteLength === 1 && base[0] === 0x2f
   const prefixLen = isBaseRoot ? 1 : base.byteLength + 1

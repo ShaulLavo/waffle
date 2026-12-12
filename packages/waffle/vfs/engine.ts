@@ -803,7 +803,7 @@ export class VfsEngine {
     if (stat.nlink === 0n) {
       throw new VfsErrnoError(Errno.ENOENT, "Working directory has been unlinked")
     }
-    return reconstructCanonicalDirPath(mount, ref.dirIno)
+    return reconstructCanonicalDirPath(mount, ref.dirIno, caller)
   }
 
   /** Sync every mounted filesystem. */
@@ -1435,6 +1435,7 @@ export class VfsEngine {
       inode,
       policy.rootMount,
       policy.rootDir,
+      policy.caller,
       policy.confineToMount,
       policy.rejectDotDotEscape,
     )

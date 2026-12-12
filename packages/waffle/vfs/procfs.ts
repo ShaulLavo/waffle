@@ -450,7 +450,10 @@ export class ProcfsDriver implements FilesystemDriver {
     if (!owner.refs) this.held.delete(inode)
   }
 
-  async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
+  async getDirectoryParent(
+    inode: InodeId,
+    caller?: CallerContext,
+  ): Promise<ParentLink | undefined> {
     if (inode === INO_ROOT) return undefined
     const system = systemEntry(inode)
     if (system?.kind === NodeKinds.DIRECTORY) {
@@ -461,7 +464,7 @@ export class ProcfsDriver implements FilesystemDriver {
     if (binding.tag === TASK_DIRECTORY)
       return { parent: encodeProcIno(binding.pid, "dir", 0), name: new Uint8Array(NAME_TASK) }
     if (binding.task && binding.tag === "dir") {
-      const proc = this.requireProcess(binding, Errno.ENOENT)
+      const proc = this.requireProcess(binding, Errno.ENOENT, caller)
       return {
         parent: encodeProcIno(proc.pid, TASK_DIRECTORY, 0),
         name: utf8Encoder.encode(String(binding.pid)),

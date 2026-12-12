@@ -1,1 +1,2 @@
+fork child and parent can walk their task directories
 fork child and parent each read their own stat

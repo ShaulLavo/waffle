@@ -578,8 +578,11 @@ export interface FilesystemDriver {
   tryRetainOpen?(inode: InodeId): boolean
   releaseOpen(inode: InodeId): void
 
-  /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */
-  getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>
+  /**
+   * Path walks pass the caller so parent lookup sees the same directories as lookup.
+   * Internal operations such as watch alias fanout have no caller and see only public links.
+   */
+  getDirectoryParent(inode: InodeId, caller?: CallerContext): Promise<ParentLink | undefined>
   /** The parent a removed directory had, while it is still open, so `..` climbs there as on
    * Linux. `getDirectoryParent` stays undefined for it: the directory is detached. */
   getRemovedDirectoryParent?(inode: InodeId): InodeId | undefined
