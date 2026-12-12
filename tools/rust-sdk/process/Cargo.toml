@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "process"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libc = { version = "=0.2.189", default-features = false }
+
+[profile.release]
+opt-level = "z"
+strip = "debuginfo"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
