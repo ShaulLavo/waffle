@@ -886,10 +886,10 @@ index 0000000..ac08436
 +}
 diff --git a/src/new/waffle/process.rs b/src/new/waffle/process.rs
 new file mode 100644
-index 0000000..d267713
+index 0000000..4f69608
 --- /dev/null
 +++ b/src/new/waffle/process.rs
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,162 @@
 +use crate::prelude::*;
 +use crate::{
 +    pid_t,
@@ -1013,6 +1013,7 @@ index 0000000..d267713
 +}
 +
 +extern "C" {
++    pub fn __waffle_fill_stdio(fd: c_int) -> c_int;
 +    pub fn getpid() -> pid_t;
 +    pub fn getppid() -> pid_t;
 +    pub fn getpgid(pid: pid_t) -> pid_t;
