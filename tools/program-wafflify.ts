@@ -68,9 +68,17 @@ export interface WafflifyProcessOperation {
 const executableVariable = "WAFFLIFY_EXECUTABLE"
 const crates = fileURLToPath(new URL("../crates/", import.meta.url))
 let built: string | undefined
+/** A hang cap for the release build; a cold build takes minutes. */
+const buildHangCap = 30 * 60_000
 
-/** The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
- * process (Cargo makes a rebuild with no changes a no-op). */
+/**
+ * The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
+ * process (Cargo makes a rebuild with no changes a no-op).
+ *
+ * Test files that stage programs call this at module load, so no test's timeout covers a cold
+ * build. Bun runs `node:test` hooks with its five-second default whatever timeout they are given,
+ * so a `before` hook cannot hold the build; the build's own hang cap bounds it instead.
+ */
 export function wafflifyExecutable(): string {
   const configured = process.env[executableVariable]
   if (configured) return configured
@@ -78,6 +86,7 @@ export function wafflifyExecutable(): string {
   execFileSync("cargo", ["build", "--release", "--locked", "--quiet", "-p", "wafflify-cli"], {
     cwd: crates,
     stdio: ["ignore", "inherit", "inherit"],
+    timeout: buildHangCap,
   })
   built = resolve(crates, "target/release/wafflify")
   return built
@@ -280,11 +289,13 @@ export function assertPreparedRevisions(root: string, source: string): void {
     const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations
     const step = Array.isArray(operations) ? record(operations.at(-1)) : {}
     // Read before parsing: the parser refuses another revision without naming the package.
-    const revision = step.operation === wafflifyProcessOperation ? record(step.receipt).revision : 0
+    const revision =
+      step.operation === wafflifyProcessOperation ? record(step.receipt).revision : undefined
+    const preparedBy = typeof revision === "number" && revision > 0 ? revision : "none"
     assert.equal(
       revision,
       loads,
-      `${source}: ${path} was prepared by wafflify revision ${String(revision || "none")}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
+      `${source}: ${path} was prepared by wafflify revision ${preparedBy}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
     )
   }
 }

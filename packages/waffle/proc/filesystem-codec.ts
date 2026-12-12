@@ -59,18 +59,12 @@ function isOptionalSlotIncarnation(token: object): boolean {
 }
 
 export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKernelFdToken {
-  return (
-    typeof token === "object" &&
-    token !== null &&
-    "kind" in token &&
-    token.kind === "filesystem" &&
-    "resource" in token &&
-    (token.resource === NodeKinds.FILE || token.resource === NodeKinds.DIRECTORY) &&
-    "kernelFd" in token &&
-    Number.isSafeInteger(token.kernelFd) &&
-    (token.kernelFd as number) >= 0 &&
-    isOptionalSlotIncarnation(token)
-  )
+  if (typeof token !== "object" || token === null) return false
+  if (!("kind" in token) || token.kind !== "filesystem") return false
+  if (!("resource" in token)) return false
+  if (token.resource !== NodeKinds.FILE && token.resource !== NodeKinds.DIRECTORY) return false
+  if (!("kernelFd" in token) || !Number.isSafeInteger(token.kernelFd)) return false
+  return (token.kernelFd as number) >= 0 && isOptionalSlotIncarnation(token)
 }
 
 export interface SocketKernelFdToken {

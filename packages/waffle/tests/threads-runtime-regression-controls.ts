@@ -80,7 +80,9 @@ export async function releaseFatalThread(images: Images): Promise<void> {
 /** After the process ended: no blocked call came back, and every image stopped. */
 export function checkFatalRetirement(images: Images) {
   checkFatalWrites(images)
-  return { threads: Array.from(images.started).sort((a, b) => a - b) }
+  const threads = Array.from(images.started)
+  threads.sort((a, b) => a - b)
+  return { threads }
 }
 
 export async function runOverlappingWaits(images: Images) {

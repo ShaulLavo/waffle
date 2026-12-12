@@ -124,3 +124,27 @@ test("after a call made inside it, the outer call answers its own later refusal"
   }, [])
   expect(outer).toBe(1)
 })
+
+test("a nested umask starts without the write grant and restores it on return", () => {
+  const scope = replacedScope()
+  const outerRights = requirement(RIGHT_FD_WRITE)
+  let inner = 0
+  const seen: (readonly unknown[])[] = []
+  // A SIGPIPE handler run from a write: its umask names no descriptor, so the write's grant on
+  // the replaced slot neither travels with its request nor turns its EBADF into a replacement.
+  const handler = () => {
+    inner++
+    seen.push(scope.requirementsFor(VfsOpcode.UMASK))
+    scope.note(VfsOpcode.UMASK, 0, Errno.EBADF)
+  }
+  scope.run(
+    () =>
+      scope.withGrantRights(outerRights, () => {
+        scope.run(handler, [])
+        seen.push(scope.requirementsFor(VfsOpcode.UMASK))
+        return DONE
+      }),
+    [],
+  )
+  expect({ inner, seen }).toEqual({ inner: 1, seen: [[], outerRights] })
+})

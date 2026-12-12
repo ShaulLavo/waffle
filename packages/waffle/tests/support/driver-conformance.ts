@@ -325,6 +325,17 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
   }
 
   describe(`driver conformance: ${driver.name}`, () => {
+    readTest("a released driver cannot be mounted again", async () => {
+      const engine = new VfsEngine()
+      const underTest = await driver.open(engine, [])
+      if (underTest.dispose) teardowns.push(underTest.dispose)
+      const options = { at: "/", driver: underTest.driver }
+      const mounted = await engine.mount(options)
+      await engine.unmount(mounted.id)
+      await expectErrno(engine.mount(options), Errno.EBUSY)
+      expect(engine.listMounts()).toHaveLength(0)
+    })
+
     readTest("a tree reads back through stat, readFile, readlink and raw byte names", async () => {
       const root = await openUnderTest(READ_TREE)
       expect((await root.stat("docs")).kind).toBe("directory")
@@ -349,7 +360,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
 
       // A listing names each entry once, with the number stat reports.
       const listed = await collectEntries(root.readdir("docs"))
-      expect(listed.map((entry) => dec.decode(entry.name)).sort()).toEqual([
+      expect(listed.map((entry) => dec.decode(entry.name)).toSorted()).toEqual([
         "empty",
         "link",
         "readme.txt",
@@ -367,7 +378,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
       async () => {
         const root = await openUnderTest(LISTING_TREE)
         const whole = await collectReaddir(root.readdir("many"))
-        expect(whole.map((name) => dec.decode(name)).sort()).toEqual(LISTING_NAMES.toSorted())
+        expect(whole.map((name) => dec.decode(name)).toSorted()).toEqual(LISTING_NAMES.toSorted())
         const paged = await collectReaddir(root.readdir("many", { pageEntries: 3 }))
         expect(paged.map((name) => dec.decode(name))).toEqual(whole.map((name) => dec.decode(name)))
 

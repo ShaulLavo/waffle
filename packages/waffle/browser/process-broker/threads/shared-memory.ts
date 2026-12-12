@@ -47,7 +47,7 @@ export function createSharedGuest(
       ended: false,
     }
   } catch (error) {
-    void backing.fence({ kind: "no-agent" }).finally(() => backing.retire())
+    retireAbandoned(backing).catch((cleanup) => host.report(cleanup))
     throw error
   }
 }
@@ -70,17 +70,22 @@ function sealSharedGuest(context: ProcessContext, shared: SharedGuestImages): vo
   shared.sealed = true
 }
 
-/** No Worker ever received the backing: it retires at once. */
+/**
+ * No Worker ever received the backing: it retires at once. A failure is reported, never thrown,
+ * so the launch's own error is the one its caller sees.
+ */
 export function abandonSharedGuest(host: SharedMemoryHost, shared: SharedGuestImages): void {
   try {
     shared.alias.abortBeforeTransfer()
   } catch (error) {
     host.report(error)
   }
-  shared.retiring ??= shared.backing
-    .fence({ kind: "no-agent" })
-    .then(() => void shared.backing.retire())
-    .catch((error) => host.report(error))
+  shared.retiring ??= retireAbandoned(shared.backing).catch((error) => host.report(error))
+}
+
+async function retireAbandoned(backing: SharedGuestImages["backing"]): Promise<void> {
+  await backing.fence({ kind: "no-agent" })
+  backing.retire()
 }
 
 /** The main image's alias, transferred once its ticket launched. */

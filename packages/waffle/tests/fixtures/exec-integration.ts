@@ -222,6 +222,7 @@ export async function runExecIntegration(options: {
         labels.set(this, launching)
         events.push(`worker:${launching}`)
       }
+      // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
       override terminate() {
         const complete = () => {
           stopped.add(this)

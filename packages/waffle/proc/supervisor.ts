@@ -733,6 +733,15 @@ export class ProcessSupervisor {
       replacementLease = undefined
       held?.release()
     }
+    const discardReservedImage = async () => {
+      // Resolution reports the snapshot failure. Cancellation still joins it before cleanup.
+      await population?.catch(() => {})
+      try {
+        await replacement.releaseImage?.()
+      } finally {
+        await staged.discard(staged.descriptors)
+      }
+    }
     const replacement: ProcessReplacement = {
       image,
       request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
@@ -751,10 +760,7 @@ export class ProcessSupervisor {
       },
       discard: () => {
         if (transferred) return Promise.resolve()
-        return (discarded ??= Promise.resolve(population)
-          .catch(() => {})
-          .then(() => replacement.releaseImage?.())
-          .finally(() => staged.discard(staged.descriptors)))
+        return (discarded ??= discardReservedImage())
       },
       releaseLease: releaseReplacementLease,
       cancel: async (error = new ProcessError(ProcessErrno.SRCH, "replacement cancelled")) => {
@@ -911,7 +917,11 @@ export class ProcessSupervisor {
       replacement.state = { phase: "done" }
       record.replacement = undefined
       successor.starting = this.launchResolved(record, successor, resolved)
-      await successor.starting.finally(() => replacement.releaseImage?.())
+      try {
+        await successor.starting
+      } finally {
+        await replacement.releaseImage?.()
+      }
     } catch (error) {
       await replacement.cancel(error)
       this.options.replacementFailed?.(pid, error)

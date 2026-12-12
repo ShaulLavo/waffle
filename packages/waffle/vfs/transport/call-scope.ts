@@ -86,15 +86,19 @@ export class CallScope {
    * Run `call` with `args` as one call, again while the kernel refused a request of it for a
    * replaced slot before any of its requests changed state, at most `REPLACED_CALL_ATTEMPTS`
    * times. A call made inside an open one is guest code the outer call ran after its own effect
-   * (a signal handler), which the scope cannot see: it runs as its own call, and the outer call
-   * resumes as changed, so it never runs again.
+   * (a signal handler), which the scope cannot see: it runs as its own call, under no grant
+   * requirements until it sets its own, and the outer call resumes with its requirements and as
+   * changed, so it never runs again.
    */
   run<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
     const outer = this.#state
+    const outerRequirements = this.#requirements
+    this.#requirements = NO_GRANT_REQUIREMENTS
     try {
       return this.#attempts(call, args)
     } finally {
       this.#state = outer === CallState.CLOSED ? CallState.CLOSED : outer | CallState.EFFECTED
+      this.#requirements = outerRequirements
     }
   }
 
