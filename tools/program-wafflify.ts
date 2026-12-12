@@ -18,6 +18,7 @@ import {
   type ProgramPreparation,
 } from "./program-derivation.ts"
 import type { ProgramFunctionLayout } from "./program-symbols.ts"
+import { verifyCommandTables } from "./program-optimize.ts"
 import { installRuntimeSourceResolution } from "./runtime-source.ts"
 import { wasmFunctionImports } from "./wasm-function-imports.ts"
 
@@ -160,6 +161,7 @@ function processProgram(stripped: Uint8Array): {
       { stdio: ["ignore", "ignore", "inherit"] },
     )
     const bytes = new Uint8Array(readFileSync(output))
+    verifyCommandTables(bytes, new WebAssembly.Module(bytes))
     const { prepared, rewriter } = preparingRuntime()
     return {
       bytes,

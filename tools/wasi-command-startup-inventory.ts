@@ -714,7 +714,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["tee"],
     buildRoute: "packages/coreutils/scripts/build-tee.ts",
     status: "blocked-source-draft",
-    sourceFiles: ["packages/coreutils/crates/tee/src/main.rs"],
+    sourceFiles: [
+      "packages/coreutils/crates/tee/src/main.rs",
+      "packages/coreutils/crates/tee/src/signal.rs",
+    ],
     buildRouteWiring: "shared-crt",
     limitation:
       "Unadmitted source draft outside root Cargo.toml workspace, lockfile, tools/program-locales, and @waffle-os/coreutils catalog (see packages/coreutils/docs/tee.md). Legacy PWD adapter was removed and build-tee.ts inherits shared commandCwd via build-family.ts.",
