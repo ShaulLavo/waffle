@@ -54,11 +54,12 @@ const withStandardEhFeatures = new Uint8Array(
   Array.from(standardEhControl).concat(standardEhFeatures),
 )
 
-function guest(extra: number[] = []) {
+function guest(extra: number[] = [], tables: number[] = []) {
   return new Uint8Array(
     [0, 97, 115, 109, 1, 0, 0, 0].concat(
       section(1, [1, 0x60, 0, 1, 0x7f]),
       section(3, [1, 0]),
+      tables,
       section(5, [1, 1, 1].concat(integer(4096))),
       section(7, [2].concat(text("value"), [0, 0], text("memory"), [2, 0])),
       section(10, [1, 4, 0, 0x41, 7, 0x0b]),
@@ -95,6 +96,47 @@ function verify(path: string) {
   assert.ok(typeof value === "function")
   assert.equal(value(), 7)
 }
+
+const lastSafeLength = 0xffff_fffe
+const boundedTable = (maximum: number) => [0x70, 1, 1].concat(integer(maximum))
+const collidingTables = section(4, [2].concat(boundedTable(1), boundedTable(lastSafeLength + 1)))
+
+test("static commands reserve both signal sentinels in every table", () => {
+  fixture((source) => {
+    const imported = section(2, [1].concat(text("env"), text("table"), [1, 0x70, 0, 1]))
+    const bytes = Uint8Array.from(
+      [0, 97, 115, 109, 1, 0, 0, 0].concat(imported, section(5, [1, 1, 1].concat(integer(4096)))),
+    )
+    assert.ok(WebAssembly.validate(bytes))
+    writeFileSync(source, bytes)
+    assert.throws(() => verifyWasiGuest(source), /define their own tables/)
+    writeFileSync(source, guest([], section(4, [1].concat(boundedTable(lastSafeLength)))))
+    verifyWasiGuest(source)
+    for (const tables of [section(4, [1, 0x70, 0, 1]), collidingTables]) {
+      const bytes = guest([], tables)
+      assert.ok(WebAssembly.validate(bytes))
+      writeFileSync(source, bytes)
+      assert.throws(() => verifyWasiGuest(source), /signal sentinels/)
+    }
+  })
+})
+
+test("a table that reaches SIG_IGN cannot enter or leave optimization", () => {
+  fixture((source, destination) => {
+    const unsafe = guest([], collidingTables)
+    const recipe = { source, destination, verify: () => {} }
+    writeFileSync(source, unsafe)
+    assert.throws(() => optimizeProgram(recipe), /signal sentinels/)
+    writeFileSync(source, guest())
+    const execute: NonNullable<OptimizerOptions["execute"]> = (command, args, options) => {
+      if (args[0] === "--version") return execFileSync(command, args, options)
+      writeFileSync(args.at(-1)!, unsafe)
+      return ""
+    }
+    assert.throws(() => optimizeProgram(recipe, { execute }), /signal sentinels/)
+    assert.equal(readFileSync(destination, "utf8"), "accepted destination")
+  })
+})
 
 test("policy covers every program family and leaves non-Wasm packages explicit", () => {
   assert.deepEqual(programOptimizationCoverage, {

@@ -6,6 +6,7 @@ import {
   type ProgramIdentity,
   type ProgramPreparation,
 } from "./program-derivation.ts"
+import { verifyCommandTables } from "./program-optimize.ts"
 import type { ProgramFunctionLayout } from "./program-symbols.ts"
 import { wasmFunctionImports } from "./wasm-function-imports.ts"
 
@@ -33,7 +34,7 @@ export interface PreparationRuntime {
 export type ProcessProgram = (
   stripped: Uint8Array,
   profile: InterruptRewriteProfile,
-) => { readonly bytes: Uint8Array; readonly receipt: PreparedReceipt }
+) => { readonly bytes: Uint8Array<ArrayBuffer>; readonly receipt: PreparedReceipt }
 
 /** The derivation operation that records a `wafflify process` run. */
 export const wafflifyProcessOperation = "wafflify-process"
@@ -92,6 +93,7 @@ export function preparationContract(
   } {
     const profile = programProfile(stripped)
     const { bytes, receipt } = process(stripped, profile)
+    verifyCommandTables(bytes, new WebAssembly.Module(bytes))
     const { prepared, rewriter } = preparingRuntime()
     return {
       bytes,

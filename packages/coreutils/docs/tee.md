@@ -1,6 +1,6 @@
 # tee
 
-The isolated tee guest calls unchanged `uu_tee` 0.13.0 at revision `07763857f6b9a547742a994b58aef0ccd036198b`. Its original entry initializes WASI cwd from `PWD` through the existing family helper. If stdout starts closed, the adapter holds a real read-only cwd descriptor in fd1 until upstream returns. This prevents an output-file open from reusing fd1 and silently receiving a second copy through stdout. Writes to that directory fail through the normal filesystem path. No syscall result or permission bit is fabricated. When `-p` or `--output-error` is given on WASI, the entry installs `SIG_IGN` for `SIGPIPE` via libc `signal()` to preserve upstream's Unix `disable_pipe_errors()` behavior while default `tee` stays under kernel `SIGPIPE`. The source receipt records upstream hashes and the retained MIT notice.
+The isolated tee guest calls unchanged `uu_tee` 0.13.0 at revision `07763857f6b9a547742a994b58aef0ccd036198b`. The shared Waffle startup code sets the working directory before `tee` runs. If stdout starts closed, the adapter holds a real read-only cwd descriptor in fd1 until upstream returns. This prevents an output-file open from reusing fd1 and silently receiving a second copy through stdout. Writes to that directory fail through the normal filesystem path. No syscall result or permission bit is fabricated. When `-p` or `--output-error` is given on WASI, the entry installs `SIG_IGN` for `SIGPIPE` via libc `signal()` to preserve upstream's Unix `disable_pipe_errors()` behavior while default `tee` stays under kernel `SIGPIPE`. The source receipt records upstream hashes and the retained MIT notice.
 
 Tee copies stdin to stdout and each file operand. It truncates files by default, appends with `-a` or `--append`, and accepts multiple outputs. Upstream reads a 32 KiB slice and writes it to all outputs before the next read. It does not collect the full input. A literal `-` operand names a file, not stdout.
 
@@ -8,13 +8,15 @@ Missing parents, directories, denied owner-mode writes, closed stdout, and broke
 
 ## Target limits
 
-WASI does not install upstream Unix signal handlers. `-i` parses but does not override Waffle supervisor cancellation. SIGINT cancels the process with status 130, including blocked reads and output backpressure. GNU SIGPIPE status parity is not claimed. The Linux splice optimization does not compile on WASI.
+When the stdout pipe has no readers, default `tee` exits with status 141 (`SIGPIPE`) before writing the same input to a file. With `-p` or `--output-error=warn-nopipe`, it writes the file and exits successfully. With `--output-error=warn`, it also writes the file, reports the pipe error and exits with status 1. These checks cover Waffle’s pipe behavior. The GNU comparison cases use a separate set of inputs.
+
+The WASI build accepts `-i` but still honors supervisor cancellation. SIGINT cancels the process with status 130, including while a read or write is blocked. The Linux splice optimization does not compile on WASI.
 
 The runtime enforces its supported owner-mode bits for one virtual principal. Unix users, groups, ACLs, device files, and `/dev/full` are outside this leaf's claim. No ownership or device behavior is fabricated.
 
 ## Qualification
 
-Shared Cargo, locale, package, and provenance-ledger integration rows must be applied before these commands work. This source draft deliberately leaves those shared files unchanged.
+The `tee` source draft needs entries in the Cargo workspace and lockfile, locale catalog, package exports and provenance ledger before these commands can run in a fresh checkout.
 
 ```sh
 node packages/coreutils/scripts/build-tee.ts
