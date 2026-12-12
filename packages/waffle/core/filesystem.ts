@@ -173,7 +173,7 @@ export interface RetainIntent {
   readonly truncate?: boolean
   /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the authority
    * directory's grant and sets them as the new descriptor's grant. */
-  readonly grant?: WasiGrantRequest
+  readonly grant?: WasiOpenRequest
 }
 /** The rights a WASI `path_open` asks for. */
 export interface WasiGrantRequest {
@@ -182,6 +182,10 @@ export interface WasiGrantRequest {
   /** The WASI directory descriptor's handle whose grant authorizes the open (the root preopen's
    * for `AT_FDCWD`); a kernel-backed filesystem refuses an open without one. */
   readonly authority?: FileHandle
+}
+/** Per-descriptor attributes committed with a WASI open, separate from shared status flags. */
+export interface WasiOpenRequest extends WasiGrantRequest {
+  readonly cloexec?: boolean
 }
 /**
  * How `create` opens a file. `truncate` empties a file that already existed; a new one is empty.

@@ -413,10 +413,10 @@ flag, before anything else reads the request. A program that wants such a descri
 new image duplicates it to a descriptor without the flag first, as `dup2` does on Linux. New
 bindings in the child or successor start without the flag. The flag is set inside the call
 that creates or duplicates the binding, so no `spawn` or `exec` can see a binding before its
-flag. `path_open` takes no close-on-exec flag: libc's `open(O_CLOEXEC)` calls `fd_cloexec` on
-the new descriptor straight after it. That is atomic in effect in a single-threaded process,
-because no guest code runs between the two imports. In a threaded process another thread can
-spawn between them, as with `open` followed by `fcntl(FD_CLOEXEC)` on Linux.
+flag. Plain Preview 1 `path_open` takes no close-on-exec flag. A libc caller that wants the
+descriptor marked from the start uses `runtime_fs.path_open_mode` with oflags bit 64.
+A separate `fd_cloexec` call changes an existing binding. Another thread can spawn between
+two calls.
 
 ## Inherited descriptor list
 
@@ -2271,11 +2271,16 @@ operation, so no observer sees another mode and no second call needs the set-mod
 - a directory keeps a requested sticky bit, and gets set-group-ID only when its parent has it,
   together with the parent's group.
 
-`path_open_mode` also accepts two private oflags bits above Preview 1's: `O_NOCTTY` (16) and
-write intent (32), set by libc for an open with `O_WRONLY` or `O_RDWR`, because Preview 1 rights
-carry no access mode. An existing directory opened with write intent fails `EISDIR` in the same
-lookup, as Linux's `may_open` refuses it. Plain `path_open` and `path_open_cooperative` refuse
-the write-intent bit with `EINVAL`. On every open call, `O_CREAT` together with `O_DIRECTORY` fails
+`path_open_mode` accepts three private oflags bits above Preview 1's.
+
+- `O_NOCTTY` (16) prevents acquisition of a controlling terminal.
+- Write intent (32) identifies `O_WRONLY` or `O_RDWR` because Preview 1 rights carry no access mode.
+  An existing directory opened with write intent fails `EISDIR` in the same lookup.
+- Close-on-exec (64) installs the new descriptor with `FD_CLOEXEC`, including on read-only opens.
+  Reopening a descriptor alias sets the flag on the new binding independently of the source.
+
+Plain `path_open` and `path_open_cooperative` refuse the write-intent and close-on-exec bits with
+`EINVAL`. On every open call, `O_CREAT` together with `O_DIRECTORY` fails
 `EINVAL` (28) before any lookup, as Linux's `build_open_flags` does since 6.4. An existing directory
 opened with `O_CREAT` fails `EISDIR`, and with `O_EXCL` `EEXIST`, as Linux's `do_open` does.
 Both refusals also apply to a directory reached through a descriptor's name, such as `/dev/fd/N`.
