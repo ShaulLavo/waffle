@@ -6,6 +6,8 @@
 //! capture helpers included, and the processed program must still round-trip.
 
 mod common;
+#[path = "process/exit_sizing.rs"]
+mod exit_sizing;
 mod oracle;
 mod sweep;
 
