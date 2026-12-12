@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js"
-import type { ProcfsHooks } from "../procfs.js"
+import type { ProcfsHooks, ProcfsLookup } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
 import type { FsContext, FsContextTable } from "./process-table.js"
@@ -93,16 +93,20 @@ export class ProcfsSource implements ProcfsHooks {
     return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
   }
 
-  getProcess(pid: number, task = false): ProcfsProcessSnapshot | undefined {
+  getProcess(pid: number, { caller, task }: ProcfsLookup = {}): ProcfsProcessSnapshot | undefined {
     const rows = this.rows
     if (!rows) return undefined
+    const fork = caller && this.contexts.activeForkCaller(caller.contextKey, pid)
+    const anchor = fork?.parent.taskPid ?? pid
+    // The private child is its own sole task. Only a published tid needs a group lookup.
+    const member = task === true && !fork
     for (const directory of this.directories.values()) {
-      let row = rows.captureProcRow(directory, pid, task)
+      let row = rows.captureProcRow(directory, anchor, member)
       if (!row) continue
       for (let attempt = 0; attempt < MAX_CAPTURE_ATTEMPTS; attempt++) {
-        const snapshot = this.render(rows, directory, row)
+        const snapshot = this.render(rows, directory, row, fork)
         const next = rows.captureProcRow(directory, row.pid)
-        if (!next || (task && !next.tids.includes(pid))) return undefined
+        if (!next || (member && !next.tids.includes(pid))) return undefined
         if (rows.sameProcRow(row, next)) return snapshot
         row = next
       }
@@ -118,8 +122,21 @@ export class ProcfsSource implements ProcfsHooks {
   private render(
     rows: ProcRows,
     directory: SharedArrayBuffer,
-    row: ProcRow,
+    anchor: ProcRow,
+    fork: ReturnType<FsContextTable["activeForkCaller"]>,
   ): ProcfsProcessSnapshot | undefined {
+    // The child inherits membership and run state, but has its own image and descriptors.
+    if (fork && (anchor.context !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE))
+      return undefined
+    const row = fork
+      ? {
+          ...anchor,
+          pid: fork.child.taskPid,
+          tids: [fork.child.taskPid],
+          ppid: anchor.pid,
+          context: fork.child.context,
+        }
+      : anchor
     const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid))
     if (!view) return undefined
     const zombie = row.state === rows.ProcState.ZOMBIE

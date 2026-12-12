@@ -4,6 +4,7 @@ import { parseArgs } from "node:util"
 import { gzipSync } from "node:zlib"
 import wabt from "wabt"
 import type { Browser, BrowserContext, Page } from "playwright"
+import { OperationPageLog, runOperation } from "./operation-page-log.js"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js"
 
@@ -105,8 +106,7 @@ async function inventory(outputs: Awaited<ReturnType<typeof bundle>>) {
   return assets
 }
 
-async function trackWorkers(page: Page) {
-  const counts = { created: 0, closed: 0 }
+async function trackWorkers(page: Page, counts: OperationPageLog["workers"]) {
   const closes: Promise<void>[] = []
   const preview1Closed: Promise<void>[] = []
   page.on("worker", (worker) => {
@@ -124,7 +124,7 @@ async function trackWorkers(page: Page) {
     assert.ok(ended, "preview1 Worker close observer must be armed")
     return ended
   })
-  return { counts, closes }
+  return closes
 }
 
 /** Waits for every Worker the page created to report its native close. */
@@ -174,13 +174,22 @@ async function run(
       return new Response(output, { headers: { ...headers, "Content-Type": "text/javascript" } })
     },
   })
+  const log = new OperationPageLog({ mode, controls, audit })
+  const { errors, workers } = log
   let context: BrowserContext | undefined
-  try {
+  let page: Page | undefined
+  async function runPage() {
     context = await browser.newContext()
-    const page = await context.newPage()
-    const errors: string[] = []
+    page = await context.newPage()
+    page.on("console", (message) => log.observe(message))
     page.on("pageerror", (error) => errors.push(String(error)))
-    const { counts: workers, closes } = await trackWorkers(page)
+    page.on("requestfailed", (request) => {
+      log.requestFailure = `${request.failure()?.errorText} ${request.url()}`
+    })
+    page.once("crash", () => {
+      log.crashed = true
+    })
+    const closes = await trackWorkers(page, workers)
     const url = new URL(server.url.href)
     url.searchParams.set("mode", mode)
     url.searchParams.set("samples", String(samples))
@@ -196,19 +205,16 @@ async function run(
     assert.equal(workers.closed, workers.created, "native Worker close events")
     await page.close()
     return { result, ...workers, requested: Array.from(requested).toSorted() }
-  } finally {
-    try {
-      await context?.close()
-    } finally {
-      await server.stop(true)
-    }
   }
+  return runOperation(runPage, [() => context?.close(), () => server.stop(true)], () =>
+    log.report(page),
+  )
 }
 
 const outputs = await bundle(source)
 const candidate = await inventory(outputs)
 const lifecycle = new BrowserRunnerLifecycle()
-try {
+const runSuite = async () => {
   const browser = await lifecycle.launch(engine)
   const on = await run(browser, outputs, "on", values.controls)
   const off = await run(browser, outputs, "off")
@@ -228,6 +234,5 @@ try {
       audit,
     }),
   )
-} finally {
-  await lifecycle.close()
 }
+await runOperation(runSuite, [() => lifecycle.close()])

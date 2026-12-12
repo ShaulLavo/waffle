@@ -58,12 +58,17 @@ const TASK_DIRECTORY = "task"
 const NAME_TASK = utf8Encoder.encode(TASK_DIRECTORY)
 const NAME_STATUS = utf8Encoder.encode("status")
 
+export interface ProcfsLookup {
+  readonly caller?: CallerContext
+  readonly task?: boolean
+}
+
 export interface ProcfsHooks {
   listPids(): readonly number[]
   /** The pid `/proc/self` names for `caller`'s context, or none when it runs for no process. */
   selfPid(caller: CallerContext): number | undefined
   /** One snapshot of the process. With `task`, resolve a member tid to its group. */
-  getProcess(pid: number, task?: boolean): ProcfsProcessSnapshot | undefined
+  getProcess(pid: number, lookup?: ProcfsLookup): ProcfsProcessSnapshot | undefined
   /** The last pid issued among the processes the kernel has run; it never goes down. */
   lastPid(): number
 }
@@ -236,7 +241,7 @@ export class ProcfsDriver implements FilesystemDriver {
     const system = systemEntry(directory)
     if (system) return this.lookupSystem(system, name)
     const binding = this.requireBinding(directory)
-    const proc = this.requireProcess(binding, Errno.ENOENT)
+    const proc = this.requireProcess(binding, Errno.ENOENT, context)
     if (binding.tag === TASK_DIRECTORY) return this.lookupTask(proc, name)
     if (binding.tag === "dir") return this.lookupPidDir(proc, name, binding)
     if (binding.tag === "fd_dir") return this.lookupFdDir(proc, name)
@@ -254,7 +259,7 @@ export class ProcfsDriver implements FilesystemDriver {
     if (system) return this.systemRecord(system)
     const binding = this.requireBinding(inode)
     // A zombie's open files keep their owner, as Linux's task does until it is reaped.
-    const proc = this.hooks.getProcess(binding.pid, binding.task)
+    const proc = this.hooks.getProcess(binding.pid, { task: binding.task, caller: context })
     if (!proc) return this.goneEntry(inode, binding)
     return this.statProcEntry(proc, inode, binding)
   }
@@ -274,7 +279,7 @@ export class ProcfsDriver implements FilesystemDriver {
     }
     if (systemEntry(inode)) throw new VfsErrnoError(Errno.EINVAL, "Not a symlink")
     const binding = this.requireBinding(inode)
-    const proc = this.requireProcess(binding, Errno.ENOENT)
+    const proc = this.requireProcess(binding, Errno.ENOENT, context)
     if (binding.tag === "exe") {
       if (!proc.exePath) throw new VfsErrnoError(Errno.ENOENT, "Process image has no executable")
       return { target: new Uint8Array(proc.exePath), magicLink: true }
@@ -314,12 +319,12 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   /** One whole render of a `/proc` file; an open file description keeps it (`seq_file`). */
-  async renderFile(_context: CallerContext, inode: InodeId): Promise<Uint8Array> {
+  async renderFile(context: CallerContext, inode: InodeId): Promise<Uint8Array> {
     const system = systemEntry(inode)
     if (system) return this.renderSystemFile(system)
     const binding = this.requireBinding(inode)
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
-    const proc = this.hooks.getProcess(binding.pid, binding.task)
+    const proc = this.hooks.getProcess(binding.pid, { task: binding.task, caller: context })
     if (!proc) throw new VfsErrnoError(Errno.ESRCH, "Process does not exist")
     // A file opened before the exit reads empty, as Linux's cmdline does once the image is gone.
     if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return EMPTY
@@ -327,7 +332,7 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   async readDirectory(
-    _context: CallerContext,
+    context: CallerContext,
     inode: InodeId,
     cursor: DirectoryCursor,
     limit: number,
@@ -348,7 +353,7 @@ export class ProcfsDriver implements FilesystemDriver {
     }
     const binding = this.requireBinding(inode)
     // Linux's proc_pident_readdir fails ENOENT once the task is gone; only reads give ESRCH.
-    const proc = this.requireProcess(binding, Errno.ENOENT)
+    const proc = this.requireProcess(binding, Errno.ENOENT, context)
     if (binding.tag === TASK_DIRECTORY) {
       return this.dirCursors.readPage(inode, cursor, limit, () => {
         // The shared cursor resumes with a bytewise search, including across digit widths.
@@ -441,8 +446,12 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   /** The process `binding` names, failing with `gone` once it is reaped. */
-  private requireProcess(binding: ProcBinding, gone: ErrnoCode): ProcfsProcessSnapshot {
-    const proc = this.hooks.getProcess(binding.pid, binding.task)
+  private requireProcess(
+    binding: ProcBinding,
+    gone: ErrnoCode,
+    context?: CallerContext,
+  ): ProcfsProcessSnapshot {
+    const proc = this.hooks.getProcess(binding.pid, { task: binding.task, caller: context })
     if (!proc) throw new VfsErrnoError(gone, "Process does not exist")
     if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) {
       throw new VfsErrnoError(Errno.ENOENT, "An exited process keeps only its status")
@@ -462,7 +471,7 @@ export class ProcfsDriver implements FilesystemDriver {
       return { inode: this.systemRecord(system), entryVersion: systemEntryVersion(system) }
     const pid = parseDecimalUint(name, 10)
     if (pid === undefined || pid <= 0 || pid > MAX_PROC_PID) return undefined
-    const proc = this.hooks.getProcess(pid)
+    const proc = this.hooks.getProcess(pid, { caller: context })
     if (!proc) return undefined
     const ino = encodeProcIno(pid, "dir", 0)
     return {
