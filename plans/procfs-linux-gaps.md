@@ -4,25 +4,14 @@ Status: **Approved**. Owner: the `/proc` (procfs) track. One small fix PR each, 
 against the Linux behaviour below. The code is `packages/waffle/vfs/procfs.ts`; the Linux
 references are to `fs/proc/` in the kernel source.
 
-## Looking up a thread by its public task id
+## Thread names through libc
 
-Linux exposes the calling thread's id through `gettid()` and resolves `/proc/<tid>`.
-Waffle currently exposes task ids under `/proc/<pid>/task/`. The number returned by
-`wasi.thread-spawn` is local to a Wasm image and can coincide with a different public task id.
-A future `gettid()` must return the same public id as the task directory.
-
-## Per-thread names
-
-The procfs work includes separating thread names when public `gettid()` and thread naming
-support land. Today a direct nonempty write through any live member’s
-`/proc/<pid>/task/<tid>/comm` renames the process and all member views. The Preview 1
-threads sysroot in Waffle libc 0.4.14 does not export `pthread_setname_np`. Before adding
-that API, make it use the public task id and change only the intended thread’s name.
-
-Run the same regression on Linux and Waffle with a leader and a live sibling. Rename the
-sibling through its task path and check that the leader’s name stays unchanged. Then rename
-the leader and check that the sibling keeps its name. Compare `comm`, `stat` and `status`
-for both tasks and the process. Repeat through `pthread_setname_np` when available.
+The kernel resolves the public id returned by `runtime_proc.thread_id()` at both
+`/proc/<tid>` and `/proc/<pid>/task/<tid>`. The remaining work belongs in Waffle libc.
+Before exposing `pthread_setname_np` and `pthread_getname_np`, bind the public id to the
+live pthread, including immediately after creation. The id from `wasi.thread-spawn` can
+name a different task in procfs. Test the wrappers against Linux for nested creation,
+peer renames, leader isolation and exit.
 
 ## `cpuinfo` lists only processor numbers
 

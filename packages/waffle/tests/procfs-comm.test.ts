@@ -126,6 +126,13 @@ test("a task comm follows live group membership and rejects writers outside the 
   const k = await fixture()
   const tid = 55
   const member = k.rows.thread(k.rows.root, tid)
+  const typed = k.table.createProcess({
+    context: 44,
+    task: { taskPid: tid },
+    image: requestedImage("/bin/member", ["member"]),
+    caller: k.parent.caller,
+  })
+  k.rows.bindContext(member, typed.context)
   const path = `/proc/${ROOT}/task/${tid}/comm`
   const own = await k.open(k.parent.caller, path)
   const foreign = k.table.createProcess({
@@ -137,11 +144,23 @@ test("a task comm follows live group membership and rejects writers outside the 
   const other = await k.open(foreign.caller, path)
   await expect(other.write(encoder.encode("other"))).rejects.toMatchObject({ errno: Errno.EINVAL })
   expect(await own.write(encoder.encode("renamed"))).toBe(7)
-  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("renamed\n")
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("parent\n")
   expect(await k.text(path)).toBe("renamed\n")
-  k.rows.exit(member)
+  expect(await k.text(`/proc/${tid}/comm`)).toBe("renamed\n")
+  const self = await k.open(typed.caller, "/proc/self/comm")
+  expect(await self.write(encoder.encode("leader"))).toBe(6)
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("leader\n")
+  expect(await k.text(path)).toBe("renamed\n")
+  const frames = [encoder.encode("too late")]
+  await expect(
+    own.writeFramed(async () => {
+      if (!frames.length) k.rows.exit(member)
+      return frames.shift()
+    }),
+  ).rejects.toMatchObject({ errno: Errno.ESRCH })
+  await expect(own.write(empty)).rejects.toMatchObject({ errno: Errno.ESRCH })
   await expect(own.write(encoder.encode("stale"))).rejects.toMatchObject({ errno: Errno.ESRCH })
-  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("renamed\n")
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("leader\n")
 })
 
 test("a fork child's framed write changes just its own name once", async () => {
@@ -165,4 +184,55 @@ test("a read-only bind of procfs refuses even the writer's own comm", async () =
   await expect(k.open(k.parent.caller, "/readonly/self/comm")).rejects.toMatchObject({
     errno: Errno.EROFS,
   })
+})
+
+test("a held typed control follows exec between calls but a framed write cannot cross it", async () => {
+  const k = await fixture()
+  const member = k.rows.thread(k.rows.root, CHILD)
+  const create = (context: number, name: string) =>
+    k.table.createProcess({
+      context,
+      task: { taskPid: CHILD },
+      caller: k.parent.caller,
+      image: requestedImage(name, [name]),
+    })
+  const old = create(45, "before")
+  const next = create(46, "after")
+  k.rows.bindContext(member, old.context)
+  const file = await k.open(old.caller, `/proc/${CHILD}/comm`)
+  const frames = [encoder.encode("lost")]
+  const write = (writer: CallerContext) =>
+    file.writeFramed(
+      async () => {
+        if (!frames.length) k.rows.bindContext(member, next.context)
+        return frames.shift()
+      },
+      { writer },
+    )
+  await expect(write(k.parent.caller)).rejects.toMatchObject({ errno: Errno.ESRCH })
+  expect(await k.text(`/proc/${CHILD}/comm`)).toBe("after\n")
+  frames.push(encoder.encode("stale"))
+  await expect(write(old.caller)).rejects.toMatchObject({ errno: Errno.ESRCH })
+  frames.push(encoder.encode("fresh"))
+  expect(await write(next.caller)).toBe(5)
+  expect(await k.text(`/proc/${ROOT}/task/${CHILD}/comm`)).toBe("fresh\n")
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("parent\n")
+})
+
+test("a stale leader cannot rename its successor through an inherited control", async () => {
+  const k = await fixture()
+  const file = await k.open(k.parent.caller, "/proc/self/comm")
+  const successor = k.table.createProcess({
+    context: CONTEXT,
+    task: { taskPid: ROOT },
+    caller: k.parent.caller,
+    image: requestedImage("/next", ["next"]),
+  })
+  k.rows.bindContext(k.rows.root, successor.context)
+  await expect(file.write(empty)).rejects.toMatchObject({ errno: Errno.ESRCH })
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("next\n")
+  const copy = await file.duplicate(successor.caller)
+  cleanup.push(() => copy.close())
+  expect(await copy.write(encoder.encode("after"))).toBe(5)
+  expect(await k.text(`/proc/${ROOT}/comm`)).toBe("after\n")
 })

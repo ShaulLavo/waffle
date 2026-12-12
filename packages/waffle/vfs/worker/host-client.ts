@@ -21,7 +21,7 @@ import type {
   RootedFilesystem,
   RuntimeViewGrants,
 } from "../public/types.js"
-import { VfsOwnerLostError } from "../transport/lane-layout.js"
+import { type CreatorLane, VfsOwnerLostError } from "../transport/lane-layout.js"
 import type {
   BytePath,
   CallerContext,
@@ -693,10 +693,12 @@ export class VfsWorkerHostClient {
     generation?: number,
     slotTable?: SharedArrayBuffer,
     park?: SharedArrayBuffer,
+    creator?: CreatorLane,
   ): Promise<void> {
     return this.call(
       {
         type: KernelRequestType.ATTACH_LANE,
+        ...(creator ? { creator } : {}),
         laneId,
         context,
         sab,

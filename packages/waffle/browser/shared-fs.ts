@@ -1,3 +1,4 @@
+import type { CreatorLane } from "../vfs/transport/lane-layout.js"
 import type { ExecSelection } from "../vfs/kernel/exec-successor.js"
 import { KernelEndpointLedger } from "../vfs/worker/kernel-endpoint-ledger.js"
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
@@ -1180,7 +1181,11 @@ export class SharedFilesystem {
     this.stagedPorts.delete(laneId)
   }
 
-  connectSibling(identity: VfsIdentity, park?: ParkKernelHold): VfsConnection {
+  connectSibling(
+    identity: VfsIdentity,
+    park?: ParkKernelHold,
+    creator?: CreatorLane,
+  ): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       park?.release()
       throw new FilesystemError(11, "Filesystem is revoked or disposed")
@@ -1208,6 +1213,7 @@ export class SharedFilesystem {
       attachGeneration,
       sibling.slotTable,
       parkSab,
+      creator,
     )
     this.parks.bindSiblingAttach(attach, sibling.laneId, park, (error) => {
       const releasable = this.canReleaseRefusedAttach(error)

@@ -103,10 +103,13 @@ export function renderStatus(proc: ProcfsProcessSnapshot, tid = proc.pid): Uint8
  * `stat`: Linux's `do_task_stat` line of 52 fields. The name goes between parentheses unescaped,
  * so a reader splits the line after the last `)`. Fields Waffle has no source for print 0.
  */
-export function renderStat(proc: ProcfsProcessSnapshot, task?: number): Uint8Array {
-  const tid = task ?? proc.pid
+export function renderStat(
+  proc: ProcfsProcessSnapshot,
+  tid = proc.pid,
+  nested = false,
+): Uint8Array {
   // Linux suppresses wchan for a whole process with more than one thread.
-  const waiting = proc.state !== RUNNING && (task !== undefined || proc.tids.length === 1) ? 1 : 0
+  const waiting = proc.state !== RUNNING && (nested || proc.tids.length === 1) ? 1 : 0
   const fields: readonly (number | bigint)[] = [
     proc.ppid,
     proc.pgid,

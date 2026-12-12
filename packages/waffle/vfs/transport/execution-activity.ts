@@ -4,11 +4,21 @@ import {
   ParkLaneWord,
   PermitState,
 } from "../../core/control/park-lane.js"
+import { Errno, VfsErrnoError } from "../errno.js"
+import type { FsContext } from "../kernel/process-table.js"
+import type { CreatorLane } from "./lane-layout.js"
 import type { AttachedLaneState } from "./dispatcher-state.js"
 
 export interface ExecutionCounts {
   tasks: number
   running: number
+}
+
+const EMPTY_COMM = new Uint8Array(0)
+
+function secondaryId(lane: AttachedLaneState): number | undefined {
+  if (!lane.park || lane.park.length <= ParkLaneWord.SECONDARY_TASK) return undefined
+  return Atomics.load(lane.park, ParkLaneWord.SECONDARY_TASK)
 }
 
 /** Only the lane named by the image can count it. A cloned handle on another lane is an alias. */
@@ -42,6 +52,49 @@ export class ExecutionActivity {
     private readonly lanes: ReadonlyMap<number, AttachedLaneState>,
     private readonly current: (lane: AttachedLaneState) => boolean,
   ) {}
+
+  /** A start section can spawn before ENTERED. Attachment identity is independent of activity. */
+  inheritComm(creator: CreatorLane, context: FsContext): Uint8Array {
+    const lane = this.lanes.get(creator.laneId)
+    if (
+      !lane ||
+      lane.attachGeneration !== creator.generation ||
+      !this.current(lane) ||
+      lane.context !== context.context ||
+      lane.baseContext !== context.context ||
+      lane.processGeneration !== context.incarnation
+    )
+      throw new VfsErrnoError(Errno.ESRCH, "Thread creator is no longer attached")
+    if (lane.comm) return lane.comm
+    if (secondaryId(lane) !== MAIN_IMAGE)
+      throw new VfsErrnoError(Errno.ESRCH, "Thread creator has no name binding")
+    return context.image?.comm ?? EMPTY_COMM
+  }
+
+  /** Join the owner's published ID to the exact named attachment, even before guest entry. */
+  secondary(context: number, tid: number): AttachedLaneState | undefined {
+    for (const lane of this.lanes.values()) {
+      if (lane.comm && lane.context === context && secondaryId(lane) === tid && this.current(lane))
+        return lane
+    }
+    return undefined
+  }
+
+  /** A framed control write can finish after its requesting image has retired. */
+  writer(context: number, signal: AbortSignal): number | undefined {
+    for (const lane of this.lanes.values()) {
+      if (
+        lane.cancelController?.signal !== signal ||
+        lane.context !== context ||
+        !this.current(lane)
+      )
+        continue
+      if (!lane.comm) return MAIN_IMAGE
+      const tid = secondaryId(lane)
+      return tid === MAIN_IMAGE ? undefined : tid
+    }
+    return undefined
+  }
 
   /** Load follows the image that owns the lane, including during a private fork. */
   counts(): ReadonlyMap<number, ExecutionCounts> {

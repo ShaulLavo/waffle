@@ -189,7 +189,7 @@ async function fixture(
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
       connect: (identity, park) => fs.connect(identity, park),
-      connectSibling: (identity, park) => fs.connectSibling(identity, park),
+      connectSibling: (identity, park, creator) => fs.connectSibling(identity, park, creator),
       detachSibling: (sibling) => fs.detachSibling(sibling),
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),

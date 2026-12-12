@@ -302,12 +302,22 @@ In `stat`, `wchan` is 1 for a waiting task and 0 for a running task. The process
 reports 0 for this field when the process has multiple threads.
 
 `/proc/<pid>/task/` lists the leader under its pid and each live sibling under its task id.
-Each directory holds `comm`, `stat` and `status`. In these files the pid identifies the thread
-and `Tgid:` identifies its process. Threads share the process's name, credentials and
-start time. Parked threads stay in this list. Only running images contribute to the running
-count in `loadavg`. The kernel assigns every task a unique id. The number returned by
-`wasi.thread-spawn` is local to the Wasm image and can differ from the task id.
-A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
+Each directory holds `comm`, `stat` and `status`. The first field of `stat` and the `Pid:` line
+in `status` identify the thread. `Tgid:` identifies its process. Use `runtime_proc.thread_id()`
+to get the public task id. The number returned by `wasi.thread-spawn` is local to the Wasm
+image and can coincide with a different task's id.
+
+You can also open `/proc/<tid>` directly. A listing of `/proc` shows only process leaders,
+and `/proc/self` names the caller's leader. The numeric directory has the same entries as
+a process directory, including `fd/` and the group's `task/` list. For example,
+`/proc/15/task/11/../..` leads back to `/proc/15` while both tasks belong to the group.
+Shared threads use their image's credentials and descriptor table. A thread launched with
+`processKind: "thread"` has its own image, credentials and descriptors.
+
+A shared thread appears once the process owner has published its id and the filesystem
+has attached its lane. It leaves when the owner retires it, even if the Worker is still
+stopping. Parked threads stay in the list. Only running images contribute to the running
+count in `loadavg`.
 
 `stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
 A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
@@ -326,12 +336,13 @@ Its start time counts clock ticks (100 a second) since the filesystem kernel sta
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
 or fork, and an `exec` keeps it. Preview 1 reports linear memory size on bind and observes
 growth at the next host call. WASI threads share one linear memory, so any thread can publish
-its new size while the leader sleeps. A typed thread with a separate process row can have
-private memory. Its samples leave the leader's size unchanged. The sampler publishes each change
-with one atomic update tagged with the PID and image generation. After 32,767 images of the
-same PID, memory reporting stops and the count reads zero. Exec still works. A failed exec
-keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this
-size in 64 KiB pages to estimate `rss`, since browsers do not report physical residency.
+its new size while the leader sleeps. A typed thread has a separate execution row with no
+procfs memory sample. It and its shared threads report zero pages. The sampler publishes
+each change with one atomic update tagged with the PID and image generation. After 32,767
+images of the same PID, memory reporting stops and the count reads zero. Exec still works.
+A failed exec keeps the current image and count. `stat` gives its size in bytes as `vsize`.
+Waffle uses this size in 64 KiB pages to estimate `rss`, since browsers do not report physical
+residency.
 `statm` uses that page count for size and resident. Its other five fields are zero, as in
 [gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
 An image with no memory sample and a zombie report zero pages.
@@ -348,7 +359,10 @@ For a process with a controlling terminal, `stat` reports the device number of
 `/dev/pts/N` as `tty_nr` and the terminal's foreground process group as `tpgid`. Without a
 controlling terminal these fields read 0 and -1.
 
-A process can rename itself by writing to `/proc/self/comm` or `/proc/<pid>/comm`. Each
+Writing to `/proc/self/comm` or `/proc/<pid>/comm` renames the process leader. To rename
+one thread, write to `/proc/<tid>/comm` or `/proc/<pid>/task/<tid>/comm`. A shared thread
+inherits its creator's name when the filesystem attaches it. Later writes change only
+the selected task. A thread with its own program starts with that program's name. Each
 write sets the name in `comm`, `stat` and `status` to the first 15 bytes or up to the
 first NUL, whichever comes first. A trailing newline counts as part of the name.
 The write returns the full byte count. `write(fd, "", 0)` clears the name and returns 0.
@@ -358,10 +372,9 @@ The kernel checks the writer on every write. Writing another process's `comm` fa
 with `EINVAL` even on an inherited descriptor. After reap, a write on a held descriptor
 fails with `ESRCH`. Every other entry stays read-only.
 
-Waffle shares one name across a process and its threads. A write to any live
-member’s `/proc/<pid>/task/<tid>/comm` renames the whole process and changes every
-member’s `comm`, `stat` and `status` view. Linux changes only the named thread. Writing
-a non-leader’s name on Linux leaves the process name unchanged.
+After a thread exits, a fresh lookup of either path fails with `ENOENT`. An open file
+can finish a read it started before exit. A new read at offset zero or a write to the
+departed thread's `comm` fails with `ESRCH`.
 
 The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
 `meminfo` and `cpuinfo`, with `sys/kernel/pid_max` and `sys/kernel/osrelease`. Their numbers come
