@@ -34,7 +34,7 @@ export interface PreparationRuntime {
 export type ProcessProgram = (
   stripped: Uint8Array,
   profile: InterruptRewriteProfile,
-) => { readonly bytes: Uint8Array; readonly receipt: PreparedReceipt }
+) => { readonly bytes: Uint8Array<ArrayBuffer>; readonly receipt: PreparedReceipt }
 
 /** The derivation operation that records a `wafflify process` run. */
 export const wafflifyProcessOperation = "wafflify-process"
