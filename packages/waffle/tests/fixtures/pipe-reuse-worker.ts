@@ -12,17 +12,38 @@ function reclaim(
   }
 }
 
+/** Stop after the selection bit is set and before relay delivery is published. */
+function pausePromotion(atomics: typeof Atomics, buffer: SharedArrayBuffer, gate: Int32Array) {
+  const selectionOffset = 32
+  const or = atomics.or
+  atomics.or = ((array: BigInt64Array, index: number, mask: bigint) => {
+    const previous = or(array, index, mask)
+    if (array.buffer === buffer && array.byteOffset === selectionOffset) {
+      self.postMessage("selecting relay")
+      Atomics.wait(gate, 0, 0)
+    }
+    return previous
+  }) as typeof atomics.or
+}
+
 const isolated = import("./pipes-intrinsics.ts").then(({ isolatedPipes }) => isolatedPipes())
 self.onmessage = async ({
   data,
 }: MessageEvent<{
   handle: PipeEndpointHandle
   gate: Int32Array
-  operation: "pause" | "read" | "hold" | "reclaim"
+  operation: "pause" | "read" | "hold" | "reclaim" | "promote"
   /** For "hold": the pause point to stop at, holding whatever the operation holds there. */
   point?: string
 }>) => {
   const { pipes, atomics: A, hooks } = await isolated
+  if (data.operation === "promote") {
+    pausePromotion(A, data.handle.buffer, data.gate)
+    const remote = pipes.attachPipeController(data.handle, { relay: "manual" })
+    remote.retain(data.handle.pid + 1, "read")
+    self.postMessage("promoted")
+    return
+  }
   const endpoint = pipes.attachPipeEndpoint(data.handle)
   if (data.operation === "reclaim") {
     hooks.pipePause = (point) => {
