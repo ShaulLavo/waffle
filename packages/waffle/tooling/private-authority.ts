@@ -253,6 +253,7 @@ export const enforcedModules = [
   "proc/pipe/cursor-word.ts",
   "proc/pipe/registry.ts",
   "proc/pipe/ring.ts",
+  "proc/pipe/ring-list.ts",
   "proc/pipe/shared-pipe.ts",
   "proc/signals.ts",
   "proc/exec.ts",

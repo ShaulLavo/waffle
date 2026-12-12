@@ -77,6 +77,7 @@ import {
   pipeSpace,
   stampPipeLayout,
 } from "./pipe/ring.js"
+import { availableBytes, ringFind, ringForEach, ringReduce, ringSome } from "./pipe/ring-list.js"
 
 export { PipeErrno } from "./pipe/control.js"
 export {
@@ -173,39 +174,8 @@ export const REOPEN_REFUSED: unique symbol = Symbol("reopen refused")
 const RELAY_SELECTION = 1n << 62n
 const RELAY_HIGH = 1 << 30
 
-function ringSome(rings: readonly Ring[], predicate: (ring: Ring) => boolean): boolean {
-  for (let index = 0; index < rings.length; index++) if (predicate(rings[index]!)) return true
-  return false
-}
 function openWriter(ring: Ring): boolean {
   return ring.owner !== RING_UNOWNED && !ring.closed
-}
-function availableBytes(rings: readonly Ring[]): number {
-  let total = 0
-  for (let index = 0; index < rings.length; index++) {
-    const ring = rings[index]!
-    if (ring.owner !== RING_UNOWNED) total += ring.available
-  }
-  return total
-}
-function ringReduce(
-  rings: readonly Ring[],
-  initial: number,
-  reducer: (total: number, ring: Ring) => number,
-): number {
-  let total = initial
-  for (let index = 0; index < rings.length; index++) total = reducer(total, rings[index]!)
-  return total
-}
-function ringFind(rings: readonly Ring[], predicate: (ring: Ring) => boolean): Ring | undefined {
-  for (let index = 0; index < rings.length; index++) {
-    const ring = rings[index]!
-    if (predicate(ring)) return ring
-  }
-  return undefined
-}
-function ringForEach(rings: readonly Ring[], callback: (ring: Ring) => void): void {
-  for (let index = 0; index < rings.length; index++) callback(rings[index]!)
 }
 
 /** Longest single sleep, in milliseconds, of a reader waiting for a relay handoff to end. The
