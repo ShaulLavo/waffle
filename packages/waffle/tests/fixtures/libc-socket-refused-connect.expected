@@ -1,0 +1,50 @@
+nb-connect -1 EINPROGRESS
+nb-poll-out OUT|ERR|HUP
+nb-poll-in IN|ERR|HUP
+nb-so-error ECONNREFUSED
+nb-so-error-again 0
+nb-poll IN|OUT|HUP
+nb-recv 0
+nb-connect-again -1 ECONNABORTED
+nb-poll-reopened OUT|HUP
+nb-recv-reopened -1 ENOTCONN
+nb-recv-connect -1 EINPROGRESS
+nb-recv-poll OUT|ERR|HUP
+nb-recv-first -1 ECONNREFUSED
+nb-recv-second 0
+nb-reconnect-first -1 EINPROGRESS
+nb-reconnect-poll OUT|ERR|HUP
+nb-reconnect-second -1 ECONNREFUSED
+nb-reconnect-third -1 EINPROGRESS
+nb-reconnect-third-poll OUT|ERR|HUP
+nb-reconnect-third-so-error ECONNREFUSED
+listen-connect -1 EINPROGRESS
+listen-poll OUT|ERR|HUP
+listen-pending -1 EINVAL
+listen-so-error ECONNREFUSED
+listen-after-so-error -1 EINVAL
+listen-ack -1 ECONNABORTED
+listen-reopened 0
+listen-direct-connect -1 EINPROGRESS
+listen-direct-poll OUT|ERR|HUP
+listen-direct-pending -1 EINVAL
+listen-direct-ack -1 ECONNREFUSED
+listen-direct-reopened 0
+blocking-connect -1 ECONNREFUSED
+blocking-so-error 0
+blocking-poll OUT|HUP
+blocking-recv -1 ENOTCONN
+blocking-connect-again -1 ECONNREFUSED
+shut-connect -1 EINPROGRESS
+shut-poll OUT|ERR|HUP
+shut-shutdown -1 ENOTCONN
+shut-listen -1 EINVAL
+shut-connect-again -1 EINVAL
+shut-so-error ECONNREFUSED
+shut-listen-after-so-error -1 EINVAL
+shut-poll-after IN|OUT|HUP
+shut-recv 0
+shut-connect-third -1 EINVAL
+zero-connect -1 EINPROGRESS
+zero-poll-out OUT|ERR|HUP
+zero-so-error ECONNREFUSED

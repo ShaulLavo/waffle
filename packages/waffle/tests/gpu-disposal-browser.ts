@@ -176,20 +176,26 @@ export function heldNative(service: Record<string, unknown>, victim: Record<stri
     completion.owner === victim.id && number(completion.token) > 0,
     "missing original held completion identity",
   )
-  requireProof(
+  const serviceHoldingNative =
     service.armed === true &&
-      service.held === true &&
-      service.nativeHeld === true &&
-      service.nativeReleased === false &&
-      scope.owner === victim.id &&
-      scope.device === victim.device &&
-      scope.kind === "none" &&
-      scope.releasedAt === null &&
+    service.held === true &&
+    service.nativeHeld === true &&
+    service.nativeReleased === false
+  const scopeOpenForVictim =
+    scope.owner === victim.id &&
+    scope.device === victim.device &&
+    scope.kind === "none" &&
+    scope.releasedAt === null
+  const victimResourcesLive =
+    victim.pending === 1 &&
+    victim.frame === true &&
+    victim.devices === 1 &&
+    victim.presenter === true
+  requireProof(
+    serviceHoldingNative &&
+      scopeOpenForVictim &&
       number(scope.at) <= number(service.at) &&
-      victim.pending === 1 &&
-      victim.frame === true &&
-      victim.devices === 1 &&
-      victim.presenter === true,
+      victimResourcesLive,
     "missing active held native resources",
   )
   const blobs = entries(record(service.fairness).blobs).filter(
@@ -507,17 +513,21 @@ export function validateDisposalResult(value: unknown) {
   const responses = new Set<unknown>()
   const retiredOwners = new Map<unknown, Record<string, unknown>>([[control.id, controlService]])
   const observe = (service: Record<string, unknown>) => {
-    requireProof(
+    const sameRealm =
       service.realm === first.realm &&
-        typeof first.realm === "string" &&
-        first.realm.length > 0 &&
-        service.token === result.token &&
-        service.mode === "disposal" &&
+      typeof first.realm === "string" &&
+      first.realm.length > 0 &&
+      service.token === result.token &&
+      service.mode === "disposal"
+    const freshResponse =
+      typeof service.responseId === "string" &&
+      service.responseId.length > 0 &&
+      !responses.has(service.responseId)
+    requireProof(
+      sameRealm &&
         number(service.serial) > serial &&
         number(service.at) >= at &&
-        typeof service.responseId === "string" &&
-        service.responseId.length > 0 &&
-        !responses.has(service.responseId) &&
+        freshResponse &&
         record(service.fairness).overflow === false,
       "uncorrelated service observation",
     )

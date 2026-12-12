@@ -1,10 +1,12 @@
 // A program family's index imports each program's staged receipt (`#prepared/<name>`), so it loads
 // only once the whole family is staged. Every CI step that loads an index, directly or through
 // another package such as base, runs after the step that stages the family's last programs.
+import { standardsPublisher } from "./ci-static-commands.ts"
+import { launchedFiles, SCRIPT_FILE, tracked } from "./ci-script-files.ts"
 import { YAML } from "bun"
 import { expect, test } from "bun:test"
-import { existsSync, globSync, readdirSync, readFileSync } from "node:fs"
-import { dirname, join, relative } from "node:path"
+import { readdirSync, readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -29,10 +31,6 @@ const stagingSteps: Readonly<Record<string, Readonly<Record<string, string>>>> =
   "browser-webkit": { python: "Build CPython test assets on a cache miss" },
 }
 
-const SCRIPT_FILE = /\.[cm]?[jt]s$/
-const INVOCATION = /\b(bun|node)((?:[ \t]+[^\s|;&()]+)+)/g
-const MAX_SCRIPT_DEPTH = 8
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -50,7 +48,9 @@ const jobs = record(workflow.jobs)
 
 function manifest(directory: string): Record<string, unknown> {
   const path = join(root, directory, "package.json")
-  return existsSync(path) ? record(JSON.parse(readFileSync(path, "utf8"))) : {}
+  return tracked.has(join(directory, "package.json"))
+    ? record(JSON.parse(readFileSync(path, "utf8")))
+    : {}
 }
 
 /** Workspace package directories by package name. */
@@ -66,48 +66,10 @@ const stagedFamilyIndexes = new Map(
   Array.from(packageDirectories.values()).flatMap((directory): [string, string][] => {
     const index = `${directory}/src/index.ts`
     const path = join(root, index)
-    if (!existsSync(path) || !readFileSync(path, "utf8").includes('from "#prepared/')) return []
+    if (!tracked.has(index) || !readFileSync(path, "utf8").includes('from "#prepared/')) return []
     return [[index, directory.slice("packages/".length)]]
   }),
 )
-
-/** Files `bun` or `node` runs for one invocation's arguments, package scripts expanded. */
-function invocationFiles(tool: string, args: readonly string[], cwd: string, depth: number) {
-  let directory = cwd
-  let testMode = false
-  const operands: string[] = []
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!
-    if (arg === "--cwd") directory = join(cwd, args[++index] ?? "")
-    else if (arg.startsWith("--cwd=")) directory = join(cwd, arg.slice("--cwd=".length))
-    else if (arg === "--test" && tool === "node") testMode = true
-    else if (!arg.startsWith("-")) operands.push(arg)
-  }
-  if (tool === "bun" && operands[0] === "test") return testFiles(operands.slice(1), directory)
-  if (testMode) return testFiles(operands, directory)
-  const entry = tool === "bun" && operands[0] === "run" ? operands[1] : operands[0]
-  if (entry === undefined) return []
-  if (SCRIPT_FILE.test(entry)) return testFiles([entry], directory)
-  const script = record(manifest(directory).scripts ?? {})[entry]
-  return typeof script === "string" ? launchedFiles(script, directory, depth + 1) : []
-}
-
-function testFiles(patterns: readonly string[], directory: string): string[] {
-  return patterns.flatMap((pattern) =>
-    globSync(pattern, { cwd: join(root, directory) })
-      .filter((path) => SCRIPT_FILE.test(path))
-      .map((path) => relative(root, join(root, directory, path))),
-  )
-}
-
-/** Script files a shell command line runs through `bun` or `node` from `cwd`. */
-function launchedFiles(script: string, cwd: string, depth = 0): string[] {
-  if (depth > MAX_SCRIPT_DEPTH) throw new Error(`Package scripts nest too deeply: ${script}`)
-  const commands = script.replaceAll(/\\\n/g, " ")
-  return Array.from(commands.matchAll(INVOCATION), (match) =>
-    invocationFiles(match[1]!, match[2]!.trim().split(/[ \t]+/), cwd, depth),
-  ).flat()
-}
 
 const transpiler = new Bun.Transpiler({ loader: "ts" })
 
@@ -116,11 +78,11 @@ function resolveImport(from: string, specifier: string): string | undefined {
   if (specifier.startsWith(".")) {
     const base = join(dirname(from), specifier)
     const candidates = [base, base.replace(/\.js$/, ".ts"), `${base}.ts`, `${base}/index.ts`]
-    return candidates.find((path) => SCRIPT_FILE.test(path) && existsSync(join(root, path)))
+    return candidates.find((path) => SCRIPT_FILE.test(path) && tracked.has(path))
   }
   const directory = packageDirectories.get(specifier)
   const index = directory && `${directory}/src/index.ts`
-  return index && existsSync(join(root, index)) ? index : undefined
+  return index && tracked.has(index) ? index : undefined
 }
 
 /** The staged families whose index `files` load, following workspace source imports. */
@@ -141,20 +103,114 @@ function familiesLoaded(files: readonly string[]): Set<string> {
   return families
 }
 
-/** Each place a job loads a family index before that family's last staging step. */
-function unstagedLoads(jobName: string): string[] {
-  const steps = list(record(jobs[jobName]).steps)
-  const names = steps.map((step) => String(step.name ?? ""))
-  const staging = stagingSteps[jobName] ?? {}
-  return steps.flatMap((step, index) => {
-    if (typeof step.run !== "string") return []
-    const cwd = String(step["working-directory"] ?? ".")
-    return Array.from(familiesLoaded(launchedFiles(step.run, cwd)), (family) => {
-      const stagedAt = family in staging ? names.indexOf(staging[family]!) : -1
-      if (stagedAt >= 0 && index >= stagedAt) return ""
-      return `${jobName}: "${names[index]}" loads the ${family} index before it is staged`
-    }).filter(Boolean)
-  })
+const selectors: Readonly<Record<string, string>> = {
+  grep: "search",
+  ripgrep: "search",
+  "git-wasi": "git_wasi",
+  python: "python_browser",
+}
+const selected = (flag: string) => `needs.artifacts.outputs.${flag} == 'true'`
+const acceptance = selected("family_acceptance")
+const acceptanceFamilies = new Set(["coreutils", "findutils", "search", "sed"])
+
+type Step = Record<string, unknown>
+
+function selects(steps: readonly Step[], index: number, flag: string) {
+  const condition = steps[index]!.if
+  if (condition === selected(flag)) return true
+  // ci-paths.test.ts runs the workflow's selector for these two implications.
+  if (flag === "coreutils" && condition === selected("checksums")) return true
+  if (!acceptanceFamilies.has(flag)) return false
+  if (condition === acceptance) return true
+  if (condition !== "steps.family-playwright-cache.outcome == 'success'") return false
+  return steps
+    .slice(0, index)
+    .some((step) => step.id === "family-playwright-cache" && step.if === acceptance)
+}
+
+function stagingProblem(steps: readonly Step[], index: number, family: string, buildName?: string) {
+  const build = steps.findIndex((step) => step.name === buildName)
+  if (!buildName || build < 0 || index < build || (index === build && family !== "grep"))
+    return `loads the ${family} index before it is staged`
+  const flag = selectors[family] ?? family
+  if (!selects(steps, index, flag)) return `can load ${family} without selecting ${flag}`
+  const stage = steps[build]!
+  if (!stage.run || stage["continue-on-error"]) return `cannot rely on "${buildName}" succeeding`
+  if (family === "grep") {
+    if (stage.if !== selected(flag) || !String(stage.run).startsWith("bun run programs:grep\n"))
+      return "must build grep first under the search condition"
+    return
+  }
+  const cache = family === "python" ? "python-assets" : `${family}-staged`
+  const hit = `steps.${cache}.outputs.cache-hit`
+  const restoreFlag = family === "findutils" ? "xargs_or_echo" : flag
+  const lookup = steps.findIndex((step) => step.id === cache)
+  const restore = steps[lookup]
+  if (
+    !restore ||
+    lookup >= build ||
+    restore.if !== selected(restoreFlag) ||
+    restore["continue-on-error"] ||
+    restore.uses !== "actions/cache/restore@v4"
+  )
+    return `cannot rely on the ${cache} restore`
+  if (stage.if !== `${selected(flag)} && ${hit} != 'true'`)
+    return `may skip "${buildName}" on a cache miss`
+  if (family === "python") return
+  const verify = `Verify and restore staged ${family} snapshot`
+  const step = steps.slice(lookup + 1, build).find((item) => item.name === verify)
+  if (
+    !step?.run ||
+    step["continue-on-error"] ||
+    step.if !== `${selected(restoreFlag)} && ${hit} == 'true'`
+  )
+    return `cannot rely on "${verify}" on a cache hit`
+}
+
+function checkEnvironment(scope: Step) {
+  if (scope.defaults) throw new Error("Set shell and working-directory directly on CI steps")
+  const env = record(scope.env ?? {})
+  if (env.NODE_OPTIONS !== undefined || env.BUN_OPTIONS !== undefined)
+    throw new Error("Use a literal entry instead of NODE_OPTIONS or BUN_OPTIONS")
+}
+
+const MAX_ACTION_DEPTH = 8
+
+function stepFiles(step: Step, depth = 0): string[] {
+  checkEnvironment(step)
+  if (typeof step.uses === "string" && step.uses.startsWith("./")) {
+    const path = join(step.uses, "action.yml")
+    if (!tracked.has(path)) throw new Error(`Cannot resolve ${step.uses}`)
+    const action = record(YAML.parse(readFileSync(join(root, path), "utf8")))
+    const runs = record(action.runs)
+    if (depth > MAX_ACTION_DEPTH || runs.using !== "composite")
+      throw new Error(`Cannot resolve ${step.uses}`)
+    return list(runs.steps).flatMap((child) => stepFiles(child, depth + 1))
+  }
+  if (step.shell && step.shell !== "bash") throw new Error(`Use bash instead of ${step.shell}`)
+  if (typeof step.run !== "string") return []
+  const publisher = record(step.env ?? {}).STANDARDS_CLI
+  const source = publisher === standardsPublisher ? standardsPublisher : ""
+  return launchedFiles(step.run, String(step["working-directory"] ?? "."), { source })
+}
+
+function stepLoads(jobName: string, steps: readonly Step[], index: number) {
+  const step = steps[index]!
+  const label = `${jobName}: "${step.name ?? step.uses ?? step.run}"`
+  try {
+    const problems = []
+    for (const family of familiesLoaded(stepFiles(step))) {
+      const problem = stagingProblem(steps, index, family, stagingSteps[jobName]?.[family])
+      if (problem) problems.push(`${label} ${problem}`)
+    }
+    return problems
+  } catch (error) {
+    return [`${label}: ${error}`]
+  }
+}
+
+function unstagedLoads(jobName: string, steps = list(record(jobs[jobName]).steps)): string[] {
+  return steps.flatMap((_, index) => stepLoads(jobName, steps, index))
 }
 
 test("the step scan follows package scripts and package imports to the family indexes", () => {
@@ -174,5 +230,126 @@ test("every CI step that loads a family index runs after the family is staged", 
     const names = list(record(jobs[job]).steps).map((step) => String(step.name ?? ""))
     for (const step of Object.values(families)) expect(names, `${job}: ${step}`).toContain(step)
   }
-  expect(Object.keys(jobs).flatMap(unstagedLoads)).toEqual([])
+  checkEnvironment(workflow)
+  for (const path of tracked) {
+    if (!/(^|\/)bunfig\.toml$/.test(path)) continue
+    const config = record(Bun.TOML.parse(readFileSync(join(root, path), "utf8")))
+    expect(config.preload, path).toBeUndefined()
+    expect(record(config.test ?? {}).preload, path).toBeUndefined()
+  }
+  for (const [job, value] of Object.entries(jobs)) {
+    const config = record(value)
+    checkEnvironment(config)
+    expect(config.uses, job).toBeUndefined()
+    if (stagingSteps[job])
+      expect(String(config.if)).not.toMatch(/(?:always|failure|cancelled)\s*\(/i)
+    expect(unstagedLoads(job)).toEqual([])
+  }
+})
+
+const echoTest = "bun test packages/coreutils/tests/echo-wasi.test.ts"
+const programSteps = list(record(jobs.programs).steps)
+
+test("a quoted entry before staging is still a family load", () => {
+  const early = { name: "Early echo", run: 'bun test "packages/coreutils/tests/echo-wasi.test.ts"' }
+  expect(unstagedLoads("programs", [early])).toContain(
+    'programs: "Early echo" loads the coreutils index before it is staged',
+  )
+})
+
+test("a later step can run without the coreutils build or restore", () => {
+  const late = { name: "Late echo", if: "needs.artifacts.outputs.sed == 'true'", run: echoTest }
+  expect(unstagedLoads("programs", programSteps.concat(late))).toContain(
+    'programs: "Late echo" can load coreutils without selecting coreutils',
+  )
+})
+
+test("a missing package script cannot prove a step loads no families", () => {
+  expect(() => launchedFiles("bun run no-such-script", ".")).toThrow("no-such-script")
+})
+
+test("shell syntax and forwarded test arguments cannot hide a family", () => {
+  const file = "packages/coreutils/tests/echo-wasi.test.ts"
+  for (const command of [
+    `"bun" test '${file}'`,
+    `b\\un test ${file}`,
+    `result=$(${echoTest})`,
+    `echo x | ${echoTest} &`,
+    `node "$GITHUB_WORKSPACE/${file}"`,
+    `bun run programs:tools -- ${file}`,
+    "bun test ./packages/coreutils/tests",
+  ])
+    expect(launchedFiles(command, "."), command).toContain(file)
+  expect(launchedFiles("bun test ./packages/coreutils/tests", ".")).not.toContain(
+    "packages/coreutils/tests/helpers/checksum-regressions.ts",
+  )
+})
+
+test("unsupported commands and unresolved targets name the offending step", () => {
+  for (const run of [
+    'node "$TOOL"',
+    'node --disable-warning=ExperimentalWarning -e "$CODE"',
+    'timeout 240 node "$STANDARDS_CLI" report',
+    "bash scripts/with-build-cache.sh bun test",
+    "node tools/missing.ts",
+    "node --test missing.test.ts",
+    "bun test tools/family-metadata.test.ts missing.test.ts",
+    "bun test",
+    "node -",
+    "bun < script.ts",
+    "bun --cwd packages/coreutils test",
+    "bun run --filter @waffle-os/coreutils test",
+    "bun run --cwd ../outside test",
+    "bun run --cwd packages/coreutils missing",
+    'bun -e "$CODE"',
+    "bun -e 'import \"@waffle-os/coreutils\"'",
+    "node --import=./tools/family-metadata.test.ts tools/family-browser.ts",
+    "bun -r./tools/family-metadata.test.ts tools/family-browser.ts",
+    'echo "NODE_OPTIONS=--import ./tools/family-metadata.test.ts" >> "$GITHUB_ENV"',
+    "bun run --cwd packages/git/node_modules/missing prepare",
+    "bun x playwright test",
+    "npm test",
+    'bash scripts/with-build-cache.sh "$BUN" test',
+    "bash -ec 'bun run test'",
+    "env -S 'bun test'",
+    "xargs bun < files",
+    'eval "$cmd"',
+    "alias run='bun test'",
+    "trap 'bun run test' EXIT",
+    'source "$script"',
+    "f() { cd packages/grep; }; f; bun run test",
+    'cd "$RUNNER_TEMP" && bun run test',
+    "if true; then cd packages/grep; fi; bun run test",
+    `if true; then ${echoTest}`,
+  ]) {
+    const problems = unstagedLoads("programs", [{ name: "Unresolved", run }])
+    expect(problems, run).toHaveLength(1)
+    expect(problems[0], run).toContain('programs: "Unresolved": Error: Cannot resolve')
+  }
+})
+
+test("both cache paths must succeed before a load", () => {
+  const load = { name: "Echo", if: selected("coreutils"), run: echoTest }
+  const steps = programSteps.concat(load)
+  const index = steps.length - 1
+  expect(stepLoads("programs", steps, index)).toEqual([])
+  for (const name of [
+    "Restore exact-input staged coreutils snapshot",
+    "Verify and restore staged coreutils snapshot",
+    "Build remaining coreutils",
+  ]) {
+    for (const change of [{ if: selected("sed") }, { "continue-on-error": true }]) {
+      const changed = steps.map((step) => (step.name === name ? { ...step, ...change } : step))
+      expect(stepLoads("programs", changed, index), name).toHaveLength(1)
+    }
+  }
+  for (const condition of [
+    undefined,
+    `${load.if} && github.ref == 'main' || github.event_name == 'push'`,
+    `always() && ${load.if}`,
+    `!cancelled() && ${load.if}`,
+  ]) {
+    const changed = programSteps.concat({ ...load, if: condition })
+    expect(stepLoads("programs", changed, index)[0]).toContain("without selecting coreutils")
+  }
 })

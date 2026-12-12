@@ -6,6 +6,7 @@ import { DevfsDriver } from "../devfs.js"
 import { DiskfsDriver } from "../diskfs/engine.js"
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js"
 import { VfsEngine } from "../engine.js"
+import { assertProgramMount } from "../engine-host-ops.js"
 import { refuseSlashedNewName, validateRenameTrailingSlash } from "../engine-helpers.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
 import type { LastRefDrop } from "../kernel/ofd.js"
@@ -173,6 +174,8 @@ function bytePathText(path: BytePath): string {
 
 /** Strategies a kernel host resolves once, at construction. */
 export interface KernelWorkerHostOptions {
+  /** Construct the single engine that owns this host's mounts. */
+  readonly createEngine?: (tmpfsBudget: TmpfsBudget) => VfsEngine
   /**
    * Joins admitted host requests and guest-lane requests before a drain answers, a takeover
    * commits or disposal closes the disks. It receives the host's own join and settles with it;
@@ -269,7 +272,8 @@ export class VfsKernelWorkerHost {
     const join = () => this.joinAdmittedWork()
     const joinAdmitted = options.joinAdmitted
     this.joinAdmitted = joinAdmitted ? () => joinAdmitted(join) : join
-    this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget })
+    this.engine =
+      options.createEngine?.(this.tmpfsBudget) ?? new VfsEngine({ tmpfsBudget: this.tmpfsBudget })
     this.supervisor = new LaneSupervisor()
     this.pinRegistry = new PinWordRegistry()
     // Only the network layer reads drop events, and only for sockets: posting pipe, terminal and
@@ -1254,17 +1258,19 @@ export class VfsKernelWorkerHost {
         req.ifContentVersion,
       )
     }
-    return writeWholeFile(
-      this.engine,
-      req.path,
-      req.bytes,
-      req.durable ?? false,
-      req.mode ?? 0o644,
-      req.exclusive ?? false,
-    )
+    if (req.programMarker) {
+      const parent = req.path.slice(0, req.path.lastIndexOf("/"))
+      await this.mkdirPath(parent, true, 0o755, req.programMarker)
+    }
+    return writeWholeFile(this.engine, req)
   }
 
-  private async mkdirPath(path: string, recursive: boolean, mode: number): Promise<void> {
+  private async mkdirPath(
+    path: string,
+    recursive: boolean,
+    mode: number,
+    programMarker = false,
+  ): Promise<void> {
     const parts = path.split("/").filter(Boolean)
     if (parts.length === 0) return
     if (!recursive) {
@@ -1284,7 +1290,7 @@ export class VfsKernelWorkerHost {
     try {
       for (const part of parts) {
         current += `/${part}`
-        if (await this.ensureDirStep(current, mode)) created.push(current)
+        if (await this.ensureDirStep(current, mode, programMarker)) created.push(current)
       }
     } catch (err) {
       for (let i = created.length - 1; i >= 0; i--) {
@@ -1294,13 +1300,18 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  private async ensureDirStep(current: string, mode: number): Promise<boolean> {
+  private async ensureDirStep(
+    current: string,
+    mode: number,
+    programMarker: boolean,
+  ): Promise<boolean> {
     if (await this.dirExistsAt(current)) return false
     const parent = await this.engine.openParentRootForPath(
       encodeBytePath(current),
       HOST_CREATE_CALLER,
     )
     try {
+      if (programMarker) assertProgramMount(this.engine.getDriverForMount(parent.mountId))
       await parent.parentRoot.mkdir(parent.leaf, { mode })
       return true
     } catch (err) {

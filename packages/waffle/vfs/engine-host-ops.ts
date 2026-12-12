@@ -21,6 +21,7 @@ import {
   MutationKind,
   DEFAULT_GUEST_GID,
   DEFAULT_GUEST_UID,
+  DriverKind,
   EXEC_LEASE_PREFIX_BYTES,
   ROOT_CALLER,
   type BytePath,
@@ -306,6 +307,7 @@ async function readExecutablePrefix(
 function toExecutableProbe(pinned: PinnedExecutableTarget, prefix: Uint8Array): VfsExecutableProbe {
   return {
     path: pinned.path,
+    ...(pinned.driver.kind === DriverKind.HOST ? { hostMount: true } : {}),
     fileIdentity: pinned.rev.fileIdentity,
     contentVersion: pinned.rev.contentVersion,
     metadataVersion: pinned.rev.metadataVersion,
@@ -402,6 +404,14 @@ export async function chmodPathOp(
   })
 }
 
+/** A host rewrite can leave both pieces of a program binding key unchanged. */
+export function assertProgramMount(driver: FilesystemDriver | undefined): void {
+  if (!driver) throw new VfsErrnoError(Errno.ENOENT, "Program mount disappeared")
+  if (driver.kind === DriverKind.HOST) {
+    throw new VfsErrnoError(Errno.ENOTSUP, "Host directories do not support program bindings")
+  }
+}
+
 interface PinnedMatchTarget {
   readonly driver: FilesystemDriver
   readonly mountId: MountId
@@ -456,8 +466,10 @@ async function attemptPinNoFollowFile(
     throw err
   }
   if (bridge.rollbackEpoch() !== epochBefore) return { kind: "retry" }
-  if (!target || target.inode.kind !== NodeKinds.FILE) return { kind: "done", target: undefined }
+  if (!target) return { kind: "done", target: undefined }
   const driver = target.mount.driver
+  assertProgramMount(driver)
+  if (target.inode.kind !== NodeKinds.FILE) return { kind: "done", target: undefined }
   bridge.retainMountRef(target.mount.id)
   let rev: ContentRoot
   try {

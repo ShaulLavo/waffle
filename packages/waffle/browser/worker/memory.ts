@@ -1,3 +1,4 @@
+import { PAGE_BYTES } from "../../memory/wasm-pages.js"
 import { WasmJsKind } from "../../memory/wasm-format.js"
 import {
   BigInt64ArrayConstructor,
@@ -70,20 +71,30 @@ export function startStep(
 }
 
 /** Worker-local writer. The page owns the never-reused cell and its retirement. */
-export function createWorkerMemorySampler(buffer: SharedArrayBuffer) {
+export function createWorkerMemorySampler(
+  buffer: SharedArrayBuffer,
+  reportPages?: (pages: number) => void,
+) {
   if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== 8)
     throw new TypeError("memory observation requires one shared 64-bit cell")
   const cell = new BigInt64ArrayConstructor(buffer)
   let lastCapacity: number | undefined
+  let reportedBytes: number | undefined
   let encodedCapacity = 0n
   let extraBytes = 0
   let readMemoryByteLength: (() => number) | undefined
   const sample = () => {
     if (!readMemoryByteLength) return
-    const capacity = readMemoryByteLength() + extraBytes
+    const linearBytes = readMemoryByteLength()
+    const capacity = linearBytes + extraBytes
     if (capacity !== lastCapacity) {
       encodedCapacity = BigIntConstructor(capacity)
       lastCapacity = capacity
+      // Only the linear memory belongs to the image. A fork snapshot adds to the page sample.
+      if (reportPages && reportedBytes !== linearBytes) {
+        reportPages(linearBytes / PAGE_BYTES)
+        reportedBytes = linearBytes
+      }
     }
     atomicsStore(cell, 0, encodedCapacity)
   }
@@ -93,6 +104,8 @@ export function createWorkerMemorySampler(buffer: SharedArrayBuffer) {
       sample()
     },
     setExtraBytes(bytes: number) {
+      // Growth and the removal of a snapshot can leave the total unchanged.
+      lastCapacity = undefined
       extraBytes = bytes
       sample()
     },
