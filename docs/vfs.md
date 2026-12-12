@@ -307,15 +307,15 @@ opened before exit reads empty from then on, as Linux's does once the image is g
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. The process leader's Preview 1 worker reports its linear
-memory on bind and observes growth at the next host call boundary. A typed thread may have its
-own memory, so its diagnostic samples do not change the leader's size. The dedicated WASI
-threads launcher has no memory sampler and reports zero pages. The sampler publishes a change
+or fork, and an `exec` keeps it. Preview 1 reports linear memory size on bind and observes
+growth at the next host call. WASI threads share one linear memory, so any thread can publish
+its new size while the leader sleeps. A typed thread with a separate process row can have
+private memory. Its samples leave the leader's size unchanged. The sampler publishes each change
 with one atomic update tagged with the PID and image generation. After 32,767 images of the
 same PID, memory reporting stops and the count reads zero. Exec still works. A failed exec
-keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this size in 64 KiB pages
-as an estimate of `rss`, since browsers do not report physical residency. `statm` reports the same
-page count for size and resident. Its other five fields are zero, as in
+keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this
+size in 64 KiB pages to estimate `rss`, since browsers do not report physical residency.
+`statm` uses that page count for size and resident. Its other five fields are zero, as in
 [gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
 An image with no memory sample and a zombie report zero pages.
 

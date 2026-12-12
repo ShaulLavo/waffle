@@ -270,6 +270,7 @@ export const enforcedModules = [
   "proc/owner/attachment.ts",
   "proc/owner/directory-siblings.ts",
   "proc/owner/message-types.ts",
+  "proc/owner/service-messages.ts",
   "proc/owner/proc-operation.ts",
   "proc/owner/resource-kind.ts",
   "proc/owner/exact-bindings.ts",
