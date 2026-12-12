@@ -1,7 +1,9 @@
+import { MAIN_IMAGE } from "../../core/control/park-lane.js"
+import type { ProcRow, ProcTaskGroup } from "../../proc/directory/procfs-rows.js"
 import { ProcLoad } from "./proc-load.js"
 import { workerClock, type KernelClock } from "./kernel-clock.js"
 import type { TtyTableView } from "../../proc/tty/table.js"
-import type { ExecutionCounts } from "../transport/dispatcher-state.js"
+import type { ExecutionActivity, ExecutionCounts } from "../transport/execution-activity.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { ProcfsHooks, ProcfsLookup } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
@@ -10,7 +12,6 @@ import type { FsContext, FsContextTable } from "./process-table.js"
 import { NO_TASK } from "./task-binding.js"
 
 type ProcRows = typeof import("../../proc/directory/procfs-rows.js")
-type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow
 
 const utf8Encoder = new TextEncoder()
 const EMPTY_BYTES = new Uint8Array(0)
@@ -59,7 +60,7 @@ export class ProcfsSource implements ProcfsHooks {
     private readonly left = new Map<number, ProcIdentity>(),
     private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
     clock: KernelClock = workerClock,
-    private readonly activity: () => ReadonlyMap<number, ExecutionCounts> = () => new Map(),
+    private readonly activity?: Pick<ExecutionActivity, "counts" | "taskParked">,
   ) {
     this.load = new ProcLoad(clock, () => this.taskCounts().running)
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
@@ -106,11 +107,11 @@ export class ProcfsSource implements ProcfsHooks {
   taskCounts(): ExecutionCounts {
     const totals = { running: 0, tasks: 0 }
     if (!this.rows) return totals
-    const active = this.activity()
+    const active = this.activity?.counts()
     for (const directory of this.directories.values()) {
       for (const row of this.rows.captureProcRows(directory, true)) {
         const images =
-          row.state === this.rows.ProcState.ZOMBIE ? undefined : active.get(row.context)
+          row.state === this.rows.ProcState.ZOMBIE ? undefined : active?.get(row.context)
         totals.tasks += images?.tasks ?? 1
         if (row.state === this.rows.ProcState.RUNNING) totals.running += images?.running ?? 0
       }
@@ -153,9 +154,10 @@ export class ProcfsSource implements ProcfsHooks {
     this.contexts.setComm(writer.context, bytes)
   }
 
-  getProcess(pid: number, { caller, task }: ProcfsLookup = {}): ProcfsProcessSnapshot | undefined {
+  getProcess(pid: number, lookup: ProcfsLookup = {}): ProcfsProcessSnapshot | undefined {
     const rows = this.rows
     if (!rows) return undefined
+    const { caller, task } = lookup
     const fork = caller && this.contexts.activeForkCaller(caller.contextKey, pid)
     const anchor = fork?.parent.taskPid ?? pid
     // The private child is its own sole task. Only a published tid needs a group lookup.
@@ -164,13 +166,32 @@ export class ProcfsSource implements ProcfsHooks {
       for (let attempt = 0; ; attempt++) {
         const row = rows.captureProcRow(directory, anchor, member)
         if (!row) break
-        const snapshot = this.render(rows, directory, row, fork)
-        if (rows.procRowCurrent(directory, row)) return snapshot
+        const state = this.taskState(rows, row, lookup, fork?.child)
+        const snapshot = this.render(rows, directory, row, fork, state)
+        const current = this.taskState(rows, row, lookup, fork?.child)
+        if (state === current && rows.procRowCurrent(directory, row)) return snapshot
         if (attempt + 1 === MAX_CAPTURE_ATTEMPTS)
           throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
       }
     }
     return undefined
+  }
+
+  /** Exit and group stops win. Only a running row can sleep in an ordinary wait. */
+  private taskState(
+    rows: ProcRows,
+    row: ProcTaskGroup,
+    lookup: ProcfsLookup,
+    child?: FsContext,
+  ): ProcRow["state"] {
+    if (!lookup.sampleState || !this.activity || row.state !== rows.ProcState.RUNNING)
+      return row.state
+    // A borrowed program never supplies activity. A private child has its own active context.
+    const context = this.contexts.getProcess(child?.context ?? row.taskContext)
+    if (!context || context.taskPid !== (child?.taskPid ?? row.taskRow)) return row.state
+    const secondary = row.tid === row.taskRow ? MAIN_IMAGE : row.tid
+    const parked = this.activity.taskParked(context.context, secondary, lookup.caller?.signal)
+    return parked ? rows.ProcState.SLEEPING : row.state
   }
 
   /**
@@ -180,8 +201,9 @@ export class ProcfsSource implements ProcfsHooks {
   private render(
     rows: ProcRows,
     directory: SharedArrayBuffer,
-    anchor: import("../../proc/directory/procfs-rows.js").ProcTaskGroup,
+    anchor: ProcTaskGroup,
     fork: ReturnType<FsContextTable["activeForkCaller"]>,
+    state: ProcRow["state"],
   ): ProcfsProcessSnapshot | undefined {
     // The child inherits membership and run state, but has its own image and descriptors.
     if (fork && (anchor.context !== fork.parent.context || anchor.state === rows.ProcState.ZOMBIE))
@@ -209,7 +231,7 @@ export class ProcfsSource implements ProcfsHooks {
       ppid: row.ppid,
       pgid: row.pgid,
       sid: row.sid,
-      state: row.state,
+      state,
       userTicks: row.userTicks,
       childTicks: row.childTicks,
       memoryPages: zombie ? 0 : row.memoryPages,

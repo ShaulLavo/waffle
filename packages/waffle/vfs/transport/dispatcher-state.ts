@@ -1,4 +1,3 @@
-import { IMAGE_INACTIVE, ParkLaneWord } from "../../core/control/park-lane.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { CallerContext, OpenOptions } from "../types.js"
 import type { AuthorityServer } from "./authority-lane.js"
@@ -252,28 +251,4 @@ export function resetLaneControlForAttach(ctrl: Int32Array): void {
   Atomics.store(ctrl, WORD_PIN_DESC_ID, PIN_DESC_NONE)
   // Preserve monotonic WORD_DOORBELL_SEQ across re-attaches so a waiting reader never sees wrap/rewind.
   Atomics.add(ctrl, WORD_DOORBELL_SEQ, 1)
-}
-
-export interface ExecutionCounts {
-  tasks: number
-  running: number
-}
-
-/** Only the lane named by the image can count it. A cloned handle on another lane is an alias. */
-export function executionCounts(
-  lanes: Iterable<AttachedLaneState>,
-  current: (state: AttachedLaneState) => boolean,
-): Map<number, ExecutionCounts> {
-  const counts = new Map<number, ExecutionCounts>()
-  for (const lane of lanes) {
-    const words = lane.park
-    if (!words || words.length <= ParkLaneWord.ACTIVITY || !current(lane)) continue
-    const activity = Atomics.load(words, ParkLaneWord.ACTIVITY)
-    if (activity === IMAGE_INACTIVE || Math.abs(activity) !== lane.view.laneId) continue
-    const entry = counts.get(lane.baseContext) ?? { tasks: 0, running: 0 }
-    entry.tasks++
-    if (activity > IMAGE_INACTIVE) entry.running++
-    counts.set(lane.baseContext, entry)
-  }
-  return counts
 }

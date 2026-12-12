@@ -47,13 +47,6 @@ They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that packag
 procps-ng running as a guest. Check its output against the Linux commands, including
 `ps -t pts/0` after acquiring and detaching a controlling terminal.
 
-## State letters for a blocked process
-
-The procfs state-reporting work still needs to distinguish an ordinary interruptible wait from
-a running task in per-process `stat` and `status`. The job-control state does not track those
-waits. The kernel can already observe a guest's park lane for load accounting. A state change
-needs tests for shared thread groups, wake, exit and rerender during a read.
-
 ## Empty writes to `comm`
 
 Status: **Approved**. Owner: procfs.
