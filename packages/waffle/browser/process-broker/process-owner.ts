@@ -283,7 +283,7 @@ export class ProcessOwnerHost {
   private readonly hostWaiters = new Map<number, Set<(error: unknown) => void>>()
   /** Pending internal control requests; rejected synchronously on fault or disposal before teardown joins. */
   private nextControlId = 1
-  private readonly pendingExecCommits = new Map<
+  private readonly pendingExecTurns = new Map<
     number,
     { resolve(fatal: number): void; reject(error: unknown): void }
   >()
@@ -463,6 +463,14 @@ export class ProcessOwnerHost {
     return key
   }
 
+  /** Seal the exact source the page received the request from. */
+  async sealExec(root: number, slot: number, pid: number, generation: number, key: number): Promise<void> {
+    await this.requestControl(this.pendingExecTurns, root, (id) => ({
+      type: OwnerControlType.EXEC_SEAL,
+      id, root, slot, pid, generation, key,
+    }))
+  }
+
   /** Irrevocable exec-commit for a fenced generation on `root`. Resolves to the fatal signal, or 0. */
   commitExec(
     root: number,
@@ -471,7 +479,7 @@ export class ProcessOwnerHost {
     generation: number,
     contextKey: number,
   ): Promise<number> {
-    return this.requestControl(this.pendingExecCommits, root, (id) => ({
+    return this.requestControl(this.pendingExecTurns, root, (id) => ({
       type: OwnerControlType.EXEC_COMMIT,
       id,
       root,
@@ -987,8 +995,8 @@ export class ProcessOwnerHost {
   }
 
   private rejectInternalRequests(error: unknown): void {
-    const execs = Array.from(this.pendingExecCommits.values())
-    this.pendingExecCommits.clear()
+    const execs = Array.from(this.pendingExecTurns.values())
+    this.pendingExecTurns.clear()
     for (const pending of execs) pending.reject(error)
     const confirms = Array.from(this.pendingConfirms.values())
     this.pendingConfirms.clear()
@@ -1326,10 +1334,10 @@ export class ProcessOwnerHost {
     }
     if (message.type === OwnerControlType.PIPE_REGISTER)
       this.dropOwnerPipe(message.root, message.pipe.id)
-    if (message.type === OwnerControlType.EXEC_COMMIT) {
-      const pending = this.pendingExecCommits.get(message.id)
-      this.pendingExecCommits.delete(message.id)
-      pending?.reject(new ProcessError(ProcessErrno.SRCH, "exec-commit was not sent"))
+    if (message.type === OwnerControlType.EXEC_COMMIT || message.type === OwnerControlType.EXEC_SEAL) {
+      const pending = this.pendingExecTurns.get(message.id)
+      this.pendingExecTurns.delete(message.id)
+      pending?.reject(new ProcessError(ProcessErrno.SRCH, `${message.type} was not sent`))
     }
     if (message.type === OwnerControlType.CONFIRM_PROCESS) {
       const pending = this.pendingConfirms.get(message.id)
@@ -1541,8 +1549,9 @@ export class ProcessOwnerHost {
         if (this.faulted || this.disposed) return
         this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`))
         return
+      case OwnerPageType.EXEC_SEALED:
       case OwnerPageType.EXEC_COMMITTED:
-        this.settleExecCommit(message)
+        this.settleExecTurn(message)
         return
       case OwnerPageType.PROCESS_CONFIRMED:
         this.settleConfirm(message)
@@ -1655,14 +1664,14 @@ export class ProcessOwnerHost {
     pending.resolve({ pid: message.pid, job: message.job, autoReaped })
   }
 
-  private settleExecCommit(
-    message: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED }>,
+  private settleExecTurn(
+    message: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED | typeof OwnerPageType.EXEC_SEALED }>,
   ): void {
-    const pending = this.pendingExecCommits.get(message.id)
+    const pending = this.pendingExecTurns.get(message.id)
     if (!pending) return
-    this.pendingExecCommits.delete(message.id)
-    if (isLiteralTrue(message.ok)) pending.resolve(message.fatal)
-    else pending.reject(new ProcessError(message.errno ?? ProcessErrno.SRCH, "exec-commit failed"))
+    this.pendingExecTurns.delete(message.id)
+    if (isLiteralTrue(message.ok)) pending.resolve(message.type === OwnerPageType.EXEC_COMMITTED ? message.fatal : 0)
+    else pending.reject(new ProcessError(message.errno ?? ProcessErrno.SRCH, `${message.type} failed`))
   }
 
   private settleSignalResult(
@@ -1775,7 +1784,7 @@ export class ProcessOwnerHost {
 function namesRoot(message: OwnerControlMessage, root: number): boolean {
   const { type } = message
   if (type === OwnerControlType.ROOT) return message.key === root
-  const image = type === OwnerControlType.IMAGE || type === OwnerControlType.EXEC_COMMIT
+  const image = type === OwnerControlType.IMAGE || type === OwnerControlType.EXEC_COMMIT || type === OwnerControlType.EXEC_SEAL
   const pipe = type === OwnerControlType.PIPE_REGISTER || type === OwnerControlType.PIPE_RETIRE
   const signal =
     type === OwnerControlType.SIGNAL_PID ||

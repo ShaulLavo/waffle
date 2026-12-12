@@ -28,6 +28,7 @@ import {
   startStatus,
 } from "../proc/outcome.ts"
 import type { DirectoryHandle } from "../proc/directory.ts"
+import { OwnerThreadSpawns } from "../proc/owner/thread-spawns.ts"
 import { OwnerThreads, ThreadImagePhase, type ThreadAdmission } from "../proc/owner/threads.ts"
 import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.ts"
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.ts"
@@ -752,6 +753,42 @@ describe("owner-first thread admission", () => {
     state.stopped = false
     state.threads.grantPermit(56)
     expect(sibling.permit()).toBe(PermitState.GRANTED)
+  })
+})
+
+describe("I8: one authenticated exec caller", () => {
+  test("a granted secondary seals even before ready, revoking starts and unbound tickets", async () => {
+    const p = process()
+    const { handle, epoch } = p
+    const { threads } = owner()
+    const spawns = new OwnerThreadSpawns()
+    const main = threads.registerMain({ key: 81, handle, generation: epoch, parkLane: lane().lane })
+    const caller = { key: main.key, holder: main.key, handle, generation: epoch }
+    const starting = spawns.begin(threads, caller, 1)
+    const thread = spawns.bind(starting.payload.ticket, handle.pid, { key: 82, parkLane: lane().lane })
+    threads.grantPermit(thread.key)
+    const pending = lane()
+    const unbound = spawns.begin(threads, caller, 2)
+    const bound = spawns.begin(threads, caller, 3)
+    spawns.bind(bound.payload.ticket, handle.pid, { key: 83, parkLane: pending.lane })
+    expect(() => threads.sealExec(handle, 83, epoch)).toThrow(ProcessError)
+    expect(() => threads.sealExec(handle, 81, epoch + 1)).toThrow(ProcessError)
+    expect(() => threads.sealExec(handle, 84, epoch)).toThrow(ProcessError)
+    expect(controlLoad(p.row.imageAdmission)).toBe(epoch)
+    threads.sealExec(handle, thread.key, epoch)
+    spawns.seal(threads, handle.pid, epoch)
+    expect(readArbiter(p.row.signals.arbiter)).toEqual({ kind: ArbiterState.EXECING, tid: thread.tid })
+    expect(controlLoad(p.row.imageAdmission)).toBe(-epoch)
+    expect(pending.permit()).toBe(PermitState.REVOKED)
+    expect(threads.epochLive(handle.pid, epoch)).toBe(true)
+    expect(spawns.ready(thread.key)).toBe(false)
+    expect(threads.ready(main.key, epoch)).toBeUndefined()
+    for (const spawn of [starting, bound, unbound]) expect(await spawn.result).toBe(-ProcessErrno.AGAIN)
+    expect(() => spawns.bind(unbound.payload.ticket, handle.pid, { key: 85, parkLane: lane().lane })).toThrow(ProcessError)
+    expect(() => threads.reserveThread(handle, epoch)).toThrow(ProcessError)
+    expect(() => threads.sealExec(handle, main.key, epoch)).toThrow(ProcessError)
+    expect(claimOutcome(p.row.signals.outcome, KILLED)).toMatchObject(KILLED)
+    expect(releaseArbiterExecing(p.row.signals.arbiter, thread.tid)).toBe(false)
   })
 })
 

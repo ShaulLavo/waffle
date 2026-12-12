@@ -1,8 +1,9 @@
-import { directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js"
-import { epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
+import { controlCas } from "../control.js"
+import { directoryHasProcessSibling, directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js"
+import { claimArbiterExecing, epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
 import { atomicsLoad, atomicsStore, objectFreeze } from "../intrinsics.ts"
 import { ParkLaneWord, PermitState } from "../../core/control/park-lane.js"
-import { JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js"
+import { fenceSignalClaims, JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js"
 import { ProcessErrno, ProcessError } from "../types.js"
 
 type DirectoryProcess = ReturnType<typeof directoryState>
@@ -156,6 +157,32 @@ export class OwnerThreads {
   }
 
   /**
+   * The owner orders the last logical-member check against new spawns. Only a granted
+   * image of this exact incarnation can cross the boundary. The caller supplies no tid.
+   */
+  sealExec(handle: DirectoryHandle, key: number, epoch: number): void {
+    const set = this.#processes.get(handle.pid)
+    const caller = set?.images.get(key)
+    const row = liveRow(handle)
+    if (!set || set.handle.slot !== handle.slot || set.epoch !== epoch ||
+        !caller || caller.epoch !== epoch || caller.retired || caller.phase !== ThreadImagePhase.GRANTED ||
+        !row || row.processKind !== "process" || !epochOpen(row, epoch))
+      throw new ProcessError(ProcessErrno.SRCH, "exec source is no longer running")
+    const admission = row.imageAdmission
+    if (controlCas(admission, 0, epoch, -epoch) !== epoch)
+      throw new ProcessError(ProcessErrno.SRCH, "exec admission is closed")
+    if (directoryHasProcessSibling(handle, row.processIdentity.pid)) {
+      controlCas(admission, 0, -epoch, epoch)
+      throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
+    }
+    if (!claimArbiterExecing(row.signals.arbiter, caller.tid))
+      throw new ProcessError(ProcessErrno.SRCH, "process is exiting")
+    fenceSignalClaims(row.signals.signalState)
+    set.reserved.clear()
+    this.settlePermits(handle.pid, row)
+  }
+
+  /**
    * The admission check for a new image of `(handle, epoch)`: the epoch is running and unsealed
    * and the process has room for another thread and another thread id. Throws `EAGAIN`; reserves
    * nothing. An owner-turn function: the decision holds only for the turn that made it.
@@ -230,7 +257,8 @@ export class OwnerThreads {
     const image = set?.images.get(key)
     if (!set || !image || image.retired || image.epoch !== epoch || set.epoch !== epoch)
       return undefined
-    return image.phase === ThreadImagePhase.GRANTED ? image : undefined
+    if (image.phase !== ThreadImagePhase.GRANTED || !epochOpen(liveRow(set.handle), epoch)) return
+    return image
   }
 
   /**

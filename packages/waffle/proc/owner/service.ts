@@ -171,6 +171,15 @@ export type OwnerControlMessage =
     }
   | { readonly type: typeof OwnerControlType.RELEASE_ROOT; readonly key: number }
   | {
+      readonly type: typeof OwnerControlType.EXEC_SEAL
+      readonly id: number
+      readonly root: number
+      readonly slot: number
+      readonly pid: number
+      readonly generation: number
+      readonly key: number
+    }
+  | {
       readonly type: typeof OwnerControlType.EXEC_COMMIT
       readonly id: number
       readonly root: number
@@ -372,6 +381,12 @@ export type OwnerPageMessage =
   | { readonly type: typeof OwnerPageType.PIPE_RETIRED; readonly root: number; readonly id: string }
   | { readonly type: typeof OwnerPageType.FAULT; readonly message: string }
   | { readonly type: typeof OwnerPageType.KERNEL_RELEASED }
+  | {
+      readonly type: typeof OwnerPageType.EXEC_SEALED
+      readonly id: number
+      readonly ok: boolean
+      readonly errno?: number
+    }
   | {
       readonly type: typeof OwnerPageType.EXEC_COMMITTED
       readonly id: number
@@ -636,6 +651,9 @@ export class ProcessOwnerService {
       }
       case OwnerControlType.RELEASE_ROOT:
         this.releaseRoot(message.key)
+        return
+      case OwnerControlType.EXEC_SEAL:
+        this.handleExecSeal(message)
         return
       case OwnerControlType.EXEC_COMMIT:
         this.handleExecCommit(message)
@@ -1049,6 +1067,26 @@ export class ProcessOwnerService {
   private releaseAllSignalAcks(): void {
     for (const pending of Array.from(this.signalAcks.values())) pending.resolve(-WASI_EIO)
     this.signalAcks.clear()
+  }
+
+  private handleExecSeal(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.EXEC_SEAL }>,
+  ): void {
+    const { root, key, slot, pid, generation, id } = message
+    const type = OwnerPageType.EXEC_SEALED
+    const image = this.images.get(key)
+    const threads = image?.root.threads
+    try {
+      if (!image || !threads || image.retired || image.root !== this.roots.get(root) ||
+          image.handle.slot !== slot || image.handle.pid !== pid || image.generation !== generation)
+        throw new ProcessError(ProcessErrno.SRCH, "unknown exec caller")
+      threads.sealExec(image.handle, key, generation)
+      this.threadSpawns?.seal(threads, pid, generation)
+    } catch (error) {
+      this.postPageMessage({ type, id, ok: false, errno: spawnError(error).errno })
+      return
+    }
+    this.postPageMessage({ type, id, ok: true })
   }
 
   private handleExecCommit(

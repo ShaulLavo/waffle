@@ -369,11 +369,21 @@ export class OwnerRoots {
     }
   }
 
-  async commitExec(pid: number, generation: number): Promise<number> {
+  private execSource(pid: number) {
     const transport = this.broker.transportFor(pid)
     if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone")
     const root = this.roots.get(workerProcessState(transport).rootPid)
     if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired")
+    return { root, transport }
+  }
+
+  sealExec(pid: number, generation: number, key: number): Promise<void> {
+    const { root, transport } = this.execSource(pid)
+    return this.host.sealExec(root.key, transport.slot, pid, generation, key)
+  }
+
+  async commitExec(pid: number, generation: number): Promise<number> {
+    const { root, transport } = this.execSource(pid)
     // The bound transport is still the source's until the successor installs after this commit;
     // the exec staged the successor's identity into its own transport.
     const staged = this.broker.execSuccessorFor(pid)
