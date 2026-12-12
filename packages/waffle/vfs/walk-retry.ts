@@ -41,13 +41,17 @@ export async function retryStaleRevision<T>(attempt: () => Promise<T>): Promise<
   }
 }
 
+/** `err` from the first call on a walked inode, with ENOENT reported as a vanished inode. */
+export function vanishedIfGone(err: unknown): unknown {
+  return isVfsErrnoError(err) && err.errno === Errno.ENOENT ? new VanishedInodeError() : err
+}
+
 /** Await the first call on a walked inode, reporting its ENOENT as a vanished inode. */
 export async function useWalkedInode<T>(call: Promise<T>): Promise<T> {
   try {
     return await call
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new VanishedInodeError()
-    throw err
+    throw vanishedIfGone(err)
   }
 }
 
