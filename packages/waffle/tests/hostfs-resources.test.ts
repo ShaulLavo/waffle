@@ -4,6 +4,8 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   statSync,
   symlinkSync,
@@ -54,9 +56,19 @@ function hostTest(title: string, body: (path: string) => Promise<void>): void {
   })
 }
 
-/** Descriptors this process has open, as the kernel counts them. */
-function processDescriptors(): number {
-  return readdirSync("/proc/self/fd").length
+function descriptorTargets(): string[] {
+  const targets: string[] = []
+  const directory = "/proc/self/fd"
+  for (const fd of readdirSync(directory)) {
+    try {
+      targets.push(readlinkSync(join(directory, fd)))
+    } catch (error) {
+      // A descriptor can close between readdir and readlink, including readdir's own.
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue
+      throw error
+    }
+  }
+  return targets.sort()
 }
 
 async function lookupIno(
@@ -76,7 +88,7 @@ function listAll(driver: HostDirectoryDriver, dir: InodeId) {
 hostTest("lookups past a full record table leak no host descriptors", async (path) => {
   for (let index = 0; index < PINNED_FILES; index++) writeFileSync(join(path, `f${index}`), "x")
   mkdirSync(join(path, "d0"))
-  const baseline = processDescriptors()
+  const root = realpathSync(path)
   const driver = await HostDirectoryDriver.open(path, {
     maxUnpinnedRecords: SMALL_RECORD_CAP,
     maxHostDescriptors: CHURN_DESCRIPTORS,
@@ -93,12 +105,13 @@ hostTest("lookups past a full record table leak no host descriptors", async (pat
     }
     // The root and the one held handle of d0.
     expect(await driver.hostDescriptorCount()).toBe(before + 1)
+    expect(descriptorTargets()).toEqual([root, join(root, "d0")])
     expect((await driver.getattr(ROOT_CALLER, last)).kind).toBe("directory")
   } finally {
     await driver.release()
   }
   expect(await driver.hostDescriptorCount()).toBe(0)
-  expect(processDescriptors()).toBe(baseline)
+  expect(descriptorTargets()).toEqual([])
 })
 
 hostTest("lookups keep the record table at its cap", async (path) => {
