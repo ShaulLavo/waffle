@@ -1915,6 +1915,10 @@ or the first read after those bytes reports the error once, even if the write le
 before the ring delivers the reply. A partial syscall returns its byte count and leaves the error
 pending. Later reads reach EOF and writes fail with `EPIPE`.
 
+A peer that only shuts down its writes can still read more data. After a clean full close, the
+first nonempty TCP write succeeds and draws a reset. An empty write leaves that first write
+available. The next write fails with `EPIPE` and reads stay at EOF after any queued data.
+
 A pending reset takes precedence over local read or write shutdown. If the peer already sent FIN,
 reads stay at EOF and a reset leaves `EPIPE` for a write. A reset after peer FIN and local write
 shutdown has no effect.

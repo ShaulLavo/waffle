@@ -47,7 +47,7 @@ import {
 } from "./unix-paths.js"
 import { EBADF, ECANCELED, ECONNREFUSED, ENOBUFS, ENOTCAPABLE } from "./unix-status.js"
 import { RingWriter } from "./ring.js"
-import { TCP_INVALID, TCP_REFUSED, TCP_RESET } from "./tcp-status.js"
+import { TCP_INVALID, TCP_REFUSED } from "./tcp-status.js"
 import type { NetConnect } from "./outbound.js"
 import { OutboundSocket, ringOutboundSink } from "./outbound-socket.js"
 import {
@@ -926,11 +926,8 @@ export class NetHelper {
 
   private writeStream(id: number, data: Uint8Array): number {
     const socket = this.sockets.get(id)
-    if (socket) {
-      // Only TCP takes a reset on send. A Unix send still fails with EPIPE.
-      if (socket.resetBeforeFin && this.reads.has(id)) return TCP_RESET
-      return socket.write(data)
-    }
+    // Only loopback TCP has read accounts. Unix writes keep their immediate EPIPE.
+    if (socket) return this.reads.has(id) ? socket.writeTcp(data) : socket.write(data)
     const outbound = this.outbound.get(id)
     if (outbound) return outbound.write(data)
     const sink = this.connections.get(id)

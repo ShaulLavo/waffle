@@ -182,7 +182,9 @@ test("listener close resets queued accepts but preserves accepted sockets and ot
       () => b.host.read(client, 1),
       (v) => v === 0,
     )
-    expect(b.host.write(client, bytes("late"))).toBe(ERROR)
+    expect(b.host.write(client, bytes("late"))).toBe(4)
+    expect(b.host.write(client, bytes("again"))).toBe(ERROR)
+    expect(errorCode(b.host, client)).toBe("EPIPE")
     expect(b.host.connect("localhost", 32125)).toBeGreaterThan(0)
     expect(c.host.localPort(foreignListener)).toBe(32125)
   } finally {
@@ -926,7 +928,9 @@ test("host-side async sink receipts retain credit and wake the shared writer", a
     )
     expect(server.host.write(accepted, bytes("resumed"))).toBe(7)
     connection!.close()
-    expect(server.host.write(accepted, bytes("closed"))).toBe(ERROR)
+    expect(server.host.write(accepted, bytes("closed"))).toBe(6)
+    expect(server.host.write(accepted, bytes("again"))).toBe(ERROR)
+    expect(errorCode(server.host, accepted)).toBe("EPIPE")
   } finally {
     receipt.resolve()
     f.close()

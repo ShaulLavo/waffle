@@ -249,9 +249,14 @@ export class LoopbackSocket {
     this.wakeWriters()
     return sink
   }
-  /** The TCP write reply can precede delivery of the ordered reset on the ring. */
-  get resetBeforeFin(): boolean {
-    return this.resetByPeer && !this.ended
+  /** A clean TCP close accepts one nonempty write and answers with a reset after FIN.
+   * A half-closed peer is still open and receives the bytes normally. */
+  writeTcp(bytes: Uint8Array): number {
+    if (this.closed || this.failed || !this.peer?.closed || !bytes.length) return this.write(bytes)
+    if (this.resetByPeer) return this.ended ? TCP_PIPE : TCP_RESET
+    this.resetByPeer = true
+    this.closedByPeer(true)
+    return bytes.length
   }
 
   write(bytes: Uint8Array): number {
