@@ -283,11 +283,21 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
-  open, as a FIN does: its next write succeeds and draws the reset. A TCP send on a socket that
-  never connected, bound and listening ones included, fails with `EPIPE` after any pending error,
-  as `sk_stream_wait_connect` does, where a Unix stream send fails with `ENOTCONN`. A fresh or
-  unconnected socket, neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after
-  a refused connect.
+  open, as a FIN does. Its next write succeeds and draws the reset. A TCP send on a socket that
+  never connected, including a bound or listening socket, reports any pending error first and then
+  fails with `EPIPE`, as in `sk_stream_wait_connect`. A Unix stream send fails with `ENOTCONN`.
+  A fresh socket that is neither connecting nor listening reports `OUT | HUP`.
+  A nonblocking connect to a closed loopback port, including port zero, returns `EINPROGRESS`.
+  Once refused, a nonblocking TCP socket reports `IN | OUT | ERR | HUP`. The first send, read or
+  `SO_ERROR` query takes `ECONNREFUSED` and clears `ERR`. Reads then return EOF and sends fail with
+  `EPIPE`. The next connect reports the refusal, or `ECONNABORTED` if the error was already taken,
+  and leaves the socket unconnected. Until that connect, `listen` fails with `EINVAL` even after a
+  read of `SO_ERROR`. It neither binds the socket nor consumes the refusal. An intervening shutdown
+  returns `ENOTCONN`, preserves the pending error and makes later connects and listens fail with
+  `EINVAL`, as in `inet_shutdown`.
+  A blocking connect returns the refusal directly and leaves the socket unconnected. A full
+  loopback backlog refuses immediately without a pending error. A retry can connect as soon as
+  the listener has room.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not

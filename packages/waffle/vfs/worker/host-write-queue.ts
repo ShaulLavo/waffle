@@ -1,3 +1,4 @@
+import { EIO } from "../../core/control/errno.js"
 import { FilesystemError } from "../../core/filesystem.js"
 import type { OperationId, ReconcileResult, RootedFilesystem } from "../public/types.js"
 import type { DurableWriteReceipt, WriteFileOptions } from "../runtime-bridge.js"
@@ -178,12 +179,16 @@ export class HostPathWriteQueue {
     const key = normalizeHostPathKey(norm)
     return this.ctx.admit(() =>
       this.enqueue(key, async () => {
-        const res = await writeFileOnHost(this.ctx.host, this.ctx.readyPromise, norm, content, {
-          exclusive: true,
-          mode,
-        })
+        const res = await writeFileOnHost(
+          this.ctx.host,
+          this.ctx.readyPromise,
+          norm,
+          content,
+          { exclusive: true, mode },
+          { programMarker: true },
+        )
         if (res.file === undefined || res.contentVersion === undefined) {
-          throw new FilesystemError(29, `Exclusive write returned no file revision for ${norm}`)
+          throw new FilesystemError(EIO, `Exclusive write returned no file revision for ${norm}`)
         }
         return { fileIdentity: res.file, contentVersion: res.contentVersion }
       }),
