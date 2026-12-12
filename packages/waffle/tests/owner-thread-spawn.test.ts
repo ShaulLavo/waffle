@@ -1,15 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { receiveMessageOnPort, type MessagePort as NodePort } from "node:worker_threads"
 import { controlLoad } from "../core/control/cells.ts"
 import { ENOSYS } from "../core/control/errno.ts"
 import { PARK_LANE_BYTES, ParkLaneWord, PermitState } from "../core/control/park-lane.ts"
 import { directoryState } from "../proc/directory.ts"
-import { allocateOwnerRequestArea, OwnerRequestLane } from "../proc/owner/lane.ts"
+import {
+  allocateOwnerRequestArea,
+  OWNER_DOORBELL_BYTES,
+  OwnerLaneView,
+  OwnerRequestLane,
+} from "../proc/owner/lane.ts"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import {
   decodeOwnerRequestFrame,
   OwnerRequestKind,
   writeOwnerForkReserveFixed,
 } from "../proc/owner/request-codec.ts"
+import { ProcessOwnerService } from "../proc/owner/service.ts"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { ThreadLaunchPayload } from "../proc/owner/thread-spawns.ts"
 import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
@@ -83,7 +90,12 @@ function mountOwner() {
     return { id, payload: launches()[before] }
   }
   /** Bind a thread image to `payload`'s reservation; returns its park lane and request lane. */
-  const admit = (payload: ThreadLaunchPayload, key: number, mainImage = payload.mainImage) => {
+  const admit = (
+    payload: ThreadLaunchPayload,
+    key: number,
+    mainImage = payload.mainImage,
+    kickPort?: MessagePort,
+  ) => {
     const area = allocateOwnerRequestArea()
     const parkLane = new SharedArrayBuffer(PARK_LANE_BYTES)
     service.handle({
@@ -91,6 +103,7 @@ function mountOwner() {
       key,
       mainImage,
       ticket: payload.ticket,
+      kickPort,
       lane: area.lane,
       body: area.body,
       parkLane,
@@ -103,6 +116,128 @@ function mountOwner() {
   }
   return { service, child, main, doorbell, launches, settled, spawn, admit, result }
 }
+
+/** The receiving image has not taken its end yet. Inspect the queue without starting a handler. */
+function kickPair() {
+  const { port1, port2 } = new MessageChannel()
+  cleanup.push(() => {
+    port1.close()
+    port2.close()
+  })
+  const reachesPeer = () => {
+    port1.postMessage("kick")
+    return receiveMessageOnPort(port2 as MessagePort & NodePort)?.message === "kick"
+  }
+  return { kickPort: port1, reachesPeer }
+}
+
+function threadRegistration(kickPort: MessagePort) {
+  return {
+    type: OwnerControlType.ADMIT_THREAD,
+    key: THREAD_IMAGE,
+    mainImage: MAIN_IMAGE,
+    ticket: 1,
+    ...allocateOwnerRequestArea(),
+    parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
+    kickPort,
+  } as const
+}
+
+describe("a refused image's bootstrap kick port", () => {
+  test("an expired spawn ticket revokes the permit before receive but keeps the peer until retirement", async () => {
+    const owner = mountOwner()
+    const { payload } = await owner.spawn(owner.main)
+    owner.service.handle({ type: OwnerControlType.THREAD_FAILED, ticket: payload!.ticket })
+    const { kickPort, reachesPeer } = kickPair()
+    const image = owner.admit(payload!, THREAD_IMAGE, MAIN_IMAGE, kickPort)
+    expect(image.permit()).toBe(PermitState.REVOKED)
+    expect(kickPort.onmessage).toBeNull()
+    expect(reachesPeer()).toBe(true)
+    owner.service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: THREAD_IMAGE })
+    expect(reachesPeer()).toBe(false)
+    await waitUntil(() => owner.settled(THREAD_IMAGE))
+  })
+
+  test("a missing main leaves no scannable lane and stop closes the refused peer", () => {
+    const { service, doorbell } = mountOwnerRoot(
+      { key: ROOT_KEY, contextKey: CALLER.contextKey },
+      cleanup,
+    )
+    const { kickPort, reachesPeer } = kickPair()
+    const message = threadRegistration(kickPort)
+    const writer = new OwnerRequestLane(message, doorbell)
+    const id = writer.publish(encodeOwnerThreadSpawn(START_ARG))
+    service.handle(message)
+    expect(new Int32Array(message.parkLane)[ParkLaneWord.PERMIT]).toBe(PermitState.REVOKED)
+    expect(new OwnerLaneView(message).pending()).toBe(id)
+    expect(kickPort.onmessage).toBeNull()
+    expect(reachesPeer()).toBe(true)
+    service.stop()
+    expect(reachesPeer()).toBe(false)
+  })
+
+  test.each([
+    { reason: "missing root", root: ROOT_KEY + 1, ttyTransfers: [] },
+    { reason: "missing TTY transfer", root: ROOT_KEY, ttyTransfers: [1] },
+  ])(
+    "a main refused for $reason keeps its peer until the unposted image retires",
+    ({ root, ttyTransfers }) => {
+      const { service, leader } = mountOwnerRoot(
+        { key: ROOT_KEY, contextKey: CALLER.contextKey },
+        cleanup,
+      )
+      const { kickPort, reachesPeer } = kickPair()
+      const parkLane = new SharedArrayBuffer(PARK_LANE_BYTES)
+      service.handle({
+        type: OwnerControlType.IMAGE,
+        key: MAIN_IMAGE,
+        root,
+        ttyTransfers,
+        directory: leader.directory,
+        slot: leader.slot,
+        pid: leader.pid,
+        generation: 1,
+        contextKey: CALLER.contextKey,
+        caller: CALLER,
+        ...allocateOwnerRequestArea(),
+        parkLane,
+        kickPort,
+      })
+      expect(new Int32Array(parkLane)[ParkLaneWord.PERMIT]).toBe(PermitState.REVOKED)
+      expect(reachesPeer()).toBe(true)
+      service.handle({ type: OwnerControlType.RETIRE_IMAGE, key: MAIN_IMAGE })
+      expect(reachesPeer()).toBe(false)
+    },
+  )
+
+  test("a page post failure releases outstanding refused peers", () => {
+    const service = new ProcessOwnerService({
+      postMessage(message) {
+        if (message.type === OwnerPageType.ROOT_RETIRED) throw new Error("page stopped")
+      },
+    })
+    cleanup.push(() => service.stop())
+    service.handle({
+      type: OwnerControlType.DOORBELL,
+      doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES),
+    })
+    const { kickPort, reachesPeer } = kickPair()
+    service.handle(threadRegistration(kickPort))
+    expect(reachesPeer()).toBe(true)
+    service.handle({ type: OwnerControlType.RELEASE_ROOT, key: ROOT_KEY })
+    expect(reachesPeer()).toBe(false)
+  })
+
+  test("without a doorbell no image can be posted and the refused peer closes immediately", () => {
+    const worker = new InProcessOwnerWorker()
+    cleanup.push(() => worker.terminate())
+    const { kickPort, reachesPeer } = kickPair()
+    const message = threadRegistration(kickPort)
+    worker.handle(message)
+    expect(new Int32Array(message.parkLane)[ParkLaneWord.PERMIT]).toBe(PermitState.REVOKED)
+    expect(reachesPeer()).toBe(false)
+  })
+})
 
 describe("thread-spawn frame", () => {
   test("carries the start argument as an unsigned 32-bit value", () => {

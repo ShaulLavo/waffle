@@ -108,15 +108,6 @@ import { OwnerThreads, refuseStartPermit } from "./threads.js"
 export type { ForkResumeTarget }
 export type { PipeNoticeDisposition } from "./service-messages.js"
 
-/** Refuse an image or thread the owner cannot admit: fail its start permit, close its kick port. */
-function refuseImage(message: {
-  readonly parkLane?: SharedArrayBuffer
-  readonly kickPort?: MessagePort
-}): void {
-  refuseStartPermit(message.parkLane)
-  message.kickPort?.close()
-}
-
 /**
  * What a thread image shares with its main image: the process, its credentials and the epoch's
  * TTY holder. The main image's VFS lane id stays with it (fork enters the child through the
@@ -504,12 +495,28 @@ export class ProcessOwnerService {
     this.fence.changed()
   }
 
+  private refuseImage(message: {
+    readonly key: number
+    readonly parkLane?: SharedArrayBuffer
+    readonly kickPort?: MessagePort
+  }): void {
+    refuseStartPermit(message.parkLane)
+    if (!message.kickPort) return
+    // ProcessOwnerHost.flush sends the doorbell before any image. Without it there is no
+    // live registration channel to deliver a matching retirement.
+    if (!this.doorbell) {
+      message.kickPort.close()
+      return
+    }
+    this.doorbell.holdRefusedKick(message.key, message.kickPort)
+  }
+
   private register(
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.IMAGE }>,
   ): void {
     const root = this.roots.get(message.root)
     if (!root || !this.doorbell) {
-      refuseImage(message)
+      this.refuseImage(message)
       return
     }
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body })
@@ -536,7 +543,7 @@ export class ProcessOwnerService {
     }
     if (park) addImagePark(root, message.pid, park)
     if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
-      refuseImage(message)
+      this.refuseImage(message)
       return
     }
     this.images.set(message.key, image)
@@ -584,7 +591,7 @@ export class ProcessOwnerService {
     const threads = main?.root.threads
     const row = main && !main.retired ? this.liveRow(main) : undefined
     if (!main || !row || !threads || !this.doorbell || !this.threadSpawns) {
-      refuseImage(message)
+      this.refuseImage(message)
       return
     }
     const admission = { key: message.key, parkLane: message.parkLane }
@@ -592,7 +599,7 @@ export class ProcessOwnerService {
       this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error
-      refuseImage(message)
+      this.refuseImage(message)
       return
     }
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body })
