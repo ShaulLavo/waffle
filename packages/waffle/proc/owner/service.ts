@@ -109,7 +109,7 @@ import {
 } from "./sigchld.js"
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js"
 import { hasOwnSignalMask, serveThreadSignalMask } from "./thread-masks.ts"
-import type { BoundThreadSpawn, OwnerThreadSpawns } from "./thread-spawns.ts"
+import type { OwnerThreadSpawns } from "./thread-spawns.ts"
 import { OwnerThreads, refuseStartPermit } from "./threads.js"
 
 export type { ForkResumeTarget }
@@ -596,9 +596,9 @@ export class ProcessOwnerService {
       return
     }
     const admission = { key: message.key, parkLane: message.parkLane }
-    let bound: BoundThreadSpawn
+    let initialMask: bigint | undefined
     try {
-      bound = this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
+      initialMask = this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error
       this.refuseImage(message)
@@ -612,7 +612,7 @@ export class ProcessOwnerService {
       lane,
       park,
       retired: false,
-      ...(bound.signalMask === undefined ? {} : { signalMask: bound.signalMask }),
+      ...(initialMask === undefined ? {} : { signalMask: initialMask }),
     }
     lane.sampleUsage = imageUsage(main.handle, message.parkLane)
     addImagePark(main.root, main.handle.pid, park)
@@ -668,9 +668,9 @@ export class ProcessOwnerService {
   }
 
   /**
-   * Whether `signal` is ignored or blocked for the caller. A thread other than the main image takes
-   * no catchable signal, so its mask reports every catchable signal blocked: a background read gets
-   * `EIO` and a background write goes through, as on Linux for a thread that blocks them.
+   * Only the main image takes catchable signals. For job control the terminal treats
+   * other callers as blocking them regardless of their reported mask. A background
+   * read gets `EIO` and a background write goes through.
    */
   private isCallerSignalIgnoredOrBlocked(caller: TtyCaller, signal: number): boolean {
     if (callerSignalClaim(caller) !== SignalClaim.MAIN) return true

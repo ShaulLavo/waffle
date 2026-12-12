@@ -28,12 +28,6 @@ export interface ThreadSpawnCaller {
   readonly signalMask?: bigint
 }
 
-/** A spawn bound to its image, with the mask its creator held when it asked for the thread. */
-export interface BoundThreadSpawn {
-  readonly thread: ThreadImage
-  readonly signalMask?: bigint
-}
-
 interface PendingThreadSpawn {
   readonly ticket: number
   readonly caller: number
@@ -91,11 +85,11 @@ export class OwnerThreadSpawns {
   }
 
   /**
-   * Bind the page's image to the spawn's reservation in process `pid`. Throws `EAGAIN` when the
+   * Bind the image and return its initial mask, absent for a member's thread. Throws `EAGAIN` when the
    * ticket names no unbound spawn. A pending spawn whose bind is refused, because `pid` is another
    * process or the reservation's epoch closed, ends with `EAGAIN` and its reservation dropped.
    */
-  bind(ticket: number, pid: number, admission: ThreadAdmission): BoundThreadSpawn {
+  bind(ticket: number, pid: number, admission: ThreadAdmission): bigint | undefined {
     const spawn = this.#pending.get(ticket)
     if (!spawn || spawn.image !== undefined)
       throw new ProcessError(ProcessErrno.AGAIN, "thread spawn ticket names no unbound spawn")
@@ -111,10 +105,7 @@ export class OwnerThreadSpawns {
     }
     spawn.image = image.key
     this.#byImage.set(image.key, spawn)
-    return {
-      thread: image,
-      ...(spawn.signalMask === undefined ? {} : { signalMask: spawn.signalMask }),
-    }
+    return spawn.signalMask
   }
 
   /**
