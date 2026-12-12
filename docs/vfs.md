@@ -285,22 +285,25 @@ That image's clock still charges the parent for unparked time. The child's `utim
 `cutime` read zero during this interval. The child joins the directory listing at `exec` or
 exit. After `exec`, its own image reports CPU time starting from zero.
 
-`status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
-the process's row. The state is one of:
+`status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` for
+the selected task. The process files show the leader's state, even if a sibling is running.
+Each task directory shows that thread's state.
 
 | State | Meaning |
 | --- | --- |
-| `R (running)` | The process is running. |
-| `S (sleeping)` | A job-control stop is pending: the process is stopping but not every thread has stopped yet. |
+| `R (running)` | The task is running or has no active wait to report. |
+| `S (sleeping)` | The task is parked in a synchronous wait or the group is stopping. |
 | `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
-A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
-publishes a state only when it changes the process, not on every blocking call.
+A task waiting on a pipe, socket or futex shows `S`. A task reading its own state sees `R`
+while the kernel serves the read. A group stop takes precedence over individual waits.
+In `stat`, `wchan` is 1 for a waiting task and 0 for a running task. The process file
+reports 0 for this field when the process has multiple threads.
 
 `/proc/<pid>/task/` lists the leader under its pid and each live sibling under its task id.
 Each directory holds `comm`, `stat` and `status`. In these files the pid identifies the thread
-and `Tgid:` identifies its process. Threads share the process's name, state, credentials and
+and `Tgid:` identifies its process. Threads share the process's name, credentials and
 start time. Parked threads stay in this list. Only running images contribute to the running
 count in `loadavg`. The kernel assigns every task a unique id. The number returned by
 `wasi.thread-spawn` is local to the Wasm image and can differ from the task id.
@@ -400,8 +403,9 @@ A pid is never reused, so each `/proc/<pid>` entry belongs to one process for it
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
 up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
 `exec`, `/proc` keeps showing the old program until the new image binds its context. A render
-captures the leader and its threads together. If either the leader or the membership changed
-while the kernel built the file, the kernel takes a fresh snapshot and renders it again.
+captures the leader and its threads together. If the leader, membership or selected image changes
+during a render, the kernel takes a fresh snapshot. A change in the sampled wait state
+also restarts a `stat` or `status` render.
 If all eight attempts race a change, the call returns `EAGAIN` so other filesystem requests
 can run.
 

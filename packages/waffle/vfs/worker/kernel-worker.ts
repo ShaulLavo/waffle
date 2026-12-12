@@ -306,9 +306,6 @@ export class VfsKernelWorkerHost {
         this.ttyTables.delete(context)
       },
     })
-    this.procfs = new ProcfsSource(this.processTable, undefined, this.ttyTables, workerClock, () =>
-      this.dispatcher.executionCounts(),
-    )
     this.executableLeases = new ExecutableLeaseTable(
       this.engine,
       (ctx, fn) => this.processTable.withCwdRefForContext(ctx, fn),
@@ -330,6 +327,13 @@ export class VfsKernelWorkerHost {
       },
       relayEndpoints: () => Promise.resolve(this.endpointRelay),
     })
+    this.procfs = new ProcfsSource(
+      this.processTable,
+      undefined,
+      this.ttyTables,
+      workerClock,
+      this.dispatcher.activity,
+    )
     this.spawns = new SpawnHost({
       supervisor: this.supervisor,
       dispatcher: this.dispatcher,
