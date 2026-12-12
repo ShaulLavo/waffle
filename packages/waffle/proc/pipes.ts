@@ -24,6 +24,7 @@ import {
 import type { Readiness, Stream } from "../core/descriptors.js"
 import type { KernelEndpoint } from "../core/filesystem.js"
 import { PipeDirection, SlotKind } from "../core/slot-kind.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
 import { ProcessError } from "./types.js"
 import {
   clearPipeReservation,
@@ -1147,16 +1148,19 @@ export class PipeEndpoint implements Stream {
   readiness(): Readiness {
     if (!this.live) return this.closedReadiness()
     if (this.mode === PipeDirection.WRITE) {
-      // Linux's pipe_poll: a writer has room while the buffer is not full, readers or not, and is
-      // hung up once its last reader left.
       const readers = this.state.hasReaders()
       const hangup = !readers && this.state.readerHangup()
-      return {
+      const readiness = {
         readable: false,
         writable: (readers || hangup) && this.ring.writable,
         hangup,
         nbytes: 0,
       }
+      if (!hangup) return readiness
+      // Guest-only stdio grants both directions. Preserve Preview 1's hangup while
+      // reporting the lost reader as POLLERR on this write end, even when full.
+      const poll = readiness.writable ? PollEvent.POLLOUT | PollEvent.POLLERR : PollEvent.POLLERR
+      return { ...readiness, poll }
     }
     const nbytes = this.state.relay ? this.state.relayAvailable(this) : this.state.queued()
     if (nbytes < 0) return this.closedReadiness()

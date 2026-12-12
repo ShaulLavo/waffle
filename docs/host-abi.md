@@ -306,7 +306,9 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
 - A pipe or FIFO reports its whole state as Linux's `pipe_poll` computes it, for the ends its
   rights open, whichever direction was subscribed. A reading end is `IN` while bytes are queued
   and `HUP` once no writer is left. A writing end is `OUT` while the buffer has room and `ERR` once
-  no reader is left. A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`;
+  no reader is left. A `PipeEndpoint` writer bound as stdio reports that error even when the
+  guest-only descriptor table grants both directions. The Preview 1 hangup bit remains set.
+  A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`;
   one that leaves it out reads as drained once its writers close.
 - A pseudoterminal end reports its whole state as `n_tty_poll` computes it. The master is `IN`
   while the slave's output waits, `OUT` while its input has room, with or without a slave, and
