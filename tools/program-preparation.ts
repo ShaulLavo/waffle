@@ -1,6 +1,6 @@
 // The derivation contract shared by the repository CLI and the published Wasm tool.
 import assert from "node:assert/strict"
-import type { PreparedReceipt } from "@waffle-os/runtime/programs"
+import type { PreparedReceipt } from "#prepared-receipt"
 import {
   programBytesIdentity,
   type ProgramIdentity,

@@ -1,4 +1,7 @@
-import { setDefaultTimeout, test } from "bun:test"
+import { expectTypeOf, setDefaultTimeout, test } from "bun:test"
+import type { PreparedReceipt } from "#prepared-receipt"
+import type { PreparedReceipt as PublicReceipt } from "@waffle-os/runtime/programs"
+import type { WafflifyProcessOperation } from "../../../tools/program-preparation.ts"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -22,6 +25,11 @@ setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 const packageRoot = resolve(import.meta.dir, "..")
 const repository = resolve(packageRoot, "../..")
+
+test("repository tools, packaged tools and public companions share the same receipt type", () => {
+  expectTypeOf<WafflifyProcessOperation["receipt"]>().toEqualTypeOf<PreparedReceipt>()
+  expectTypeOf<PreparedReceipt>().toEqualTypeOf<PublicReceipt>()
+})
 
 const consumer = `
 import assert from "node:assert/strict";
@@ -267,6 +275,8 @@ test(
         JSON.stringify({
           compilerOptions: {
             target: "ESNext",
+            // A program builder, like the release scripts, has no browser libraries.
+            lib: ["ESNext"],
             module: "NodeNext",
             moduleResolution: "NodeNext",
             noEmit: true,
