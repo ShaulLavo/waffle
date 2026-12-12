@@ -46,7 +46,7 @@ import { ForkExitMode } from "./fork-exit-mode.js"
 import { StageActionKind } from "./stage-action-kind.js"
 import { workerClock, type KernelClock } from "./kernel-clock.js"
 import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js"
-import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js"
+import { checkImage, COMM_BYTES, resolvedImage, type ImageRecord } from "./image-record.js"
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
 
 const KERNEL_RELEASE = "6.12.0"
@@ -1071,6 +1071,15 @@ export class FsContextTable {
    */
   admitImage(image: ImageRecord | undefined): void {
     if (image) checkImage(image)
+  }
+
+  /** Replace the record: the old image may also belong to a fork child. */
+  setComm(context: number, bytes: Uint8Array): void {
+    const proc = this.requireProcess(context)
+    const prefix = bytes.subarray(0, COMM_BYTES)
+    const nul = prefix.indexOf(0)
+    const comm = prefix.slice(0, nul < 0 ? prefix.length : nul)
+    proc.image = proc.image ? { ...proc.image, comm } : { cmdline: new Uint8Array(0), comm }
   }
 
   /** An adopted root's record names the program its embedder runs it with; a set image stays. */

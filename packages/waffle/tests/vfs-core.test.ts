@@ -116,6 +116,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [7],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         cpuTicks: (cpus) => Array<number>(cpus).fill(0),
         loadAverages: () => "0.00 0.00 0.00",
         taskCounts: () => ({ running: 0, tasks: 0 }),
@@ -178,6 +181,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from(procs.keys()),
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         cpuTicks: (cpus) => Array<number>(cpus).fill(0),
         loadAverages: () => "0.00 0.00 0.00",
         taskCounts: () => ({ running: 0, tasks: 0 }),
@@ -662,6 +668,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [99],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         cpuTicks: (cpus) => Array<number>(cpus).fill(0),
         loadAverages: () => "0.00 0.00 0.00",
         taskCounts: () => ({ running: 0, tasks: 0 }),
@@ -799,6 +808,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         cpuTicks: (cpus) => Array<number>(cpus).fill(0),
         loadAverages: () => "0.00 0.00 0.00",
         taskCounts: () => ({ running: 0, tasks: 0 }),

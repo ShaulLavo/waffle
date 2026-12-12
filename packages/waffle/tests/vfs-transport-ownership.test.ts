@@ -555,6 +555,9 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       {
         listPids: () => [42],
         lastPid: () => 0,
+        setComm: () => {
+          throw new Error("unexpected comm write")
+        },
         cpuTicks: (cpus) => Array<number>(cpus).fill(0),
         loadAverages: () => "0.00 0.00 0.00",
         taskCounts: () => ({ running: 0, tasks: 0 }),

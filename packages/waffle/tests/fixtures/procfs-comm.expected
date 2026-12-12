@@ -1,0 +1,3 @@
+live EINVAL short
+zombie EINVAL 0123456789abcde
+reaped ESRCH ENOENT

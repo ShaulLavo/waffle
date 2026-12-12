@@ -77,6 +77,9 @@ async function machine(ticks = Array<number>(CPUS).fill(0)) {
       selfPid: () => 1,
       getProcess: (pid) => processes.find((proc) => proc.pid === pid),
       lastPid: () => 0,
+      setComm: () => {
+        throw new Error("unexpected comm write")
+      },
       cpuTicks: () => ticks,
       loadAverages: () => "0.00 0.00 0.00",
       taskCounts: () => ({
@@ -204,7 +207,7 @@ test("meminfo reports the budget as total, free and available, in Linux's column
   for (const line of lines.slice(3)) expect(line).toEndWith(" 0 kB")
 })
 
-test("the machine-wide entries have Linux's modes, seeks and links, and /proc stays read-only", async () => {
+test("the machine-wide entries have Linux's modes, seeks and links, and stay read-only", async () => {
   const m = await machine()
   const pidMax = await m.text("/proc/sys/kernel/pid_max")
   expect(linux.pid_max).toMatch(/^\d+\n$/)
@@ -243,7 +246,7 @@ test("the machine-wide entries have Linux's modes, seeks and links, and /proc st
   for (const name of ["pid_max", "osrelease"]) {
     expect(await (await m.open(`/proc/sys/kernel/${name}`)).seek(0n, "end")).toBe(0n)
   }
-  // Linux lets root write `pid_max`; Waffle's `/proc` is read-only.
+  // Linux lets root write `pid_max`; Waffle keeps it read-only.
   await expect(m.open("/proc/sys/kernel/pid_max", "write")).rejects.toMatchObject({
     errno: Errno.EROFS,
   })
