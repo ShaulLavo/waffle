@@ -64,7 +64,13 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")(
       }
       expect(receipt.contract.sysroot.target).toBe("wasm32-wasip1-threads")
       const linked = receipt.sysroot.files.map((file) => file.path)
-      for (const name of ["crt1-command.o", "waffle-command-cwd.o", "libc.a", "libpthread.a"])
+      for (const name of [
+        "crt1-command.o",
+        "waffle-command-cwd.o",
+        "waffle-process.o",
+        "libc.a",
+        "libpthread.a",
+      ])
         expect(linked).toContain(`lib/wasm32-wasip1-threads/${name}`)
     }, 1_200_000)
 
@@ -91,7 +97,7 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")(
     }, 600_000)
 
     test.skipIf(!process.env.C_THREADS_FIXTURE_HOST_CC)(
-      "all fixture assertions run on native pthreads",
+      "the pthread and TLS assertions run natively",
       async () => {
         const cc = process.env.C_THREADS_FIXTURE_HOST_CC
         if (!cc) throw new Error("explicit host compiler required")

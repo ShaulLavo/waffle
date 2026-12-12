@@ -1,3 +1,4 @@
+import { checkMovedNote, cwdHandshake } from "./threads-runtime-cwd.js"
 import { inspectThreadSource } from "../memory/declarations.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { createThreadRuntime } from "./threads-runtime-host.js"
@@ -6,9 +7,9 @@ import { ThreadImageWorkers } from "./threads-runtime-images.js"
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested"
 export const cThreadArtifactSha256 =
-  "ac3a72bd90804bafea83a65c6ba5f6d0b03c1737e2f12dfbb22c3304be583d2f"
+  "7568399b5760c2caacc7ec8d7ceffb5a03c20af72ca260df0c37b09dd6e75d6a"
 export const cThreadReceiptSha256 =
-  "1f1514756c21ea80d10b13c10ea2276cac6b8383687d1a4911cc272d3f455cb1"
+  "07fca5ec97f4261d74c38b63a9f9e0502492d0ca21d40a801564fd0c9cd42cd3"
 const EXECUTABLE = "/bin/c-threads"
 const PAGE = 65_536
 const BACKING = {
@@ -143,14 +144,19 @@ export async function runCThreadsRuntime(
         programs: [{ path: EXECUTABLE, source: async () => source }],
       }),
     ])
+    const pair = selected === "pair"
+    const processes = pair ? 2 : 1
+    const options = pair ? await cwdHandshake(runtime.filesystem) : {}
     const result = await bounded(
-      runtime.spawn(EXECUTABLE, [selected]).result,
+      runtime.spawn(EXECUTABLE, [selected], options).result,
       "C Runtime exit deadline",
     )
     const output = new TextDecoder().decode(result.stdout.bytes)
     const stderr = new TextDecoder().decode(result.stderr.bytes)
+    if (pair && result.exit?.kind === "exited" && result.exit.code === 0)
+      await checkMovedNote(runtime.filesystem)
     await eventually(
-      () => backings()[0]?.phase === "awaiting-collection",
+      () => backings().every((item) => item.phase === "awaiting-collection"),
       "C Runtime backing retirement deadline",
     )
     const sharedGuests = backings()
@@ -175,8 +181,8 @@ export async function runCThreadsRuntime(
       workers.returned === expectedChildren &&
       workers.tids.every((tid) => tid !== 1)
     const sharedGuestAwaitingCollection =
-      workers.memories === 1 &&
-      sharedGuests.length === 1 &&
+      workers.memories === processes &&
+      sharedGuests.length === processes &&
       sharedGuests.every(
         (item) =>
           item.initialPages === BACKING.initialPages &&
@@ -185,6 +191,7 @@ export async function runCThreadsRuntime(
           item.chargedBytes === BACKING.chargedBytes &&
           item.phase === "awaiting-collection" &&
           item.fence === "passed" &&
+          item.aliases.reserved === 0 &&
           item.aliases.retained === 0 &&
           item.aliases.transferred === 0,
       )
@@ -214,7 +221,7 @@ export async function runCThreadsRuntime(
       stderr,
       expectedChildren,
       ...workers,
-      currentGuestBytes: images.memories.size ? images.memory.buffer.byteLength : 0,
+      currentGuestBytes: Array.from(images.memories, (memory) => memory.buffer.byteLength),
       minimumGuestBytes: BACKING.initialPages * PAGE,
       sharedGuests,
       debtBytes: snapshot.debtBytes,
