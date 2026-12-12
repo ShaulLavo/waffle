@@ -38,22 +38,17 @@ fn bodies(bytes: &[u8]) -> Result<Bodies> {
 }
 
 // Instrumentation changes import counts and byte lengths but preserves defined body order.
-// Layout helpers between copies and resumes and trailing normal regions are not rewind bodies.
-fn rewind(index: u32, stats: &TransformStats) -> bool {
-    (stats.copy_base..stats.copy_base + stats.copy_count).contains(&index)
-        || (stats.resume_base..stats.resume_base + stats.split_copies + stats.outlined_functions)
-            .contains(&index)
-}
-
+// Count every oversized rewind body. The process gate also considers normal bodies
+// and has exemptions for wide functions.
 fn rewind_sizes(output: &Bodies, before: u32, stats: &TransformStats) -> (usize, usize) {
     let mut largest = 0;
     let mut breaches = 0;
     for (slot, &bytes) in output.sizes.iter().enumerate() {
-        if !rewind(before + slot as u32, stats) {
+        if !stats.is_rewind_function(before + slot as u32) {
             continue;
         }
         largest = largest.max(bytes);
-        breaches += usize::from(bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize);
+        breaches += usize::from(wafflify::transform::over_cutoff(bytes));
     }
     (largest, breaches)
 }

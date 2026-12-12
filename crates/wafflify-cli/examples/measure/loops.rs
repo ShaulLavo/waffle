@@ -1,6 +1,6 @@
 //! Read the pass's hints before interrupt splicing. A copy's hinted if containing
 //! a dispatch table routes a rewind. A post-call test captures, a catch guard traps.
-use super::{Result, rewind};
+use super::Result;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wafflify::Transformed;
@@ -168,7 +168,7 @@ pub(super) fn hot_functions(input: &[u8], fork: &Transformed, imports: u32) -> R
         scan(
             body,
             &tests,
-            !rewind(index, &fork.stats),
+            !fork.stats.is_rewind_function(index),
             rows.entry(source).or_default(),
         )?;
     }
@@ -214,12 +214,15 @@ mod tests {
             let mut options = ProcessOptions::default();
             options.transform.compact_captures_up_to = compact;
             let fork = fork_transform(&input, &options).unwrap();
-            let rows = hot_functions(
-                &input,
-                &fork,
-                super::super::bodies(&fork.bytes).unwrap().imports,
-            )
-            .unwrap();
+            let before = super::super::bodies(&fork.bytes).unwrap();
+            assert_eq!(
+                super::super::rewind_sizes(&before, before.imports, &fork.stats),
+                (
+                    fork.stats.largest_rewind_body_bytes,
+                    fork.stats.rewind_bodies_over_cutoff as usize
+                )
+            );
+            let rows = hot_functions(&input, &fork, before.imports).unwrap();
             assert_eq!(rows[0]["modeTests"], 2);
             assert_eq!(rows[0]["routingChecksPerIteration"], 1);
             let output = instrument(&fork.bytes, &options.interrupt, &fork.hints).unwrap();

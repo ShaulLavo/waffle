@@ -1,23 +1,23 @@
 # Measuring Wafflify
 
-Build the release producer from the checkout under test. Set `CORPUS` to the frozen 2c inputs, `OUT` to a fresh directory, and `QUEUE` to the Linux queue executable beside its status command. Use Bun 1.4.4, Node 26 and the Playwright browsers from the lockfile.
+Use Bun 1.4.4, Node 26 and the Playwright browsers from the lockfile. Set `CORPUS` to a trusted local fixture directory and `OUT` to a fresh output directory. Run from the repository root.
 
 ```sh
 (cd crates && cargo build --locked --release -p wafflify-cli --example measure)
 producer=${CARGO_TARGET_DIR:-crates/target}/release/examples/measure
-bun tools/wafflify-bench.ts "$QUEUE" "$producer" "$CORPUS" "$OUT"
-bun tools/wafflify-bench.ts "$QUEUE" g4 "$CORPUS" "$OUT"
+bun tools/wafflify-measure.ts static "$producer" "$CORPUS" "$OUT"
+bun tools/wafflify-measure.ts compile node "$CORPUS" "$OUT"
+bun tools/wafflify-measure.ts g4 node "$CORPUS" "$OUT"
 ```
 
-The first command after the build writes the static rows and measures compilation on Node, Chromium and Firefox. The second runs G4. Append a program name to either command for one program. Copy the corpus and output to the WebKit host and run each command below in its own reserved session.
+Replace `node` with `chromium`, `firefox` or `webkit` to run another engine. Append a program name to any measurement command to select one program. Keep the static output for both engine commands. Use a fresh directory for each repeat to preserve the raw samples.
 
-```sh
-bun tools/wafflify-measure.ts compile webkit "$CORPUS" "$OUT"
-bun tools/wafflify-measure.ts g4 webkit "$CORPUS" "$OUT"
-```
+## Inputs and results
 
-For static analysis alone use `bun tools/wafflify-measure.ts static "$producer" "$CORPUS" "$OUT"`. It reads `{dash,python,bun,git}.in.wasm` with a suspend import. Both sides include interrupt checkpoints. The plain side skips the fork pass. Each JSON file records defined functions, raw and gzip-9 bytes, native fork pass wall time, whole producer wall and CPU time, and rewind bodies above WebKit's 100,000-byte cutoff. The six functions with most loop tests and the named evaluators include all their outlined regions. Routing counts cover the first site-bearing block chain in the busiest emitted rewind loop. A null count means no such loop.
+- `static` reads `{dash,python,bun,git}.in.wasm` with a suspend import. Both sides include interrupt checkpoints. The plain side skips the fork pass. Each JSON file records defined functions, raw and gzip-9 bytes, native fork pass wall time, whole producer wall and CPU time, and rewind bodies above WebKit's 100,000-byte cutoff.
+- `compile` reports the median of five uncached synchronous `WebAssembly.Module` compilations per module. It excludes instantiation. Compare the two modules within an engine.
+- `g4` measures fork-free overhead. It loads the controls and executable host fixtures pinned by SHA-256 in [corpus.ts](corpus.ts). Dash and CPython use independent `*.v0.wasm` plain and `*.v1b.wasm` checks-only builds. Python also needs `python315.zip`. The bun stand-in uses its input as V0 and skips interrupt instrumentation on every arm. Git has no fork-free workload.
 
-G4 also reads the pinned `*.v0.wasm`, `*.v1b.wasm`, Python zip and synchronous hosts listed in [corpus.ts](corpus.ts). Keep these trusted fixtures together. Dash and CPython use the original legacy-link controls. The bun stand-in uses its input as V0 and skips interrupt instrumentation on every arm. Git has no 2c timing workload.
+Mode-test counts include outlined regions for the six functions with the most tests in loops and the named evaluators. Routing counts cover the first site-bearing block chain in the busiest emitted rewind loop. A null count means no such loop.
 
-Each session warms once, rotates the three arms for 48 rounds and resamples paired rounds 10,000 times. The transform passes when its upper 95% bound against V0 is at most the same session's V1b overhead plus three percentage points. Inspect the wall and Node CPU results separately. Firefox and WebKit are informational. Use a fresh output directory for each repeat to retain the raw rounds.
+Each timing session warms once, rotates the three arms for 48 rounds and resamples paired rounds 10,000 times. The transform passes when its upper 95% bound against V0 is at most the same session's V1b overhead plus three percentage points. Inspect wall and Node CPU results separately. Firefox and WebKit are informational.

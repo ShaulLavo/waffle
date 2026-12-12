@@ -248,6 +248,20 @@ pub struct TransformStats {
     pub wide_bodies_over_cutoff: u32,
 }
 
+impl TransformStats {
+    fn copies(&self) -> core::ops::Range<u32> {
+        self.copy_base..self.copy_base + self.copy_count
+    }
+
+    /// Whether a function index before interrupt instrumentation names a rewind copy,
+    /// split prologue, resume body or outlined rewind region. Helpers and normal regions
+    /// are outside these two ranges.
+    pub fn is_rewind_function(&self, index: u32) -> bool {
+        let end = self.resume_base + self.split_copies + self.outlined_functions;
+        self.copies().contains(&index) || (self.resume_base..end).contains(&index)
+    }
+}
+
 pub struct Transformed {
     /// The module, with its branch-hint section.
     pub bytes: Vec<u8>,
@@ -828,7 +842,8 @@ fn finish(
     body.finish(first)
 }
 
-pub(crate) fn over_cutoff(bytes: usize) -> bool {
+/// Whether the encoded body exceeds the optimizing tier limit, before any exemptions.
+pub fn over_cutoff(bytes: usize) -> bool {
     bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize
 }
 
@@ -1185,7 +1200,7 @@ fn target_bytes(
     stats: &TransformStats,
     options: &TransformOptions,
 ) -> u32 {
-    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
+    let copies = stats.copies();
     if output < copies.start && compact {
         return options.compact_captures_up_to;
     }

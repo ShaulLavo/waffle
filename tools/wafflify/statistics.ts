@@ -1,4 +1,4 @@
-// Checkpoint 2c resamples whole rounds, including the V0 denominator.
+// Resample whole rounds, including the V0 denominator.
 export const rounds = 48
 const resamples = 10_000
 const allowance = 3

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { Job, Program } from "./session.ts"
 
-// Frozen checkpoint 2c references. Rebuilding V1b from the candidate would change
+// Rebuilding V1b from the candidate would change
 // the comparison: the original Python and dash controls use separate legacy EH links.
 const references: Record<string, string> = {
   "dash.in.wasm": "1f4a78c756f54d3eeacf870b408901c608c23d5fd09dbdd40f0b32d554b37713",
@@ -45,8 +45,8 @@ export function request(job: Job, program: Program, corpus: string, output: stri
     if (key.startsWith("hosts/")) fixture(key)
   }
   if (report.input !== references[program + ".in.wasm"])
-    throw new Error("Expected the 2c transform input")
-  // The 2c bun stand-in bypasses interrupt instrumentation in all three arms.
+    throw new Error("Expected the pinned transform input")
+  // The bun stand-in bypasses interrupt instrumentation in all three arms.
   if (program === Program.bun) {
     files.transform = verify(resolve(output, program + ".fork.wasm"), report.forkOnly.sha256)
   }

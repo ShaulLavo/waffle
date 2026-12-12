@@ -7,7 +7,7 @@ import { engines, runEngine } from "./wafflify/engine.ts"
 import { Job, Program, prepare } from "./wafflify/session.ts"
 import { summarize } from "./wafflify/statistics.ts"
 
-const pending = "pending S4c"
+const pending = "pending fork support"
 const [command, target, corpus, output, selected] = process.argv.slice(2)
 if (!target || !corpus || !output) {
   throw new Error(
@@ -58,7 +58,7 @@ for (const program of programs) {
     throw new Error("Expected compile or g4 and one of " + engines.join(", "))
   }
   if (command === Job.g4 && program === Program.git) {
-    if (selected) throw new Error("No 2c Git workload")
+    if (selected) throw new Error("Git has no fork-free workload")
     continue
   }
   const inputs = request(command, program, corpus, output)

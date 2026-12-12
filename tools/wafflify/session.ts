@@ -29,7 +29,7 @@ type Run = (
   forks: unknown[]
 }
 
-// The frozen corpus includes the original 2c synchronous hosts and project generator.
+// The frozen corpus includes the synchronous hosts and project generator.
 interface Hosts {
   plain: Run
   transform: Run
@@ -59,7 +59,7 @@ async function workload(program: Program, hosts: Hosts, load: Load): Promise<Wor
         directories: true,
       }
     case Program.git:
-      throw new Error("Git has no checkpoint 2c workload")
+      throw new Error("Git has no fork-free workload")
   }
 }
 
