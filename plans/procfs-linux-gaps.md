@@ -98,23 +98,22 @@ Fix: the page posts that total to the kernel whenever a charge changes, on the r
 already uses for the kernel, and `meminfo` reports `MemFree` as the budget minus the charged total.
 A page that declares no budget keeps reporting 4 GiB.
 
-## Threaded programs lack the system information imports
+## Verify system information in a secondary thread at the libc pin
 
-Stock Preview 1 links keep one CPU and release `0.0.0`. The supervised thread route still needs
-`runtime_fs.nprocessors` and `runtime_fs.uname_release` so threaded programs can size pools from
-the kernel's CPU count and report the same release as procfs.
+Stock Preview 1 links keep one CPU and release `0.0.0`. The current supervised thread route
+accepts `fd_fdstat_get` but rejects the libc profile. The shared thread entry in #1390 loads
+the ordinary profile. Keep one set of handlers and signatures for both entries.
 
-At the next libc pin, rebuild both Rust sysroot fixtures and update only the threaded inventory in
-`packages/waffle/scripts/build-rust-sysroot-fixtures.ts`. In `threads-waffle.wasm`, expect
-`wasi_snapshot_preview1.fd_fdstat_get` after `clock_time_get` and `runtime_fs.nprocessors` after
-`runtime_proc.cwd`. The ordinary command's imports stay unchanged. Verify the exact order against
-the released sysroots. Keep the current inventory until the pin changes.
+At the pin, rebuild the landed Rust fixtures, including the changes from #1467, against both
+released sysroots. Compare their ordered imports with the current pin. Check `fd_fdstat_get`
+from empty writes and `runtime_fs.nprocessors` from `sysconf` against the actual links.
+The larger threaded fixture already uses `fd_fdstat_get`. Update the exact inventories in
+`packages/waffle/scripts/build-rust-sysroot-fixtures.ts` only with the pin.
 
-The thread route already serves `fd_fdstat_get`. The threaded Rust fixture is a link check.
-Before [running that fixture](thread-fixture-cutover.md), verify admission and execution for
-`runtime_fs.nprocessors` alongside the existing `runtime_proc.cwd`, `runtime_fs.getcwd` and
-`runtime_proc.signal` imports. A separate guest must exercise `uname_release`, which this fixture
-does not import.
+Run both `sysconf` processor queries and `uname` inside a real secondary thread. Compare the
+count with the host, `/proc/cpuinfo` and `/proc/stat`, and the release with
+`/proc/sys/kernel/osrelease`. Verify that the shared entry classifies `SYSTEM_INFO` as a
+read-only request. A linked import alone does not show that the secondary made the call.
 
 ## `cpuinfo` lists only processor numbers
 
