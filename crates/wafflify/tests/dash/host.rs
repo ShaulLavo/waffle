@@ -1,6 +1,6 @@
 //! The W1 child-first dash model. Only builtins run. A pipe writer finishes
 //! before its reader starts, so neither a filesystem nor a scheduler is needed.
-use super::{Output, instrument::FORK_HOST, oracle};
+use super::{Output, oracle};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use wafflify::{abi, interrupt};
@@ -234,8 +234,8 @@ impl Host {
         let [a, b, c, d] = args;
         match (module, name) {
             (WASI, _) => return self.wasi(name, memory, args),
-            (FORK_HOST, abi::FORK_RESERVE_IMPORT) => self.reserved = true,
-            (FORK_HOST, abi::FORK_RESUME_IMPORT) => {
+            (abi::HOST_MODULE, abi::FORK_RESERVE_IMPORT) => self.reserved = true,
+            (abi::HOST_MODULE, abi::FORK_RESUME_IMPORT) => {
                 return self.process.resume.take().expect("fork result");
             }
             (abi::HOST_MODULE, SIGNAL) if self.reserved => {

@@ -6,14 +6,13 @@ mod instrument;
 mod oracle;
 
 use host::{Host, Process};
-use instrument::Capture;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use wafflify::abi::{self, Mode};
 use wasmtime::{Instance, InstancePre, Module, Store};
 
-const ROWS: &[(&str, &str)] = &[
+const FORK_ROWS: &[(&str, &str)] = &[
     (
         "pipeline-read",
         r#"echo hello | { read x; echo "got $x"; }"#,
@@ -101,6 +100,12 @@ struct Output {
 struct Image {
     memory: Arc<[u8]>,
     arena: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Fork,
+    EverySyscall,
 }
 
 struct Program {
@@ -219,8 +224,15 @@ fn run(program: &Program, script: &str) -> (Output, Vec<String>) {
 }
 
 fn compile(input: &[u8], capture: Capture) -> Program {
-    let wasm = instrument::fixture(input, capture);
-    let processed = wafflify::process(&wasm, &Default::default()).expect("wafflify process");
+    let instrumented;
+    let wasm = match capture {
+        Capture::Fork => input,
+        Capture::EverySyscall => {
+            instrumented = instrument::at_syscalls(input);
+            &instrumented
+        }
+    };
+    let processed = wafflify::process(wasm, &Default::default()).expect("wafflify process");
     assert!(processed.fork.is_some());
     let engine = oracle::engine();
     let module = Module::new(&engine.transformed, processed.bytes).unwrap();
@@ -248,45 +260,89 @@ fn fresh_syscalls_preserve_arguments_and_memory() {
     assert_eq!(output.status, i32::from(b'/') + 1);
 }
 
-fn check_row(dir: &std::path::Path, script: &str, control: &Program, test: &Program) -> usize {
+fn native(dir: &Path, script: &str) -> Output {
     let plain = Command::new(dir.join("dash"))
         .args(["-c", script])
         .env_clear()
         .output()
         .unwrap();
-    let expected = Output {
+    Output {
         stdout: plain.stdout,
         stderr: plain.stderr,
         status: plain.status.code().unwrap(),
-    };
+    }
+}
+
+/// G2a checks both CLI variants, then supplies the actual bytes from the
+/// checkpoint-only run. No checked-in goldens or prior run can stand in for it.
+fn fork_free(dir: &Path) -> Vec<(String, Output)> {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/wafflify-differential.ts");
+    let results = Command::new("node")
+        .arg(tool)
+        .arg("test")
+        .arg(dir)
+        .arg("dash")
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("Node 26 and the dash differential");
+    assert!(results.status.success(), "G2a failed: {}", results.status);
+    type Control = (String, i32, Vec<u8>, Vec<u8>);
+    serde_json::Deserializer::from_slice(&results.stdout)
+        .into_iter::<Control>()
+        .map(|row| {
+            let (script, status, stdout, stderr) = row.expect("dash control result");
+            (
+                script,
+                Output {
+                    status,
+                    stdout,
+                    stderr,
+                },
+            )
+        })
+        .collect()
+}
+
+fn check_row(script: &str, expected: Output, control: &Program, test: &Program) -> usize {
     let (baseline, calls) = run(control, script);
     let (actual, rewound) = run(test, script);
-    assert_eq!(baseline, expected, "fork-only dash differs from native");
-    assert_eq!(actual, expected, "round-trip dash differs from native");
+    assert_eq!(
+        baseline, expected,
+        "fork-only dash differs from the reference"
+    );
+    assert_eq!(
+        actual, expected,
+        "round-trip dash differs from the reference"
+    );
     assert_eq!(rewound, calls, "round trips changed the syscall sequence");
     calls.len()
 }
 
 #[test]
-#[ignore = "build native and Wasm dash with tests/dash/build.sh and set DASH_FIXTURES"]
+#[ignore = "build dash with tools/wafflify-differential.ts and set DASH_FIXTURES"]
 fn every_syscall_rewinds_in_a_fresh_instance() {
     let dir = PathBuf::from(std::env::var_os("DASH_FIXTURES").expect("see tests/dash/README.md"));
     let wasm = std::fs::read(dir.join("dash.wasm")).unwrap();
+    let rows = fork_free(&dir);
+    assert!(rows.len() >= 48, "missing G2a controls");
+    let total = rows.len() + FORK_ROWS.len();
     let control = compile(&wasm, Capture::Fork);
     let test = compile(&wasm, Capture::EverySyscall);
     let mut failures = Vec::new();
-    for &(name, script) in ROWS {
+    let mut check = |name: &str, script: &str, expected| {
         eprintln!("running {name}");
-        let row = || check_row(&dir, script, &control, &test);
+        let row = || check_row(script, expected, &control, &test);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(row)) {
             Ok(calls) => eprintln!("ok {name}: {calls} rewinds"),
-            Err(_) => failures.push(name),
+            Err(_) => failures.push(name.to_owned()),
         }
+    };
+    for (script, expected) in rows {
+        check(&script, &script, expected);
     }
-    eprintln!(
-        "{} of {} rows passed",
-        ROWS.len() - failures.len(),
-        ROWS.len()
-    );
+    for &(name, script) in FORK_ROWS {
+        check(name, script, native(&dir, script));
+    }
+    eprintln!("{} of {total} rows passed", total - failures.len());
     assert!(failures.is_empty(), "failed rows: {}", failures.join(", "));
 }
