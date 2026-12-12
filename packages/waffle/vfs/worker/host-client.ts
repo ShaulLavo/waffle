@@ -123,6 +123,22 @@ class MountTableChangedError extends Error {
   }
 }
 
+/** Keep private kernel controls out of structural caller configurations. */
+function publicKernelConfig(
+  config: KernelWorkerInitConfig,
+  mounts: KernelWorkerInitConfig["mounts"],
+): KernelWorkerInitConfig {
+  return {
+    mounts,
+    devfsBootTimeNs: config.devfsBootTimeNs,
+    onBusy: config.onBusy,
+    reloadGraceMs: config.reloadGraceMs,
+    tmpfsBytes: config.tmpfsBytes,
+    memoryBytes: config.memoryBytes,
+    releaseTimeoutMs: config.releaseTimeoutMs,
+  }
+}
+
 /** Delivery state for the owning filesystem, including a possibly delivered wrapper post. */
 export let kernelInitSent: (client: VfsWorkerHostClient | undefined) => boolean
 
@@ -586,17 +602,7 @@ export class VfsWorkerHostClient {
     config: KernelWorkerInitConfig,
     options: { readonly worker: Worker },
   ): StartedKernelClient {
-    // A structural config may carry unrelated properties, including the owned counter's key.
-    const init: KernelWorkerInitConfig = {
-      mounts: config.mounts,
-      devfsBootTimeNs: config.devfsBootTimeNs,
-      onBusy: config.onBusy,
-      reloadGraceMs: config.reloadGraceMs,
-      tmpfsBytes: config.tmpfsBytes,
-      memoryBytes: config.memoryBytes,
-      releaseTimeoutMs: config.releaseTimeoutMs,
-    }
-    return VfsWorkerHostClient.start(init, options.worker, false, undefined)
+    return VfsWorkerHostClient.start(config, options.worker, false, undefined)
   }
 
   /**
@@ -622,28 +628,31 @@ export class VfsWorkerHostClient {
     const client = new VfsWorkerHostClient(worker, retainExitWatch, locks)
     client.watchExit()
     const transfer: MessagePort[] = []
-    for (const m of config.mounts) {
-      if (m.opfsPort) transfer.push(m.opfsPort)
-      if (m.opfsControl) transfer.push(m.opfsControl)
-    }
-    const init = () => {
+    const init = async () => {
+      // Option getters may throw. Reject ready while the unsent ports still belong to us.
+      const mounts = config.mounts
+      for (const mount of mounts) {
+        const port = mount.opfsPort
+        if (port) transfer.push(port)
+        const control = mount.opfsControl
+        if (control) transfer.push(control)
+      }
+      const input = retainExitWatch ? config : publicKernelConfig(config, mounts)
+      // A browser facade that stops before the handshake has sent no backing to the kernel.
+      client.admission = client.lifetimeWatch?.ready.promise
+      if (client.admission) {
+        await client.admission
+        client.admission = undefined
+      }
       if (!client.accepting || client.stopping) throw client.fatal ?? disposedError()
       client.initSent = true
       return client.callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(
-        { type: KernelRequestType.INIT, config },
+        { type: KernelRequestType.INIT, config: input },
         (init, page) => appendPage(init.mounts, page.mounts),
         transfer,
       )
     }
-    // A browser facade that stops before the handshake has sent no backing to the kernel.
-    client.admission = client.lifetimeWatch?.ready.promise
-    const starting = client.admission
-      ? client.admission.then(() => {
-          client.admission = undefined
-          return init()
-        })
-      : init()
-    const ready = starting.then(
+    const ready = init().then(
       (init) => {
         client.publishMountTable(init.mounts)
         return init.value

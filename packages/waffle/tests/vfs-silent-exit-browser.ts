@@ -246,7 +246,8 @@ async function retryIgnoresEarlierOwnerLost(): Promise<SilentExitReport> {
 async function retryIgnoresEarlierAcknowledgement(): Promise<SilentExitReport> {
   const worker = new Worker("/silent-exit-fs-worker.js", { type: "module" })
   try {
-    const uncloneable = { mounts: [{ at: "/", type: "tmpfs" }], unsent: () => {} }
+    // A declared mount field reaches the native post even when the client selects its options.
+    const uncloneable = { mounts: [{ at: "/", type: "tmpfs", rootMode: () => {} }] }
     const first = VfsWorkerHostClient.create(uncloneable as never, { worker })
     const retry = VfsWorkerHostClient.create({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker })
     const firstOutcome = await outcome(first.ready)

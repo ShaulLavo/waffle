@@ -20,7 +20,7 @@ import { VfsGuestClient } from "../vfs/transport/guest-client.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER } from "../vfs/types.js"
 import { PID_MAX as KERNEL_PID_MAX } from "../proc/identity.js"
-import type { OwnedKernelInit } from "../vfs/worker/protocol.js"
+import type { KernelWorkerInitConfig, OwnedKernelInit } from "../vfs/worker/protocol.js"
 import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
 // `/proc`'s machine-wide files follow Linux's `fs/proc/{uptime,loadavg,stat,meminfo}.c`. The
@@ -492,6 +492,57 @@ test("meminfo owned client delivers the live counter to its kernel", async () =>
 })
 
 for (const method of ["create", "open"] as const) {
+  function start(config: KernelWorkerInitConfig) {
+    const worker = new Worker(new URL("../browser/fs-worker.ts", import.meta.url), {
+      type: "module",
+    })
+    cleanup.push(() => worker.terminate())
+    return method === "create"
+      ? VfsWorkerHostClient.create(config, { worker }).ready
+      : VfsWorkerHostClient.open(config, { worker })
+  }
+
+  test(`meminfo public ${method} rejects a failing mount getter through startup`, async () => {
+    const failure = new Error("unreadable mounts")
+    const config = {
+      get mounts(): never {
+        throw failure
+      },
+    }
+    await expect(start(config)).rejects.toBe(failure)
+  })
+
+  test(`meminfo public ${method} closes unsent ports when a budget getter throws`, async () => {
+    const io = new MessageChannel()
+    const control = new MessageChannel()
+    for (const channel of [io, control]) {
+      cleanup.push(
+        () => channel.port1.close(),
+        () => channel.port2.close(),
+      )
+    }
+    const failure = new Error("unreadable memory budget")
+    const config = {
+      mounts: [
+        {
+          at: "/",
+          type: "diskfs",
+          backend: "opfs",
+          workspace: "unsent",
+          opfsPort: io.port1,
+          opfsControl: control.port1,
+        },
+      ] as const,
+      get memoryBytes(): number {
+        throw failure
+      },
+    }
+    await expect(start(config)).rejects.toBe(failure)
+    for (const port of [io.port1, control.port1]) {
+      expect(() => structuredClone(port, { transfer: [port] }).close()).toThrow(DOMException)
+    }
+  })
+
   test(`meminfo public ${method} ignores extra config fields including a working counter`, async () => {
     const reservedBytes = new BigUint64Array(
       new SharedArrayBuffer(BigUint64Array.BYTES_PER_ELEMENT),
