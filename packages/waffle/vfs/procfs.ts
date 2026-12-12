@@ -268,9 +268,9 @@ export class ProcfsDriver implements FilesystemDriver {
     const shape = ENTRY_SHAPES[binding.tag]
     // Linux's pid_getattr falls back to root for directories. Files and links instead use
     // generic_fillattr on the inode whose owner proc_pid_make_inode recorded.
-    const owner = this.held.get(inode) ?? proc
-    if (owner)
-      return this.shapedRecord(inode, shape, owner.uid, owner.gid, proc?.image ?? GONE_VERSION)
+    if (proc) return this.shapedRecord(inode, shape, proc.uid, proc.gid, proc.image)
+    const owner = this.held.get(inode)
+    if (owner) return this.shapedRecord(inode, shape, owner.uid, owner.gid, GONE_VERSION)
     if (shape.kind === NodeKinds.DIRECTORY)
       return this.shapedRecord(inode, shape, ROOT_ID, ROOT_ID, GONE_VERSION)
     throw new VfsErrnoError(Errno.ENOENT, "Process inode is no longer held")
@@ -390,7 +390,7 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   releaseRevision(): void {}
-  retainOpen(inode: InodeId): void {
+  retainOpen(inode: InodeId, record?: InodeRecord): void {
     const binding = decodeProcIno(inode)
     if (!binding || ENTRY_SHAPES[binding.tag].kind === NodeKinds.DIRECTORY) return
     const owner = this.held.get(inode)
@@ -398,7 +398,8 @@ export class ProcfsDriver implements FilesystemDriver {
       owner.refs++
       return
     }
-    const proc = this.hooks.getProcess(binding.pid)
+    // The caller may be a live fork child with no published row. Keep the identity its walk saw.
+    const proc = record ?? this.hooks.getProcess(binding.pid)
     if (!proc) throw new VfsErrnoError(Errno.ENOENT, "Process was reaped before open")
     this.held.set(inode, { uid: proc.uid, gid: proc.gid, refs: 1 })
   }
@@ -555,6 +556,12 @@ export class ProcfsDriver implements FilesystemDriver {
     gid: number,
     version: bigint,
   ): InodeRecord {
+    // Like pid_revalidate, refresh the shared inode when a lookup or stat sees new credentials.
+    const held = this.held.get(ino)
+    if (held && version !== GONE_VERSION) {
+      held.uid = uid
+      held.gid = gid
+    }
     const { kind, nlink, magicLink, size = 0n } = shape
     const mode = typeof shape.mode === "number" ? shape.mode : shape.mode(ino)
     return this.makeRecord(ino, kind, mode, uid, gid, size, nlink, version, magicLink)
