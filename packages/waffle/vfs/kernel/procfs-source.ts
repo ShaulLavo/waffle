@@ -2,7 +2,8 @@ import { ProcLoad } from "./proc-load.js"
 import { workerClock, type KernelClock } from "./kernel-clock.js"
 import type { TtyTableView } from "../../proc/tty/table.js"
 import type { ExecutionCounts } from "../transport/dispatcher-state.js"
-import type { ProcfsHooks } from "../procfs.js"
+import { Errno, VfsErrnoError } from "../errno.js"
+import type { ProcfsHooks, ProcfsLookup } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
 import type { FsContext, FsContextTable } from "./process-table.js"
@@ -13,6 +14,8 @@ type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow
 
 const utf8Encoder = new TextEncoder()
 const EMPTY_BYTES = new Uint8Array(0)
+/** Continuous thread churn cannot pin the filesystem Worker in a synchronous read. */
+const MAX_CAPTURE_ATTEMPTS = 8
 
 /** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
 export interface ProcIdentity {
@@ -137,20 +140,22 @@ export class ProcfsSource implements ProcfsHooks {
     return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined
   }
 
-  getProcess(pid: number, caller?: CallerContext): ProcfsProcessSnapshot | undefined {
+  getProcess(pid: number, { caller, task }: ProcfsLookup = {}): ProcfsProcessSnapshot | undefined {
     const rows = this.rows
     if (!rows) return undefined
     const fork = caller && this.contexts.activeForkCaller(caller.contextKey, pid)
     const anchor = fork?.parent.taskPid ?? pid
+    // The private child is its own sole task. Only a published tid needs a group lookup.
+    const member = task === true && !fork
     for (const directory of this.directories.values()) {
-      const first = rows.captureProcRow(directory, anchor)
-      if (!first) continue
-      const snapshot = this.render(rows, directory, first, fork)
-      if (rows.procRowCurrent(directory, first)) return snapshot
-      // The row moved while it was read: render once more from a fresh capture. Only a row that
-      // is gone, or not yet shown, answers nothing.
-      const second = rows.captureProcRow(directory, anchor)
-      return second ? this.render(rows, directory, second, fork) : undefined
+      for (let attempt = 0; ; attempt++) {
+        const row = rows.captureProcRow(directory, anchor, member)
+        if (!row) break
+        const snapshot = this.render(rows, directory, row, fork)
+        if (rows.procRowCurrent(directory, row)) return snapshot
+        if (attempt + 1 === MAX_CAPTURE_ATTEMPTS)
+          throw new VfsErrnoError(Errno.EAGAIN, "Process changed during every capture")
+      }
     }
     return undefined
   }
@@ -162,7 +167,7 @@ export class ProcfsSource implements ProcfsHooks {
   private render(
     rows: ProcRows,
     directory: SharedArrayBuffer,
-    anchor: ProcRow,
+    anchor: import("../../proc/directory/procfs-rows.js").ProcTaskGroup,
     fork: ReturnType<FsContextTable["activeForkCaller"]>,
   ): ProcfsProcessSnapshot | undefined {
     // The child inherits membership and run state, but has its own image and descriptors.
@@ -172,6 +177,7 @@ export class ProcfsSource implements ProcfsHooks {
       ? {
           ...anchor,
           pid: fork.child.taskPid,
+          tids: [fork.child.taskPid],
           ppid: anchor.pid,
           context: fork.child.context,
           // The child borrows the parent's execution image until exec, never its CPU history.
@@ -186,6 +192,7 @@ export class ProcfsSource implements ProcfsHooks {
     const image = context?.image
     return {
       pid: row.pid,
+      tids: row.tids,
       ppid: row.ppid,
       pgid: row.pgid,
       sid: row.sid,

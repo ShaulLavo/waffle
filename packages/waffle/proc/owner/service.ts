@@ -315,6 +315,7 @@ export class ProcessOwnerService {
           ttys,
           jobControl: createLogicalStopStore((imageKey) => this.resolveLiveImageRow(imageKey)),
           threads: new OwnerThreads({
+            allocateTaskId: () => root.identities.pid(),
             jobStopped: (logicalPid) => {
               const owner = this.roots.get(message.key)
               return owner ? isLogicalProcessStopped(owner, logicalPid) : false
