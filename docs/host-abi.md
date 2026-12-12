@@ -307,6 +307,13 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
   `EPIPE` and `ERR` for any other error.
 
+`poll_oneoff` also takes a subscription tag Preview 1 leaves unused: `3`, `FD_STATE`
+(`EVENTTYPE_FD_STATE`), laid out as `FD_READ`'s `subscription_fd_readwrite`. It watches a
+descriptor with no direction, as Linux's `poll` watches a `pollfd` whose events are 0. It fires
+only when the descriptor's state holds `ERR`, `HUP` or `NVAL`, so a socket with unread bytes, muted
+by a program that is not reading it, never wakes the wait. Its event has type `3`, `nbytes` 0 and
+the marked state, computed as for `FD_READ`. A stock host refuses tag `3` with `EINVAL`.
+
 Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
 `docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
 mapping for its events.
