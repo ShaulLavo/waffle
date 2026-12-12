@@ -3,9 +3,10 @@ import { Worker } from "node:worker_threads"
 import { waitAttachment } from "../browser/process-broker/threads/attachments.js"
 import { InterruptProfile } from "../core/interrupt-profile.js"
 import {
-  FIRST_WAIT_GENERATION,
+  NO_WAIT_GENERATION,
   PARK_LANE_BYTES,
   ParkLaneWord,
+  nextWaitGeneration,
   parkLaneStopAck,
   parkLaneWaitCells,
   readWaitRegistration,
@@ -163,7 +164,7 @@ async function enterWait(width: 4 | 8, options: { window?: boolean } = {}): Prom
   await until(() => Atomics.load(waiter.input.gate, 0) === 1, "the check-to-sleep window")
   expect(Atomics.load(waiter.ack, 0)).toBe(JOB_STOP_ACK_FUTEX)
   expect(readWaitRegistration(waiter.cells)).toEqual({
-    generation: FIRST_WAIT_GENERATION,
+    generation: nextWaitGeneration(NO_WAIT_GENERATION),
     address: ADDRESS,
     width,
   })
