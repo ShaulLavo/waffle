@@ -459,15 +459,15 @@ test("WASI failed and empty appends preserve the description offset and failed o
   const host = atomicHost(fs)
   cleanups.push(() => host.wasi.descriptors.dispose())
   const { fd } = host.open("shared", 0, 1)
+  const write = fs.write.bind(fs)
   fs.write = () => -ENOSPC
   host.iovecs([encode("no")])
   host.view().setUint32(1024, 1234, true)
   expect(host.calls.fd_write!(fd, 0, 1, 1024)).toBe(ENOSPC)
   expect(host.view().getUint32(1024, true)).toBe(1234)
   expect(host.tell(fd)).toBe(0)
-  fs.write = () => {
-    throw new Error("zero-length append must not run")
-  }
+  // A single empty vector still reaches the kernel, which leaves the append offset alone.
+  fs.write = write
   host.iovecs([new Uint8Array()])
   expect(host.calls.fd_write!(fd, 0, 1, 1024)).toBe(0)
   expect(host.view().getUint32(1024, true)).toBe(0)
