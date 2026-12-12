@@ -1,24 +1,21 @@
-// The lifecycle of each shared guest backing: the one shared Wasm memory a multi-Worker guest
-// maps, the alias each of its Workers holds, the call continuations that may capture its
-// buffers, the safety fence before the service stops, and retirement to collection. The page
-// ledger charges the backing as one holder; this module decides when that charge may retire.
+// The lifecycle of each shared guest backing: the one shared Wasm memory the images of a threaded
+// process map, the alias each image's Worker holds, the images fence once they stop, and
+// retirement to collection. The page ledger charges the backing as one holder; this module
+// decides when that charge may retire.
 
 import type { ProcessExit } from "../proc/types.js"
 import type { Holder } from "./charges.js"
 import { PAGE_BYTES } from "./wasm-pages.js"
 import { pages } from "./platform.js"
-import { AliasAdmission, AliasPhase, ContinuationPhase } from "./shared-guest-phases.js"
+import { AliasAdmission, AliasPhase } from "./shared-guest-phases.js"
 import {
   ChargeState,
   backingOwner,
   sameBackingOwner,
-  type BackingContinuation,
   type BackingRetirement,
   type BackingOwner,
   type SharedGuestAlias,
-  type SharedGuestAliasRole,
   type SharedGuestBacking,
-  type SharedGuestCallKey,
   type SharedGuestFence,
   SharedGuestFenceOrderError,
   type SharedGuestMemoryPlan,
@@ -28,9 +25,6 @@ import {
   type SharedGuestStop,
   type SharedGuestStopReceipt,
 } from "./shared-guest.js"
-
-/** The alias key of the one service Worker; thread and image aliases are keyed by tid. */
-const SERVICE_ALIAS = "service"
 
 /** What a shared guest backing needs from the page ledger that charges it. */
 export interface BackingLedger {
@@ -60,9 +54,8 @@ interface SharedGuestRecord {
   readonly owner: BackingOwner
   readonly plan: SharedGuestMemoryPlan
   readonly holder: Holder
-  readonly aliases: Map<number | typeof SERVICE_ALIAS, SharedGuestAliasRecord>
-  readonly calls: Map<string, SharedGuestContinuationRecord>
-  readonly sequences: Map<number, number>
+  /** Each image's alias, keyed by its tid. */
+  readonly aliases: Map<number, SharedGuestAliasRecord>
   readonly buffers: WeakSet<SharedArrayBuffer>
   memory: WebAssembly.Memory | undefined
   phase: SharedGuestSnapshot["phase"]
@@ -71,18 +64,12 @@ interface SharedGuestRecord {
 }
 export interface SharedGuestAliasRecord {
   readonly backing: SharedGuestRecord
-  readonly role: SharedGuestAliasRole
   phase: AliasPhase
   admission: AliasAdmission
   ticket: AliasTicket | undefined
   physicalStop: boolean
   exposure: "local" | "escaped"
   stop: Promise<SharedGuestStopReceipt> | undefined
-}
-interface SharedGuestContinuationRecord {
-  phase: ContinuationPhase
-  readonly retained: Map<symbol, SharedArrayBuffer>
-  settlement: Promise<void> | undefined
 }
 export class SharedGuestBackings {
   private readonly sharedGuests = new Map<symbol, SharedGuestRecord>()
@@ -106,7 +93,11 @@ export class SharedGuestBackings {
     )
       throw new RangeError("Incompatible shared guest memory limits")
     for (const existing of this.sharedGuests.values())
-      if (existing.runtime === runtime && sameBackingOwner(existing.owner, owner))
+      if (
+        existing.runtime === runtime &&
+        sameBackingOwner(existing.owner, owner) &&
+        !unlaunchedRollback(existing)
+      )
         throw new Error("Shared guest process incarnation already owns a backing")
     const shape: SharedGuestMemoryShape = { kind: "shared-guest", ...plan }
     const memory = this.ledger.construct(runtime, shape, plan)
@@ -120,8 +111,6 @@ export class SharedGuestBackings {
       plan,
       holder,
       aliases: new Map(),
-      calls: new Map(),
-      sequences: new Map(),
       buffers: new WeakSet(),
       memory,
       phase: ChargeState.Live,
@@ -173,13 +162,8 @@ export class SharedGuestBackings {
     return Object.freeze({
       id: record.id,
       owner: record.owner,
-      alias: (role: SharedGuestAliasRole) => this.sharedGuestAlias(record, role),
-      continuation: (call: SharedGuestCallKey) => this.sharedGuestContinuation(record, call),
-      seal: (_winner: ProcessExit) => {
-        if (record.phase !== ChargeState.Live) return
-        record.phase = ChargeState.Draining
-        record.holder.state = ChargeState.Draining
-      },
+      alias: (tid: number) => this.sharedGuestAlias(record, tid),
+      seal: (_winner: ProcessExit) => sealSharedGuest(record),
       fence: (input: SharedGuestFence) => this.sharedGuestFence(record, input),
       fail: (_cause: unknown) => this.failSharedGuest(record),
       retire: () => this.retireSharedGuest(record),
@@ -189,15 +173,12 @@ export class SharedGuestBackings {
     if (!this.ledger.isOpen(record.runtime) || record.phase !== ChargeState.Live)
       throw new Error("Shared guest backing admission is sealed")
   }
-  private sharedGuestAlias(
-    record: SharedGuestRecord,
-    input: SharedGuestAliasRole,
-  ): SharedGuestAlias {
+  private sharedGuestAlias(record: SharedGuestRecord, tid: number): SharedGuestAlias {
     this.assertSharedGuestAdmission(record)
-    const role = this.sharedGuestRole(record, input)
+    if (!Number.isSafeInteger(tid) || tid < 0) throw new TypeError("Invalid shared guest image tid")
+    if (record.aliases.has(tid)) throw new Error("Shared guest image already reserved")
     const item: SharedGuestAliasRecord = {
       backing: record,
-      role,
       phase: AliasPhase.Reserved,
       admission: AliasAdmission.Unclaimed,
       ticket: undefined,
@@ -216,36 +197,9 @@ export class SharedGuestBackings {
         this.failSharedGuest(record)
       },
     })
-    record.aliases.set(role.kind === "service" ? SERVICE_ALIAS : role.thread.tid, item)
+    record.aliases.set(tid, item)
     this.aliases.set(alias, item)
     return alias
-  }
-  private sharedGuestRole(
-    record: SharedGuestRecord,
-    input: SharedGuestAliasRole,
-  ): SharedGuestAliasRole {
-    const sibling = record.aliases.values().next().value
-    if (sibling && (sibling.role.kind === "image") !== (input.kind === "image"))
-      throw new TypeError("Shared guest image aliases cannot share a backing with other roles")
-    if (input.kind === "service") {
-      if (!Number.isSafeInteger(input.incarnation) || input.incarnation < 0)
-        throw new TypeError("Invalid shared guest service incarnation")
-      if (record.aliases.has(SERVICE_ALIAS))
-        throw new Error("Shared guest service already reserved")
-      return Object.freeze({ kind: "service", incarnation: input.incarnation })
-    }
-    if (
-      !sameBackingOwner(record.owner, input.thread) ||
-      !Number.isSafeInteger(input.thread.tid) ||
-      input.thread.tid < 0
-    )
-      throw new TypeError("Invalid shared guest thread incarnation")
-    if (record.aliases.has(input.thread.tid))
-      throw new Error("Shared guest thread already reserved")
-    return Object.freeze({
-      kind: input.kind,
-      thread: Object.freeze({ ...record.owner, tid: input.thread.tid }),
-    })
   }
   private transferSharedGuest(
     alias: SharedGuestAliasRecord,
@@ -283,12 +237,6 @@ export class SharedGuestBackings {
         alias.phase !== AliasPhase.Retained)
     )
       throw new Error("Shared guest stop requires its launched Worker")
-    if (
-      alias.role.kind === "service" &&
-      alias.exposure === "escaped" &&
-      alias.backing.fence !== "passed"
-    )
-      throw new Error("Shared guest service stop requires its safety fence")
     alias.stop = Promise.resolve().then(() => this.finishSharedGuestStop(alias, id, lifecycle))
     return alias.stop
   }
@@ -325,75 +273,6 @@ export class SharedGuestBackings {
     }
     return Object.freeze({ alias: id })
   }
-  private sharedGuestContinuation(
-    record: SharedGuestRecord,
-    call: SharedGuestCallKey,
-  ): BackingContinuation {
-    this.assertSharedGuestAdmission(record)
-    if (
-      !sameBackingOwner(record.owner, call.thread) ||
-      !Number.isSafeInteger(call.thread.tid) ||
-      call.thread.tid < 0 ||
-      !Number.isSafeInteger(call.sequence) ||
-      call.sequence < 0
-    )
-      throw new TypeError("Invalid shared guest call incarnation")
-    const key = `${call.thread.tid}:${call.sequence}`
-    const last = record.sequences.get(call.thread.tid) ?? -1
-    if (call.sequence <= last) throw new Error("Shared guest call already admitted")
-    const source = record.aliases.get(call.thread.tid)
-    if (
-      !source ||
-      (source.phase !== AliasPhase.Reserved && source.phase !== AliasPhase.Transferred)
-    )
-      throw new Error("Shared guest call requires its live thread alias")
-    record.sequences.set(call.thread.tid, call.sequence)
-    const item: SharedGuestContinuationRecord = {
-      phase: ContinuationPhase.Active,
-      retained: new Map(),
-      settlement: undefined,
-    }
-    record.calls.set(key, item)
-    return Object.freeze({
-      id: Symbol("waffle.shared-guest.continuation"),
-      retain: (buffer: SharedArrayBuffer) => this.retainSharedGuestBuffer(record, item, buffer),
-      settle: (close: () => void | Promise<void>) => {
-        if (item.settlement) return item.settlement
-        if (item.phase !== ContinuationPhase.Active)
-          throw new Error("Shared guest continuation is retained")
-        item.phase = ContinuationPhase.Closing
-        item.settlement = Promise.resolve().then(() =>
-          this.settleSharedGuestContinuation(record, key, item, close),
-        )
-        return item.settlement
-      },
-      failed: (_cause: unknown) => {
-        if (item.phase === ContinuationPhase.Settled) return
-        item.phase = ContinuationPhase.Retained
-        this.failSharedGuest(record)
-      },
-    })
-  }
-  private async settleSharedGuestContinuation(
-    record: SharedGuestRecord,
-    key: string,
-    item: SharedGuestContinuationRecord,
-    close: () => void | Promise<void>,
-  ): Promise<void> {
-    try {
-      await close()
-      if (item.retained.size)
-        throw new Error("Shared guest continuation still owns captured buffers")
-      if (item.phase === ContinuationPhase.Retained)
-        throw new Error("Shared guest continuation failed during retirement")
-      item.phase = ContinuationPhase.Settled
-      record.calls.delete(key)
-    } catch (error) {
-      item.phase = ContinuationPhase.Retained
-      this.failSharedGuest(record)
-      throw error
-    }
-  }
   private trackSharedGuestBuffer(record: SharedGuestRecord, buffer: ArrayBufferLike): void {
     try {
       if (
@@ -409,31 +288,13 @@ export class SharedGuestBackings {
       throw error
     }
   }
-  private retainSharedGuestBuffer(
-    record: SharedGuestRecord,
-    item: SharedGuestContinuationRecord,
-    buffer: SharedArrayBuffer,
-  ): () => void {
-    if (item.phase !== ContinuationPhase.Active && item.phase !== ContinuationPhase.Closing)
-      throw new Error("Shared guest continuation is closed")
-    try {
-      this.trackSharedGuestBuffer(record, buffer)
-    } catch (error) {
-      item.phase = ContinuationPhase.Retained
-      this.failSharedGuest(record)
-      throw error
-    }
-    const id = Symbol("waffle.shared-guest.buffer")
-    item.retained.set(id, buffer)
-    return () => {
-      item.retained.delete(id)
-    }
-  }
   private sharedGuestFence(
     record: SharedGuestRecord,
     input: SharedGuestFence,
   ): Promise<SharedGuestSafetyReceipt> {
     if (record.safety) return record.safety
+    // A rollback ends admission itself: no outcome seals a launch that never ran.
+    if (input.kind === "no-agent") sealSharedGuest(record)
     if (record.phase !== ChargeState.Draining)
       throw new Error("Shared guest safety requires sealed admission")
     if (input.kind === "images") assertSharedGuestImagesStopping(record)
@@ -446,8 +307,7 @@ export class SharedGuestBackings {
   ): Promise<SharedGuestSafetyReceipt> {
     try {
       if (input.kind === "no-agent") this.assertSharedGuestRollback(record)
-      else if (input.kind === "images") await this.settleSharedGuestImages(record, input)
-      else await this.drainSharedGuestService(record, input)
+      else await this.settleSharedGuestImages(record, input)
       if (record.phase === ChargeState.Debt)
         throw new Error("Shared guest backing is retained as debt")
       record.fence = "passed"
@@ -462,7 +322,6 @@ export class SharedGuestBackings {
     }
   }
   private assertSharedGuestRollback(record: SharedGuestRecord): void {
-    if (record.sequences.size) throw new Error("Shared guest rollback has admitted calls")
     for (const alias of record.aliases.values())
       if (
         alias.exposure !== "local" ||
@@ -483,30 +342,6 @@ export class SharedGuestBackings {
     await input.revoked
     await Promise.allSettled(Array.from(record.aliases.values(), (alias) => alias.stop))
   }
-  private async drainSharedGuestService(
-    record: SharedGuestRecord,
-    input: Extract<SharedGuestFence, { kind: "service" }>,
-  ): Promise<void> {
-    const service = this.aliases.get(input.alias)
-    if (
-      !service ||
-      service.backing !== record ||
-      service.role.kind !== "service" ||
-      service.phase !== AliasPhase.Transferred
-    )
-      throw new TypeError("Shared guest safety service incarnation mismatch")
-    await input.drain()
-    for (const item of record.calls.values())
-      if (item.phase !== ContinuationPhase.Settled)
-        throw new Error("Shared guest service still owns continuations")
-    this.assertSharedGuestSafety(record)
-    await input.filesystem()
-    this.assertSharedGuestSafety(record)
-    await input.dispose()
-  }
-  private assertSharedGuestSafety(record: SharedGuestRecord): void {
-    if (record.phase === ChargeState.Debt) throw new Error("Shared guest safety failed")
-  }
   private failSharedGuest(record: SharedGuestRecord): void {
     if (record.phase === ChargeState.AwaitingCollection || record.phase === ChargeState.Debt) return
     record.phase = ChargeState.Debt
@@ -520,8 +355,6 @@ export class SharedGuestBackings {
     for (const alias of record.aliases.values())
       if (alias.phase !== AliasPhase.Stopped && alias.phase !== AliasPhase.Aborted)
         return { kind: "pending" }
-    for (const item of record.calls.values())
-      if (item.phase !== ContinuationPhase.Settled) return { kind: "pending" }
     if (record.memory) this.trackSharedGuestBuffer(record, record.memory.buffer)
     record.memory = undefined
     record.phase = ChargeState.AwaitingCollection
@@ -537,37 +370,45 @@ export class SharedGuestBackings {
         alias.phase === AliasPhase.Retained
       )
         aliases[alias.phase]++
-    const continuations = { active: 0, retained: 0 }
-    for (const item of record.calls.values()) {
-      if (item.phase === ContinuationPhase.Active || item.phase === ContinuationPhase.Closing)
-        continuations.active++
-      if (item.phase === ContinuationPhase.Retained) continuations.retained++
-    }
     return {
       id: record.id,
       owner: record.owner,
       ...record.plan,
       phase: record.phase,
       aliases,
-      continuations,
       fence: record.fence,
       chargedBytes: record.holder.chargedBytes,
     }
   }
 }
 
+/** End admission: no alias may be reserved, admitted or transferred from here. */
+function sealSharedGuest(record: SharedGuestRecord): void {
+  if (record.phase !== ChargeState.Live) return
+  record.phase = ChargeState.Draining
+  record.holder.state = ChargeState.Draining
+}
+
 /**
- * The images fence's precondition, checked before it changes anything: the backing holds only
- * image aliases, and each one is stopped, aborted, or has a stop under way.
+ * The images fence's precondition, checked before it changes anything: every image alias is
+ * stopped, aborted, or has a stop under way.
  */
 function assertSharedGuestImagesStopping(record: SharedGuestRecord): void {
   for (const alias of record.aliases.values()) {
-    if (alias.role.kind !== "image")
-      throw new TypeError("Shared guest images fence covers only image aliases")
     if (alias.stop || alias.phase === AliasPhase.Stopped || alias.phase === AliasPhase.Aborted)
       continue
     throw new SharedGuestFenceOrderError(
       `Shared guest images fence before every image stopped: an alias is still ${alias.phase}`,
     )
   }
+}
+
+/** An exec that never launched can retry the same generation. Its old backing and receipts
+ * remain distinct and fully charged until collection. A live or exposed image keeps its claim. */
+function unlaunchedRollback(record: SharedGuestRecord): boolean {
+  if (record.phase !== ChargeState.AwaitingCollection) return false
+  for (const alias of record.aliases.values()) {
+    if (alias.phase !== AliasPhase.Aborted) return false
+  }
+  return true
 }

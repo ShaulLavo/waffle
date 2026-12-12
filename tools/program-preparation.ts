@@ -21,7 +21,7 @@ export interface PreparationRuntime {
     }
   }
   readonly declarations: {
-    inspectThreadSource(bytes: Uint8Array, options: { prepared: boolean }): unknown
+    inspectThreadSource(bytes: Uint8Array): unknown
   }
   readonly prepared: {
     readonly WAFFLIFY_REVISION: number
@@ -79,9 +79,9 @@ export function preparationContract(
   process: ProcessProgram,
 ) {
   /** The interrupt profile the runtime's loader infers for the program's bytes. */
-  function programProfile(bytes: Uint8Array, prepared: boolean): InterruptRewriteProfile {
+  function programProfile(bytes: Uint8Array): InterruptRewriteProfile {
     const { declarations, profiles } = preparingRuntime()
-    return declarations.inspectThreadSource(bytes, { prepared })
+    return declarations.inspectThreadSource(bytes)
       ? profiles.InterruptProfile.Supervised
       : profiles.InterruptProfile.Ordinary
   }
@@ -90,7 +90,7 @@ export function preparationContract(
     readonly bytes: Uint8Array
     readonly operation: WafflifyProcessOperation
   } {
-    const profile = programProfile(stripped, false)
+    const profile = programProfile(stripped)
     const { bytes, receipt } = process(stripped, profile)
     const { prepared, rewriter } = preparingRuntime()
     return {
@@ -138,7 +138,7 @@ export function preparationContract(
     assert.deepEqual(receipt.output, operation.output, "Prepared receipt output differs")
     assert.equal(
       receipt.profile,
-      programProfile(finalBytes, true),
+      programProfile(finalBytes),
       "Prepared receipt profile differs from the bytes",
     )
     assertInstrumentation(finalBytes, receipt.profile)

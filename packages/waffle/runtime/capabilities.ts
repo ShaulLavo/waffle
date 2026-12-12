@@ -16,7 +16,7 @@ export type RuntimeFilesystem = Omit<
   | "onOwnerLost"
   | "contextForLane"
   | "connectSibling"
-  | "stageSuccessor"
+  | "reserveSuccessor"
   | "publishImage"
   | "initProcessCwd"
   | "setTtyTable"

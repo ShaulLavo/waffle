@@ -27,7 +27,7 @@ Everything listed below is implemented in this repository and covered by unit, c
 
 ### Upstream userland packages
 
-- **`@waffle-os/base` (35 MIT/BSD commands):** `@waffle-os/coreutils` (30 commands from uutils 0.13.0 + ncurses 6.6 `clear` + Waffle `which`), `@waffle-os/findutils` (`find`, `xargs`), `@waffle-os/grep` (FreeBSD `grep` 2.6.0), `@waffle-os/ripgrep` (15.2.0), `@waffle-os/sed` (uutils `sed`).
+- **`@waffle-os/base` (36 MIT/BSD commands):** `@waffle-os/coreutils` (31 commands from uutils 0.13.0 + ncurses 6.6 `clear` + Waffle `which`), `@waffle-os/findutils` (`find`, `xargs`), `@waffle-os/grep` (FreeBSD `grep` 2.6.0), `@waffle-os/ripgrep` (15.2.0), `@waffle-os/sed` (uutils `sed`).
 - **Opt-in packages:** `@waffle-os/awk` (One True Awk 20260426), `@waffle-os/jq` (jq 1.8.2 + Oniguruma 6.9.10), `@waffle-os/tar` (libarchive 3.8.11 `bsdtar` + zlib 1.4), `@waffle-os/diffutils` (GNU `diff` & `cmp` 3.12, GPL-3.0-or-later), `@waffle-os/python` (CPython 3.15.2 + stdlib), `@waffle-os/git` (isomorphic-git 1.44.5), `@waffle-os/gh`, `@waffle-os/curl`, `@waffle-os/procps` (`ps`, `pgrep`, `pkill`), and `@waffle-os/relay`.
 - **Automated provenance:** Every program package passes an automated SPDX license allowlist and source-first archive verification gate (`tools/program-package.ts`).
 

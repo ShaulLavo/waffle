@@ -10,7 +10,7 @@ export const ownersRepositoryPath = "docs/architecture/owners.md"
 /** Production source; tests, tooling, scripts and the root build and config files are not. */
 export const productionGlobs: readonly string[] = [
   "{index,runtime,support,vite,workspaces}.ts",
-  "{adapter,browser,core,group,interrupt,link,memory,preview,proc,programs,runtime,testing,thread,vfs}/**/*.ts",
+  "{adapter,browser,core,group,interrupt,link,memory,preview,proc,programs,runtime,testing,vfs}/**/*.ts",
 ]
 
 const productionPatterns = productionGlobs.map(globPattern)

@@ -1050,6 +1050,15 @@ export class DescriptorTable {
     }
     return kernelChecks.length === 0 ? run() : control.withGrantRights(kernelChecks, run)
   }
+  /**
+   * Run guest call `call` with `args` as one call on the kernel's descriptors: again from the start
+   * while another image of the process replaced a descriptor it named before any of its requests
+   * changed state (`CallScope`). Without a kernel it runs once.
+   */
+  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
+    const control = this.#control
+    return control ? control.rerunReplaced(call, args) : call(args)
+  }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {
     const candidates: number[] = []
@@ -1739,6 +1748,17 @@ export class DescriptorTable {
     this.#batchReleases(() =>
       mapForEach(this.entries, (_entry, fd) => this.#closeCollecting(fd, errors, true)),
     )
+    if (errors.length) throw createAggregateError(errors, "descriptor release failed")
+  }
+  /**
+   * End a secondary thread image's view of its process's descriptors: forget every binding
+   * without closing its slot, which the process's other images and its kernel table still hold.
+   */
+  forget(): void {
+    const errors = this.cleanupFailures
+    this.cleanupFailures = []
+    this.#batchReleases(() => mapForEach(this.entries, (entry, fd) => this.#evictStale(fd, entry)))
+    this.#drainCleanupFailures(errors)
     if (errors.length) throw createAggregateError(errors, "descriptor release failed")
   }
   #closeCollecting(fd: number, errors: unknown[], drainCleanup: boolean): void {

@@ -1107,48 +1107,63 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "packages/waffle/tests/fixtures/operation-page.ts",
     "packages/waffle/tests/fixtures/operation-observer-worker.ts",
     "packages/waffle/tests/fixtures/threads.rs",
-    "packages/waffle/scripts/build-thread-fixture.ts",
+    "packages/waffle/tests/fixtures/command-cwd-rust.rs",
+    "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
     "packages/waffle/scripts/build-c-thread-fixture.ts",
     "packages/waffle/scripts/fixture-sysroot.ts",
     "packages/waffle/scripts/wasi-libc.json",
     "tools/wasi-libc-install.ts",
     "tools/tar-gz.ts",
     "tools/ci-release-download.ts",
-    "packages/waffle/scripts/threads-fixture-producer.test.ts",
-    "packages/waffle/thread/runtime-owner.ts",
+    "packages/waffle/browser/process-broker/threads/launch.ts",
     "packages/waffle/memory/reservations.ts",
     "packages/waffle/group/state.ts",
     "packages/waffle/link/code.ts",
     "packages/waffle/tests/fixtures/memory-group-member.c",
     "packages/waffle/rust-toolchain.toml",
     "rust-toolchain.toml",
-    ".github/workflows/threads-fixture.yml",
   ])
     expect(selected("browser", path), path).toBe(true)
 })
 
-test("reusable threads-fixture workflow keeps its standalone producer contract", () => {
-  const threadsWorkflow = record(
-    YAML.parse(
-      readFileSync(
-        new URL("../../../.github/workflows/threads-fixture.yml", import.meta.url),
-        "utf8",
-      ),
-    ),
+test("both browser shards run the thread runner on one Rust sysroot bundle, cached by its inputs", () => {
+  const browser = "needs.artifacts.outputs.browser == 'true'"
+  const bundle = "${{ runner.temp }}/rust-sysroot-fixtures"
+  const [producer, consumer] = [browserWebkitSteps, browserParallelSteps].map((steps) =>
+    record(steps.find((step) => step.id === "rust-sysroot-fixtures")),
   )
-  const threadsProducer = record(record(threadsWorkflow.jobs).producer)
-  if (!Array.isArray(threadsProducer.steps)) throw new Error("expected threads producer steps")
-  const threadsSteps = threadsProducer.steps.map(record)
-  const triggers = record(threadsWorkflow.on)
-  expect(Object.keys(triggers).toSorted()).toEqual(["workflow_call", "workflow_dispatch"])
-  expect(String(record(threadsWorkflow.concurrency).group)).not.toBe(
-    String(record(workflow.concurrency).group),
-  )
-  const upload = artifactStep(threadsSteps, "${{ runner.temp }}/threads-fixture")
-  expect(record(upload.with)["if-no-files-found"]).toBe("error")
-  expect(record(threadsProducer.outputs)["artifact-id"]).toBe(
-    `\${{ steps.${upload.id}.outputs.artifact-id }}`,
-  )
+  // WebKit owns the cache entry; Chromium and Firefox only restore it.
+  expect(producer?.uses).toBe("actions/cache@v4")
+  expect(consumer?.uses).toBe("actions/cache/restore@v4")
+  for (const step of [producer, consumer]) {
+    expect(step?.if).toBe(browser)
+    expect(record(step?.with).path).toBe(bundle)
+    expect(record(step?.with).key).toBe(record(producer?.with).key)
+  }
+  const key = String(record(producer?.with).key)
+  for (const input of [
+    "packages/waffle/scripts/build-rust-sysroot-fixtures.ts",
+    "packages/waffle/scripts/fixture-sysroot.ts",
+    "packages/waffle/scripts/wasi-libc.json",
+    "packages/waffle/tests/fixtures/threads.rs",
+    "packages/waffle/tests/fixtures/command-cwd-rust.rs",
+    "packages/waffle/rust-toolchain.toml",
+    "rust-toolchain.toml",
+  ])
+    expect(key, input).toContain(`'${input}'`)
+  for (const steps of [browserWebkitSteps, browserParallelSteps]) {
+    const runs = steps.filter((step) =>
+      stringField(step.run).includes("scripts/build-rust-sysroot-fixtures.ts"),
+    )
+    expect(runs.map((step) => step.if)).toEqual([
+      `${browser} && steps.rust-sysroot-fixtures.outputs.cache-hit != 'true'`,
+      browser,
+    ])
+    expect(stringField(runs[1]?.run)).toContain('"$RUNNER_TEMP/rust-sysroot-fixtures" --verify')
+    const matrix = steps.find((step) => step.id === "browser-tests")
+    expect(record(matrix?.env).THREAD_FIXTURE_DIR).toBe(bundle)
+    expect(steps.indexOf(runs[1]!)).toBeLessThan(steps.indexOf(record(matrix)))
+  }
 })
 
 const parallelProtocolPath = "${{ runner.temp }}/waffle-browser-parallel-protocol.log"
@@ -1170,7 +1185,9 @@ test("browser shards partition the complete matrix into parallel and serial grou
   expect(record(parallelTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
   )
-  expect(record(parallelTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture")
+  expect(record(parallelTest?.env).THREAD_FIXTURE_DIR).toBe(
+    "${{ runner.temp }}/rust-sysroot-fixtures",
+  )
   const parallelUpload = artifactStep(browserParallelSteps, parallelProtocolPath)
   expect(parallelUpload.if).toBe("failure() && needs.artifacts.outputs.browser == 'true'")
   expect(record(parallelUpload.with).name).toBe(
@@ -1192,7 +1209,9 @@ test("browser shards partition the complete matrix into parallel and serial grou
   expect(record(webkitTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
   )
-  expect(record(webkitTest?.env).THREAD_FIXTURE_DIR).toBe("${{ runner.temp }}/threads-fixture")
+  expect(record(webkitTest?.env).THREAD_FIXTURE_DIR).toBe(
+    "${{ runner.temp }}/rust-sysroot-fixtures",
+  )
   const result = "${{ runner.temp }}/browser-controls-results.json"
   expect(record(webkitTest?.env).BROWSER_CONTROLS_RESULT).toBe(result)
 
@@ -2011,6 +2030,8 @@ const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
   ".": ["test:browser", "programs:browser"],
   "packages/waffle": ["test:browser"],
 }
+const pthreadRunner = "packages/waffle/tests/pthread-conformance/runner.ts"
+
 /**
  * Directly launched runners that take their scratch from a variable of their own. Every other
  * runner needs STORAGE_SCRATCH_ROOT. An import closure cannot decide this: shared helpers such as
@@ -2018,6 +2039,7 @@ const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
  * runner's closure reaches it.
  */
 const ownScratchRoots: Readonly<Record<string, string>> = {
+  [pthreadRunner]: "PROCESS_SCRATCH_ROOT",
   "packages/waffle/tests/c-threads-runtime-browser-runner.ts": "PROCESS_SCRATCH_ROOT",
   "packages/waffle/tests/dns-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
   "packages/waffle/tests/fork-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
@@ -2076,8 +2098,8 @@ function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
 function scratchVariable(launch: BunLaunch): string | undefined {
   if (launch.file !== undefined) {
     const path = join(launch.cwd, launch.file)
-    if (!RUNNER_ENTRY.test(`/${path}`)) return undefined
-    return ownScratchRoots[path] ?? "STORAGE_SCRATCH_ROOT"
+    if (Object.hasOwn(ownScratchRoots, path)) return ownScratchRoots[path]
+    return RUNNER_ENTRY.test(`/${path}`) ? "STORAGE_SCRATCH_ROOT" : undefined
   }
   const suites = lifecycleSuites[launch.cwd] ?? []
   return launch.script !== undefined && suites.includes(launch.script)
@@ -2090,6 +2112,49 @@ function scratchVariables(step: Readonly<Record<string, unknown>>): string[] {
   return bunLaunches(step).flatMap((launch) => scratchVariable(launch) ?? [])
 }
 
+function workflowSteps() {
+  return Object.values(jobs).flatMap((job) => {
+    const jobSteps = record(job).steps
+    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
+  })
+}
+
+test("the pthread matrix selects the browser job for the native and Wasm fixture inputs", () => {
+  const sources = [
+    "packages/waffle/tests/pthread-conformance/fixture.h",
+    "packages/waffle/tests/pthread-conformance/sync.c",
+    "packages/waffle/tests/pthread-conformance/io.c",
+    "packages/waffle/tests/pthread-conformance/process.c",
+    "packages/waffle/tests/fixtures/libc-fixture.h",
+    "packages/waffle/scripts/build-wasi-libc.sh",
+    "packages/waffle/scripts/wasi-libc.json",
+  ]
+  const imports = importClosure([pthreadRunner], { dynamic: false })
+  expect(imports).toContain("packages/waffle/tests/pthread-conformance/page.ts")
+  expect(imports).toContain("packages/waffle/scripts/fixture-sysroot.ts")
+  for (const path of sources.concat(imports)) expect(selected("browser", path), path).toBe(true)
+})
+
+test("the pthread matrix runs once in browser-webkit with its installed SDK and engines", () => {
+  const runs = workflowSteps().filter((step) =>
+    bunLaunches(step).some(({ cwd, file }) => file && join(cwd, file) === pthreadRunner),
+  )
+  expect(runs).toHaveLength(1)
+  const step = runs[0]!
+  expect(step.run).toBe(`bun ${pthreadRunner}`)
+  expect(step.if).toBe("needs.artifacts.outputs.browser == 'true'")
+  expect(scratchVariables(step)).toEqual(["PROCESS_SCRATCH_ROOT"])
+  const index = browserWebkitSteps.indexOf(step)
+  expect(index).toBeGreaterThan(0)
+  const before = browserWebkitSteps.slice(0, index)
+  const sdk = before.find((item) => item.id === "sdk")
+  expect(record(sdk?.with).path).toBe("${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux")
+  expect(record(step.env).WASI_SDK_PATH).toBe(record(sdk?.with).path)
+  expect(before.some((item) => item.name === "Install pinned wasi-sdk 34")).toBe(true)
+  const install = before.find((item) => item.uses === "./.github/actions/playwright-browsers")
+  expect(record(install?.with).browsers).toBe("chromium firefox webkit")
+})
+
 test("browser suite steps keep their scratch under the runner's temp directory", () => {
   // String-based: the suites spawn their runners by path, so no import graph names them.
   for (const [directory, scripts] of Object.entries(lifecycleSuites)) {
@@ -2099,10 +2164,7 @@ test("browser suite steps keep their scratch under the runner's temp directory",
   }
   for (const path of Object.keys(ownScratchRoots))
     expect(existsSync(join(repoRoot, path)), path).toBe(true)
-  const steps = Object.values(jobs).flatMap((job) => {
-    const jobSteps = record(job).steps
-    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
-  })
+  const steps = workflowSteps()
   const storage = steps.filter((step) => scratchVariables(step).includes("STORAGE_SCRATCH_ROOT"))
   expect(storage.length).toBeGreaterThanOrEqual(3)
   for (const step of steps)
@@ -3757,6 +3819,7 @@ test("test:libc runs the pinned libc oracle fixtures under Node after the browse
     "libc-socket-poll",
     "libc-socket-unconnected",
     "libc-socket-refused-connect",
+    "libc-poll-fd-state",
     "libc-sjlj",
     "s1b-signal-dispatch",
     "s2a-sigchld-waitid",

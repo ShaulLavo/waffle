@@ -193,11 +193,13 @@ export function assertPreparedRevisions(root: string, source: string): void {
     const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations
     const step = Array.isArray(operations) ? record(operations.at(-1)) : {}
     // Read before parsing: the parser refuses another revision without naming the package.
-    const revision = step.operation === wafflifyProcessOperation ? record(step.receipt).revision : 0
+    const revision =
+      step.operation === wafflifyProcessOperation ? record(step.receipt).revision : undefined
+    const preparedBy = typeof revision === "number" && revision > 0 ? revision : "none"
     assert.equal(
       revision,
       loads,
-      `${source}: ${path} was prepared by wafflify revision ${String(revision || "none")}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
+      `${source}: ${path} was prepared by wafflify revision ${preparedBy}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
     )
   }
 }

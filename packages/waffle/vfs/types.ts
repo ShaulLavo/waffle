@@ -572,8 +572,8 @@ export interface FilesystemDriver {
    */
   closeDescription?(inode: InodeId, access: DescriptionAccess): void | Promise<void>
 
-  /** Retain/release open references so unlinked open files stay alive as orphans. */
-  retainOpen(inode: InodeId): void
+  /** Pin an inode. A walk supplies its record, which can be visible only to that caller. */
+  retainOpen(inode: InodeId, record?: InodeRecord): void
   /** Atomically retain an open reference unless the inode is actively being reclaimed. */
   tryRetainOpen?(inode: InodeId): boolean
   releaseOpen(inode: InodeId): void
@@ -604,12 +604,10 @@ export interface FilesystemDriver {
   renderFile?(context: CallerContext, inode: InodeId): Promise<Uint8Array>
 
   /**
-   * Whether `inode` is a sequence the driver renders with no end to seek from, like a Linux
-   * `seq_file`: `lseek` with `SEEK_END` fails `EINVAL`, as `seq_lseek` refuses it. Every other
-   * file seeks from its reported size. Only a driver that also has `renderFile` has it, and it
-   * answers from the inode alone, with no I/O.
+   * Synchronous SEEK_END origin for a driver with special seek rules. Return undefined to use
+   * getattr's size, or throw when the inode does not support seeking from the end.
    */
-  isSequenceFile?(inode: InodeId): boolean
+  seekEnd?(inode: InodeId): bigint | undefined
 
   /** Optional device resource write hook (for /dev/null, /dev/zero, /dev/ptmx). */
   writeDevice?(context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number>

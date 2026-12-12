@@ -64,7 +64,7 @@ function materialize(source: string, destination: string) {
     original.indexOf("\n[dependencies]\n"),
   )
   const members =
-    '["src/uucore", "src/uucore_procs", "src/uu/cat", "src/uu/head", "src/uu/mkdir", "src/uu/tail"]'
+    '["src/uucore", "src/uucore_procs", "src/uu/cat", "src/uu/dd", "src/uu/head", "src/uu/mkdir", "src/uu/tail"]'
   writeFileSync(manifest, workspace.replace(/members = \[[\s\S]*?\n\]/, `members = ${members}`))
   execFileSync("git", ["apply", "--verbose", patch], {
     cwd: destination,

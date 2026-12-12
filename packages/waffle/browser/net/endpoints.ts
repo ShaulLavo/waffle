@@ -379,11 +379,8 @@ export class KernelSocketEndpoint {
    */
   connectShut = false
   peerReset = false
-  /**
-   * The peer closed its socket. A Unix stream peer's close shuts both directions here; a TCP
-   * peer's close leaves this end open until a write draws the peer's reset, as in Linux.
-   */
-  peerClosed = false
+  /** A Unix stream peer's close shuts both directions even without a reset. */
+  private unixPeerClosed = false
   /** A connection whose listener closed before accepting it; its close resets the peer. */
   abandoned = false
   fdsClosed = false
@@ -686,7 +683,7 @@ export class KernelSocketEndpoint {
 
   /** A reset, or a Unix stream peer's close, shuts both directions, as Linux's SHUTDOWN_MASK. */
   private bothShut(): boolean {
-    return this.peerReset || (this.peerClosed && this.domain === NetDomain.UNIX)
+    return this.peerReset || this.unixPeerClosed
   }
 
   /** Sends are shut, by `SHUT_WR` or by both directions shutting: Linux's SEND_SHUTDOWN. */
@@ -738,7 +735,7 @@ export class KernelSocketEndpoint {
         this.notifyChange()
       },
       peerClosed: (reset) => {
-        this.peerClosed = true
+        if (this.domain === NetDomain.UNIX) this.unixPeerClosed = true
         if (reset) this.resetByPeer()
         this.notifyChange()
       },
@@ -1032,13 +1029,10 @@ export class KernelSocketEndpoint {
       return { kind: SocketCallResult.Error, errno: ENOTCONN }
     // A pending error went first, through takeSendError; a socket whose sends are shut fails EPIPE.
     if (this.sendsShut()) return { kind: SocketCallResult.Error, errno: EPIPE }
-    // A TCP peer that closed takes the bytes and answers with a reset, as Linux's peer does.
-    if (this.peerClosed && this.domain !== NetDomain.UNIX) {
-      this.resetByPeer()
-      this.notifyChange()
-      return { kind: SocketCallResult.Sent, count: bytes.byteLength }
-    }
-    const written = this.transport.socket.write(bytes)
+    const written =
+      this.transport.kind === "loopback" && this.domain !== NetDomain.UNIX
+        ? this.transport.socket.writeTcp(bytes)
+        : this.transport.socket.write(bytes)
     if (written === AGAIN) return { kind: SocketCallResult.Again }
     if (written === TCP_PIPE) return { kind: SocketCallResult.Error, errno: EPIPE }
     if (written === TCP_RESET) {

@@ -2,8 +2,8 @@
   "repository": "https://github.com/uutils/coreutils",
   "revision": "07763857f6b9a547742a994b58aef0ccd036198b",
   "archive": "https://codeload.github.com/uutils/coreutils/tar.gz/07763857f6b9a547742a994b58aef0ccd036198b",
-  "classification": "Pinned upstream cat, mkdir, seq, tail and head implementations in an isolated package-local Cargo leaf with a narrow WASI patch for descriptor handling, seekable stdin and directory modes.",
-  "utilities": ["cat", "mkdir", "seq", "tail", "head"],
+  "classification": "Pinned upstream cat, mkdir, seq, tail, head and dd implementations in an isolated package-local Cargo leaf with a narrow WASI patch for descriptor handling, seekable stdin and directory modes.",
+  "utilities": ["cat", "mkdir", "seq", "tail", "head", "dd"],
   "packages": {
     "uu_cat": {
       "version": "0.13.0",
@@ -24,6 +24,10 @@
     "uu_head": {
       "version": "0.13.0",
       "path": "src/uu/head"
+    },
+    "uu_dd": {
+      "version": "0.13.0",
+      "path": "src/uu/dd"
     }
   },
   "sharedPackages": {
@@ -53,6 +57,16 @@
     "src/uu/head/src/head.rs": "24de20344bf81bae108b7b6179005799ca6331c6ec2b13a3d72a327777275d49",
     "src/uu/head/src/take.rs": "967494308928e72be8783645ccb3656e05369ca481f65eed615edf90e6598158",
     "src/uu/head/locales/en-US.ftl": "b14e8433f07f2f7705c7b21fc38abe961ed22208ec3a8bf5d0d09408a279a640",
+    "src/uu/dd/Cargo.toml": "c069bfb8f6506005d1ae4648a0e1c190874d9f215185817b76efba3accec0ccf",
+    "src/uu/dd/src/dd.rs": "f3784704d43b4eda568d0111faa691ef92e0275116c7a690a02e324ada8ba7e4",
+    "src/uu/dd/src/progress.rs": "2a68ee8c1be565b08e733594c6799bb09027732c3a6229b0c1b622dbe6c67d7b",
+    "src/uu/dd/src/parseargs.rs": "be1334b0382f1c86eaa1228bd4feb132c00ee581cbe7811cf9b38d14a2a6f25f",
+    "src/uu/dd/src/blocks.rs": "f51b7d3480ffe7df30d3aa54ccf355d0e65723623aa0311cb482e5d21450f4b5",
+    "src/uu/dd/src/bufferedoutput.rs": "8281895250c96ea9a851990cb4e9fa8dc0d07794db5973904a1dd7ef3a862d5d",
+    "src/uu/dd/src/conversion_tables.rs": "dcc820d3c9dd5231422f5f853bb70365a2641379546a75c855cdeb288875c6ab",
+    "src/uu/dd/src/datastructures.rs": "c2f594b9e41e44aae244e3495047cb963d66c38a671866f9c19e97efd13d7575",
+    "src/uu/dd/src/numbers.rs": "56164921b5cd8144a081cbb581665aee6fad46fb8623393305441c3be25827a5",
+    "src/uu/dd/locales/en-US.ftl": "2e5566c2e9a8200e8ccb4deb85e7783a218fd7327800c67afadd7a9c002c01f1",
     "src/uucore/Cargo.toml": "8bc0f57c0da66ea8b7c5ec880d38a7d090755b127a4845905497877602d18324"
   },
   "license": {
@@ -63,18 +77,19 @@
   "localChanges": [
     "uu_seq and uucore are unmodified upstream code.",
     "Each local bin probes initial fd 0 and fd 1 state before opening any file, exports waffle_fd_is_dir via zero-right fd_fdstat_get, and wraps WASI fd_write so nonempty writes to closed stdout fail with EBADF while zero-output calls and closed-stdin named-file calls succeed (the runtime owns SIGPIPE on broken stdout pipes).",
-    "All five binaries link Waffle's shared wasi-libc command-cwd object (waffle-command-cwd.o) at final link with no per-program cwd startup hook.",
+    "All six binaries link Waffle's shared wasi-libc command-cwd object (waffle-command-cwd.o) at final link with no per-program cwd startup hook. dd links the wasm32-wasip1-threads sysroot because it reports progress from a worker thread; the others link wasm32-wasip1.",
     "Each guest embeds only its own English utility catalog and the two common uucore catalogs, bound to the sealed source receipt."
   ],
   "dependencyPatch": {
     "path": "crates/utilities/patches/wasi-utilities.patch",
-    "sha256": "ea3d259e4be3323c87323639627e93d5b20567afa92a5e2013d3c93167aca052",
+    "sha256": "1d707c1ef029f7f4bc585cd141364a77acb65bf9114bec390bf021342c60e1d5",
     "preparation": "scripts/prepare-utilities-source.ts",
     "generatedSource": ".sources/utilities",
     "changes": [
       "cat: open non-stdin operands before stat on WASI so /dev/null, /dev/stdin and /dev/fd/N work, reject directories via zero-right fd_fdstat_get, report initial closed stdin as EBADF, and emit operand diagnostics immediately when observed so earlier errors survive a later broken stdout pipe.",
       "mkdir: reject unsupported -m mode bits outside Waffle's 01777 directory mask with ENOTSUP before mutating the filesystem, apply explicit -m permissions on newly created leaf directories via Waffle runtime_fs.path_filestat_set_mode resolved through __wasilibc_find_relpath, and remove a newly created leaf if setting its mode fails so no bad 0700 directory remains.",
       "tail: route /dev/stdin through tail_stdin on WASI, skip the Windows pre-open metadata check so /dev/null and /dev/fd/N open cleanly, reject directory descriptors through open_wasi_file via zero-right fd_fdstat_get, fall back to unbounded_tail when fd_filestat_get is unavailable on readable pipe descriptors, and report initial closed stdin as EBADF.",
+      "dd: take descriptor 1 directly on WASI for standard output, where Rust's standard library cannot duplicate a descriptor, so dd without of= writes to stdout; dd closes it when the copy ends.",
       "head: enable seekable-stdin continuation on WASI using ManuallyDrop<File> on fd 0 with initial closed-stdin reporting, skip seek restoration when FD_SEEK is unavailable (e.g. FD_READ|FD_TELL descriptors), fall back to non-seeking backward scans when metadata is unavailable, and fix backward negative-count scans to respect nonzero starting offsets."
     ]
   }

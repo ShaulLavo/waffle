@@ -7,9 +7,12 @@ import {
   initializeBootstrapClaim,
   releasesClaimed,
 } from "../core/control/bootstrap-claim.ts"
-import { SUCCESS } from "../core/control/errno.js"
+import { EAGAIN, SUCCESS } from "../core/control/errno.js"
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../core/rights.js"
+import { PipeController, PipePublicationRegistry } from "../proc/pipes.js"
+import { PipeDirection } from "../core/slot-kind.js"
+import { Signal } from "../proc/types.js"
 import { outcomeWord } from "../proc/outcome.js"
 import type { LanePty } from "./fixtures/lane-pty.js"
 import {
@@ -386,6 +389,59 @@ test(
       )
     } finally {
       openGate(gate)
+    }
+  },
+  TEST_CAP_MS,
+)
+
+test(
+  "process revocation gives a surviving reader EOF after termination inside a claimed pipe release",
+  async () => {
+    const registry = new PipePublicationRegistry()
+    const claim = releaseClaim()
+    const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES))
+    const pipe = new PipeController({ registry, relay: "manual" })
+    registry.registerProcess(PIPE_PID)
+    const reader = pipe.retain(PIPE_PID, PipeDirection.READ)
+    const read = () => reader.tryRead([new Uint8Array(1)])
+    try {
+      await withTtyLanes(
+        async (lanes) => {
+          expect(lanes.pid).not.toBe(PIPE_PID)
+          const ends = {
+            read: pipe.retain(lanes.pid, PipeDirection.READ).handle(),
+            write: pipe.retain(lanes.pid, PipeDirection.WRITE).handle(),
+          }
+          const fds = await lanes.b.run<PipeFds>(RelayLaneOp.PIPE, 0, { pipe: ends })
+          const lane = launchedLane(lanes.bWorker, claim, {
+            replacing: false,
+            stopUnwindMs: SHORT_BOUND_MS,
+          })
+          lanes.b.run(RelayLaneOp.CLOSE, fds.write).catch(() => {})
+          await parked(gate)
+          expect(releasesClaimed(claim)).toBe(true)
+          expect(read()).toBe(-EAGAIN)
+          const stopping = lane.stop()
+          await eventually(() => lane.terminated, true)
+          openGate(gate)
+          expect(await stopping).toBe(true)
+          // Native exit alone cannot discharge the reference the lane already claimed.
+          expect(read()).toBe(-EAGAIN)
+          await lanes.signal(Signal.SIGKILL)
+          expect(registry.isRevoked(lanes.pid)).toBe(true)
+          // The second reader put the pipe in relay mode. Forward the writer EOF to its delivery ring.
+          pipe.pumpRelay()
+          expect(read()).toBe(PIPE_EOF)
+          reader.close()
+          expect(pipe.closed).toBe(true)
+          expect(lanes.owner.faults).toEqual([])
+        },
+        { registry, bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
+      )
+    } finally {
+      openGate(gate)
+      reader.close()
+      pipe.dispose()
     }
   },
   TEST_CAP_MS,

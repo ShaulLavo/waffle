@@ -36,16 +36,18 @@ import {
 import type { OwnerRequestArea } from "../../proc/owner/lane.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js"
-import type { ThreadParkHold } from "./thread-park.js"
+import type { ThreadParkHold } from "./threads/park.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
 import {
   ImageHolder,
   ProcessOwnerHost,
+  type OwnerImageRegistration,
   type OwnerSignalNotice,
   type OwnerSignalResult,
   type ProcessOwnerChannel,
 } from "./process-owner.js"
 import { SpawnReceipts } from "./spawn-receipts.js"
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts"
 import type { OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js"
 import type { SpawnAttachment } from "../../proc/owner/attachment.js"
 
@@ -84,6 +86,8 @@ export interface OwnerRootsHost {
   pipeRegistry(rootPid: number): PipePublicationRegistry | undefined
   /** The image's `settlePorts` step, by owner image key. */
   settlePorts(key: number): void
+  /** Build the image of a reserved thread; see `ProcessOwnerHostOptions.launchThread`. */
+  launchThread(payload: ThreadLaunchPayload): void
   /** Precommit `FORK_EXEC` target cache owned by the broker. */
   readonly forkPrecommit?: ForkPrecommitCache
   /** Undo a refused child's attach; see `SpawnReceiptsHost.rollback`. */
@@ -273,6 +277,7 @@ export class OwnerRoots {
         broker.retryGroupSeals()
       },
       launch: (payload) => this.receipts.receive(payload),
+      launchThread: (payload) => broker.launchThread(payload),
       signalNotice: (notice) => this.handleSignalNotice(notice),
       fenceForkContext: (imageKey) =>
         broker.socketLanes
@@ -693,11 +698,7 @@ export class OwnerRoots {
   image(
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    extra?: {
-      readonly parkLane?: SharedArrayBuffer
-      readonly onAccepted?: () => void
-      readonly onSettled?: (proven: boolean) => void
-    },
+    extra?: OwnerImageRegistration,
   ) {
     const root = this.roots.get(workerProcessState(transport).rootPid)
     if (!root || this.failure !== undefined) return undefined
@@ -721,6 +722,16 @@ export class OwnerRoots {
       }
     }
     return registered
+  }
+
+  /** Thread image `key` ran its start section: the owner answers its spawn and lets it enter. */
+  threadReady(key: number): void {
+    this.host.threadReady(key)
+  }
+
+  /** The image for `thread-spawn` ticket `ticket` was never bound: the owner drops the reservation. */
+  threadFailed(ticket: number): void {
+    this.host.threadFailed(ticket)
   }
 
   /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */

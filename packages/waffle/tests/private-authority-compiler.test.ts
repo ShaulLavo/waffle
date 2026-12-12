@@ -24,10 +24,6 @@ const probes = [
     "function redeclaredPort(source: MessagePort) { var port: MessagePort = source; { var port; } port.postMessage(0); }",
   ],
   [
-    "guestWorkerHost",
-    'function guestWorkerHost(host: import("../../thread/guest-worker.js").GuestWorkerHost, event: Parameters<typeof host.postMessage>[0]) { host.postMessage(event); }',
-  ],
-  [
     "satisfiesPort",
     "function satisfiesPort(port: MessagePort) { (port satisfies MessagePort).postMessage(0); }",
   ],

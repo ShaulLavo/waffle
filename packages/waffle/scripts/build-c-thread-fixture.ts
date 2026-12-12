@@ -33,52 +33,52 @@ const sdkVersion = "34.0"
 const sdkLibcRevision = "2e6fb9d8ee0c"
 const initialPages = 17
 const maximumPages = 16384
+/**
+ * The pthread fixture linked with the Waffle threads sysroot's `crt1-command.o` and its Waffle
+ * command startup object, so its threads resolve paths through their process's working directory.
+ */
 export const C_THREAD_FIXTURE_WASM = "c-threads.wasm"
 export const C_THREAD_FIXTURE_RECEIPT = "c-threads.receipt.json"
-/**
- * The same source linked with the sysroot's Waffle command startup object. It is a link probe
- * only: the current threaded route serves Preview 1 and `thread-spawn`, not the `runtime_proc`
- * imports the startup object adds, so `c-threads.wasm` stays the runnable control until a
- * thread route serves them.
- */
-export const C_THREAD_CWD_PROBE_WASM = "c-threads-cwd.wasm"
 const sysrootPlaceholder = "$SYSROOT"
 const sysrootFlag = `--sysroot=${sysrootPlaceholder}`
 const compileFlags = ["--target=wasm32-wasip1-threads", sysrootFlag, "-pthread", "-O2", "-g0"]
-const startupObject = `${sysrootPlaceholder}/lib/${target}/waffle-command-cwd.o`
+const linkObjects = [
+  `${sysrootPlaceholder}/lib/${target}/waffle-command-cwd.o`,
+  `${sysrootPlaceholder}/lib/${target}/waffle-process.o`,
+]
 /**
- * The exact final imports of the runnable control, including what the Waffle threads sysroot's
- * `crt1-command.o` startup pulls in (arguments, `proc_exit`).
+ * Exact final imports of the pthread fixture, including command startup, libc path calls,
+ * process creation and wait.
  */
 export const C_THREAD_FIXTURE_IMPORTS = [
   "env.memory:memory",
-  "wasi_snapshot_preview1.args_get:function",
-  "wasi_snapshot_preview1.args_sizes_get:function",
-  "wasi_snapshot_preview1.clock_time_get:function",
-  "wasi_snapshot_preview1.fd_close:function",
-  "wasi_snapshot_preview1.fd_fdstat_get:function",
-  "wasi_snapshot_preview1.fd_seek:function",
-  "wasi_snapshot_preview1.fd_write:function",
-  "wasi_snapshot_preview1.proc_exit:function",
-  "wasi_snapshot_preview1.sched_yield:function",
-  "wasi.thread-spawn:function",
-] as const
-/**
- * The probe's exact final imports: the control's, plus the startup object's `runtime_proc.cwd`,
- * the preopen scan it runs and the `runtime_proc.signal` import of the `abort()` it links.
- */
-export const C_THREAD_CWD_PROBE_IMPORTS = [
-  "env.memory:memory",
   "runtime_proc.cwd:function",
+  "runtime_fs.path_open_mode:function",
+  "runtime_fs.path_filestat_ext:function",
+  "runtime_fs.chdir:function",
+  "runtime_fs.fchdir:function",
+  "runtime_fs.getcwd:function",
+  "runtime_proc.fd_cloexec:function",
+  "runtime_proc.waitid:function",
+  "runtime_proc.job_of:function",
+  "runtime_proc.spawn:function",
+  "runtime_proc.start_status:function",
+  "runtime_proc.poll:function",
+  "runtime_proc.release_start_status:function",
   "wasi_snapshot_preview1.args_get:function",
   "wasi_snapshot_preview1.args_sizes_get:function",
   "wasi_snapshot_preview1.clock_time_get:function",
   "wasi_snapshot_preview1.fd_close:function",
   "wasi_snapshot_preview1.fd_fdstat_get:function",
+  "wasi_snapshot_preview1.fd_fdstat_set_rights:function",
   "wasi_snapshot_preview1.fd_prestat_get:function",
   "wasi_snapshot_preview1.fd_prestat_dir_name:function",
+  "wasi_snapshot_preview1.fd_read:function",
   "wasi_snapshot_preview1.fd_seek:function",
   "wasi_snapshot_preview1.fd_write:function",
+  "wasi_snapshot_preview1.path_filestat_get:function",
+  "wasi_snapshot_preview1.path_open:function",
+  "wasi_snapshot_preview1.path_rename:function",
   "wasi_snapshot_preview1.proc_exit:function",
   "wasi_snapshot_preview1.sched_yield:function",
   "wasi.thread-spawn:function",
@@ -94,7 +94,7 @@ const linkFlags = [
 type Hash = string
 type ReceiptInput = FileDigest
 type CompilerFile = FileDigest
-const RECEIPT_SCHEMA = 3 as const
+const RECEIPT_SCHEMA = 4 as const
 
 type FixtureReceipt = Readonly<{
   schema: typeof RECEIPT_SCHEMA
@@ -107,8 +107,8 @@ type FixtureReceipt = Readonly<{
     sysroot: ReleaseSysrootIdentity
     compileFlags: readonly string[]
     linkFlags: readonly string[]
+    linkObjects: readonly string[]
     imports: readonly string[]
-    probe: Readonly<{ linkObjects: readonly string[]; imports: readonly string[] }>
   }>
   /** wasi-sdk files the build read, relative to `WASI_SDK_PATH`. */
   compiler: Readonly<{
@@ -120,7 +120,6 @@ type FixtureReceipt = Readonly<{
   /** Pinned Waffle threads sysroot files the build read, relative to the sysroot. */
   sysroot: Readonly<{ files: readonly CompilerFile[]; dependencies: readonly CompilerFile[] }>
   artifact: ArtifactRecord
-  probe: ArtifactRecord
   sha256: Hash
 }>
 
@@ -225,8 +224,8 @@ function contract(): FixtureReceipt["contract"] {
     sysroot: pinnedSysrootIdentity(target),
     compileFlags,
     linkFlags,
+    linkObjects,
     imports: C_THREAD_FIXTURE_IMPORTS,
-    probe: { linkObjects: [startupObject], imports: C_THREAD_CWD_PROBE_IMPORTS },
   }
 }
 
@@ -347,11 +346,14 @@ async function inventories(
       [clang].concat(flags, ["-MD", "-MF", depfile, "-fsyntax-only", sourceArgument]),
       signal,
     )
-  const command = [clang].concat(flags, ["-MD", "-MF", depfile], linkFlags, [
-    sourceArgument,
-    "-o",
-    output,
-  ])
+  const command = [clang].concat(
+    flags,
+    ["-MD", "-MF", depfile],
+    linkFlags,
+    [sourceArgument],
+    bindSysroot(linkObjects, sysroot),
+    ["-o", output],
+  )
   const trace = await owned(command.concat("-###"), signal)
   if (trace.exitCode !== 0) throw new Error(`failed to inspect clang command\n${trace.stderr}`)
   const tracedPaths = Array.from(trace.stderr.matchAll(/"([^"]+)"/g), (match) => match[1]).filter(
@@ -362,7 +364,7 @@ async function inventories(
     join(sdk, "VERSION"),
     join(sdk, "bin", "clang.cfg"),
     join(sysrootLib, "crt1-command.o"),
-    join(sysrootLib, "waffle-command-cwd.o"),
+    ...bindSysroot(linkObjects, sysroot),
     join(sysrootLib, "libpthread.a"),
     join(sysrootLib, "libc.a"),
     clang,
@@ -428,29 +430,19 @@ export async function buildCThreadFixtureForTest(
       boundCompileFlags(sysroot),
       ["-MD", "-MF", depfile],
       linkFlags,
-      [sourceArgument, "-o", wasmPath],
+      [sourceArgument],
+      bindSysroot(linkObjects, sysroot),
+      ["-o", wasmPath],
     )
     await run(command, signal)
     const wasm = new Uint8Array(readFileSync(wasmPath))
     assertExactImports("C thread fixture", wasm, C_THREAD_FIXTURE_IMPORTS)
-    const probePath = join(staged, C_THREAD_CWD_PROBE_WASM)
-    const probeCommand = [compilerPath(sdk, "clang")].concat(
-      boundCompileFlags(sysroot),
-      linkFlags,
-      [sourceArgument],
-      bindSysroot([startupObject], sysroot),
-      ["-o", probePath],
-    )
-    await run(probeCommand, signal)
-    const probe = new Uint8Array(readFileSync(probePath))
-    assertExactImports("C thread cwd probe", probe, C_THREAD_CWD_PROBE_IMPORTS)
     const inputs = await inventories(sdk, sysroot, staged, signal)
     const receiptPayload = {
       schema: RECEIPT_SCHEMA,
       contract: contract(),
       ...inputs,
       artifact: { path: C_THREAD_FIXTURE_WASM, size: wasm.length, sha256: digest(wasm) },
-      probe: { path: C_THREAD_CWD_PROBE_WASM, size: probe.length, sha256: digest(probe) },
     }
     const receipt: FixtureReceipt = { ...receiptPayload, sha256: digest(json(receiptPayload)) }
     writeFileSync(join(staged, C_THREAD_FIXTURE_RECEIPT), json(receipt))
@@ -479,7 +471,6 @@ function readReceipt(directory: string): FixtureReceipt {
   const contractValue = record(value.contract, "C thread fixture contract")
   const compilerValue = record(value.compiler, "C thread fixture compiler")
   const sysrootValue = record(value.sysroot, "C thread fixture sysroot")
-  const probeValue = record(contractValue.probe, "C thread fixture contract.probe")
   return {
     schema: RECEIPT_SCHEMA,
     contract: {
@@ -497,14 +488,8 @@ function readReceipt(directory: string): FixtureReceipt {
         "C thread fixture contract.compileFlags",
       ),
       linkFlags: stringArray(contractValue.linkFlags, "C thread fixture contract.linkFlags"),
+      linkObjects: stringArray(contractValue.linkObjects, "C thread fixture contract.linkObjects"),
       imports: stringArray(contractValue.imports, "C thread fixture contract.imports"),
-      probe: {
-        linkObjects: stringArray(
-          probeValue.linkObjects,
-          "C thread fixture contract.probe.linkObjects",
-        ),
-        imports: stringArray(probeValue.imports, "C thread fixture contract.probe.imports"),
-      },
     },
     compiler: {
       clangVersion: stringValue(
@@ -523,7 +508,6 @@ function readReceipt(directory: string): FixtureReceipt {
       dependencies: fileArray(sysrootValue.dependencies, "C thread fixture sysroot.dependencies"),
     },
     artifact: artifactValue(value.artifact, C_THREAD_FIXTURE_WASM, "C thread fixture artifact"),
-    probe: artifactValue(value.probe, C_THREAD_CWD_PROBE_WASM, "C thread fixture probe"),
     sha256,
   }
 }
@@ -552,31 +536,13 @@ function verifiedArtifact(
   return wasm
 }
 
-/** The runnable control's verified bytes, after checking the whole receipted bundle. */
+/** The fixture's verified bytes: a sealed receipt whose contract matches the current sources. */
 export function verifiedCThreadFixture(directory: string): Uint8Array<ArrayBuffer> {
-  return verifiedCThreadBundle(directory).control
-}
-
-function verifiedCThreadBundle(directory: string) {
   const output = existingOutput(directory)
   const receipt = readReceipt(output)
-  const expectedContract = contract()
-  if (json(receipt.contract) !== json(expectedContract))
+  if (json(receipt.contract) !== json(contract()))
     throw new Error("C thread fixture inputs changed; rebuild explicitly")
-  return {
-    control: verifiedArtifact(
-      output,
-      receipt.artifact,
-      C_THREAD_FIXTURE_IMPORTS,
-      "C thread fixture",
-    ),
-    probe: verifiedArtifact(
-      output,
-      receipt.probe,
-      C_THREAD_CWD_PROBE_IMPORTS,
-      "C thread cwd probe",
-    ),
-  }
+  return verifiedArtifact(output, receipt.artifact, C_THREAD_FIXTURE_IMPORTS, "C thread fixture")
 }
 
 export async function verifyCThreadCompiler(
@@ -608,8 +574,7 @@ if (import.meta.main) {
     throw new Error("usage: build-c-thread-fixture.ts OUTDIR [--verify | --verify-toolchain]")
   if (!flag) console.log(json(await buildCThreadFixtureForTest(directory)))
   else if (flag === "--verify") {
-    const { control, probe } = verifiedCThreadBundle(directory)
-    console.log(json({ verified: true, size: control.length, probeSize: probe.length }))
+    console.log(json({ verified: true, size: verifiedCThreadFixture(directory).length }))
   } else if (flag === "--verify-toolchain") {
     await verifyCThreadCompiler(directory)
     console.log(json({ verifiedToolchain: true }))

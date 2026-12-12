@@ -16,25 +16,50 @@ const NO_FOLLOW_NO_TTY = constants.O_NOFOLLOW | constants.O_NOCTTY
 /** The one string encoding that maps every byte to a character and back. */
 const NAME_BYTES = "latin1"
 /** A data open never blocks the kernel thread on a FIFO or device. */
-const DATA_READ = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY
+const DATA_OPEN = constants.O_NONBLOCK | constants.O_NOCTTY
+/** A create makes a new regular file or fails; it never follows a symlink at the name. */
+const CREATE_OPEN = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW
+const NS_PER_SECOND = 1_000_000_000
 const MAGIC_DIRECTORY = "/proc/self/fd/"
 const FDINFO_DIRECTORY = "/proc/self/fdinfo/"
 const MOUNT_ID_FIELD = /^mnt_id:\s*(\d+)$/m
 const NS_PER_MS = 1_000_000n
 
-/** A host descriptor the driver holds. `path` names it as a magic link. */
+/** What a host handle was opened for. */
+export const HandleKind = {
+  PATH: "path",
+  DATA: "data",
+} as const
+type HandleKind = (typeof HandleKind)[keyof typeof HandleKind]
+
+/** A host descriptor the driver holds; `/proc/self/fd/<fd>` names it as a magic link. */
 export interface HostHandle {
   readonly fd: number
+  readonly kind: HandleKind
 }
 
 /** An `O_PATH` handle on a directory, symlink or other object. */
 export interface PathHandle extends HostHandle {
-  readonly kind: "path"
+  readonly kind: typeof HandleKind.PATH
 }
 
-/** A handle open for reading data. */
+/** A handle open for data I/O. */
 export interface DataHandle extends HostHandle {
-  readonly kind: "data"
+  readonly kind: typeof HandleKind.DATA
+}
+
+/** How a data handle may use its file, exactly as a guest description asked. */
+export const DataMode = {
+  READ: "read",
+  WRITE: "write",
+  APPEND: "append",
+} as const
+export type DataMode = (typeof DataMode)[keyof typeof DataMode]
+
+const ACCESS_FLAGS: Readonly<Record<DataMode, number>> = {
+  [DataMode.READ]: constants.O_RDONLY,
+  [DataMode.WRITE]: constants.O_WRONLY,
+  [DataMode.APPEND]: constants.O_WRONLY | constants.O_APPEND,
 }
 
 /** The host `stat` fields the driver uses, as exact integers. */
@@ -51,6 +76,8 @@ export interface HostStat {
   readonly atimeNs: bigint
   readonly mtimeNs: bigint
   readonly ctimeNs: bigint
+  /** When the inode was made, or 0 on a filesystem that does not record it. */
+  readonly birthtimeNs: bigint
 }
 
 /** A `/proc` path checked at mount. */
@@ -83,18 +110,39 @@ export interface HostCalls {
   mountId(handle: HostHandle): Promise<bigint>
   statfsType(handle: HostHandle): Promise<bigint>
   /**
-   * Open the object an `O_PATH` handle names for reading, through its magic link. Data opens
-   * never go by name: the driver checks the object's identity and mount on the `O_PATH` handle
-   * first, so a FIFO or device a host process swaps in is never opened for data.
+   * Open the object a handle names, through its magic link. Data opens never go by name: the
+   * driver checks the object's identity and mount on an `O_PATH` handle first, so a FIFO or device
+   * a host process swaps in is never opened for data. It is also the only way to reach a file
+   * with no name left, through a data handle it already has.
    */
-  reopenRead(handle: PathHandle): Promise<DataHandle>
+  reopenData(handle: HostHandle, mode: DataMode): Promise<DataHandle>
+  /** Create a regular file `name`, open for reading and writing, failing if anything is there. */
+  create(dir: PathHandle, name: HostName, mode: number): Promise<DataHandle>
   read(handle: DataHandle, into: Uint8Array, position: bigint): Promise<number>
+  /** Write at `position`, or at the end of an append handle when it is `undefined`. */
+  write(handle: DataHandle, bytes: Uint8Array, position: bigint | undefined): Promise<number>
+  truncate(handle: DataHandle, size: bigint): Promise<void>
+  /** `chmod` of the object a handle names; never called on a symlink. */
+  chmod(handle: HostHandle, mode: number): Promise<void>
+  /** Set the times of the object a handle names; on a symlink's handle, the link's own. */
+  utimes(handle: HostHandle, atimeNs: bigint, mtimeNs: bigint): Promise<void>
+  mkdir(dir: PathHandle, name: HostName, mode: number): Promise<void>
+  symlink(dir: PathHandle, name: HostName, target: Uint8Array): Promise<void>
+  link(fromDir: PathHandle, fromName: HostName, toDir: PathHandle, toName: HostName): Promise<void>
+  unlink(dir: PathHandle, name: HostName): Promise<void>
+  rmdir(dir: PathHandle, name: HostName): Promise<void>
+  rename(
+    fromDir: PathHandle,
+    fromName: HostName,
+    toDir: PathHandle,
+    toName: HostName,
+  ): Promise<void>
   close(handle: HostHandle): Promise<void>
 }
 
 const files = new WeakMap<HostHandle, FileHandle>()
 
-function wrap<Kind extends "path" | "data">(file: FileHandle, kind: Kind) {
+function wrap<Kind extends HandleKind>(file: FileHandle, kind: Kind) {
   const handle = Object.freeze({ fd: file.fd, kind })
   files.set(handle, file)
   return handle
@@ -128,11 +176,12 @@ function toHostStat(stats: BigIntStats): HostStat {
     atimeNs: stats.atimeNs,
     mtimeNs: stats.mtimeNs,
     ctimeNs: stats.ctimeNs,
+    birthtimeNs: stats.birthtimeNs,
   }
 }
 
 async function openPath(dir: PathHandle, name: HostName): Promise<PathHandle> {
-  return wrap(await fsp.open(childPath(dir, name), O_PATH | NO_FOLLOW_NO_TTY), "path")
+  return wrap(await fsp.open(childPath(dir, name), O_PATH | NO_FOLLOW_NO_TTY), HandleKind.PATH)
 }
 
 async function readdir(dir: PathHandle, onName: (name: Uint8Array) => void): Promise<void> {
@@ -153,6 +202,40 @@ async function mountId(handle: HostHandle): Promise<bigint> {
   return BigInt(match[1]!)
 }
 
+/** Node takes times as seconds in a `double`, so a set time today keeps about 0.24 µs. */
+function toSeconds(ns: bigint): number {
+  return Number(ns) / NS_PER_SECOND
+}
+
+async function write(
+  handle: DataHandle,
+  bytes: Uint8Array,
+  position: bigint | undefined,
+): Promise<number> {
+  const { bytesWritten } = await fileOf(handle).write(bytes, 0, bytes.byteLength, at(position))
+  return bytesWritten
+}
+
+/**
+ * A write position as Node takes it: a `number`, or `null` for the end of an append handle. The
+ * engine refuses a write that would end past the largest file size, so every position is exact.
+ */
+function at(position: bigint | undefined): number | null {
+  return position === undefined ? null : Number(position)
+}
+
+async function chmod(handle: HostHandle, mode: number): Promise<void> {
+  if (handle.kind === HandleKind.DATA) return fileOf(handle).chmod(mode)
+  return fsp.chmod(magicPath(handle), mode)
+}
+
+async function utimes(handle: HostHandle, atimeNs: bigint, mtimeNs: bigint): Promise<void> {
+  if (handle.kind === HandleKind.DATA) {
+    return fileOf(handle).utimes(toSeconds(atimeNs), toSeconds(mtimeNs))
+  }
+  return fsp.utimes(magicPath(handle), toSeconds(atimeNs), toSeconds(mtimeNs))
+}
+
 async function read(handle: DataHandle, into: Uint8Array, position: bigint): Promise<number> {
   const { bytesRead } = await fileOf(handle).read(into, 0, into.byteLength, position)
   return bytesRead
@@ -166,7 +249,10 @@ export const nodeHostCalls: HostCalls = {
   realpath: (path) => fsp.realpath(path),
   statfsProc: async (path) => (await fsp.statfs(path, { bigint: true })).type,
   openRoot: async (realPath) =>
-    wrap(await fsp.open(realPath, O_PATH | constants.O_DIRECTORY | NO_FOLLOW_NO_TTY), "path"),
+    wrap(
+      await fsp.open(realPath, O_PATH | constants.O_DIRECTORY | NO_FOLLOW_NO_TTY),
+      HandleKind.PATH,
+    ),
   statMagic: async (handle) => toHostStat(await fsp.stat(magicPath(handle), { bigint: true })),
   openPath,
   lstat: async (dir, name) => toHostStat(await fsp.lstat(childPath(dir, name), { bigint: true })),
@@ -176,8 +262,23 @@ export const nodeHostCalls: HostCalls = {
   mountId,
   statfsType: async (handle) => (await fsp.statfs(magicPath(handle), { bigint: true })).type,
   // A magic link fails `O_NOFOLLOW` with ELOOP, so this one open follows it, as gVisor's does.
-  reopenRead: async (handle) => wrap(await fsp.open(magicPath(handle), DATA_READ), "data"),
+  reopenData: async (handle, mode) =>
+    wrap(await fsp.open(magicPath(handle), ACCESS_FLAGS[mode] | DATA_OPEN), HandleKind.DATA),
+  create: async (dir, name, mode) =>
+    wrap(await fsp.open(childPath(dir, name), CREATE_OPEN | DATA_OPEN, mode), HandleKind.DATA),
   read,
+  write,
+  truncate: (handle, size) => fileOf(handle).truncate(Number(size)),
+  chmod,
+  utimes,
+  mkdir: (dir, name, mode) => fsp.mkdir(childPath(dir, name), { mode }),
+  symlink: (dir, name, target) => fsp.symlink(Buffer.from(target), childPath(dir, name)),
+  link: (fromDir, fromName, toDir, toName) =>
+    fsp.link(childPath(fromDir, fromName), childPath(toDir, toName)),
+  unlink: (dir, name) => fsp.unlink(childPath(dir, name)),
+  rmdir: (dir, name) => fsp.rmdir(childPath(dir, name)),
+  rename: (fromDir, fromName, toDir, toName) =>
+    fsp.rename(childPath(fromDir, fromName), childPath(toDir, toName)),
   close: async (handle) => {
     await fileOf(handle).close()
     files.delete(handle)

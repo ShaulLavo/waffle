@@ -1,10 +1,10 @@
 # Programs and userland
 
-Waffle ships real upstream Unix tools compiled to `wasm32-wasip1`, plus host-integrated commands and optional language runtimes. Every program package is declarative: installing a package writes tiny executable markers into the VFS and registers metadata without downloading or compiling any WebAssembly bytes until a command first runs.
+Waffle ships upstream Unix tools, host-integrated commands and optional language runtimes. Most Unix tools target `wasm32-wasip1`. The `dd` command uses `wasm32-wasip1-threads` for progress reports. Every program package is declarative: installing a package writes tiny executable markers into the VFS and registers metadata without downloading or compiling any WebAssembly bytes until a command first runs.
 
 ## Installing `@waffle-os/base`
 
-`@waffle-os/base` bundles 35 everyday utilities under strictly permissive licenses (MIT and BSD). Pass it to `createRuntime()` or `runtime.programs.onDemand()`:
+`@waffle-os/base` bundles 36 everyday utilities under strictly permissive licenses (MIT and BSD). Pass it to `createRuntime()` or `runtime.programs.onDemand()`:
 
 ```ts
 import { createRuntime } from "@waffle-os/runtime";
@@ -26,7 +26,7 @@ You can also pick individual utilities from any family package (`coreutils.pick(
 
 | Package | Commands | Upstream source | License |
 | --- | --- | --- | --- |
-| `@waffle-os/coreutils` | `cat`, `cp`, `cut`, `date`, `echo`, `env`, `head`, `ls`, `mkdir`, `mv`, `nl`, `rm`, `seq`, `sort`, `tail`, `touch`, `tr`, `uniq`, `wc`, `which`, `clear`, `b2sum`, `cksum`, `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum`, `sum` (30 total) | uutils coreutils 0.13.0, ncurses 6.6 `clear`, Waffle `which` | MIT |
+| `@waffle-os/coreutils` | `cat`, `cp`, `cut`, `date`, `dd`, `echo`, `env`, `head`, `ls`, `mkdir`, `mv`, `nl`, `rm`, `seq`, `sort`, `tail`, `touch`, `tr`, `uniq`, `wc`, `which`, `clear`, `b2sum`, `cksum`, `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum`, `sum` (31 total) | uutils coreutils 0.13.0, ncurses 6.6 `clear`, Waffle `which` | MIT |
 | `@waffle-os/findutils` | `find`, `xargs` | uutils findutils (WASI build) | MIT |
 | `@waffle-os/grep` | `grep` | FreeBSD `grep` 2.6.0-FreeBSD | BSD-2-Clause |
 | `@waffle-os/ripgrep` | `rg` | ripgrep 15.2.0 | MIT / Unlicense |

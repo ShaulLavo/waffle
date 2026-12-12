@@ -36,6 +36,7 @@ export const NODE_HOST_LIBC_FIXTURES = [
   "libc-socket-poll",
   "libc-socket-unconnected",
   "libc-socket-refused-connect",
+  "libc-poll-fd-state",
   "libc-sjlj",
   "s1b-signal-dispatch",
   "s2a-sigchld-waitid",

@@ -98,7 +98,12 @@ import {
   runInterruptibleImport,
   SignalDispatchKind,
 } from "../core/control/signal-restart.js"
-import { signalPending, type SignalTransport, type SignalView } from "./signals.js"
+import {
+  claimedSignalPending,
+  SignalClaim,
+  type SignalTransport,
+  type SignalView,
+} from "./signals.js"
 import {
   ProcessExitKind,
   ProcessWaitStateKind,
@@ -161,8 +166,8 @@ export interface ProcessService extends TimerService {
   childExited(parentPid: number, pid: number): boolean
   childStopped?(parentPid: number, pid: number): boolean
   childContinued?(parentPid: number, pid: number): boolean
-  /** Owner-serialized signal disposition and mask mutations for job-control signals. */
-  signalDisposition?(pid: number, signal: number, mode: number): void
+  /** Disposition writes return zero. A member query returns the representable leader class. */
+  signalDisposition?(pid: number, signal: number, mode: number): number
   signalMask?(pid: number, how: number, set?: bigint): bigint
   /** Owner-serialized `SI_TIMER` claim for a pending POSIX timer signal. */
   claimTimerSignal?(pid: number, signo: number): ClaimedTimerSignal | null
@@ -276,10 +281,8 @@ export interface ProcessABIOptions {
   isJobStopped?(): boolean
   /** Park while this logical process is job-stopped; never called while holding owner lanes. */
   parkIfStopped?(): void
-  /** A typed-thread member's row. Signal masks are per process and images that use them are
-   * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
-   * of its own. */
-  threadMember?: boolean
+  /** Which pending signals this image takes; its process's main image by default. */
+  signalClaim?: SignalClaim
   /** Per-image signal dispatcher for interruptible blocking imports and synchronous dispatch. */
   signalDispatcher?: SignalDispatcher
   /** Canonical `SIGPIPE` publisher invoked on broken pipe/socket writes returning `-EPIPE`. */
@@ -337,6 +340,7 @@ export class ProcessABI {
   readonly signalView: SignalView
   readonly signalBackend: SignalHandlerBackend
   private readonly now: () => number
+  private readonly signalClaim: SignalClaim
   /** Lazy because the service must not be touched until the first spawn; null means no owner. */
   private spawnOwner: OwnerSpawnRequester | null | undefined
   private readonly processIdentity: LogicalProcessIdentity
@@ -357,6 +361,7 @@ export class ProcessABI {
       throw new TypeError("thread park must be one shared int32")
     }
     this.now = options.now ?? clock
+    this.signalClaim = options.signalClaim ?? SignalClaim.MAIN
     this.signalView = options.signalView ?? {
       get physicalOutcome() {
         return options.signals.outcome
@@ -378,7 +383,7 @@ export class ProcessABI {
       park: options.park,
       wake: options.wake,
       wait: options.wait,
-      threadMember: options.threadMember,
+      signalClaim: this.signalClaim,
       inChildMode: () => this.childMode !== undefined,
       hasPendingLanding: () => this.landingPending,
       assertNotLanding: () => this.assertNotLanding(),
@@ -1316,7 +1321,7 @@ export class ProcessABI {
     if (outcome?.kind === ProcessExitKind.SIGNALED) throw new ProcessSignalExit(outcome.code)
   }
   private pending(): boolean {
-    return signalPending(this.signalView.signals)
+    return claimedSignalPending(this.signalClaim, this.signalView.signals)
   }
   private pollCapabilities(): PollCapabilities {
     return {

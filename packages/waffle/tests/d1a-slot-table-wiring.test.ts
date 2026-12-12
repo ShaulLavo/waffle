@@ -637,10 +637,12 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(parentSlot).toBeDefined()
     expect(parentSlot!.kind).toBe(SlotKind.VFS)
 
-    // 3. stageSuccessor tickets a separate slot table and hydrates staged descriptors BEFORE resolving.
-    const successor = await fs.stageSuccessor(parent, [parentFd])
+    // 3. Reserve attaches an empty slot table. Populate hydrates it before publication.
+    const successor = await fs.reserveSuccessor(parent, { fds: [parentFd] })
     expect(successor.identity.slotTable).not.toBe(parent.slotTable)
     expect(holderCount(reservations, "filesystem-slot-table")).toBe(baseSlots + 2)
+    expect(readSharedSlot(new Int32Array(successor.identity.slotTable), 0)).toBeUndefined()
+    await successor.populate()
     const childSlot = readSharedSlot(new Int32Array(successor.identity.slotTable), 0)
     expect(childSlot).toBeDefined()
     expect(childSlot!.descId).toBe(parentSlot!.descId)
@@ -656,7 +658,9 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
 
     // 5. attachSpawned reuses the recycled spare slot table and hydrates adopted staged fds before resolving.
     const childPid = 9001
-    await fs.host.spawnFds(parent.contextKey, childPid, [parentFd])
+    await processTable.spawnProcess(parent.contextKey, childPid, [parentFd], 0, {
+      taskPid: childPid,
+    })
     const spawned = await fs.attachSpawned(parent, {
       contextKey: childPid,
       parentContextKey: parent.contextKey,
@@ -732,7 +736,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     // Stage 6 successors simultaneously, then roll all 6 back: at most 4 stay in spareSlotTables and 2 refund.
     const staged = []
     for (let i = 0; i < 6; i++) {
-      staged.push(await fs.stageSuccessor(parent, []))
+      staged.push(await fs.reserveSuccessor(parent, { fds: [] }))
     }
     const baseSlots = holderCount(reservations, "filesystem-slot-table")
     expect(baseSlots).toBe(1 + 1 + 6) // root + parent + 6 staged
@@ -778,7 +782,8 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       rights: FD_RIGHT_READ,
     })
 
-    const staged = await fs.stageSuccessor(parent, [parentFd])
+    const staged = await fs.reserveSuccessor(parent, { fds: [parentFd] })
+    await staged.populate()
     const slotSab = staged.identity.slotTable
     const beforeSnap = readSharedSlot(new Int32Array(slotSab), 0)
     expect(beforeSnap).toBeDefined()
@@ -879,8 +884,10 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       const source = fs.createPrivateIdentity()
       const sourceConn = fs.connect(source)
       fs.exposeProcess(source.contextKey)
-      const unprovenSucc = await fs.stageSuccessor(source, [])
-      const provenSucc = await fs.stageSuccessor(source, [])
+      const unprovenSucc = await fs.reserveSuccessor(source, { fds: [] })
+      const provenSucc = await fs.reserveSuccessor(source, { fds: [] })
+      await unprovenSucc.populate()
+      await provenSucc.populate()
       const unprovenConn = fs.connect(unprovenSucc.identity)
       const provenConn = fs.connect(provenSucc.identity)
       cleanups.push(() => {

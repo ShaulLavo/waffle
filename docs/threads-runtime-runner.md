@@ -1,32 +1,56 @@
 # Run the Runtime thread fixture
 
-Each case uses the page's single `createRuntime()` instance. The Rust cases use the verified
-producer, and the other cases compile generated Wasm through the Runtime's normal admission path.
+Each case installs one threaded program in the page's single `createRuntime()` instance and
+runs it with `runtime.spawn`, the default launcher every program uses. The Rust cases run
+`threads-waffle.wasm`, a `std::thread` program linked against the pinned Waffle threads
+sysroot's startup objects, so its threads resolve paths through their process's working
+directory. The other cases are generated Wasm modules.
 
-Prepare the package normally, then build one external fixture for all browser consumers:
+Prepare the package normally, then build the Rust sysroot fixture bundle once, outside Git, for
+all browser consumers:
 
 ```sh
 bun install --frozen-lockfile
 bun run prepare:package
-RUSTUP_HOME=/absolute/path/rustup THREAD_FIXTURE_DIR=/absolute/fixture \
-  bun packages/waffle/scripts/build-thread-fixture.ts
+WASI_SDK_PATH=/absolute/wasi-sdk-34.0 \
+  bun packages/waffle/scripts/build-rust-sysroot-fixtures.ts /absolute/fixture
 THREAD_FIXTURE_DIR=/absolute/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
   bun packages/waffle/tests/threads-runtime-browser-runner.ts chromium firefox webkit
 ```
 
-The producer requires its pinned Rust toolchain and `wasm32-wasip1-threads` target. Consumers
-verify the existing receipt and artifact without invoking a compiler. Engine arguments alone
+The producer requires its pinned Rust toolchain with the `wasm32-wasip1` and
+`wasm32-wasip1-threads` targets, and wasi-sdk 34 to install the pinned sysroots. Consumers
+verify the bundle's receipt and artifacts without invoking a compiler. Engine arguments alone
 run the full Playwright corpus. Repeat `--case NAME` to select specific cases. Each case gets a
 fresh document with COOP and COEP for shared memory and real Workers.
 
-Stock cases assert exact output, initial 17 pages, source maximum 16,384 pages, and actual
-maximum 512 pages. Observed concurrent aliases share one 33,554,432-byte backing identity.
-All cases require a passed filesystem fence, retired aliases and continuations, and matching
-Worker stop counts. Consumed controls remain separate debt. The kill cases preserve the real
-filesystem section barrier, and every case checks an ordinary sibling's real filesystem I/O.
-The observer retains the original native memory object until its retirement snapshot, then
-drops that reference during teardown. It creates no second memory or byte copy. These checks
-establish aggregate retirement, not immediate backing or RSS reclamation.
+Every case checks the exact output and exit, that each thread ran as its own image of the
+process on its own Worker, and that all those Workers stopped. The process's one shared memory
+must pass its images fence and reach awaiting-collection with no alias left. Stock cases also
+check the shared memory's initial 17 pages, source maximum of 16,384 pages and actual maximum
+of 512 pages, a 33,554,432-byte backing. Afterwards the runtime's filesystem must still serve
+reads and writes. These checks establish that the backing retired, not that the engine
+reclaimed its pages yet.
+
+The Rust and C `pair` cases use the same handshake. One thread enters `/before`. The other
+reads `note` there, writes `R` to stderr and waits on stdin. The page moves the directory to
+`/after`, puts a different file at the old path and replies with `G`. The waiting thread checks
+its cwd, reads the original file again and renames it. The page checks both files.
+
+The C pair also drops file creation and inherited write access from the root preopen. A thread
+uses `posix_spawn` to start a child that can still read the moved file but cannot create a file
+through either the preopen or the cwd. The runner checks both processes' backing retirement.
+
+```sh
+WASI_SDK_PATH=/absolute/wasi-sdk-34.0 \
+  bun packages/waffle/scripts/build-c-thread-fixture.ts /absolute/c-fixture
+C_THREAD_FIXTURE_DIR=/absolute/c-fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
+  bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium firefox webkit
+```
+
+In browsers, `kill-start` records `lifetimeReportMs` on the page clock, from posting the thread
+bootstrap to receiving its lifetime lock report. The test requires the report and a retired
+backing. It sets no latency threshold.
 
 ## Run native Safari separately
 
@@ -98,32 +122,32 @@ THREAD_FIXTURE_DIR=/absolute/fixture THREAD_RUNTIME_BROWSER_CONTROLS=1 \
 
 ## Regression coverage
 
-Every threaded guest uses shared `env.memory` and `wasi:thread-spawn`. Runtime admission
-instruments guest code with its private fatal checkpoint and wait imports. The ordinary
-Preview 1 sibling runs on a separate PID and uses real `path_open` and file I/O after the
-threaded process exits.
+Every threaded guest imports a shared `env.memory` and `wasi.thread-spawn`. Every thread links
+the same Preview 1 and `runtime_proc` imports as the main thread and shares its descriptor
+table.
 
 ### Original cases on Playwright and native Safari
 
-| Thread plan slice | Case and guest operations                                                                                                                                                      | Outcome                                                                                   |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| S0, S2, S4        | `pair`, `repeat`, `nested`. The Rust guest uses `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get`, `clock_time_get`, `fd_write`, `proc_exit` and `sched_yield`. | Rust spawn and join preserve the expected TLS, stacks and results after child return.     |
-| S0, S2            | `join` uses `fd_write` and wait32/notify.                                                                                                                                      | A secondary writes `c` before the initial guest returns.                                  |
-| S2                | `child-exit` uses `proc_exit` and wait64.                                                                                                                                      | Secondary `proc_exit(0)` ends the process while the initial guest is waiting.             |
-| S2, S3            | `kill-start`, `cpu`, `wait32`, `wait64` use the supervised startup, polling and native wait paths.                                                                             | SIGKILL stops the target, and collection waits for the held filesystem section to finish. |
+| Case                                    | Guest operations                                                          | Outcome                                                                              |
+| --------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `pair`, `repeat`, `nested`              | Rust `std::thread` spawn and join. The pair also follows a renamed cwd.   | Spawn and join preserve the expected TLS, stacks and results after a thread returns. |
+| `join`                                  | `fd_write` and wait32/notify.                                             | A thread writes `c` before main returns.                                             |
+| `child-exit`                            | `proc_exit` and wait64.                                                   | A thread's `proc_exit(0)` ends the process while main waits.                         |
+| `kill-start`, `cpu`, `wait32`, `wait64` | A thread in its start section, a busy loop, or a native wait32 or wait64. | `SIGKILL` ends the process with status 137 and every thread's Worker stops.          |
 
 ### Additional Playwright cases
 
-| Thread plan slice | Case and guest operations                                                                                                                                        | Outcome                                                                                                                                                                                                                                                                                                                             |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| S1                | `fd-read`, `fd-write` use inherited files, `fd_read`, `fd_write`, `fd_seek`, `fd_tell`, `fd_fdstat_get` and `fd_close`.                                          | Two threads of one PID observe a shared cursor and host-updated NONBLOCK flag. A held file read or write finishes on the original open description after close and rebind. The old reference drains and the replacement's cursor, flags and bytes stay independent.                                                                 |
-| S2                | `fatal-exit` uses `fd_read`, finite wait64 and `proc_exit`.                                                                                                      | An exit from a secondary returns code 23 while a same-PID stdin call and timed wait are pending. Every guest retires, the filesystem fence holds collection, and no aborted call or guest epilogue publishes a write.                                                                                                               |
-| S2, S3            | `admission` uses nested spawn, wait32 and an `fd_write` canary.                                                                                                  | Four slots include the initial guest and a guest paused in its Wasm start section. The next spawn returns signed `-6` both while that guest is pending and after it enters. Ordinary return frees a slot, and replayed ready and idle messages from the retired Worker leave the replacement pending until its own ready.           |
-| S0, S2            | `tid-boundaries` uses the real spawn import and a test-set allocator cursor. The compiled guest import tests also inject invalid success values 0 and 536870912. | IDs 65535, 65536 and 536870911 appear unchanged in the spawn result and the receiving guest's entry argument. Exhaustion returns signed `-6` without a Worker. Invalid success values fail before the compiled store.                                                                                                               |
-| S3                | `growth` uses imported memory, `memory.grow`, wait32 and `fd_write`.                                                                                             | The initial guest grows memory from two to three pages during the receiving Worker's Wasm start section, then to four after instantiation. Compiled reads and service writes cross both old bounds. The receiver reports its saved and reacquired views. A tracking view on a cloned alias is checked when conversion is supported. |
-| S2, S4            | `overlapping-waits` uses finite wait32 and wait64 plus an `fd_write` canary.                                                                                     | Both native waits are still registered after the independent service call completes. The later waiter reports a notification and timeout while the earlier waiter stays parked. The earlier waiter then reports the same results. Durations are recorded for diagnosis.                                                             |
+| Case                | Guest operations                                                   | Outcome                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fd-read`           | `path_open`, `fd_read`, `fd_write` and `fd_fdstat_get`.            | Main and a thread read one open file through a shared cursor. A thread gets no preopen of its own.                                            |
+| `fd-write`          | `fd_write` and `fd_close` from a thread.                           | A thread writes a file main opened and closes it; main's next write to that descriptor fails with `EBADF`.                                    |
+| `fatal-exit`        | `fd_read` on stdin, a long wait64 and `proc_exit`.                 | One thread's `proc_exit(23)` ends the process while another reads stdin and a third waits. No call returns into guest code after the exit.    |
+| `admission`         | Nested spawn, wait32 and `fd_write`.                               | Four threads fill the process's thread places, the next spawn returns `-6` (`EAGAIN`), and a spawn after one thread returns gets a fresh tid. |
+| `tid-boundaries`    | Two waves of spawns.                                               | Each thread's entry receives the tid its spawn returned, and tids keep counting from 2 after places free up.                                  |
+| `growth`            | `memory.grow`, wait32 and `fd_write`.                              | Main and a thread each grow the shared memory, and each image's host calls read the pages the other grew.                                     |
+| `overlapping-waits` | Finite wait32 and wait64 in two threads, and `fd_write` from main. | Both waits stay parked while main writes, then each reports its own notification or timeout.                                                  |
 
-To rerun just these controls on Linux, pass all seven selectors to the same runner:
+To rerun just these cases on Linux, pass all seven selectors to the same runner:
 
 ```sh
 THREAD_FIXTURE_DIR=/absolute/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
@@ -132,7 +156,5 @@ THREAD_FIXTURE_DIR=/absolute/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
   --case growth --case overlapping-waits
 ```
 
-The S1 descriptor slice owns threaded `path_open` and `fd_fdstat_set_flags`. The S2 lifecycle
-slice owns any explicit `thread_exit` import. The streams and readiness work in S4 owns
-threaded `poll_oneoff`. These imports remain outside experimental admission. Native Safari
-qualification for the additional cases and physical device measurements are tracked separately.
+Native Safari runs only the original nine cases. Physical device measurements are tracked
+separately.

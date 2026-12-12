@@ -1,7 +1,12 @@
 import assert from "node:assert/strict"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import { verifyStandaloneWasiModule, verifyWasiGuest } from "./program-build-tools.ts"
+import {
+  verifyStandaloneWasiModule,
+  verifyWasiGuest,
+  WASI_THREADS_TARGET,
+  type WasiTarget,
+} from "./program-build-tools.ts"
 
 export type LegacyCwdAdapterKind =
   | "legacy-per-program-runtime-proc-cwd"
@@ -43,6 +48,8 @@ interface BaseStartupRoute {
 export interface SharedCrtRoute extends BaseStartupRoute {
   readonly status: "shared-crt"
   readonly linkedAdmission: "waffle-command-cwd.o"
+  /** The sysroot triple the route links; omitted for `wasm32-wasip1`. */
+  readonly target?: WasiTarget
   readonly sourceFiles: readonly string[]
   readonly note: string
 }
@@ -71,12 +78,6 @@ export interface StandaloneStockWasiRoute extends BaseStartupRoute {
    */
   readonly admissionProfile: StandaloneAdmissionProfile
   readonly reason: string
-  /**
-   * The shared-crt route whose artifact the same builder links with `waffle-command-cwd.o`.
-   * Only then may the builder name the startup object; the standalone artifact's own exact
-   * import check keeps it out of this route's link.
-   */
-  readonly startupLinkedSibling?: string
 }
 
 export interface NonWasiRuntimeRoute extends BaseStartupRoute {
@@ -155,18 +156,35 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/threads.rs"],
-    note: "Pinned Rust 1.98.1 std::thread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, for the front-end thread route.",
+    note: "Pinned Rust 1.98.1 std::thread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, for the default launcher's thread images.",
   },
   {
-    id: "waffle-c-thread-cwd-probe",
+    id: "waffle-c-thread-fixture",
     packageName: "waffle",
     producer: "c-fixture",
-    commands: ["c-threads-cwd"],
+    commands: ["c-threads"],
     buildRoute: "packages/waffle/scripts/build-c-thread-fixture.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/threads-c.c"],
-    note: "Link probe: the C pthread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, with its exact imports checked. It runs once a thread route serves runtime_proc.",
+    note: "C pthread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, with its exact imports checked, for the default launcher's thread images.",
+  },
+  {
+    id: "waffle-pthread-conformance",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["sync", "io", "process"],
+    buildRoute: "packages/waffle/tests/pthread-conformance/build.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/waffle/tests/pthread-conformance/sync.c",
+      "packages/waffle/tests/pthread-conformance/io.c",
+      "packages/waffle/tests/pthread-conformance/process.c",
+      "packages/waffle/tests/pthread-conformance/fixture.h",
+      "packages/waffle/tests/fixtures/libc-fixture.h",
+    ],
+    note: "Compare pthreads on the default launcher with the same C programs on Linux. The threads sysroot supplies waffle-command-cwd.o and waffle-process.o.",
   },
   {
     id: "waffle-proof-c-posix-modes",
@@ -421,29 +439,6 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "PIE memory-group member links with a custom explicit initializer rather than crt1-command.o and directly probes runtime_proc.cwd.",
   },
   {
-    id: "waffle-c-thread-fixture",
-    packageName: "waffle",
-    producer: "c-fixture",
-    commands: ["c-threads"],
-    buildRoute: "packages/waffle/scripts/build-c-thread-fixture.ts",
-    status: "standalone-stock-wasi",
-    admissionProfile: "stock-wasi-no-runtime-proc",
-    reason:
-      "Runnable control for the current thread route, which serves only Preview 1 and thread-spawn: links the pinned Waffle threads sysroot without the startup object. Deleted with that route; see plans/thread-fixture-cutover.md.",
-    startupLinkedSibling: "waffle-c-thread-cwd-probe",
-  },
-  {
-    id: "waffle-rust-thread-fixture",
-    packageName: "waffle",
-    producer: "rust-fixture",
-    commands: ["threads"],
-    buildRoute: "packages/waffle/scripts/build-thread-fixture.ts",
-    status: "standalone-stock-wasi",
-    admissionProfile: "stock-wasi-no-runtime-proc",
-    reason:
-      "wasm32-wasip1-threads Rust fixture links Rust's bundled wasi-libc for the current thread route, which serves only Preview 1 and thread-spawn. Deleted with that route, replaced by threads-waffle; see plans/thread-fixture-cutover.md.",
-  },
-  {
     id: "waffle-network-wasm",
     packageName: "waffle",
     producer: "wasm-library",
@@ -536,6 +531,21 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "packages/coreutils/crates/utilities/patches/wasi-utilities.patch",
     ],
     note: "Upstream uutils 0.13.0 cat, head, mkdir, seq and tail link waffle-command-cwd.o with no local cwd startup hook.",
+  },
+  {
+    id: "coreutils-dd-threads-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["dd"],
+    buildRoute: "packages/coreutils/scripts/build-utilities.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    target: WASI_THREADS_TARGET,
+    sourceFiles: [
+      "packages/coreutils/crates/utilities/src/stdio.rs",
+      "packages/coreutils/crates/utilities/src/bin/dd.rs",
+    ],
+    note: "uutils 0.13.0 dd reports progress from a worker thread, so it links the wasm32-wasip1-threads sysroot and waffle-command-cwd.o.",
   },
   {
     id: "coreutils-file-ops-rust",
@@ -806,7 +816,22 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "packages/ripgrep/patches/ripgrep-wasi.patch",
       "packages/ripgrep/scripts/build-rg.ts",
     ],
-    note: "Final-linked ripgrep command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from ripgrep-wasi.patch.",
+    note: "Packaged single-threaded ripgrep uses shared waffle-command-cwd.o startup.",
+  },
+  {
+    id: "ripgrep-threads-rust",
+    packageName: "ripgrep",
+    producer: "rust-command",
+    commands: ["rg"],
+    buildRoute: "packages/ripgrep/scripts/build-rg.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    target: WASI_THREADS_TARGET,
+    sourceFiles: [
+      "packages/ripgrep/patches/ripgrep-wasi.patch",
+      "packages/ripgrep/scripts/build-rg.ts",
+    ],
+    note: "The parallel-search gate builds rg with the wasi-threads feature and the threads sysroot. Its output stays outside the package.",
   },
   {
     id: "jq-upstream-c",
@@ -988,27 +1013,8 @@ function verifyPendingCutoverRoute(root: string, route: PendingCutoverRoute): vo
   }
 }
 
-function verifyStartupLinkedSibling(
-  route: StandaloneStockWasiRoute,
-  inventory: readonly WasiCommandStartupRoute[],
-): void {
-  const sibling = inventory.find((entry) => entry.id === route.startupLinkedSibling)
-  assert.ok(
-    sibling?.status === "shared-crt" && sibling.buildRoute === route.buildRoute,
-    `${route.id}: startup-linked sibling must be a shared-crt route built by ${route.buildRoute}`,
-  )
-}
-
-function verifyStandaloneRoute(
-  root: string,
-  route: StandaloneStockWasiRoute,
-  inventory: readonly WasiCommandStartupRoute[],
-): void {
+function verifyStandaloneRoute(root: string, route: StandaloneStockWasiRoute): void {
   if (!route.buildRoute) return
-  if (route.startupLinkedSibling !== undefined) {
-    verifyStartupLinkedSibling(route, inventory)
-    return
-  }
   const source = readFileSync(resolve(root, route.buildRoute), "utf8")
   assert.doesNotMatch(
     source,
@@ -1040,7 +1046,7 @@ export function verifyWasiCommandStartupInventory(
     if (route.status === "shared-crt") verifySharedCrtRoute(root, route)
     else if (route.status === "pending-cutover") verifyPendingCutoverRoute(root, route)
     else if (route.status === "blocked-source-draft") verifyBlockedSourceDraftRoute(root, route)
-    else if (route.status === "standalone-stock-wasi") verifyStandaloneRoute(root, route, inventory)
+    else if (route.status === "standalone-stock-wasi") verifyStandaloneRoute(root, route)
   }
   const actualPackages = readdirSync(resolve(root, "packages"), { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
@@ -1070,6 +1076,7 @@ function verifyRouteArtifact(
       sdk,
       filesystemAdapter: artifact.filesystemAdapter,
       commandCwd: "shared",
+      ...(route.target ? { target: route.target } : {}),
     })
     return
   }

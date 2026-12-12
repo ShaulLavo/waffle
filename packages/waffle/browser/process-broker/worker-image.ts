@@ -85,12 +85,14 @@ function ticketSettler(launched: LaunchedTicket | undefined): (proven: boolean) 
  * Tracks one non-group Worker's physical exit proof independently of the live `WorkerImage`,
  * so a pending proof never retains launch state, shared buffers, or process records.
  */
-class WorkerExitObserver {
+export class WorkerExitObserver {
   private outcome: boolean | undefined
   private waiters: ((proven: boolean) => void)[] = []
   private watch: GuestExitWatch | undefined
   private watchingClose = false
   private detachClose: (() => void) | undefined
+  /** Resolves when the Worker reports its lifetime; every concurrent `awaitIdentified` shares it. */
+  private identified: ReturnType<typeof Promise.withResolvers<void>> | undefined
 
   /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
   watchClose(worker: Worker): void {
@@ -113,6 +115,8 @@ class WorkerExitObserver {
   identify({ name, client }: WorkerLifetimeReply): void {
     const watch = this.watch
     if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return
+    this.identified?.resolve()
+    this.identified = undefined
     if (!client) {
       this.releaseWatch()
       return
@@ -124,6 +128,20 @@ class WorkerExitObserver {
       () => this.settle(false),
       false,
     )
+  }
+
+  /**
+   * A Worker posted its bootstrap moments ago may not have reported its lifetime yet, and one
+   * ended before it does can never prove its exit. Wait, within `boundMs`, for that report; no
+   * wait when there is no lifetime to report or it already came.
+   */
+  awaitIdentified(boundMs: number): Promise<void> | undefined {
+    if (!this.watch || this.watch.ready) return undefined
+    this.identified ??= Promise.withResolvers<void>()
+    const bounded = Promise.withResolvers<void>()
+    const cap = setTimeout(bounded.resolve, boundMs)
+    void this.identified.promise.then(bounded.resolve)
+    return bounded.promise.finally(() => clearTimeout(cap))
   }
 
   /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
@@ -167,6 +185,9 @@ class WorkerExitObserver {
   releaseWatch(): void {
     this.watch?.lifetime.release()
     this.watch = undefined
+    // No lifetime is left to report: nothing waits for one.
+    this.identified?.resolve()
+    this.identified = undefined
   }
 
   cancel(): void {
@@ -372,6 +393,17 @@ export class WorkerImage {
     return true
   }
 
+  /**
+   * A sibling's bootstrap carries the process backing. Give a browser its usual bounded
+   * chance to identify the Worker before detaching any peer. If it still has not claimed
+   * the ports, retire it synchronously. An unidentified exit still earns no unmapping proof.
+   */
+  async settleBootstrap(): Promise<void> {
+    const identifying = this.#exit.awaitIdentified(this.#stopUnwindMs)
+    if (identifying) await identifying
+    this.retireUnstarted()
+  }
+
   async terminate(
     replacing: boolean,
     group: MemberLease | undefined,
@@ -395,6 +427,11 @@ export class WorkerImage {
       const unwinding = this.guestUnwound(group)
       if (unwinding) await unwinding
     }
+    // Ended before it reports its lifetime, a posted Worker's exit stays unproven for good.
+    const identifying = this.#retiredUnstarted
+      ? undefined
+      : this.#exit.awaitIdentified(this.#stopUnwindMs)
+    if (identifying) await identifying
     try {
       // A Worker inside neither section is ended in this same turn.
       const inSection = closeStopAdmission(claim)
@@ -499,6 +536,7 @@ function guestFinished(type: RuntimeWorkerMessage["type"] | undefined): boolean 
     type === WorkerMessageType.EXIT ||
     type === WorkerMessageType.ERROR ||
     type === WorkerMessageType.CLEANUP_ERROR ||
-    type === WorkerMessageType.OBSERVATION_ERROR
+    type === WorkerMessageType.OBSERVATION_ERROR ||
+    type === WorkerMessageType.THREAD_RETURNED
   )
 }

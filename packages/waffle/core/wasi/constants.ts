@@ -94,6 +94,12 @@ export const SUBCLOCK_ABSTIME = 1
 export const EVENTTYPE_CLOCK = 0
 export const EVENTTYPE_FD_READ = 1
 export const EVENTTYPE_FD_WRITE = 2
+/**
+ * Waffle's subscription to a descriptor's state alone, as Linux's `poll` watches a `pollfd` whose
+ * events are 0: it fires only on `ERR`, `HUP` or `NVAL`. Preview 1 defines tags 0 to 2, so a stock
+ * host refuses this one. See docs/host-abi.md#poll-state.
+ */
+export const EVENTTYPE_FD_STATE = 3
 export const EVENTRWFLAGS_HANGUP = 1
 
 export function pollHangup(kind: Resource["kind"], type: number, state: Readiness): boolean {
@@ -134,6 +140,12 @@ export interface WasiOptions {
    * closes descriptors. A terminal result selected earlier keeps winning.
    */
   exiting?(status: number): void
+  /**
+   * The image is one of several threads of its process. Its `proc_exit` ends the process without
+   * releasing locks or closing descriptors here: sibling threads still share them until they
+   * stop, and the kernel releases them when the process exits.
+   */
+  threaded?: boolean
   /** Checked before blocking waits so fatal signals unwind instead of returning EINTR. */
   checkActive?(): void
   /** Fatal-only check (never parks on job stop); used while a service request is live. */

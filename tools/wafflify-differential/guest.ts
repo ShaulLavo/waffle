@@ -13,9 +13,6 @@ import {
 
 export const intrinsic = "wafflify"
 export const control = "no_forks"
-export const gates = "fixture_proc"
-export const reserve = "fork_reserve"
-export const resume = "fork_resume"
 export const suspend = "suspend"
 
 const pid = 100
@@ -70,11 +67,6 @@ export function execute(
       ...processImports,
       process_id: () => pid,
       parent_process_id: () => parentPid,
-    },
-    [gates]: {
-      [reserve]: forbidden(reserve),
-      [resume]: forbidden(resume),
-      wait3: forbidden("wait3"),
     },
     [control]: { [suspend]: forbidden(suspend) },
     [intrinsic]: { [suspend]: forbidden(suspend) },

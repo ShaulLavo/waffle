@@ -329,7 +329,6 @@ test("Gate 7 (P1 #1): prepared targets survive newer precommits, parent revocati
     filesystem: {
       attachSpawned: async () => ({
         identity: { contextKey: 100 } as never,
-        kernelFds: [],
         publish: () => {},
         rollback: async () => {},
       }),
