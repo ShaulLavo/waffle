@@ -10,8 +10,14 @@ import {
 import { NetHelper } from "../browser/net/helper.js"
 import { NetHost } from "../browser/net/host.js"
 import type { NetNamespace } from "../browser/net/namespace.js"
-import { SocketCallResult, SocketState, TcpReplyCell } from "../browser/net/net-constants.js"
+import {
+  SocketCallResult,
+  SocketState,
+  TcpReplyCell,
+  TcpReplyDone,
+} from "../browser/net/net-constants.js"
 import { NetRequestType, READ_COUNT_BYTES } from "../browser/net/protocol.js"
+import { TCP_PIPE } from "../browser/net/tcp-status.js"
 import { createRing } from "../browser/net/ring.js"
 import { recvTerminalReply } from "../browser/net/socket-router-helpers.js"
 import { NET_RECV_STOP, NET_SOL_SOCKET, NET_SO_LINGER } from "../browser/net/socket-lane-layout.js"
@@ -424,3 +430,33 @@ test.each([false, true])(
     })
   },
 )
+
+test("a shared Unix write after a kernel peer reset still returns EPIPE", async () => {
+  await withTable(async (table, ns) => {
+    const listener = stream(table, NetDomain.UNIX)
+    const path = "\0ring-unix-reset"
+    expect(table.bindUnixAbstract(listener, path)).toBe(0)
+    expect(table.listen(listener, 1)).toBe(0)
+    const helper = new NetHelper(createRing(), () => Promise.reject(new Error("no fetch")), {}, ns)
+    const id = RING_CONNECTION
+    try {
+      const reply = new SharedArrayBuffer(TCP_REPLY_BYTES)
+      const cells = new Int32Array(reply)
+      helper.handle({ type: NetRequestType.UNIX_CONNECT, id, path, reply })
+      await until(() => Atomics.load(cells, TcpReplyCell.Done) === TcpReplyDone.Ready)
+      expect(cells[TcpReplyCell.Status]).toBe(0)
+      const child = listener.claimNextAccept(1)
+      if (!child) throw new Error("no pending Unix connection")
+      expect(listener.commitClaimedAccept(1)).toBe(true)
+      const write = () => {
+        helper.handle({ type: NetRequestType.TCP_WRITE, id, data: enc.encode("x"), reply })
+        return cells[TcpReplyCell.Status]
+      }
+      expect(write()).toBe(1)
+      table.onLastRef(child.id)
+      expect(write()).toBe(TCP_PIPE)
+    } finally {
+      helper.dispose()
+    }
+  })
+})

@@ -21,17 +21,15 @@ polls fd 1.
 ## A host Unix connection's close with unread bytes resets the peer
 
 A loopback TCP connection owned through the `NetHelper` ring resets its peer when it closes with
-bytes the guest never acknowledged with `tcp-read`, as Linux's `tcp_close` does. A Unix stream
+bytes the guest never read, as Linux's `tcp_close` does. The guest publishes its read count in a
+shared control cell. A `tcp-read` message only releases flow-control credit. A Unix stream
 connection on the ring still closes with an end, where Linux's `unix_release_sock` resets the peer
-for unread bytes. Resetting it needs the host API to report the peer's reset as Linux's Unix
-sockets do: a write fails `EPIPE` and the read reports `ECONNRESET` after the queued bytes. The
-host connection reports a reset once, to whichever read or write comes first, as TCP does, so a
-first write would report `ECONNRESET`.
+for unread bytes. The shared write path already reports `EPIPE` when a kernel Unix peer resets
+the connection. A Unix write leaves `ECONNRESET` pending for a read.
 
-Fix: let a host Unix connection fail a write after its peer's reset with `EPIPE` and keep the
-reset for the read, then count unread bytes for Unix ring connections in `NetHelper` as for TCP.
-Extend `tests/network-unix.test.ts`'s full-close test to read `ECONNRESET` after the delivered
-bytes.
+Count unread bytes on Unix ring connections too. Extend the full-close case in
+`tests/network-unix.test.ts` to check that the peer reads the queued data, then `ECONNRESET`,
+even after its write failed with `EPIPE`.
 
 ## An empty `writev` on a shut socket returns 0
 

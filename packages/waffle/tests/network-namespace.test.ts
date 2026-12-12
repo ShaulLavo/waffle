@@ -242,9 +242,12 @@ test("owner disposal removes live listeners and pending sockets without touching
     const foreign = isolated.host.listen("localhost", 32127)
     owner.helper.dispose()
     await until(
-      () => client.host.read(conn, 1),
-      (v) => v === 0,
+      () => client.host.socketState(conn),
+      (state) => state.readable,
     )
+    expect(client.host.read(conn, 1)).toBe(ERROR)
+    expect(errorCode(client.host, conn)).toBe("ECONNRESET")
+    expect(client.host.read(conn, 1)).toBe(0)
     expect(client.host.connect("localhost", 32127)).toBe(ERROR)
     expect(client.host.listen("localhost", 32127)).toBeGreaterThan(0)
     expect(isolated.host.localPort(foreign)).toBe(32127)
@@ -259,7 +262,7 @@ test("owner disposal removes live listeners and pending sockets without touching
 
 const closedWithoutResponse = "error:the server closed the connection without a response"
 test.each([
-  [false, false, closedWithoutResponse],
+  [false, false, "error:the server reset the connection"],
   [true, false, "error:the server reset the connection"],
   [true, true, closedWithoutResponse],
 ] as const)(
@@ -284,8 +287,8 @@ test.each([
           },
         ),
       ).toBe(true)
-      // Retiring immediately cancels the queued request before the first write. After accept,
-      // wait for the request bytes so that disposal observes either unread data or a full read.
+      // A pending child resets even before the first write. Once accepted, wait for the
+      // request so disposal observes either unread data or a full read.
       if (accepted) {
         const conn = await until(
           () => server.host.accept(listener),

@@ -1883,10 +1883,16 @@ Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller th
 Once `SHUT_RD` drops a byte, the guest stores −1 permanently. Returning credit for discarded
 bytes can then let the sender run through any number of turns without hiding an unread byte.
 
-An explicit close or helper disposal with unread bytes resets the peer, as Linux's `tcp_close`
-does. A reset on an established connection leaves queued bytes available. The next read after
-those bytes or the next write reports the error once. Later reads reach EOF and writes fail
-with `EPIPE`.
+A listener close or helper disposal resets every unaccepted TCP connection, even with no data.
+A connection stays unaccepted until the helper registers the accept. On an established connection,
+closing with unread bytes resets the peer. Queued reply bytes remain readable. The first write
+or the first read after those bytes reports the error once, even if the write learns of the reset
+before the ring delivers the reply. A partial syscall returns its byte count and leaves the error
+pending. Later reads reach EOF and writes fail with `EPIPE`.
+
+A pending reset takes precedence over local read or write shutdown. If the peer already sent FIN,
+reads stay at EOF and a reset leaves `EPIPE` for a write. A reset after peer FIN and local write
+shutdown has no effect.
 
 ### Preview 1 launch sockets
 
@@ -1967,7 +1973,8 @@ For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an a
 `BADF`, errno 8. The adapter's `HOST_CALL_FD` special case in `sock_send` stays first and unchanged.
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
-socket descriptor. Errors leave the output and pending accept unchanged. Listener read, write and
+socket descriptor. Errors leave the output and pending accept unchanged. Exhausting the control grant while
+registering an accept returns `NOMEM`. Listener read, write and
 shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
