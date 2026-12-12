@@ -295,6 +295,10 @@ export class LoopbackSocket {
     for (const resolve of this.writers) resolve()
     this.writers.clear()
   }
+  /** Unix SHUT_RD closes only the direction sending to this socket. */
+  shutdownRead(): void {
+    this.peer?.shutdown()
+  }
   shutdown(): void {
     if (this.closed || this.failed) return
     this.guard(() => this.module.call("net_shutdown", this.id), 0)

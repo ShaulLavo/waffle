@@ -984,6 +984,12 @@ export class NetHelper {
       this.pathBacklog.get(req.listener)?.wake(1)
       return [OK, 0]
     }
+    if (req.type === NetRequestType.UNIX_SHUTDOWN_READ) {
+      const socket = this.sockets.get(req.id)
+      if (!socket || this.reads.get(req.id)?.family !== UNIX_FAMILY) return [BADF, 0]
+      socket.shutdownRead()
+      return [OK, 0]
+    }
     if (req.type === NetRequestType.TCP_READY) {
       const socket = this.sockets.get(req.id) ?? this.outbound.get(req.id)
       if (socket) return [Number(socket.writableNow()), 0]
@@ -1398,6 +1404,7 @@ function snapshotRequest(req: NetRequest): NetRequest {
       return { type, id, reply: req.reply, port: req.port, host: req.host, read: req.read }
     case NetRequestType.TCP_WRITE:
       return { type, id, reply: req.reply, data: req.data }
+    case NetRequestType.UNIX_SHUTDOWN_READ:
     case NetRequestType.TCP_READY:
       return { type, id, reply: req.reply }
     case NetRequestType.UNIX_LISTEN: {

@@ -2019,7 +2019,9 @@ Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller th
 Once `SHUT_RD` drops a byte, the guest stores −1 permanently. Returning credit for discarded
 bytes can then let the sender run through any number of turns without hiding an unread byte.
 
-On a Unix stream, closing with unread bytes resets the peer. Its writes fail with `EPIPE` and
+On a Unix stream, `SHUT_RD` waits for the helper to stop the peer's writes
+(`unix-shutdown-read`). Later writes fail with `EPIPE` and add no unread bytes.
+The reverse direction stays open. Closing with unread bytes resets the peer. Its writes fail with `EPIPE` and
 leave `ECONNRESET` for one read after any queued bytes. Later reads return EOF. A fully drained
 close goes straight to EOF after the queued bytes.
 

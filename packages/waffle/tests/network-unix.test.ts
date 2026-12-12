@@ -292,17 +292,26 @@ for (const [kind, path] of [
   )
 }
 
-test("Unix read shutdown returns credit but leaves discarded bytes unread on close", async () => {
-  const { network } = await runtime()
-  const { server, client, conn, accepted } = await connected(network)
-  expect(await client.call("write", conn, new Uint8Array([5]))).toBe(1)
-  expect(await server.call("shutdownRead", accepted)).toBe(OK)
-  expect(await server.call("read", accepted, 1)).toBe(0)
-  expect(await server.call("close", accepted)).toBe(OK)
-  expect(await readEnd(client, conn)).toBe(ERROR)
-  expect((await client.error(conn)).code).toBe("ECONNRESET")
-  expect(await readEnd(client, conn)).toBe(0)
-})
+for (const unread of [false, true]) {
+  test(`Unix SHUT_RD refuses new writes and resets only for earlier unread bytes (unread=${unread})`, async () => {
+    const { network } = await runtime()
+    const { server, client, conn, accepted } = await connected(network)
+    const data = Uint8Array.of(5)
+    if (unread) expect(await client.call("write", conn, data)).toBe(1)
+    expect(await server.call("shutdownRead", accepted)).toBe(OK)
+    expect(await server.call("read", accepted, 1)).toBe(0)
+    expect(await client.call("write", conn, data)).toBe(ERROR)
+    expect((await client.error()).code).toBe("EPIPE")
+    expect(await server.call("write", accepted, data)).toBe(1)
+    expect(await client.readAll(conn, 1)).toEqual(data)
+    expect(await server.call("close", accepted)).toBe(OK)
+    if (unread) {
+      expect(await readEnd(client, conn)).toBe(ERROR)
+      expect((await client.error(conn)).code).toBe("ECONNRESET")
+    }
+    expect(await readEnd(client, conn)).toBe(0)
+  })
+}
 
 test("listener close keeps accepted streams, resets unaccepted peers, and unlinks by default", async () => {
   const { network, tree } = await runtime()

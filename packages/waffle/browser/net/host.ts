@@ -514,6 +514,10 @@ export class NetHost {
     const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn") return BADF
     if (h.readEnded) return OK
+    if (h.local.family === UNIX_FAMILY && h.pipe === null && this.#reply) {
+      const [status] = this.call({ type: NetRequestType.UNIX_SHUTDOWN_READ, id: handle })
+      if (status !== OK) return status
+    }
     h.readEnded = true
     const bytes = h.chunks.reduce((size, chunk) => size + chunk.length, 0)
     h.chunks = []
