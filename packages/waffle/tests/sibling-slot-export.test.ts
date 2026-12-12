@@ -52,8 +52,8 @@ function readText(lane: KernelLane, fd: number): string {
 }
 
 /**
- * Open `/file` in A at `SIBLING_FD`. A's stdio are host streams this realm serves, which B adopts as
- * unmappable endpoints that only the endpoint relay can export; `closeStdio` leaves A only its root
+ * Open `/file` in A at `SIBLING_FD`. A's stdio are realm-local callbacks with no page
+ * destination, so B cannot export them. `closeStdio` leaves A only its root
  * preopen besides the file.
  */
 function openInA(a: KernelLane, closeStdio: boolean): void {
@@ -210,7 +210,7 @@ function expectNotSupported(run: () => unknown): void {
   expect((caught as ProcessError).errno).toBe(ENOTSUP)
 }
 
-test("an exact spawn from lane B refuses lane A's stdio before anything is staged", async () => {
+test("an exact spawn from lane B refuses lane A's callback stdio before anything is staged", async () => {
   await withSiblingLanes(async (_a, b) => {
     const posted: WorkerProcessMessage[] = []
     expectNotSupported(() => processClient(b, posted).ownerRequest(PID, { ...request(), job: -1 }))
@@ -219,7 +219,7 @@ test("an exact spawn from lane B refuses lane A's stdio before anything is stage
   }, false)
 })
 
-test("an exact exec from lane B refuses lane A's stdio and leaves the image running", async () => {
+test("an exact exec from lane B refuses lane A's callback stdio and leaves the image running", async () => {
   await withSiblingLanes(async (_a, b) => {
     const plain = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" })
     const transport = {

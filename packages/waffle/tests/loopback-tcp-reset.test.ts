@@ -1,13 +1,24 @@
 import { expect, test } from "bun:test"
 import {
   KernelSocketEndpoint,
-  KernelSocketTable,
+  type KernelSocketTable,
   NetDomain,
   type NetDomainValue,
   NetShutdownHow,
   NetType,
 } from "../browser/net/endpoints.js"
-import { SocketCallResult, SocketState } from "../browser/net/net-constants.js"
+import { NetHelper } from "../browser/net/helper.js"
+import { NetHost } from "../browser/net/host.js"
+import type { NetNamespace } from "../browser/net/namespace.js"
+import {
+  SocketCallResult,
+  SocketState,
+  TcpReplyCell,
+  TcpReplyDone,
+} from "../browser/net/net-constants.js"
+import { NetRequestType, READ_COUNT_BYTES } from "../browser/net/protocol.js"
+import { TCP_PIPE } from "../browser/net/tcp-status.js"
+import { createRing } from "../browser/net/ring.js"
 import { recvTerminalReply } from "../browser/net/socket-router-helpers.js"
 import { NET_RECV_STOP, NET_SOL_SOCKET, NET_SO_LINGER } from "../browser/net/socket-lane-layout.js"
 import { ECONNRESET, EPIPE } from "../core/control/errno.js"
@@ -22,6 +33,9 @@ const { POLLIN, POLLOUT, POLLERR, POLLHUP } = PollEvent
 const LOOPBACK = "127.0.0.1"
 const RESET = POLLIN | POLLOUT | POLLERR | POLLHUP
 const enc = new TextEncoder()
+// The ring connection's id, and the bytes of a TCP request's reply cells.
+const RING_CONNECTION = 7
+const TCP_REPLY_BYTES = (TcpReplyCell.Value + 1) * Int32Array.BYTES_PER_ELEMENT
 
 function stream(
   table: KernelSocketTable,
@@ -234,5 +248,215 @@ test("a TCP socket that shut only its own writes still takes the peer's reset", 
     table.onLastRef(peer.id)
     expect(state(client)).toBe(RESET)
     expect(drainedRead(client)).toBe(ECONNRESET)
+  })
+})
+
+/**
+ * A kernel listener and a connection to it owned through the NetHelper ring, as a Preview 1
+ * guest's host connection is, with the listener's accepted end.
+ */
+function ringConnection(table: KernelSocketTable, ns: NetNamespace) {
+  const server = stream(table)
+  expect(table.bindTcp(server, v4(LOOPBACK, 0))).toBe(0)
+  expect(table.listen(server, 4)).toBe(0)
+  const port = server.localAddr?.domain === NetDomain.INET4 ? server.localAddr.port : 0
+  const helper = new NetHelper(createRing(), () => Promise.reject(new Error("no fetch")), {}, ns)
+  const reply = new Int32Array(new SharedArrayBuffer(TCP_REPLY_BYTES))
+  // The guest's read count, which the guest's host adds each read to.
+  const read = new Int32Array(new SharedArrayBuffer(READ_COUNT_BYTES))
+  helper.handle({
+    type: NetRequestType.TCP_CONNECT,
+    id: RING_CONNECTION,
+    port,
+    host: LOOPBACK,
+    reply: reply.buffer,
+    read: read.buffer,
+  })
+  const peer = server.claimNextAccept(1)
+  if (!peer) throw new Error("no pending accept")
+  expect(server.commitClaimedAccept(1)).toBe(true)
+  table.onLastRef(server.id)
+  return { helper, peer, read }
+}
+
+test("a ring connection's close with received bytes unread resets the kernel peer", async () => {
+  await withTable((table, ns) => {
+    const { helper, peer } = ringConnection(table, ns)
+    try {
+      // The bytes reach the ring, and the guest never reads them.
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      helper.handle({ type: NetRequestType.CLOSE, id: RING_CONNECTION })
+      expect(state(peer)).toBe(RESET)
+      expect(drainedRead(peer)).toBe(ECONNRESET)
+    } finally {
+      helper.dispose()
+    }
+  })
+})
+
+test("a ring connection's close after the guest read every byte ends the kernel peer", async () => {
+  await withTable((table, ns) => {
+    const { helper, peer, read } = ringConnection(table, ns)
+    try {
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      Atomics.add(read, 0, 1)
+      helper.handle({ type: NetRequestType.TCP_READ, id: RING_CONNECTION, bytes: 1 })
+      helper.handle({ type: NetRequestType.CLOSE, id: RING_CONNECTION })
+      expect(state(peer)).toBe(POLLIN | POLLOUT)
+      expect(peer.takeSoError()).toBe(0)
+      expect(drainedRead(peer)).toBe(0)
+    } finally {
+      helper.dispose()
+    }
+  })
+})
+
+/**
+ * A ring host connected to a kernel listener, as a Preview 1 guest's connection is, with the
+ * listener's accepted end and a count of the requests the host sent its helper. With
+ * `losesReads`, the host's `tcp-read` requests never reach the helper, as when the guest exits
+ * before its owner handles them.
+ */
+function hostConnection(table: KernelSocketTable, ns: NetNamespace, losesReads = false) {
+  const server = stream(table)
+  expect(table.bindTcp(server, v4(LOOPBACK, 0))).toBe(0)
+  expect(table.listen(server, 4)).toBe(0)
+  const port = server.localAddr?.domain === NetDomain.INET4 ? server.localAddr.port : 0
+  const ring = createRing()
+  const helper = new NetHelper(ring, () => Promise.reject(new Error("no fetch")), {}, ns)
+  const requests = { sent: 0 }
+  const host = new NetHost(
+    ring,
+    (request) => {
+      requests.sent++
+      if (losesReads && request.type === NetRequestType.TCP_READ) return
+      helper.handle(request)
+    },
+    undefined,
+    { shared: true },
+  )
+  const conn = host.connect(LOOPBACK, port)
+  expect(conn).toBeGreaterThan(0)
+  const peer = server.claimNextAccept(1)
+  if (!peer) throw new Error("no pending accept")
+  expect(server.commitClaimedAccept(1)).toBe(true)
+  table.onLastRef(server.id)
+  const close = () => {
+    host.dispose()
+    helper.dispose()
+  }
+  return { host, helper, peer, conn, requests, close }
+}
+
+async function until(ready: () => boolean): Promise<void> {
+  for (let n = 0; n < 1000; n++) {
+    if (ready()) return
+    await Bun.sleep(1)
+  }
+  throw new Error("Network progress timed out")
+}
+
+test("a ring host that shut its reads with bytes queued resets the kernel peer at close", async () => {
+  await withTable(async (table, ns) => {
+    const { host, peer, conn, close } = hostConnection(table, ns)
+    try {
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      await until(() => host.socketState(conn).nbytes > 0)
+      // SHUT_RD drops the byte and returns its credit, but the guest never read it.
+      host.shutdownRead(conn)
+      host.close(conn)
+      expect(state(peer)).toBe(RESET)
+      expect(drainedRead(peer)).toBe(ECONNRESET)
+    } finally {
+      close()
+    }
+  })
+})
+
+test("a ring host resets the kernel peer at close for bytes that arrived after SHUT_RD", async () => {
+  await withTable(async (table, ns) => {
+    const { host, peer, conn, requests, close } = hostConnection(table, ns)
+    try {
+      host.shutdownRead(conn)
+      const sent = requests.sent
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      // The host drops the arriving byte and returns its credit.
+      await until(() => {
+        host.socketState(conn)
+        return requests.sent > sent
+      })
+      host.close(conn)
+      expect(state(peer)).toBe(RESET)
+      expect(drainedRead(peer)).toBe(ECONNRESET)
+    } finally {
+      close()
+    }
+  })
+})
+
+test("disposing a ring host's helper with bytes unread resets the kernel peer", async () => {
+  await withTable(async (table, ns) => {
+    const { host, helper, peer, conn, close } = hostConnection(table, ns)
+    try {
+      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+      await until(() => host.socketState(conn).nbytes > 0)
+      // A worker that exits with the descriptor open: its owner disposes the helper.
+      helper.dispose()
+      expect(state(peer)).toBe(RESET)
+      expect(drainedRead(peer)).toBe(ECONNRESET)
+    } finally {
+      close()
+    }
+  })
+})
+
+test.each([false, true])(
+  "disposing after a full read ends the peer even if credit was lost (lost: %s)",
+  async (losesReads) => {
+    await withTable(async (table, ns) => {
+      const { host, helper, peer, conn, close } = hostConnection(table, ns, losesReads)
+      try {
+        expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+        await until(() => host.socketState(conn).nbytes > 0)
+        expect(host.read(conn, 16)).toEqual(enc.encode("z"))
+        // The guest can exit before its owner handles tcp-read. Only the shared count survives.
+        helper.dispose()
+        expect(state(peer)).toBe(POLLIN | POLLOUT)
+        expect(peer.takeSoError()).toBe(0)
+        expect(drainedRead(peer)).toBe(0)
+      } finally {
+        close()
+      }
+    })
+  },
+)
+
+test("a shared Unix write after a kernel peer reset still returns EPIPE", async () => {
+  await withTable(async (table, ns) => {
+    const listener = stream(table, NetDomain.UNIX)
+    const path = "\0ring-unix-reset"
+    expect(table.bindUnixAbstract(listener, path)).toBe(0)
+    expect(table.listen(listener, 1)).toBe(0)
+    const helper = new NetHelper(createRing(), () => Promise.reject(new Error("no fetch")), {}, ns)
+    const id = RING_CONNECTION
+    try {
+      const reply = new SharedArrayBuffer(TCP_REPLY_BYTES)
+      const cells = new Int32Array(reply)
+      helper.handle({ type: NetRequestType.UNIX_CONNECT, id, path, reply })
+      await until(() => Atomics.load(cells, TcpReplyCell.Done) === TcpReplyDone.Ready)
+      expect(cells[TcpReplyCell.Status]).toBe(0)
+      const child = listener.claimNextAccept(1)
+      if (!child) throw new Error("no pending Unix connection")
+      expect(listener.commitClaimedAccept(1)).toBe(true)
+      const write = () => {
+        helper.handle({ type: NetRequestType.TCP_WRITE, id, data: enc.encode("x"), reply })
+        return cells[TcpReplyCell.Status]
+      }
+      expect(write()).toBe(1)
+      table.onLastRef(child.id)
+      expect(write()).toBe(TCP_PIPE)
+    } finally {
+      helper.dispose()
+    }
   })
 })

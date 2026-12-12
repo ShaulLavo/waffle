@@ -1,3 +1,8 @@
+import { observePipePoll } from "../browser/operations/guest.js"
+import { OperationOwner } from "../browser/operations/owner.js"
+import { createOperationWriters } from "../browser/operations/writer.js"
+import { MAIN_THREAD_ID } from "../proc/directory/arbiter.ts"
+import { PollKind } from "../proc/abi/poll.js"
 import { assertDescriptorKinds } from "./fixtures/fd-kind-cases.js"
 import { controlWait, controlLoad, controlExchange } from "../proc/control.js"
 
@@ -655,6 +660,59 @@ test("poll waits for readiness, hangup, child exit or interrupt, not read/write/
   action = () => f.supervisor.kill(f.pid, Signal.SIGINT)
   expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(0)
   expect(f.abi.imports.interrupted!()).toBe(Signal.SIGINT)
+})
+
+test("pipe diagnostics distinguish a poll failure from SIGINT after the wait guard returns", () => {
+  const failure = new Error("poll rescan failed")
+  let interrupt = false
+  const f = fixture({
+    wait(_ms, word, expected): void {
+      if (!(word instanceof Int32Array)) throw new Error("expected the pipe wake word")
+      observer.wait(0, word, expected)
+      if (!interrupt) throw failure
+      f.supervisor.kill(f.pid, Signal.SIGINT)
+    },
+  })
+  const owner = new OperationOwner(
+    (length) => new SharedArrayBuffer(length),
+    () => true,
+  )
+  const observer = observePipePoll({
+    writer: createOperationWriters(owner.enroll(f.pid, 1, MAIN_THREAD_ID)!).pipe,
+    entered: () => true,
+    memory: () => f.memory,
+    descriptors: f.descriptors,
+    checkActive() {},
+  })
+  f.sub(0, PollKind.FD_READ, f.pipe()[0])
+  const poll = observer.wrap(f.abi.imports.poll!)
+  const read = () => poll(256, 1, -1, 512)
+  expect(read).toThrow(failure)
+  expect(owner.snapshot()).toMatchObject({
+    owned: [
+      {
+        pipeReadWait: {
+          failed: 1,
+          cancelled: 0,
+          latest: { phase: "failed", reason: "poll-error" },
+        },
+      },
+    ],
+  })
+
+  interrupt = true
+  expect(read).toThrow(ProcessSignalExit)
+  expect(owner.snapshot()).toMatchObject({
+    owned: [
+      {
+        pipeReadWait: {
+          failed: 1,
+          cancelled: 1,
+          latest: { phase: "cancelled", reason: "process-stop" },
+        },
+      },
+    ],
+  })
 })
 
 test("poll timeout, invalid subscriptions and filesystem completion do not corrupt output", () => {

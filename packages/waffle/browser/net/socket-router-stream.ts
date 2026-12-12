@@ -109,7 +109,10 @@ async function sendLoop(
       if (waitRes !== EndpointWake.Changed) return waitRes
       continue
     }
-    if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN)
+    // Linux's tcp_sendmsg fails a socket it never connected with EPIPE (sk_stream_wait_connect),
+    // which signals; unix_stream_sendmsg reports ENOTCONN.
+    if (ep.state !== SocketState.Connected)
+      return doneReply(ep.domain === NET_DOMAIN_UNIX ? ENOTCONN : EPIPE)
     // An empty send still fails once sends are shut, as Linux checks before it looks at the size.
     if (payload.byteLength === 0) return doneReply(ep.sendsShut() ? EPIPE : 0, 0)
     const res = ep.writeBytes(payload)
@@ -185,7 +188,7 @@ async function recvLoop(
     if (lane.detached) return doneReply(ECANCELED)
     const pendingErr = ep.takeSoError()
     if (pendingErr !== 0) return doneReply(pendingErr)
-    if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN)
+    if (ep.state !== SocketState.Connected && !ep.connectFailed) return doneReply(ENOTCONN)
     return doneReply(0, 0, NET_RECV_STOP)
   }
   while (ep.state === SocketState.Connecting) {
@@ -200,8 +203,12 @@ async function recvLoop(
   if (lane.detached) return doneReply(ECANCELED)
   if (isOpCancelled(lane, control)) return restartReply(timed)
   if (ep.state !== SocketState.Connected) {
+    // A failed connect shut both directions: its error, then end of file, as tcp_recvmsg reads a
+    // socket whose SYN drew a reset.
     const pendingErr = ep.takeSoError()
-    return doneReply(pendingErr !== 0 ? pendingErr : ENOTCONN)
+    if (pendingErr !== 0) return doneReply(pendingErr)
+    if (!ep.connectFailed) return doneReply(ENOTCONN)
+    return doneReply(0, 0, isPeek ? 0 : NET_RECV_STOP)
   }
   if (isPeek) {
     return recvPeek(lane, control, ep, requestedLen, nonBlock, waitAll, timed, deadline)

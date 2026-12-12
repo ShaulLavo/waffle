@@ -7,7 +7,8 @@ export type ThreadedCommand = ReturnType<Runtime["spawn"]>
 
 /**
  * One threaded Preview 1 program on the default launcher: a fresh runtime with the guest
- * installed as `/bin/threaded`, beside any programs it starts. Tests start it, then settle it once every image of its process
+ * installed as `/bin/threaded`, beside any programs it starts. Tests start it (or install it and
+ * spawn it themselves), then settle it once every image of its process
  * stopped and the process's shared backing passed its images fence.
  */
 export class ThreadedProgram {
@@ -28,6 +29,15 @@ export class ThreadedProgram {
     options?: RuntimeOptions,
     programs: readonly PackageProgram[] = [],
   ): Promise<ThreadedCommand> {
+    return (await this.install(source, options, programs)).spawn("/bin/threaded", [])
+  }
+
+  /** The fresh runtime with the guest installed as `/bin/threaded`, not yet started. */
+  async install(
+    source: Uint8Array<ArrayBuffer>,
+    options?: RuntimeOptions,
+    programs: readonly PackageProgram[] = [],
+  ): Promise<Runtime> {
     const runtime = createRuntime(options)
     this.#runtime = runtime
     this.#earlier = new Set(runtime.sharedMemory.snapshot().sharedGuests.map(({ id }) => id))
@@ -37,7 +47,7 @@ export class ThreadedProgram {
         programs: programs.concat({ path: "/bin/threaded", source: async () => source }),
       }),
     ])
-    return runtime.spawn("/bin/threaded", [])
+    return runtime
   }
 
   /** The command's result once its process's shared backing retired. */

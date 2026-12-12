@@ -67,19 +67,70 @@ export interface WafflifyProcessOperation {
 /** A prebuilt CLI to use instead of building one, as CI passes it. */
 const executableVariable = "WAFFLIFY_EXECUTABLE"
 const crates = fileURLToPath(new URL("../crates/", import.meta.url))
+/** The CLI's Cargo binary target. */
+const cliTarget = "wafflify"
+/** The Cargo message that reports a built target, with its executable path. */
+const compilerArtifact = "compiler-artifact"
 let built: string | undefined
+/** A hang cap for the release build; a cold build takes minutes. */
+const buildHangCap = 30 * 60_000
+/** Room for Cargo's JSON messages, one per built crate. */
+const cargoMessageBytes = 64 * 1024 * 1024
 
-/** The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
- * process (Cargo makes a rebuild with no changes a no-op). */
+interface CargoMessage {
+  readonly reason?: string
+  readonly target?: { readonly name?: string }
+  readonly executable?: string | null
+}
+
+/**
+ * The executable Cargo reports for binary `target` in its JSON messages. Cargo resolves the target
+ * directory itself, from `CARGO_TARGET_DIR`, its configuration or the default.
+ */
+export function cargoExecutable(messages: string, target: string): string {
+  for (const line of messages.split("\n")) {
+    if (!line.startsWith("{")) continue
+    const message = JSON.parse(line) as CargoMessage
+    const artifact = message.reason === compilerArtifact && message.target?.name === target
+    if (artifact && message.executable) return message.executable
+  }
+  throw new Error(`Cargo reported no executable for ${target}`)
+}
+
+/**
+ * The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
+ * process (Cargo makes a rebuild with no changes a no-op).
+ *
+ * Staging test files that run under Bun's five-second default call this at module load, so no
+ * test's timeout covers a cold build. Bun runs `node:test` hooks with that default whatever timeout
+ * they are given, so a `before` hook cannot hold the build; the build's own hang cap bounds it.
+ * Other files that reach the CLI, such as program-source-archive.test.ts and the release and
+ * rebind tests under scripts/, build it inside tests or hooks with their own longer caps.
+ */
 export function wafflifyExecutable(): string {
   const configured = process.env[executableVariable]
   if (configured) return configured
   if (built) return built
-  execFileSync("cargo", ["build", "--release", "--locked", "--quiet", "-p", "wafflify-cli"], {
-    cwd: crates,
-    stdio: ["ignore", "inherit", "inherit"],
-  })
-  built = resolve(crates, "target/release/wafflify")
+  const messages = execFileSync(
+    "cargo",
+    [
+      "build",
+      "--release",
+      "--locked",
+      "--quiet",
+      "--message-format=json-render-diagnostics",
+      "-p",
+      "wafflify-cli",
+    ],
+    {
+      cwd: crates,
+      encoding: "utf8",
+      maxBuffer: cargoMessageBytes,
+      stdio: ["ignore", "pipe", "inherit"],
+      timeout: buildHangCap,
+    },
+  )
+  built = cargoExecutable(messages, cliTarget)
   return built
 }
 
@@ -280,11 +331,13 @@ export function assertPreparedRevisions(root: string, source: string): void {
     const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations
     const step = Array.isArray(operations) ? record(operations.at(-1)) : {}
     // Read before parsing: the parser refuses another revision without naming the package.
-    const revision = step.operation === wafflifyProcessOperation ? record(step.receipt).revision : 0
+    const revision =
+      step.operation === wafflifyProcessOperation ? record(step.receipt).revision : undefined
+    const preparedBy = typeof revision === "number" && revision > 0 ? revision : "none"
     assert.equal(
       revision,
       loads,
-      `${source}: ${path} was prepared by wafflify revision ${String(revision || "none")}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
+      `${source}: ${path} was prepared by wafflify revision ${preparedBy}, but the runtime loads revision ${loads}. Rebuild ${source} from this tree with its prepare:package script and release the rebuilt package.`,
     )
   }
 }
