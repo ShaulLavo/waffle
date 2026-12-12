@@ -789,12 +789,21 @@ applies its explicit `cwd` and descriptor bindings.
   `executable` name against `searchPath` at the child's final retained working directory after
   file actions complete, preserving `EACCES` over `ENOENT`/`ENOTDIR`.
 - `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
-  (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
-  named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the
-  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked. An own-memory
-  member's child inherits from the leader while its row is retained. If collection wins
-  before inheritance finishes, the child starts with default dispositions and an empty mask
-  unless the spawn supplies an explicit mask.
+  (`bit signal - 1`). A new process leader's mask is chosen once, in this order, with or
+  without `exactDescriptors`:
+  1. An explicit `signalMask` wins, including `"0"`.
+  2. Otherwise a [shared secondary](#signal-mask) of a process row passes its own mask.
+  3. Otherwise a main image passes the process mask.
+  4. Otherwise an own-memory member, or a shared secondary that a member created, passes its
+     logical leader's mask while the leader's row is retained, and an empty mask if
+     collection wins first.
+
+  `SIGKILL` and `SIGSTOP` are never blocked. Dispositions follow their own rules, whichever
+  mask is chosen: with `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
+  named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, and `SIGKILL`/`SIGSTOP` remain
+  `DEFAULT`. An own-memory member's child takes them from the leader while its row is
+  retained, and starts with default dispositions if collection wins first. Without
+  `exactDescriptors`, the child starts with default dispositions.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned
@@ -1280,8 +1289,10 @@ non-zero signal keeps its existing rules.
 
 ### Signal mask
 
-Each process has a signal mask. `runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32`
-changes it like `sigprocmask`: `how` is `0` (block), `1` (unblock) or `2` (set), optionally ORed
+Each thread has a signal mask, and the main image's mask is the process mask: it decides which
+catchable signals the process takes.
+`runtime_proc.signal_mask(how: i32, set: u32, old: u32) -> i32` changes the caller's mask like
+`pthread_sigmask`: `how` is `0` (block), `1` (unblock) or `2` (set), optionally ORed
 with `0x100` (`NO_DISPATCH`, used by libc's dispatch prelude to defer synchronous host dispatch
 to the host's iterative drain loop). `set` and
 `old` point at 64-bit little-endian sets where bit `n - 1` is signal `n`, and the previous
@@ -1292,9 +1303,36 @@ not an error. When `set` is non-zero and `NO_DISPATCH` is clear, unblocking a de
 handled signal dispatches it synchronously via `__waffle_signal_dispatch` before returning
 (unless a Phase 1 fork landing is pending). `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
 blocked and pending. Both return `0` or a negative WASI errno. Only the main image changes
-the process mask. A secondary thread or own-memory member always reports every catchable
-signal blocked. Blocking more succeeds and trying to unblock one returns `-28` (`EINVAL`).
-An own-memory member has no pending catchable signals.
+the process mask.
+
+A shared secondary of a process row (a thread of a [threaded program](#threaded-program-imports)
+whose process was not spawned with `processKind: "thread"`) has its own mask. The process owner
+keeps it with the thread's image and drops it when the image retires. It starts as the mask of
+the thread that called `thread-spawn` at that call: the process mask when the main image creates
+the thread, or the creating thread's own mask when another such secondary does. After that only
+the thread itself changes it, and no other thread's change reaches it. `signal_mask` reads and
+changes it with the rules above: `SIGKILL` and `SIGSTOP` are never blocked, an unknown `how` with
+a non-zero `set` returns `-28` (`EINVAL`), a `set` of `0` only reads, and `old` receives the
+thread's previous mask. The owner serves these calls by checking that the thread's image is
+current and its process alive, then reading or changing only the thread's mask. They never
+close another process's caller-fatal job or wait for a fatal-signal acknowledgement, so another
+process's pending cleanup cannot hold them up. Waffle's libc does not block signals
+around `thread-spawn`, so a new thread starts with its creator's application mask, as on Linux. A
+libc that blocks signals while it creates a thread must restore the saved mask in the new thread,
+as musl does.
+
+A secondary's mask never changes which signals the process takes or which thread takes them.
+Only the main image claims or waits for a catchable signal, so a signal blocked by the process
+mask stays pending for the main image whatever a secondary's mask holds, and unblocking a
+signal in a secondary dispatches nothing. A secondary's `signal_pending` reports the process's
+blocked pending signals. A secondary's write to a pipe with no reader returns `EPIPE` without
+raising `SIGPIPE`, and terminal background checks treat a secondary as blocking `SIGTTIN` and
+`SIGTTOU`, whatever its mask holds. A child's starting mask follows the order under
+[`runtime_proc.spawn`](#process-image-replacement).
+
+An own-memory member has no mask of its own, and neither does a shared secondary that a member
+creates. Both always report every catchable signal blocked: blocking more succeeds and trying to
+unblock one returns `-28` (`EINVAL`). Neither has pending catchable signals.
 An executor without a runtime process links both calls and they return `-52`
 (`ENOSYS`), as `signal` does.
 
@@ -1395,7 +1433,8 @@ transition below is one compare-and-swap of one cell:
   `default_signal` import, with which a process applies a signal's default action to
   itself.
 
-A spawned child inherits its parent's mask, with default dispositions and nothing pending.
+A spawned child starts with nothing pending. Its mask follows the order under
+[`runtime_proc.spawn`](#process-image-replacement), and its dispositions follow the rules there.
 
 ### Kernel-internal waits are killable only
 
@@ -2482,11 +2521,13 @@ the current program image. It can equal another task's public ID. Use
 `runtime_proc.thread_id()` to find the calling task in `/proc`, and
 `runtime_proc.thread_id_of(local)` to find another thread of the same image.
 
-A spawned thread takes no catchable signal, so the process's signals reach its main thread. Its
-`signal_mask` always reports every catchable signal blocked, and unblocking one returns `-28`
-(`EINVAL`), as do its `claim_signal` and `sigsuspend`. Its raise of a catchable signal is
-discarded, except that `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process.
-A write to a pipe with no reader returns `EPIPE` without raising `SIGPIPE`.
+A spawned thread takes no catchable signal, so the process's signals reach its main thread. In a
+process row it has its own [signal mask](#signal-mask), which starts as its creator's and changes
+only what the thread itself reports and passes on to the threads and children it creates. In an
+own-memory member it keeps the member's fixed mask. Its `claim_signal`
+and `sigsuspend` return `-28` (`EINVAL`). Its raise of a catchable signal is discarded, except that
+`SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process. A write to a pipe with no
+reader returns `EPIPE` without raising `SIGPIPE`, whatever the thread's mask holds.
 
 ## Canonical path query
 

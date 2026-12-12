@@ -19,17 +19,26 @@ import {
 } from "../../proc/worker-client.js"
 import type { CallerContext } from "../../vfs/types.js"
 
+const DEFAULT_CAPACITY = 8
+
 /**
  * An owner service with its doorbell and a session leader's root, recording every page message it
  * posts. `cleanup` receives the service's stop.
  */
 export function mountOwnerRoot(
-  root: { readonly key: number; readonly contextKey: number },
+  root: {
+    readonly key: number
+    readonly contextKey: number
+    /** The page acknowledges each fatal signal notice before the owner answers its requester. */
+    readonly acknowledgeSignals?: boolean
+    /** Process rows in the directory; 8 unless given. */
+    readonly capacity?: number
+  },
   cleanup: (() => void)[],
   page: Omit<OwnerPage, "postMessage"> = {},
 ) {
   const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const leader = createWorkerProcessTransport({ capacity: 8 })
+  const leader = createWorkerProcessTransport({ capacity: root.capacity ?? DEFAULT_CAPACITY })
   const pipes = new PipePublicationRegistry()
   pipes.registerProcess(leader.pid)
   const pages: OwnerPageMessage[] = []
@@ -50,6 +59,7 @@ export function mountOwnerRoot(
     identity: leader.identity,
     pipeRegistry: pipes.handle(),
     vfsAllocator,
+    ...(root.acknowledgeSignals ? { acknowledgeSignals: true } : {}),
   })
   /** Register `process`'s launched main image as `key` and return the image's request lane. */
   const register = (key: number, process: WorkerProcessTransport, caller: CallerContext) => {

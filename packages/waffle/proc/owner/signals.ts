@@ -140,17 +140,35 @@ function sweepRoot(root: OwnerRoot): number[] {
   return swept
 }
 
-/** Verify the requesting image is still current and alive after sweeping closing jobs. */
-export function checkSignalCaller(image: OwnerImage): number[] {
+/** The requesting image's row, provided the image has not retired and is still its epoch's. */
+function currentCallerRow(image: OwnerImage): DirectoryProcess {
   if (image.retired) throw fail(ProcessErrno.SRCH, "signaling image has retired")
   const state = directoryState(image.handle)
   if (controlLoad(state.imageAdmission) !== image.generation)
     throw fail(ProcessErrno.SRCH, "signaling image is no longer current")
-  const swept = sweepRoot(image.root)
+  return state
+}
+
+function checkCallerAlive(image: OwnerImage, state: DirectoryProcess): void {
   if (readOutcome(state.signals.outcome)) throw fail(ProcessErrno.SRCH, "process has exited")
   if (commandTransferFailed(image.commandTransfer))
     throw fail(ProcessErrno.SRCH, "command transfer cleanup failed")
+}
+
+/** Verify the requesting image is still current and alive after sweeping closing jobs. */
+export function checkSignalCaller(image: OwnerImage): number[] {
+  const state = currentCallerRow(image)
+  const swept = sweepRoot(image.root)
+  checkCallerAlive(image, state)
   return swept
+}
+
+/**
+ * Verify the requesting image is still current and alive without sweeping closing jobs, for a
+ * request that reads or changes only the image's own state.
+ */
+export function checkImageCaller(image: OwnerImage): void {
+  checkCallerAlive(image, currentCallerRow(image))
 }
 
 function findLiveTarget(handle: DirectoryHandle, pid: number): DirectoryProcess {

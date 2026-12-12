@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { ProcessABI } from "../proc/abi.js"
-import { Signal } from "../proc/types.js"
+import { ProcessErrno, ProcessError, Signal } from "../proc/types.js"
 import { TestVfs } from "./vfs-test-fs.js"
 import { TaggedCells, controlLoad } from "../proc/control.js"
 import { outcomeWord, readOutcome } from "../proc/outcome.js"
@@ -352,6 +352,7 @@ test("a spawned child inherits the parent's mask with default dispositions", () 
 function processABI(
   signalClaim: SignalClaim = SignalClaim.MAIN,
   kill?: (pid: number, signal: number) => void,
+  ownerMask?: (pid: number, how: number, set?: bigint) => bigint,
 ) {
   const signals = transport()
   const memory = new WebAssembly.Memory({ initial: 1 })
@@ -380,6 +381,7 @@ function processABI(
       killJob: unused,
       jobOf: unused,
       defaultSignal: unused,
+      ...(ownerMask ? { signalMask: ownerMask } : {}),
     },
   })
   return { abi, signals, words: new BigUint64Array(memory.buffer), descriptors }
@@ -431,22 +433,54 @@ const MASK_IN = 8
 const MASK_OUT = 16
 const SIGINFO_OUT = 64
 
-test("a thread image's mask blocks every catchable signal and cannot unblock one", () => {
-  const thread = processABI(SignalClaim.PROCESS_WIDE)
+// A thread image keeps its own mask in the process owner: the image sends every operation there,
+// including a read, and never touches the process's cells, which its main image owns.
+test("a thread image's mask operations all go to its owner and leave the process mask", () => {
+  const SIGPIPE = 13
+  const NO_DISPATCH = 0x100
+  const calls: (readonly [number, number, bigint | undefined])[] = []
+  let own = set(SIGPIPE)
+  const thread = processABI(SignalClaim.PROCESS_WIDE, undefined, (pid, how, value) => {
+    calls.push([pid, how, value])
+    const previous = own
+    if (value !== undefined) own = value
+    return previous
+  })
   try {
     const mask = (how: number, value?: bigint) => {
       if (value !== undefined) thread.words[MASK_IN / 8] = value
       return thread.abi.imports.signal_mask!(how, value === undefined ? 0 : MASK_IN, MASK_OUT)
     }
     expect(mask(BLOCK)).toBe(0)
-    expect(thread.words[MASK_OUT / 8]).toBe(CATCHABLE_SIGNALS_MASK)
-    expect(mask(BLOCK, set(SIGUSR1))).toBe(0)
-    expect(mask(SETMASK, CATCHABLE_SIGNALS_MASK)).toBe(0)
-    expect(mask(UNBLOCK, set(SIGKILL))).toBe(0)
-    expect(mask(UNBLOCK, set(SIGUSR1))).toBe(EINVAL)
-    expect(mask(SETMASK, set(SIGUSR1))).toBe(EINVAL)
+    expect(thread.words[MASK_OUT / 8]).toBe(set(SIGPIPE))
+    expect(mask(SETMASK, 0n)).toBe(0)
+    expect(thread.words[MASK_OUT / 8]).toBe(set(SIGPIPE))
+    expect(mask(UNBLOCK | NO_DISPATCH, set(SIGUSR1))).toBe(0)
+    expect(mask(BLOCK, set(SIGUSR1, SIGKILL))).toBe(0)
+    expect(calls).toEqual([
+      [1, BLOCK, undefined],
+      [1, SETMASK, 0n],
+      [1, UNBLOCK, set(SIGUSR1)],
+      [1, BLOCK, set(SIGUSR1, SIGKILL)],
+    ])
+    // An unknown `how` with a set fails before the owner hears of it.
+    expect(mask(SETMASK + 5, set(SIGUSR1))).toBe(EINVAL)
+    expect(calls.length).toBe(4)
     // The process's own mask, which its main image owns, never changes.
     expect(signalMask(thread.signals.signalState)).toBe(0n)
+  } finally {
+    thread.descriptors.dispose()
+  }
+})
+
+test("a thread image returns the owner's refusal of a mask change", () => {
+  const thread = processABI(SignalClaim.PROCESS_WIDE, undefined, () => {
+    throw new ProcessError(ProcessErrno.SRCH, "image is no longer current")
+  })
+  try {
+    thread.words[MASK_IN / 8] = set(SIGUSR1)
+    expect(thread.abi.imports.signal_mask!(BLOCK, MASK_IN, MASK_OUT)).toBe(-ProcessErrno.SRCH)
+    expect(thread.words[MASK_OUT / 8]).toBe(0n)
   } finally {
     thread.descriptors.dispose()
   }

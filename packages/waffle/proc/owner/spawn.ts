@@ -163,6 +163,11 @@ export interface OwnerImage {
   /** Per-lane park word woken on owner signal delivery and image retirement, cleared before `image-settled`. */
   park?: Int32Array
   retired: boolean
+  /**
+   * A shared secondary's own signal mask, present only for a thread of a process row. Set from
+   * its creator's mask at admission and changed only by the thread's own `signal_mask` calls.
+   */
+  signalMask?: bigint
   forkReservation?: OwnerForkReservation
   activeChildContext?: OwnerActiveChildContext
 }
@@ -780,7 +785,12 @@ export function prepareSpawnResources(
 function prepare(image: OwnerImage, raw: unknown): PreparedSpawn {
   const parent = checkSource(image)
   // Copy and check the whole request before enrolling anything, so no later read can throw.
-  const request = checkedRequest(raw)
+  const checked = checkedRequest(raw)
+  // A thread with its own mask passes it when the request names none; an explicit mask wins.
+  const request =
+    checked.signalMask === undefined && image.signalMask !== undefined
+      ? { ...checked, signalMask: image.signalMask }
+      : checked
   const processKind = checkedProcessKind(request.processKind)
   const selector = request.job
   if (!Number.isInteger(selector) || selector < -1)
