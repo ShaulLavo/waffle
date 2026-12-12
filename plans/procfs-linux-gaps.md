@@ -17,19 +17,6 @@ process open its own `comm` for writing, route the write to the owner, which cut
 and sets the image record's `comm` as `PR_SET_NAME` would, and fail `EINVAL` for any other
 process's.
 
-## CPU times are zeros
-
-`stat`'s `utime`, `stime`, `cutime` and `cstime` are 0, and so are the page-fault counters, so
-`ps` and `top` show 0% CPU and `TIME` 0:00 for every process. Linux reads them from the task's
-scheduler accounting (`task_cputime_adjusted` in `array.c`). Waffle's processes run on their own
-Workers, and nothing measures their CPU use. Fix: the owner records each process's run time when
-it reports a wait or an exit, in a row word that `stat` reads. Run time across a Worker is wall
-time minus the time parked in a wait, which is an estimate; record which one it is in `docs/vfs.md`.
-The machine-wide files share the gap: `/proc/stat`'s CPU lines and `uptime`'s idle time count
-every CPU as idle since boot, and `loadavg` reports load averages of 0. Once processes have run
-times, `stat` sums them per CPU slot, and `loadavg` samples the running count on the kernel clock
-with Linux's exponential decay (`kernel/sched/loadavg.c`).
-
 ## Every process counts one thread
 
 `stat`'s `num_threads` is 1, and `status` prints no `Threads:` line. Linux counts the thread
@@ -67,3 +54,10 @@ Unassigned follow-up. The current `packages/procps` host commands read a copied 
 They do not read `/proc` and reject `ps -t` and `ps -o tty`. Replace that package with upstream
 procps-ng running as a guest. Check its output against the Linux commands, including
 `ps -t pts/0` after acquiring and detaching a controlling terminal.
+
+## State letters for a blocked process
+
+The procfs state-reporting work still needs to distinguish an ordinary interruptible wait from
+a running task in per-process `stat` and `status`. The job-control state does not track those
+waits. The kernel can already observe a guest's park lane for load accounting. A state change
+needs tests for shared thread groups, wake, exit and rerender during a read.

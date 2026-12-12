@@ -68,9 +68,14 @@ export const ParkLaneWord = objectFreeze({
    * `0`. The process owner's stop quorum reads one per image.
    */
   STOP_ACK: WAIT_WORD + WAIT_REGISTRATION_WORDS,
+  /** Cumulative active ticks for this image, sampled before a park and at exit. */
+  USER_TICKS: WAIT_WORD + WAIT_REGISTRATION_WORDS + 1,
+  /** The executing filesystem lane ID, negated during a park. An inactive image stores zero. */
+  ACTIVITY: WAIT_WORD + WAIT_REGISTRATION_WORDS + 2,
 } as const)
 
-const PARK_LANE_WORDS = ParkLaneWord.STOP_ACK + 1
+export const IMAGE_INACTIVE = 0
+const PARK_LANE_WORDS = ParkLaneWord.ACTIVITY + 1
 export const PARK_LANE_BYTES = PARK_LANE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT
 
 /**
@@ -84,6 +89,12 @@ export const PermitState = objectFreeze({
   REVOKED: 2,
   ENTERED: 3,
 } as const)
+
+/** Each image has one writer and a distinct park lane, even across exec. */
+export function parkLaneUserTicks(lane: SharedArrayBuffer): Int32Array {
+  const offset = ParkLaneWord.USER_TICKS * Int32ArrayConstructor.BYTES_PER_ELEMENT
+  return new Int32ArrayConstructor(lane, offset, 1)
+}
 
 /** The image's job-stop acknowledgement cell in `lane`. */
 export function parkLaneStopAck(lane: SharedArrayBuffer): Int32Array {

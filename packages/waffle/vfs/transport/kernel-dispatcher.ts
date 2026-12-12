@@ -27,6 +27,7 @@ import {
   callersEqual,
   cloneCaller,
   idleLane,
+  executionCounts,
   interruptRequest,
   isValidRequestIncarnation,
   resetLaneControlForAttach,
@@ -122,7 +123,7 @@ export interface AttachLaneOptions {
   readonly generation?: number | undefined
   /** Context shared descriptor slot table to attach and hydrate before acknowledging attach. */
   readonly slotTable?: SharedArrayBuffer | undefined
-  /** Per-Worker 4-byte park word woken on replies, frames, watches, and owner loss. */
+  /** The whole executing image park lane, or just a wake word for a non-guest lane. */
   readonly park?: SharedArrayBuffer | undefined
 }
 
@@ -741,6 +742,16 @@ export class VfsKernelDispatcher {
       }
     }
     state.port?.close()
+  }
+
+  executionCounts() {
+    return executionCounts(
+      this.attached.values(),
+      (lane) =>
+        !lane.authority &&
+        this.canAdmit(lane) &&
+        this.processTable.isIncarnationAlive(lane.baseContext, lane.baseGeneration),
+    )
   }
 
   private canAdmit(state: AttachedLaneState): boolean {

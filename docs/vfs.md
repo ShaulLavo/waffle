@@ -280,8 +280,10 @@ its parent reaps it.
 
 Between `fork()` and `exec` or exit, a child can read `/proc/self` and its own `/proc/<pid>`
 files. The child inherits its parent's process group and session. Other processes cannot look
-up the reserved pid. It joins the directory listing when the process owner publishes it at
-exec or exit.
+up the reserved pid. Until `exec` or exit, the child runs in the parent's execution image.
+That image's clock still charges the parent for unparked time. The child's `utime` and
+`cutime` read zero during this interval. The child joins the directory listing at `exec` or
+exit. After `exec`, its own image reports CPU time starting from zero.
 
 `status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
 the process's row. The state is one of:
@@ -319,7 +321,15 @@ size in 64 KiB pages to estimate `rss`, since browsers do not report physical re
 [gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
 An image with no memory sample and a zombie report zero pages.
 
-`stat` reports CPU times and page faults as 0. Each process counts as one
+`utime` estimates active wall time. Each executing image reports time since entry minus time
+parked in synchronous waits, in 100 ticks per second. The process adds its threads' reports and
+keeps them across `exec`. A new report arrives when the image parks or exits, so a busy loop
+can run ahead of the displayed value. The browser can also pause execution outside a wait, which
+counts toward the estimate. An asynchronous JavaScript adapter awaiting a promise after
+entry counts as active too. `cutime` includes children the process reaped by waiting, along with
+their reaped descendants. A peek or an automatic reap adds nothing. Browsers expose no separate
+kernel CPU time, so `stime` and `cstime` are always zero. Page fault counts are zero too.
+Each process counts as one
 thread. For a process with a controlling terminal, `stat` reports the device number of
 `/dev/pts/N` as `tty_nr` and the terminal's foreground process group as `tpgid`. Without a
 controlling terminal these fields read 0 and -1. `comm` has Linux's mode 0644,
@@ -330,11 +340,19 @@ The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`
 from the following sources.
 
 - `uptime`, `stat`'s CPU lines and its `btime` use the same kernel clock as process start times,
-  so `ps` computes the same start from `btime` and a process's start ticks. Nothing measures CPU
-  use yet, so every CPU counts as idle since boot.
-- `loadavg` reports load averages of 0, and counts running and listed processes from the process
-  rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
-  has run a process for; pids are issued in order and never reused, so it never goes down.
+  so `ps` computes the same start from `btime` and a process's start ticks. Each process slot contributes
+  its active ticks to one virtual CPU, even after reap. The idle estimate subtracts those ticks
+  from that CPU's uptime. The total CPU line sums the per-CPU ticks.
+- `loadavg` samples runnable guest tasks every five seconds and reports the one-, five- and
+  fifteen-minute averages with Linux's exponential decay. A delayed sample uses the current
+  count for the elapsed intervals. The current numerator and `stat`'s `procs_running` count
+  each executing thread once. A synchronous wait, including a blocked network call, stops
+  that thread contributing to load. A guest reading these files waits for the filesystem
+  reply, so the running count can be zero even for the reader. An asynchronous adapter
+  waiting on a JavaScript promise still counts as runnable. A process with no active guest,
+  including a page-hosted command root, counts once in the denominator only. The last pid,
+  which `stat` also reports as `processes`, is the highest pid the kernel has run a process
+  for. The kernel issues pids in order and never reuses them.
 - `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a

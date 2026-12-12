@@ -106,6 +106,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       cmdline: new Uint8Array(0),
       started: 0,
       memoryPages: 0,
+      userTicks: 0,
+      childTicks: 0,
       terminal: undefined,
       fds: [],
     }
@@ -113,6 +115,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [7],
         lastPid: () => 0,
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: () => 7,
         getProcess: (pid) => (pid === 7 ? proc : undefined),
       },
@@ -159,6 +164,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           cmdline: enc.encode("app\0--flag\0"),
           started: 0,
           memoryPages: 0,
+          userTicks: 0,
+          childTicks: 0,
           terminal: undefined,
           exePath: enc.encode("/app.wasm"),
           fds: [{ fd: 0, access: "read", label: enc.encode("/dev/null") }],
@@ -169,6 +176,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from(procs.keys()),
         lastPid: () => 0,
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) => (alive ? procs.get(pid) : undefined),
       },
@@ -650,6 +660,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => [99],
         lastPid: () => 0,
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 99 && !procGone
@@ -668,6 +681,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
                 exePath: enc.encode("/bin.wasm"),
                 started: 0,
                 memoryPages: 0,
+                userTicks: 0,
+                childTicks: 0,
                 terminal: undefined,
                 fds: [],
               }
@@ -781,6 +796,9 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       {
         listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
         lastPid: () => 0,
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid >= 1 && pid <= 260
@@ -799,6 +817,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
                 exePath: enc.encode("/bin/p"),
                 started: 0,
                 memoryPages: 0,
+                userTicks: 0,
+                childTicks: 0,
                 terminal: undefined,
                 fds: [],
               }

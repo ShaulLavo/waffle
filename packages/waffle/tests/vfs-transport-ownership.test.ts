@@ -555,6 +555,9 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       {
         listPids: () => [42],
         lastPid: () => 0,
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 42
@@ -572,6 +575,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
                 cmdline: enc.encode("sh"),
                 exePath: enc.encode("/bin/sh"),
                 memoryPages: 0,
+                userTicks: 0,
+                childTicks: 0,
                 terminal: undefined,
                 started: 0,
                 fds: [],

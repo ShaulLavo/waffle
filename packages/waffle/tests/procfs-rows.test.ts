@@ -483,6 +483,7 @@ test("an open /proc file follows its pid across exec: a ranged read shows the ne
 test("a row that changes while /proc renders it renders again from one capture", async () => {
   const k = await kernel()
   const source = new ProcfsSource(k.table)
+  cleanup.push(() => source.clear())
   await source.setDirectory(ROOT, k.rows.directory)
   const contexts = k.table.getProcess.bind(k.table)
   let writes = 0
@@ -504,6 +505,7 @@ test("a row that changes while /proc renders it renders again from one capture",
 test("a row reaped while /proc renders it answers no process", async () => {
   const k = await kernel()
   const source = new ProcfsSource(k.table)
+  cleanup.push(() => source.clear())
   await source.setDirectory(ROOT, k.rows.directory)
   k.rows.exit(k.child)
   const contexts = k.table.getProcess.bind(k.table)
@@ -535,6 +537,7 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   const k = await kernel()
   const left = new Map<number, ProcIdentity>()
   const source = new ProcfsSource(k.table, left)
+  cleanup.push(() => source.clear())
   await source.setDirectory(ROOT, k.rows.directory)
   await k.table.exitProcess(FIRST)
   k.rows.exit(k.child)
@@ -583,6 +586,7 @@ async function ownerForkReserve() {
   controlStore(directoryState(env.image.handle).context, 0, sh)
   const left = new Map<number, ProcIdentity>()
   const source = new ProcfsSource(table, left)
+  cleanup.push(() => source.clear())
   await source.setDirectory(env.root.pid, env.root.directory)
   const launched: OwnerLaunchPayload[] = []
   /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
@@ -637,6 +641,7 @@ test("a live thread row cannot retain a departed context's identity", async () =
   k.rows.bindContext(thread, SECOND)
   const left = new Map<number, ProcIdentity>()
   const source = new ProcfsSource(k.table, left)
+  cleanup.push(() => source.clear())
   await source.setDirectory(ROOT, k.rows.directory)
   await k.table.exitProcess(SECOND)
   expect(left.has(SECOND)).toBe(false)
@@ -893,6 +898,7 @@ test("a reaped process's open file finishes its render, and a new render fails E
 test("a root dropped while the row reader first loads stays dropped", async () => {
   const k = await kernel()
   const source = new ProcfsSource(k.table)
+  cleanup.push(() => source.clear())
   const mapped = source.setDirectory(ROOT, k.rows.directory)
   await source.setDirectory(ROOT, null)
   await mapped

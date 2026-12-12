@@ -9,6 +9,7 @@ import { startFailure, spawnError } from "./start-failure.js"
 import { describeStartError } from "./start-diagnostic.ts"
 import {
   collectDirectoryProcess,
+  collectWaitedProcess,
   collectDirectoryJob,
   directoryJobIdentity,
   directoryProcesses,
@@ -356,7 +357,7 @@ export class WorkerProcessBroker {
           if (!binding) return true
           const handle = bindingHandle(binding)
           try {
-            if (consume) collectDirectoryProcess(handle)
+            if (consume) collectWaitedProcess(handle)
             else directoryState(handle)
             return true
           } catch (error) {
