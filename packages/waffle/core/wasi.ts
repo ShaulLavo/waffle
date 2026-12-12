@@ -1,5 +1,6 @@
 import { WasmForkImport, WasmImportModule, WasmJsKind } from "../memory/wasm-format.js"
 import { SeekWhence } from "./seek-whence.js"
+import { RelaySlotChanged } from "./relay/endpoint.js"
 import { FIRST_PREOPEN_FD } from "./fd-numbering.js"
 import {
   RIGHTS_ALL,
@@ -61,6 +62,7 @@ import {
   DescriptorTable,
   OpenDescription,
   MAX_DESCRIPTOR,
+  type Descriptor,
   type Resource,
   type Stream,
 } from "./descriptors.js"
@@ -205,6 +207,7 @@ export class Wasi {
   readonly descriptors = new DescriptorTable()
   readonly state: WasiState
   private readonly filesystem: Readonly<FilesystemImports>
+  private inImport = false
   /** How the guest's kernel waits end; the descriptor table takes it once the guest starts. */
   private readonly guestWait: LockWaitControl | undefined
   private importedMemory?: WebAssembly.Memory
@@ -596,6 +599,8 @@ export class Wasi {
   private wrap(name: string, fn: (...args: never[]) => number | void) {
     const trace = this.opts.trace
     const call = (args: never[]) => {
+      const outer = this.inImport
+      this.inImport = true
       try {
         const result = fn(...args)
         if (trace) trace(`${name}(${args.join(", ")}) = ${result}`)
@@ -607,6 +612,8 @@ export class Wasi {
           encoder.encode(`[wasi] ${name} failed: ${String(err)}\n`),
         )
         return EIO
+      } finally {
+        this.inImport = outer
       }
     }
     return (...args: never[]) => {
@@ -614,9 +621,12 @@ export class Wasi {
       if (name === "proc_exit" && this.descriptors.inForkChild) {
         throw new Error("wasi_snapshot_preview1.proc_exit is forbidden in fork child mode")
       }
-      // One guest call, run again while another thread replaced a descriptor it named before it
-      // changed state (`CallScope`): a refusal must reach the rerun as the errno it answers.
-      return this.descriptors.rerunReplaced(call, args)
+      // A signal handler can enter another import before its caller returns. In particular
+      // an import with no descriptor must never inherit the interrupted operation's grants.
+      if (this.inImport && this.opts.fs.descriptorControl) {
+        return this.opts.fs.descriptorControl.withGrantRights([], () => call(args))
+      }
+      return call(args)
     }
   }
 
@@ -1024,6 +1034,9 @@ export class Wasi {
     // even though there are no bytes to place at EOF on an append descriptor.
     if (empty) return count === 1 && at === null ? this.opts.fs.write(file.handle, chunks) : 0
     if (at !== null) return this.opts.fs.write(file.handle, chunks, at)
+    // The kernel chooses append or cursor placement under the acquired description's lock.
+    // A guest-side flag read could belong to a slot replaced before WRITE arrives.
+    if (this.opts.fs.descriptorControl) return this.opts.fs.write(file.handle, chunks)
     const liveFlags = this.opts.fs.getFileFlags?.(file.handle)
     const isAppend = liveFlags !== undefined ? (liveFlags & FDFLAG_APPEND) !== 0 : file.append
     if (isAppend) {
@@ -1046,11 +1059,30 @@ export class Wasi {
     right: bigint,
     operation: (resource: Resource, ...args: Args) => number,
   ): (fd: number, ...args: Args) => number {
-    return (fd, ...args) => {
+    return (fd, ...args) => this.runDescriptorCall(fd, right, operation, args)
+  }
+
+  private runDescriptorCall<Args extends unknown[]>(
+    fd: number,
+    right: bigint,
+    operation: (resource: Resource, ...args: Args) => number,
+    args: Args,
+  ): number {
+    let stale: Descriptor | undefined
+    for (;;) {
       const entry = this.descriptors.get(fd)
-      if (!entry) return EBADF
+      if (!entry || entry === stale) return EBADF
       if ((entry.rightsBase & right) !== right) return ENOTCAPABLE
-      return this.descriptors.withGrantRight(entry, right, () => operation(entry.resource, ...args))
+      try {
+        return this.descriptors.withGrantRight(entry, right, () =>
+          operation(entry.resource, ...args),
+        )
+      } catch (error) {
+        // Only a refused relay acquisition needs a new view. After admission even a
+        // blocked transfer keeps its original description until it completes.
+        if (!(error instanceof RelaySlotChanged)) throw error
+        stale = entry
+      }
     }
   }
 

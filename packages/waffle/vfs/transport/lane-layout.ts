@@ -91,19 +91,23 @@ export const WORD_WATCH_KICK_ARMED = 36
 /**
  * The WASI rights a request runs under: up to `GRANT_REQUIREMENT_SLOTS` requirements from
  * `WORD_GRANT_REQUIREMENTS`, `GrantRequirementWord.STRIDE` words each. A requirement names a
- * descriptor slot, its incarnation (`0`: any) and the rights the slot's exact grant must hold
+ * descriptor and the rights its exact grant must hold
  * (`GRANT_RIGHT_NONE`: unused). The kernel checks every requirement when it starts serving the
  * request. With `GRANT_RIGHT_ANY_OF` set, any one of the named rights suffices.
  */
 export const WORD_GRANT_REQUIREMENTS = 37
 export const GrantRequirementWord = objectFreeze({
   FD: 0,
-  INCARNATION: 1,
-  RIGHT_LO: 2,
-  RIGHT_HI: 3,
-  STRIDE: 4,
+  RIGHT_LO: 1,
+  RIGHT_HI: 2,
+  STRIDE: 3,
 } as const)
 export const GRANT_REQUIREMENT_SLOTS = 2
+/** The kernel lends the call its slots, taking references before a slot disappears.
+ * The guest clears this word on return and rings the doorbell only for retained references. */
+export const WORD_CALL_HOLD =
+  WORD_GRANT_REQUIREMENTS + GRANT_REQUIREMENT_SLOTS * GrantRequirementWord.STRIDE
+export const CallHold = objectFreeze({ NONE: 0, BORROWED: 1, RETAINED: 2 } as const)
 /** The rights word of an unused requirement. */
 export const GRANT_RIGHT_NONE = 0n
 /** Rights-word flag: any one of the named rights authorizes the request (rights use bits 0-33). */
@@ -298,13 +302,14 @@ export const VfsOpcode = {
   RESERVE_FD: 78,
   /**
    * Serve one nonblocking operation on an endpoint the calling realm cannot map: the endpoint the
-   * caller's slot `arg0` binds at incarnation `arg2`, which the kernel reaches for the lane that
-   * installed it (a pipe end's ring, or a synthetic file's offset cell). `flags` is the
+   * call holds for `arg0`, or the live slot when unscoped. If the held entry differs from
+   * incarnation `arg2`, the kernel returns `ESTALE` before transfer so the caller can select
+   * the new endpoint. The lane that installed it supplied the ring or shared offset. `flags` is the
    * `EndpointIoOp`; the slot's exact grant must hold its right: `RIGHT_FD_READ`, `RIGHT_FD_WRITE`,
    * `RIGHT_POLL_FD_READWRITE`, `RIGHT_FD_SEEK`, or for `TELL` either `RIGHT_FD_TELL` or
    * `RIGHT_FD_SEEK`. On a pipe end `READ` reads at most `arg1` bytes into the reply payload,
    * `WRITE` writes the request payload, and `res` is the byte count; `POLL` replies with
-   * `EndpointReadiness` bits in `res`. A slot that is gone or replaced fails `EBADF`, a grant
+   * `EndpointReadiness` bits in `res`. An unbound or stale operand fails `EBADF`, a grant
    * without the right `ENOTCAPABLE`, a transfer that would block `EAGAIN`, and an endpoint the
    * kernel does not reach `ENOTSUP`.
    */
@@ -320,48 +325,6 @@ export const VfsOpcode = {
 
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode)
-
-/**
- * Whether a request with `opcode` and `flags` changes nothing another request can observe: it reads
- * a slot, a file's bytes at an offset, a directory page by cookie or the namespace. Every other
- * request is a side effect. A switch rather than a module-level set, so bundles that never classify
- * requests, such as the kernel Worker, drop it.
- */
-function readOnlyRequest(opcode: number, flags: number): boolean {
-  switch (opcode) {
-    case VfsOpcode.FSTAT:
-    case VfsOpcode.PREAD:
-    case VfsOpcode.GETCWD:
-    case VfsOpcode.SYSTEM_INFO:
-    case VfsOpcode.POLL:
-    case VfsOpcode.READDIR_FD:
-    case VfsOpcode.PROBE:
-    case VfsOpcode.REALPATH:
-    case VfsOpcode.STAT_AT:
-    case VfsOpcode.READLINK_AT:
-    case VfsOpcode.ACCESS_AT:
-    case VfsOpcode.DESCRIBE_SLOT:
-      return true
-    case VfsOpcode.FCNTL_FD:
-      return flags === FcntlFdCmd.F_GETFD || flags === FcntlFdCmd.F_GETFL
-    case VfsOpcode.ENDPOINT_IO:
-      return flags === EndpointIoOp.POLL || flags === EndpointIoOp.TELL
-    default:
-      return false
-  }
-}
-
-/**
- * Whether a completed request with `opcode` and `flags` that answered `errno` may have changed
- * state another request can observe (a file's bytes or offset, the namespace, a slot, a lock). A
- * request that failed acted on nothing, except `CLOSE_MANY`, which closes every slot it can before
- * it answers the first failure. A call whose requests changed nothing can run again from the
- * start and answer as if it began later.
- */
-export function requestChangedState(opcode: number, flags: number, errno: number): boolean {
-  if (errno !== ERRNO_NONE && opcode !== VfsOpcode.CLOSE_MANY) return false
-  return !readOnlyRequest(opcode, flags)
-}
 
 /** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
 export const READDIR_HAS_MORE_BIT = 1n << 32n

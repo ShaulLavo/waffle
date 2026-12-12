@@ -40,22 +40,11 @@ import {
 } from "./fixtures/sibling-guests.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 
-// Main renumbers a fresh descriptor onto the number its thread keeps using. Each renumber
-// replaces the slot at that number, so the thread's call names the old slot or the new one, as
-// Linux's fdget binds a call to whichever description the number held when the call began. A
-// call that resolved the number before a renumber and reached the kernel after it must run on
-// the new slot, never fail EBADF: the number was open the whole time.
-//
-// A replaced call runs again at most `REPLACED_CALL_ATTEMPTS` times; past that it answers EBADF.
-// Main renumbers again only once the thread finished a call since main last looked, so one call
-// loses to at most two renumbers (three attempts) however slowly the host runs it. A fixed pause
-// between renumbers is not enough: on a loaded host one request outlasts many pauses, and every
-// rerun can lose again.
+// Main replaces the thread's descriptor back to back. Each call must finish on the
+// description it acquired, however many times the number changed in the meantime.
 
 const RENUMBERS = 120
 const CREATES = 200
-/** How often main, waiting for the thread's next call, looks again whether the thread is done. */
-const PROGRESS_RECHECK_NS = 1_000_000
 /** Answer slots. */
 const MAIN_FAILED = 0
 const SUCCEEDED = 1
@@ -75,9 +64,6 @@ const EVENT_ERROR = 8
 const THREAD_NAME = 2432
 const LETTERS = 26
 const LETTER_A = "a".charCodeAt(0)
-/** The thread's finished calls, and the count main last renumbered after. */
-const CALLS = 2448
-const SEEN = 2452
 const SEEK_SET = 0
 /** Descriptors the open count probes: every one the test opens is below this. */
 const PROBED_FDS = 64
@@ -103,22 +89,8 @@ const openAt = (path: number, oflags: number, rights: bigint, out: number) =>
 const countFailure = (expression: string) =>
   `(if ${expression} (then (i32.store (i32.const ${answer(MAIN_FAILED)}) (i32.add ${loaded(answer(MAIN_FAILED))} (i32.const 1)))))`
 
-/** Main waits until the thread finished a call since main's last renumber, or is done. */
-const awaitProgress = `(block $moved (loop $progress
-    (br_if $moved (i32.ne (i32.atomic.load (i32.const ${CALLS})) ${loaded(SEEN)}))
-    (br_if $moved (i32.atomic.load (i32.const ${DONE})))
-    (drop (memory.atomic.wait32 (i32.const ${CALLS}) ${loaded(SEEN)} (i64.const ${PROGRESS_RECHECK_NS})))
-    (br $progress)))
-  (i32.store (i32.const ${SEEN}) (i32.atomic.load (i32.const ${CALLS})))`
-
-/** The thread counts a finished call and wakes main. */
-const progressed = `(drop (i32.atomic.rmw.add (i32.const ${CALLS}) (i32.const 1)))
-  (drop (memory.atomic.notify (i32.const ${CALLS}) (i32.const 1)))`
-
-/** After the thread's next call, open the target again and renumber it onto the thread's number. */
 const renumberOnce = (oflags: number, rights: bigint) =>
   [
-    awaitProgress,
     countFailure(openAt(PATHS, oflags, rights, SECOND_FD)),
     countFailure(`(call $fd_renumber ${loaded(SECOND_FD)} ${loaded(MAIN_FD)})`),
   ].join("\n")
@@ -241,7 +213,6 @@ for (const family of FAMILIES) {
         (block $stopped (loop $call
           ${family.call}
           ${tally}
-          ${progressed}
           (if (i32.eqz (local.get $i)) (then ${set(READY)}))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br_if $stopped (i32.atomic.load (i32.const ${GO})))
@@ -285,20 +256,17 @@ function creatingRace(create: string): Promise<unknown> {
       (i32.store8 (i32.const ${THREAD_NAME + 1}) ${letter(`(i32.rem_u (local.get $i) (i32.const ${LETTERS}))`)})
       ${create}
       ${tally}
-      ${progressed}
       (if (i32.eqz (local.get $i)) (then ${set(READY)}))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $create)))`,
   )
 }
 
-test("a mkdir racing renumbers of its directory runs once: none fails EBADF or EEXIST", async () => {
-  const exit = await creatingRace(
-    `(local.set $r (call $path_create_directory (local.get $arg) (i32.const ${THREAD_NAME}) (i32.const 2)))`,
-  )
+/** Every name is new, so EEXIST would mean an operation ran twice. Both calls
+ * must succeed for every name and leave the same number of open descriptors. */
+function expectEveryCreate(exit: unknown): void {
   expect(exit).toMatchObject({ kind: "exited", code: 0 })
   const [mainFailed, succeeded, badDescriptor, other, opened] = guests.answers(5)
-  // Every name is new, so an EEXIST could only come from running a mkdir that already happened.
   expect({ mainFailed, succeeded, badDescriptor, other, opened }).toEqual({
     mainFailed: 0,
     succeeded: CREATES,
@@ -307,6 +275,13 @@ test("a mkdir racing renumbers of its directory runs once: none fails EBADF or E
     opened: 0,
   })
   expect(guests.word(answer(OPEN_AFTER))).toBe(guests.word(answer(OPEN_BEFORE)))
+}
+
+test("a mkdir racing renumbers of its directory runs once: none fails EBADF or EEXIST", async () => {
+  const exit = await creatingRace(
+    `(local.set $r (call $path_create_directory (local.get $arg) (i32.const ${THREAD_NAME}) (i32.const 2)))`,
+  )
+  expectEveryCreate(exit)
 })
 
 test("an exclusive create racing renumbers of its directory never runs again once it created", async () => {
@@ -315,12 +290,5 @@ test("an exclusive create racing renumbers of its directory never runs again onc
       (i32.const ${O_CREAT | O_EXCL}) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const ${THREAD_FD})))
     (if (i32.eqz (local.get $r)) (then (drop (call $fd_close ${loaded(THREAD_FD)}))))`,
   )
-  expect(exit).toMatchObject({ kind: "exited", code: 0 })
-  const [mainFailed, succeeded, badDescriptor, other, opened] = guests.answers(5)
-  // A replacement after the file was created refuses the open's later requests: the call fails
-  // EBADF rather than create again, which would answer EEXIST for a name that was new, and keeps
-  // no descriptor for the file it made.
-  expect({ mainFailed, other, opened }).toEqual({ mainFailed: 0, other: 0, opened: 0 })
-  expect(succeeded! + badDescriptor!).toBe(CREATES)
-  expect(guests.word(answer(OPEN_AFTER))).toBe(guests.word(answer(OPEN_BEFORE)))
+  expectEveryCreate(exit)
 })

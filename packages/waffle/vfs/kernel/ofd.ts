@@ -57,6 +57,7 @@ import {
   type PipeRingBinding,
 } from "./endpoint-holds.js"
 import type { FifoEnd } from "./fifo.js"
+import { statusFlags } from "./ofd-metadata.js"
 import { slotMetaForResource } from "./ofd-slot-meta.js"
 export {
   FD_RIGHT_IOCTL,
@@ -107,10 +108,6 @@ export function openRightsForAccess(
   if (access === OpenAccess.WRITE || access === OpenAccess.READWRITE) rights |= FD_RIGHT_WRITE
   return rights
 }
-
-const STATUS_FLAG_RDONLY = 0x0
-const STATUS_FLAG_WRONLY = 0x1
-const STATUS_FLAG_RDWR = 0x2
 
 export { OfdResourceKind }
 
@@ -392,6 +389,15 @@ export class CanonicalOfd {
   }
 }
 
+/** A lane borrows the actual entries so narrowing a live grant is visible at every check.
+ * Before removing a borrowed slot, the table asks whether the call still needs a reference. */
+export interface DescriptorBorrow {
+  readonly entries: readonly ProcessFdEntry[]
+  readonly retained: boolean
+  lookup(fd: number): ProcessFdEntry | undefined
+  promote(): void
+}
+
 export interface ProcessFdEntry {
   readonly fd: number
   readonly slotId: bigint
@@ -506,13 +512,6 @@ export interface FdSlotReservation {
   release(): void
 }
 
-function accessStatusBits(ofd: CanonicalOfd): number {
-  const access = ofd.access
-  if (access === OpenAccess.READ) return STATUS_FLAG_RDONLY
-  if (access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
-  return STATUS_FLAG_RDWR
-}
-
 /** A duplicate is never itself a preopen: preopen discovery belongs to the announced slot. */
 function withoutPreopen(grant: SlotGrant): SlotGrant {
   if (grant.preopen === undefined) return grant
@@ -546,6 +545,7 @@ export class ProcessFdTable {
   readonly lockOwnerPid: number
 
   private readonly entries = new Map<number, ProcessFdEntry>()
+  private readonly borrowers = new Set<DescriptorBorrow>()
   private readonly reserved = new Set<number>()
   /** Fds reserved for the process's lifetime (its host-call descriptor); never allocated. */
   private readonly lifetimeReserved = new Set<number>()
@@ -720,12 +720,31 @@ export class ProcessFdTable {
     return this.entries.size
   }
 
-  get(fd: number): ProcessFdEntry | undefined {
-    return this.entries.get(fd)
+  borrow(call: DescriptorBorrow): void {
+    this.borrowers.add(call)
   }
 
-  require(fd: number, requiredRight?: bigint): ProcessFdEntry {
-    const entry = this.entries.get(fd)
+  releaseBorrow(call: DescriptorBorrow): void {
+    if (!this.borrowers.delete(call) || !call.retained) return
+    for (const { ofd } of call.entries) {
+      this.holds?.unbound(ofd)
+      this.trackReclaim(ofd.drop())
+    }
+  }
+
+  private unbound(entry: ProcessFdEntry): void {
+    for (const call of this.borrowers) {
+      if (!call.retained && call.entries.includes(entry)) call.promote()
+    }
+    this.holds?.unbound(entry.ofd)
+  }
+
+  get(fd: number, call?: DescriptorBorrow): ProcessFdEntry | undefined {
+    return call?.lookup(fd) ?? this.entries.get(fd)
+  }
+
+  require(fd: number, requiredRight?: bigint, call?: DescriptorBorrow): ProcessFdEntry {
+    const entry = this.get(fd, call)
     if (!entry || entry.ofd.isClosed) {
       throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
     }
@@ -735,19 +754,11 @@ export class ProcessFdTable {
     return entry
   }
 
-  /**
-   * Refuse a request that runs under WASI `right` unless slot `fd` (still at `incarnation`, `0`:
-   * any) holds it in its exact grant (every bit, or with `anyOf` at least one): the request is
-   * authorized when it starts, not by the coarse `FD_RIGHT_*` bits its operation checks.
-   */
-  requireWasiRight(fd: number, incarnation: number, right: bigint, anyOf = false): void {
-    const entry = this.require(fd)
-    if (incarnation !== 0 && entry.slotIncarnation !== incarnation) {
-      throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} was replaced`)
-    }
+  /** Authorize each request against the held entry's exact grant, including any narrowing. */
+  requireWasiRight(entry: ProcessFdEntry, right: bigint, anyOf = false): void {
     const held = entry.grant.base & right
     if (anyOf ? held === 0n : held !== right) {
-      throw new VfsErrnoError(Errno.ENOTCAPABLE, `Descriptor ${fd} grant lacks the right`)
+      throw new VfsErrnoError(Errno.ENOTCAPABLE, `Descriptor ${entry.fd} grant lacks the right`)
     }
   }
 
@@ -755,8 +766,9 @@ export class ProcessFdTable {
     fd: number,
     requiredRight?: bigint,
     expectedIncarnation?: number,
+    call?: DescriptorBorrow,
   ): ProcessFdEntry {
-    const entry = this.require(fd)
+    const entry = this.require(fd, undefined, call)
     if (
       expectedIncarnation !== undefined &&
       expectedIncarnation !== 0 &&
@@ -949,19 +961,8 @@ export class ProcessFdTable {
     return this.holds.releasing(held, run)
   }
 
-  /**
-   * This table's hold of the ring of the pipe end slot `fd` binds at `incarnation`, and its OFD,
-   * once the slot's exact grant holds WASI `right`: `EBADF` when the slot is gone or replaced,
-   * `ENOTCAPABLE` when its grant lacks the right, `undefined` when this table does not hold the
-   * end's ring.
-   */
-  heldRing(
-    fd: number,
-    incarnation: number,
-    right: bigint,
-  ): ({ readonly ofd: CanonicalOfd } & HeldPipeRing) | undefined {
-    this.requireWasiRight(fd, incarnation, right)
-    const ofd = this.require(fd).ofd
+  /** The ring and reservation for an authorized pipe end, including an end held by a call. */
+  heldRing(ofd: CanonicalOfd): ({ readonly ofd: CanonicalOfd } & HeldPipeRing) | undefined {
     const binding = this.ringOf(ofd)
     return binding === undefined ? undefined : { ofd, ...binding }
   }
@@ -971,36 +972,17 @@ export class ProcessFdTable {
     return this.holds?.ring(ofd) ?? this.lender?.ringOf(ofd)
   }
 
-  /**
-   * The FIFO end the caller's slot `fd` binds at `incarnation`, and its OFD, once the slot's exact
-   * grant holds WASI `right`; `undefined` for any other endpoint.
-   */
-  heldFifo(
-    fd: number,
-    incarnation: number,
-    right: bigint,
-  ): { readonly ofd: CanonicalOfd; readonly fifo: FifoEnd } | undefined {
-    this.requireWasiRight(fd, incarnation, right)
-    const ofd = this.require(fd).ofd
+  heldFifo(ofd: CanonicalOfd): { readonly ofd: CanonicalOfd; readonly fifo: FifoEnd } | undefined {
     const resource = ofd.resource
     if (resource.kind !== OfdResourceKind.PIPE_END || resource.fifo === undefined) return undefined
     return { ofd, fifo: resource.fifo }
   }
 
-  /**
-   * The synthetic file whose shared cursor the caller's slot `fd` binds at `incarnation`, once its
-   * exact grant holds `right` (any bit of it with `anyOf`); `undefined` for any other endpoint.
-   */
   heldCursor(
-    fd: number,
-    incarnation: number,
-    right: bigint,
-    anyOf: boolean,
+    ofd: CanonicalOfd,
   ):
     | { readonly ofd: CanonicalOfd; readonly cursor: SharedCursorBinding; readonly unit: number }
     | undefined {
-    this.requireWasiRight(fd, incarnation, right, anyOf)
-    const ofd = this.require(fd).ofd
     const resource = ofd.resource
     if (resource.kind !== OfdResourceKind.DEVICE || resource.cursor === undefined) return undefined
     return { ofd, cursor: resource.cursor, unit: resource.unit }
@@ -1098,7 +1080,7 @@ export class ProcessFdTable {
     if (prev) prev.ofd.unbindSlotTable(this)
     ofd.bindSlotTable(this)
     this.syncSlot(next)
-    if (prev) this.holds?.unbound(prev.ofd)
+    if (prev) this.unbound(prev)
     if (prev) this.reclaimEntry(prev)
     return targetFd
   }
@@ -1115,8 +1097,9 @@ export class ProcessFdTable {
       readonly expectedSrcIncarnation?: number
       readonly attenuateWasiBase?: bigint
     },
+    call?: DescriptorBorrow,
   ): number {
-    const src = this.requireGrant(oldFd, undefined, options?.expectedSrcIncarnation)
+    const src = this.requireGrant(oldFd, undefined, options?.expectedSrcIncarnation, call)
     const attenuate = options?.attenuateWasiBase
     const rights =
       attenuate === undefined
@@ -1219,7 +1202,7 @@ export class ProcessFdTable {
   private dropMoved(src: ProcessFdEntry): void {
     this.entries.delete(src.fd)
     src.ofd.unbindSlotTable(this)
-    this.holds?.unbound(src.ofd)
+    this.unbound(src)
     this.dirtySlots?.add(src.fd)
     this.clearSlotCell(src.fd)
     this.trackReclaim(src.ofd.drop())
@@ -1316,23 +1299,21 @@ export class ProcessFdTable {
     return { before, after: this.slotGeneration(fd) }
   }
 
-  getStatusFlags(fd: number): number {
-    const ofd = this.require(fd).ofd
-    let flags = accessStatusBits(ofd)
-    if (ofd.nonBlock) flags |= STATUS_FLAG_NONBLOCK
-    if (ofd.resource.kind === OfdResourceKind.VFS) {
-      if (ofd.resource.file.append) flags |= STATUS_FLAG_APPEND
-      if (ofd.resource.file.syncOnWrite) flags |= STATUS_FLAG_SYNC
-    }
-    return flags
+  getStatusFlags(fd: number, call?: DescriptorBorrow): number {
+    return statusFlags(this.require(fd, undefined, call).ofd)
   }
 
   /**
    * Set slot `fd`'s open file description status flags; returns the generation step the change
    * made to slot `fd` (every slot bound to the description republishes).
    */
-  setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): GenerationStep {
-    const ofd = this.requireGrant(fd, FD_RIGHT_SET_FLAGS, expectedIncarnation).ofd
+  setStatusFlags(
+    fd: number,
+    flags: number,
+    expectedIncarnation?: number,
+    call?: DescriptorBorrow,
+  ): GenerationStep {
+    const ofd = this.requireGrant(fd, FD_RIGHT_SET_FLAGS, expectedIncarnation, call).ofd
     const before = this.slotGeneration(fd)
     ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0
     if (ofd.resource.kind === OfdResourceKind.VFS) {
@@ -1463,12 +1444,15 @@ export class ProcessFdTable {
   }
 
   /**
-   * The slots of `ofd` in this table, staged or attached. Only a held endpoint's close asks, so the
-   * walk costs nothing on any other close.
+   * References to this endpoint in the process. A borrow promoted at close keeps the
+   * process's ring or terminal live after the last slot disappears.
    */
   private slotsOf(ofd: CanonicalOfd): number {
     let slots = 0
     for (const entry of this.entries.values()) if (entry.ofd === ofd) slots++
+    for (const call of this.borrowers) {
+      if (call.retained && call.entries.some((entry) => entry.ofd === ofd)) slots++
+    }
     return slots
   }
 
@@ -1642,7 +1626,7 @@ export class ProcessFdTable {
       this.dirtySlots?.add(entry.fd)
       this.clearSlotCell(entry.fd)
     }
-    for (const entry of detached) this.holds?.unbound(entry.ofd)
+    for (const entry of detached) this.unbound(entry)
     return detached
   }
 
@@ -1659,7 +1643,7 @@ export class ProcessFdTable {
       this.dirtySlots?.add(entry.fd)
       this.clearSlotCell(entry.fd)
     }
-    for (const entry of detached) this.holds?.unbound(entry.ofd)
+    for (const entry of detached) this.unbound(entry)
     for (const entry of detached) this.cancelWaitersForEntry(entry)
     for (const entry of detached) this.reclaimEntry(entry)
   }
@@ -1714,7 +1698,7 @@ export class ProcessFdTable {
     entry.ofd.unbindSlotTable(this)
     this.dirtySlots?.add(fd)
     this.clearSlotCell(fd)
-    this.holds?.unbound(entry.ofd)
+    this.unbound(entry)
     this.reclaimEntry(entry)
   }
 
@@ -1747,6 +1731,7 @@ export class ProcessFdTable {
     this.deferredLockReleases.clear()
     if (options?.retireHolds) this.retireHolds()
     else this.holds?.forget()
+    for (const call of this.borrowers) this.releaseBorrow(call)
     const all = Array.from(this.entries.values())
     this.entries.clear()
     this.reserved.clear()
@@ -1775,6 +1760,7 @@ export class ProcessFdTable {
     this.deferredLockReleases.clear()
     // The process lives on in its successor, which holds its own references.
     this.holds?.retireAll()
+    for (const call of this.borrowers) this.releaseBorrow(call)
     const all = Array.from(this.entries.values())
     this.entries.clear()
     this.reserved.clear()

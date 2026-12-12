@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js"
-import type { CanonicalOfd, ProcessFdTable } from "../kernel/ofd.js"
+import type { CanonicalOfd, DescriptorBorrow, ProcessFdTable } from "../kernel/ofd.js"
 import { OfdResourceKind } from "../kernel/ofd-resource-kind.js"
 import {
   RIGHT_FD_READ,
@@ -67,15 +67,22 @@ export async function serveEndpointIo(
   request: EndpointIoRequest,
   payload: Uint8Array,
   reply: Uint8Array,
+  call: DescriptorBorrow,
 ): Promise<RelayReply> {
   const fd = Number(BigInt.asUintN(32, request.arg0))
   const incarnation = Number(BigInt.asUintN(32, request.arg2))
   const access = relayRight(request.flags)
-  const cursor = fds.heldCursor(fd, incarnation, access.right, access.anyOf)
+  const entry = fds.require(fd, undefined, call)
+  if (incarnation !== 0 && entry.slotIncarnation !== incarnation) {
+    if (call.lookup(fd)) throw new VfsErrnoError(Errno.ESTALE, "Relay selection changed")
+    throw new VfsErrnoError(Errno.EBADF, "Stale relay endpoint")
+  }
+  fds.requireWasiRight(entry, access.right, access.anyOf)
+  const cursor = fds.heldCursor(entry.ofd)
   if (cursor) return serveCursorIo(cursor, relay, request, payload, reply)
-  const fifo = fds.heldFifo(fd, incarnation, access.right)
+  const fifo = fds.heldFifo(entry.ofd)
   if (fifo) return serveFifoIo(fifo, relay, request, payload, reply)
-  const held = fds.heldRing(fd, incarnation, access.right)
+  const held = fds.heldRing(entry.ofd)
   return servePipeIo(held, relay, request, payload, reply)
 }
 

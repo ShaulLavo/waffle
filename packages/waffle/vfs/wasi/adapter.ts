@@ -474,7 +474,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.setOpenHandle(handle, {
         kind: "open",
         fd,
-        slotIncarnation: this.slotIncarnationFor(fd),
+        slotIncarnation: description?.slotIncarnation ?? this.slotIncarnationFor(fd),
         ...(description === undefined ? {} : { description }),
         refCount: 1,
         nodeKind: NodeKinds.DIRECTORY,
@@ -494,7 +494,7 @@ export class VfsWasiFileSystem implements FileSystem {
     this.setOpenHandle(handle, {
       kind: "open",
       fd,
-      slotIncarnation: this.slotIncarnationFor(fd),
+      slotIncarnation: description?.slotIncarnation ?? this.slotIncarnationFor(fd),
       ...(description === undefined ? {} : { description }),
       refCount: 1,
       nodeKind: pathStatToFileStat(rec.stat).kind,
@@ -919,7 +919,7 @@ export class VfsWasiFileSystem implements FileSystem {
     const epoch = this.lookups.sync()
     if (epoch === NAMESPACE_EPOCH_DISABLED || rec.cachedEpoch !== epoch) return undefined
     const key = `${cachedStat.dev}:${cachedStat.ino}`
-    const file = { key, size: Number(cachedStat.size), epoch }
+    const file = { key, size: Number(cachedStat.size), epoch, incarnation: rec.slotIncarnation }
     return this.lookups.fileContent.read(this.client, fd, file, chunks, offset)
   }
 
@@ -1354,7 +1354,8 @@ export class VfsWasiFileSystem implements FileSystem {
     this.setOpenHandle(handle, {
       kind: "open",
       fd,
-      slotIncarnation: slotIncarnation ?? this.slotIncarnationFor(fd),
+      slotIncarnation:
+        slotIncarnation ?? description?.slotIncarnation ?? this.slotIncarnationFor(fd),
       ...(description === undefined ? {} : { description }),
       refCount,
       nodeKind,
@@ -1521,9 +1522,10 @@ export class VfsWasiFileSystem implements FileSystem {
 
   private openRelativeFd(dirFd: number, relPath: string, options: RelativeOpenOptions): OpenedFd {
     const grant = this.grantWire(options.grant)
+    const flags = encodeRelativeOpenFlags(options, this.client.inGrantScope)
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
-      encodeRelativeOpenFlags(options) | grantOpenFlag(grant),
+      flags | grantOpenFlag(grant),
       BigInt(dirFd),
       BigInt(0o600),
       0n,
@@ -1533,7 +1535,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno))
     const fd = Number(reply.res)
     // A runtime-band slot has no slot-table cell: its reply is where its incarnation comes from.
-    if (grant === undefined && options.runtime !== true) return { fd }
+    if (grant === undefined && (flags & OpenFlagBit.RUNTIME) === 0) return { fd }
     return { fd, description: decodeSlotReply(fd, reply) }
   }
 
@@ -1544,10 +1546,12 @@ export class VfsWasiFileSystem implements FileSystem {
   private grantWire(grant: WasiGrantRequest | undefined): OpenGrantRequestWire | undefined {
     if (grant === undefined) return undefined
     const rec = grant.authority === undefined ? undefined : this.handles.get(grant.authority)
-    const authority =
-      rec?.kind === "open"
-        ? { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 }
-        : NO_GRANT_AUTHORITY
+    let authority = NO_GRANT_AUTHORITY
+    if (rec?.kind === "open") {
+      // A scoped open takes its authority from the entry the kernel bound on first use.
+      const incarnation = this.client.holdsDescriptor(rec.fd) ? 0 : (rec.slotIncarnation ?? 0)
+      authority = { fd: rec.fd, incarnation }
+    }
     return { base: grant.base, inheriting: grant.inheriting, authority }
   }
 

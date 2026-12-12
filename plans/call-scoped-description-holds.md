@@ -1,6 +1,8 @@
 # Call-scoped description holds
 
-Status: Approved, scheduled after the threads launcher (#1390).
+Status: Implemented on the threaded launcher. The implementation decision below records how the kernel borrows and releases descriptions.
+
+## Original problem
 
 A WASI call names a descriptor by number. When another thread of the process replaces or closes
 that number during the call, the call should act on the description the number held when it
@@ -97,3 +99,26 @@ scope.
   description, and the pipe's writer count drops when the read returns.
 - Benchmark the uncontended path: one more lane word per call, measured on `fd_write` and
   `path_open`.
+
+## Implementation decision
+
+The first kernel request under a grant scope resolves both operands in one dispatcher turn.
+Each lane borrows the actual slot entries, so a rights reduction still applies at the next
+request and at open commit. The table promotes a borrow to an OFD reference on removal, before dropping the slot's reference. Only a displaced borrow needs
+a wake when the guest clears its call word. The kernel also checks that word on the next
+request and drops the lane's references at revocation. Closing the slot still releases POSIX
+locks immediately. Endpoint retirement counts displaced borrows alongside table slots.
+
+This uses the existing lane, canonical OFD and endpoint holds. A generic reference-counting
+library cannot coordinate the slot removal turn with the guest's atomic release. Linux
+[`__fget_files_rcu`](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/fs/file.c#L1166-L1249)
+rechecks both the file and the table after acquisition. Waffle serializes lookup and removal
+in one kernel realm. Its equivalent of [`struct fd`](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/include/linux/file.h#L34-L65)
+distinguishes a borrow from a reference that needs a drop. As in gVisor
+[`FDTable.Get`](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/kernel/fd_table.go#L406-L430)
+and [`Read`](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/syscalls/linux/sys_read_write.go#L37-L64),
+one call keeps its reference across blocking attempts.
+
+One change replaces the retry protocol on both sides and routes scoped lookups through the
+held entries. Verify it against the uninterrupted renumber loop, forced replacements on two
+sibling lanes, and paired latency distributions for standalone and sibling operations.

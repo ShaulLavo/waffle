@@ -38,6 +38,7 @@ import {
 } from "./slot-description.js"
 import { decodePathBytes, writePathBytes } from "../../core/path-bytes.js"
 import { OfdResourceKind } from "../kernel/ofd.js"
+import type { LaneDescriptors } from "./lane-descriptors.js"
 import type { EndpointRelease, PipeRingBinding, TerminalBinding } from "../kernel/endpoint-holds.js"
 
 export interface Phase2OpRequest {
@@ -51,6 +52,7 @@ export interface Phase2OpRequest {
 }
 
 export interface Phase2DispatchHost {
+  readonly descriptors?: LaneDescriptors | undefined
   readonly engine: VfsEngine
   readonly processTable: FsContextTable
   canAdmit(): boolean
@@ -223,6 +225,7 @@ function handleInstallEndpoint(
     },
     target,
   )
+  host.descriptors?.opened(fd)
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()))
 }
 
@@ -317,11 +320,17 @@ function handleFcntlFd(host: Phase2DispatchHost, context: number, req: Phase2OpR
   const cmd = req.flags
   const expectedIncarnation = req.arg2 !== 0n ? Number(req.arg2) : undefined
   if (cmd === FcntlFdCmd.F_DUPFD || cmd === FcntlFdCmd.F_DUPFD_CLOEXEC) {
-    const res = proc.fds.dup(fd, {
-      minFd: Number(req.arg1),
-      cloexec: cmd === FcntlFdCmd.F_DUPFD_CLOEXEC,
-      ...(expectedIncarnation !== undefined ? { expectedSrcIncarnation: expectedIncarnation } : {}),
-    })
+    const res = proc.fds.dup(
+      fd,
+      {
+        minFd: Number(req.arg1),
+        cloexec: cmd === FcntlFdCmd.F_DUPFD_CLOEXEC,
+        ...(expectedIncarnation !== undefined
+          ? { expectedSrcIncarnation: expectedIncarnation }
+          : {}),
+      },
+      host.descriptors,
+    )
     host.finishOk(BigInt(res), 0)
     return
   }
@@ -335,11 +344,16 @@ function handleFcntlFd(host: Phase2DispatchHost, context: number, req: Phase2OpR
     return
   }
   if (cmd === FcntlFdCmd.F_GETFL) {
-    host.finishOk(BigInt(proc.fds.getStatusFlags(fd)), 0)
+    host.finishOk(BigInt(proc.fds.getStatusFlags(fd, host.descriptors)), 0)
     return
   }
   if (cmd === FcntlFdCmd.F_SETFL) {
-    const step = proc.fds.setStatusFlags(fd, Number(req.arg1), expectedIncarnation)
+    const step = proc.fds.setStatusFlags(
+      fd,
+      Number(req.arg1),
+      expectedIncarnation,
+      host.descriptors,
+    )
     host.finishOk(packGenerationStep(step), 0)
     return
   }
@@ -353,7 +367,7 @@ async function handleFcntlLock(
   signal: AbortSignal,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(context)
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_LOCK)
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_LOCK, host.descriptors)
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "fcntl record locks require a VFS file descriptor")
   }
@@ -453,7 +467,7 @@ async function handleFchdir(
   context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await host.processTable.fchdir(context, Number(req.arg0))
+  await host.processTable.fchdir(context, Number(req.arg0), host.descriptors)
   host.bumpNamespaceEpoch()
   host.finishOk(0n, 0)
 }
@@ -491,7 +505,7 @@ async function handlePoll(
       const fd = srcView.getInt32(i * POLL_RECORD_BYTES, true)
       const events = srcView.getInt32(i * POLL_RECORD_BYTES + POLL_EVENTS_OFFSET, true)
       if (fd < 0) continue
-      const entry = proc.fds.get(fd)
+      const entry = proc.fds.get(fd, host.descriptors)
       if (!entry || entry.ofd.isClosed || (entry.rights & FD_RIGHT_POLL) === 0n) {
         targets.push({
           fd,
@@ -540,8 +554,10 @@ export function createPhase2HostAdapter(
   finishError: (errno: number, replyFlags?: number, replyEpoch?: number) => void,
   currentNamespaceEpoch: () => number,
   bumpNamespaceEpoch: () => void,
+  descriptors?: LaneDescriptors,
 ): Phase2DispatchHost {
   return {
+    descriptors,
     engine,
     processTable,
     canAdmit,

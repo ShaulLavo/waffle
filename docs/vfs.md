@@ -145,12 +145,28 @@ the kernel releases it otherwise, once those operations finish. A closing lane t
 it reads the reply leaves the release to the kernel. A process with one lane makes no extra
 request, and the kernel never maps its pipes.
 
-Each descriptor of a relayed end, a dup included, reaches the end through its own slot. An
-`ENDPOINT_IO` request names the slot of the descriptor the guest called with, and its incarnation,
-and the kernel checks that slot's grant for the right the operation needs: `fd_read` to read,
-`fd_write` to write and `poll_fd_readwrite` to poll. A slot that another lane closed or replaced
-fails with `EBADF`, even while another descriptor of the end stays open, and a grant without the
-right fails with `ENOTCAPABLE`, even when another descriptor's grant has it. A blocked relayed read
+The first kernel request under a WASI grant binds the call to the open descriptions of its
+descriptor operands. A sibling can close or replace either number immediately. The call continues
+on the original entries, and the next call sees the new slots. Narrowing a live entry's grant
+still takes effect on the next request. Closing a slot releases the process's POSIX record locks
+on that inode immediately. A call that still holds the description delays its final close,
+including release of its OFD locks and retirement of its pipe end.
+
+A replacement before that first request can change which file the kernel acquires.
+The acquired description determines whether a sequential write appends or uses the cursor.
+A positioned read can fill the guest's inode cache only while its slot still has the
+incarnation that supplied the cache key. A cooperative open keeps its temporary directory
+and file handles in the runtime band so they cannot take a held operand's number.
+
+A relayed transfer also names the slot incarnation that supplied its local view. If a
+replacement won the race to the first request, the kernel declines the stale view before
+moving any bytes or claiming a cursor. The caller looks up the new binding and checks its
+rights. A transfer that has already blocked stays on the acquired description.
+
+Each descriptor of a relayed end, a dup included, has its own grant. The kernel checks
+`fd_read` to read, `fd_write` to write and `poll_fd_readwrite` to poll. A descriptor already
+closed when the call starts fails with `EBADF`, and a grant without the right fails with
+`ENOTCAPABLE`, even when another descriptor's grant has it. A blocked relayed read
 or write waits on its process directory's wake word under the same stop and signal checks as a
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
@@ -198,10 +214,10 @@ and a refused install withdraws it. Another lane reads, seeks, tells and polls w
 needs it, waiting for the post if the request arrives first, and drops it, and tells the page to
 drop it, once the description is gone. The request names the fs context that installed the
 description. A cell posted under another root is not served for it, whether the request found it
-posted or waited for it. Every request is answered. The kernel asks only while the description is open, so the description's release
-always follows, and an operation the description outlived fails with `EBADF`. The installing lane
-counts its post before it installs, so by the time a request arrives the post is counted on its
-image. While an image of the root still has counted notices in flight, the request waits. Once
+posted or waited for it. A read already waiting for the cell keeps its description even if a
+sibling closes the last slot. The read finishes once the cell arrives, then releases the cursor.
+A new read on a closed slot fails with `EBADF`. The installing lane counts its post before
+installation, so by the time a request arrives the post is counted on its image. While an image of the root still has counted notices in flight, the request waits. Once
 none does, an id still unknown was lost with an image whose stop gave up waiting for it: the page
 answers with nothing, and every operation on that description from another lane fails with `EIO`,
 while the opening lane keeps its own offset. A post that arrives after its description is gone

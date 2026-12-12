@@ -17,8 +17,14 @@ import {
   type SyntheticFileName,
 } from "../core/synthetic-files.js"
 import { describeSlot, reserveSlot } from "../vfs/transport/slot-description.js"
+import { VfsOpcode } from "../vfs/transport/lane-layout.js"
+import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js"
 import {
+  RelayIo,
   RelayLaneOp,
+  type RelayIoResult,
+  type RelaySlotRef,
+  relayLanePreview1,
   filestatLane,
   seekLane,
   tellLane,
@@ -56,6 +62,51 @@ const FILES: readonly SyntheticFileName[] = [
 function etc(file: SyntheticFileName): string {
   return `/etc/${file}`
 }
+
+function beforeTransfer(reader: KernelLane, replace: () => void): void {
+  const client = reader.fs.client
+  const invoke = client.invokeSync.bind(client)
+  client.invokeSync = (opcode, ...args) => {
+    if (opcode === VfsOpcode.ENDPOINT_IO) {
+      client.invokeSync = invoke
+      replace()
+    }
+    return invoke(opcode, ...args)
+  }
+}
+
+test(
+  "a replacement before a relayed read cannot mix one file's bytes with another's cursor",
+  async () => {
+    await withRelayLanes(async ({ a, b, sharedFs, identity }) => {
+      const first = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS)
+      const next = openPath(a, etc(SyntheticFile.RESOLV_CONF), SYNTHETIC_RIGHTS)
+      const { fd } = await b.run<{ fd: number }>(RelayLaneOp.DUP, first)
+      // Map both cursors before the synchronous read so the page need not serve a new mapping.
+      for (const source of [first, next]) await b.run(RelayLaneOp.TELL, source)
+      const reader = createKernelLane(
+        { client: sharedFs.connectSibling(identity), dispose() {} },
+        relayLanePreview1(),
+        { sibling: true },
+      )
+      try {
+        ;(await reader.fs.relayedSyntheticFiles())(reader.wasi.descriptors)
+        const slot = await b.run<RelaySlotRef>(RelayLaneOp.SLOT, fd)
+        beforeTransfer(reader, () => a.fs.client.dup2Sync(next, fd))
+        const result = readText(reader, fd, 4)
+        expect(tellLane(a, first)).toEqual({ errno: 0, offset: 0n })
+        expect(tellLane(a, next)).toEqual({ errno: 0, offset: 4n })
+        expect(result).toEqual({ errno: 0, text: "name" })
+        // A raw request explicitly naming the displaced slot still fails.
+        const stale = await b.run<RelayIoResult>(RelayLaneOp.RELAY, fd, { io: RelayIo.TELL, slot })
+        expect(stale.result).toBe(-EBADF)
+      } finally {
+        reader.dispose()
+      }
+    })
+  },
+  TEST_CAP_MS,
+)
 
 test(
   "B reads each synthetic file A opened at the offset A's reads left, and A continues after B",
@@ -275,18 +326,21 @@ for (const microseconds of [0, 150, 300, 600]) {
 }
 
 test(
-  "a close while B waits for A's post fails B's operation, and the late post is dropped",
+  "a read waiting for its cursor post survives last close and releases the cursor after the read",
   async () => {
-    await withRelayLanes(async ({ a, b, cursors, releasedCursors, holdNotices }) => {
+    await withRelayLanes(async (lanes) => {
+      const { a, b, cursors, cursorRequests, releasedCursors, holdNotices } = lanes
+      const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!
       const { deliver } = holdNotices()
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS)
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })
-      await blockedWindow()
+      await eventually(() => cursorRequests.length, 1)
       expect(a.call("fd_close", fd)).toBe(0)
-      expect((await reply).errno).toBe(EBADF)
-      await eventually(() => releasedCursors.length, 1)
-      expect(cursors.releasedEarly).toBe(1)
+      expect(releasedCursors).toEqual([])
       deliver()
+      expect(await reply).toEqual({ errno: 0, text: text.slice(0, 4) })
+      await eventually(() => releasedCursors.length, 1)
+      expect(releasedCursors).toEqual(cursorRequests)
       expect(cursors.size).toBe(0)
       expect(cursors.releasedEarly).toBe(0)
     })

@@ -11,6 +11,7 @@ export interface CachedFile {
   readonly key: string
   readonly size: number
   readonly epoch: number
+  readonly incarnation: number | undefined
 }
 
 /**
@@ -62,7 +63,15 @@ export class FileContentCache {
     } catch (err) {
       return -mapErrno(err)
     }
-    if (n === file.size && totalCap >= file.size && client.currentNamespaceEpoch === file.epoch) {
+    // PREAD may have acquired a replacement before the first request. Its bytes belong to
+    // the caller, but the inode key belongs to the handle selected by the guest.
+    if (
+      n === file.size &&
+      totalCap >= file.size &&
+      client.currentNamespaceEpoch === file.epoch &&
+      file.incarnation !== undefined &&
+      client.readSlot(fd)?.slotIncarnation === file.incarnation
+    ) {
       this.store(file.key, copyChunksPrefix(chunks, n))
     }
     return n

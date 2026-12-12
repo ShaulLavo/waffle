@@ -1,6 +1,6 @@
 import type { Readiness } from "../../core/descriptors.js"
 import type { DescriptorControl } from "../../core/filesystem.js"
-import type { EndpointRelay, RelaySlot } from "../../core/relay/endpoint.js"
+import { RelaySlotChanged, type EndpointRelay, type RelaySlot } from "../../core/relay/endpoint.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
 import { Errno } from "../errno.js"
 import { STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js"
@@ -61,8 +61,8 @@ export function endpointRelayClient(
     slot: RelaySlot,
     count: number | bigint,
     payload?: Uint8Array,
-  ) =>
-    client.invokeSync(
+  ) => {
+    const reply = client.invokeSync(
       VfsOpcode.ENDPOINT_IO,
       op,
       BigInt(slot.fd),
@@ -70,11 +70,19 @@ export function endpointRelayClient(
       BigInt(slot.incarnation),
       payload,
     )
+    if (reply.errno === Errno.ESTALE && client.holdsDescriptor(slot.fd))
+      throw new RelaySlotChanged()
+    return reply
+  }
   return {
     slotOf(handle) {
       const binding = control.inspectHandle(handle)
       const live = binding?.snapshot
-      // A handle whose slot closed or was replaced names no slot: the transfer fails `EBADF`.
+      // Keep the incarnation the guest materialized, even when a blocked operation's
+      // number is no longer live. The kernel compares it with the call's held entry.
+      if (binding?.grant && client.holdsDescriptor(binding.kernelFd)) {
+        return { fd: binding.kernelFd, incarnation: binding.grant.slotIncarnation }
+      }
       return live && { fd: binding.kernelFd, incarnation: live.slotIncarnation }
     },
     tryRead(slot, chunks) {
@@ -109,7 +117,10 @@ export function endpointRelayClient(
     nonBlocking(slot) {
       // The shared slot table publishes the description's flags; a lane without one asks.
       const live = client.readSlot(slot.fd)
-      if (live) return live.slotIncarnation === slot.incarnation && live.nonBlock
+      if (live)
+        return (
+          (slot.incarnation === 0 || live.slotIncarnation === slot.incarnation) && live.nonBlock
+        )
       try {
         const flags = client.fcntlFdSync(slot.fd, FcntlFdCmd.F_GETFL, 0n, slot.incarnation)
         return (Number(flags) & STATUS_FLAG_NONBLOCK) !== 0

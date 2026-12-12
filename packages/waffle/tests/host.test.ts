@@ -223,9 +223,9 @@ test("a duplicate holds its own kernel slot on the open description it shares", 
   const retain = fs.retain.bind(fs)
   const release = fs.release.bind(fs)
   // The kernel slot is real, so the tracking wrappers keep the handle's real lifetime.
-  fs.retain = (handle) => {
+  fs.retain = (handle, intent) => {
     retained.add(handle)
-    return retain(handle)
+    return retain(handle, intent)
   }
   fs.release = (handle) => {
     if (retained.has(handle)) released.add(handle)
@@ -408,13 +408,15 @@ test("append writes reacquire guest view after memory growth during append", () 
   h.bytes[512] = 33
   h.view.setUint32(0, 512, true)
   h.view.setUint32(4, 1, true)
-  const append = fs.append.bind(fs)
-  fs.append = (handle, chunks) => {
-    const result = append(handle, chunks)
+  const write = fs.write.bind(fs)
+  const original = h.memory.buffer
+  fs.write = (handle, chunks, offset) => {
+    const result = write(handle, chunks, offset)
     h.memory.grow(1)
     return result
   }
   expect(h.calls.fd_write(fd, 0, 1, 1024)).toBe(0)
+  expect(h.memory.buffer).not.toBe(original)
   expect(new DataView(h.memory.buffer).getUint32(1024, true)).toBe(1)
   expect(new TextDecoder().decode(fs.readFile("/file"))).toBe("abc!")
   expect(fs.seek(fileResource(h.wasi, fd).handle, 0n, "current")).toBe(4n)

@@ -571,11 +571,6 @@ export interface DescriptorControl {
    * checks each against the exact grant of its handle's slot when each request starts.
    */
   withGrantRights<T>(checks: readonly GrantRightCheck[], run: () => T): T
-  /**
-   * Run guest call `call` with `args`, again from the start while another image of the process
-   * replaced a descriptor it named before any of its kernel requests changed state.
-   */
-  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */

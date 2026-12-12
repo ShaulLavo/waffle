@@ -111,7 +111,7 @@ async function withDirFd<T>(
     return host.processTable.withCwdRef(context, fn)
   }
   const proc = host.processTable.requireProcess(context)
-  const entry = proc.fds.require(dirFd, FD_RIGHT_STAT)
+  const entry = proc.fds.require(dirFd, FD_RIGHT_STAT, host.descriptors)
   const ofd = entry.ofd
   const dirRef = extractDirRef(ofd)
   ofd.pinIo()
@@ -296,7 +296,7 @@ async function handleFchmod(
   req: Phase2OpRequest,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(context)
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT)
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT, host.descriptors)
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "fchmod requires a VFS file descriptor")
   }
@@ -320,7 +320,7 @@ async function handleFutimens(
   req: Phase2OpRequest,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(context)
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT)
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT, host.descriptors)
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "futimens requires a VFS file descriptor")
   }
@@ -621,7 +621,7 @@ async function truncateDescriptorInode(
     throw new VfsErrnoError(Errno.EINVAL, "An empty-path truncate takes no path")
   }
   const proc = host.processTable.requireProcess(context)
-  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT)
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT, host.descriptors)
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "Only a regular file can be truncated")
   }

@@ -11,12 +11,11 @@ import {
 } from "./lane-layout.js"
 
 /**
- * A WASI right a request runs under: slot `fd` (at `incarnation`, `0`: any) must hold `right` in
+ * A WASI right a request runs under: the entry held for `fd` must have `right` in
  * its exact grant (all of its bits, or with `anyOf` any one) when the kernel starts the request.
  */
 export interface GrantRequirement {
   readonly fd: number
-  readonly incarnation: number
   readonly right: bigint
   readonly anyOf: boolean
 }
@@ -51,11 +50,6 @@ export function storeGrantRequirements(
     const requirement = requirements[slot]
     const rights = requirement === undefined ? GRANT_RIGHT_NONE : encodedRights(requirement)
     atomicsStore(ctrl, requirementWord(slot, GrantRequirementWord.FD), requirement?.fd ?? 0)
-    atomicsStore(
-      ctrl,
-      requirementWord(slot, GrantRequirementWord.INCARNATION),
-      requirement?.incarnation ?? 0,
-    )
     storeI64(
       ctrl,
       requirementWord(slot, GrantRequirementWord.RIGHT_LO),
@@ -81,7 +75,6 @@ export function loadGrantRequirements(ctrl: Int32Array): readonly GrantRequireme
     if (rights === GRANT_RIGHT_NONE) continue
     requirements = requirements.concat({
       fd: atomicsLoad(ctrl, requirementWord(slot, GrantRequirementWord.FD)),
-      incarnation: atomicsLoad(ctrl, requirementWord(slot, GrantRequirementWord.INCARNATION)) >>> 0,
       right: rights & ~GRANT_RIGHT_ANY_OF,
       anyOf: (rights & GRANT_RIGHT_ANY_OF) !== 0n,
     })

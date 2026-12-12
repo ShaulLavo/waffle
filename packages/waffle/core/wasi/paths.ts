@@ -1062,8 +1062,7 @@ function openCreatedFile(
   try {
     createdStat = state.opts.fs.stat(result)
   } catch (error) {
-    // The kernel can refuse this stat after the create, when another thread replaced the
-    // directory descriptor: release the created file, or its slot stays open under no descriptor.
+    // A failed stat leaves the created file's slot without a guest binding.
     state.opts.fs.release(result)
     throw error
   }

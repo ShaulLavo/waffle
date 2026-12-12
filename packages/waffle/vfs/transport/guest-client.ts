@@ -173,13 +173,14 @@ export class VfsGuestClient {
   private nextIncarnation = 1
   private activeIncarnation = 0
   /** The guest call the lane's requests belong to and the WASI rights they run under. */
-  private readonly calls = new CallScope((fd) => this.readSlotStatus(fd))
+  private readonly calls: CallScope
   private activePinDescId = 0
   private inFlight = false
   private readonly statCache: GuestStatCache
 
   constructor(options: GuestClientOptions) {
     this.view = createLaneView(options.laneId, options.sab)
+    this.calls = new CallScope(this.view.ctrl, () => this.ringDoorbell())
     this.pinCtrl = this.view.ctrl
     this.slotTableCells = createSlotTableCells(options.slotTable)
     this.port = options.doorbellPort
@@ -1455,9 +1456,6 @@ export class VfsGuestClient {
     const replyFlags = this.releases.claim(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS))
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH)
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE)
-    // The request's own header names what it was: the kernel writes neither word.
-    if (this.calls.open)
-      this.calls.note(atomicsLoad(ctrl, WORD_OPCODE), atomicsLoad(ctrl, WORD_FLAGS), errno)
     return { errno, res, payload, replyFlags, replyEpoch }
   }
 
@@ -1661,12 +1659,13 @@ export class VfsGuestClient {
     return this.calls.withGrantRights(requirements, run)
   }
 
-  /**
-   * Run guest call `call` with `args`, again from the start while another image of the process
-   * replaced a slot it named before any of its requests changed state (see `CallScope`).
-   */
-  rerunReplaced<Args extends unknown[], Result>(call: (args: Args) => Result, args: Args): Result {
-    return this.calls.run(call, args)
+  /** Whether the current grant scope names this kernel descriptor. */
+  holdsDescriptor(fd: number): boolean {
+    return this.calls.holds(fd)
+  }
+
+  get inGrantScope(): boolean {
+    return this.calls.scoped
   }
 
   invokeSync(

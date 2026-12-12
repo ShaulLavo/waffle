@@ -91,8 +91,11 @@ test("namespace: the child retains the renamed cwd, restricted preopen, image an
   await parent.rename("/renamed", "/again")
   expect(await table.reconstructCwd(CHILD)).toBe("/again")
   expect(child.listSlots()).toEqual([directory])
-  expect(copy.fds.require(directory).grant).toEqual(grant)
-  expect(() => copy.fds.requireWasiRight(directory, 0, RIGHT_PATH_CREATE_FILE)).toThrow()
+  const inherited = copy.fds.require(directory)
+  expect(inherited.grant).toEqual(grant)
+  expect(() => copy.fds.requireWasiRight(inherited, RIGHT_PATH_CREATE_FILE)).toThrow(
+    expect.objectContaining({ errno: Errno.ENOTCAPABLE }),
+  )
   expect(copy.caller).toEqual({ ...caller, contextKey: CHILD })
   expect(copy.caller.groups).not.toBe(source.caller.groups)
   expect(copy.image).toEqual(source.image)

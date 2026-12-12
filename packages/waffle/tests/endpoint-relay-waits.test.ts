@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
-import { EAGAIN, EBADF, EINTR, ENOTCAPABLE } from "../core/control/errno.js"
+import { EAGAIN, EBADF, EINTR, ENOTCAPABLE, EPIPE } from "../core/control/errno.js"
 import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js"
+import type { Stream } from "../core/descriptors.js"
 import { ResourceKind } from "../proc/owner/resource-kind.js"
 import {
   RelayControl,
@@ -13,10 +14,14 @@ import {
 } from "./fixtures/relay-lane-ops.js"
 import {
   blockedWindow,
+  eventually,
+  readText,
+  tryReadA,
   TEST_CAP_MS,
   withRelayLanes,
   writeText,
   type ReadResult,
+  type WriteResult,
 } from "./fixtures/relay-lanes.js"
 
 // Lane B's relayed pipe ends wait and fail as a local pipe end does, and export by their slot.
@@ -65,6 +70,51 @@ test(
       Atomics.store(control, RelayControl.STOP, 0)
       Atomics.notify(control, RelayControl.STOP)
       expect(await reply).toEqual({ errno: 0, text: "go" })
+    })
+  },
+  TEST_CAP_MS,
+)
+
+for (const operation of ["close", "dup2"] as const) {
+  test(
+    `a blocked read keeps the original pipe across ${operation} until it returns`,
+    async () => {
+      await withRelayLanes(async ({ a, b, control, pipe }) => {
+        const first = pipe()
+        const next = pipe()
+        expect(writeText(a, next.write, "next")).toBe(0)
+        const before = Atomics.load(control, RelayControl.SERVED)
+        const reading = b.run<ReadResult>(RelayLaneOp.READ, first.read, { count: 16 })
+        // B has already received EAGAIN on the original end. It cannot finish until A writes.
+        await eventually(() => Atomics.load(control, RelayControl.SERVED) !== before, true)
+        if (operation === "close") expect(a.call("fd_close", first.read)).toBe(0)
+        else expect(await a.fs.client.dup2(next.read, first.read)).toBe(first.read)
+        expect(writeText(a, first.write, "old")).toBe(0)
+        expect(await reading).toEqual({ errno: 0, text: "old" })
+        const writer = a.wasi.descriptors.get(first.write)!.resource as Stream
+        await eventually(() => writer.tryWrite!([Uint8Array.of(1)]), -EPIPE)
+        expect(readText(a, next.read, 4)).toEqual({ errno: 0, text: "next" })
+      })
+    },
+    TEST_CAP_MS,
+  )
+}
+
+test(
+  "the last writer stays alive until its blocked write completes",
+  async () => {
+    await withRelayLanes(async ({ a, b, control, pipe }) => {
+      const { read, write, controller } = pipe()
+      const capacity = controller.sharedHandle().capacity
+      expect(writeText(a, write, "x".repeat(capacity))).toBe(0)
+      const before = Atomics.load(control, RelayControl.SERVED)
+      const writing = b.run<WriteResult>(RelayLaneOp.WRITE, write, { text: "end" })
+      await eventually(() => Atomics.load(control, RelayControl.SERVED) !== before, true)
+      expect(a.call("fd_close", write)).toBe(0)
+      expect(readText(a, read, capacity)).toEqual({ errno: 0, text: "x".repeat(capacity) })
+      expect(await writing).toEqual({ errno: 0, written: 3 })
+      expect(tryReadA(a, read)).toBe("end")
+      await eventually(() => tryReadA(a, read), 0)
     })
   },
   TEST_CAP_MS,
