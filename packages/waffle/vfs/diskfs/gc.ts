@@ -18,7 +18,12 @@ import {
 } from "./format.js"
 import { decodeRootRecord, type DiskfsRoots, type RootRecord } from "./root-record.js"
 
-const MARK_PAGE_BYTES = BLOCKS_PER_EXTENT / 8 // 256 bytes per 8 MiB extent (64 KiB for 2 GiB!)
+const WORD_SHIFT = 5
+const WORD_BITS = 1 << WORD_SHIFT
+const BIT_MASK = WORD_BITS - 1
+const FULL_WORD = -1 // Bitwise OR returns a signed 32-bit value.
+const NO_RUN = -1
+const MARK_PAGE_WORDS = BLOCKS_PER_EXTENT / WORD_BITS
 
 export interface GcOptions {
   /** Also read & verify CRC-32 of every live data block during trace (for cold-GC/scrub gates). */
@@ -77,31 +82,54 @@ export interface DiskfsGcHost {
  * A full 2 GiB volume (256 extents) uses strictly 64 KiB of mark memory!
  */
 export class PagedMarkSet {
-  private readonly pages = new Map<number, Uint8Array>()
+  private readonly pages = new Map<number, Uint32Array>()
 
   mark(pbn: bigint): boolean {
     const { extent, block } = unpackPbn(pbn)
     let page = this.pages.get(extent)
     if (!page) {
-      page = new Uint8Array(MARK_PAGE_BYTES)
+      page = new Uint32Array(MARK_PAGE_WORDS)
       this.pages.set(extent, page)
     }
-    const byteIdx = block >>> 3
-    const bitMask = 1 << (block & 7)
-    const wasSet = (page[byteIdx]! & bitMask) !== 0
-    page[byteIdx] = page[byteIdx]! | bitMask
+    const word = block >>> WORD_SHIFT
+    const bitMask = 1 << (block & BIT_MASK)
+    const wasSet = (page[word]! & bitMask) !== 0
+    page[word] = page[word]! | bitMask
     return !wasSet
   }
 
-  has(pbn: bigint): boolean {
-    const { extent, block } = unpackPbn(pbn)
-    const page = this.pages.get(extent)
-    if (!page) return false
-    return (page[block >>> 3]! & (1 << (block & 7))) !== 0
+  /** Append maximal runs below limit that are neither live nor already free or reserved. */
+  collectUnreachableIntervals(
+    extent: number,
+    limit: number,
+    excluded: PagedMarkSet,
+    out: FreeIntervalRecord[],
+  ): void {
+    if (limit === 0) return
+    // Validate the last address even when every block is excluded.
+    packPbn({ extent, block: limit - 1 })
+    const live = this.pages.get(extent)
+    const skip = excluded.pages.get(extent)
+    let runStart = NO_RUN
+    for (let first = 0; first < limit; first += WORD_BITS) {
+      const index = first >>> WORD_SHIFT
+      const occupied = (live?.[index] ?? 0) | (skip?.[index] ?? 0)
+      // A uniform word that continues the current run has no boundary to report.
+      if (occupied === (runStart === NO_RUN ? FULL_WORD : 0)) continue
+      const end = Math.min(first + WORD_BITS, limit)
+      for (let block = first; block < end; block++) {
+        const dead = (occupied & (1 << (block - first))) === 0
+        if (dead && runStart === NO_RUN) runStart = block
+        if (dead || runStart === NO_RUN) continue
+        appendInterval(out, extent, runStart, block)
+        runStart = NO_RUN
+      }
+    }
+    if (runStart !== NO_RUN) appendInterval(out, extent, runStart, limit)
   }
 
   get byteLength(): number {
-    return this.pages.size * MARK_PAGE_BYTES
+    return this.pages.size * MARK_PAGE_WORDS * Uint32Array.BYTES_PER_ELEMENT
   }
 
   extentStats(
@@ -113,7 +141,7 @@ export class PagedMarkSet {
     let live = 0
     let highest = -1
     for (let b = 0; b < allocatedBlocks; b++) {
-      if ((page[b >>> 3]! & (1 << (b & 7))) !== 0) {
+      if ((page[b >>> WORD_SHIFT]! & (1 << (b & BIT_MASK))) !== 0) {
         live++
         highest = b
       }
@@ -482,7 +510,7 @@ function sweepGcExtents(
 
     if (ext.extentId > 0 && stats.liveBlocks === 0) {
       emptyActiveExtents.push(ext.extentId)
-      collectUnreachableIntervals(ext.extentId, ext.allocatedBlocks, marks, excluded, newlyFreed)
+      marks.collectUnreachableIntervals(ext.extentId, ext.allocatedBlocks, excluded, newlyFreed)
       continue
     }
 
@@ -501,7 +529,7 @@ function sweepGcExtents(
       })
       sweepLimit = desiredEnd
     }
-    collectUnreachableIntervals(ext.extentId, sweepLimit, marks, excluded, newlyFreed)
+    marks.collectUnreachableIntervals(ext.extentId, sweepLimit, excluded, newlyFreed)
   }
 
   let blocksReclaimed = 0n
@@ -512,35 +540,13 @@ function sweepGcExtents(
   return { newlyFreed, liveByExtent, truncatableTails, emptyActiveExtents, blocksReclaimed }
 }
 
-function collectUnreachableIntervals(
-  extentId: number,
-  allocatedBlocks: number,
-  marks: PagedMarkSet,
-  excluded: PagedMarkSet,
+function appendInterval(
   out: FreeIntervalRecord[],
+  extent: number,
+  start: number,
+  end: number,
 ): void {
-  let runStart = -1
-  for (let b = 0; b < allocatedBlocks; b++) {
-    const pbn = packPbn({ extent: extentId, block: b })
-    const dead = !marks.has(pbn) && !excluded.has(pbn)
-    if (dead) {
-      if (runStart < 0) runStart = b
-      continue
-    }
-    if (runStart >= 0) {
-      out.push({
-        startPbn: packPbn({ extent: extentId, block: runStart }),
-        blockCount: BigInt(b - runStart),
-      })
-      runStart = -1
-    }
-  }
-  if (runStart >= 0) {
-    out.push({
-      startPbn: packPbn({ extent: extentId, block: runStart }),
-      blockCount: BigInt(allocatedBlocks - runStart),
-    })
-  }
+  out.push({ startPbn: packPbn({ extent, block: start }), blockCount: BigInt(end - start) })
 }
 
 function hasReservedInRange(
