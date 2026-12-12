@@ -2511,3 +2511,38 @@ test("exec cannot pass a lost release to a new image, but positive Worker exits 
     "alias witnesses",
   )
 })
+
+for (const secondary of [false, true])
+  test(`exec releases the caller's directory wait before exit proof (secondary=${secondary})`, async () => {
+    const f = await fixture(async () => 0, withheldFinalization(512))
+    const main = secondary ? await threadedSource(f, 1) : await f.source()
+    const caller = secondary ? f.workers[1]! : main.worker
+    const wake = workerProcessState(main.transport).wake
+    const revoke = f.fs.revokeLane.bind(f.fs)
+    let sequence: number | undefined
+    f.fs.revokeLane = async (identity) => {
+      await revoke(identity)
+      if (identity.laneId === caller.request.filesystem.laneId) sequence = Atomics.load(wake, 0)
+    }
+    caller.withholdClose = true
+    const { completion } = f.exec(
+      { ...main, worker: caller },
+      new DescriptorTable(),
+      request("next"),
+    )
+    try {
+      await until(() => caller.terminated, "caller termination")
+      expect(sequence).toBeDefined()
+      expect(Atomics.load(wake, 0)).not.toBe(sequence)
+      expect(readExecCompletion(completion)).toBeNull()
+      expect(f.workers.some((worker) => worker.request.runtimeProcess?.generation === 2)).toBe(
+        false,
+      )
+    } finally {
+      caller.deliverClose()
+    }
+    const next = () => f.workers.find((worker) => worker.request.runtimeProcess?.generation === 2)
+    await until(() => next() !== undefined, "successor after close")
+    next()!.emit({ type: WorkerMessageType.EXIT, code: 0 })
+    expect(await main.exit).toMatchObject({ code: 0 })
+  })

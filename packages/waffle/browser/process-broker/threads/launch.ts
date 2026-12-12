@@ -41,7 +41,7 @@ import {
   registerOwnerWithThreadPark,
   type ThreadParkManager,
 } from "./park.js"
-import { lostImageReleases, revokeMainAttachments } from "./main-revocation.js"
+import { lostImageReleases, revokeMainAttachments, settleExecLane } from "./main-revocation.js"
 import { WorkerImage } from "../worker-image.js"
 import type { ReadyWorkerPool } from "../worker-pool.js"
 import { ProcessThreadImages, type BuiltThreadImage } from "./images.js"
@@ -499,7 +499,9 @@ function siblingLane(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadI
       return record.sibling
     },
     revoke: () => {
-      if (record.posted && record.sibling) return filesystem.revokeLane?.(record.sibling)
+      if (!record.posted || !record.sibling) return
+      const revoked = filesystem.revokeLane?.(record.sibling)
+      return main.replacing && revoked ? settleExecLane(main, revoked) : revoked
     },
     stopped: (proven: boolean) => {
       if (!record.posted && proven && record.sibling) void filesystem.detachLane?.(record.sibling)

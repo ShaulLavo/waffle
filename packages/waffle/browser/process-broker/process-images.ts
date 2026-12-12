@@ -82,6 +82,7 @@ import {
   lostImageReleases,
   revokeMainAttachments,
   revokeMainAttachmentsNow,
+  settleExecLane,
 } from "./threads/main-revocation.js"
 import type { ImageHost, ImageLaunch, RuntimeChild, ThreadImageRecord } from "./image-records.js"
 import {
@@ -956,7 +957,8 @@ export class ProcessImages {
           },
           revoke: () => {
             this.settlePorts(child)
-            if (child.replacing) return this.options.filesystem.revokeLane!(filesystem)
+            if (child.replacing)
+              return settleExecLane(child, this.options.filesystem.revokeLane!(filesystem))
             this.options.filesystem.revoke(filesystem)
             return this.quiesceChild(child)
           },
