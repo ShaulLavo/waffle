@@ -4,6 +4,11 @@ import {
   createMockVfsExecutableRegistry,
 } from "./fixtures/vfs-executable-registry.js"
 import { matrixExpected, matrixLine, matrixRows, MatrixSet } from "./fixtures/staged-open-matrix.js"
+import {
+  createExactOwnerHarness,
+  exactRootSpawnRequest,
+  makeLaneSab,
+} from "./fixtures/exact-owner.js"
 import { ExecStaging } from "../browser/process-broker/exec-staging.js"
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js"
 import { EACCES, EEXIST, EIO, ENOENT, ENOTCAPABLE } from "../core/control/errno.js"
@@ -34,17 +39,11 @@ import { createDirectoryLifetime, directoryState } from "../proc/directory.js"
 import { installWorkerBindings } from "../proc/filesystem-codec.js"
 import { exportExactSpawnBindings, prepareExactExec } from "../proc/owner/exact-bindings.js"
 import { finalizeExactStage, planExactStage } from "../proc/owner/exact-stage.js"
-import { ProcessIdentityAllocator } from "../proc/identity.js"
 import {
   joinSpawnResources,
   splitSpawnResources,
   type CommittedResource,
 } from "../proc/owner/attachment.js"
-import {
-  OWNER_DOORBELL_BYTES,
-  OwnerRequestLane,
-  allocateOwnerRequestArea,
-} from "../proc/owner/lane.js"
 import {
   decodeOwnerRequest,
   encodeOwnerRequest,
@@ -53,21 +52,14 @@ import {
   encodeOwnerTtyOpenPeer,
   encodeOwnerTtyOpenpt,
 } from "../proc/owner/request-codec.js"
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js"
-import type {
-  OwnerSpawnLaunchPayload,
-  OwnerSpawnRequest,
-  OwnerSpawnStep,
-} from "../proc/owner/spawn.js"
+import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js"
 import {
   TtyEndpoint,
   decodeTtyEndpointReply,
   type TtyEndpointTransport,
 } from "../proc/tty/endpoint.js"
-import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js"
-import { PipePublicationRegistry } from "../proc/pipe/registry.js"
+import { TtyIoctl } from "../proc/tty/table.js"
 import { PipeController } from "../proc/pipes.js"
-import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
 import { ExecutableNotRunnable } from "../proc/registry.js"
 import {
   SignalDisposition,
@@ -88,7 +80,7 @@ import {
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js"
 import { encodeBytePath } from "../vfs/bytes.js"
 import { DevfsDriver } from "../vfs/devfs.js"
-import { VfsEngine } from "../vfs/engine.js"
+import type { VfsEngine } from "../vfs/engine.js"
 import { DEFAULT_EXEC_CALLER } from "../vfs/engine-host-ops.js"
 import {
   CanonicalOfd,
@@ -98,35 +90,20 @@ import {
   FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  FsContextTable,
+  type FsContextTable,
   MAX_OPEN_FDS_PER_PROCESS,
-  PinWordRegistry,
   SlotKind,
   slotTableByteLength,
 } from "../vfs/kernel/index.js"
-import { TmpfsDriver } from "../vfs/tmpfs.js"
-import {
-  LANE_TOTAL_BYTES,
-  MAX_SPAWN_FDS,
-  VfsOpcode,
-  WORD_OWNER_EPOCH,
-} from "../vfs/transport/lane-layout.js"
-import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js"
+import { MAX_SPAWN_FDS, VfsOpcode } from "../vfs/transport/lane-layout.js"
 import { encodeSlotDescription } from "../vfs/transport/slot-description.js"
 import { ROOT_CALLER, type CallerContext, type OpenOptions } from "../vfs/types.js"
-import { SpawnHost } from "../vfs/worker/spawn-host.js"
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js"
 import { FilesystemError } from "../core/filesystem.js"
 import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js"
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
-
-function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES)
-  Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, ownerEpoch)
-  return sab
-}
 
 function makeDummyStream(name: string): Stream {
   return {
@@ -206,162 +183,6 @@ function makeAbiHarness() {
     writeJson,
     lastSpawn: () => lastSpawn,
     lastExec: () => lastExec,
-  }
-}
-
-async function createExactOwnerHarness(options?: {
-  readonly machineId?: string
-  readonly caller?: CallerContext
-  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void
-}) {
-  const pinRegistry = new PinWordRegistry()
-  const engine = new VfsEngine()
-  const processTable = new FsContextTable(engine, { pinRegistry })
-  const supervisor = new LaneSupervisor({ ownerEpoch: 1 })
-  const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
-    useWaitAsyncDoorbell: true,
-    pinRegistry,
-    processTable,
-  })
-  await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) })
-  const spawns = new SpawnHost({ dispatcher, processTable, supervisor })
-  const ports: MessagePort[] = []
-
-  const parentCaller: CallerContext = options?.caller ?? {
-    contextKey: 100,
-    uid: 0,
-    gid: 0,
-    umask: 0o022,
-  }
-  const parentSab = makeLaneSab(supervisor.ownerEpoch)
-  const parentSlots = new SharedArrayBuffer(slotTableByteLength(64))
-  const parentAdmitted = supervisor.registerExternalLane(10, parentSab)
-  const parentCh = new MessageChannel()
-  ports.push(parentCh.port1, parentCh.port2)
-  dispatcher.attachLane(parentAdmitted.view, parentCh.port1, {
-    caller: parentCaller,
-    slotTable: parentSlots,
-  })
-  const parentVfs = new VfsGuestClient({
-    laneId: 10,
-    sab: parentSab,
-    doorbellPort: parentCh.port2,
-    ownerEpoch: supervisor.ownerEpoch,
-    caller: parentCaller,
-    slotTable: parentSlots,
-  })
-
-  const authSab = makeLaneSab(supervisor.ownerEpoch)
-  await spawns.handle({ id: 0, type: "attachAuthorityLane", laneId: 1, sab: authSab }, 0)
-
-  const identities = new ProcessIdentityAllocator()
-  const rootTransport = createWorkerProcessTransport({
-    pid: 10,
-    job: 20,
-    identity: identities.buffer,
-    cwd: "/",
-  })
-  const pipeRegistry = new PipePublicationRegistry({ processCapacity: 64 })
-  pipeRegistry.registerProcess(rootTransport.pid)
-  const vfsAllocator = new SharedArrayBuffer(16)
-  Atomics.store(new Int32Array(vfsAllocator), 1, 200)
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const ttyTable = allocateTtyTable()
-  const ttyTableView = new TtyTableView(ttyTable)
-  const payloads: OwnerSpawnLaunchPayload[] = []
-  const errors: unknown[] = []
-  const owner = new ProcessOwnerService(
-    {
-      postMessage: (message: OwnerPageMessage) => {
-        if (message.type === "launch" && message.payload.kind === "spawn")
-          payloads.push(message.payload)
-        if (message.type === "fault") errors.push(message.message)
-      },
-    },
-    options?.barrier,
-  )
-  owner.handle({ type: "doorbell", doorbell })
-  owner.handle({ type: "kernel", lane: authSab, epoch: supervisor.ownerEpoch })
-  owner.handle({
-    type: "root",
-    key: 1,
-    directory: rootTransport.directory,
-    slot: rootTransport.slot,
-    pid: rootTransport.pid,
-    contextKey: 0,
-    identity: identities.buffer,
-    pipeRegistry: pipeRegistry.handle(),
-    ttyTable,
-    vfsAllocator,
-    ...(options?.machineId === undefined ? {} : { machineId: options.machineId }),
-  })
-  const area = allocateOwnerRequestArea()
-  owner.handle({
-    type: "image",
-    key: 1,
-    root: 1,
-    directory: rootTransport.directory,
-    slot: workerProcessState(rootTransport).slot,
-    pid: rootTransport.pid,
-    generation: rootTransport.generation,
-    contextKey: 100,
-    caller: parentCaller,
-    lane: area.lane,
-    body: area.body,
-  })
-  const requestLane = new OwnerRequestLane(area, doorbell)
-
-  const registerPipe = (
-    _pipe: PipeController,
-    sampleHandle: ReturnType<PipeController["retain"]>,
-  ) => {
-    owner.handle({ type: "pipe-register", root: 1, pipe: pipeSharedHandle(sampleHandle.handle()) })
-  }
-
-  const submitRaw = async (
-    frame: Uint8Array,
-  ): Promise<{ readonly result: number; readonly reply: Uint8Array }> => {
-    const id = requestLane.publish(frame, () => {})
-    const deadline = performance.now() + 5_000
-    let result: number | undefined
-    while ((result = requestLane.result(id)) === undefined) {
-      if (performance.now() > deadline) throw new Error("timed out waiting for owner result")
-      await new Promise((r) => setTimeout(r, 1))
-    }
-    return { result, reply: requestLane.reply(id) }
-  }
-
-  const submitSpawn = async (request: OwnerSpawnRequest): Promise<number> => {
-    const { result } = await submitRaw(encodeOwnerRequest(request))
-    return result
-  }
-
-  const dispose = async () => {
-    owner.stop()
-    parentVfs.close()
-    await dispatcher.close()
-    for (const port of ports) port.close()
-  }
-
-  return {
-    engine,
-    parentVfs,
-    processTable,
-    dispatcher,
-    supervisor,
-    spawns,
-    ports,
-    rootTransport,
-    pipeRegistry,
-    ttyTable,
-    ttyTableView,
-    owner,
-    payloads,
-    errors,
-    registerPipe,
-    submitRaw,
-    submitSpawn,
-    dispose,
   }
 }
 
@@ -1655,8 +1476,12 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
       { kind: "dup2", oldFd: 2, newFd: 3 },
     ])
     expect(fullPlan.slots.size).toBe(MAX_OPEN_FDS_PER_PROCESS)
-    expect(fullPlan.kernelActions[0]).toMatchObject({ kind: "open", targetFd: 1 })
-    expect(fullPlan.kernelActions[1]).toMatchObject({ kind: "dup2", oldFd: 2, newFd: 3 })
+    expect(fullPlan.kernelActions.slice(0, 4)).toMatchObject([
+      { kind: "close", fd: 1 },
+      { kind: "guestClose", fd: 1 },
+      { kind: "open", targetFd: 1, guestFd: 1 },
+      { kind: "dup2", oldFd: 2, newFd: 3 },
+    ])
 
     // 6. Exact spawn with > MAX_SPAWN_FDS (1025) VFS descriptors succeeds via STAGE_CONTEXT (no E2BIG).
     const h = await createExactOwnerHarness()
@@ -1816,33 +1641,6 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
     expect((reconcileErr as ProcessError).errno).toBe(EIO)
   })
 })
-
-function exactRootSpawnRequest(
-  rootKfd: number,
-  overrides: Partial<OwnerSpawnRequest> = {},
-): OwnerSpawnRequest {
-  return {
-    executable: "/bin/child",
-    argv: ["child"],
-    env: {},
-    cwd: "/",
-    job: 20,
-    fds: [],
-    exactDescriptors: true,
-    bindings: [
-      {
-        fd: 3,
-        reference: 0,
-        rightsBase: RIGHTS_ALL,
-        rightsInheriting: RIGHTS_ALL,
-        preopen: "/",
-      },
-    ],
-    resources: [{ kind: "vfs", resource: "directory", kernelFd: rootKfd }],
-    launchData: false,
-    ...overrides,
-  }
-}
 
 /** An exact spawn whose child holds the root at fd 3 and `fileKfd` at fd 4, then opens `path`. */
 function stagedOpenRequest(

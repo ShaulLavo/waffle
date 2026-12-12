@@ -430,7 +430,6 @@ function buildInitialGuestFds(
 function applyExactOpen(
   action: Extract<StageFileAction, { readonly kind: "open" }>,
   state: ExactPlanState,
-  trackGuestFds: boolean,
 ): ProcessError | undefined {
   const root = findLiveRootPreopen(state)
   const denied = checkRootOpenAuthority(root, action)
@@ -443,6 +442,15 @@ function applyExactOpen(
     ? (existing as ExactVfsSlot).kernelFd
     : allocateKernelFd(state)
   if (targetKernelFd instanceof ProcessError) return targetKernelFd
+  // Reuse keeps the number reserved, but closes its old description before path lookup.
+  // The kernel closes the authorizing root inside OPEN, immediately after validating it.
+  if (reuseInPlace && targetKernelFd !== root!.kernelFd) {
+    state.kernelActions.push({ kind: StageActionKind.CLOSE, fd: targetKernelFd })
+  }
+  if (!reuseInPlace && existing?.kind === ResourceKind.VFS)
+    releaseKernelFdRef(state, existing.kernelFd)
+  // Even when another binding keeps the description alive, /dev/fd must lose this guest fd.
+  if (existing) state.kernelActions.push({ kind: StageActionKind.GUEST_CLOSE, fd: action.targetFd })
   state.needsKernelStage = true
   state.hasFallibleKernelPrefix = true
   state.kernelActions.push({
@@ -452,10 +460,8 @@ function applyExactOpen(
     rights: openKernelRightsFor(action.options.access, rootInheriting),
     wasiRightsBase: requestedWasi.base,
     wasiRightsInheriting: requestedWasi.inheriting,
-    ...(trackGuestFds ? { guestFd: action.targetFd } : {}),
+    guestFd: action.targetFd,
   })
-  if (!reuseInPlace && existing?.kind === ResourceKind.VFS)
-    releaseKernelFdRef(state, existing.kernelFd)
   state.kernelFdRefs.set(targetKernelFd, 1)
   if (action.cloexec) state.kernelCloexecCleared.delete(targetKernelFd)
   else state.kernelCloexecCleared.add(targetKernelFd)
@@ -609,7 +615,7 @@ function applyExactAction(
 ): ProcessError | undefined {
   switch (action.kind) {
     case StageActionKind.OPEN:
-      return applyExactOpen(action, state, trackGuestFds)
+      return applyExactOpen(action, state)
     case StageActionKind.CLOSE:
       return applyExactClose(action.fd, state, trackGuestFds)
     case StageActionKind.CLOSEFROM:

@@ -24,16 +24,19 @@ into its exec successor; in each the other side sees end of file or `EPIPE` only
 closes. `tests/fifo-open.test.ts` checks that exact and legacy spawn and exec export the end as an
 endpoint token.
 
-## 2. `addopen` closes first
+## 2. `addopen` closes first (verified on Bun)
 
-`applyExactOpen` (`proc/owner/exact-stage.ts`) emits the release of the target's old binding before
-its `OPEN` action: a `CLOSE` of the old kernel fd through `releaseKernelFdRef`, a `GUEST_CLOSE` for a
-page-pipe or deferred-pipe binding, and, when a single-reference VFS slot is reused in place, a
-`CLOSE` of that fd before the `OPEN` at the same number. The kernel's `installAt` then never replaces
-a live slot on an open, which a FIFO open that parks would otherwise need.
+The staged child drops the target guest number before path lookup. Opening `/dev/fd/9` into fd 9
+fails with `ENOENT` even after `dup2(9, 8)`. Opening `/dev/fd/8` into fd 9 still succeeds. The parent
+keeps its descriptors.
 
-Test: `addopen` close-first through `planExactStage`, with a pipe-bound target and a dup-shared
-target, against the native oracle.
+A shared kernel slot stays open for the other bindings. A sole binding releases its description
+before lookup and reuses the same slot even when the table is full. If that slot is the root
+preopen authorizing this action, the kernel checks it first, then closes it before lookup. Later
+path actions still need a live root preopen.
+
+`tests/spawn-addopen.test.ts` checks the plan and submits actions through the process owner.
+`tests/fixtures/spawn-addopen.c` runs the pipe cases with Linux `posix_spawn`.
 
 ## 3. Tests through real programs
 
