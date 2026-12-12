@@ -1,3 +1,4 @@
+import { commitMemoryImage } from "../directory/memory-pages.js"
 import { commandTransferFailed } from "../command-transfer.js"
 import { SIGSET_BYTES } from "../../core/control/signal-restart.js"
 import { controlLoad, controlStore } from "../control.js"
@@ -632,6 +633,7 @@ export function serveExecCommit(
   }
   clearParentStartReceipts(root, state.pid)
   controlStore(state.execCommitted, 0, 1)
+  commitMemoryImage({ directory: root.directory, slot, pid }, generation)
   // From here `/proc` shows the successor: its context replaces the predecessor's.
   controlStore(state.context, 0, contextKey)
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0)

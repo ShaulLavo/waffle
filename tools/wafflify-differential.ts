@@ -16,20 +16,14 @@ import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { gzipSync } from "node:zlib"
 import { wafflifyExecutable } from "./program-wafflify.ts"
-import { WasmImportModule } from "./wasm-format.ts"
 import { buildInputs, program, type Program } from "./wafflify-differential/build.ts"
-import {
-  control,
-  execute,
-  gates,
-  intrinsic,
-  reserve,
-  resume,
-  suspend,
-} from "./wafflify-differential/guest.ts"
+import { control, execute, intrinsic, suspend } from "./wafflify-differential/guest.ts"
 import { dashRows, pythonRows, type Row } from "./wafflify-differential/rows.ts"
 
-const host = WasmImportModule.RuntimeProc
+const [command, dir, selected] = process.argv.slice(2)
+// The Wasmtime test reads the dash control results directly from stdout.
+const dashOnly = selected === program.Dash
+const log = dashOnly ? console.error : console.log
 
 // These short ASCII names have single-byte lengths. Change just the module
 // name, with no change to section sizes, indices, function bodies or data.
@@ -65,7 +59,7 @@ function prepare(bytes: Buffer<ArrayBuffer>, work: string, fork: boolean) {
   if (fork) assert.ok(report.fork.transformedFunctions > 0 && report.fork.sites > 0)
   if (!fork) assert.equal(report.fork, null)
   const artifact = readFileSync(output)
-  console.log({
+  log({
     fork,
     bytes: artifact.length,
     gzip: gzipSync(artifact, { level: 9 }).length,
@@ -79,10 +73,6 @@ function prepare(bytes: Buffer<ArrayBuffer>, work: string, fork: boolean) {
 
 function pair(source: string, work: string) {
   const bytes = readFileSync(source)
-  // Keep the host-only fork gates outside runtime_proc's admission table.
-  // Both arms trap on either gate. Only the control keeps a suspend import.
-  renameImport(bytes, host, gates, reserve)
-  renameImport(bytes, host, gates, resume)
   const transformed = prepare(bytes, work, true)
   renameImport(bytes, intrinsic, control, suspend)
   return { transformed, plain: prepare(bytes, work, false) }
@@ -102,8 +92,17 @@ function run(module: WebAssembly.Module, root: string, args: string[]) {
   }
 }
 
+function reportRow(row: Row, expected: ReturnType<typeof run>) {
+  const { status, stdout, stderr } = expected
+  if (dashOnly) {
+    console.log(JSON.stringify([row.args[2], status, Array.from(stdout), Array.from(stderr)]))
+    return
+  }
+  log("ok", row.label, row.stdout === undefined ? stdout.toString().trim() : "")
+}
+
 function differential(inputs: string, work: string, name: Program, rows: readonly Row[]) {
-  console.log(name)
+  log(name)
   const { plain, transformed } = pair(resolve(inputs, `${name}.wasm`), work)
   const root = (arm: string) => {
     const dir = resolve(work, name, arm)
@@ -121,17 +120,13 @@ function differential(inputs: string, work: string, name: Program, rows: readonl
       assert.deepEqual(actual, expected)
       assert.equal(expected.status, row.status, expected.stderr.toString())
       if (row.stdout !== undefined) assert.deepEqual(expected.stdout, Buffer.from(row.stdout))
-      console.log(
-        "ok",
-        row.label,
-        row.stdout === undefined ? expected.stdout.toString().trim() : "",
-      )
+      reportRow(row, expected)
       passed++
     } catch (error) {
       console.error("FAIL", row.label, error)
     }
   }
-  console.log(`${name}: ${passed}/${rows.length} passed`)
+  log(`${name}: ${passed}/${rows.length} passed`)
   return passed
 }
 
@@ -139,15 +134,16 @@ function test(inputs: string) {
   const work = mkdtempSync(resolve(tmpdir(), "wafflify-differential-"))
   try {
     const dash = differential(inputs, work, program.Dash, dashRows)
+    assert.ok(dashRows.length >= 48)
+    if (dashOnly) return assert.equal(dash, dashRows.length)
     const python = differential(inputs, work, program.Python, pythonRows)
-    assert.ok(dashRows.length >= 40 && pythonRows.length > 0)
+    assert.ok(pythonRows.length > 0)
     assert.equal(dash + python, dashRows.length + pythonRows.length)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
 }
 
-const [command, dir, selected] = process.argv.slice(2)
 assert.ok(dir, "Pass build or test and a fixture directory")
 switch (command) {
   case "build":
@@ -156,6 +152,7 @@ switch (command) {
       await buildInputs(resolve(dir), name)
     break
   case "test":
+    assert.ok(selected === undefined || dashOnly)
     test(resolve(dir))
     break
   default:

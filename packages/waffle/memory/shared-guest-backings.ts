@@ -4,7 +4,8 @@
 // decides when that charge may retire.
 
 import type { ProcessExit } from "../proc/types.js"
-import { PAGE_BYTES, type Holder } from "./charges.js"
+import type { Holder } from "./charges.js"
+import { PAGE_BYTES } from "./wasm-pages.js"
 import { pages } from "./platform.js"
 import { AliasAdmission, AliasPhase } from "./shared-guest-phases.js"
 import {

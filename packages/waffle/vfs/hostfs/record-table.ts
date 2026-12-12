@@ -86,6 +86,16 @@ export class RecordTable {
     parent.children++
   }
 
+  /** Record that `parent` no longer names `record` as `name`. */
+  unlink(record: HostRecord, parent: HostRecord, name: Uint8Array): void {
+    const index = record.links.findIndex(
+      (link) => link.parent === parent.ino && bytesEqual(link.name, name),
+    )
+    if (index < 0) return
+    record.links.splice(index, 1)
+    parent.children--
+  }
+
   /** Drop idle records, oldest first, until at most `maxUnpinned` remain or none is idle. */
   trim(): void {
     this.trimTo(this.maxUnpinned)
@@ -100,6 +110,23 @@ export class RecordTable {
       this.drop(record)
       excess--
     }
+  }
+
+  /**
+   * Drop `record` now: the host reused its inode number for another kind of object, so the
+   * inode it described is gone.
+   */
+  forget(record: HostRecord): void {
+    this.drop(record)
+  }
+
+  /**
+   * Detach `record`, still in use, from its names: the host reused its number for another object
+   * while a guest held it. It keeps its number, so that guest's calls on it fail as removed, and
+   * `trim` drops it, closing its handles, once nothing holds it.
+   */
+  retire(record: HostRecord): void {
+    this.unlinkAll(record)
   }
 
   private drop(record: HostRecord): void {

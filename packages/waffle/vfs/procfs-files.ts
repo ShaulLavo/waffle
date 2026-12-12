@@ -1,3 +1,4 @@
+import { PAGE_BYTES } from "../memory/wasm-pages.js"
 import { concatBytes } from "./bytes.js"
 import type { ProcState } from "../proc/directory/procfs-rows.js"
 
@@ -22,6 +23,8 @@ export interface ProcfsProcessSnapshot {
   readonly cmdline: Uint8Array
   /** When the process started, in kernel-clock milliseconds since boot. */
   readonly started: number
+  /** Linear memory in Wasm pages. Zero for a zombie or an image with no sample. */
+  readonly memoryPages: number
   /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
   readonly exePath?: Uint8Array
   readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
@@ -104,8 +107,8 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
     // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
     Array<number>(9).fill(UNKNOWN),
     [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, clockTicks(proc.started)],
-    // vsize and rss: no memory source yet.
-    [UNKNOWN, UNKNOWN],
+    // vsize in bytes, rss in the pages sysconf(_SC_PAGESIZE) reports.
+    [proc.memoryPages * PAGE_BYTES, proc.memoryPages],
   )
   const tail: readonly (number | bigint)[] = [RLIM_INFINITY].concat(
     // startcode, endcode, startstack, kstkesp, kstkeip, signal, blocked, sigignore, sigcatch
@@ -123,9 +126,10 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   ])
 }
 
-/** `statm`: seven page counts, all 0 until Waffle has a source for a process's memory. */
-export function renderStatm(): Uint8Array {
-  return utf8Encoder.encode(Array<number>(7).fill(UNKNOWN).join(" ") + "\n")
+/** Like gVisor's task_files.go, statmData.Generate leaves the five unknown counts at zero. */
+export function renderStatm(proc: ProcfsProcessSnapshot): Uint8Array {
+  const pages = proc.memoryPages
+  return utf8Encoder.encode(`${pages} ${pages} 0 0 0 0 0\n`)
 }
 
 /** `comm`: the name unescaped and a newline, as Linux's `comm_show` prints it. */

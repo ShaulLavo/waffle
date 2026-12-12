@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,8 @@ static void fail(const char *what) {
 
 static const char *errno_name(int error) {
   switch (error) {
+  case EINPROGRESS:
+    return "EINPROGRESS";
   case EPIPE:
     return "EPIPE";
   case ENOTCONN:
@@ -109,6 +112,22 @@ static void refused_rows(void) {
   close(fd);
 }
 
+// Poll observes the refusal without taking it. Only the second send raises SIGPIPE.
+static void pending_refusal_rows(void) {
+  struct sockaddr_in address = closed_port();
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+  if (fd < 0) fail("nonblocking socket");
+  int connected = connect(fd, (struct sockaddr *)&address, sizeof address);
+  if (connected < 0) printf("tcp-nb-connect -1 %s\n", errno_name(errno));
+  else printf("tcp-nb-connect %d\n", connected);
+  struct pollfd entry = {.fd = fd, .events = POLLOUT};
+  const int hang_ms = 10000;
+  if (poll(&entry, 1, hang_ms) != 1 || !(entry.revents & POLLERR)) fail("poll refusal");
+  send_line("tcp-nb-first-send", fd, 1, 0);
+  send_line("tcp-nb-second-send", fd, 1, 0);
+  close(fd);
+}
+
 static void other_rows(void) {
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) fail("unix socket");
@@ -127,6 +146,7 @@ int main(void) {
   if (signal(SIGPIPE, count_sigpipe) == SIG_ERR) fail("signal");
   tcp_rows();
   refused_rows();
+  pending_refusal_rows();
   other_rows();
   return 0;
 }

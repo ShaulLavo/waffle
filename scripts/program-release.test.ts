@@ -54,7 +54,9 @@ function recipeGuests(family: string): string[] {
   const recipe = JSON.parse(
     readFileSync(resolve(repository, "packages", family, "package-artifacts.json"), "utf8"),
   )
-  return (recipe.files as string[]).filter((file) => file.endsWith(".wasm")).sort()
+  const guests = (recipe.files as string[]).filter((file) => file.endsWith(".wasm"))
+  guests.sort()
+  return guests
 }
 const baseGuestCount = baseFamilies.flatMap(recipeGuests).length
 const tag = "programs-v0.0.92"
@@ -270,7 +272,7 @@ describe("base closure", () => {
         expect(requests).toContain(`/${item.correspondingSource.filename}`)
       }
     } finally {
-      server.stop(true)
+      await server.stop(true)
     }
   }, 60_000)
 
@@ -424,12 +426,11 @@ describe("base closure", () => {
     expect(guests.get("@waffle-os/coreutils")?.descriptor).toEqual(coreutilsGuests)
     const coreutils = manifest.packages.find((item) => item.name === "@waffle-os/coreutils")
     if (!coreutils) throw new Error("coreutils is missing from the release")
-    expect(
-      coreutils.artifacts
-        .filter((file) => file.path.endsWith(".wasm"))
-        .map((file) => file.path)
-        .sort(),
-    ).toEqual(coreutilsGuests)
+    const packedPaths = coreutils.artifacts
+      .filter((file) => file.path.endsWith(".wasm"))
+      .map((file) => file.path)
+    packedPaths.sort()
+    expect(packedPaths).toEqual(coreutilsGuests)
     const echo = coreutils.artifacts.find((file) => file.path === "dist/echo.wasm")
     if (!echo) throw new Error("echo is missing from admitted coreutils assets")
     expect(check.wasm).toContainEqual({
@@ -530,6 +531,15 @@ describe("refusals", () => {
     ["waffle-a", { name: "waffle-a", directory: "a", root: "/x/a", manifest: {} }],
   ])
   const urls = new Map([["@waffle-os/runtime", runtimeUrl]])
+
+  test("the release CLI selects base when --families is omitted", () => {
+    const root = preparedFixture("default-family")
+    const args = releaseCliArgs(root, resolve(scratch, "default-family-out"))
+    // Only selecting base itself trips this check. Require a tag to stop before packing otherwise.
+    const result = Bun.spawnSync(args.concat(["--allow-copyleft", "base", "--require-tag"]))
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr.toString()).toContain("Copyleft opt-in is forbidden for @waffle-os/base")
+  }, 60_000)
 
   test("workspace edge outside the closure", () => {
     const manifest = {
@@ -737,6 +747,12 @@ function commitAll(root: string, message: string) {
   ])
 }
 
+function releaseCliArgs(root: string, out: string) {
+  return ["bun", resolve(import.meta.dirname, "program-release.ts")]
+    .concat(["--root", root, "--tag", tag, "--out", out, "--runtime-url", runtimeUrl])
+    .concat(["--runtime-sha256", runtimeSha256, "--runtime-tarball", runtimeArchive])
+}
+
 /** A disposable acceptance program that records its pid and never finishes. */
 function hungAcceptance(name: string) {
   const pidFile = resolve(scratch, `${name}.pid`)
@@ -911,6 +927,7 @@ describe.concurrent("process lifecycle refusals", () => {
     const { pidFile, script } = hungAcceptance("hung")
     const options = {
       ...(await fixtureOptions(root, "hung")),
+      families: ["grep"],
       acceptance: script,
       commandTimeoutMs: 8_000,
     }
@@ -926,16 +943,11 @@ describe.concurrent("process lifecycle refusals", () => {
       const root = preparedFixture(name)
       const { pidFile, script } = hungAcceptance(name)
       const out = resolve(scratch, `${name}-out`)
-      const args = ["--root", root, "--tag", tag, "--out", out, "--runtime-url", runtimeUrl]
-        .concat(["--runtime-sha256", runtimeSha256, "--runtime-tarball", await runtimeTarball()])
-        .concat(["--acceptance", script])
-      const cli = Bun.spawn(
-        ["bun", resolve(import.meta.dirname, "program-release.ts")].concat(args),
-        {
-          stdout: "ignore",
-          stderr: "pipe",
-        },
-      )
+      const args = releaseCliArgs(root, out).concat(["--families", "grep", "--acceptance", script])
+      const cli = Bun.spawn(args, {
+        stdout: "ignore",
+        stderr: "pipe",
+      })
       const stderrPromise = new Response(cli.stderr).text()
       try {
         const pid = await waitForChildFile(pidFile, cli, stderrPromise, 60_000)

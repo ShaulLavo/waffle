@@ -11,7 +11,7 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
@@ -81,6 +81,11 @@ a receipt.
 A symbol sidecar binds to a module whose diagnostics carry its source hash, through the function
 map. That holds for both paths: a module rewritten at load time maps its definitions past the
 imports the rewriter added.
+
+For programs prepared with the continuation fork profile, `runtime_proc.fork_reserve() -> i32`
+and `runtime_proc.fork_resume() -> i32` both return `-ENOSYS` until the kernel implements the
+fork transaction. On refusal, libc returns `-1` from `fork()` and sets `errno` to `ENOSYS`
+without suspending the caller.
 
 ## WASI clocks
 
@@ -278,11 +283,21 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
-  open, as a FIN does: its next write succeeds and draws the reset. A TCP send on a socket that
-  never connected, bound and listening ones included, fails with `EPIPE` after any pending error,
-  as `sk_stream_wait_connect` does, where a Unix stream send fails with `ENOTCONN`. A fresh or
-  unconnected socket, neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after
-  a refused connect.
+  open, as a FIN does. Its next write succeeds and draws the reset. A TCP send on a socket that
+  never connected, including a bound or listening socket, reports any pending error first and then
+  fails with `EPIPE`, as in `sk_stream_wait_connect`. A Unix stream send fails with `ENOTCONN`.
+  A fresh socket that is neither connecting nor listening reports `OUT | HUP`.
+  A nonblocking connect to a closed loopback port, including port zero, returns `EINPROGRESS`.
+  Once refused, a nonblocking TCP socket reports `IN | OUT | ERR | HUP`. The first send, read or
+  `SO_ERROR` query takes `ECONNREFUSED` and clears `ERR`. Reads then return EOF and sends fail with
+  `EPIPE`. The next connect reports the refusal, or `ECONNABORTED` if the error was already taken,
+  and leaves the socket unconnected. Until that connect, `listen` fails with `EINVAL` even after a
+  read of `SO_ERROR`. It neither binds the socket nor consumes the refusal. An intervening shutdown
+  returns `ENOTCONN`, preserves the pending error and makes later connects and listens fail with
+  `EINVAL`, as in `inet_shutdown`.
+  A blocking connect returns the refusal directly and leaves the socket unconnected. A full
+  loopback backlog refuses immediately without a pending error. A retry can connect as soon as
+  the listener has room.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
@@ -291,6 +306,13 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
   `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
   `EPIPE` and `ERR` for any other error.
+
+`poll_oneoff` also takes a subscription tag Preview 1 leaves unused: `3`, `FD_STATE`
+(`EVENTTYPE_FD_STATE`), laid out as `FD_READ`'s `subscription_fd_readwrite`. It watches a
+descriptor with no direction, as Linux's `poll` watches a `pollfd` whose events are 0. It fires
+only when the descriptor's state holds `ERR`, `HUP` or `NVAL`, so a socket with unread bytes, muted
+by a program that is not reading it, never wakes the wait. Its event has type `3`, `nbytes` 0 and
+the marked state, computed as for `FD_READ`. A stock host refuses tag `3` with `EINVAL`.
 
 Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
 `docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
@@ -1874,6 +1896,29 @@ The helper limits unread inbound bytes and unsettled outbound writes to 1 MiB pe
 Target EOF is `Kind.End` and does not prevent guest writes. Shutdown closes only the local write
 side, while full close closes the write side gracefully and cancels reads.
 
+### Loopback TCP close
+
+Shared hosts pass a four-byte `read` cell with `tcp-connect` and `tcp-accept`. The guest's control
+grant pays for it. Both requests wait for the helper to register the cell before the guest can
+read. The guest publishes the number of bytes it read before returning each read. The helper
+compares that count with the bytes it delivered, even if the guest exits before the last
+`tcp-read` credit reaches the helper.
+
+Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller than a full turn.
+Once `SHUT_RD` drops a byte, the guest stores −1 permanently. Returning credit for discarded
+bytes can then let the sender run through any number of turns without hiding an unread byte.
+
+A listener close or helper disposal resets every unaccepted TCP connection, even with no data.
+A connection stays unaccepted until the helper registers the accept. On an established connection,
+closing with unread bytes resets the peer. Queued reply bytes remain readable. The first write
+or the first read after those bytes reports the error once, even if the write learns of the reset
+before the ring delivers the reply. A partial syscall returns its byte count and leaves the error
+pending. Later reads reach EOF and writes fail with `EPIPE`.
+
+A pending reset takes precedence over local read or write shutdown. If the peer already sent FIN,
+reads stay at EOF and a reset leaves `EPIPE` for a write. A reset after peer FIN and local write
+shutdown has no effect.
+
 ### Preview 1 launch sockets
 
 Preview 1 has no standard `connect` import. A launcher can bind an already-connecting socket
@@ -1946,14 +1991,15 @@ export. Sockets may be rebound within the same process with `fd_reopen` or `dup`
 | `sock_shutdown(fd, how)`                                 | `1` discards and ends local reads without a wire FIN. `2` sends FIN after queued writes. `3` does both. Other values return `INVAL`. Peer FIN still permits writes.                                                                                                                                                                                                                                                                                                                                      |
 | `fd_read`, `fd_write`                                    | Same descriptor I/O without socket flags.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `poll_oneoff`                                            | Uses the existing multi-source readiness wait and the network ring's notification word. FD_READ reports buffered bytes in `nbytes`. A listener is read-ready while an accept is pending, with `nbytes` zero; it is never write-ready unless reporting an error. Readiness does not consume a connection. Errors appear in the event's errno. A peer FIN read event has HANGUP but does not end the local write side. FD_WRITE becomes unavailable when credit is exhausted and resumes after `Writable`. |
-| `fd_close`                                               | The last reference closes gracefully. Worker or owner disposal resets outstanding streams, including pending opens.                                                                                                                                                                                                                                                                                                                                                                                      |
+| `fd_close`                                               | The last reference closes gracefully, or resets a loopback TCP peer whose bytes the guest left unread, discarded ones included. Worker or owner disposal closes loopback connections the same way and resets other outstanding streams, including pending opens.                                                                                                                                                                                                                                         |
 | `sock_accept(fd, flags, out_fd)`                         | A listener waits for a pending connection, or returns `AGAIN` when its own `FDFLAG_NONBLOCK` is set. Flags must be zero or `FDFLAG_NONBLOCK` 4, otherwise `INVAL`. They set the accepted socket's flags independently of the listener. Success writes a new fd as little-endian u32. A connected socket returns `INVAL`.                                                                                                                                                                                 |
 
 For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an absent fd returns
 `BADF`, errno 8. The adapter's `HOST_CALL_FD` special case in `sock_send` stays first and unchanged.
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
-socket descriptor. Errors leave the output and pending accept unchanged. Listener read, write and
+socket descriptor. Errors leave the output and pending accept unchanged. Exhausting the control grant while
+registering an accept returns `NOMEM`. Listener read, write and
 shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
