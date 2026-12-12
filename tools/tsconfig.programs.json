@@ -16,6 +16,7 @@
       "waffle": ["../packages/waffle/index.ts"]
     }
   },
+  "files": ["prepared-module.d.ts"],
   "include": [
     "*.ts",
     "program-locales/**/*.ts",
