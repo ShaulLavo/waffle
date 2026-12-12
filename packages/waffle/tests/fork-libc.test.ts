@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { rewriteInterrupts } from "../interrupt/rewriter.ts"
+import { forkProcFixtures } from "./fork-libc-tooling.ts"
 import { createRuntime } from "../runtime.ts"
 
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES
@@ -131,14 +132,16 @@ describe.skipIf(!fixtures)("wasi-libc fork profile S2q matrix & Git start_comman
     expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
   }, 60_000)
 
-  test("an unreaped fork child reports its own start tick", async () => {
-    const result = await runForkFixture("libc-fork-proc.wasm")
-    expect(result.stderr).toBe("")
-    expect(result.stdout).toBe(
-      readFileSync(join(import.meta.dir, "fixtures/libc-fork-proc.expected"), "utf8"),
-    )
-    expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
-  }, 60_000)
+  for (const fixture of forkProcFixtures) {
+    test(`${fixture} matches Linux before and after fork child exit`, async () => {
+      const result = await runForkFixture(`${fixture}.wasm`)
+      expect(result.stderr).toBe("")
+      expect(result.stdout).toBe(
+        readFileSync(join(import.meta.dir, `fixtures/${fixture}.expected`), "utf8"),
+      )
+      expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
+    }, 60_000)
+  }
 
   test("a fork() child inherits a bound UDP socket's queue and port", async () => {
     const result = await runForkFixture("libc-fork-udp.wasm")
