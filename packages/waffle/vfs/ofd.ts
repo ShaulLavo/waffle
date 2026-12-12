@@ -7,7 +7,6 @@ import { absoluteLockRange, LockStyle, taskLessLockOwner, type VfsLockManager } 
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js"
 import {
   WatchChangeKind,
-  DriverKind,
   MutationKind,
   BLOCK_SIZE,
   MAX_FILE_SIZE,
@@ -598,10 +597,7 @@ async function readFromOfd(
   return copyBytesFrom(await rendered, offset, into)
 }
 
-/**
- * Where a seek lands. A sequence file has no end to seek from, so `SEEK_END` fails `EINVAL`, as
- * Linux's `seq_lseek` refuses it.
- */
+/** Resolve the requested position before validating and committing the new offset. */
 async function seekTarget(
   shared: SharedOfdState,
   caller: CallerContext,
@@ -610,12 +606,9 @@ async function seekTarget(
 ): Promise<bigint> {
   if (whence === SeekWhence.Current) return shared.offset + offset
   if (whence !== SeekWhence.End) return offset
-  // proc_fd_getattr supplies a count for stat only. Linux seeks against i_size, still zero.
-  if (shared.directory && shared.mount.driver.kind === DriverKind.PROCFS) return offset
-  if (shared.mount.driver.isSequenceFile?.(shared.inode))
-    throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
-  const { size } = await shared.mount.driver.getattr(caller, shared.inode)
-  return size + offset
+  const { driver } = shared.mount
+  const origin = driver.seekEnd?.(shared.inode) ?? (await driver.getattr(caller, shared.inode)).size
+  return origin + offset
 }
 
 /** The render a read at `offset` serves, or undefined when the driver generates no files. */

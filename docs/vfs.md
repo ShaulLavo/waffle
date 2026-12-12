@@ -382,7 +382,9 @@ As on Linux, a `/proc/<pid>` file reports size 0: it has no length until it is r
 read to end of file, and a whole-file read returns the render, bounded by its own length rather
 than the reported size. `lseek` with `SEEK_END` follows Linux per file: `status`, a `seq_file`
 there, fails with `EINVAL`, while `cmdline` and the directories seek from zero.
-The descriptor count that `stat` reports for `fd` does not change its seek position.
+The `fd` directory uses zero as its seek origin even when `stat` reports a descriptor
+count or the process has been reaped. Other files use their reported size unless they
+are sequence files, which reject `SEEK_END`.
 
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its

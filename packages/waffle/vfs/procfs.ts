@@ -266,8 +266,8 @@ export class ProcfsDriver implements FilesystemDriver {
     const binding = this.requireBinding(inode)
     const proc = this.hooks.getProcess(binding.pid, context)
     const shape = ENTRY_SHAPES[binding.tag]
-    // Linux's pid_getattr falls back to root for the pid directory alone. Files and links use
-    // generic_fillattr on the inode whose owner proc_pid_make_inode recorded.
+    // Of Waffle's pid entries, only the pid directory uses Linux's pid_getattr root fallback.
+    // The fd directory needs a task. Files and links keep their last observed owner.
     if (proc) return this.liveRecord(inode, binding.tag, proc)
     const owner = this.held.get(inode)
     if (owner) return this.shapedRecord(inode, shape, owner.uid, owner.gid, GONE_VERSION)
@@ -309,15 +309,18 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   /**
-   * `status`, `stat`, `statm` and `comm` are Linux `seq_file`s, whose `seq_lseek` refuses
-   * `SEEK_END`. `cmdline` and the directories use `generic_file_llseek`, which seeks from the
-   * inode size of 0, even when stat reports a descriptor count. Each machine-wide entry says which it is.
+   * Linux seq_lseek refuses SEEK_END. Directories seek against i_size (zero) even when
+   * proc_fd_getattr reports a descriptor count or the task has been reaped.
    */
-  isSequenceFile(inode: InodeId): boolean {
+  seekEnd(inode: InodeId): bigint | undefined {
     const system = systemEntry(inode)
-    if (system) return system.sequence
     const tag = decodeProcIno(inode)?.tag
-    return tag !== undefined && SEQUENCE_TAGS.has(tag)
+    if (system?.sequence || (tag !== undefined && SEQUENCE_TAGS.has(tag))) {
+      throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
+    }
+    const kind = tag === undefined ? system?.kind : ENTRY_SHAPES[tag].kind
+    if (inode === INO_ROOT || kind === NodeKinds.DIRECTORY) return 0n
+    return undefined
   }
 
   /** One whole render of a `/proc` file; an open file description keeps it (`seq_file`). */

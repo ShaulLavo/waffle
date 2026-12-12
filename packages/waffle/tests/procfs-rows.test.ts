@@ -405,23 +405,47 @@ test("a held fd directory counts open descriptors and loses its task on reap", a
     const size = BigInt(count)
     expect((await k.engine.statPath(path)).size).toBe(size)
     expect((await fds.stat()).size).toBe(size)
-    expect(await fds.seek(0n, "end")).toBe(0n)
+    expect(await fds.seek(7n, "end")).toBe(7n)
   }
   await checkCount(links.length)
   k.table.requireProcess(FIRST).fds.close(Number(links[0]!.name))
   await checkCount(links.length - 1)
   rows.push("live count")
   k.rows.exit(k.child)
+  expect(await fds.seek(4n, "end")).toBe(4n)
   rows.push(`zombie ${(await fds.stat()).size}`)
   k.rows.reap(k.child)
   await expect(fds.stat()).rejects.toMatchObject({ errno: Errno.ENOENT })
   expect(await dir.stat()).toMatchObject({ uid: 0, gid: 0, size: 0n })
-  expect(await fds.seek(0n, "end")).toBe(0n)
+  expect(await fds.seek(7n, "end")).toBe(7n)
   rows.push("reaped ENOENT root")
   const expected = await Bun.file(
     new URL("./fixtures/procfs-fd-stat.expected", import.meta.url),
   ).text()
   expect(rows.join("\n") + "\n").toBe(expected)
+})
+
+test("SEEK_END uses the current file size unless the driver supplies an origin", async () => {
+  const { k, driver, links } = await heldLinks()
+  const file = await k.engine.openPath(
+    "/regular",
+    { access: "readwrite", create: true },
+    ROOT_CALLER,
+  )
+  cleanup.push(() => file.close())
+  await file.write(encoder.encode("abcde"))
+  expect(await file.seek(-2n, "end")).toBe(3n)
+  expect(await file.seek(1n, "current")).toBe(4n)
+  expect(await file.seek(2n, "start")).toBe(2n)
+  await expect(file.seek(-6n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  const maxOffset = (1n << 63n) - 1n
+  await expect(file.seek(maxOffset, "end")).rejects.toMatchObject({ errno: Errno.EOVERFLOW })
+  expect(await file.seek(0n, "current")).toBe(2n)
+  await file.truncate(8n)
+  expect(await file.seek(3n, "end")).toBe(11n)
+  // Links cannot be opened directly through the engine. Their size still comes from getattr.
+  expect(driver.seekEnd?.(links[0]!.inode)).toBeUndefined()
+  expect((await links[0]!.stat()).size).toBe(64n)
 })
 
 test("a zombie's fd directory is empty even mid-listing and fails ENOENT after reap", async () => {
@@ -905,7 +929,7 @@ test("a /proc file reports size 0, and SEEK_END follows Linux per file", async (
   cleanup.push(() => status.close())
   expect((await status.stat()).size).toBe(0n)
   // `status` is a `seq_file` on Linux, whose `seq_lseek` refuses SEEK_END.
-  await expect(status.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  await expect(status.seek(3n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
   // Reads still return the whole render: its size never bounds them.
   expect(await readByteAtATime(status)).toBe(await k.text(`/proc/${CHILD}/status`))
   // `cmdline` uses `generic_file_llseek`, which seeks from its size of 0.
