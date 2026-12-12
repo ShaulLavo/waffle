@@ -651,6 +651,12 @@ describe("a secondary thread's own signal mask", () => {
       // The main image still passes the process mask.
       expect(await spawnedChildMask(owner, owner.main, descriptors)).toBe(sigset(Signal.SIGUSR2))
     }
+    // An empty own mask is still the thread's own: its default child starts empty, not with main's.
+    await maskRequest(owner, thread, SignalMaskHow.SETMASK, 0n)
+    for (const exactDescriptors of [false, true]) {
+      const descriptors = exactDescriptors ? { exactDescriptors } : {}
+      expect(await spawnedChildMask(owner, thread, descriptors)).toBe(0n)
+    }
   })
 
   test("a typed member's shared secondary keeps the member's fixed mask and leader inheritance", async () => {

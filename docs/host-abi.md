@@ -1284,8 +1284,10 @@ the thread, or the creating thread's own mask when another such secondary does. 
 the thread itself changes it, and no other thread's change reaches it. `signal_mask` reads and
 changes it with the rules above: `SIGKILL` and `SIGSTOP` are never blocked, an unknown `how` with
 a non-zero `set` returns `-28` (`EINVAL`), a `set` of `0` only reads, and `old` receives the
-thread's previous mask. These calls touch only the thread's own mask and the liveness of its own
-image, so they never wait for another process's cleanup. Waffle's libc does not block signals
+thread's previous mask. The owner serves these calls by checking that the thread's image is
+current and its process alive, then reading or changing only the thread's mask. They never
+close another process's caller-fatal job or wait for a fatal-signal acknowledgement, so another
+process's pending cleanup cannot hold them up. Waffle's libc does not block signals
 around `thread-spawn`, so a new thread starts with its creator's application mask, as on Linux. A
 libc that blocks signals while it creates a thread must restore the saved mask in the new thread,
 as musl does.

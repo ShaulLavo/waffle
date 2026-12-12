@@ -1,6 +1,7 @@
 import type { DirectoryHandle } from "../directory.js"
 import { PromiseConstructor } from "../intrinsics.ts"
 import { ProcessErrno, ProcessError } from "../types.js"
+import { creatorSignalMask } from "./thread-masks.ts"
 import type { OwnerThreads, ThreadAdmission, ThreadImage, ThreadReservation } from "./threads.ts"
 
 /** What the page needs to build the image of a reserved thread. */
@@ -24,6 +25,13 @@ export interface ThreadSpawnCaller {
   readonly holder: number
   readonly handle: DirectoryHandle
   readonly generation: number
+  readonly signalMask?: bigint
+}
+
+/** A spawn bound to its image, with the mask its creator held when it asked for the thread. */
+export interface BoundThreadSpawn {
+  readonly thread: ThreadImage
+  readonly signalMask?: bigint
 }
 
 interface PendingThreadSpawn {
@@ -32,6 +40,8 @@ interface PendingThreadSpawn {
   readonly threads: OwnerThreads
   readonly reservation: ThreadReservation
   readonly settle: (result: number) => void
+  /** The new thread's starting mask, taken while the parked creator could not change its own. */
+  readonly signalMask?: bigint
   /** The image the page bound to the reservation. */
   image?: number
 }
@@ -58,6 +68,7 @@ export class OwnerThreadSpawns {
     startArg: number,
   ): { readonly payload: ThreadLaunchPayload; readonly result: Promise<number> } {
     const reservation = threads.reserveThread(caller.handle, caller.generation)
+    const signalMask = creatorSignalMask(caller)
     const ticket = this.#nextTicket++
     const { promise, resolve } = PromiseConstructor.withResolvers<number>()
     this.#pending.set(ticket, {
@@ -66,6 +77,7 @@ export class OwnerThreadSpawns {
       threads,
       reservation,
       settle: resolve,
+      ...(signalMask === undefined ? {} : { signalMask }),
     })
     const payload = {
       ticket,
@@ -83,7 +95,7 @@ export class OwnerThreadSpawns {
    * ticket names no unbound spawn. A pending spawn whose bind is refused, because `pid` is another
    * process or the reservation's epoch closed, ends with `EAGAIN` and its reservation dropped.
    */
-  bind(ticket: number, pid: number, admission: ThreadAdmission): ThreadImage {
+  bind(ticket: number, pid: number, admission: ThreadAdmission): BoundThreadSpawn {
     const spawn = this.#pending.get(ticket)
     if (!spawn || spawn.image !== undefined)
       throw new ProcessError(ProcessErrno.AGAIN, "thread spawn ticket names no unbound spawn")
@@ -99,7 +111,10 @@ export class OwnerThreadSpawns {
     }
     spawn.image = image.key
     this.#byImage.set(image.key, spawn)
-    return image
+    return {
+      thread: image,
+      ...(spawn.signalMask === undefined ? {} : { signalMask: spawn.signalMask }),
+    }
   }
 
   /**

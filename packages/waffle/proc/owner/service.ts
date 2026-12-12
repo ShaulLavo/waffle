@@ -108,7 +108,8 @@ import {
   serveChildConfirmed,
 } from "./sigchld.js"
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js"
-import type { OwnerThreadSpawns } from "./thread-spawns.ts"
+import { hasOwnSignalMask, serveThreadSignalMask } from "./thread-masks.ts"
+import type { BoundThreadSpawn, OwnerThreadSpawns } from "./thread-spawns.ts"
 import { OwnerThreads, refuseStartPermit } from "./threads.js"
 
 export type { ForkResumeTarget }
@@ -595,8 +596,9 @@ export class ProcessOwnerService {
       return
     }
     const admission = { key: message.key, parkLane: message.parkLane }
+    let bound: BoundThreadSpawn
     try {
-      this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
+      bound = this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error
       this.refuseImage(message)
@@ -610,6 +612,7 @@ export class ProcessOwnerService {
       lane,
       park,
       retired: false,
+      ...(bound.signalMask === undefined ? {} : { signalMask: bound.signalMask }),
     }
     lane.sampleUsage = imageUsage(main.handle, message.parkLane)
     addImagePark(main.root, main.handle.pid, park)
@@ -1196,6 +1199,11 @@ export class ProcessOwnerService {
     how: number,
     set: bigint | undefined,
   ): Promise<{ readonly result: number; readonly replyPayload: Uint8Array }> {
+    // A shared secondary's mask is its own: no closing job or fatal acknowledgement holds it up.
+    if (hasOwnSignalMask(image)) {
+      const previous = serveThreadSignalMask(image, how, set)
+      return { result: 0, replyPayload: encodeSignalMaskReply(previous) }
+    }
     const preSwept = checkSignalCaller(image)
     const outcome = serveGuestSignalMask(image, how, set, preSwept)
     if (outcome.fatalPids.length > 0) {
