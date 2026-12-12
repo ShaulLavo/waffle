@@ -151,22 +151,28 @@ type Sample = {
   responses: Set<unknown>
 }
 function sampleProof(service: Record<string, unknown>, state: Sample) {
-  requireProof(
+  const sameRealm =
     service.realm === state.realm &&
-      typeof service.realm === "string" &&
-      service.realm.length > 0 &&
-      service.token === state.token &&
-      service.mode === state.mode &&
-      service.armed === state.index >= 2 &&
-      service.held === state.index >= 2 &&
-      service.malformedReleased === state.index >= 3 &&
-      state.index >= 3 === (service.injection !== undefined) &&
-      state.index >= 4 === (service.late !== undefined) &&
+    typeof service.realm === "string" &&
+    service.realm.length > 0 &&
+    service.token === state.token &&
+    service.mode === state.mode
+  const phaseFlagsMatch =
+    service.armed === state.index >= 2 &&
+    service.held === state.index >= 2 &&
+    service.malformedReleased === state.index >= 3 &&
+    state.index >= 3 === (service.injection !== undefined) &&
+    state.index >= 4 === (service.late !== undefined)
+  const freshResponse =
+    typeof service.responseId === "string" &&
+    service.responseId.length > 0 &&
+    !state.responses.has(service.responseId)
+  requireProof(
+    sameRealm &&
+      phaseFlagsMatch &&
       integer(service.serial) > state.serial &&
       number(service.at) > state.at &&
-      typeof service.responseId === "string" &&
-      service.responseId.length > 0 &&
-      !state.responses.has(service.responseId),
+      freshResponse,
     "stale or uncorrelated snapshot",
   )
   state.serial = integer(service.serial)
@@ -221,15 +227,17 @@ function ownershipProof(service: Record<string, unknown>, index: number, expecte
     injectionProof(service.injection, victim, expected.mode, expected.held)
     return
   }
-  requireProof(
+  const deviceLive =
     victim.state === "ready" &&
-      victim.devices === 1 &&
-      victim.created === 1 &&
-      victim.destroyed === 0 &&
-      victim.presenter === true &&
-      victim.frame === true &&
-      victim.readerDisposed === false &&
-      victim.retiredAck === false &&
+    victim.devices === 1 &&
+    victim.created === 1 &&
+    victim.destroyed === 0 &&
+    victim.presenter === true &&
+    victim.frame === true
+  const readerLive = victim.readerDisposed === false && victim.retiredAck === false
+  requireProof(
+    deviceLive &&
+      readerLive &&
       integer(victim.readerReads) > 0 &&
       integer(victim.ringReads) > 0 &&
       record(victim.commands).terminal === 0 &&

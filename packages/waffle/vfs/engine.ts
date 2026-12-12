@@ -42,6 +42,7 @@ import {
   type WasiEngineHost,
 } from "./engine-helpers.js"
 export type { RetainedDirRef, WasiEngineHost } from "./engine-helpers.js"
+import { fenceUnmount, type UnmountOptions } from "./engine-unmount.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
 import { VfsLockManager } from "./locks.js"
 import {
@@ -111,7 +112,12 @@ import {
   RootBinding,
 } from "./types.js"
 import { VfsWatchManager } from "./watch.js"
-import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js"
+import {
+  retainWalkedInode,
+  retryVanishedInode,
+  useWalkedInode,
+  vanishedIfGone,
+} from "./walk-retry.js"
 import { NodeKinds } from "../core/node-kinds.js"
 
 export interface MountDriverOptions {
@@ -122,14 +128,6 @@ export interface MountDriverOptions {
   readonly noexec?: boolean
   readonly nodev?: boolean
   readonly createMountPoint?: boolean
-}
-
-/** Options for {@link VfsEngine.unmount}. */
-interface UnmountOptions {
-  /** Detach a referenced mount instead of failing with EBUSY. */
-  readonly detach?: boolean
-  /** Runs inside the mutation, after new references are fenced, when nothing references the mount. */
-  readonly beforeDriverRelease?: () => Promise<void>
 }
 
 export interface VfsEngineOptions {
@@ -364,23 +362,8 @@ export class VfsEngine {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id)
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id")
-      if (node.children.size > 0) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount has active child mounts")
-      }
-      if (node.refCount > 0 && !options?.detach) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)")
-      }
-      // Fence new references BEFORE awaiting flush so ordinary opens cannot pin the mount mid-flush;
-      // if flush fails, reopen admission leaving the mount intact for retries!
-      node.unmounting = true
-      if (node.refCount === 0 && options?.beforeDriverRelease) {
-        try {
-          await options.beforeDriverRelease()
-        } catch (err) {
-          node.unmounting = false
-          throw err
-        }
-      }
+      const commit = fenceUnmount(node, options)
+      if (commit) await commit
       if (node.refCount > 0 && !options?.detach) {
         node.unmounting = false
         throw new VfsErrnoError(Errno.EBUSY, "Mount became busy during unmount")
@@ -1579,7 +1562,9 @@ export class VfsEngine {
     } catch (err) {
       if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino)
       await this.releaseMountRef(target.mount.id)
-      throw err
+      // A driver that opens its file by name, as a host directory does, finds the walked inode
+      // gone once a rename replaces it; like `getattr`'s, that ENOENT walks the path again.
+      throw admission && !options.create ? vanishedIfGone(err) : err
     }
 
     const shared = buildSharedOfdState(

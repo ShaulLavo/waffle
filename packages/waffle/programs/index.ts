@@ -17,7 +17,6 @@ import {
 import { ExecutableBindingConflictError, type ExecutableBindingToken } from "../proc/bindings.js"
 import { programLauncher } from "./preview1.js"
 import { reflectApply } from "../proc/intrinsics/core.js"
-import { NodeKinds } from "../core/node-kinds.js"
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
 export interface ProgramPackage {
@@ -540,23 +539,18 @@ async function provision(
   entries: readonly Entry[],
   created: Entry[],
 ) {
-  const directories = new Set<string>()
   for (const entry of entries) {
     const existing = await runtime.filesystem.lookup(entry.path)
     if (existing) {
       // A matching marker survives from an earlier page on persistent storage. Reuse it,
       // but it never becomes this installation's to remove.
-      const adopted =
-        existing.kind === NodeKinds.FILE ? await adoptMarker(fsOwner, entry) : undefined
+      const adopted = await adoptMarker(fsOwner, entry)
       if (adopted) {
         entry.revision = adopted
         continue
       }
       throw new ProgramConflictError(entry.path, "another entry already exists")
     }
-    const directory = parentDirectory(entry.path)
-    if (!directories.has(directory)) await runtime.filesystem.mkdirp(directory)
-    directories.add(directory)
     entry.revision = await fsOwner.writeFileExclusive(entry.path, entry.marker, { mode: 0o755 })
     created.push(entry)
   }

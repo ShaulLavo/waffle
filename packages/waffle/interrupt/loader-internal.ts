@@ -34,6 +34,20 @@ export interface InterruptCompileOptions {
 
 export type InterruptModuleCacheOptions = InterruptCompileOptions
 
+/** A VFS revision's compile options. */
+export interface RevisionCompileOptions extends InterruptCompileOptions {
+  /**
+   * `false` when the revision key does not prove the bytes (`ContentRoot.reusable`). Such a
+   * compile still joins one already in flight for the same key, but its result is never indexed
+   * under the key, so a later capture reads its bytes again. Absent means `true`.
+   *
+   * Joining is an accepted exposure: a same-size rewrite within one timestamp tick keeps the
+   * key, so a capture made while the first compile still reads shares that read and runs the
+   * bytes it read. Native exec has the same race against an in-place rebuild.
+   */
+  readonly reusable?: boolean
+}
+
 /** The owned compile's options. `prepared` is the program's receipt, as its definition gave it:
  * the bytes were processed at build time and compile without the rewrite. */
 export interface OwnedCompileOptions extends InterruptCompileOptions {
@@ -180,28 +194,25 @@ export class InterruptModuleCache {
   /**
    * O(1) warm revision lookup + deduplicated pre-read-budgeted cold compilation for VFS executables.
    * Shares the single `activeEntries`/`activeBytes` ceiling and LRU eviction lifecycle with
-   * registered source compilation. An undefined `revisionKey` names a revision whose key does not
-   * prove its bytes: it is read every time and reaches only the content-hash cache.
+   * registered source compilation. Concurrent compiles of one key share one read and one
+   * reservation; a non-reusable revision (`options.reusable === false`) is never served from or
+   * linked into the revision index, so each later capture is read and reaches the content-hash cache.
    */
   async compileRevision(
-    revisionKey: string | undefined,
+    revisionKey: string,
     sourceBytes: number,
     readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
     resolveProfile: (
       bytes: Uint8Array<ArrayBuffer>,
     ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
-    options?: InterruptCompileOptions,
+    options?: RevisionCompileOptions,
   ): Promise<WebAssembly.Module> {
     const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics
+    const reusable = options?.reusable !== false
     const start = programTime()
     this.trim(programTime())
-    if (revisionKey === undefined) {
-      const reservation = this.reserveActive(sourceBytes, start)
-      const result = this.readAndCompile(readOwned, resolveProfile, diagnostics, reservation, start)
-      return (await result.finally(() => reservation.release())).module
-    }
     const fullRevKey = diagnostics ? `diag:${revisionKey}` : revisionKey
-    const hit = this.lookupRevisionHit(fullRevKey)
+    const hit = reusable ? this.lookupRevisionHit(fullRevKey) : undefined
     if (hit) {
       this.observe("hit", start)
       return hit
@@ -221,7 +232,7 @@ export class InterruptModuleCache {
           reservation,
           start,
         )
-        if (this.completed.has(result.hashKey)) {
+        if (reusable && this.completed.has(result.hashKey)) {
           this.linkRevisionIndex(fullRevKey, result.hashKey)
         }
         return result.module
@@ -845,18 +856,15 @@ export function compileInterruptibleOwned(
   return modules[compileOwned](bytes, profileOrResolver, options)
 }
 
-/**
- * Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget.
- * `revisionKey` is undefined for a revision whose identity and version do not prove its bytes.
- */
+/** Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget. */
 export function compileInterruptibleRevision(
-  revisionKey: string | undefined,
+  revisionKey: string,
   sourceBytes: number,
   readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
   resolveProfile: (
     bytes: Uint8Array<ArrayBuffer>,
   ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
-  options?: InterruptCompileOptions,
+  options?: RevisionCompileOptions,
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore())
   return modules.compileRevision(revisionKey, sourceBytes, readOwned, resolveProfile, options)

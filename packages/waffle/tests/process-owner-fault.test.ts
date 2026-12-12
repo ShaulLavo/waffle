@@ -423,6 +423,44 @@ test("a failed owner stop still rejects pending spawns and fences kernel admissi
   }
 }, 30_000)
 
+test("owner fault teardown reports the owner fault and a failed process fence once each", async () => {
+  const failure = new Error("controller fence failed")
+  const { f, spawn } = await parkBetweenPAndC({
+    quiesce() {
+      throw failure
+    },
+  })
+  try {
+    f.worker().fail()
+    await expectTornDown(f, spawn)
+    const fault = await settles(f.broker.processFaultSettled(), "fault teardown")
+    await expect(f.broker.dispose()).rejects.toBe(failure)
+    expect(f.diagnostics.filter((error) => error === fault)).toHaveLength(1)
+    expect(f.diagnostics.filter((error) => error === failure)).toHaveLength(1)
+  } finally {
+    await f.close()
+  }
+})
+
+test("owner fault teardown still reports a separate controller stop failure", async () => {
+  const failure = new Error("controller stop failed")
+  const { f, spawn } = await parkBetweenPAndC({
+    stop() {
+      throw failure
+    },
+  })
+  try {
+    f.worker().fail()
+    await expectTornDown(f, spawn)
+    await settles(f.broker.processFaultSettled(), "fault teardown")
+    const teardown = await f.broker.dispose().catch((error: unknown) => error)
+    expect(teardown).toBeInstanceOf(AggregateError)
+    expect(f.diagnostics).toContain(teardown)
+  } finally {
+    await f.close()
+  }
+})
+
 test("broker disposal retries the owner even when a controller fence rejects", async () => {
   const park = parkAt("prepared")
   const failure = new Error("owner stop failed")
