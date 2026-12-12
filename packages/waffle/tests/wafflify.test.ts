@@ -1,24 +1,32 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { InterruptProfile } from "../core/interrupt-profile.js"
 import { InterruptModuleCache, admittedModuleDiagnostics } from "../interrupt/loader-internal.js"
 import { rewriteInterrupts } from "../interrupt/rewriter.js"
 import { loadWafflify } from "../interrupt/wafflify.js"
-import { WAFFLIFY_MAXIMUM_PAGES } from "../memory/wafflify.js"
+import { WAFFLIFY_MAXIMUM_PAGES } from "../memory/wafflify-limits.js"
 import { parseModuleMemory } from "../memory/declarations.js"
 import { defaultSharedMemoryPlatform, pages } from "../memory/platform.js"
 import { PAGE_BYTES, SharedMemoryLedger } from "../memory/reservations.js"
 import { buildWafflify } from "../scripts/build-wafflify.js"
-import { prepareWafflify } from "../tooling/program-tools-package.js"
+import { prepareWafflify, WAFFLIFY_ASSETS } from "../tooling/program-tools-package.js"
 import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload.js"
 import { MemoryAdmittedStore, tickWasm } from "./interrupt-admitted-fixture.js"
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.js"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.js"
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 const root = resolve(import.meta.dir, "..")
-const asset = join(root, "interrupt/wafflify.wasm")
+const asset = join(root, "interrupt", WAFFLIFY_ASSETS.module)
 const ordinary = InterruptProfile.Ordinary
 
 test("the staged driver has one private bounded memory and no host imports", async () => {
@@ -34,10 +42,10 @@ test("a standalone package verifies its asset without a Rust workspace", () => {
   const scratch = mkdtempSync(join(tmpdir(), "wafflify-prebuilt-"))
   try {
     mkdirSync(join(scratch, "interrupt"))
-    for (const file of ["interrupt/wafflify.wasm", "interrupt/wafflify.sha256"])
-      copyFileSync(join(root, file), join(scratch, file))
+    for (const file of [WAFFLIFY_ASSETS.module, WAFFLIFY_ASSETS.checksum])
+      copyFileSync(join(root, "interrupt", file), join(scratch, "interrupt", file))
     prepareWafflify(scratch)
-    writeFileSync(join(scratch, "interrupt/wafflify.wasm"), "corrupt")
+    writeFileSync(join(scratch, "interrupt", WAFFLIFY_ASSETS.module), "corrupt")
     expect(() => prepareWafflify(scratch)).toThrow(/checksum/)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
@@ -114,3 +122,79 @@ test("processing owns the exact input view and never reuses a rejected instance"
   expect(() => process(result.bytes, ordinary)).toThrow(/__waffle_fatal/)
   expect(process(source, ordinary)).toEqual(result)
 })
+
+const artifactScript = "packages/waffle/scripts/build-wafflify.ts"
+const producerInputs = [
+  "rust-toolchain.toml",
+  "crates/Cargo.toml",
+  "crates/Cargo.lock",
+  artifactScript,
+  "packages/waffle/tooling/program-tools-package.ts",
+  "packages/waffle/memory/charges.ts",
+  "packages/waffle/memory/wafflify-limits.ts",
+].concat(
+  ["wafflify", "wafflify-cli", "wafflify-wasm"].flatMap((member) => [
+    `crates/${member}/Cargo.toml`,
+    `crates/${member}/src`,
+  ]),
+)
+
+function runProducer(checkout: string, args: string[], prebuilt = false) {
+  const node = Bun.which("node")
+  if (!node) throw new Error("The CI bootstrap requires Node")
+  return Bun.spawnSync([node, artifactScript].concat(args), {
+    cwd: checkout,
+    env: { PATH: checkout, WAFFLE_WAFFLIFY_PREBUILT: prebuilt ? "1" : "0" },
+    timeout: CHILD_LIMIT_MS,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+}
+
+function expectRefusal(checkout: string, reason: RegExp) {
+  const refusal = runProducer(checkout, [], true)
+  expect(refusal.exitCode).not.toBe(0)
+  expect(refusal.stderr.toString()).toMatch(reason)
+  expect(refusal.stderr.toString()).not.toContain("Wafflify build failed")
+}
+
+test(
+  "CI reuses the exact staged artifact without Cargo and refuses incomplete or changed inputs",
+  () => {
+    const checkout = mkdtempSync(join(tmpdir(), "wafflify-ci-"))
+    try {
+      const repository = resolve(root, "../..")
+      const destination = join(checkout, "packages/waffle/interrupt")
+      for (const input of producerInputs)
+        cpSync(join(repository, input), join(checkout, input), { recursive: true })
+      mkdirSync(destination, { recursive: true })
+      for (const file of Object.values(WAFFLIFY_ASSETS))
+        copyFileSync(join(root, "interrupt", file), join(destination, file))
+      const stamp = readFileSync(join(destination, WAFFLIFY_ASSETS.inputHash), "utf8")
+      const key = runProducer(checkout, ["--cache-key"])
+      expect(key.exitCode).toBe(0)
+      expect(key.stdout.toString().trim()).toBe(`key=wafflify-wasm-v1-${stamp}`)
+      writeFileSync(join(checkout, "README.md"), "Unrelated source change")
+      expect(runProducer(checkout, ["--verify"]).exitCode).toBe(0)
+      expect(runProducer(checkout, []).exitCode).toBe(0)
+      for (const file of Object.values(WAFFLIFY_ASSETS)) {
+        rmSync(join(destination, file))
+        expectRefusal(checkout, /ENOENT/)
+        copyFileSync(join(root, "interrupt", file), join(destination, file))
+      }
+      writeFileSync(join(destination, WAFFLIFY_ASSETS.module), "wrong module")
+      expectRefusal(checkout, /checksum/)
+      copyFileSync(asset, join(destination, WAFFLIFY_ASSETS.module))
+      const driver = join(checkout, "crates/wafflify-wasm/src/lib.rs")
+      writeFileSync(driver, "// changed driver")
+      const changed = runProducer(checkout, ["--cache-key"])
+      expect(changed.exitCode).toBe(0)
+      expect(changed.stdout.toString()).not.toBe(key.stdout.toString())
+      expectRefusal(checkout, /input hash/)
+      expect(runProducer(checkout, ["--verify"]).exitCode).not.toBe(0)
+    } finally {
+      rmSync(checkout, { recursive: true, force: true })
+    }
+  },
+  testCap(11),
+)
