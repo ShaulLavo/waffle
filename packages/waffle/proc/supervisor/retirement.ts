@@ -900,11 +900,13 @@ export class ProcessRetirement {
     if (idleDirectoryAdmission(directory) !== undefined) return false
     if (this.fatalWatches.has(directory)) return true
     this.fatalWatches.set(directory, wake)
-    void Promise.resolve(atomicsWaitAsync(wake, 0, seen).value).then(() => {
-      if (this.fatalWatches.get(directory) !== wake) return
-      this.fatalWatches.delete(directory)
-      this.pruneFatalLogicalSignals()
-    })
+    void Promise.resolve(atomicsWaitAsync(wake, 0, seen).value)
+      .then(() => {
+        if (this.fatalWatches.get(directory) !== wake) return
+        this.fatalWatches.delete(directory)
+        this.pruneFatalLogicalSignals()
+      })
+      .catch((error) => this.host.report(error))
     return true
   }
 

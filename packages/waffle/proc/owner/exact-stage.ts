@@ -450,7 +450,11 @@ function applyExactOpen(
     targetFd: targetKernelFd,
     rootFd: root!.kernelFd,
     rights: action.rights === undefined ? rights : rights & action.rights,
-    wasiRightsBase: requestedWasi.base,
+    // The guest binding must not advertise an operation denied by the explicit slot mask.
+    wasiRightsBase:
+      action.rights === undefined
+        ? requestedWasi.base
+        : requestedWasi.base & kernelRightsToWasiMask(action.rights),
     wasiRightsInheriting: requestedWasi.inheriting,
     // OPEN needs both numbers to close the guest binding and any reused slot before lookup.
     guestFd: action.targetFd,

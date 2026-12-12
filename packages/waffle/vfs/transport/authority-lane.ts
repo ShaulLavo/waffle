@@ -884,14 +884,15 @@ async function serveAuthorityFrame(
       const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0
       const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0
       const heldFds = (frame.flags & StageContextFlagBit.HELD_FDS) !== 0
+      const mayPend = (frame.flags & StageContextFlagBit.MAY_PEND) !== 0
+      if (mayPend && (sameTask || !dropCloexec))
+        throw new VfsErrnoError(Errno.EINVAL, "Only a new spawn may wait for a FIFO")
       const { actions, preopens, sourceFds, guestFds, expectedGrants, endpointFds, image } =
         decodeStageContextPayload(frame.payload, frame.flags)
       const task = unpackTaskBinding(frame.arg2)
       const staged = (await serve({
         type: "stageContext",
-        ...(!sameTask && dropCloexec && (frame.flags & StageContextFlagBit.MAY_PEND) !== 0
-          ? { completions: stages }
-          : {}),
+        ...(mayPend ? { completions: stages } : {}),
         ...(byContextKey
           ? { parentContextKey: frame.arg0 }
           : { parentContext: Number(frame.arg0) }),

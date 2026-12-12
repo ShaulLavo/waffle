@@ -1,5 +1,11 @@
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
-import { releaseDirectoryStampUnit } from "../proc/directory.js"
+import {
+  setSignalDisposition,
+  SignalDisposition,
+  signalPending,
+  takeSignal,
+} from "../proc/signals.js"
+import { directoryState, releaseDirectoryStampUnit } from "../proc/directory.js"
 import { open } from "./fixtures/staged-fifo.js"
 import { expect, test } from "bun:test"
 import { OpenAccess } from "../core/open-access.js"
@@ -128,6 +134,61 @@ test("exact target reuse replaces the remapped file and keeps the parent's descr
     await processTable.exitProcess(payload.contextKey)
     releaseDirectoryStampUnit(payload.stamp)
     expect(page.released).toBe(2)
+  } finally {
+    await h.dispose()
+    page.dispose()
+  }
+})
+
+test("a handled signal cannot withdraw and replay a claimed FIFO spawn", async () => {
+  const page = new FifoPage()
+  const parked = Promise.withResolvers<void>()
+  page.onAbsent = () => parked.resolve()
+  const h = await createExactOwnerHarness({ fifoPipes: page })
+  try {
+    const { signalState } = directoryState(h.rootTransport).signals
+    setSignalDisposition(signalState, Signal.SIGUSR1, SignalDisposition.HANDLE)
+    await h.engine.createFifoNode(
+      new TextEncoder().encode("/p"),
+      ROOT_CALLER,
+      undefined,
+      false,
+      0o666,
+    )
+    const root = await h.parentVfs.open("/", { access: OpenAccess.READ, directory: true })
+    const id = h.requestLane.nextId
+    const stage = h.submitSpawn(
+      exactRootSpawnRequest(root, {
+        stageActions: [
+          {
+            ...open("/once", OpenAccess.WRITE, 6),
+            options: { access: OpenAccess.WRITE, create: true, exclusive: true },
+          },
+          open("/p", OpenAccess.READ),
+        ],
+      }),
+    )
+    await parked.promise
+    await h.parentVfs.stat("/once")
+    h.owner.handle({
+      type: OwnerControlType.SIGNAL_PID,
+      id: 2,
+      root: 1,
+      pid: h.rootTransport.pid,
+      signal: Signal.SIGUSR1,
+    })
+    expect(signalPending(directoryState(h.rootTransport).signals)).toBe(true)
+    // This is the same cancellation attempt a signalled spawn ticket makes before retrying.
+    expect(h.requestLane.cancel(id)).toBe(false)
+    const writer = await h.parentVfs.open("/p", { access: OpenAccess.WRITE })
+    await h.parentVfs.closeFd(writer)
+    expect(await stage).toBeGreaterThan(0)
+    expect(h.payloads).toHaveLength(1)
+    expect(takeSignal(signalState)).toBe(Signal.SIGUSR1)
+    const payload = h.payloads[0]!
+    await h.processTable.exitProcess(payload.contextKey)
+    releaseDirectoryStampUnit(payload.stamp)
+    expect(page.pipes.size).toBe(0)
   } finally {
     await h.dispose()
     page.dispose()

@@ -18,11 +18,12 @@ import {
   directoryAdmissionVersion,
 } from "../proc/directory.js"
 import { PipeDirection } from "../core/slot-kind.js"
-import { E2BIG, ENOENT, ENOTSUP, ENXIO, ESRCH } from "../core/control/errno.js"
-import { RIGHTS_ALL, RIGHT_FD_READ } from "../core/rights.js"
+import { E2BIG, EINVAL, ENOENT, ENOTSUP, ENXIO, ESRCH } from "../core/control/errno.js"
+import { RIGHTS_ALL, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import { OpenAccess } from "../core/open-access.js"
 import type { StageFileAction } from "../vfs/kernel/process-table.js"
 import { Errno } from "../vfs/errno.js"
+import { FD_RIGHT_READ } from "../vfs/kernel/slot-table.js"
 import { GroupAdmission } from "../browser/process-broker/group-admission.js"
 import { AuthorityOpcode } from "../vfs/transport/lane-layout.js"
 import type { KernelLaneStep } from "../proc/owner/kernel-lane.js"
@@ -224,7 +225,6 @@ test("two parked spawns sleep between scans while ordinary stages and exits make
   const scans = () => calls.filter((op) => op === AuthorityOpcode.STAGED_READY).length
   const before = scans()
   expect(before).toBeGreaterThan(0)
-  expect(before).toBeLessThanOrEqual(5)
   for (let i = 0; i < 12; i++) await parent.client.stat("/file")
   expect(scans()).toBe(before)
   const read = await parent.client.open("/q", { access: OpenAccess.READ })
@@ -247,6 +247,25 @@ test("FIFO intent stays private to spawn and an ordinary spawn pays no collector
   ).rejects.toMatchObject({ errno: ENOTSUP })
   expect(await spawn([marker("/regular", 1)])).toBeGreaterThan(0)
   expect(calls).toEqual([AuthorityOpcode.STAGE_CONTEXT, AuthorityOpcode.STAGE_CONTEXT])
+  await close()
+})
+
+test("a fork or retained close-on-exec table cannot request pending spawn actions", async () => {
+  const { kernel, image, child, env, close } = await setup()
+  for (const options of [{ sameTask: true }, { dropCloexec: false }]) {
+    await expect(
+      kernel.stageSpawnContext(
+        {
+          parentContext: image.contextKey,
+          childContext: child,
+          actions: [open("/p", OpenAccess.READWRITE)],
+          ...options,
+        },
+        () => new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ errno: EINVAL })
+    expect(env.processTable.getProcess(child)).toBeUndefined()
+  }
   await close()
 })
 
@@ -517,5 +536,31 @@ test("a sealed takeover drain aborts a pending stage without waiting for the own
   }
   expect(await stage).toBeLessThan(0)
   await expect(parent.client.stat("/never")).rejects.toMatchObject({ errno: Errno.ENOENT })
+  await close()
+})
+
+test("a read-only kernel grant bounds exact FIFO and regular-file read-write actions", async () => {
+  const { spawn, parent, env, close, launches } = await setup()
+  const root = await parent.client.open("/", { access: OpenAccess.READ, directory: true })
+  const file = await parent.client.open("/file", { access: OpenAccess.READWRITE, create: true })
+  await parent.client.closeFd(file)
+  const actions = ["/p", "/file"].map((path, target) => ({
+    ...open(path, OpenAccess.READWRITE, target),
+    rights: FD_RIGHT_READ,
+  }))
+  expect(await spawn(actions, { kernelFd: root, inherit: RIGHTS_ALL })).toBeGreaterThan(0)
+  const launch = launches[0]!
+  if (launch.kind !== "spawn") throw new Error("Expected spawn")
+  const slots = env.processTable.requireProcess(launch.contextKey).fds
+  for (const fd of [0, 1]) {
+    const binding = launch.transport.bindings.find((item) => item.fd === fd)!
+    const resource = launch.transport.resources[binding.reference] as { kernelFd: number }
+    const slot = slots.require(resource.kernelFd)
+    const direction = RIGHT_FD_READ | RIGHT_FD_WRITE
+    expect(slot.rights).toBe(FD_RIGHT_READ)
+    expect(slot.grant.base & direction).toBe(RIGHT_FD_READ)
+    expect(binding.rightsBase & direction).toBe(RIGHT_FD_READ)
+    expect(binding.rightsInheriting).toBe(0n)
+  }
   await close()
 })

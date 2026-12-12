@@ -196,6 +196,7 @@ export async function createExactOwnerHarness(options?: {
     payloads,
     errors,
     registerPipe,
+    requestLane,
     submitRaw,
     submitSpawn,
     dispose,
