@@ -9,6 +9,7 @@ import {
   ProcessRow,
   PROCESS_CONTEXT,
   PROCESS_MEMORY_PAGES,
+  PROCESS_CTTY,
   PROCESS_ID,
   PROCESS_KIND,
   PROCESS_PARENT,
@@ -43,6 +44,7 @@ export interface ProcRow {
   /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
   readonly memoryPages: number
+  readonly ttySlot: number | undefined
   /** Every word the capture read, compared whole by `procRowCurrent`. */
   readonly words: readonly bigint[]
 }
@@ -58,6 +60,7 @@ const CAPTURED_WORDS = [
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
   PROCESS_MEMORY_PAGES,
+  PROCESS_CTTY,
 ] as const
 
 function rowWords(table: SlotTable, slot: number): bigint[] {
@@ -103,7 +106,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     if (value === undefined) return undefined
     fields.push(value)
   }
-  const [ppid, group, session, run, key, pages] = fields
+  const [ppid, group, session, run, key, pages, terminal] = fields
   return {
     slot,
     pid,
@@ -113,6 +116,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     state: stateOf(outcome, run!),
     context: key!,
     memoryPages: pages!,
+    ttySlot: terminal ? terminal - 1 : undefined,
     words,
   }
 }

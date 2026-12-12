@@ -109,6 +109,23 @@ jobs:
             packages/waffle/browser/net/network.growth.json
           key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
 
+      - name: Identify Wafflify Wasm inputs
+        id: wafflify-key
+        run: node packages/waffle/scripts/build-wafflify.ts --cache-key >> "$GITHUB_OUTPUT"
+      - name: Restore the exact Wafflify Wasm verified by CI
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            packages/waffle/interrupt/wafflify.wasm
+            packages/waffle/interrupt/wafflify.sha256
+            packages/waffle/interrupt/wafflify.input-hash
+          key: ${{ steps.wafflify-key.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Verify Wafflify Wasm before packaging
+        run: |
+          node packages/waffle/scripts/build-wafflify.ts --verify
+          echo 'WAFFLE_WAFFLIFY_PREBUILT=1' >> "$GITHUB_ENV"
+
       - name: Cache release package dependencies
         uses: actions/cache@v4
         with:
