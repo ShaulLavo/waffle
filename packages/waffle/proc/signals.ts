@@ -98,6 +98,11 @@ export function stopsByDefault(signal: number): boolean {
     signal === Signal.SIGTTOU
   )
 }
+/** For a validated signal number, only KILL and STOP bypass the action table. */
+export function isCatchableSignal(signal: number): boolean {
+  return signal !== Signal.SIGKILL && signal !== Signal.SIGSTOP
+}
+
 export function isJobControlSignal(signal: number): boolean {
   return signal === Signal.SIGCONT || stopsByDefault(signal)
 }
@@ -255,33 +260,6 @@ export function clearAllTimerPendingBits(state: ControlCells, interrupt?: Contro
     clearTimerPendingBit(state, signal, interrupt)
   }
 }
-/** Mirror a process-wide 2-bit disposition onto a sibling thread row, preserving its mask/pending. */
-export function mirrorSignalDisposition(
-  state: ControlCells,
-  signal: number,
-  disposition: number,
-  interrupt?: ControlCells,
-): SignalDispositionOutcome {
-  checkedSignalNumber(signal)
-  if (signal === Signal.SIGKILL || signal === Signal.SIGSTOP) return SignalDispositionOutcome.NONE
-  const kept = keepsPending(signal, disposition)
-    ? SIGNAL_ANY_PENDING | SIGNAL_BLOCKED
-    : SIGNAL_BLOCKED
-  const { fatal, stop } = updateCell(state, signal, (previous) => disposition | (previous & kept))
-  if (interrupt && disposition !== SignalDisposition.HANDLE) releaseHint(state, signal, interrupt)
-  else if (interrupt) rearmPendingSignal(state, interrupt)
-  if (fatal) return SignalDispositionOutcome.FATAL
-  return stop ? SignalDispositionOutcome.STOP : SignalDispositionOutcome.NONE
-}
-/** Copy all 2-bit process-wide dispositions from a parent row onto a new `processKind: "thread"` row. */
-export function copyThreadSignalDispositions(child: ControlCells, parent: ControlCells): void {
-  for (let signal = 1; signal <= 64; signal++) {
-    if (!signalCell(signal) || signal === Signal.SIGKILL || signal === Signal.SIGSTOP) continue
-    const disp = controlLoad(parent, signal) & DISPOSITION_MASK
-    if (disp === SignalDisposition.DEFAULT) continue
-    updateCell(child, signal, (cell) => (cell & ~DISPOSITION_MASK) | disp)
-  }
-}
 /** Remove only this signal's wake hint, never a racing signal or KILL, then re-arm the hint for
  * any delivery still waiting. A publisher racing the clear retains its pending bit or wake. */
 function releaseHint(state: ControlCells, signal: number, interrupt: ControlCells): void {
@@ -356,11 +334,22 @@ export function setSignalDisposition(
 export const CATCHABLE_SIGNALS_MASK: bigint = (() => {
   let mask = 0n
   for (let signal = 1; signal <= 64; signal++) {
-    if (!signalCell(signal) || signal === Signal.SIGKILL || signal === Signal.SIGSTOP) continue
+    if (!signalCell(signal) || !isCatchableSignal(signal)) continue
     mask |= signalBit(signal)
   }
   return mask
 })()
+/** Secondary images and own-memory members always block every catchable signal. */
+export function fixedSignalMask(how: number, set: bigint | undefined): bigint {
+  if (set === undefined || how === SignalMaskHow.BLOCK) return CATCHABLE_SIGNALS_MASK
+  if (how !== SignalMaskHow.UNBLOCK && how !== SignalMaskHow.SETMASK)
+    throw new ProcessError(ProcessErrno.INVAL, "invalid signal mask operation")
+  const kept = how === SignalMaskHow.UNBLOCK ? CATCHABLE_SIGNALS_MASK & ~set : set
+  if ((kept & CATCHABLE_SIGNALS_MASK) !== CATCHABLE_SIGNALS_MASK)
+    throw new ProcessError(ProcessErrno.INVAL, "only the main image can unblock signals")
+  return CATCHABLE_SIGNALS_MASK
+}
+
 /** The process's signal mask as a 64-bit set, bit `signal - 1`, read from the cells. */
 export function signalMask(state: ControlCells): bigint {
   let mask = 0n
@@ -466,19 +455,17 @@ export function initializeSpawnSignals(
   child: ControlCells,
   parentMask: bigint,
   init?: SpawnSignalInit,
-  parentState?: ControlCells,
+  parentIgnored = 0n,
 ): void {
   for (let signal = 1; signal <= 64; signal++) {
     if (signalCell(signal) && controlLoad(child, signal) & SIGNAL_ANY_PENDING)
       throw new ProcessError(ProcessErrno.INVAL, "spawn signal state has pending deliveries")
   }
-  if (init?.inheritIgnored && parentState) {
-    const defaults = init.signalDefault ?? 0n
+  if (parentIgnored !== 0n) {
+    const inherited = parentIgnored & ~(init?.signalDefault ?? 0n)
     for (let signal = 1; signal <= 64; signal++) {
-      if (!signalCell(signal) || signal === Signal.SIGKILL || signal === Signal.SIGSTOP) continue
-      if ((defaults & signalBit(signal)) !== 0n) continue
-      if ((controlLoad(parentState, signal) & DISPOSITION_MASK) !== SignalDisposition.IGNORE)
-        continue
+      if (!signalCell(signal) || !isCatchableSignal(signal)) continue
+      if ((inherited & signalBit(signal)) === 0n) continue
       updateCell(child, signal, (cell) => (cell & ~DISPOSITION_MASK) | SignalDisposition.IGNORE)
     }
   }
@@ -1041,6 +1028,8 @@ export const SignalClaim = objectFreeze({
    * catchable signal stays for the main image.
    */
   PROCESS_WIDE: "process-wide",
+  /** A separate-memory member cannot publish handlers in the leader's libc table either. */
+  MEMBER: "member",
 } as const)
 export type SignalClaim = (typeof SignalClaim)[keyof typeof SignalClaim]
 

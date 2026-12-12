@@ -4,6 +4,15 @@ import {
   afterNativePromise,
   atomicsAdd,
   atomicsLoad,
+  atomicsStore,
+  atomicsWait,
+  MapConstructor,
+  mapClear,
+  mapDelete,
+  mapForEach,
+  mapGet,
+  mapSet,
+  Int32ArrayConstructor,
   atomicsNotify,
   atomicsWaitAsync,
   scheduleTimeout,
@@ -27,9 +36,13 @@ import {
   type TcpCommand,
   type NewConn,
   OK,
+  READ_COUNT_BYTES,
+  READ_DISCARDED,
+  advanceReadCount,
   TCP_PENDING,
   type PeerAddr,
   type SocketAddr,
+  UNIX_FAMILY,
   UNSUPPORTED,
 } from "./protocol.js"
 import { HttpMethod, IpFamily, TcpReplyCell, TcpReplyDone } from "./net-constants.js"
@@ -81,8 +94,23 @@ interface ConnHandle extends NetworkByteStream {
   /** For a connection between two of the guest's own handles (connect to its own listener): the other end. */
   pipe: number | null
   writeEnded?: boolean
-  /** Set by a write after local SHUT_WR. Unlike `error`, it does not end reads or readiness. */
-  writeError?: NetError
+  /**
+   * A loopback TCP connection's read count, shared with the helper (`READ_COUNT_BYTES`). Bytes
+   * dropped after SHUT_RD never count, so they stay unread when the connection closes.
+   */
+  readCount?: Int32Array
+  /**
+   * An established connection's failure, such as the peer's reset, that the next read or write
+   * reports once, as Linux's pending `sk_err`. The failure shut both directions: reads end once
+   * the queued bytes are read, and writes fail EPIPE. Undefined means no reset observed, null
+   * means it was taken. Only the ordered ring record can mark the receive stream ended.
+   */
+  pendingError?: NetError | null
+  /**
+   * The last error a read or write reported that does not stay pending: EPIPE after SHUT_WR, or a
+   * taken `pendingError`. Unlike `error`, it does not end reads or show in readiness.
+   */
+  reportedError?: NetError
   readEnded?: boolean
 }
 
@@ -90,6 +118,7 @@ type Handle = FetchHandle | LookupHandle | ListenerHandle | ConnHandle
 
 /** Largest write accepted per call; the helper buffers it. */
 const MAX_WRITE = 1 << 20
+const REPLY_BYTES = (TcpReplyCell.Value + 1) * Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** Linux fails a write after local SHUT_WR with EPIPE and leaves the receive direction open. */
 const WRITE_AFTER_SHUTDOWN: NetError = {
   name: "Error",
@@ -120,18 +149,27 @@ interface AttachedNotifications {
 
 /** A handle's own failure. A write after SHUT_WR reports EPIPE here without failing reads. */
 function handleError(h: Handle): NetError | null | undefined {
-  if (h.kind === "conn") return h.error ?? h.writeError
+  if (h.kind === "conn") return h.reportedError ?? h.pendingError ?? h.error
   return h.error
+}
+
+/** Report a connection's pending failure once, as Linux's `sock_error` takes `sk_err`. */
+function takePendingError(h: ConnHandle, error: NetError): NetError {
+  h.pendingError = null
+  h.reportedError = error
+  return error
 }
 
 export class NetHost {
   private ring: RingReader
-  private handles = new Map<number, Handle>()
+  /** One synchronous call at a time. Only the helper publishes completion. */
+  #reply?: { buffer: SharedArrayBuffer; cells: Int32Array; active: boolean }
+  private handles = new MapConstructor<number, Handle>()
   private readonly listenerPorts = new Set<number>()
   /** Lowest free standalone listener port, or 65536 when exhausted. */
   private nextEphemeralPort = EPHEMERAL_BASE
   /** Connections announced by the helper but not accepted yet (their bytes buffer here meanwhile). */
-  private unaccepted = new Map<number, ConnHandle>()
+  private unaccepted = new MapConstructor<number, ConnHandle>()
   private nextHandle = 1
   private disposed = false
   private seenGeneration: number
@@ -148,9 +186,15 @@ export class NetHost {
     sab: SharedArrayBuffer,
     private send: (msg: NetRequest, transfer?: Transferable[]) => void,
     private writeFile?: (path: string, bytes: Uint8Array) => void,
-    private options: { shared?: boolean } = {},
+    options: { shared?: boolean } = {},
   ) {
     this.ring = new RingReader(sab)
+    if (options.shared) {
+      const buffer = allocateSharedControl(REPLY_BYTES)
+      const cells = new Int32ArrayConstructor(buffer)
+      atomicsStore(cells, TcpReplyCell.Done, TcpReplyDone.Ready)
+      this.#reply = { buffer, cells, active: false }
+    }
     this.seenGeneration = this.ring.generation()
   }
 
@@ -301,7 +345,7 @@ export class NetHost {
       bodyBytes && bodyBytes.length > 0 && method !== HttpMethod.Get && method !== HttpMethod.Head
         ? new Uint8Array(bodyBytes)
         : null
-    this.handles.set(id, { kind: FETCH, head: null, chunks: [], ended: false, error: null })
+    mapSet(this.handles, id, { kind: FETCH, head: null, chunks: [], ended: false, error: null })
     this.send(
       {
         type: FETCH,
@@ -319,7 +363,7 @@ export class NetHost {
 
   fetchHead(handle: number): Uint8Array | number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== FETCH) return BADF
     if (h.head) return h.head
     return h.error ? ERROR : AGAIN
@@ -331,11 +375,11 @@ export class NetHost {
     const captured = { family: options.family, hints: options.hints }
     if (this.disposed) return BADF
     const id = this.nextHandle++
-    this.handles.set(id, { kind: NetRequestType.LOOKUP, chunks: [], head: null, error: null })
+    mapSet(this.handles, id, { kind: NetRequestType.LOOKUP, chunks: [], head: null, error: null })
     try {
       this.send({ type: NetRequestType.LOOKUP, id, hostname, options: captured })
     } catch (error) {
-      this.handles.delete(id)
+      mapDelete(this.handles, id)
       throw error
     }
     return id
@@ -344,53 +388,61 @@ export class NetHost {
   /** Repeatable UTF-8 JSON result array; AGAIN pending, ERROR failed, BADF wrong/closed handle. */
   lookupHead(handle: number): Uint8Array | number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== NetRequestType.LOOKUP) return BADF
     if (h.head) return h.head
     return h.error ? ERROR : AGAIN
   }
 
   /** Up to cap buffered bytes, zero at EOF, or a protocol error code. */
-  read(handle: number, cap: number): Uint8Array | number {
+  read(handle: number, cap: number, alreadyRead = 0): Uint8Array | number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn" && h?.kind !== FETCH) return BADF
-    if (h.kind === "conn" && h.readEnded) return 0
     if (h.kind === FETCH && !h.head) return h.error ? ERROR : AGAIN
-    if (h.chunks.length > 0) {
+    if (h.chunks.length > 0 && (h.kind === FETCH || !h.readEnded)) {
       const chunk = this.take(h, cap)
       if (h.kind === FETCH) this.send({ type: NetRequestType.ACK, id: handle, bytes: chunk.length })
       else if (h.pipe !== null) this.news()
-      else if (this.options.shared)
-        this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: chunk.length })
+      else if (this.#reply) {
+        this.returnCredit(handle, h, chunk.length)
+      }
       return chunk
     }
     if (h.error) return this.fail(h.error)
+    // A partial vectored read returns its bytes and leaves the reset for the next call.
+    if (h.kind === "conn") {
+      // FIN keeps EOF ahead of EPIPE. Local SHUT_RD still allows a pending reset through.
+      if (h.pendingError && (h.ended || h.readEnded) && h.pendingError !== WRITE_AFTER_SHUTDOWN)
+        return alreadyRead ? 0 : this.fail(takePendingError(h, h.pendingError))
+      if (h.readEnded) return 0
+    }
     return h.ended ? 0 : AGAIN
   }
 
   /** Copy and queue at most MAX_WRITE bytes, without transferring the caller's buffer. */
-  write(handle: number, bytes: Uint8Array): number {
+  write(handle: number, bytes: Uint8Array, alreadyWritten = 0): number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (!h) return BADF
     if (h.kind !== "conn") return UNSUPPORTED
     if (h.connecting) return AGAIN
-    if (h.error) return this.fail(h.error)
-    if (h.writeEnded) return this.fail((h.writeError = WRITE_AFTER_SHUTDOWN))
+    if (h.pendingError || h.writeEnded) return this.sendError(h, alreadyWritten)
+    if (h.error) {
+      h.writeEnded = true
+      return this.fail(h.error)
+    }
     const n = Math.min(bytes.length, MAX_WRITE)
     if (n === 0) return 0
     const data = new Uint8Array(bytes.subarray(0, n))
-    if (h.pipe === null && this.options.shared) {
+    if (h.pipe === null && this.#reply) {
       const [written] = this.call({ type: NetRequestType.TCP_WRITE, id: handle, data }, [
         data.buffer,
       ])
-      if (written === AGAIN) return AGAIN
-      if (written < 0) {
-        h.error = this.tcpError(written)
-        return this.fail(h.error)
-      }
-      return written
+      if (written >= 0 || written === AGAIN) return written
+      if (written === TCP_RESET) this.reset(h, this.tcpError(written))
+      else if (written !== TCP_PIPE) return this.fail((h.reportedError = this.tcpError(written)))
+      return this.sendError(h, alreadyWritten)
     }
     if (h.pipe === null) {
       this.send({ type: NetRequestType.WRITE, id: handle, data }, [data.buffer])
@@ -412,7 +464,7 @@ export class NetHost {
   /** Non-consuming socket state for descriptor adapters. Does not perform I/O. */
   socketState(handle: number) {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind === "listener")
       return {
         readable: h.pending.length > 0 || h.error !== null,
@@ -433,7 +485,7 @@ export class NetHost {
       // Linux's tcp_poll: hung up once both directions are shut, not at the peer's FIN alone.
       hangup: ((h.ended || h.readEnded === true) && h.writeEnded === true) || h.error !== null,
       nbytes,
-      error: h.error?.code,
+      error: (h.error ?? h.pendingError)?.code,
     }
   }
 
@@ -442,33 +494,42 @@ export class NetHost {
       const peer = this.connection(socket.pipe)
       return !peer || peer.chunks.reduce((size, chunk) => size + chunk.length, 0) < MAX_WRITE
     }
-    if (!this.options.shared) return true
+    if (!this.#reply) return true
     return this.call({ type: NetRequestType.TCP_READY, id: handle })[0] !== 0
+  }
+
+  /** Publish consumption before releasing credit. Once a byte is dropped, no read can follow. */
+  private returnCredit(id: number, h: ConnHandle, bytes: number): void {
+    const cell = h.readCount
+    if (cell && bytes) {
+      const count = h.readEnded ? READ_DISCARDED : advanceReadCount(atomicsLoad(cell, 0), bytes)
+      atomicsStore(cell, 0, count)
+    }
+    this.send({ type: NetRequestType.TCP_READ, id, bytes })
   }
 
   /** Local SHUT_RD discards present and future bytes while releasing helper receive credit. */
   shutdownRead(handle: number): number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn") return BADF
     if (h.readEnded) return OK
     h.readEnded = true
     const bytes = h.chunks.reduce((size, chunk) => size + chunk.length, 0)
     h.chunks = []
-    if (bytes && this.options.shared)
-      this.send({ type: NetRequestType.TCP_READ, id: handle, bytes })
+    if (bytes && this.#reply) this.returnCredit(handle, h, bytes)
     this.news()
     return OK
   }
 
   shutdown(handle: number): number {
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn") return BADF
     if (h.writeEnded) return OK
     h.writeEnded = true
     if (h.pipe === null)
       this.send({
-        type: this.options.shared ? NetRequestType.SHUTDOWN : NetRequestType.CLOSE,
+        type: this.#reply ? NetRequestType.SHUTDOWN : NetRequestType.CLOSE,
         id: handle,
       })
     else {
@@ -481,7 +542,7 @@ export class NetHost {
 
   localAddr(handle: number): string | number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind === "conn" && (h.connecting || !h.peer))
       return this.fail({ name: "Error", message: "socket is not connected", code: "ENOTCONN" })
     if (h?.kind !== "conn" && h?.kind !== "listener") return BADF
@@ -489,11 +550,11 @@ export class NetHost {
   }
 
   close(handle: number): number {
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (!h) return BADF
-    this.handles.delete(handle)
+    mapDelete(this.handles, handle)
     if (h.kind === "listener") {
-      if (h.local.family !== "Unix" && !this.options.shared) this.releasePort(h.local.port)
+      if (h.local.family !== "Unix" && !this.#reply) this.releasePort(h.local.port)
       for (const conn of h.pending) this.closeUnaccepted(conn)
       if (h.local.family === "Unix" && !this.disposed) return this.closePath(handle, h.local)
     }
@@ -511,7 +572,7 @@ export class NetHost {
   listenPath(path: string, options?: { readonly unlinkOnClose?: boolean }): number {
     if (this.disposed) return BADF
     const unlinkOnClose = options?.unlinkOnClose ?? true
-    if (!this.options.shared) return this.unixUnsupported("listen", path)
+    if (!this.#reply) return this.unixUnsupported("listen", path)
     const id = this.nextHandle++
     const [status, errno] = this.call({
       type: NetRequestType.UNIX_LISTEN,
@@ -520,7 +581,7 @@ export class NetHost {
       unlinkOnClose,
     })
     if (status < 0) return this.fail(this.unixError("listen", errno, path))
-    this.handles.set(id, {
+    mapSet(this.handles, id, {
       kind: "listener",
       local: { family: "Unix", path },
       pending: [],
@@ -531,11 +592,11 @@ export class NetHost {
 
   connectPath(path: string): number {
     if (this.disposed) return BADF
-    if (!this.options.shared) return this.unixUnsupported("connect", path)
+    if (!this.#reply) return this.unixUnsupported("connect", path)
     const id = this.nextHandle++
     const [status, errno] = this.call({ type: NetRequestType.UNIX_CONNECT, id, path })
     if (status < 0) return this.fail(this.unixError("connect", errno, path))
-    this.handles.set(id, {
+    mapSet(this.handles, id, {
       kind: "conn",
       local: { family: "Unix", path: null },
       peer: { family: "Unix", path },
@@ -585,7 +646,7 @@ export class NetHost {
     }
     if (!Number.isInteger(port) || port < 0 || port > 65535)
       return this.fail({ name: "RangeError", message: `port out of range: ${port}` })
-    if (this.options.shared) return this.listenShared(host, port, address)
+    if (this.#reply) return this.listenShared(host, port, address)
     if (port === 0) port = this.nextEphemeralPort
     if (port > 65535)
       return this.fail({ name: "RangeError", message: `port out of range: ${port}` })
@@ -597,7 +658,7 @@ export class NetHost {
       })
     }
     const id = this.nextHandle++
-    this.handles.set(id, {
+    mapSet(this.handles, id, {
       kind: "listener",
       local: { ...address, port },
       pending: [],
@@ -608,7 +669,7 @@ export class NetHost {
     try {
       this.send({ type: NetRequestType.LISTEN, id, port, host })
     } catch (error) {
-      if (this.handles.delete(id)) this.releasePort(port)
+      if (mapDelete(this.handles, id)) this.releasePort(port)
       throw error
     }
     return id
@@ -628,14 +689,10 @@ export class NetHost {
     const address = tcpAddress(host)
     if (address) {
       const target = loopbackAddress(address)
-      if (this.options.shared) return this.connectShared(target, port)
-      const state = Array.from(this.handles.values()).find(
-        (handle): handle is ListenerHandle & { local: PeerAddr } =>
-          handle.kind === "listener" &&
-          handle.local.family !== "Unix" &&
-          handle.local.port === port,
-      )
-      const accepted = state && acceptedAddress(state.local, target)
+      if (this.#reply) return this.connectShared(target, port)
+      const state = this.localListener(port)
+      const accepted =
+        state && state.local.family !== UNIX_FAMILY && acceptedAddress(state.local, target)
       if (!state || !accepted) {
         return this.fail({
           name: "Error",
@@ -645,7 +702,7 @@ export class NetHost {
       }
       return this.connectPipe(port, target, state, accepted)
     }
-    if (!this.options.shared) {
+    if (!this.#reply) {
       this.lastError = {
         name: "Error",
         message: `connect ${host}:${port}: TCP connections are not available in the browser`,
@@ -656,17 +713,26 @@ export class NetHost {
     return this.connectExternal(host, port)
   }
 
+  private localListener(port: number) {
+    let listener: ListenerHandle | undefined
+    mapForEach(this.handles, (handle) => {
+      if (handle.kind !== "listener" || handle.local.family === UNIX_FAMILY) return
+      if (handle.local.port === port) listener = handle
+    })
+    return listener
+  }
+
   private connectPipe(
     port: number,
     target: Omit<PeerAddr, "port">,
-    state: ListenerHandle & { local: PeerAddr },
+    state: ListenerHandle,
     accepted: Omit<PeerAddr, "port">,
   ): number {
     const client = this.nextHandle++
     const server = this.nextHandle++
     const clientPort = EPHEMERAL_BASE + 10000 + (client % 5000)
     const stream = (): NetworkByteStream => ({ chunks: [], ended: false, error: null })
-    this.handles.set(client, {
+    mapSet(this.handles, client, {
       kind: "conn",
       local: { ...target, port: clientPort },
       peer: { ...target, port },
@@ -674,7 +740,7 @@ export class NetHost {
       pipe: server,
       ...stream(),
     })
-    this.unaccepted.set(server, {
+    mapSet(this.unaccepted, server, {
       kind: "conn",
       local: { ...accepted, port },
       peer: { ...accepted, port: clientPort },
@@ -703,7 +769,7 @@ export class NetHost {
       }
       return this.fail(this.tcpError(status))
     }
-    this.handles.set(id, {
+    mapSet(this.handles, id, {
       kind: "conn",
       local: { address: "0.0.0.0", family: IpFamily.V4, port: 0 },
       peer: null,
@@ -727,10 +793,11 @@ export class NetHost {
     this.filesystemWait = undefined
     setForEach(this.notificationSinks, (wake) => setDelete(this.notificationSinks, wake))
     const failures: unknown[] = []
-    for (const handle of Array.from(this.handles.keys())) this.closeForDispose(handle, failures)
-    this.handles.clear()
-    this.unaccepted.clear()
+    mapForEach(this.handles, (_, handle) => this.closeForDispose(handle, failures))
+    mapClear(this.handles)
+    mapClear(this.unaccepted)
     this.listenerPorts.clear()
+    this.#reply = undefined
     this.fileWrite = null
     this.ring.wake()
     if (failures.length === 1) throw failures[0]
@@ -763,19 +830,34 @@ export class NetHost {
   }
 
   private call(request: TcpCommand, transfer: Transferable[] = []): [number, number] {
-    const reply = allocateSharedControl(12)
-    const cells = new Int32Array(reply)
-    this.send({ ...request, reply }, transfer)
-    while (Atomics.load(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
-      Atomics.wait(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
-    return [Atomics.load(cells, TcpReplyCell.Status), Atomics.load(cells, TcpReplyCell.Value)]
+    const reply = this.#reply
+    // A synchronous sender can call back even after it has published Done. A sender that
+    // throws after dispatch may leave a Unix reply outstanding until a later turn.
+    if (
+      !reply ||
+      reply.active ||
+      atomicsLoad(reply.cells, TcpReplyCell.Done) !== TcpReplyDone.Ready
+    )
+      throw new Error("Network reply is still in use")
+    const { cells, buffer } = reply
+    reply.active = true
+    try {
+      atomicsStore(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
+      this.send({ ...request, reply: buffer }, transfer)
+      if (this.disposed) throw new Error("network host is disposed")
+      while (atomicsLoad(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
+        atomicsWait(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
+      return [atomicsLoad(cells, TcpReplyCell.Status), atomicsLoad(cells, TcpReplyCell.Value)]
+    } finally {
+      reply.active = false
+    }
   }
 
   private listenShared(host: string, port: number, address: Omit<PeerAddr, "port">): number {
     const id = this.nextHandle++
     const [status, bound] = this.call({ type: NetRequestType.TCP_LISTEN, id, host, port })
     if (status < 0) return this.fail(this.tcpError(status))
-    this.handles.set(id, {
+    mapSet(this.handles, id, {
       kind: "listener",
       local: { ...address, port: bound },
       pending: [],
@@ -785,15 +867,17 @@ export class NetHost {
   }
 
   private connectShared(target: Omit<PeerAddr, "port">, port: number): number {
+    const read = allocateSharedControl(READ_COUNT_BYTES)
     const id = this.nextHandle++
     const [status, local] = this.call({
       type: NetRequestType.TCP_CONNECT,
       id,
       host: target.address,
       port,
+      read,
     })
     if (status < 0) return this.fail(this.tcpError(status))
-    this.handles.set(id, {
+    mapSet(this.handles, id, {
       kind: "conn",
       local: { ...target, port: local },
       peer: { ...target, port },
@@ -802,39 +886,51 @@ export class NetHost {
       chunks: [],
       ended: false,
       error: null,
+      readCount: new Int32ArrayConstructor(read),
     })
     return id
   }
 
   private connection(handle: number): ConnHandle | undefined {
-    const h = this.handles.get(handle) ?? this.unaccepted.get(handle)
+    const h = mapGet(this.handles, handle) ?? mapGet(this.unaccepted, handle)
     return h?.kind === "conn" ? h : undefined
   }
 
   localPort(handle: number): number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn" && h?.kind !== "listener") return BADF
     return h.local.family === "Unix" ? UNSUPPORTED : h.local.port
   }
 
   accept(listener: number): number {
     this.drain()
-    const h = this.handles.get(listener)
+    const h = mapGet(this.handles, listener)
     if (h?.kind !== "listener") return BADF
-    const conn = h.pending.shift()
+    const conn = h.pending[0]
     if (conn === undefined) return AGAIN
-    const state = this.unaccepted.get(conn)
-    if (!state) return AGAIN
-    this.unaccepted.delete(conn)
-    this.handles.set(conn, state)
-    this.send({ type: NetRequestType.TCP_ACCEPT, id: conn, listener })
+    const state = mapGet(this.unaccepted, conn)
+    if (!state) {
+      h.pending.shift()
+      return AGAIN
+    }
+    // An allocation failure leaves the connection available to the next accept.
+    const type = NetRequestType.TCP_ACCEPT
+    if (this.#reply && state.pipe === null && state.local.family !== UNIX_FAMILY) {
+      const read = allocateSharedControl(READ_COUNT_BYTES)
+      const [status] = this.call({ type, id: conn, listener, read })
+      if (status < 0) return this.fail(this.tcpError(status))
+      state.readCount = new Int32ArrayConstructor(read)
+    } else this.send({ type, id: conn, listener })
+    h.pending.shift()
+    mapDelete(this.unaccepted, conn)
+    mapSet(this.handles, conn, state)
     return conn
   }
 
   error(handle: number): string | number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (handle !== 0 && !h) return BADF
     const err = h ? handleError(h) : this.lastError
     return JSON.stringify(err ?? { name: "Error", message: "no error" })
@@ -842,7 +938,7 @@ export class NetHost {
 
   peerAddr(handle: number): string | number {
     this.drain()
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn") return BADF
     if (h.connecting || !h.peer)
       return this.fail({ name: "Error", message: "socket is not connected", code: "ENOTCONN" })
@@ -886,7 +982,7 @@ export class NetHost {
       return
     }
     // Events for handles the guest already closed are dropped.
-    const h = this.handles.get(handle) ?? this.unaccepted.get(handle)
+    const h = mapGet(this.handles, handle) ?? mapGet(this.unaccepted, handle)
     if (!h || h.kind === "listener") return
     if (h.kind === NetRequestType.LOOKUP) {
       if (kind === Kind.Data) h.chunks.push(payload)
@@ -897,14 +993,40 @@ export class NetHost {
     }
     if (kind === Kind.Head && h.kind === FETCH) h.head = payload
     else if (kind === Kind.Data) {
-      if (h.kind === "conn" && h.readEnded)
-        this.send({ type: NetRequestType.TCP_READ, id: handle, bytes: payload.length })
+      if (h.kind === "conn" && h.readEnded) this.returnCredit(handle, h, payload.length)
       else h.chunks.push(payload)
     } else if (kind === Kind.End) h.ended = true
-    else if (kind === Kind.Error) {
-      h.error = JSON.parse(decoder.decode(payload)) as NetError
+    else if (kind === Kind.Error) this.onError(h, JSON.parse(decoder.decode(payload)) as NetError)
+  }
+
+  /** A partial send keeps the error for the next syscall. A send failure never poisons reads. */
+  private sendError(h: ConnHandle, alreadyWritten: number): number {
+    if (alreadyWritten) return 0
+    h.writeEnded = true
+    if (h.pendingError && h.local.family !== UNIX_FAMILY)
+      return this.fail(takePendingError(h, h.pendingError))
+    return this.fail((h.reportedError = WRITE_AFTER_SHUTDOWN))
+  }
+
+  /** A write reply and the later ordered record describe the same reset. */
+  private reset(h: ConnHandle, error: NetError): void {
+    if (h.pendingError !== undefined) return
+    const afterFin = h.ended && h.local.family !== UNIX_FAMILY
+    if (afterFin && h.writeEnded) return
+    h.reportedError = undefined
+    h.pendingError = afterFin ? WRITE_AFTER_SHUTDOWN : error
+    h.writeEnded = true
+  }
+
+  private onError(h: FetchHandle | ConnHandle, error: NetError): void {
+    if (h.kind !== "conn" || h.connecting) {
+      h.error = error
       if (h.kind === "conn") h.connecting = false
+      return
     }
+    // The ordered record follows every byte. An earlier write may already have taken the error.
+    this.reset(h, error)
+    h.ended = true
   }
 
   private lookupPayload(state: LookupHandle, payload: Uint8Array): Uint8Array {
@@ -952,14 +1074,12 @@ export class NetHost {
 
   private onConn(listener: number, payload: Uint8Array): void {
     const { conn, peer, local } = JSON.parse(decoder.decode(payload)) as NewConn
-    const h = this.handles.get(listener)
-    if (h?.kind !== "listener") {
-      // The listener closed before the connection arrived: refuse it.
-      this.send({ type: NetRequestType.CLOSE, id: conn })
-      return
-    }
-    this.unaccepted.set(conn, {
+    const h = mapGet(this.handles, listener)
+    // The helper retires unaccepted children when the listener closes.
+    if (h?.kind !== "listener") return
+    mapSet(this.unaccepted, conn, {
       kind: "conn",
+      readCount: undefined,
       local,
       peer,
       pipe: null,
@@ -972,7 +1092,7 @@ export class NetHost {
   }
 
   private onOpen(handle: number, payload: Uint8Array): void {
-    const h = this.handles.get(handle)
+    const h = mapGet(this.handles, handle)
     if (h?.kind !== "conn" || !h.connecting) return
     const opened = JSON.parse(decoder.decode(payload)) as { local: SocketAddr; peer: SocketAddr }
     if (!isPeerAddr(opened.peer) || !isPeerAddr(opened.local, true))
@@ -984,16 +1104,12 @@ export class NetHost {
   }
 
   private closeUnaccepted(conn: number): void {
-    const state = this.unaccepted.get(conn)
-    this.unaccepted.delete(conn)
-    if (!state) return
-    if (state.pipe !== null) {
-      const peer = this.connection(state.pipe)
-      if (peer) peer.ended = true
-      this.news()
-      return
-    }
-    this.send({ type: NetRequestType.CLOSE, id: conn })
+    const state = mapGet(this.unaccepted, conn)
+    mapDelete(this.unaccepted, conn)
+    if (!state || state.pipe === null) return
+    const peer = this.connection(state.pipe)
+    if (peer) peer.ended = true
+    this.news()
   }
 
   /** Takes up to `cap` buffered bytes. */

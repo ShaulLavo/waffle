@@ -28,8 +28,7 @@ import type {
   VfsConnection as FilesystemConnection,
 } from "../../vfs/runtime-bridge.js"
 import type { HostProgramContext } from "./host-program.js"
-import type { WorkerMessageType } from "./message-types.js"
-import type { OutputStream } from "./process-bindings.js"
+import type { OutputStream, WorkerMessageType } from "./message-types.js"
 
 // The runtime Worker's request, its messages to the page, and the executor contract a guest
 // policy implements. browser/worker.ts re-exports them with the bootstrap that runs them.
@@ -42,7 +41,7 @@ export interface RuntimeWorkerRequest {
   network?: Preview1NetworkConnection
   /** Kernel POSIX socket lane (68 KiB SAB + MessagePort); present only when sockets are used. */
   socketLane?: SocketLaneConnection
-  /** Per-thread 4-byte park word woken by signals, sockets, VFS, TTY, and owner loss. */
+  /** The full image park lane, including wake, start, wait and activity words. */
   parkLane?: SharedArrayBuffer
   graphics?: GraphicsConnection
   /** Supplied by the owning page or broker, never read from guest env. */

@@ -1,5 +1,5 @@
 import { stageProgram } from "./program-build-tools.ts"
-import { wafflifyPreparation } from "./program-wafflify.ts"
+import { wafflifyExecutable, wafflifyPreparation } from "./program-wafflify.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
@@ -19,6 +19,9 @@ import { brotliCompressSync, gzipSync } from "node:zlib"
 import { namedWasiFixture } from "./program-symbols-fixture.ts"
 import { wasiLibcNotices } from "./program-notices.ts"
 import { admitProgramPackage, packProgramPackage, verifyProgramTarball } from "./program-package.ts"
+
+// Build the native CLI before any test runs; see `wafflifyExecutable`.
+wafflifyExecutable()
 
 // First-party staging: the program is prepared, and its receipt module ships beside it.
 const prepared = { prepare: wafflifyPreparation } as const

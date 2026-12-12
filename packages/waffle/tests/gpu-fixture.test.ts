@@ -235,7 +235,12 @@ test("a compiler failure removes scratch and never replaces an earlier artifact"
   const clang = join(fakeSdk, "bin/clang")
   writeFileSync(
     clang,
-    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk failure-test"; exit 0; fi\necho "intentional compile failure" >&2\nexit 42\n',
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk failure-test"; exit 0; fi
+printf '%s\\n' "$@" >&2
+echo "intentional compile failure" >&2
+exit 42
+`,
   )
   chmodSync(clang, 0o755)
   mkdirSync(failed)
@@ -247,6 +252,7 @@ test("a compiler failure removes scratch and never replaces an earlier artifact"
   })
   expect(child.exitCode).not.toBe(0)
   expect(child.stderr).toContain("intentional compile failure")
+  expect(child.stderr).toMatch(/^--no-wasm-opt$/m)
   await removeStaging(run, failed)
   expect(readdirSync(failed)).toEqual([GPU_FIXTURE_WASM])
   expect(readFileSync(join(failed, GPU_FIXTURE_WASM), "utf8")).toBe("earlier artifact")

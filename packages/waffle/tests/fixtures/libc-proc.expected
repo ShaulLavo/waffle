@@ -1,0 +1,4 @@
+memory: stat bytes and pages agree with statm after growth
+tty: device and foreground group follow attachment and detachment
+cpu: active and reaped time, machine ticks, uptime and load
+tty: unreaped members stay detached after hangup and reuse

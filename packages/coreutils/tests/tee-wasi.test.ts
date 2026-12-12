@@ -18,7 +18,11 @@ const decoder = new TextDecoder()
 const readRights = (1n << 1n) | (1n << 21n) | (1n << 27n)
 const writeRights = (1n << 6n) | (1n << 21n) | (1n << 27n)
 
-function request(stdin: number, args: string[], executable = "/usr/bin/tee"): LaunchRequest {
+function request(
+  stdin: number,
+  args: readonly string[],
+  executable = "/usr/bin/tee",
+): LaunchRequest {
   return {
     executable,
     argv: ["tee"].concat(args),
@@ -154,24 +158,24 @@ async function streaming(session: FamilyAcceptanceSession) {
 }
 
 async function brokenPipe(session: FamilyAcceptanceSession) {
-  for (const [mode, status] of [
-    ["warn", 1],
-    ["warn-nopipe", 0],
+  const input = "after broken pipe\n"
+  for (const [args, status, diagnostic, output] of [
+    [["survivor"], 141, false, ""],
+    [["-p", "survivor"], 0, false, input],
+    [["--output-error=warn", "survivor"], 1, true, input],
+    [["--output-error=warn-nopipe", "survivor"], 0, false, input],
   ] as const) {
     const [reader, writer] = session.pipe()
     reader.close()
     const stdout = session.descriptors.open(writer, writeRights, 0n)
-    const stdin = session.filledPipe("after broken pipe\n")
-    const launched = request(stdin, [`--output-error=${mode}`, "survivor"])
+    const stdin = session.filledPipe(input)
+    const launched = request(stdin, args)
     launched.fds[1] = { child: 1, parent: stdout }
     try {
       const actual = await deadline(session.exec(launched))
       assert.equal(actual.exit.status, status)
-      assert.equal(actual.stderr.length > 0, status !== 0)
-      assert.equal(
-        decoder.decode(await session.filesystem.readFile("/work/survivor")),
-        "after broken pipe\n",
-      )
+      assert.equal(actual.stderr.length > 0, diagnostic)
+      assert.equal(decoder.decode(await session.filesystem.readFile("/work/survivor")), output)
     } finally {
       session.descriptors.close(stdin)
       session.descriptors.close(stdout)

@@ -9,12 +9,8 @@ import {
   admittedModuleDiagnostics,
   compileInterruptibleOwned,
 } from "../../interrupt/loader-internal.ts"
-import {
-  FORK_ABI_EXPORT,
-  FORK_PROFILE,
-  parsePreparedReceipt,
-  WAFFLIFY_REVISION,
-} from "../../interrupt/prepared.ts"
+import { ContinuationAbi } from "../../interrupt/continuation-abi.ts"
+import { parsePreparedReceipt, WAFFLIFY_REVISION } from "../../interrupt/prepared.ts"
 import { bindSymbolSidecar } from "../../interrupt/symbols.ts"
 import { inspectThreadSource } from "../../memory/declarations.ts"
 
@@ -48,8 +44,7 @@ const lookups = Array.from({ length: end + 2 }, (_, index) => table.lookup(index
 console.log(
   JSON.stringify({
     revision: WAFFLIFY_REVISION,
-    forkProfile: FORK_PROFILE,
-    forkAbiExport: FORK_ABI_EXPORT,
+    continuationAbi: ContinuationAbi,
     lookups,
   }),
 )

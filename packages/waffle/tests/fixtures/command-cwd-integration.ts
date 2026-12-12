@@ -6,7 +6,7 @@ import type { ResolvedPath } from "../../core/filesystem.js"
 import {
   connectTestVfsIdentity,
   createTestVfsIdentity,
-  stageTestVfsSuccessor,
+  reserveTestVfsSuccessor,
 } from "../vfs-test-fs.js"
 import { revokeVfsIdentity, VfsRuntimeClient } from "../../vfs/runtime-bridge.js"
 import { rewriteInterrupts } from "../../interrupt/rewriter.js"
@@ -54,6 +54,8 @@ interface CommandCwdRunOptions {
   readonly env: Readonly<Record<string, string>>
   readonly files: Readonly<Record<string, string>>
   readonly args?: readonly string[]
+  /** Duplicate stdout into a specified child slot before the launcher places preopens. */
+  readonly inheritOutputAt?: number
   /** Spawn only: rename a directory from outside after admission, before the guest starts. */
   readonly renameBeforeStart?: Readonly<{ from: string; to: string }>
   /** Absolute paths whose contents (or `null` when absent) are read after the exit. */
@@ -289,10 +291,10 @@ export async function runCommandCwdIntegration(
           })
           return connected.client
         },
-        async stageSuccessor(source, keptFds, cwd, _keptIncarnations, park) {
-          let successor: Awaited<ReturnType<typeof stageTestVfsSuccessor>>
+        async reserveSuccessor(source, selection, cwd, park) {
+          let successor: Awaited<ReturnType<typeof reserveTestVfsSuccessor>>
           try {
-            successor = await stageTestVfsSuccessor(source, keptFds, cwd, park?.sab)
+            successor = await reserveTestVfsSuccessor(source, selection, cwd, park?.sab)
           } catch (error) {
             park?.release()
             throw error
@@ -358,6 +360,8 @@ export async function runCommandCwdIntegration(
       { parent: 1, child: 1 },
       { parent: 2, child: 2 },
     ]
+    if (options.inheritOutputAt !== undefined)
+      initialFds.push({ parent: 1, child: options.inheritOutputAt })
     const initialRequest =
       options.mode === "spawn"
         ? {

@@ -42,6 +42,7 @@ import {
   type WasiEngineHost,
 } from "./engine-helpers.js"
 export type { RetainedDirRef, WasiEngineHost } from "./engine-helpers.js"
+import { fenceUnmount, type UnmountOptions } from "./engine-unmount.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
 import { VfsLockManager } from "./locks.js"
 import {
@@ -111,7 +112,12 @@ import {
   RootBinding,
 } from "./types.js"
 import { VfsWatchManager } from "./watch.js"
-import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js"
+import {
+  retainWalkedInode,
+  retryVanishedInode,
+  useWalkedInode,
+  vanishedIfGone,
+} from "./walk-retry.js"
 import { NodeKinds } from "../core/node-kinds.js"
 
 export interface MountDriverOptions {
@@ -142,7 +148,8 @@ export class VfsEngine {
 
   private readonly mounts = new Map<MountId, MountNode>()
   private readonly detachedMounts = new Map<MountId, MountNode>()
-  private readonly driverAttachments = new Map<FilesystemDriver, DriverAttachment>()
+  // Remember release for as long as a caller can supply the same driver again.
+  private readonly driverAttachments = new WeakMap<FilesystemDriver, DriverAttachment>()
   private readonly registeredRoots = new WeakMap<VfsRootedFilesystem, RootedRegistration>()
   private readonly entryBoundRoots = new Set<RootedRegistration>()
   private readonly namespaceListeners = new Set<() => void>()
@@ -336,31 +343,27 @@ export class VfsEngine {
     })
   }
 
-  /** Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`. */
-  async unmount(
-    id: MountId,
-    options?: { readonly detach?: boolean; readonly beforeDriverRelease?: () => Promise<void> },
-  ): Promise<void> {
+  /**
+   * Unmount by mount ID. Rejects with EBUSY while referenced unless `detach: true`.
+   *
+   * The mount leaves the namespace inside the serialized mutation; its driver is released after
+   * it, as Linux's umount(2) drops the namespace lock before the final teardown and still waits
+   * for that teardown to finish. Releasing waits for the driver's running calls, which for a host
+   * directory can be host calls that never return, so it must not hold back every other mutation
+   * in the engine. The returned promise still settles only once the driver is released.
+   */
+  async unmount(id: MountId, options?: UnmountOptions): Promise<void> {
+    const detached = await this.detachMount(id, options)
+    if (detached) await this.finalizeDetachedMount(detached)
+  }
+
+  /** Take mount `id` out of the namespace; returns it when nothing references it any more. */
+  private detachMount(id: MountId, options?: UnmountOptions): Promise<MountNode | undefined> {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id)
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id")
-      if (node.children.size > 0) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount has active child mounts")
-      }
-      if (node.refCount > 0 && !options?.detach) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)")
-      }
-      // Fence new references BEFORE awaiting flush so ordinary opens cannot pin the mount mid-flush;
-      // if flush fails, reopen admission leaving the mount intact for retries!
-      node.unmounting = true
-      if (node.refCount === 0 && options?.beforeDriverRelease) {
-        try {
-          await options.beforeDriverRelease()
-        } catch (err) {
-          node.unmounting = false
-          throw err
-        }
-      }
+      const commit = fenceUnmount(node, options)
+      if (commit) await commit
       if (node.refCount > 0 && !options?.detach) {
         node.unmounting = false
         throw new VfsErrnoError(Errno.EBUSY, "Mount became busy during unmount")
@@ -376,9 +379,9 @@ export class VfsEngine {
       this.notifyNamespaceChange()
       this.detachedMounts.set(id, node)
       this.watches.invalidateMount(id, "reopened")
-      if (node.refCount > 0) return
+      if (node.refCount > 0) return undefined
       this.detachedMounts.delete(id)
-      await this.finalizeDetachedMount(node)
+      return node
     })
   }
 
@@ -417,7 +420,7 @@ export class VfsEngine {
     }
     const anchors = await retainAndVerifyRootDirectory({
       mount: resolved.mount,
-      inode: resolved.inode.ino,
+      inode: resolved.inode,
       binding: options.binding ?? "entry",
       caller,
       retainMountRef: (id) => this.retainMountRef(id),
@@ -604,7 +607,7 @@ export class VfsEngine {
   private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
     this.retainMountRef(mount.id)
     try {
-      retainWalkedInode(mount.driver, inode.ino)
+      retainWalkedInode(mount.driver, inode)
       try {
         return (await useWalkedInode(mount.driver.readlink(caller, inode.ino))).target
       } finally {
@@ -627,7 +630,7 @@ export class VfsEngine {
     label: string,
   ) {
     this.retainMountRef(res.mount.id)
-    res.mount.driver.retainOpen(res.parent.ino)
+    res.mount.driver.retainOpen(res.parent.ino, res.parent)
     const { handle, registration } = createRootedHandle(
       this.rootedHost(),
       this.toRootedMountView(res.mount),
@@ -761,7 +764,7 @@ export class VfsEngine {
     }
     checkInodeAccess(caller, target.inode, ACCESS_EXEC, target.mount.flags)
     this.retainMountRef(target.mount.id)
-    target.mount.driver.retainOpen(target.inode.ino)
+    target.mount.driver.retainOpen(target.inode.ino, target.inode)
     return { mountId: target.mount.id, dirIno: target.inode.ino }
   }
 
@@ -800,7 +803,7 @@ export class VfsEngine {
     if (stat.nlink === 0n) {
       throw new VfsErrnoError(Errno.ENOENT, "Working directory has been unlinked")
     }
-    return reconstructCanonicalDirPath(mount, ref.dirIno)
+    return reconstructCanonicalDirPath(mount, ref.dirIno, caller)
   }
 
   /** Sync every mounted filesystem. */
@@ -1039,6 +1042,9 @@ export class VfsEngine {
 
   private retainDriverAttachment(driver: FilesystemDriver): DriverAttachment {
     let attachment = this.driverAttachments.get(driver)
+    if (attachment?.released) {
+      throw new VfsErrnoError(Errno.EBUSY, "Driver release has started. Mount a fresh driver")
+    }
     if (!attachment) {
       const unsubRollback = driver.onRollback?.(() => {
         this.rollbackSeq++
@@ -1062,7 +1068,6 @@ export class VfsEngine {
     if (attachment.refCount > 0 || attachment.released) return
     attachment.released = true
     attachment.unsubRollback?.()
-    this.driverAttachments.delete(attachment.driver)
     await attachment.driver.release()
   }
 
@@ -1430,6 +1435,7 @@ export class VfsEngine {
       inode,
       policy.rootMount,
       policy.rootDir,
+      policy.caller,
       policy.confineToMount,
       policy.rejectDotDotEscape,
     )
@@ -1482,6 +1488,7 @@ export class VfsEngine {
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
     const { mount, inode, caller } = target
+    if (mount.driver.writeControl) return file
     try {
       await this.inodeWrites.run(mount.driverRef.fsId, inode.ino, () =>
         this.runSerializedMutation(async () => {
@@ -1542,7 +1549,7 @@ export class VfsEngine {
     let inodeRetained = false
     let admission: DescriptionAdmission | undefined
     try {
-      retainWalkedInode(target.mount.driver, target.inode.ino)
+      retainWalkedInode(target.mount.driver, target.inode)
       inodeRetained = true
       if (!options.create) {
         await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino))
@@ -1557,7 +1564,9 @@ export class VfsEngine {
     } catch (err) {
       if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino)
       await this.releaseMountRef(target.mount.id)
-      throw err
+      // A driver that opens its file by name, as a host directory does, finds the walked inode
+      // gone once a rename replaces it; like `getattr`'s, that ENOENT walks the path again.
+      throw admission && !options.create ? vanishedIfGone(err) : err
     }
 
     const shared = buildSharedOfdState(

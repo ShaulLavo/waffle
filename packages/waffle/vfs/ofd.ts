@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
+import { retryStaleRevision } from "./walk-retry.js"
 import { copyBytesFrom } from "./bytes.js"
 import { OpenAccess } from "../core/open-access.js"
 import { SeekWhence } from "../core/seek-whence.js"
@@ -102,6 +103,8 @@ export interface VfsOpenFile {
     pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
     options?: {
       readonly offset?: bigint
+      /** Control files check the current writer. Stored files keep the opener's credentials. */
+      readonly writer?: CallerContext
       readonly stageBuffer?: Uint8Array
       readonly nonBlock?: boolean
       readonly signal?: AbortSignal
@@ -400,11 +403,12 @@ export function createOpenFileHandle(
       if (shared.access === OpenAccess.READ) {
         return Promise.reject(new VfsErrnoError(Errno.EBADF, "Not open for writing"))
       }
+      const writer = shared.mount.driver.writeControl ? (opts?.writer ?? caller) : caller
       const stageBuf = opts?.stageBuffer
       if (opts?.offset !== undefined) {
         return withInFlight(() =>
           host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, opts.offset, stageBuf),
+            streamWriteToOfd(host, shared, writer, pullFrame, opts.offset, stageBuf),
           ),
         )
       }
@@ -415,7 +419,7 @@ export function createOpenFileHandle(
             const written = await streamWriteToOfd(
               host,
               shared,
-              caller,
+              writer,
               pullFrame,
               undefined,
               stageBuf,
@@ -550,6 +554,10 @@ async function truncateOfd(
     throw new VfsErrnoError(Errno.EINVAL, "Not open for writing")
   }
   assertWritableMount(shared.mount.flags)
+  if (!growOnly && shared.mount.driver.writeControl) {
+    if (size < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative file size")
+    return
+  }
   await host.runSerializedMutation(async () => {
     if (growOnly && (await isAlreadyAtLeastSize(shared, caller, size))) return
     const applied = await shared.mount.driver.apply(caller, {
@@ -596,10 +604,7 @@ async function readFromOfd(
   return copyBytesFrom(await rendered, offset, into)
 }
 
-/**
- * Where a seek lands. A sequence file has no end to seek from, so `SEEK_END` fails `EINVAL`, as
- * Linux's `seq_lseek` refuses it.
- */
+/** Resolve the requested position before validating and committing the new offset. */
 async function seekTarget(
   shared: SharedOfdState,
   caller: CallerContext,
@@ -608,10 +613,9 @@ async function seekTarget(
 ): Promise<bigint> {
   if (whence === SeekWhence.Current) return shared.offset + offset
   if (whence !== SeekWhence.End) return offset
-  if (shared.mount.driver.isSequenceFile?.(shared.inode))
-    throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
-  const { size } = await shared.mount.driver.getattr(caller, shared.inode)
-  return size + offset
+  const { driver } = shared.mount
+  const origin = driver.seekEnd?.(shared.inode) ?? (await driver.getattr(caller, shared.inode)).size
+  return origin + offset
 }
 
 /** The render a read at `offset` serves, or undefined when the driver generates no files. */
@@ -683,21 +687,46 @@ async function streamFromOfd(
   advanceCursor: boolean,
 ): Promise<number> {
   if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Read interrupted")
-  const { rev, owned } = await tryCaptureOfdRevision(shared, caller)
+  const attempt = async () => {
+    const { rev, owned } = await tryCaptureOfdRevision(shared, caller)
+    try {
+      return await streamFromOfdLoop(
+        shared,
+        caller,
+        rev,
+        startOffset,
+        maxBytes,
+        chunkSize,
+        onChunk,
+        signal,
+        advanceCursor,
+      )
+    } finally {
+      if (owned && rev) shared.mount.driver.releaseRevision(rev)
+    }
+  }
+  // A local read never fails ESTALE. A revision that changed before any byte was delivered is
+  // captured once more; a second change in a row is a read error.
   try {
-    return await streamFromOfdLoop(
-      shared,
-      caller,
-      rev,
-      startOffset,
-      maxBytes,
-      chunkSize,
-      onChunk,
-      signal,
-      advanceCursor,
-    )
-  } finally {
-    if (owned && rev) shared.mount.driver.releaseRevision(rev)
+    return await retryStaleRevision(attempt)
+  } catch (err) {
+    if (!isVfsErrnoError(err) || err.errno !== Errno.ESTALE) throw err
+    throw new VfsErrnoError(Errno.EIO, "The file kept changing while it was read")
+  }
+}
+
+/** Fill `into`, or end the read short (0) when the revision changed after bytes were delivered. */
+async function readChunkOrEnd(
+  readChunk: (into: Uint8Array, offset: bigint) => Promise<number> | number,
+  into: Uint8Array,
+  offset: bigint,
+  delivered: number,
+): Promise<number> {
+  try {
+    return await readChunk(into, offset)
+  } catch (err) {
+    if (delivered > 0 && isVfsErrnoError(err) && err.errno === Errno.ESTALE) return 0
+    throw err
   }
 }
 
@@ -725,7 +754,7 @@ async function streamFromOfdLoop(
     }
     const want = Math.min(available - totalSent, scratch.byteLength)
     const slice = scratch.subarray(0, want)
-    const n = await readChunk(slice, curOffset)
+    const n = await readChunkOrEnd(readChunk, slice, curOffset, totalSent)
     if (n === 0) break
     const isFinal = totalSent + n >= available || n < want
     const keepGoing = await onChunk(slice.subarray(0, n), isFinal)
@@ -773,6 +802,9 @@ async function streamWriteToOfd(
     }
   }
   assertWritableMount(shared.mount.flags)
+  if (shared.mount.driver.writeControl) {
+    return shared.mount.driver.writeControl(caller, shared.inode, pullFrame)
+  }
   if (stageBuffer && stageBuffer.byteLength > 0) {
     return stageAndPublishRegularWrite(
       host,
@@ -1004,6 +1036,9 @@ async function writeToOfd(
     }
   }
   assertWritableMount(shared.mount.flags)
+  if (shared.mount.driver.writeControl) {
+    return shared.mount.driver.writeControl(caller, shared.inode, bytes)
+  }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend)
   const offset = explicitOffset ?? shared.offset
 

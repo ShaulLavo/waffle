@@ -410,8 +410,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
 
     // 1. Non-main thread member discards SIGPIPE completely.
     const threadRaise = createRaiseSigpipe({
-      signalClaim: SignalClaim.MAIN,
-      isThreadMember: true,
+      signalClaim: SignalClaim.MEMBER,
       signalView,
       defaultSignal: () => {
         defaultCalls++
@@ -431,7 +430,6 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     diagnostic = true
     const mainRaise = createRaiseSigpipe({
       signalClaim: SignalClaim.MAIN,
-      isThreadMember: false,
       isDiagnosticWrite: () => diagnostic,
       signalView,
       defaultSignal: () => {
@@ -451,7 +449,6 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     const standaloneSignals: number[] = []
     const standaloneRaise = createRaiseSigpipe({
       signalClaim: SignalClaim.MAIN,
-      isThreadMember: false,
       signalView: undefined,
       defaultSignal: (sig) => standaloneSignals.push(sig),
       checkFatal: () => {
@@ -488,7 +485,6 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     childView.onTerminalSignal = (sig) => landed.push(sig)
     const childRaise = createRaiseSigpipe({
       signalClaim: SignalClaim.MAIN,
-      isThreadMember: false,
       signalView: childView,
       defaultSignal: () => {
         defaultCalls++
@@ -587,7 +583,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     expect(stream.tryWrite([encoder.encode("z")])).toBe(-EPIPE)
     expect(sentFlags).toEqual([NET_MSG_NOSIGNAL, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL])
 
-    // ProcessABI.write raises SIGPIPE once on broken pipe and broken socket, never on zero-length or partial.
+    // ProcessABI.write skips empty pipe writes but must send even an empty socket write.
     const signals = createLocalSignalTransport()
     const abi = new ProcessABI({
       memory,
@@ -611,6 +607,10 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     expect(raises).toBe(6)
     expect(sentFlags[2]).toBe(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)
 
+    expect(abi.imports.write!(kernelSockFd, 128, 0)).toBe(-EPIPE)
+    expect(raises).toBe(7)
+    expect(sentFlags[3]).toBe(NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)
+
     // Regular file write never raises SIGPIPE.
     fs.writeFile("/out.txt", "")
     const rootHandle = fs.preopen("/")
@@ -625,7 +625,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     )
     expect(wasi.fdWrite(fileFd, nonEmpty.iovPtr, 1, nonEmpty.outPtr)).toBe(0)
     expect(abi.imports.write!(fileFd, 128, 3)).toBe(3)
-    expect(raises).toBe(6)
+    expect(raises).toBe(7)
   })
 
   test("Phase 1 fork child direct raw fd_write at rewrite interval 1 with __waffle_signal_dispatch exported", () => {
@@ -687,7 +687,6 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     })
     const raiseSigpipe = createRaiseSigpipe({
       signalClaim: SignalClaim.MAIN,
-      isThreadMember: false,
       signalView,
       defaultSignal: () => {
         throw new Error("unexpected standalone defaultSignal")

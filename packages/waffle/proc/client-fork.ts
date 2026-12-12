@@ -1,3 +1,10 @@
+import { EAGAIN, EINTR, EIO, ENOSYS } from "../core/control/errno.js"
+import {
+  RestartClass,
+  RestartError,
+  runInterruptibleImport,
+  type SignalDispatcherHandle,
+} from "../core/control/signal-restart.js"
 import { omittedOr } from "../core/control/omitted.js"
 import { initializeCommandExec } from "./command-transfer.js"
 import { refuseUnmappableEndpoint } from "../core/descriptor-adopt.js"
@@ -23,6 +30,7 @@ import {
   atomicsLoad,
   atomicsWait,
   atomicsWaitAsync,
+  isInstance,
   objectFreeze,
   objectHasOwn,
   reflectApply,
@@ -61,6 +69,9 @@ import { OwnerAttachmentPort } from "./owner/attachment.js"
 import type { OwnerRequestLane } from "./owner/lane.js"
 import {
   encodeOwnerForkExec,
+  encodeOwnerRequest,
+  OwnerRequestKind,
+  writeContinuationFinish,
   encodeOwnerStartStatus,
   writeOwnerForkCancelFixed,
   writeOwnerForkExitFixed,
@@ -118,6 +129,7 @@ export function runOwnerFrameBlocking(
   ctx: ForkLaneContext,
   body: Uint8Array,
   failureMessage?: string,
+  parkIfStopped?: () => void,
 ): number {
   const waitWord = ctx.park ?? ctx.wake
   const ticket = publishOwnerFrameOnLane(ctx, body, failureMessage)
@@ -125,6 +137,7 @@ export function runOwnerFrameBlocking(
     for (;;) {
       const sequence = atomicsLoad(waitWord, 0)
       const result = ticket.poll()
+      parkIfStopped?.()
       if (result !== undefined) return result
       ctx.checkAlive()
       atomicsWait(waitWord, 0, sequence)
@@ -164,22 +177,85 @@ export async function runOwnerFrameAsync(
   }
 }
 
-function awaitOwnerReply(ctx: ForkLaneContext, id: number, cancel: () => void): number {
+function awaitOwnerReply(
+  ctx: ForkLaneContext,
+  id: number,
+  cancel: () => void,
+  parkIfStopped?: () => void,
+): number {
   const waitWord = ctx.park ?? ctx.wake
   try {
     for (;;) {
       const sequence = atomicsLoad(waitWord, 0)
       const result = ctx.lane.result(id)
+      // A continuation can complete before the first park. It must still observe a stop,
+      // death or owner loss before it can leave this wait and re-enter the guest.
+      if (parkIfStopped) parkIfStopped()
+      if (result === undefined || parkIfStopped) checkOwnerWait(ctx)
       if (result !== undefined) return result
-      if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted")
-      ctx.checkImage(ctx.admission)
-      ctx.checkAlive()
       atomicsWait(waitWord, 0, sequence)
     }
   } catch (error) {
     cancel()
     throw error
   }
+}
+
+function checkOwnerWait(ctx: ForkLaneContext): void {
+  if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(EIO, "process owner has faulted")
+  ctx.checkImage(ctx.admission)
+  ctx.checkAlive()
+}
+
+interface ContinuationContext extends ForkLaneContext {
+  readonly park: Int32Array
+  readonly parkIfStopped: () => void
+}
+
+function reserveOnce(ctx: ContinuationContext, describe: () => OwnerSpawnPlan): number {
+  ctx.parkIfStopped()
+  checkOwnerWait(ctx)
+  try {
+    ctx.lane.checkForkReserveIdle()
+  } catch (error) {
+    if (isInstance(error, ProcessError) && error.errno === EAGAIN) return -EAGAIN
+    throw error
+  }
+  const plan = describe()
+  const body = encodeOwnerRequest(plan.request, OwnerRequestKind.CONTINUATION_RESERVE)
+  const { id, result } = publishForkPlan(ctx, body, plan, ctx.parkIfStopped)
+  if (result === -EINTR) throw new RestartError(RestartClass.NOINTR)
+  if (result < 0) return result
+  ctx.lane.reserveFinish(id)
+  return id
+}
+
+/** Return the host's reserve id on success. Only the host retains it across capture. */
+export function runContinuationReserve(
+  ctx: ContinuationContext,
+  describe: () => OwnerSpawnPlan,
+  dispatcher?: SignalDispatcherHandle,
+): number {
+  const result = runInterruptibleImport(
+    dispatcher,
+    () => reserveOnce(ctx, describe),
+    () => -ENOSYS,
+    { postEffect: false },
+  )
+  if (result < 0) dispatcher?.dispatchAfterEffect()
+  return result
+}
+
+/** The last available id is valid here, including when allocation or snapshot transfer failed. */
+export function runContinuationFinish(
+  ctx: ContinuationContext,
+  reserveId: number,
+  errno: number,
+): number {
+  const lane = ctx.lane
+  const length = writeContinuationFinish(lane.scratch, lane.scratchView, reserveId, errno)
+  const id = lane.publishFinish(reserveId, length)
+  return awaitOwnerReply(ctx, id, () => lane.cancel(id), ctx.parkIfStopped)
 }
 
 export function runForkReserve(ctx: ForkLaneContext): number {
@@ -300,6 +376,19 @@ export function runForkExec(
   if (isOwnerFaulted(ctx.owner.fault)) throw new ProcessError(29, "process owner has faulted")
   ctx.checkImage(ctx.admission)
   ctx.lane.checkIdle(false)
+  const { result } = publishForkPlan(ctx, body, plan)
+  if (result < 0) return result
+  ctx.lane.setReservedFinalId(false)
+  description?.spawned?.()
+  return result
+}
+
+function publishForkPlan(
+  ctx: ForkLaneContext,
+  body: Uint8Array,
+  plan: OwnerSpawnPlan,
+  parkIfStopped?: () => void,
+) {
   const attachment = plan.attachment
   const attachments = attachment
     ? new OwnerAttachmentPort(ctx.owner.attachments, () => ctx.lane.announce())
@@ -308,13 +397,15 @@ export function runForkExec(
     body,
     attachment ? (next) => attachments!.postAttach(next, attachment) : undefined,
   )
-  const result = awaitOwnerReply(ctx, id, () => {
-    if (ctx.lane.cancel(id)) attachments?.postWithdrawn(id)
-  })
-  if (result < 0) return result
-  ctx.lane.setReservedFinalId(false)
-  description?.spawned?.()
-  return result
+  const result = awaitOwnerReply(
+    ctx,
+    id,
+    () => {
+      if (ctx.lane.cancel(id)) attachments?.postWithdrawn(id)
+    },
+    parkIfStopped,
+  )
+  return { id, result }
 }
 
 export function allocateForkCompletion(

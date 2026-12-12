@@ -44,6 +44,7 @@ interface SpawnSocketWorkerOptions {
   readonly withSignals?: boolean
   readonly isThreadMember?: boolean
   readonly siblingOf?: VfsIdentity
+  readonly staged?: VfsIdentity
   readonly directorySignals?: {
     readonly directory: SharedArrayBuffer
     readonly slot: number
@@ -54,6 +55,7 @@ interface SpawnSocketWorkerOptions {
   readonly imageKey?: number
   readonly parkSab?: SharedArrayBuffer
   readonly waitStats?: SharedArrayBuffer
+  readonly pollGate?: Int32Array<SharedArrayBuffer>
 }
 
 export interface NetTestHarness {
@@ -174,7 +176,7 @@ export async function createNetHarness(opts?: {
 
   const spawnWorker: NetTestHarness["spawnWorker"] = async (wOpts) => {
     const isSibling = wOpts?.siblingOf !== undefined
-    const identity = wOpts?.siblingOf ?? fs.createIdentity()
+    const identity = wOpts?.siblingOf ?? wOpts?.staged ?? fs.createIdentity()
     const fsConn = isSibling ? fs.connectSibling(identity) : fs.connect(identity)
     const laneSab = new SharedArrayBuffer(NET_LANE_BYTES)
     const park = wOpts?.parkSab
@@ -198,6 +200,7 @@ export async function createNetHarness(opts?: {
       socketLane: { lane: laneSab, port: ch.port2 },
       ...(wOpts?.parkSab ? { park: wOpts.parkSab } : {}),
       ...(wOpts?.waitStats ? { waitStats: wOpts.waitStats } : {}),
+      ...(wOpts?.pollGate ? { pollGate: wOpts.pollGate } : {}),
       ...(sigFixture ? { signals: sigFixture.init } : {}),
       ...(wOpts?.restartPolicy ? { restartPolicy: wOpts.restartPolicy } : {}),
       ...(wOpts?.memoryPages ? { memoryPages: wOpts.memoryPages } : {}),

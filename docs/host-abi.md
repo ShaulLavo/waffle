@@ -11,8 +11,8 @@ Waffle exposes browser-side capabilities to WebAssembly guests without requiring
 Every Waffle import a guest can call, by module. The sections below specify them;
 `bun run check:owners` fails when this index and the host's import tables differ.
 
-- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `fork_reserve`, `fork_resume`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fill_stdio`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `nprocessors`, `uname_release`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 
@@ -81,6 +81,11 @@ a receipt.
 A symbol sidecar binds to a module whose diagnostics carry its source hash, through the function
 map. That holds for both paths: a module rewritten at load time maps its definitions past the
 imports the rewriter added.
+
+For programs prepared with the continuation fork profile, `runtime_proc.fork_reserve() -> i32`
+and `runtime_proc.fork_resume() -> i32` both return `-ENOSYS` until the kernel implements the
+fork transaction. On refusal, libc returns `-1` from `fork()` and sets `errno` to `ENOSYS`
+without suspending the caller.
 
 ## WASI clocks
 
@@ -187,9 +192,9 @@ runtime_proc.kill_group(pgid: i32, signal: i32) -> i32
   on `getsid` (matching POSIX/Linux), or `-ESRCH` (`-71`) when no eligible process with that
   logical PID exists in the caller's directory.
 - `kill_group(pgid, signal)`: `pgid == 0` targets the caller's current process group. Delivers
-  `signal` (or probes when `signal == 0`) once per logical process in the group, preferring an
-  unexited execution row before falling back to an unreaped zombie row and excluding the runtime
-  root itself; `SIGKILL` and any terminating catchable delivery retire every execution row of
+  `signal` (or probes when `signal == 0`) once per logical process in the group, excluding the
+  runtime root. Only the live leader can take a catchable signal. If it exits, no other member
+  takes its place. `SIGKILL` and any terminating catchable delivery retire every execution row of
   each targeted logical process (including typed threads in independent jobs). Returns `0` when
   at least one eligible target matched, `-EINVAL` (`-28`) for negative `pgid` or invalid signal,
   or `-ESRCH` (`-71`) when no eligible member exists in the group. Stop signals (`SIGSTOP`,
@@ -278,8 +283,21 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   arrived, reads end at end of file, and `EPIPE` waits in `SO_ERROR` and for the next TCP write. A
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
-  open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
-  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  open, as a FIN does. Its next write succeeds and draws the reset. A TCP send on a socket that
+  never connected, including a bound or listening socket, reports any pending error first and then
+  fails with `EPIPE`, as in `sk_stream_wait_connect`. A Unix stream send fails with `ENOTCONN`.
+  A fresh socket that is neither connecting nor listening reports `OUT | HUP`.
+  A nonblocking connect to a closed loopback port, including port zero, returns `EINPROGRESS`.
+  Once refused, a nonblocking TCP socket reports `IN | OUT | ERR | HUP`. The first send, read or
+  `SO_ERROR` query takes `ECONNREFUSED` and clears `ERR`. Reads then return EOF and sends fail with
+  `EPIPE`. The next connect reports the refusal, or `ECONNABORTED` if the error was already taken,
+  and leaves the socket unconnected. Until that connect, `listen` fails with `EINVAL` even after a
+  read of `SO_ERROR`. It neither binds the socket nor consumes the refusal. An intervening shutdown
+  returns `ENOTCONN`, preserves the pending error and makes later connects and listens fail with
+  `EINVAL`, as in `inet_shutdown`.
+  A blocking connect returns the refusal directly and leaves the socket unconnected. A full
+  loopback backlog refuses immediately without a pending error. A retry can connect as soon as
+  the listener has room.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
@@ -289,9 +307,17 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
   `EPIPE` and `ERR` for any other error.
 
+`poll_oneoff` also takes a subscription tag Preview 1 leaves unused: `3`, `FD_STATE`
+(`EVENTTYPE_FD_STATE`), laid out as `FD_READ`'s `subscription_fd_readwrite`. It watches a
+descriptor with no direction, as Linux's `poll` watches a `pollfd` whose events are 0. It fires
+only when the descriptor's state holds `ERR`, `HUP` or `NVAL`, so a socket with unread bytes, muted
+by a program that is not reading it, never wakes the wait. Its event has type `3`, `nbytes` 0 and
+the marked state, computed as for `FD_READ`. A stock host refuses tag `3` with `EINVAL`.
+
 Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
 `docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
-mapping for its events.
+mapping for its events. The Waffle command profile subscribes to `FD_STATE` when a descriptor
+requests neither reads nor writes. A plain Preview 1 link never sends this tag.
 
 ## Guest pseudoterminals (TTY)
 
@@ -349,6 +375,7 @@ binding, not to the shared open description, so duplicates and other processes k
 runtime_proc.pipe2(out_ptr: i32, flags: u32) -> i32
 runtime_proc.fd_dup(fd: u32, target: u32, flags: u32) -> i32
 runtime_proc.fd_cloexec(fd: u32, mode: i32) -> i32
+runtime_proc.fill_stdio(fd: i32) -> i32
 ```
 
 Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`, and
@@ -371,7 +398,15 @@ but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bit
 `-EINVAL`.
 
 `fd_cloexec` mode `0` clears the flag, `1` sets it, and `2` returns it as `0` or `1`. Other
-modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. None of the three calls waits.
+modes return `-EINVAL`, and a closed `fd` returns `-EBADF`. These calls do not wait.
+
+A language runtime that needs all three standard streams can call `fill_stdio` for each
+missing descriptor. It binds a read-write null device at exactly fd 0, 1 or 2. Reads return
+EOF and writes discard their bytes. It grants no directory rights, opens no path and leaves
+the launch snapshot returned by `inherited_fd` unchanged. An existing binding keeps its
+rights and flags, even when another thread installs it first. Both cases return zero.
+Other numbers return `-EINVAL` and a reserved slot returns `-EBUSY`. Ordinary launches
+still leave unbound standard descriptors closed.
 
 `spawn` and `exec` drop every `{ parent, child }` binding whose `parent` descriptor has the
 flag, before anything else reads the request. A program that wants such a descriptor in the
@@ -713,7 +748,10 @@ applies its explicit `cwd` and descriptor bindings.
 - `signalMask` and `signalDefault`: unsigned 64-bit decimal strings encoding POSIX signal sets
   (`bit signal - 1`). With `exactDescriptors: true`, `SIG_IGN` dispositions are inherited unless
   named in `signalDefault`, `HANDLE` always resets to `DEFAULT`, `signalMask` overrides the
-  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked.
+  inherited mask, and `SIGKILL`/`SIGSTOP` remain `DEFAULT` and unblocked. An own-memory
+  member's child inherits from the leader while its row is retained. If collection wins
+  before inheritance finishes, the child starts with default dispositions and an empty mask
+  unless the spawn supplies an explicit mask.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned
@@ -1125,6 +1163,18 @@ self-raise respectively. Mode `5` returns the current disposition (`0`, `1` or `
 changing it, so a new image reads what it inherited across exec. `SIGKILL` and `SIGSTOP` cannot
 be ignored or handled.
 
+A `processKind: "thread"` member has its own memory and cannot share the leader's libc handler
+table. Disposition writes through modes `0..2` fail with `-28` (`EINVAL`). Mode `5` reads the
+leader's current class and reports `SIG_IGN` for an ignored signal and `SIG_DFL` otherwise,
+including when the leader is gone. A catchable signal sent to the member's execution handle or
+raised by the member is discarded. It never runs on the leader. The member can still be stopped
+by `SIGSTOP` and killed by `SIGKILL`. A group continue resumes all stopped members.
+
+A [shared-memory thread](#threaded-program-imports) can install a handler. In the threaded
+sysroot, libc holds the action lock across claim, action copy, mask setup and any
+`SA_RESETHAND` reset. It releases the lock before calling the handler. Installs and rollback
+use the same lock.
+
 ### Logical process stop and continue
 
 Job-control stop and continue state is owned per logical process by the process owner
@@ -1198,9 +1248,11 @@ numbers are ignored. `SIGKILL` and `SIGSTOP` can never be blocked, and asking fo
 not an error. When `set` is non-zero and `NO_DISPATCH` is clear, unblocking a deliverable
 handled signal dispatches it synchronously via `__waffle_signal_dispatch` before returning
 (unless a Phase 1 fork landing is pending). `runtime_proc.signal_pending(set: u32) -> i32` stores the signals that are
-blocked and pending. Both return `0` or a negative WASI errno. The mask belongs to the
-process, not to a thread: on a typed-thread member's row `signal_mask` returns `-52`
-(`ENOSYS`). An executor without a runtime process links both calls and they return `-52`
+blocked and pending. Both return `0` or a negative WASI errno. Only the main image changes
+the process mask. A secondary thread or own-memory member always reports every catchable
+signal blocked. Blocking more succeeds and trying to unblock one returns `-28` (`EINVAL`).
+An own-memory member has no pending catchable signals.
+An executor without a runtime process links both calls and they return `-52`
 (`ENOSYS`), as `signal` does.
 
 `runtime_proc.signal(0, 6)` (`CRITICAL_ENTER`), `runtime_proc.signal(0, 7)` (`CRITICAL_EXIT`),
@@ -1230,8 +1282,9 @@ only when `SIGABRT` is deliverable (not blocked or ignored), then `ABORT`, which
 whenever the raise returns. It blocks nothing and writes no `sigaction` state, and neither a
 handler that returns nor a blocked `SIGABRT` keeps the process alive, matching POSIX and Linux.
 
-`runtime_proc.claim_signal(info_ptr: u32) -> i32` rejects typed-thread members with `-52`
-(`ENOSYS`), validates a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
+`runtime_proc.claim_signal(info_ptr: u32) -> i32` and `sigsuspend` reject secondary threads
+and own-memory members with `-28` (`EINVAL`). On the main image, `claim_signal` validates
+a 24-byte `waffle_raw_siginfo` output span (`code`, `pid`, `status`,
 `val_lo`, `val_hi`, `overrun`) before consuming any signal, checks job-stop and fatal outcomes,
 claims the lowest deliverable handled signal (returning `0` if none is deliverable or a Phase 1
 fork landing is pending), writes the coherent metadata record, and returns the claimed signal
@@ -1871,6 +1924,36 @@ The helper limits unread inbound bytes and unsettled outbound writes to 1 MiB pe
 Target EOF is `Kind.End` and does not prevent guest writes. Shutdown closes only the local write
 side, while full close closes the write side gracefully and cancels reads.
 
+### Loopback TCP close
+
+Shared hosts pass a four-byte `read` cell with `tcp-connect` and `tcp-accept`. The guest's control
+grant pays for it. Both requests wait for the helper to register the cell before the guest can
+read. The guest publishes the number of bytes it read before returning each read. The helper
+compares that count with the bytes it delivered, even if the guest exits before the last
+`tcp-read` credit reaches the helper.
+
+Both counts wrap modulo 2³¹. The 1 MiB receive window keeps the gap smaller than a full turn.
+Once `SHUT_RD` drops a byte, the guest stores −1 permanently. Returning credit for discarded
+bytes can then let the sender run through any number of turns without hiding an unread byte.
+
+A listener close or helper disposal resets every unaccepted TCP connection, even with no data.
+A connection stays unaccepted until the helper registers the accept. On an established connection,
+closing with unread bytes resets the peer. Queued reply bytes remain readable. The first write
+or the first read after those bytes reports the error once, even if the write learns of the reset
+before the ring delivers the reply. A partial syscall returns its byte count and leaves the error
+pending. Later reads reach EOF and writes fail with `EPIPE`.
+
+A peer that only shuts down its writes can still read more data. After a clean full close, the
+first nonempty TCP write succeeds and draws a reset. An empty write leaves that first write
+available. The next write fails with `EPIPE` and reads stay at EOF after any queued data.
+The ring and kernel sockets share this decision. A preview client that cancels a request,
+rejects a receipt or is disposed resets its TCP connection immediately. A completed HTTP
+response or an orderly raw connection close ends it gracefully.
+
+A pending reset takes precedence over local read or write shutdown. If the peer already sent FIN,
+reads stay at EOF and a reset leaves `EPIPE` for a write. A reset after peer FIN and local write
+shutdown has no effect.
+
 ### Preview 1 launch sockets
 
 Preview 1 has no standard `connect` import. A launcher can bind an already-connecting socket
@@ -1918,8 +2001,13 @@ interface Preview1NetworkConnection {
 ```
 
 The ring is Waffle's single-producer helper response ring. The port carries existing `NetRequest`
-messages to that helper, including synchronous reply cells. The descriptor-only `tcp-ready`
-request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
+messages to that helper. Each shared host reserves a private 12-byte reply cell from its
+control grant before guest entry. TCP and Unix calls use it one at a time. The host clears the
+completion word before sending and reads the result only after the helper completes the call.
+A Unix path request may complete asynchronously. A nested call cannot reuse the cell while
+the sender is active or a reply is outstanding. Standalone hosts allocate no reply cell.
+
+The descriptor-only `tcp-ready` request is `{ type: "tcp-ready", id, reply }`; its 12-byte reply contains completion 1, status
 1 for writable or 0 for blocked, and value 0. Existing `tcp-write` reply bytes are unchanged. No function, helper instance, stream,
 relay endpoint, token or credential is part of this payload. The generic bootstrap dynamically
 loads the descriptor adapter only when socket bindings exist, reserves their exact numbers before
@@ -1943,15 +2031,17 @@ export. Sockets may be rebound within the same process with `fd_reopen` or `dup`
 | `sock_shutdown(fd, how)`                                 | `1` discards and ends local reads without a wire FIN. `2` sends FIN after queued writes. `3` does both. Other values return `INVAL`. Peer FIN still permits writes.                                                                                                                                                                                                                                                                                                                                      |
 | `fd_read`, `fd_write`                                    | Same descriptor I/O without socket flags.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `poll_oneoff`                                            | Uses the existing multi-source readiness wait and the network ring's notification word. FD_READ reports buffered bytes in `nbytes`. A listener is read-ready while an accept is pending, with `nbytes` zero; it is never write-ready unless reporting an error. Readiness does not consume a connection. Errors appear in the event's errno. A peer FIN read event has HANGUP but does not end the local write side. FD_WRITE becomes unavailable when credit is exhausted and resumes after `Writable`. |
-| `fd_close`                                               | The last reference closes gracefully. Worker or owner disposal resets outstanding streams, including pending opens.                                                                                                                                                                                                                                                                                                                                                                                      |
+| `fd_close`                                               | The last reference closes gracefully, or resets a loopback TCP peer whose bytes the guest left unread, discarded ones included. Worker or owner disposal closes loopback connections the same way and resets other outstanding streams, including pending opens.                                                                                                                                                                                                                                         |
 | `sock_accept(fd, flags, out_fd)`                         | A listener waits for a pending connection, or returns `AGAIN` when its own `FDFLAG_NONBLOCK` is set. Flags must be zero or `FDFLAG_NONBLOCK` 4, otherwise `INVAL`. They set the accepted socket's flags independently of the listener. Success writes a new fd as little-endian u32. A connected socket returns `INVAL`.                                                                                                                                                                                 |
 
 For every `sock_*` call, a valid non-socket fd returns `NOTSOCK`, errno 57; an absent fd returns
 `BADF`, errno 8. The adapter's `HOST_CALL_FD` special case in `sock_send` stays first and unchanged.
 Socket iovecs and result spans are validated before I/O; faults return `FAULT`, errno 21.
 Accept validates flags and the entire output span before consuming a connection or allocating a
-socket descriptor. Errors leave the output and pending accept unchanged. Listener read, write and
-shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
+socket descriptor. Errors leave the output and pending accept unchanged. Each accepted TCP
+connection needs four grant bytes for its read count. Refusal returns `NOMEM` without charging
+the grant. Polling and writing on an established socket consume no additional reply bytes.
+Listener read, write and shutdown return `NOTCONN`, errno 53, or the original bind error. Non-loopback listen returns
 `NOTSUP` even with an outbound connector. A bind conflict reports `ADDRINUSE`, errno 3.
 Closing the last listener reference resets queued unaccepted connections but preserves accepted
 sockets. Accepted sockets use the existing duplex I/O, EOF, shutdown, polling and final-close
@@ -2129,13 +2219,15 @@ mutation support returns `ENOTSUP`, errno 58.
 
 ## Libc profile imports
 
-Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
-inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
+Waffle's shared libc (see `docs/wasi-libc.md`) reaches system information, creation modes,
+the process umask and inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
 alone, and the process Worker loads the code that serves the profile only for a program that
 imports it.
 
 ```text
+runtime_fs.nprocessors(count_ptr: u32) -> errno
+runtime_fs.uname_release(buf_ptr: u32, capacity: u32) -> errno
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
 runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
@@ -2151,6 +2243,19 @@ runtime_fs.chdir(path_ptr: u32, path_len: u32) -> errno
 runtime_fs.fchdir(fd: u32) -> errno
 runtime_fs.getcwd(buf_ptr: u32, capacity: u32, used_ptr: u32) -> errno
 ```
+
+`nprocessors` writes the kernel's CPU count as a little-endian u32. Both
+`sysconf(_SC_NPROCESSORS_ONLN)` and `sysconf(_SC_NPROCESSORS_CONF)` use this count.
+The [memory group's](#memory-group-imports) `runtime_shm.parallelism` is a separate
+scheduling hint. Changing it leaves the kernel's CPU count alone.
+`uname_release` writes the UTF-8 release followed by a NUL. It returns `ERANGE` if
+the buffer cannot hold both. Each call checks its entire output span first and returns
+`EFAULT` for a span outside guest memory. Errors leave the output untouched.
+
+Both imports use the filesystem kernel's `SYSTEM_INFO` request. It takes no arguments
+and returns the count in the result word and the release bytes without a terminator
+in the payload. These values also supply [procfs](vfs.md#proc). The requests need
+no directory preopen or mounted procfs.
 
 The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
 and writes the previous mask as a u32 at `previous_ptr`. Every thread of the process shares the
@@ -2650,18 +2755,23 @@ Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYP
 `SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`; on datagram sockets `SO_BROADCAST` `6`, which reads `0` and
 refuses `1` with `EOPNOTSUPP`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`, TCP only), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
-non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. A send whose socket's
-sends are shut fails with `EPIPE` even when it is empty, as Linux checks that before the size;
-a connected socket's empty send returns 0. Broken socket writes and non-empty broken pipe writes
-through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and `runtime_net.send` without
-`MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are discarded on non-main threads
-and host diagnostic writes). An empty write on such a socket through `Wasi.fd_write`,
-`Wasi.sock_send` or `runtime_net.send` fails with `EPIPE` and raises `SIGPIPE` as well, as Linux's
-`write` on a socket reaches `sendmsg`; an empty pipe write returns 0, as `pipe_write` does for no
-bytes. `runtime_proc.write` returns 0 for any empty write before it looks at the descriptor, so it
-neither fails nor raises `SIGPIPE`. `Wasi.fd_write` cannot tell an empty `writev` from an empty
-`write`: Linux returns 0 for a `writev` whose vectors hold no bytes, while `fd_write` fails it with
-`EPIPE` and raises `SIGPIPE` on a socket whose sends are shut.
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling.
+
+An empty socket write reaches the send operation through `Wasi.fd_write`, `Wasi.sock_send`,
+`runtime_proc.write` and `runtime_net.send`. It returns 0 on a healthy stream. A TCP socket that
+has never connected reports `EPIPE`, as does a stream after `SHUT_WR`. After a TCP reset, the
+first write reports any pending `ECONNRESET` without a signal. Once that error is consumed,
+even an empty write fails with `EPIPE`. An empty pipe write returns 0 even when the last reader
+has closed.
+
+On `EPIPE`, kernel socket writes and non-empty pipe writes raise `SIGPIPE` on the main thread,
+subject to the signal mask and disposition. `MSG_NOSIGNAL` suppresses the signal. Other threads
+and host diagnostic writes discard it. [Preview 1 launch sockets](#preview-1-launch-sockets)
+return the error without raising a signal.
+
+Preview 1 uses `fd_write` for both `write` and `writev`. When all vectors are empty, Waffle
+libc checks the descriptor with `fd_fdstat_get` and returns zero for a writable descriptor
+without calling `fd_write`. This preserves the different Linux results for the two calls.
 
 ### Outbound egress
 

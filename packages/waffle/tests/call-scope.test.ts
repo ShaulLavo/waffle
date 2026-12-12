@@ -84,3 +84,16 @@ test("revocation releases a displaced borrow even when its guest never returns",
   expect(ofd.isClosed).toBe(true)
   await fds.reclaimed()
 })
+
+test("a nested umask starts without the outer grant and restores it on return", () => {
+  const { guest } = lane()
+  const outer = [read(4)]
+  guest.withGrantRights(outer, () => {
+    expect(guest.requirementsFor(VfsOpcode.READ)).toEqual(outer)
+    guest.withGrantRights([], () => {
+      expect(guest.requirementsFor(VfsOpcode.UMASK)).toEqual([])
+    })
+    expect(guest.requirementsFor(VfsOpcode.READ)).toEqual(outer)
+  })
+  expect(guest.requirementsFor(VfsOpcode.READ)).toEqual([])
+})

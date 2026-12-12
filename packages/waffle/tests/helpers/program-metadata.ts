@@ -4,7 +4,7 @@
 import { expect, spyOn } from "bun:test"
 import { createRuntime, type Runtime } from "../../index.js"
 import type { ProgramPackage } from "../../programs/index.js"
-import { DescriptorTable } from "../../core/descriptors.js"
+import type { DescriptorTable } from "../../core/descriptors.js"
 import { createProgramShell } from "../fixtures/program-shell.js"
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./test-worker.js"
 

@@ -84,6 +84,9 @@
     "./dist/tooling/program/ci-release-download.js",
     "./dist/tooling/program/wasi-libc-install.js"
   ],
+  "imports": {
+    "#prepared-receipt": "./interrupt/prepared.ts"
+  },
   "exports": {
     ".": {
       "types": "./index.ts",

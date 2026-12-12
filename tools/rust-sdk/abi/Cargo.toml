@@ -1,0 +1,20 @@
+[package]
+name = "waffle-libc-abi"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = { version = "=0.2.189", default-features = false }
+
+[build-dependencies]
+cc = "=1.10.0"
+syn = { version = "2", features = ["full"] }
+
+[profile.dev]
+codegen-units = 1
+
+[profile.release]
+codegen-units = 1

@@ -4,14 +4,14 @@ import {
   descriptorKernelFd,
   isKernelSocket,
   descriptorSlotAccess,
+  descriptorSlotIncarnation,
   type Descriptor,
 } from "../../core/descriptors.js"
-import type { StageFileAction } from "../../vfs/kernel/process-table.js"
+import type { StageContextRequest, StageFileAction } from "../../vfs/kernel/process-table.js"
 import {
   MapConstructor,
   SetConstructor,
   arrayAppend,
-  arraySort,
   mapDelete,
   mapForEach,
   mapGet,
@@ -39,6 +39,7 @@ import { UntransferableReason, createUntransferableToken } from "./attachment.js
 import type { OwnerWireBinding } from "./request-codec.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { isSlotRelayedEndpoint, refuseUnmappableEndpoint } from "../../core/descriptor-adopt.js"
+import { ResourceKind } from "./resource-kind.js"
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
 
 export function snapshotSpawnRequest(
@@ -280,9 +281,11 @@ export function exportExactSpawnBindings(
   actions: readonly StageFileAction[] | undefined,
   codec: WorkerDescriptorCodec,
   pid: number,
+  stage?: Pick<StageContextRequest, "dropCloexec">,
 ): { readonly bindings: OwnerWireBinding[]; readonly resources: unknown[] } {
   const snapshot = descriptors.snapshotAll()
-  const neededNonVfs = exportableNonVfsSources(snapshot, actions)
+  const neededNonVfs =
+    stage?.dropCloexec === false ? undefined : exportableNonVfsSources(snapshot, actions)
   const references = new MapConstructor<OpenDescription, Map<number | undefined, number>>()
   const bindings: OwnerWireBinding[] = []
   const resources: unknown[] = []
@@ -290,7 +293,8 @@ export function exportExactSpawnBindings(
   let droppedRef: number | undefined
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!
-    const kind = entry.descriptor.resource.kind
+    const resource = entry.descriptor.resource
+    const kind = resource.kind
     const kernelSocket = isKernelSocket(entry.descriptor)
     let reference: number
     if (kind === NodeKinds.SOCKET && !kernelSocket) {
@@ -299,7 +303,18 @@ export function exportExactSpawnBindings(
         arrayAppend(resources, createUntransferableToken(UntransferableReason.SOCKET))
       }
       reference = socketRef
-    } else if (!isKernelBacked(entry.descriptor) && !setHas(neededNonVfs, index)) {
+    } else if (!neededNonVfs && resource.kind === NodeKinds.PIPE && resource.kernelEndpoint?.ring) {
+      // The full clone already owns this ring. A second transfer would reserve it twice.
+      const kernelFd = descriptorKernelFd(entry.descriptor)
+      if (kernelFd !== entry.fd)
+        throw new ProcessError(ProcessErrno.BADF, "pipe has no matching slot")
+      reference = resources.length
+      arrayAppend(resources, {
+        kind: ResourceKind.ENDPOINT,
+        kernelFd,
+        slotIncarnation: descriptorSlotIncarnation(entry.descriptor),
+      })
+    } else if (neededNonVfs && !isKernelBacked(entry.descriptor) && !setHas(neededNonVfs, index)) {
       if (droppedRef === undefined) {
         droppedRef = resources.length
         arrayAppend(resources, createUntransferableToken(UntransferableReason.DROPPED))
@@ -322,15 +337,13 @@ export function exportExactSpawnBindings(
 }
 
 /**
- * Snapshot live descriptors for an exact-table `execve`: drop `FD_CLOEXEC`, reject surviving
- * sockets and endpoints no exec can carry, and compact surviving implicit preopens into holes >= 3
- * in ascending fd order.
+ * Describe transferable resources for admission. The kernel chooses the final set and
+ * compacts preopens from its own table when the successor is populated.
  */
 export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   const snapshot = descriptors.snapshotAll()
-  const table = new MapConstructor<number, Descriptor>()
+  const entries: ExactExecEntry[] = []
   const keptFds: number[] = []
-  const preopenFds: number[] = []
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!
     if (entry.cloexec) continue
@@ -338,33 +351,13 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported")
     }
     refuseUnmappable(entry.descriptor)
-    mapSet(table, entry.fd, entry.descriptor)
+    arrayAppend(entries, { fd: entry.fd, descriptor: entry.descriptor })
     arrayAppend(keptFds, entry.fd)
-    if (entry.descriptor.preopen !== undefined) arrayAppend(preopenFds, entry.fd)
-  }
-  for (let index = 0; index < preopenFds.length; index++) {
-    const current = preopenFds[index]!
-    let target = 3
-    while (target < current && mapHas(table, target)) target++
-    if (target >= current) continue
-    const descriptor = mapGet(table, current)!
-    mapDelete(table, current)
-    mapSet(table, target, descriptor)
-  }
-  const fds: number[] = []
-  mapForEach(table, (_descriptor, fd) => {
-    arrayAppend(fds, fd)
-  })
-  arraySort(fds, (a, b) => a - b)
-  const entries: ExactExecEntry[] = []
-  for (let index = 0; index < fds.length; index++) {
-    const fd = fds[index]!
-    arrayAppend(entries, { fd, descriptor: mapGet(table, fd)! })
   }
   return { entries, keptFds }
 }
 
-/** Export compacted `execve` descriptor entries into the successor transport. */
+/** Export proposed `execve` descriptor entries into the successor transport. */
 export function exportExactExecBindings(
   entries: readonly ExactExecEntry[],
   codec: WorkerDescriptorCodec,

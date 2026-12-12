@@ -184,6 +184,16 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes)
 })
 
+test("a no-agent rollback seals admission and retires without a process outcome", async () => {
+  const { runtime, backing } = setup()
+  // The main image's admission was refused after its backing was created: nothing launched.
+  backing.alias(1).abortBeforeTransfer()
+  await backing.fence({ kind: "no-agent" })
+  expect(() => backing.alias(2)).toThrow("sealed")
+  expect(backing.retire()).toEqual({ kind: "awaiting-collection" })
+  expect(runtime.snapshot()).toMatchObject({ awaitingReleaseBytes: heapBytes, debtBytes: 0 })
+})
+
 test("L3 uncertain transfer cannot abort, repeated failure retains only one heap holder", async () => {
   const { runtime, backing } = setup()
   const initial = backing.alias(1)
@@ -578,4 +588,34 @@ test("uncounted shared Memory refusal does not lower the existing policy cap", (
   expect(() => runtime.sharedGuests.create({ owner, ...shape })).toThrow(SharedMemoryAdmissionError)
   expect(runtime.snapshot()).toEqual(before)
   expect(attempts).toBe(1)
+})
+
+test("an unposted exec backing retires its identity independently of its collection charge", async () => {
+  const ids: number[] = []
+  let collect: (id: number) => void = () => {}
+  const ledger = new SharedMemoryLedger(platform, undefined, (receive) => {
+    collect = receive
+    return { register: (_target, id) => void ids.push(id) }
+  })
+  const { runtime, backing } = setup(ledger)
+  const alias = backing.alias(1)
+  const ticket = runtime.admit(plan(alias))
+  const retry = () => runtime.sharedGuests.create({ owner, ...shape })
+  expect(retry).toThrow("incarnation already owns")
+  ticket.abort()
+  backing.seal(exit)
+  await backing.fence({ kind: "no-agent" })
+  expect(retry).toThrow("incarnation already owns")
+  expect(backing.retire().kind).toBe("awaiting-collection")
+  const firstReceipts = ids.splice(0)
+  const next = retry()
+  expect(runtime.snapshot().reservedBytes).toBe(2 * heapBytes)
+  expect(runtime.snapshot().awaitingReleaseBytes).toBe(heapBytes)
+  expect(retry).toThrow("incarnation already owns")
+  alias.failed(new Error("late failure of the old image"))
+  backing.retire()
+  for (const id of firstReceipts) collect(id)
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes)
+  expect(runtime.snapshot().sharedGuests).toMatchObject([{ id: next.id, phase: "live" }])
+  expect(retry).toThrow("incarnation already owns")
 })

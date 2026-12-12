@@ -1,7 +1,12 @@
 import assert from "node:assert/strict"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import { verifyStandaloneWasiModule, verifyWasiGuest } from "./program-build-tools.ts"
+import {
+  verifyStandaloneWasiModule,
+  verifyWasiGuest,
+  WASI_THREADS_TARGET,
+  type WasiTarget,
+} from "./program-build-tools.ts"
 
 export type LegacyCwdAdapterKind =
   | "legacy-per-program-runtime-proc-cwd"
@@ -43,6 +48,8 @@ interface BaseStartupRoute {
 export interface SharedCrtRoute extends BaseStartupRoute {
   readonly status: "shared-crt"
   readonly linkedAdmission: "waffle-command-cwd.o"
+  /** The sysroot triple the route links; omitted for `wasm32-wasip1`. */
+  readonly target?: WasiTarget
   readonly sourceFiles: readonly string[]
   readonly note: string
 }
@@ -161,6 +168,23 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: ["packages/waffle/tests/fixtures/threads-c.c"],
     note: "C pthread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, with its exact imports checked, for the default launcher's thread images.",
+  },
+  {
+    id: "waffle-pthread-conformance",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["sync", "io", "process"],
+    buildRoute: "packages/waffle/tests/pthread-conformance/build.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/waffle/tests/pthread-conformance/sync.c",
+      "packages/waffle/tests/pthread-conformance/io.c",
+      "packages/waffle/tests/pthread-conformance/process.c",
+      "packages/waffle/tests/pthread-conformance/fixture.h",
+      "packages/waffle/tests/fixtures/libc-fixture.h",
+    ],
+    note: "Compare pthreads on the default launcher with the same C programs on Linux. The threads sysroot supplies waffle-command-cwd.o and waffle-process.o.",
   },
   {
     id: "waffle-proof-c-posix-modes",
@@ -509,6 +533,21 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Upstream uutils 0.13.0 cat, head, mkdir, seq and tail link waffle-command-cwd.o with no local cwd startup hook.",
   },
   {
+    id: "coreutils-dd-threads-rust",
+    packageName: "coreutils",
+    producer: "rust-command",
+    commands: ["dd"],
+    buildRoute: "packages/coreutils/scripts/build-utilities.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    target: WASI_THREADS_TARGET,
+    sourceFiles: [
+      "packages/coreutils/crates/utilities/src/stdio.rs",
+      "packages/coreutils/crates/utilities/src/bin/dd.rs",
+    ],
+    note: "uutils 0.13.0 dd reports progress from a worker thread, so it links the wasm32-wasip1-threads sysroot and waffle-command-cwd.o.",
+  },
+  {
     id: "coreutils-file-ops-rust",
     packageName: "coreutils",
     producer: "rust-command",
@@ -675,7 +714,10 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     commands: ["tee"],
     buildRoute: "packages/coreutils/scripts/build-tee.ts",
     status: "blocked-source-draft",
-    sourceFiles: ["packages/coreutils/crates/tee/src/main.rs"],
+    sourceFiles: [
+      "packages/coreutils/crates/tee/src/main.rs",
+      "packages/coreutils/crates/tee/src/signal.rs",
+    ],
     buildRouteWiring: "shared-crt",
     limitation:
       "Unadmitted source draft outside root Cargo.toml workspace, lockfile, tools/program-locales, and @waffle-os/coreutils catalog (see packages/coreutils/docs/tee.md). Legacy PWD adapter was removed and build-tee.ts inherits shared commandCwd via build-family.ts.",
@@ -777,7 +819,22 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "packages/ripgrep/patches/ripgrep-wasi.patch",
       "packages/ripgrep/scripts/build-rg.ts",
     ],
-    note: "Final-linked ripgrep command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from ripgrep-wasi.patch.",
+    note: "Packaged single-threaded ripgrep uses shared waffle-command-cwd.o startup.",
+  },
+  {
+    id: "ripgrep-threads-rust",
+    packageName: "ripgrep",
+    producer: "rust-command",
+    commands: ["rg"],
+    buildRoute: "packages/ripgrep/scripts/build-rg.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    target: WASI_THREADS_TARGET,
+    sourceFiles: [
+      "packages/ripgrep/patches/ripgrep-wasi.patch",
+      "packages/ripgrep/scripts/build-rg.ts",
+    ],
+    note: "The parallel-search gate builds rg with the wasi-threads feature and the threads sysroot. Its output stays outside the package.",
   },
   {
     id: "jq-upstream-c",
@@ -1022,6 +1079,7 @@ function verifyRouteArtifact(
       sdk,
       filesystemAdapter: artifact.filesystemAdapter,
       commandCwd: "shared",
+      ...(route.target ? { target: route.target } : {}),
     })
     return
   }

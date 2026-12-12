@@ -1,6 +1,7 @@
 import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js"
 import { KickFlag, atomicsWaitAsync } from "../../proc/intrinsics/host.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
+import { openFusedFirstChunk, readFusedChunk, type FusedOpening } from "./fused-read-file.js"
 import type { VfsEngine } from "../engine.js"
 
 import {
@@ -20,12 +21,13 @@ import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-tabl
 import type { VfsOpenFile } from "../ofd.js"
 import { LockStyle } from "../locks.js"
 import { ROOT_CALLER, type CallerContext, type PathStat } from "../types.js"
-import { encodeEntryVersion, encodePathStat } from "./codec.js"
+import { encodePathStat } from "./codec.js"
 import {
   ScratchByteBudget,
   callersEqual,
   cloneCaller,
   idleLane,
+  executionCounts,
   interruptRequest,
   isValidRequestIncarnation,
   resetLaneControlForAttach,
@@ -121,7 +123,7 @@ export interface AttachLaneOptions {
   readonly generation?: number | undefined
   /** Context shared descriptor slot table to attach and hydrate before acknowledging attach. */
   readonly slotTable?: SharedArrayBuffer | undefined
-  /** Per-Worker 4-byte park word woken on replies, frames, watches, and owner loss. */
+  /** The whole executing image park lane, or just a wake word for a non-guest lane. */
   readonly park?: SharedArrayBuffer | undefined
 }
 
@@ -168,7 +170,7 @@ export class VfsKernelDispatcher {
   private readonly onWatchWake: ((laneId: number) => void) | undefined
   private readonly relayEndpoints: (() => Promise<EndpointRelayServer>) | undefined
   private closed = false
-  private terminated = false
+  private terminated: Promise<void> | undefined
   private admissionSealed = false
 
   constructor(
@@ -201,7 +203,8 @@ export class VfsKernelDispatcher {
       this.supervisor.bumpNamespaceEpoch()
     })
     this.unsubTerminate = this.supervisor.onTerminate(() => {
-      void this.handleOwnerTermination()
+      // The supervisor cannot await cleanup. Explicit close joins the original result.
+      void this.terminate().catch(() => {})
     })
     this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId, clearPin) => {
       this.detachLane(laneId, { releasePin: clearPin })
@@ -619,29 +622,31 @@ export class VfsKernelDispatcher {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
-    this.closed = true
-    this.terminated = true
-    this.unsubNamespace()
-    this.unsubTerminate()
-    this.unsubLaneRelease()
-    this.unsubProcessExit()
-    // Always fence and wake every attached guest lane, then close FDs (including PTYs) BEFORE
-    // waiting for in-flight requests so parked PTY reads wake and settle cleanly!
-    this.retireAllLanes(true)
-    await this.wasiExt.closeAll().catch(() => {})
-    await this.processTable.exitAll()
-    await Promise.allSettled(Array.from(this.inFlightPromises))
+  close(): Promise<void> {
+    if (!this.closed) {
+      this.closed = true
+      this.unsubNamespace()
+      this.unsubTerminate()
+      this.unsubLaneRelease()
+      this.unsubProcessExit()
+    }
+    return this.terminate()
   }
 
-  private async handleOwnerTermination(): Promise<void> {
-    if (this.terminated) return
-    this.terminated = true
+  private terminate(): Promise<void> {
+    this.terminated ??= this.exitAndDrain()
+    return this.terminated
+  }
+
+  private async exitAndDrain(): Promise<void> {
+    // Wake guests and close descriptors first so parked PTY reads can finish.
     this.retireAllLanes(true)
     await this.wasiExt.closeAll().catch(() => {})
-    await this.processTable.exitAll()
-    await Promise.allSettled(Array.from(this.inFlightPromises))
+    try {
+      await this.processTable.exitAll()
+    } finally {
+      await this.drain()
+    }
   }
 
   private trackRetiringTask(laneId: number, task: Promise<void>): void {
@@ -734,6 +739,16 @@ export class VfsKernelDispatcher {
       }
     }
     state.port?.close()
+  }
+
+  executionCounts() {
+    return executionCounts(
+      this.attached.values(),
+      (lane) =>
+        !lane.authority &&
+        this.canAdmit(lane) &&
+        this.processTable.isIncarnationAlive(lane.baseContext, lane.baseGeneration),
+    )
   }
 
   private canAdmit(state: AttachedLaneState): boolean {
@@ -1244,6 +1259,7 @@ export class VfsKernelDispatcher {
       )
       let end = 0n
       const writeOpts = {
+        writer: req.caller,
         ...(isPwrite ? { offset: req.arg1 } : {}),
         ...(canStage ? { stageBuffer: buf } : {}),
         // O_APPEND-style append: EOF placement and the resulting offset chosen under one lock.
@@ -1383,13 +1399,15 @@ export class VfsKernelDispatcher {
     const scratchCharge = 2 * Math.min(maxBytes, LANE_PAYLOAD_BYTES)
     this.scratchBudget.reserve(scratchCharge)
     try {
-      const stream = await this.processTable.withCwdRef(state.context, (cwd) =>
-        this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
-      )
+      const open = () =>
+        this.processTable.withCwdRef(state.context, (cwd) =>
+          this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
+        )
+      const opening = await openFusedFirstChunk(open)
       try {
-        await this.streamFusedReply(state, stream, signal)
+        await this.streamFusedReply(state, opening, signal)
       } finally {
-        await stream.close()
+        await opening.stream.close()
       }
     } finally {
       this.scratchBudget.release(scratchCharge)
@@ -1398,23 +1416,15 @@ export class VfsKernelDispatcher {
 
   private async streamFusedReply(
     state: AttachedLaneState,
-    stream: Awaited<ReturnType<VfsEngine["openFusedReadStream"]>>,
+    { stream, header, first }: FusedOpening,
     signal: AbortSignal,
   ): Promise<void> {
-    const headerBuf = new Uint8Array(1024)
-    const headerLen = encodeEntryVersion(stream.version, headerBuf, 0)
+    const headerLen = header.byteLength
     const fileTotal = Number(stream.size)
-    const firstTake = Math.min(LANE_PAYLOAD_BYTES - headerLen, fileTotal)
     if (!this.canAdmit(state)) return
-    state.view.payload.set(headerBuf.subarray(0, headerLen), 0)
-    let fileOff = 0
-    if (firstTake > 0) {
-      const chunkBuf = new Uint8Array(firstTake)
-      const n = await stream.readChunk(chunkBuf, 0n)
-      if (!this.canAdmit(state)) return
-      state.view.payload.set(chunkBuf.subarray(0, n), headerLen)
-      fileOff += n
-    }
+    state.view.payload.set(header, 0)
+    state.view.payload.set(first, headerLen)
+    let fileOff = first.byteLength
     if (fileOff >= fileTotal) {
       this.finishOk(state, BigInt(fileOff), headerLen + fileOff)
       return
@@ -1435,7 +1445,7 @@ export class VfsKernelDispatcher {
     while (fileOff < fileTotal) {
       if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted")
       const want = Math.min(scratch.byteLength, fileTotal - fileOff)
-      const n = await stream.readChunk(scratch.subarray(0, want), BigInt(fileOff))
+      const n = await readFusedChunk(stream, scratch.subarray(0, want), fileOff)
       if (n === 0 || !this.canAdmit(state)) break
       state.view.payload.set(scratch.subarray(0, n), 0)
       fileOff += n

@@ -42,7 +42,11 @@ export function withThreadSpawn(
 }
 
 /** A process's main image claims its catchable signals; a secondary thread image never does. */
-export function imageSignalClaim(request: { readonly threadEntry?: ThreadEntry }): SignalClaim {
+export function imageSignalClaim(
+  request: { readonly threadEntry?: ThreadEntry },
+  member: boolean,
+): SignalClaim {
+  if (member) return SignalClaim.MEMBER
   return request.threadEntry ? SignalClaim.PROCESS_WIDE : SignalClaim.MAIN
 }
 

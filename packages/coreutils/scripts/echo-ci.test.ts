@@ -21,10 +21,6 @@ function parse(path: string) {
   return record(YAML.parse(read(path)))
 }
 const jobs = record(parse(".github/workflows/ci.yml").jobs)
-const producer = record(
-  record(parse(".github/workflows/findutils-xargs.yml").jobs)["xargs-process"],
-)
-const consumer = record(record(parse(".github/workflows/coreutils-echo.yml").jobs)["echo-process"])
 
 test("echo-only changes select a same-run xargs producer without repeating its unchanged suite", () => {
   const artifactSteps = steps(jobs.artifacts)
@@ -94,32 +90,9 @@ test("echo-only changes select a same-run xargs producer without repeating its u
   )
   assert.equal(record(echoUpload.with)["if-no-files-found"], "error")
   assert.ok(gateSteps.indexOf(echoQualify) < gateSteps.indexOf(echoUpload))
-  const suite = steps(producer).find(
-    (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
-  )
-  assert.equal(suite?.if, "inputs.test-process")
 })
 
-test("consumer verifies the exact same-run artifact and never builds xargs or network", () => {
-  const upload = steps(producer).find((step) => step.uses === "actions/upload-artifact@v4")
-  const download = steps(consumer).find((step) => step.uses === "actions/download-artifact@v8")
-  assert.equal(
-    record(upload?.with).name,
-    "xargs-process-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
-  )
-  assert.equal(record(download?.with).name, record(upload?.with).name)
-  assert.equal(record(download?.with)["digest-mismatch"], "error")
-  assert.equal(record(upload?.with)["if-no-files-found"], "error")
-  assert.equal(record(consumer.env).WAFFLE_NETWORK_PREBUILT, "1")
-  const commands = steps(consumer)
-    .map((step) => String(step.run))
-    .join("\n")
-  assert.ok(commands.includes("build:echo"))
-  assert.ok(
-    !commands.includes("build:xargs") &&
-      !commands.includes("build:network") &&
-      !commands.includes("test:native"),
-  )
+test("the xargs and echo artifact checks verify the exact same-run inputs", () => {
   const source = read("packages/findutils/scripts/xargs-artifact.ts")
   for (const check of [
     "GITHUB_SHA",
@@ -137,27 +110,10 @@ test("consumer verifies the exact same-run artifact and never builds xargs or ne
   assert.ok(!echoSource.includes("preopen-scan.patch"))
 })
 
-test("network and singular libc caches are shared exactly and native compilation stays one lane", () => {
+test("the singular libc cache comes from one action and native compilation stays one lane", () => {
   const gateSteps = steps(jobs.programs)
-  const artifactSteps = steps(jobs.artifacts)
-  const network = artifactSteps.find((step) => step.id === "network-artifact")
-  const libc = steps(producer).find((step) => step.id === "libc")
   // The programs job restores the patched libc through the one action that owns its key.
   assert.ok(gateSteps.some((step) => step.uses === "./.github/actions/wasi-libc-cache"))
-  const action = parse(".github/actions/wasi-libc-cache/action.yml")
-  const gateLibc = steps(action.runs).find((step) => String(step.uses).startsWith("actions/cache@"))
-  assert.equal(record(gateLibc?.with).path, record(libc?.with).path)
-  assert.equal(
-    record(gateLibc?.with).key,
-    String(record(libc?.with).key).replace("wasi-libc-34.0-v1-", "wasi-libc-34.0-runner-temp-v1-"),
-  )
-  for (const job of [producer, consumer]) {
-    const restored = steps(job).find((step) => step.id === "network")
-    assert.equal(record(restored?.with).key, record(network?.with).key)
-    assert.equal(record(restored?.with).path, record(network?.with).path)
-    assert.equal(record(restored?.with)["fail-on-cache-miss"], true)
-    assert.deepEqual(steps(job).find((step) => step.id === "libc")?.with, libc?.with)
-  }
   const native = gateSteps.filter((step) => {
     const command = String(step.run).replace(/^bash scripts\/with-build-cache\.sh /, "")
     return command.startsWith("cargo test ") && !/--target(?:=|\s+)wasm(?:32|64)-/.test(command)

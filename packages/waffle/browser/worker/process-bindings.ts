@@ -59,14 +59,7 @@ import type { RuntimeProcessIdentity } from "../process-context.js"
 import type { WorkerForkController } from "./fork-controller.js"
 import { parkWorkerSleep, type GroupAttachment } from "./job-stop.js"
 import { initialPreopens } from "./stdio.js"
-import { objectFreeze } from "../../proc/intrinsics/core.js"
-
-/** The two output streams a guest process writes to the host. */
-export const OutputStream = objectFreeze({
-  STDOUT: "stdout",
-  STDERR: "stderr",
-} as const)
-export type OutputStream = (typeof OutputStream)[keyof typeof OutputStream]
+import { OutputStream } from "./message-types.js"
 
 export interface ExecDescriptorHandoff {
   readonly keptFds: ReadonlySet<number>
@@ -291,7 +284,6 @@ export function installProcessImports(
   }
 }
 export interface RaiseSigpipeOptions {
-  readonly isThreadMember: boolean
   /** An image that takes no catchable signal discards its `SIGPIPE`; its write still fails. */
   readonly signalClaim: SignalClaim
   readonly isDiagnosticWrite?: () => boolean
@@ -309,8 +301,7 @@ export interface RaiseSigpipeOptions {
  */
 export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
   return () => {
-    if (options.isThreadMember || options.isDiagnosticWrite?.()) return
-    if (options.signalClaim === SignalClaim.PROCESS_WIDE) return
+    if (options.signalClaim !== SignalClaim.MAIN || options.isDiagnosticWrite?.()) return
     const view = options.signalView
     if (!view) {
       options.defaultSignal(Signal.SIGPIPE)

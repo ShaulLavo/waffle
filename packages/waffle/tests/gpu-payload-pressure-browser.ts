@@ -601,20 +601,26 @@ function terminalOwner(
   acknowledged: boolean,
   resources: "pending" | "retired" = "retired",
 ) {
-  proof(
+  const terminalSettled =
     native.state === "terminal" &&
-      native.terminalReason === reason &&
-      native.readerDisposed === (resources === "retired") &&
-      native.devices === (resources === "retired" ? 0 : 1) &&
-      native.created === 1 &&
-      native.destroyed === (resources === "retired" ? 1 : 0) &&
-      native.pending === 0 &&
-      native.payloadBytes === 0 &&
-      native.replayBusy === false &&
-      native.partial === false &&
-      native.presenter === false &&
-      native.frame === false &&
-      native.retiredAck === acknowledged &&
+    native.terminalReason === reason &&
+    native.retiredAck === acknowledged
+  const deviceAccounted =
+    native.readerDisposed === (resources === "retired") &&
+    native.devices === (resources === "retired" ? 0 : 1) &&
+    native.created === 1 &&
+    native.destroyed === (resources === "retired" ? 1 : 0)
+  const replayDrained =
+    native.pending === 0 &&
+    native.payloadBytes === 0 &&
+    native.replayBusy === false &&
+    native.partial === false
+  const presentationReleased = native.presenter === false && native.frame === false
+  proof(
+    terminalSettled &&
+      deviceAccounted &&
+      replayDrained &&
+      presentationReleased &&
       record(native.commands).terminal === reason &&
       record(native.replies).terminal === reason,
     "connection resources did not retire locally",

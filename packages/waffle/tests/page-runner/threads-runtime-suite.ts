@@ -24,17 +24,27 @@ function checkCaseIdentity(
     !record(value) ||
     value.selected !== selected ||
     value.isolated !== true ||
-    !record(value.document) ||
-    typeof value.document.url !== "string" ||
-    typeof value.document.timeOrigin !== "number" ||
-    !Number.isFinite(value.document.timeOrigin) ||
-    value.document.timeOrigin <= 0 ||
+    !liveDocument(value.document) ||
+    workersNotStopped(value)
+  )
+    throw new Error("Incomplete Runtime case, document, isolation or Worker cleanup")
+}
+function liveDocument(document: unknown): boolean {
+  return (
+    record(document) &&
+    typeof document.url === "string" &&
+    typeof document.timeOrigin === "number" &&
+    Number.isFinite(document.timeOrigin) &&
+    document.timeOrigin > 0
+  )
+}
+function workersNotStopped(value: Record<string, unknown>): boolean {
+  return (
     typeof value.workers !== "number" ||
     typeof value.threadImages !== "number" ||
     value.threadImages < 1 ||
     value.stopped !== value.workers
   )
-    throw new Error("Incomplete Runtime case, document, isolation or Worker cleanup")
 }
 
 export function checkThreadRuntimeResult(
@@ -59,19 +69,22 @@ export function checkThreadRuntimeResult(
 }
 
 function checkBacking(value: unknown, stock: boolean): void {
-  if (
-    !record(value) ||
-    value.phase !== "awaiting-collection" ||
-    value.fence !== "passed" ||
-    value.chargedBytes !== 33554432 ||
-    value.actualMaximumPages !== 512 ||
-    (stock && (value.initialPages !== 17 || value.sourceMaximumPages !== 16384)) ||
-    !record(value.aliases) ||
-    value.aliases.reserved !== 0 ||
-    value.aliases.transferred !== 0 ||
-    value.aliases.retained !== 0
-  )
+  if (!record(value) || !declaredBacking(value, stock) || !retiredAliases(value.aliases))
     throw new Error("Runtime backing declaration or retirement changed")
+}
+function declaredBacking(value: Record<string, unknown>, stock: boolean): boolean {
+  return (
+    value.phase === "awaiting-collection" &&
+    value.fence === "passed" &&
+    value.chargedBytes === 33554432 &&
+    value.actualMaximumPages === 512 &&
+    (!stock || (value.initialPages === 17 && value.sourceMaximumPages === 16384))
+  )
+}
+function retiredAliases(aliases: unknown): boolean {
+  return (
+    record(aliases) && aliases.reserved === 0 && aliases.transferred === 0 && aliases.retained === 0
+  )
 }
 
 export function threadsRuntimeAdapter(

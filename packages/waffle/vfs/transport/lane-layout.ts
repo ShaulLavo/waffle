@@ -273,7 +273,8 @@ export const VfsOpcode = {
   NARROW_GRANT: 74,
   /**
    * Install a direct-plane endpoint slot at the calling process's lowest free fd, or with
-   * `EndpointInstallFlag.EXACT_FD` at fd `arg0 >> 32`, replacing any slot there: kind
+   * `EndpointInstallFlag.EXACT_FD` at fd `arg0 >> 32`. An occupied target is replaced unless
+   * `VACANT_ONLY` requests an atomic refusal with EEXIST. The endpoint kind is
    * `flags & EndpointInstallFlag.KIND_MASK` (`SlotKind.PIPE`, `TTY` or `DEVICE`), endpoint
    * `arg0 & 0xffffffff` (`0` for a pipe end asks the kernel to allocate one), WASI grant base
    * `arg1` and inheriting `arg2`, which the kernel bounds by what the kind can serve. `res` is the
@@ -317,6 +318,8 @@ export const VfsOpcode = {
    * permission bits `arg1`, under the caller's umask. `ROOTED` resolves it as `MKDIR_AT` does.
    */
   MKFIFO_AT: 80,
+  /** No arguments. The online CPU count in `res` and the UTF-8 kernel release in the payload. */
+  SYSTEM_INFO: 81,
 } as const
 
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
@@ -454,6 +457,8 @@ export const EndpointInstallFlag = objectFreeze({
   HELD: 0x80,
   /** A terminal opened through `/dev/tty`: the slot's description keeps that identity. */
   VIA_CTTY: 0x100,
+  /** An exact install must leave a slot won by another lane untouched. */
+  VACANT_ONLY: 0x200,
 } as const)
 
 /**

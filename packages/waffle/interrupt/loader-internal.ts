@@ -1,17 +1,19 @@
-import { WASM_FATAL_IMPORT, WasmImportModule, WasmWaitImport } from "../memory/wasm-format.js"
+import {
+  WASM_FATAL_IMPORT,
+  WasmImportModule,
+  WasmJsKind,
+  WasmWaitImport,
+} from "../memory/wasm-format.js"
 import { recordDefaultLauncherAbi } from "../core/preview1-abi.js"
 import { declareModuleMemory } from "../memory/declarations.js"
 import { ExecutableFormatError } from "../proc/start-failure.js"
 import { admittedModuleDiagnostics, recordAdmittedModuleDiagnostics } from "./diagnostics.js"
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
 import { rewriteInterruptsOwned } from "./rewriter-internal.js"
+import type { WafflifyPage, pageWafflify } from "./wafflify.js"
 import { shiftedFunctions } from "./functions.js"
-import {
-  FORK_ABI_EXPORT,
-  FORK_PROFILE,
-  parsePreparedReceipt,
-  type PreparedReceipt,
-} from "./prepared.js"
+import { ContinuationAbi } from "./continuation-abi.js"
+import { parsePreparedReceipt, type PreparedReceipt } from "./prepared.js"
 import {
   cacheStorageAdmittedStore,
   ADMITTED_STORE_LIMITS,
@@ -32,7 +34,24 @@ export interface InterruptCompileOptions {
   readonly symbolDiagnostics?: boolean
 }
 
-export type InterruptModuleCacheOptions = InterruptCompileOptions
+export interface InterruptModuleCacheOptions extends InterruptCompileOptions {
+  /** Opt in to Wafflify with an isolated cache until the persistent store changes revision. */
+  readonly wafflify?: WafflifyPage
+}
+
+/** A VFS revision's compile options. */
+export interface RevisionCompileOptions extends InterruptCompileOptions {
+  /**
+   * `false` when the revision key does not prove the bytes (`ContentRoot.reusable`). Such a
+   * compile still joins one already in flight for the same key, but its result is never indexed
+   * under the key, so a later capture reads its bytes again. Absent means `true`.
+   *
+   * Joining is an accepted exposure: a same-size rewrite within one timestamp tick keeps the
+   * key, so a capture made while the first compile still reads shares that read and runs the
+   * bytes it read. Native exec has the same race against an in-place rebuild.
+   */
+  readonly reusable?: boolean
+}
 
 /** The owned compile's options. `prepared` is the program's receipt, as its definition gave it:
  * the bytes were processed at build time and compile without the rewrite. */
@@ -97,6 +116,8 @@ export class InterruptModuleCache {
   private retainedBytes = 0
   private readonly limits: CacheLimits
   private readonly symbolDiagnostics: boolean
+  private readonly wafflify?: WafflifyPage
+  private processWasm?: ReturnType<typeof pageWafflify>
   constructor(
     private readonly capacity = 16,
     private readonly store: AdmittedModuleStore | null = null,
@@ -114,6 +135,7 @@ export class InterruptModuleCache {
       if (!Number.isSafeInteger(value) || value < 1)
         throw new RangeError("interrupt module cache limits must be positive integers")
     this.symbolDiagnostics = Boolean(options.symbolDiagnostics)
+    this.wafflify = options.wafflify
   }
 
   get revisionIndexSize(): number {
@@ -123,24 +145,12 @@ export class InterruptModuleCache {
   async compile(
     source: Uint8Array,
     profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
-    options?: InterruptCompileOptions,
+    options?: InterruptCompileOptions & { readonly prepared?: PreparedReceipt },
   ): Promise<WebAssembly.Module> {
-    const start = programTime()
-    const reservation = this.reserveActive(source.byteLength, start)
-    try {
-      const owned = new Uint8Array(source)
-      const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics
-      const { module } = await this.compileWithReservation(
-        owned,
-        profile,
-        diagnostics,
-        reservation,
-        start,
-      )
-      return module
-    } finally {
-      reservation.release()
-    }
+    return this[compileOwned](source, profile, {
+      symbolDiagnostics: options?.symbolDiagnostics,
+      prepared: options?.prepared,
+    })
   }
 
   async [compileOwned](
@@ -180,28 +190,25 @@ export class InterruptModuleCache {
   /**
    * O(1) warm revision lookup + deduplicated pre-read-budgeted cold compilation for VFS executables.
    * Shares the single `activeEntries`/`activeBytes` ceiling and LRU eviction lifecycle with
-   * registered source compilation. An undefined `revisionKey` names a revision whose key does not
-   * prove its bytes: it is read every time and reaches only the content-hash cache.
+   * registered source compilation. Concurrent compiles of one key share one read and one
+   * reservation; a non-reusable revision (`options.reusable === false`) is never served from or
+   * linked into the revision index, so each later capture is read and reaches the content-hash cache.
    */
   async compileRevision(
-    revisionKey: string | undefined,
+    revisionKey: string,
     sourceBytes: number,
     readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
     resolveProfile: (
       bytes: Uint8Array<ArrayBuffer>,
     ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
-    options?: InterruptCompileOptions,
+    options?: RevisionCompileOptions,
   ): Promise<WebAssembly.Module> {
     const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics
+    const reusable = options?.reusable !== false
     const start = programTime()
     this.trim(programTime())
-    if (revisionKey === undefined) {
-      const reservation = this.reserveActive(sourceBytes, start)
-      const result = this.readAndCompile(readOwned, resolveProfile, diagnostics, reservation, start)
-      return (await result.finally(() => reservation.release())).module
-    }
     const fullRevKey = diagnostics ? `diag:${revisionKey}` : revisionKey
-    const hit = this.lookupRevisionHit(fullRevKey)
+    const hit = reusable ? this.lookupRevisionHit(fullRevKey) : undefined
     if (hit) {
       this.observe("hit", start)
       return hit
@@ -221,7 +228,7 @@ export class InterruptModuleCache {
           reservation,
           start,
         )
-        if (this.completed.has(result.hashKey)) {
+        if (reusable && this.completed.has(result.hashKey)) {
           this.linkRevisionIndex(fullRevKey, result.hashKey)
         }
         return result.module
@@ -471,9 +478,20 @@ export class InterruptModuleCache {
     profile: InterruptRewriteProfile,
     diagnostics: boolean,
   ): Promise<WebAssembly.Module> {
-    const reused = await this.reuse(hash, profile, diagnostics)
-    if (reused) return reused
     try {
+      if (this.wafflify) {
+        const { pageWafflify } = await import("./wafflify.js")
+        this.processWasm ??= pageWafflify(this.wafflify)
+        const result = await this.processWasm(bytes, profile)
+        const { receipt } = result
+        if (receipt.source.sha256 !== hash || receipt.source.bytes !== bytes.length)
+          throw new ExecutableFormatError("Wafflify receipt does not match the source")
+        const digest = await sha256Hex(result.bytes)
+        checkPrepared(receipt, digest, result.bytes, profile)
+        return await loadPrepared(digest, result.bytes, profile, diagnostics, receipt)
+      }
+      const reused = await this.reuse(hash, profile, diagnostics)
+      if (reused) return reused
       const admitStart = programTime()
       const admitted = rewriteInterruptsOwned(bytes, {
         profile,
@@ -704,9 +722,10 @@ async function loadPrepared(
       `Prepared program lacks the interrupt imports of the ${profile} profile`,
     )
   const forked = WebAssembly.Module.exports(module).some(
-    (entry) => entry.name === FORK_ABI_EXPORT && entry.kind === "global",
+    (entry) =>
+      entry.name === ContinuationAbi.exports.abi_global && entry.kind === WasmJsKind.Global,
   )
-  if (forked !== (receipt.fork === FORK_PROFILE))
+  if (forked !== (receipt.fork === ContinuationAbi.fork_profile))
     throw new ExecutableFormatError("Prepared program's fork profile does not match its receipt")
   declareModuleMemory(module, bytes)
   recordDefaultLauncherAbi(module, bytes, true)
@@ -845,18 +864,15 @@ export function compileInterruptibleOwned(
   return modules[compileOwned](bytes, profileOrResolver, options)
 }
 
-/**
- * Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget.
- * `revisionKey` is undefined for a revision whose identity and version do not prove its bytes.
- */
+/** Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget. */
 export function compileInterruptibleRevision(
-  revisionKey: string | undefined,
+  revisionKey: string,
   sourceBytes: number,
   readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
   resolveProfile: (
     bytes: Uint8Array<ArrayBuffer>,
   ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
-  options?: InterruptCompileOptions,
+  options?: RevisionCompileOptions,
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore())
   return modules.compileRevision(revisionKey, sourceBytes, readOwned, resolveProfile, options)

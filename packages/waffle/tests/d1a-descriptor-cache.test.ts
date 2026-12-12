@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { createNullDevice } from "../core/devices.js"
 import { descriptorKernelFd } from "../core/descriptors.js"
 import {
   RIGHTS_ALL,
@@ -221,6 +222,25 @@ function createWasiHarness(existing?: {
     dispose,
   }
 }
+
+test("a vacant-only install preserves a sibling's binding even before local adoption", () => {
+  withWasiHarness((h) => {
+    const table = h.wasi.descriptors
+    const file = h.openFile("/winner", "held")
+    const kernelFd = descriptorKernelFd(table.get(file)!)!
+    table.close(0)
+    expect(table.peek(0)).toBeUndefined()
+    h.fs.client.dup2Sync(kernelFd, 0)
+    const winner = h.fs.client.readSlot(0)!
+    expect(table.fillStream(0, createNullDevice(), RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(0)
+    expect(h.fs.client.readSlot(0)!.slotIncarnation).toBe(winner.slotIncarnation)
+    expect(h.readBytes(0, 4)).toEqual({ errno: 0, text: "held" })
+    table.close(0)
+    expect(table.fillStream(0, createNullDevice(), RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(0)
+    expect(h.readBytes(0, 4)).toEqual({ errno: 0, text: "" })
+    expect(h.writeBytes(0, "discard")).toEqual({ errno: 0, written: 7 })
+  })
+})
 
 test("I2: kernel slotIncarnation guards close, DUP2, and pinSlot even when a sibling of the same OFD reuses the numeric slot", () => {
   withWasiHarness((h) => {

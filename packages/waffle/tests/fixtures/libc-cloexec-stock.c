@@ -5,8 +5,16 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/file.h>
+#include <string.h>
+#include <sys/utsname.h>
+#include <unistd.h>
 
 int main(void) {
+  // A plain link must keep both upstream answers and import only Preview 1.
+  struct utsname name;
+  if (uname(&name) || strcmp(name.release, "0.0.0") ||
+      sysconf(_SC_NPROCESSORS_ONLN) != 1 || sysconf(_SC_NPROCESSORS_CONF) != 1)
+    return 1;
   int fd = open("/fixture", O_RDONLY | O_CLOEXEC);
   printf("open: %d\n", fd >= 0);
   printf("F_GETFD: %d\n", fcntl(fd, F_GETFD));

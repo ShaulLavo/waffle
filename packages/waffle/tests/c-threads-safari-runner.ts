@@ -37,21 +37,23 @@ function checkSafariCase(
   if ("failure" in raw) throw new Error(`C Safari ${mode} failed: ${JSON.stringify(raw)}`)
   const row = object(raw.result)
   const control = object(row.control)
+  const timeOrigin = control.timeOrigin
+  const isolatedRowPassed = row.passed === true && row.isolated === true && row.documentURL === url
+  const controlInSameDocument =
+    control.url === url &&
+    control.atomic === 42 &&
+    control.isolated === true &&
+    typeof control.nonce === "string" &&
+    control.documentNonce === row.documentNonce
   if (
-    row.passed !== true ||
-    row.isolated !== true ||
-    row.documentURL !== url ||
-    control.url !== url ||
-    control.atomic !== 42 ||
-    control.isolated !== true ||
-    typeof control.nonce !== "string" ||
-    typeof control.timeOrigin !== "number" ||
-    control.timeOrigin !== row.timeOrigin ||
-    control.documentNonce !== row.documentNonce ||
-    origins.has(control.timeOrigin)
+    !isolatedRowPassed ||
+    !controlInSameDocument ||
+    typeof timeOrigin !== "number" ||
+    timeOrigin !== row.timeOrigin ||
+    origins.has(timeOrigin)
   )
     throw new Error(`C Safari ${mode} contract or same-document control failed`)
-  origins.add(control.timeOrigin)
+  origins.add(timeOrigin)
   return row
 }
 async function run(

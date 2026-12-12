@@ -4,7 +4,8 @@
 // decides when that charge may retire.
 
 import type { ProcessExit } from "../proc/types.js"
-import { PAGE_BYTES, type Holder } from "./charges.js"
+import type { Holder } from "./charges.js"
+import { PAGE_BYTES } from "./wasm-pages.js"
 import { pages } from "./platform.js"
 import { AliasAdmission, AliasPhase } from "./shared-guest-phases.js"
 import {
@@ -92,7 +93,11 @@ export class SharedGuestBackings {
     )
       throw new RangeError("Incompatible shared guest memory limits")
     for (const existing of this.sharedGuests.values())
-      if (existing.runtime === runtime && sameBackingOwner(existing.owner, owner))
+      if (
+        existing.runtime === runtime &&
+        sameBackingOwner(existing.owner, owner) &&
+        !unlaunchedRollback(existing)
+      )
         throw new Error("Shared guest process incarnation already owns a backing")
     const shape: SharedGuestMemoryShape = { kind: "shared-guest", ...plan }
     const memory = this.ledger.construct(runtime, shape, plan)
@@ -158,11 +163,7 @@ export class SharedGuestBackings {
       id: record.id,
       owner: record.owner,
       alias: (tid: number) => this.sharedGuestAlias(record, tid),
-      seal: (_winner: ProcessExit) => {
-        if (record.phase !== ChargeState.Live) return
-        record.phase = ChargeState.Draining
-        record.holder.state = ChargeState.Draining
-      },
+      seal: (_winner: ProcessExit) => sealSharedGuest(record),
       fence: (input: SharedGuestFence) => this.sharedGuestFence(record, input),
       fail: (_cause: unknown) => this.failSharedGuest(record),
       retire: () => this.retireSharedGuest(record),
@@ -292,6 +293,8 @@ export class SharedGuestBackings {
     input: SharedGuestFence,
   ): Promise<SharedGuestSafetyReceipt> {
     if (record.safety) return record.safety
+    // A rollback ends admission itself: no outcome seals a launch that never ran.
+    if (input.kind === "no-agent") sealSharedGuest(record)
     if (record.phase !== ChargeState.Draining)
       throw new Error("Shared guest safety requires sealed admission")
     if (input.kind === "images") assertSharedGuestImagesStopping(record)
@@ -379,6 +382,13 @@ export class SharedGuestBackings {
   }
 }
 
+/** End admission: no alias may be reserved, admitted or transferred from here. */
+function sealSharedGuest(record: SharedGuestRecord): void {
+  if (record.phase !== ChargeState.Live) return
+  record.phase = ChargeState.Draining
+  record.holder.state = ChargeState.Draining
+}
+
 /**
  * The images fence's precondition, checked before it changes anything: every image alias is
  * stopped, aborted, or has a stop under way.
@@ -391,4 +401,14 @@ function assertSharedGuestImagesStopping(record: SharedGuestRecord): void {
       `Shared guest images fence before every image stopped: an alias is still ${alias.phase}`,
     )
   }
+}
+
+/** An exec that never launched can retry the same generation. Its old backing and receipts
+ * remain distinct and fully charged until collection. A live or exposed image keeps its claim. */
+function unlaunchedRollback(record: SharedGuestRecord): boolean {
+  if (record.phase !== ChargeState.AwaitingCollection) return false
+  for (const alias of record.aliases.values()) {
+    if (alias.phase !== AliasPhase.Aborted) return false
+  }
+  return true
 }

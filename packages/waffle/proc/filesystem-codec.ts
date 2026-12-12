@@ -20,6 +20,7 @@ import {
   arrayAppend,
   isInstance,
   isSharedArrayBuffer,
+  objectHasOwn,
   MapConstructor,
   mapForEach,
   mapGet,
@@ -59,18 +60,12 @@ function isOptionalSlotIncarnation(token: object): boolean {
 }
 
 export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKernelFdToken {
-  return (
-    typeof token === "object" &&
-    token !== null &&
-    "kind" in token &&
-    token.kind === "filesystem" &&
-    "resource" in token &&
-    (token.resource === NodeKinds.FILE || token.resource === NodeKinds.DIRECTORY) &&
-    "kernelFd" in token &&
-    Number.isSafeInteger(token.kernelFd) &&
-    (token.kernelFd as number) >= 0 &&
-    isOptionalSlotIncarnation(token)
-  )
+  if (typeof token !== "object" || token === null) return false
+  if (!("kind" in token) || token.kind !== "filesystem") return false
+  if (!("resource" in token)) return false
+  if (token.resource !== NodeKinds.FILE && token.resource !== NodeKinds.DIRECTORY) return false
+  if (!("kernelFd" in token) || !Number.isSafeInteger(token.kernelFd)) return false
+  return (token.kernelFd as number) >= 0 && isOptionalSlotIncarnation(token)
 }
 
 export interface SocketKernelFdToken {
@@ -300,7 +295,7 @@ function importedResource(
 }
 
 /** Validate every child binding before importing or replacing a descriptor. */
-function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
+export function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
   requireBootstrapClaim(transport)
   const targets = new SetConstructor<number>()
   for (let index = 0; index < transport.bindings.length; index++) {
@@ -319,6 +314,8 @@ function validateWorkerBindings(transport: WorkerProcessTransport, highest: numb
         `descriptor binding ${binding.fd} is above the per-process limit`,
       )
     setAdd(targets, binding.fd)
+    if (objectHasOwn(binding, "cloexec") && typeof binding.cloexec !== "boolean")
+      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred close-on-exec flag")
     if (binding.preopen !== undefined && typeof binding.preopen !== "string")
       throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name")
     if (
@@ -398,8 +395,12 @@ export function installWorkerBindings(
         rightsBase: binding.rightsBase,
         rightsInheriting: binding.rightsInheriting,
       }
-      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target)
-      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen })
+      const cloexec = objectHasOwn(binding, "cloexec") && binding.cloexec === true
+      if (binding.preopen === undefined && !cloexec) descriptors.inherit(binding.fd, target)
+      else {
+        const restored = { ...target, preopen: binding.preopen, cloexec }
+        descriptors.restore(binding.fd, restored)
+      }
       arrayAppend(installed, binding.fd)
     }
   } catch (error) {

@@ -1,4 +1,6 @@
 import { reopenDescriptor } from "../core/fd-reopen.js"
+import { createNullDevice } from "../core/devices.js"
+import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
 import {
   arrayAppend,
   atomicsAdd,
@@ -166,8 +168,8 @@ export interface ProcessService extends TimerService {
   childExited(parentPid: number, pid: number): boolean
   childStopped?(parentPid: number, pid: number): boolean
   childContinued?(parentPid: number, pid: number): boolean
-  /** Owner-serialized signal disposition and mask mutations for job-control signals. */
-  signalDisposition?(pid: number, signal: number, mode: number): void
+  /** Disposition writes return zero. A member query returns the representable leader class. */
+  signalDisposition?(pid: number, signal: number, mode: number): number
   signalMask?(pid: number, how: number, set?: bigint): bigint
   /** Owner-serialized `SI_TIMER` claim for a pending POSIX timer signal. */
   claimTimerSignal?(pid: number, signo: number): ClaimedTimerSignal | null
@@ -281,10 +283,6 @@ export interface ProcessABIOptions {
   isJobStopped?(): boolean
   /** Park while this logical process is job-stopped; never called while holding owner lanes. */
   parkIfStopped?(): void
-  /** A typed-thread member's row. Signal masks are per process and images that use them are
-   * single-threaded, so `signal_mask` answers ENOSYS here rather than give one member a mask
-   * of its own. */
-  threadMember?: boolean
   /** Which pending signals this image takes; its process's main image by default. */
   signalClaim?: SignalClaim
   /** Per-image signal dispatcher for interruptible blocking imports and synchronous dispatch. */
@@ -387,8 +385,7 @@ export class ProcessABI {
       park: options.park,
       wake: options.wake,
       wait: options.wait,
-      threadMember: options.threadMember,
-      signalClaim: options.signalClaim,
+      signalClaim: this.signalClaim,
       inChildMode: () => this.childMode !== undefined,
       hasPendingLanding: () => this.landingPending,
       assertNotLanding: () => this.assertNotLanding(),
@@ -461,6 +458,7 @@ export class ProcessABI {
       },
       fd_dup: (fd, target, flags) => this.result(() => this.fdDup(fd!, target!, flags!)),
       fd_cloexec: (fd, mode) => this.result(() => this.fdCloexec(fd!, mode!)),
+      fill_stdio: (fd) => this.result(() => this.fillStdio(fd! >>> 0)),
       fd_kind: (fd) => {
         this.assertNotLanding()
         return options.descriptors.kind(fd! >>> 0)
@@ -1022,6 +1020,14 @@ export class ProcessABI {
     if (target === fd) return -ProcessErrno.INVAL
     return descriptors.dupTo(fd, target, cloexec)
   }
+  private fillStdio(fd: number): number {
+    if (fd >= FIRST_PREOPEN_FD) return -ProcessErrno.INVAL
+    return this.options.descriptors.fillStream(
+      fd,
+      createNullDevice(),
+      READ | WRITE | FILESTAT_GET | FDSTAT_SET_FLAGS | POLL,
+    )
+  }
   /** Mode 0 clears, 1 sets, 2 queries (returns 0 or 1). */
   private fdCloexec(fd: number, mode: number): number {
     const descriptors = this.options.descriptors
@@ -1137,7 +1143,8 @@ export class ProcessABI {
       resource = entry.resource
     if (resource.kind === NodeKinds.DIRECTORY) return -ISDIR
     const bytes = this.span(ptr, length)
-    if (typedArrayLength(bytes) === 0) return 0
+    // An empty socket write still sends, so it can report a pending error or raise SIGPIPE.
+    if (typedArrayLength(bytes) === 0 && (!write || resource.kind !== NodeKinds.SOCKET)) return 0
     if (resource.kind === NodeKinds.FILE) return this.fileIO(write, resource, bytes)
     const stream: NonblockingStream = resource
     if (write && stream.tryWrite) {

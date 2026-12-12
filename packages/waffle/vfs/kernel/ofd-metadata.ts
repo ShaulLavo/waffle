@@ -1,6 +1,5 @@
 import { NodeKinds } from "../../core/node-kinds.js"
 import { OpenAccess } from "../../core/open-access.js"
-import { PipeDirection } from "../../core/slot-kind.js"
 import type { VfsOpenFile } from "../ofd.js"
 import type { CallerContext, PathStat } from "../types.js"
 import type { CanonicalOfd, CanonicalOfdResource } from "./ofd.js"
@@ -12,16 +11,9 @@ const STATUS_FLAG_WRONLY = 0x1
 const STATUS_FLAG_RDWR = 0x2
 
 function accessStatusBits(ofd: CanonicalOfd): number {
-  const res = ofd.resource
-  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
-    return STATUS_FLAG_RDWR
-  }
-  if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
-  }
-  if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR
-  if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY
-  if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
+  const access = ofd.access
+  if (access === OpenAccess.READ) return STATUS_FLAG_RDONLY
+  if (access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
   return STATUS_FLAG_RDWR
 }
 

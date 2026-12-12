@@ -77,6 +77,7 @@ jobs:
           base: ${{ github.ref }}
           filters: |
             relay:
+              - "tools/rust-sdk/**"
               - ".github/workflows/ci.yml"
               - ".github/workflows/relay-image.yml"
               - ".github/workflows/release.yml"
@@ -105,6 +106,7 @@ jobs:
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
+              - "packages/waffle/programs/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
@@ -125,6 +127,10 @@ jobs:
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "tools/wasi-libc-install.ts"
               - "tools/program-build-tools.ts"
+              - "tools/program-preparation.ts"
+              - "tools/wasm-function-imports.ts"
+              - "tools/program-derivation.ts"
+              - "tools/program-symbols.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -155,7 +161,8 @@ jobs:
               - "tools/runtime-source.ts"
               - "tools/wasi-command-startup-inventory.ts"
               - "packages/waffle/tooling/test-wasi-libc.ts"
-              - "packages/waffle/tooling/libc-socket-fixtures.ts"
+              - "packages/waffle/tooling/libc/socket-fixtures.ts"
+              - "packages/waffle/tooling/libc/proc-threads.ts"
               - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
               - "packages/waffle/tooling/vfs-guest.ts"
             relay_server:
@@ -228,8 +235,6 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
-              - ".github/workflows/findutils-xargs.yml"
-              - ".github/workflows/coreutils-echo.yml"
               - ".github/actions/program-optimizer/action.yml"
               - "packages/waffle/**"
               - "packages/coreutils/**"
@@ -250,6 +255,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -258,6 +264,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -299,6 +306,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -307,6 +315,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/staged-cache-primitives.ts"
               - "tools/staged-cache-snapshot.ts"
@@ -369,6 +378,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -377,6 +387,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -401,7 +412,6 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
-              - ".github/workflows/findutils-xargs.yml"
               - ".github/actions/program-optimizer/action.yml"
               - "packages/waffle/**"
               - "packages/findutils/**"
@@ -421,6 +431,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -429,6 +440,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -469,6 +481,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -477,6 +490,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -558,6 +572,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
             diffutils:
               - ".github/workflows/ci.yml"
               - ".github/actions/wasi-libc-cache/**"
@@ -577,6 +592,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -585,6 +601,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -636,6 +653,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -644,6 +662,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -698,6 +717,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -706,6 +726,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -742,6 +763,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -750,6 +772,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -784,6 +807,7 @@ jobs:
               - "packages/waffle/memory/wasm-format.ts"
               - "tools/program-optimize.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -792,6 +816,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-symbols.ts"
               - "tools/program-package.ts"
               - "tools/staged-cache-primitives.ts"
@@ -856,6 +881,7 @@ jobs:
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
+              - "packages/waffle/programs/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
@@ -876,6 +902,13 @@ jobs:
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "tools/wasi-libc-install.ts"
               - "tools/program-build-tools.ts"
+              - "tools/program-preparation.ts"
+              - "tools/wasm-function-imports.ts"
+              - "tools/program-derivation.ts"
+              - "tools/program-fork-verifier.ts"
+              - "tools/program-fork-wasm.ts"
+              - "tools/program-optimize.ts"
+              - "tools/program-symbols.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -910,6 +943,7 @@ jobs:
               - "tools/ci-*.ts"
               - "tools/program-build-tools.ts"
               - "tools/program-derivation.ts"
+              - "tools/program-preparation.ts"
               - "tools/program-wafflify.ts"
               - "tools/runtime-source.ts"
               - "tools/wasm-function-imports.ts"
@@ -918,6 +952,7 @@ jobs:
               - "crates/Cargo.toml"
               - "crates/wafflify/**"
               - "crates/wafflify-cli/**"
+              - "crates/wafflify-wasm/**"
               - "tools/program-fork-verifier.ts"
               - "tools/program-fork-wasm.ts"
               - "tools/program-notices.ts"
@@ -935,6 +970,7 @@ jobs:
               - "packages/waffle/core/interrupt-profile.ts"
               - "packages/waffle/core/preview1-abi.ts"
               - "packages/waffle/core/wasi/preview1-abi-summary.ts"
+              - "packages/waffle/interrupt/continuation-abi.ts"
               - "packages/waffle/interrupt/prepared.ts"
               - "packages/waffle/interrupt/rewriter-internal.ts"
               - "packages/waffle/memory/declarations.ts"
@@ -986,6 +1022,7 @@ jobs:
               - "packages/waffle/tooling/network-translator/**"
               - "packages/waffle/browser/net/**"
             libc:
+              - "tools/rust-sdk/**"
               - ".github/actions/setup-wasmtime/**"
               - ".github/actions/program-optimizer/action.yml"
               - ".github/workflows/ci.yml"
@@ -1008,7 +1045,8 @@ jobs:
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/tooling/test-wasi-libc.ts"
-              - "packages/waffle/tooling/libc-socket-fixtures.ts"
+              - "packages/waffle/tooling/libc/socket-fixtures.ts"
+              - "packages/waffle/tooling/libc/proc-threads.ts"
               - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
               - "packages/waffle/scripts/fixture-sysroot.ts"
               - "packages/waffle/tests/fixtures/threads.rs"
@@ -1124,6 +1162,21 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - "tools/ci-*.ts"
+              - ".github/workflows/release.yml"
+              - ".github/actions/wafflify-wasm/**"
+              - "packages/waffle/scripts/build-wafflify.ts"
+              - "packages/waffle/tooling/program-tools-package.ts"
+              - "packages/waffle/prepare.ts"
+              - "packages/waffle/memory/wasm-pages.ts"
+              - "packages/waffle/memory/wafflify-limits.ts"
+              - "packages/waffle/memory/wafflify.ts"
+              - "packages/waffle/tests/wafflify.test.ts"
+              - "tools/wafflify-wasm.test.ts"
+              - "tools/program-wafflify.ts"
+              - "packages/waffle/tests/fixtures/n1-wasm-programs.ts"
+              - "packages/waffle/tests/fixtures/wasi-cat.ts"
+              - "packages/waffle/tests/threads-guest-module.ts"
+              - "packages/waffle/core/wasi/preview1-flags.ts"
               # The interrupt pass's differential test runs the TypeScript rewriter it ports, and
               # the CLI's prepared test loads the tool's output through the runtime's prepared path.
               - "packages/waffle/interrupt/**"
@@ -1269,6 +1322,18 @@ jobs:
             packages/waffle/browser/net/network.buffer.sha256
             packages/waffle/browser/net/network.growth.json
           key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
+      - name: Identify Wafflify Wasm inputs
+        id: wafflify-key
+        run: node packages/waffle/scripts/build-wafflify.ts --cache-key >> "$GITHUB_OUTPUT"
+      - name: Cache exact-input Wafflify Wasm
+        uses: actions/cache@v4
+        id: wafflify-artifact
+        with:
+          path: |
+            packages/waffle/interrupt/wafflify.wasm
+            packages/waffle/interrupt/wafflify.sha256
+            packages/waffle/interrupt/wafflify.input-hash
+          key: ${{ steps.wafflify-key.outputs.key }}
       # The staged binary depends only on these inputs, so a change elsewhere restores it instead
       # of compiling, and a change with no relay consumers skips it even on a cache miss.
       - uses: actions/cache@v4
@@ -1303,10 +1368,25 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.network-artifact.outputs.cache-hit != 'true' || steps.wafflify-artifact.outputs.cache-hit != 'true'
         with:
           toolchain: 1.98.1
           targets: wasm32-unknown-unknown
+      - name: Build Wafflify Wasm on a cache miss
+        if: steps.wafflify-artifact.outputs.cache-hit != 'true'
+        run: node packages/waffle/scripts/build-wafflify.ts
+      - name: Verify Wafflify Wasm before upload
+        run: node packages/waffle/scripts/build-wafflify.ts --verify
+      - name: Upload Wafflify Wasm
+        uses: actions/upload-artifact@v4
+        with:
+          name: waffle-wafflify-wasm
+          path: |
+            packages/waffle/interrupt/wafflify.wasm
+            packages/waffle/interrupt/wafflify.sha256
+            packages/waffle/interrupt/wafflify.input-hash
+          if-no-files-found: error
+          retention-days: 7
       - name: Build exact-input network artifact once
         if: steps.network-artifact.outputs.cache-hit != 'true'
         env:
@@ -1411,6 +1491,7 @@ jobs:
         continue-on-error: true
         working-directory: site
         run: bun run test
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -1587,7 +1668,12 @@ jobs:
       # strace for the root collector's death tests, which trace their child as production does.
       - uses: ./.github/actions/ubuntu-main-archive
       - name: Install apt packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace
+        run: |
+          [[ -x /usr/bin/strace ]] && exit 0
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get update --error-on=any --no-list-cleanup "${ubuntu[@]}"
+          sudo apt-get install -y --no-install-recommends "${ubuntu[@]}" strace
+          test -x /usr/bin/strace
       # A stalled run fails with its files in flight and thread stacks instead of hanging the job.
       - name: Run package tests
         env:
@@ -1716,6 +1802,7 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -1734,7 +1821,14 @@ jobs:
         if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true'
       - name: Install awk build tools
         if: needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison ninja-build
+        run: |
+          missing=()
+          command -v bison >/dev/null || missing+=(bison)
+          command -v ninja >/dev/null || missing+=(ninja-build)
+          ((${#missing[@]})) || exit 0
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get update --error-on=any --no-list-cleanup "${ubuntu[@]}"
+          sudo apt-get install -y --no-install-recommends "${ubuntu[@]}" "${missing[@]}"
 
       # Shared native toolchains, restored at most once per run.
       - uses: actions/cache@v4
@@ -1754,12 +1848,12 @@ jobs:
           rm wasi-sdk.tar.gz
       - uses: ./.github/actions/program-optimizer
         if: needs.artifacts.outputs.need_optimizer == 'true'
-      - name: Cache shared Rust toolchain and Cargo downloads
+      - name: Restore shared Rust toolchain and Cargo downloads
         id: shared-rust-cache
         if: needs.artifacts.outputs.need_rust_wasip1 == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &shared-rust-cache-paths |
             ~/.rustup/toolchains
             ~/.rustup/update-hashes
             ~/.cargo/registry
@@ -1818,13 +1912,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/coreutils-staged
           key: ${{ steps.coreutils-staged-key.outputs.key }}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: (needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.coreutils == 'true') && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: checksum-cache
+        # Each save sees every target. Keep Cargo outputs separate, but restore
+        # the small manifests and patched sources with each recipe so Cargo sees their mtimes.
         with:
-          path: |
+          path: &checksum-cache-paths |
             .build/coreutils-checksums
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/coreutils-checksums
             packages/coreutils/.sources/checksums
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/checksums/Cargo.toml', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/checksums/**/*.rs', 'packages/coreutils/crates/checksums/patches/**', 'packages/coreutils/scripts/build-checksums.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/checksum-artifact.ts', 'packages/coreutils/scripts/prepare-checksum-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-checksums-v2-
@@ -1836,14 +1934,17 @@ jobs:
         run: |
           node packages/coreutils/scripts/prepare-checksum-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
-      - name: Cache programs Cargo target
+      - name: Restore programs Cargo target
+        id: programs-target
         if: needs.artifacts.outputs.programs == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: target
-          key: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('packages/**/*.rs', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**') }}
+          path: &programs-target-paths target
+          key: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', '.cargo/**', 'packages/**/Cargo.toml', 'packages/**/*.rs', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-programs-target-${{ hashFiles('bun.lock', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - uses: ./.github/actions/rust-build-cache
+        with:
+          target-key: ${{ steps.programs-target.outputs.cache-primary-key }}
         if: needs.artifacts.outputs.programs == 'true'
       - name: Run shared program checks
         if: needs.artifacts.outputs.programs == 'true'
@@ -1853,11 +1954,21 @@ jobs:
           bun run --cwd packages/waffle tsc -p ../../scripts/tsconfig.json
           bun run programs:routes
           bun run programs:source
+      # A missing timing file starts with Bun's default order. The same four workers
+      # still run the full suite. Only scheduling hints survive between runs.
+      - name: Cache Bun scheduling data for program tools
+        id: program-tool-timings
+        if: needs.artifacts.outputs.programs == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .build/program-tool-timings.json
+          key: program-tool-timings-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-${{ hashFiles('package.json', 'scripts/*.test.ts', 'tools/**/*.test.ts', 'packages/git/**/*.test.ts') }}
+          restore-keys: program-tool-timings-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-
       - name: Run shared program tool tests
         if: needs.artifacts.outputs.programs == 'true'
         env:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-        run: bun run programs:tools -- scripts/program-release.test.ts scripts/program-registry.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts
+        run: bun run programs:tools -- --timings=.build/program-tool-timings.json --update-timings scripts/program-release.test.ts scripts/program-registry.test.ts scripts/program-rebind.test.ts scripts/host-interface.test.ts scripts/publish-programs-npm.test.ts scripts/npm-release-archive.test.ts
       - name: Record exact GNU date source and native compiler identity
         if: needs.artifacts.outputs.programs == 'true' && needs.artifacts.outputs.coreutils == 'true'
         id: gnu-date-identity
@@ -2022,14 +2133,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/program-staged/sed
           key: ${{ steps.sed-staged-key.outputs.key }}
-      - name: Cache sed build outputs
+      - name: Restore sed build outputs
         if: needs.artifacts.outputs.sed == 'true' && steps.sed-staged.outputs.cache-hit != 'true'
         id: sed-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &sed-cache-paths |
             .build/sed
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/sed
           key: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-${{ hashFiles('bun.lock', 'rust-toolchain.toml', 'packages/sed/Cargo.toml', 'packages/sed/Cargo.lock', 'packages/sed/src/**', 'packages/sed/third-party/**', 'packages/sed/scripts/**', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-sed-v1-
       - name: Verify and restore staged sed snapshot
@@ -2390,9 +2503,9 @@ jobs:
           GIT_WASI_CHECK_ARTIFACTS=1 node --test packages/git-wasi/tests/source.test.ts
           bun run --cwd packages/git-wasi typecheck
           node tools/program-package.ts pack packages/git-wasi
-          GIT_WASI_CHECK_ARTIFACTS=1 bun test packages/git-wasi/tests/git-local-wasi.test.ts
+          GIT_WASI_CHECK_ARTIFACTS=1 bun test --parallel=2 packages/git-wasi/tests/git-foreground-wasi.test.ts packages/git-wasi/tests/git-local-wasi.test.ts
 
-      # findutils-xargs and coreutils-echo (direct same-runner handoff without artifact round-trip)
+      # findutils xargs and coreutils echo (direct same-runner handoff without artifact round-trip)
       - name: Compute exact-input findutils staged cache key
         if: needs.artifacts.outputs.xargs_or_echo == 'true'
         id: findutils-staged-key
@@ -2410,15 +2523,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/program-staged/findutils
           key: ${{ steps.findutils-staged-key.outputs.key }}
-      - name: Cache xargs and echo build outputs
+      - name: Restore xargs and echo build outputs
         if: needs.artifacts.outputs.xargs_or_echo == 'true' && (steps.findutils-staged.outputs.cache-hit != 'true' || (needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'))
         id: xargs-echo-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &xargs-echo-cache-paths |
             .build/findutils
             .build/coreutils
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/findutils
+            .build/program-locales/cargo/*/coreutils
           key: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-${{ hashFiles('packages/findutils/**/*.rs', 'packages/findutils/**/Cargo.toml', 'packages/coreutils/Cargo.toml', 'packages/coreutils/src/**/*.rs', 'packages/coreutils/crates/echo/**', 'packages/coreutils/crates/date/**', 'packages/coreutils/crates/cut/**', 'packages/coreutils/crates/tr/**', 'packages/coreutils/crates/wc/**', 'packages/coreutils/vendor/uutils-env/**', 'packages/coreutils/vendor/uutils-ls/**', 'packages/process-consumer/**', 'packages/program-support/src/**/*.rs', 'packages/program-support/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-xargs-echo-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}-
       - name: Verify and restore staged findutils snapshot
@@ -2488,14 +2604,16 @@ jobs:
           WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: bun run --cwd packages/coreutils build:echo
-      - name: Cache upstream coreutils utilities build outputs
+      - name: Restore upstream coreutils utilities build outputs
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         id: utilities-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &utilities-cache-paths |
             .build/coreutils-utilities
-            .build/program-locales
+            .build/program-locales/*/*.inputs
+            .build/program-locales/*/sources
+            .build/program-locales/cargo/*/coreutils-utilities
             packages/coreutils/.sources/utilities
           key: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/coreutils/crates/utilities/Cargo.toml', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/coreutils/crates/utilities/build.rs', 'packages/coreutils/crates/utilities/**/*.rs', 'packages/coreutils/crates/utilities/patches/**', 'packages/coreutils/scripts/build-utilities.ts', 'packages/coreutils/scripts/build-config.ts', 'packages/coreutils/scripts/build-family.ts', 'packages/coreutils/scripts/prepare-utilities-source.ts', 'packages/coreutils/scripts/programs.ts', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'tools/program-locales/**', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-program-coreutils-utilities-v1-
@@ -2754,6 +2872,45 @@ jobs:
         with:
           path: ${{ steps.curl-native-key.outputs.directory }}
           key: ${{ steps.curl-native-key.outputs.key }}-${{ steps.curl-image.outputs.identity }}
+      # PR caches belong to one merge ref. Only main can share these large intermediates
+      # across PRs. A skipped restore has no primary key. Always save under the requested
+      # key, even when a fallback supplied the build inputs.
+      - name: Save shared Rust toolchain and Cargo downloads
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.shared-rust-cache.outputs.cache-primary-key != '' && steps.shared-rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *shared-rust-cache-paths
+          key: ${{ steps.shared-rust-cache.outputs.cache-primary-key }}
+      - name: Save programs Cargo target
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.programs-target.outputs.cache-primary-key != '' && steps.programs-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *programs-target-paths
+          key: ${{ steps.programs-target.outputs.cache-primary-key }}
+      - name: Save checksum build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.checksum-cache.outputs.cache-primary-key != '' && steps.checksum-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *checksum-cache-paths
+          key: ${{ steps.checksum-cache.outputs.cache-primary-key }}
+      - name: Save sed build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sed-cache.outputs.cache-primary-key != '' && steps.sed-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *sed-cache-paths
+          key: ${{ steps.sed-cache.outputs.cache-primary-key }}
+      - name: Save xargs and echo build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.xargs-echo-cache.outputs.cache-primary-key != '' && steps.xargs-echo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *xargs-echo-cache-paths
+          key: ${{ steps.xargs-echo-cache.outputs.cache-primary-key }}
+      - name: Save upstream coreutils utilities build outputs
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.utilities-cache.outputs.cache-primary-key != '' && steps.utilities-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *utilities-cache-paths
+          key: ${{ steps.utilities-cache.outputs.cache-primary-key }}
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
@@ -2776,6 +2933,7 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -2956,6 +3114,7 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-pm-v2-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'site/bun.lock') }}
+      - uses: ./.github/actions/wafflify-wasm
       - name: Install shared network artifact
         id: network-artifact
         uses: actions/download-artifact@v4
@@ -2992,7 +3151,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: packages/python/assets
-          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/core/open-access.ts', 'packages/waffle/core/rights.ts', 'packages/waffle/core/wasi/lock-commands.ts', 'packages/waffle/core/wasi/preview1-flags.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/admission.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'packages/waffle/vfs/errno.ts', 'packages/waffle/vfs/locks.ts', 'packages/waffle/core/interrupt-profile.ts', 'packages/waffle/core/preview1-abi.ts', 'packages/waffle/core/wasi/preview1-abi-summary.ts', 'packages/waffle/interrupt/prepared.ts', 'packages/waffle/interrupt/rewriter-internal.ts', 'packages/waffle/memory/declarations.ts', 'packages/waffle/memory/limits.ts', 'packages/waffle/memory/platform.ts', 'packages/waffle/memory/shared-memory-refusal.ts', 'tools/program-wafflify.ts', 'tools/runtime-source.ts', 'tools/wasm-function-imports.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/program-wasi-lock-table.ts', 'tools/program-wasi-locks.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
+          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/core/open-access.ts', 'packages/waffle/core/rights.ts', 'packages/waffle/core/wasi/lock-commands.ts', 'packages/waffle/core/wasi/preview1-flags.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/admission.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'packages/waffle/vfs/errno.ts', 'packages/waffle/vfs/locks.ts', 'packages/waffle/core/interrupt-profile.ts', 'packages/waffle/core/preview1-abi.ts', 'packages/waffle/core/wasi/preview1-abi-summary.ts', 'packages/waffle/interrupt/continuation-abi.ts', 'packages/waffle/interrupt/prepared.ts', 'packages/waffle/interrupt/rewriter-internal.ts', 'packages/waffle/memory/declarations.ts', 'packages/waffle/memory/limits.ts', 'packages/waffle/memory/platform.ts', 'packages/waffle/memory/shared-memory-refusal.ts', 'tools/program-preparation.ts', 'tools/program-wafflify.ts', 'tools/runtime-source.ts', 'tools/wasm-function-imports.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/program-wasi-lock-table.ts', 'tools/program-wasi-locks.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
       - uses: actions/cache@v4
         id: sdk
         if: needs.artifacts.outputs.need_browser_wasi_sdk == 'true' || (needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true')
@@ -3091,7 +3250,7 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/tooling/libc-socket-fixtures.ts', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/signal-libc-tooling.ts', 'packages/waffle/tests/fork-libc-tooling.ts', '.github/actions/program-optimizer/action.yml', 'packages/waffle/tests/fixtures/**/*.c', 'packages/waffle/tests/fixtures/**/*.h', 'packages/waffle/tests/fixtures/**/*.rs') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/tooling/libc/socket-fixtures.ts', 'packages/waffle/tooling/libc/proc-threads.ts', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/signal-libc-tooling.ts', 'packages/waffle/tests/fork-libc-tooling.ts', '.github/actions/program-optimizer/action.yml', 'packages/waffle/tests/fixtures/**/*.c', 'packages/waffle/tests/fixtures/**/*.h', 'packages/waffle/tests/fixtures/**/*.rs') }}
       - uses: actions/cache@v4
         if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -3187,6 +3346,13 @@ jobs:
       - name: Allow unprivileged user namespaces
         if: needs.artifacts.outputs.libc == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run mixed C and Rust Unix commands on both Waffle memory profiles
+        if: needs.artifacts.outputs.libc == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+        run: |
+          bun tools/rust-sdk/install-nightly.ts
+          bun run test:rust-sdk
       # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines,
       # then under Node through nodeWorkers() against the packed package.
       - run: bun run test:libc
@@ -3197,6 +3363,12 @@ jobs:
           WASMTIME: wasmtime
           WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
           WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
+      - name: Compare pthreads with Linux in Bun, Chromium, Firefox and WebKit
+        if: needs.artifacts.outputs.browser == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun packages/waffle/tests/pthread-conformance/runner.ts
       - name: Escalate hung browser closes in the installed engines
         if: needs.artifacts.outputs.browser == 'true'
         working-directory: packages/waffle
@@ -3356,6 +3528,7 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.wafflify == 'true'
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/wafflify-wasm
       - name: Cache Rust toolchain, Cargo registry and wafflify builds
         uses: actions/cache@v4
         with:
@@ -3363,7 +3536,7 @@ jobs:
             ~/.rustup/toolchains
             ~/.cargo/registry
             crates/target
-          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/wafflify/**', 'crates/wafflify-cli/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/Cargo.toml', 'crates/wafflify/**', 'crates/wafflify-cli/**', 'crates/wafflify-wasm/**') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -3376,15 +3549,16 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      # One job builds and tests both forms: the native CLI and the wasm32-unknown-unknown core.
+      # cargo test builds the native CLI used below. Shared CI artifacts built the Wasm module.
       - name: Format, lint and test wafflify natively and for wasm32-unknown-unknown
         working-directory: crates
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings
           cargo test --locked -p wafflify -p wafflify-cli
-          cargo clippy --locked -p wafflify --target wasm32-unknown-unknown -- -D warnings
-          cargo build --locked --release -p wafflify --target wasm32-unknown-unknown
+          cargo clippy --locked -p wafflify -p wafflify-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: Compare the shared Wafflify module with the tested native CLI
+        run: WAFFLIFY_EXECUTABLE="$PWD/crates/target/debug/wafflify" bun test tools/wafflify-wasm.test.ts
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
@@ -3529,7 +3703,9 @@ jobs:
   publish-report:
     name: Publish CI report
     needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, wafflify, gate]
-    if: always()
+    # A cancelled PR still owns its concurrency group until the advisory job finishes.
+    # Keep the required gate unconditional and report ordinary failures.
+    if: ${{ !cancelled() || github.event_name != 'pull_request' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -3543,8 +3719,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.16"
-          STANDARDS_INTEGRITY: "sha512-/9SU/8LPybLMnLeCC6GdVwCpMa5L4/FxQgS4rUuj4ejdMqijNAuQ23f422xqvdJI0+4p8JEjwtDyIS93e5JJ8g=="
+          STANDARDS_VERSION: "0.2.19"
+          STANDARDS_INTEGRITY: "sha512-4cBMs1w8MzadvsdMgjk6qp+jpCdwZavjYZbzrcVfSqsxEcRNnGRlNrfweRaPF5EFBcZXz234ENFK1Rl8aW5LBQ=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"

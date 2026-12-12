@@ -161,7 +161,6 @@ export function spawnableFilesystem<T extends FixtureFilesystem>(
       if (park) stagedParks.set(identity.laneId, park)
       return {
         identity,
-        kernelFds: [],
         publish() {},
         rollback: async () => {
           releasePark(identity.laneId)

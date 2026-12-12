@@ -12,6 +12,7 @@ import {
   type FileStat,
   type LockWaitControl,
   type FileSystem,
+  type KernelSystemInfo,
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
@@ -68,6 +69,7 @@ import {
   joinRel,
   mapErrno,
   preopenPath,
+  querySystemInfo,
   splitParentAndLeaf,
   wasiErrors,
   type OpenedFd,
@@ -128,11 +130,9 @@ export class VfsWasiFileSystem implements FileSystem {
   private nextHandle = 1
   /** What each Phase 1 fork child the realm is in set aside, innermost last. */
   private readonly forkFrames: ForkFrame[] = []
-  // Directory-relative caches are scoped by descriptor incarnation, never the numeric kernel
-  // FD: the kernel hands the lowest free number to the next open, so a closed directory's
-  // lookups must not answer for whatever directory reuses its number.
-  private readonly incarnations = new Map<number, number>()
-  private nextIncarnation = 1
+  // An open handle is unique in this adapter and keeps its cache scope across fd_renumber.
+  // Relative lookups know only the kernel fd, so index its current handle here.
+  private readonly incarnations = new Map<number, FileHandle>()
   private readonly lookups: LookupCaches
   private readonly directories: DirectoryReader
   /** Where this lane publishes its synthetic files' shared cursors (`publishCursors`). */
@@ -178,22 +178,17 @@ export class VfsWasiFileSystem implements FileSystem {
       },
       releaseOpenHandle: (handle) => this.release(handle),
       releaseOpenHandles: (handles) => this.releaseMany(handles),
-      discardOpenHandle: (handle) => {
-        const rec = this.handles.get(handle)
-        if (rec?.kind === "open") this.dropIncarnationCaches(rec.fd)
-        this.handles.delete(handle)
-      },
+      discardOpenHandle: (handle) => this.forgetHandle(handle, this.handles.get(handle)),
       enterForkChild: () => this.enterForkChild(),
       exitForkChild: () => this.forgetForkChildRecords(),
       adoptDuplicatedFd: (fd, nodeKind, description) =>
-        this.registerOpen(this.adoptFd(fd), nodeKind, 1, description?.slotIncarnation, description),
+        this.registerOpen(fd, nodeKind, 1, description?.slotIncarnation, description),
       moveOpenHandle: (handle, fd, description) => {
         const rec = this.handles.get(handle)
         if (rec?.kind !== "open") return
         // The directory is the same one at a new number: its scoped caches move with it.
-        const scope = this.incarnations.get(rec.fd)
         this.incarnations.delete(rec.fd)
-        if (scope !== undefined) this.incarnations.set(fd, scope)
+        this.incarnations.set(fd, handle)
         rec.fd = fd
         rec.slotIncarnation = description.slotIncarnation
         rec.description = description
@@ -210,7 +205,7 @@ export class VfsWasiFileSystem implements FileSystem {
       cursorPublisher: () => this.cursorPublisher,
     })
     this.watches = createVfsWatchAdapter(this.client, (handle) => this.requireOpenFd(handle))
-    this.incarnations.set(CWD_HANDLE, this.nextIncarnation++)
+    this.resetCwdScope()
   }
 
   /**
@@ -228,8 +223,7 @@ export class VfsWasiFileSystem implements FileSystem {
     } catch (err) {
       return mapErrno(err)
     }
-    this.dropIncarnationCaches(CWD_HANDLE)
-    this.incarnations.set(CWD_HANDLE, this.nextIncarnation++)
+    this.resetCwdScope()
     return 0
   }
 
@@ -241,9 +235,12 @@ export class VfsWasiFileSystem implements FileSystem {
     } catch (err) {
       return mapErrno(err)
     }
-    this.dropIncarnationCaches(CWD_HANDLE)
-    this.incarnations.set(CWD_HANDLE, this.nextIncarnation++)
+    this.resetCwdScope()
     return 0
+  }
+
+  systemInfo(): KernelSystemInfo | number {
+    return querySystemInfo(this.client)
   }
 
   getcwd(): string | number {
@@ -264,7 +261,7 @@ export class VfsWasiFileSystem implements FileSystem {
       access: OpenAccess.READ,
       directory: true,
     })
-    const handle = this.registerOpen(this.adoptFd(slot.fd), "directory", 1, slot.slotIncarnation)
+    const handle = this.registerOpen(slot.fd, "directory", 1, slot.slotIncarnation)
     this.preopens.set(key, handle)
     return handle
   }
@@ -280,7 +277,7 @@ export class VfsWasiFileSystem implements FileSystem {
       directory: true,
       minFd: fd,
     })
-    const handle = this.registerOpen(this.adoptFd(opened), "directory", 0)
+    const handle = this.registerOpen(opened, "directory", 0)
     if (!cacheLive) this.preopens.set(key, handle)
     return handle
   }
@@ -341,9 +338,9 @@ export class VfsWasiFileSystem implements FileSystem {
       ) {
         throw new FilesystemError(8, "Stale or mismatched kernel fd incarnation")
       }
-      return this.registerOpen(this.adoptFd(fd), kind, 1, expectedSlotIncarnation)
+      return this.registerOpen(fd, kind, 1, expectedSlotIncarnation)
     }
-    return this.registerOpen(this.adoptFd(fd), kind)
+    return this.registerOpen(fd, kind)
   }
 
   /**
@@ -362,7 +359,7 @@ export class VfsWasiFileSystem implements FileSystem {
       this.client.open(encodePathBytes(path), { access: options.access, directory }),
     )
     const kind = directory ? NodeKinds.DIRECTORY : await this.openedKind(fd)
-    return this.registerOpen(this.adoptFd(fd), kind)
+    return this.registerOpen(fd, kind)
   }
 
   /** The kind of node the just-opened `fd` names. If that cannot be read, `fd` is closed. */
@@ -387,7 +384,6 @@ export class VfsWasiFileSystem implements FileSystem {
     }
     const freed = this.dropReference(handle)
     if (!freed) return
-    this.dropIncarnationCaches(freed.fd)
     try {
       await this.client.closeFd(freed.fd, freed.incarnation)
     } catch (err) {
@@ -475,7 +471,7 @@ export class VfsWasiFileSystem implements FileSystem {
         rooted: rec.rooted,
         grant: intent?.grant,
       })
-      this.handles.set(handle, {
+      this.setOpenHandle(handle, {
         kind: "open",
         fd,
         slotIncarnation: this.slotIncarnationFor(fd),
@@ -495,7 +491,7 @@ export class VfsWasiFileSystem implements FileSystem {
       rec.rooted,
       intent,
     )
-    this.handles.set(handle, {
+    this.setOpenHandle(handle, {
       kind: "open",
       fd,
       slotIncarnation: this.slotIncarnationFor(fd),
@@ -570,7 +566,7 @@ export class VfsWasiFileSystem implements FileSystem {
       reply = this.client.invokeSync(VfsOpcode.OPENAT, writeFlags, BigInt(fd), 0n, 0n, payload)
     }
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno))
-    const opened = this.adoptFd(Number(reply.res))
+    const opened = Number(reply.res)
     const description = grant === undefined ? undefined : decodeSlotReply(opened, reply)
     return this.registerOpen(opened, NodeKinds.FILE, 1, undefined, description)
   }
@@ -590,7 +586,6 @@ export class VfsWasiFileSystem implements FileSystem {
       if (slot) freed.push(slot)
     }
     if (freed.length === 0) return
-    for (let index = 0; index < freed.length; index++) this.dropIncarnationCaches(freed[index]!.fd)
     try {
       closeSlots(this.client, freed, LANE_PAYLOAD_BYTES, (slot) =>
         (slot as FreedSlot).endpointHold?.(),
@@ -605,13 +600,9 @@ export class VfsWasiFileSystem implements FileSystem {
   private dropReference(handle: FileHandle): FreedSlot | undefined {
     const rec = this.handles.get(handle)
     if (!rec) return undefined
-    if (rec.kind !== "open") {
-      this.handles.delete(handle)
-      return undefined
-    }
-    rec.refCount--
-    if (rec.refCount > 0) return undefined
-    this.handles.delete(handle)
+    if (rec.kind === "open" && --rec.refCount > 0) return undefined
+    this.forgetHandle(handle, rec)
+    if (rec.kind !== "open") return undefined
     const slot = { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 }
     return rec.endpointHold ? { ...slot, held: true, endpointHold: rec.endpointHold } : slot
   }
@@ -1103,17 +1094,13 @@ export class VfsWasiFileSystem implements FileSystem {
   readdir(handle: FileHandle): DirectoryEntry[] {
     const fd = this.requireOpenFd(handle)
     if (fd === null) throw new FilesystemError(8, "Invalid directory handle")
-    return vfsEntriesToWasi(
-      this.directories.entries(fd, this.incarnations.get(fd)),
-      decodePathBytes,
-    )
+    return vfsEntriesToWasi(this.directories.entries(fd, handle), decodePathBytes)
   }
 
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array {
     const fd = this.requireOpenFd(handle)
     if (fd === null) throw new FilesystemError(8, "Invalid directory handle")
-    const scope = this.incarnations.get(fd) ?? 0
-    return this.directories.page(fd, scope, cookie, byteLength, () => {
+    return this.directories.page(fd, handle, cookie, byteLength, () => {
       const self = BigInt(this.stat(handle).ino)
       return { self, parent: this.parentIno(fd, self) }
     })
@@ -1208,7 +1195,7 @@ export class VfsWasiFileSystem implements FileSystem {
       grantOpenPayload(grant, encodePathBytes(loc.relPath)),
     )
     if (reply.errno !== 0) return { error: posixToWasiErrno(reply.errno) }
-    const fd = this.adoptFd(Number(reply.res))
+    const fd = Number(reply.res)
     const description = grant === undefined ? undefined : decodeSlotReply(fd, reply)
     // Starts at refCount 0: openInode's retain() takes it to 1 and fd_close's release() closes it.
     const handle = this.registerOpen(fd, NodeKinds.FILE, 0, undefined, description)
@@ -1364,7 +1351,7 @@ export class VfsWasiFileSystem implements FileSystem {
     description?: SlotDescription,
   ): FileHandle {
     const handle = this.nextHandle++
-    this.handles.set(handle, {
+    this.setOpenHandle(handle, {
       kind: "open",
       fd,
       slotIncarnation: slotIncarnation ?? this.slotIncarnationFor(fd),
@@ -1394,13 +1381,9 @@ export class VfsWasiFileSystem implements FileSystem {
 
   private evictRecord(handle: FileHandle): void {
     const existing = this.handles.get(handle)
-    if (!existing) return
-    if (existing.kind !== "open") {
-      this.handles.delete(handle)
-    } else if (existing.refCount === 0) {
-      this.handles.delete(handle)
-      this.closeKernelFd(existing.fd, existing.slotIncarnation)
-    }
+    if (!existing || (existing.kind === "open" && existing.refCount !== 0)) return
+    this.forgetHandle(handle, existing)
+    if (existing.kind === "open") this.closeKernelFd(existing.fd, existing.slotIncarnation)
   }
 
   /** Sockets have no bytes (ENXIO, as open(2) reports); any other unopened handle is EBADF. */
@@ -1433,7 +1416,7 @@ export class VfsWasiFileSystem implements FileSystem {
         runtime: true,
         rooted: rec.rooted,
       })
-      this.handles.set(handle, {
+      this.setOpenHandle(handle, {
         kind: "open",
         fd,
         slotIncarnation: description?.slotIncarnation,
@@ -1451,7 +1434,7 @@ export class VfsWasiFileSystem implements FileSystem {
         noFollow: !rec.follow,
         rooted: rec.rooted,
       })
-      this.handles.set(handle, {
+      this.setOpenHandle(handle, {
         kind: "open",
         fd,
         slotIncarnation: description?.slotIncarnation,
@@ -1548,7 +1531,7 @@ export class VfsWasiFileSystem implements FileSystem {
       options.control,
     )
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno))
-    const fd = this.adoptFd(Number(reply.res))
+    const fd = Number(reply.res)
     // A runtime-band slot has no slot-table cell: its reply is where its incarnation comes from.
     if (grant === undefined && options.runtime !== true) return { fd }
     return { fd, description: decodeSlotReply(fd, reply) }
@@ -1583,7 +1566,6 @@ export class VfsWasiFileSystem implements FileSystem {
     this.forkFrames.push({
       mark: this.nextHandle,
       queued: this.transientQueue.length,
-      firstScope: this.nextIncarnation,
       preopens: new Map(this.preopens),
       incarnations: new Map(this.incarnations),
     })
@@ -1608,22 +1590,31 @@ export class VfsWasiFileSystem implements FileSystem {
     }
     this.transientQueue.length = frame.queued
     for (const scope of this.incarnations.values()) {
-      if (scope >= frame.firstScope) this.dropScope(scope)
+      if (scope >= frame.mark) this.dropScope(scope)
     }
     restoreMap(this.incarnations, frame.incarnations)
     restoreMap(this.preopens, frame.preopens)
   }
 
-  /** A descriptor the kernel just handed out starts a new incarnation. */
-  private adoptFd(fd: number): number {
-    this.incarnations.set(fd, this.nextIncarnation++)
-    return fd
+  private setOpenHandle(handle: FileHandle, rec: Extract<HandleRecord, { kind: "open" }>): void {
+    this.handles.set(handle, rec)
+    this.incarnations.set(rec.fd, handle)
   }
 
-  private dropIncarnationCaches(fd: number): void {
-    const scope = this.incarnations.get(fd)
-    this.incarnations.delete(fd)
-    if (scope !== undefined) this.dropScope(scope)
+  private forgetHandle(handle: FileHandle, rec: HandleRecord | undefined): void {
+    this.handles.delete(handle)
+    if (rec?.kind !== "open") return
+    // A sibling may have freed the number. An open here installs its replacement before the
+    // descriptor table discards this stale binding. Only the retiring handle's caches go away.
+    if (this.incarnations.get(rec.fd) === handle) this.incarnations.delete(rec.fd)
+    this.dropScope(handle)
+  }
+
+  /** The current directory has no open record, so reserve a fresh scope when it changes. */
+  private resetCwdScope(): void {
+    const previous = this.incarnations.get(CWD_HANDLE)
+    if (previous !== undefined) this.dropScope(previous)
+    this.incarnations.set(CWD_HANDLE, this.nextHandle++)
   }
 
   private dropScope(scope: number): void {
@@ -1636,7 +1627,6 @@ export class VfsWasiFileSystem implements FileSystem {
    * a terminal's hold), releasing it here when the kernel says so.
    */
   private closeHeldKernelFd(fd: number, incarnation: number, release: () => void): void {
-    this.dropIncarnationCaches(fd)
     try {
       closeHeldSlot(this.client, fd, incarnation, release)
     } catch (err) {
@@ -1645,9 +1635,8 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
-  /** Close a kernel descriptor (guarded by its slot incarnation) and drop its scoped caches. */
+  /** Close a kernel descriptor guarded by its slot incarnation. */
   private closeKernelFd(fd: number, expectedIncarnation?: number): void {
-    this.dropIncarnationCaches(fd)
     try {
       this.client.closeFdSync(fd, expectedIncarnation)
     } catch (err) {

@@ -9,16 +9,14 @@ import { KernelMappedPipes, MappedDirectories } from "./mapped-directories.js"
 import { joinStarted, type StartedPart } from "../../proc/supervisor/join-started.js"
 import { WorkerStartError } from "../../proc/start-diagnostic.ts"
 import { requireGroupPlan } from "../../link/issuance.js"
-import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js"
+import { rememberOriginalGraphicsGrant } from "./graphics-launch.js"
 import type { GraphicsGrant } from "../display/protocol.js"
-import { bytes, type RuntimeReservations } from "../../memory/reservations.js"
-import type { GroupMemoryShape } from "../../memory/charges.js"
-import { workerPlan } from "./worker-plan.js"
+import { bytes } from "../../memory/reservations.js"
+import { WorkerAdmissions } from "./worker-plan.js"
 import type { NetworkEgress } from "../net/outbound.js"
 import { ProcessEgress } from "./network-egress.js"
 import { SocketLaneManager } from "./socket-lanes.js"
 import {
-  allocateImageControlBuffers,
   ExecUnmappingWaiters,
   registerOwnerWithThreadPark,
   ThreadParkManager,
@@ -33,7 +31,7 @@ import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts"
 import type { ThreadLaunchHost, ThreadProcessEnd } from "./threads/launch.js"
 import {
   abandonSharedGuest,
-  createSharedGuest,
+  bindSharedGuest,
   retireSharedGuest,
   transferSharedGuest,
   type SharedMemoryHost,
@@ -158,6 +156,7 @@ const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS
 /** Owns each incarnation from local acquisition through its exact physical stop. */
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>()
+  private readonly admissions: WorkerAdmissions
   readonly unproven = new UnprovenWorkers()
   readonly #imageStops = new Map<number, Promise<void>>()
   readonly #execUnmappingWaits = new ExecUnmappingWaiters()
@@ -189,6 +188,7 @@ export class ProcessImages {
       readonly workers: ReadyWorkerPool
       readonly pipes: WorkerPipeBroker
       readonly rootDirectories: RootDirectories
+      readonly sharedGuests: SharedMemoryHost
       readonly terminalOutputs: TerminalOutputs
       readonly admission: SenderAdmission
       readonly commands: CommandScopes
@@ -200,6 +200,9 @@ export class ProcessImages {
     const isPrivate = () => options.processesPrivate?.() ?? true
     this.#lifetimes = new HeldLifetimes(options.reservations, isPrivate)
     this.threadParks = new ThreadParkManager(options.reservations, isPrivate)
+    this.admissions = new WorkerAdmissions(this.owners.sharedGuests, this.threadParks, () =>
+      options.reservations.sizing.groupShape(options.memoryGroups?.maximumPages),
+    )
     this.egress = new ProcessEgress(options.table)
     this.socketLanes = new SocketLaneManager({
       reservations: options.reservations,
@@ -637,9 +640,6 @@ export class ProcessImages {
     }
     return states
   }
-  private groupShape(): GroupMemoryShape {
-    return this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages)
-  }
   async prepareOperationDiagnostics(): Promise<void> {
     try {
       const { OperationOwner } = await import("../operations/owner.js")
@@ -745,33 +745,20 @@ export class ProcessImages {
       throw error
     }
   }
-  /**
-   * Charge the image's plan and allocate its control buffers. A threaded process's main image
-   * also creates the process's shared memory; any failure undoes what came before it.
-   */
-  private admitImage(
-    context: ProcessContext,
-    transport: WorkerProcessTransport,
-    filesystem: FilesystemIdentity,
-    options: WorkerLaunchOptions,
-    threaded: ThreadModuleDeclaration | undefined,
-  ) {
-    const sharedGuest =
-      threaded && createSharedGuest(this.sharedGuestHost, context, transport, threaded, options)
-    let ticket: ReturnType<RuntimeReservations["admit"]> | undefined
-    try {
-      ticket = this.options.reservations.admit(
-        workerPlan(context, options, () => this.groupShape(), sharedGuest),
-      )
-      if (options.graphics) retainGraphicsControls(ticket, options.graphics)
-      const buffers = allocateImageControlBuffers(this.threadParks, filesystem.laneId, context.pid)
-      return { ticket, sharedGuest, buffers }
-    } catch (error) {
-      ticket?.abort()
-      if (sharedGuest) abandonSharedGuest(this.sharedGuestHost, sharedGuest)
-      throw error
-    }
+  /** The default launcher has a complete plan at resolution. The successor transport
+   * claims this admission once, or the replacement releases it on every aborted path. */
+  reserveReplacement(pid: number, executable: string, resolved: ResolvedExecutable) {
+    if (resolved.kind !== "module" || !resolved.execution?.preview1) return
+    const transport = this.owners.transport.execSuccessor(pid)
+    if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone")
+    return this.admissions.reserve(
+      transport,
+      executable,
+      filesystemIdentity(transport).laneId,
+      resolved.module,
+    )
   }
+
   private launchOwnedWorker<T extends RuntimeWorkerRequest>(
     context: ProcessContext,
     options: WorkerLaunchOptions<T>,
@@ -796,10 +783,10 @@ export class ProcessImages {
     }
     const state = workerProcessState(transport)
     const filesystem = filesystemIdentity(transport)
-    const { ticket, sharedGuest, buffers } = this.admitImage(
-      context,
+    const { ticket, sharedGuest, buffers } = this.admissions.forLaunch(
       transport,
-      filesystem,
+      context.request.executable,
+      filesystem.laneId,
       options,
       threaded,
     )
@@ -849,6 +836,7 @@ export class ProcessImages {
     }
     this.captureImageState(child)
     this.children.set(context.pid, child)
+    this.admissions.claim(transport)
     this.egress.hold(context.pid, egress)
     this.#directories.mapped(child.identity.directory, child.directoryToken)
     this.#lifetimes.workerMapped(transport.lifetime)
@@ -858,6 +846,7 @@ export class ProcessImages {
     let posted: PostedAttachments
     let output: TerminalOutputReader
     try {
+      if (sharedGuest) bindSharedGuest(context, sharedGuest, options)
       this.owners.rootDirectories.bindPipeRegistry(transport)
       output = child.output = this.owners.terminalOutputs.open(state.rootPid)
       context.registerRevocation(() => output.close())
@@ -948,7 +937,7 @@ export class ProcessImages {
     child.attachments?.detach(MAIN_THREAD, DetachWitness.UNPOSTED)
     child.attachments?.retire()
     if (child.sharedGuest && !child.sharedGuest.memory)
-      abandonSharedGuest(this.sharedGuestHost, child.sharedGuest)
+      abandonSharedGuest(this.owners.sharedGuests, child.sharedGuest)
     child.threadPark?.abortUnposted()
     this.disposeNotifications(child)
     this.disposeNetwork(child)
@@ -1036,6 +1025,7 @@ export class ProcessImages {
       reservations: this.options.reservations,
       threadParks: this.threadParks,
       socketLanes: this.socketLanes,
+      egress: this.egress,
       filesystem: this.options.filesystem,
       workers: this.owners.workers,
       pipes: this.owners.pipes,
@@ -1058,13 +1048,6 @@ export class ProcessImages {
     })
   }
   #threadHost?: ThreadLaunchHost
-  private get sharedGuestHost(): SharedMemoryHost {
-    return (this.#sharedGuestHost ??= {
-      reservations: this.options.reservations,
-      report: (error) => this.host.report(error),
-    })
-  }
-  #sharedGuestHost?: SharedMemoryHost
   /** A thread image of `main`'s process gets a diagnostics row when its main image has one. */
   private enrollThreadOperations(
     main: RuntimeChild,
@@ -1109,8 +1092,12 @@ export class ProcessImages {
   }
   /** The `settlePorts` step of the image registered with the owner as `key`, if still known. */
   settleOwnerPorts(key: number): void {
-    for (const child of this.children.values())
+    for (const child of this.children.values()) {
       if (child.ownerImage === key) this.settlePorts(child)
+      if (!child.sharedGuest) continue
+      for (const thread of child.sharedGuest.threads.values())
+        if (thread.ownerImage === key) thread.workerImage.retireUnstarted()
+    }
   }
   /**
    * The image's own owner port: closed to new claims once the image is revoked. Its settlement
@@ -1295,8 +1282,18 @@ export class ProcessImages {
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
     if (child.acknowledged && !child.replacementAcknowledged) return
     if (child.quiescence) return child.quiescence
-    if (!this.settlePorts(child))
-      return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
+    if (!this.settlePorts(child)) {
+      const threads = child.sharedGuest?.threads
+      if (!threads?.size)
+        return (child.quiescence = this.options.filesystem.quiesce(child.filesystem))
+      // The identity is already revoked. Quiescing it also detaches every sibling's port.
+      const settled = Array.from(threads.values(), ({ workerImage }) =>
+        workerImage.settleBootstrap(),
+      )
+      return (child.quiescence = Promise.all(settled).then(() =>
+        this.options.filesystem.quiesce(child.filesystem),
+      ))
+    }
     // A guest stopped before it started has no section to join: release it like an exit.
     child.reaped = this.options.filesystem.reap(child.filesystem)
     return (child.quiescence = Promise.resolve(child.reaped).catch(() => {}))
@@ -1304,7 +1301,8 @@ export class ProcessImages {
   /**
    * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
    * lane, notification relay registration, network and graphics. A guest that has not reported
-   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether it was.
+   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether main's was.
+   * Only filesystem quiescence releases other images' ports too (see quiesceChild).
    */
   private settlePorts(child: RuntimeChild): boolean {
     return child.workerImage?.retireUnstarted() ?? false
@@ -1373,24 +1371,25 @@ export class ProcessImages {
     )
   }
   canExec(transport: WorkerProcessTransport): boolean {
-    const child = this.children.get(transport.pid)
-    return (
-      child?.workerImage?.acquired === true &&
-      this.options.table.get(transport.pid)?.processKind === "process" &&
-      this.currentChild(child) &&
-      // Exec from a threaded process would first end its other threads; it is refused.
-      !child.sharedGuest &&
-      !child.stopped &&
-      !child.stopping &&
-      !child.failed &&
-      !this.owners.rootDirectories.transportFor(transport.pid) &&
-      !this.owners.rootDirectories.reserved(transport.pid) &&
-      !this.owners.rootDirectories.hasAllocation(transport.pid) &&
-      this.options.table.get(transport.pid)?.image.phase === ImagePhase.CURRENT &&
-      child.generation === transport.generation &&
-      !this.options.table.get(transport.pid)?.image.request?.worker &&
-      workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
+    const pid = transport.pid
+    const child = this.children.get(pid)
+    if (child?.workerImage?.acquired !== true) return false
+    const record = this.options.table.get(pid)
+    if (record?.processKind !== "process" || !this.currentChild(child)) return false
+    // Exec from a threaded process would first have to end its other threads.
+    if (child.sharedGuest || child.stopped || child.stopping || child.failed) return false
+    const directories = this.owners.rootDirectories
+    if (
+      directories.transportFor(pid) ||
+      directories.reserved(pid) ||
+      directories.hasAllocation(pid)
     )
+      return false
+    const image = record.image
+    if (image.phase !== ImagePhase.CURRENT || child.generation !== transport.generation)
+      return false
+    if (image.request?.worker) return false
+    return workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
   }
   commitReplacement(
     pid: number,
@@ -1535,7 +1534,7 @@ export class ProcessImages {
     const shared = child.sharedGuest
     const settleTicket = shared ? undefined : detached?.settleTicket
     if (shared && detached)
-      retireSharedGuest(this.sharedGuestHost, child, shared, detached.observer)
+      retireSharedGuest(this.owners.sharedGuests, child, shared, detached.observer)
     const settle = (proven: boolean) => {
       settleTicket?.(proven)
       this.#directories.stopped(directory, token, proven)

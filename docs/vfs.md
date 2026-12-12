@@ -278,10 +278,17 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 `/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
 and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
-directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/` and, once the program is
+directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/`, `task/` and, once the program is
 known, `exe`. `/proc` reads
 the process owner's rows directly, so a process appears as soon as its row is live and leaves when
 its parent reaps it.
+
+Between `fork()` and `exec` or exit, a child can read `/proc/self` and its own `/proc/<pid>`
+files. The child inherits its parent's process group and session. Other processes cannot look
+up the reserved pid. Until `exec` or exit, the child runs in the parent's execution image.
+That image's clock still charges the parent for unparked time. The child's `utime` and
+`cutime` read zero during this interval. The child joins the directory listing at `exec` or
+exit. After `exec`, its own image reports CPU time starting from zero.
 
 `status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
 the process's row. The state is one of:
@@ -294,42 +301,102 @@ the process's row. The state is one of:
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
-publishes a state only when it changes the process, not on every blocking call. `/proc` lists
-processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
-thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
-directory holds only `comm`, `stat`, `statm` and `status`, which keep its name, ids and start
-time until its parent reaps it. A `cmdline` opened before the exit reads empty from then on, as
-Linux's does once the image is gone.
+publishes a state only when it changes the process, not on every blocking call.
+
+`/proc/<pid>/task/` lists the leader under its pid and each live sibling under its task id.
+Each directory holds `comm`, `stat` and `status`. In these files the pid identifies the thread
+and `Tgid:` identifies its process. Threads share the process's name, state, credentials and
+start time. Parked threads stay in this list. Only running images contribute to the running
+count in `loadavg`. The kernel assigns every task a unique id. The number returned by
+`wasi.thread-spawn` is local to the Wasm image and can differ from the task id.
+A bare `/proc/<tid>` lookup for a secondary thread still fails with `ENOENT`.
+
+`stat` field 20 and the `Threads:` line in `status` count the same members that `task/` lists.
+A zombie keeps `comm`, `stat`, `statm`, `status` and its leader in `task/` until reap.
+Its `fd` directory lists only `.` and `..`, even through a descriptor opened before exit.
+The size of `fd` counts open descriptors, so it falls to zero on exit. After reap,
+`fstat` on the held `fd` directory fails with `ENOENT`. A `cmdline`
+opened before exit reads empty from then on, as Linux's does once the image is gone.
+
+An unreaped child that did not lead its session keeps its terminal number and foreground
+group in `stat`. A session detach or hangup clears both fields. Reattaching or reusing
+the same terminal leaves the zombie detached.
 
 `stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
-`stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
-thread. A process's controlling terminal and its foreground group live in the process layer's
-TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
-`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
-but `/proc` is read-only, so writing it fails with `EROFS`.
+or fork, and an `exec` keeps it. Preview 1 reports linear memory size on bind and observes
+growth at the next host call. WASI threads share one linear memory, so any thread can publish
+its new size while the leader sleeps. A typed thread with a separate process row can have
+private memory. Its samples leave the leader's size unchanged. The sampler publishes each change
+with one atomic update tagged with the PID and image generation. After 32,767 images of the
+same PID, memory reporting stops and the count reads zero. Exec still works. A failed exec
+keeps the current image and count. `stat` gives its size in bytes as `vsize`. Waffle uses this
+size in 64 KiB pages to estimate `rss`, since browsers do not report physical residency.
+`statm` uses that page count for size and resident. Its other five fields are zero, as in
+[gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
+An image with no memory sample and a zombie report zero pages.
+
+`utime` estimates active wall time. Each executing image reports time since entry minus time
+parked in synchronous waits, in 100 ticks per second. The process adds its threads' reports and
+keeps them across `exec`. A new report arrives when the image parks or exits, so a busy loop
+can run ahead of the displayed value. The browser can also pause execution outside a wait, which
+counts toward the estimate. An asynchronous JavaScript adapter awaiting a promise after
+entry counts as active too. `cutime` includes children the process reaped by waiting, along with
+their reaped descendants. A peek or an automatic reap adds nothing. Browsers expose no separate
+kernel CPU time, so `stime` and `cstime` are always zero. Page fault counts are zero too.
+For a process with a controlling terminal, `stat` reports the device number of
+`/dev/pts/N` as `tty_nr` and the terminal's foreground process group as `tpgid`. Without a
+controlling terminal these fields read 0 and -1.
+
+A process can rename itself by writing to `/proc/self/comm` or `/proc/<pid>/comm`. Each
+nonempty write sets the name in `comm`, `stat` and `status` to the first 15 bytes or up to the
+first NUL, whichever comes first. A trailing newline counts as part of the name.
+The write returns the full byte count. Truncating the file, including opening with
+`O_TRUNC`, leaves the name intact. An empty guest write returns 0 and leaves the name
+unchanged. On Linux an empty write to your own `comm` clears it.
+The kernel checks the writer on each nonempty write. Writing another process's `comm` fails
+with `EINVAL` even on an inherited descriptor. After reap, a write on a held descriptor
+fails with `ESRCH`. Every other entry stays read-only.
+
+Waffle shares one name across a process and its threads. A nonempty write to any live
+member’s `/proc/<pid>/task/<tid>/comm` renames the whole process and changes every
+member’s `comm`, `stat` and `status` view. Linux changes only the named thread. Writing
+a non-leader’s name on Linux leaves the process name unchanged.
 
 The machine-wide files follow Linux's layouts in `fs/proc/`: `uptime`, `loadavg`, `stat`,
 `meminfo` and `cpuinfo`, with `sys/kernel/pid_max` and `sys/kernel/osrelease`. Their numbers come
 from the following sources.
 
 - `uptime`, `stat`'s CPU lines and its `btime` use the same kernel clock as process start times,
-  so `ps` computes the same start from `btime` and a process's start ticks. Nothing measures CPU
-  use yet, so every CPU counts as idle since boot.
-- `loadavg` reports load averages of 0, and counts running and listed processes from the process
-  rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
-  has run a process for; pids are issued in order and never reused, so it never goes down.
+  so `ps` computes the same start from `btime` and a process's start ticks. Each process slot contributes
+  its active ticks to one virtual CPU, even after reap. The idle estimate subtracts those ticks
+  from that CPU's uptime. The total CPU line sums the per-CPU ticks.
+- `loadavg` samples runnable guest tasks every five seconds and reports the one-, five- and
+  fifteen-minute averages with Linux's exponential decay. A delayed sample uses the current
+  count for the elapsed intervals. The current numerator and `stat`'s `procs_running` count
+  each executing thread once. A synchronous wait, including a blocked network call, stops
+  that thread contributing to load. A guest reading these files waits for the filesystem
+  reply, so the running count can be zero even for the reader. An asynchronous adapter
+  waiting on a JavaScript promise still counts as runnable. A process with no active guest,
+  including a page-hosted command root, counts once in the denominator only. The last pid,
+  which `stat` also reports as `processes`, is the highest pid the kernel has run a process
+  for. The kernel issues pids in order and never reuses them.
 - `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
   per-process limit, not the host's memory.
-- `cpuinfo` and `stat` list one CPU, the count Waffle's libc `sysconf` reports, and `cpuinfo`
-  says nothing about it beyond its `processor` number.
-- `pid_max` is one past the largest pid the kernel issues. `osrelease` is `0.0.0`, the release
-  Waffle's libc `uname` reports.
+- The filesystem kernel reads `navigator.hardwareConcurrency` once at startup in both
+  browsers and Node. On Node 26 this equals `os.availableParallelism()`. `stat` lists one
+  `cpuN` row per processor after the aggregate row. Each `cpuinfo` block contains only the
+  `processor` number, starting at zero.
+- `pid_max` is one past the largest pid the kernel issues. `osrelease` reports `6.12.0`.
+
+The [Waffle libc profile](host-abi.md#libc-profile-imports) reads that CPU count for both
+`sysconf` processor queries and that release for `uname`. Plain Preview 1 links keep one CPU
+and release `0.0.0`. [Threaded programs](host-abi.md#threaded-program-imports) cannot import
+the profile yet.
 
 `pid_max` has Linux's mode 0644, but writing it fails with `EROFS`. The files Linux makes
 `seq_file`s fail `SEEK_END` with `EINVAL`; the two `sys/kernel` files seek from their size of 0.
@@ -338,8 +405,10 @@ A pid is never reused, so each `/proc/<pid>` entry belongs to one process for it
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
 up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
 `exec`, `/proc` keeps showing the old program until the new image binds its context. A render
-captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
-renders once more from a fresh capture, so a render never mixes two states of the process.
+captures the leader and its threads together. If either the leader or the membership changed
+while the kernel built the file, the kernel takes a fresh snapshot and renders it again.
+If all eight attempts race a change, the call returns `EAGAIN` so other filesystem requests
+can run.
 
 An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
 whole file, and every later read of that open file, ranged or not, serves the same bytes until the
@@ -347,12 +416,17 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
-every state of its process. While the process lives or is a zombie, the entry is owned by the
-process. A zombie's `cmdline`, `exe`, `fd` and `fd/N` used to fail with `ENOENT` and now stat
-too. An `fd/N` whose descriptor has closed reports size 0. Once the process is reaped, the entry
-keeps its kind and mode and reports root ownership and size 0, so `SEEK_END` on `cmdline`
-returns 0. A path lookup of a reaped pid fails with `ENOENT`.
+with `ESRCH`. A live lookup or stat refreshes the inode owner. A file, link or `task` directory held
+across reap keeps that owner and its mode. The `task` directory has two links once all threads
+are gone. The pid directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
+still reports size 0, so `SEEK_END` returns 0.
+
+An `exe` link reports size 0. A descriptor's `fd/N` link reports size 64 and mode
+0500 for read, 0300 for write, 0700 for both or 0000 for search only. Neither size
+measures the target. A held descriptor link keeps its size even after the descriptor
+closes or the process is reaped. Reading either held link fails with
+`ENOENT` for a zombie and `EACCES` after reap, following Linux 6.18. Linux 7.2 returns
+`ENOENT` in both cases. A fresh path lookup after reap fails with `ENOENT`.
 
 Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
 an offset other than where the last read stopped; Waffle serves the kept render for every offset
@@ -363,21 +437,22 @@ no read position beside the file offset.
 As on Linux, a `/proc/<pid>` file reports size 0: it has no length until it is rendered. Readers
 read to end of file, and a whole-file read returns the render, bounded by its own length rather
 than the reported size. `lseek` with `SEEK_END` follows Linux per file: `status`, a `seq_file`
-there, fails with `EINVAL`, while `cmdline` and the directories seek from their size of 0.
+there, fails with `EINVAL`, while `cmdline` and the directories seek from zero.
+The `fd` directory uses zero as its seek origin even when `stat` reports a descriptor
+count or the process has been reaped. Other files use their reported size unless they
+are sequence files, which reject `SEEK_END`.
 
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its
 parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's
-image between `clone` and `execve`. A fork child that exits without exec ran in a copy of its
-parent's image, so its zombie names that image's context: `status` shows the name and ids the parent
-had at the fork, also after the parent execs or exits, until the zombie is reaped. Unlike Linux,
-where the child keeps its own copy, a parent that changes its ids without exec changes the zombie's
-too, and the zombie shows the forking image's ids, not ids the child set before it exited. A spawned child whose parent has exited is not listed until the attach,
+image between `clone` and `execve`. A fork child that exits without exec keeps its own start time,
+name and ids until its parent reaps it. Changes to the parent's image or credentials leave the
+zombie's identity intact. A spawned child whose parent has exited is not listed until the attach,
 and a file opened in the window answers `ESRCH` if the parent exits before the attach: the only
 case where a live pid does. A new root is not listed until the owner binds its context. A read
 never waits for the attach. Once recorded, the program shows this way:
 
-- `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
+- `status` initially reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
   `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
   as `\n` and a backslash as `\\`, so a name cannot start a line of its own; other bytes print
   as they are.
@@ -391,8 +466,8 @@ never waits for the attach. Once recorded, the program shows this way:
 Until the program resolves, `readlink /proc/<pid>/exe` fails with `ENOENT` and `cmdline` holds
 the argv the spawn asked for, much as a Linux child shows its parent's image between `fork` and
 `execve`. The resolved record replaces the requested one whole, so a reader that sees `exe` also
-sees the resolved `cmdline`. Only the page that runs the process replaces it: `/proc` is
-read-only, and no request a guest can send changes another process's record or its own.
+sees the resolved `cmdline`. Only the page that runs the process can change its executable or argv.
+Writing `comm` leaves both intact.
 
 An embedder that runs its own guest as a root names that program with
 `adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
