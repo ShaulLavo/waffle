@@ -312,6 +312,19 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
         ORDINARY_ONLY,
     ),
     (
+        "public thread identity at start",
+        r#"(module
+            (import "env" "memory" (memory 1 2 shared))
+            (import "runtime_proc" "thread_id" (func $tid (result i32)))
+            (func $s (drop (call $tid))) (start $s))"#,
+        both(Rewritten),
+    ),
+    (
+        "wrong thread identity result",
+        r#"(module (import "runtime_proc" "thread_id" (func (result i64))))"#,
+        both(Refused("invalid runtime_proc.thread_id signature")),
+    ),
+    (
         "unknown runtime_proc import",
         r#"(module (import "runtime_proc" "nope" (func (result i32))))"#,
         both(Refused("unsupported runtime_proc import nope")),

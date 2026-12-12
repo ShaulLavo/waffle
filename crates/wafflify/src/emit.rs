@@ -749,6 +749,8 @@ struct Out {
 /// instrumented: the pass sizes each candidate as its bytes plus what instrumentation adds to it.
 #[derive(Clone, Copy)]
 pub struct Thresholds {
+    /// Only an already oversized input can exempt its normal body from the cutoff.
+    pub input_over_cutoff: bool,
     /// Split a copy whose body is over this many bytes.
     pub split_above: u32,
     /// Outline a resume body over this many bytes until every body is at most this size.
@@ -761,7 +763,7 @@ pub struct Thresholds {
     pub growth: Growth,
 }
 
-/// Attempts at outlining, each with a smaller budget, while a body is still over it.
+/// Total selections per body, including an optional final selection at the default limit.
 const OUTLINE_ATTEMPTS: u32 = 4;
 
 /// Emits one closure function, splitting its copy when the copy's encoded body is over the
@@ -923,15 +925,11 @@ fn function_with(
             measure: emitter.measure,
         })
     };
-    let frame = Frame {
-        merged: &plan.merged,
-        values: values.len(),
-        returns: ir.results.len(),
-    };
     let outlinable = values.len() <= outline::MAX_FUNCTION_VALUES;
     let budget = Budget {
         limit: thresholds.outline_above as usize,
         entry: thresholds.growth.entry as usize,
+        input_over_cutoff: thresholds.input_over_cutoff,
     };
     let mut outlined = Vec::new();
     let copy = emit(Body::Copy, &none, &[], false)?;
@@ -942,7 +940,7 @@ fn function_with(
         let resume = outline_body(
             &mut emit,
             Body::Resume,
-            (ir, &values, &frame),
+            (ir, &values, &plan.merged, &scratch),
             budget,
             &mut outlined,
         )?;
@@ -961,7 +959,7 @@ fn function_with(
         normal = outline_body(
             &mut emit,
             Body::Normal,
-            (ir, &values, &frame),
+            (ir, &values, &plan.merged, &scratch),
             budget,
             &mut outlined,
         )?;
@@ -987,12 +985,27 @@ type Emit<'a> = dyn FnMut(Body, &Outline, &[Range<usize>], bool) -> Result<Out, 
 struct Budget {
     limit: usize,
     entry: usize,
+    input_over_cutoff: bool,
 }
 
 impl Budget {
     /// The limit on what a body holds besides its entry.
     fn past_entry(&self) -> usize {
         self.limit.saturating_sub(self.entry)
+    }
+
+    /// Only use an otherwise idle attempt when a custom limit leaves no cut and the
+    /// best output still violates the cutoff. An already oversized normal body is exempt
+    /// before instrumentation. Its regions and every resume body are always subject to it.
+    fn after_no_cut(self, plain: Body, caller: &Patched, best: &OutlineCost) -> Option<usize> {
+        let default = crate::OUTLINE_ABOVE as usize;
+        if self.limit == 0 || self.limit >= default {
+            return None;
+        }
+        let exempt = plain == Body::Normal
+            && self.input_over_cutoff
+            && crate::transform::over_cutoff(caller.body.byte_len());
+        (best.over_cutoff > usize::from(exempt)).then_some(default.saturating_sub(self.entry))
     }
 }
 
@@ -1075,7 +1088,12 @@ impl OutlineCost {
 fn outline_body(
     emit: &mut Emit<'_>,
     plain: Body,
-    (ir, values, frame): (&FunctionIr<'_>, &[ValType], &Frame<'_>),
+    (ir, values, merged, scratch): (
+        &FunctionIr<'_>,
+        &[ValType],
+        &[bool],
+        &[wasm_encoder::ValType],
+    ),
     budget: Budget,
     outlined: &mut Vec<Outlined>,
 ) -> Result<Patched, RuntimeError> {
@@ -1089,11 +1107,22 @@ fn outline_body(
         measure.nests(ir, best.largest),
         "the measured arms don't nest in the emitted body"
     );
+    let frame = Frame::new(merged, values, &ir.results, scratch)?;
     let mut chosen = (first.body, Vec::new());
     let mut target = budget.past_entry();
+    let mut using_default = false;
     for _ in 0..OUTLINE_ATTEMPTS {
-        let outline = outline::select(ir, frame, &measure, target);
-        if outline.regions.is_empty() {
+        let outline = outline::select(ir, &frame, &measure, target, budget.limit == 0);
+        let no_cut = outline.regions.is_empty();
+        if no_cut
+            && !using_default
+            && let Some(next) = budget.after_no_cut(plain, &chosen.0, &best)
+        {
+            target = next;
+            using_default = true;
+            continue;
+        }
+        if no_cut {
             break;
         }
         let body = emit(plain, &outline, &[], false)?.body;
@@ -1113,7 +1142,7 @@ fn outline_body(
             chosen = (body, regions);
         }
         let smaller = target * 3 / 4;
-        if best.largest <= budget.limit || smaller == target {
+        if using_default || best.largest <= budget.limit || smaller == target {
             break;
         }
         target = smaller;
@@ -1269,7 +1298,11 @@ impl Emitter<'_, '_> {
         (node, arm, item): (u32, u32, usize),
         current: Item,
     ) -> Result<(), RuntimeError> {
-        self.mark(|measure, at| measure.items[node as usize][arm as usize][item] = at);
+        let ir = self.ir;
+        self.mark(|measure, at| {
+            measure.items[node as usize][arm as usize][item] = at;
+            measure.note_exits(ir, node, current, stack.len() - 1);
+        });
         let region = self.region_at(node, arm, item);
         let next = region.map_or(item + 1, |region| {
             self.outline.regions[region as usize].end as usize
@@ -1290,7 +1323,11 @@ impl Emitter<'_, '_> {
     /// The end of an arm: the next arm's `else`, or else the node's end, with a copy's implicit
     /// `else` and catch guard.
     fn end_arm(&mut self, stack: &mut Vec<(u32, u32, usize, bool)>, node: u32, arm: u32) {
-        self.mark(|measure, at| measure.arms[node as usize][arm as usize].1 = at);
+        let ir = self.ir;
+        self.mark(|measure, at| {
+            measure.arms[node as usize][arm as usize].1 = at;
+            measure.close_node(ir, node, stack.len() - 1);
+        });
         stack.pop();
         if (arm as usize) + 1 < self.ir.nodes[node as usize].arms.len() {
             self.ins(Instruction::Else);
@@ -1942,7 +1979,7 @@ impl Emitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutlineCost, Patched, compact_wins};
+    use super::{Body, Budget, OutlineCost, Patched, compact_wins};
     use wasm_encoder::Function;
 
     const CUTOFF: usize = crate::OPTIMIZING_TIER_MAX_BODY_BYTES as usize;
@@ -1955,6 +1992,37 @@ mod tests {
             cost.include(&body);
         }
         cost
+    }
+
+    #[test]
+    fn an_empty_selection_only_retries_a_breach_under_a_nonzero_custom_limit() {
+        let entry = 24;
+        let default = crate::OUTLINE_ABOVE as usize;
+        let budget = Budget {
+            entry,
+            limit: 1,
+            input_over_cutoff: true,
+        };
+        let mut body = Patched::plain(Function::new([]));
+        body.body.raw(core::iter::repeat_n(0, CUTOFF));
+        let over = OutlineCost::new(&body);
+        let target = Some(default - entry);
+        assert_eq!(budget.past_entry(), 0);
+        assert_eq!(budget.after_no_cut(Body::Resume, &body, &over), target);
+        assert_eq!(budget.after_no_cut(Body::Normal, &body, &over), None);
+        let region_over = cost(&[CUTOFF + 1, CUTOFF + 1]);
+        assert_eq!(
+            budget.after_no_cut(Body::Normal, &body, &region_over),
+            target
+        );
+        for limit in [0, default, default + 1] {
+            let request = Budget { limit, ..budget };
+            assert_eq!(request.after_no_cut(Body::Resume, &body, &over), None);
+        }
+        // A body that crosses the cutoff only after instrumentation is also a breach.
+        let mut pushed = Patched::plain(Function::new([]));
+        pushed.grown = CUTOFF;
+        assert_eq!(budget.after_no_cut(Body::Normal, &pushed, &over), target);
     }
 
     #[test]

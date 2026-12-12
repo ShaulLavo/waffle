@@ -1023,6 +1023,7 @@ impl Limits {
     fn of(&self, input_bytes: usize) -> emit::Thresholds {
         let compact = self.compact_captures_up_to;
         emit::Thresholds {
+            input_over_cutoff: over_cutoff(input_bytes),
             split_above: self.split_copies_above,
             outline_above: self.outline_above,
             compact_up_to: (input_bytes <= compact as usize).then_some(compact),
