@@ -11,6 +11,8 @@ same-file = "=1.0.6"
 walkdir = "=2.5.0"
 
 [profile.release]
+opt-level = "z"
+strip = "debuginfo"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
