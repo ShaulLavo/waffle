@@ -43,6 +43,10 @@ fn named(path: &syn::TypePath) -> String {
 }
 
 fn array_type(array: &syn::TypeArray) -> String {
+    if let syn::Expr::Path(path) = &array.len {
+        let name = path.path.get_ident().expect("expected a C array bound");
+        return format!("{}[{name}]", c_type(&array.elem));
+    }
     let syn::Expr::Lit(len) = &array.len else {
         panic!("expected array length")
     };
