@@ -169,3 +169,16 @@ test("a private fork child lists only its own task and validates the parent row"
     sid: 4,
   })
 })
+
+test("a private task file refreshes its caller's credentials and retains them after handback", async () => {
+  const env = await shell()
+  const { child, cancel } = subshell(env)
+  const path = encodeBytePath(`/proc/self/task/${CHILD}/comm`)
+  const file = await env.engine.openPath(path, { access: "read" }, child.caller)
+  cleanup.push(() => file.close())
+  const owner = { uid: 321, gid: 654 }
+  env.table.setCaller(CHILD_CONTEXT, { ...child.caller, ...owner })
+  expect(await file.stat()).toMatchObject(owner)
+  await cancel()
+  expect(await file.stat()).toMatchObject({ ...owner, size: 0n, mode: 0o644 })
+})

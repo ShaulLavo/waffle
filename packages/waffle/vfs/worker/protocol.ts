@@ -1,3 +1,4 @@
+import type { ExecSelection } from "../kernel/exec-successor.js"
 import type { WorkerLifetimeReply } from "../../core/worker-exit-lock.js"
 import type { LastRefDrop } from "../kernel/ofd.js"
 import type {
@@ -198,7 +199,8 @@ export const KernelRequestType = objectFreeze({
   SET_TTY_TABLE: "setTtyTable",
   SET_PROCESS_DIRECTORY: "setProcessDirectory",
   EXIT_PROCESS: "exitProcess",
-  SPAWN_FDS: "spawnFds",
+  RESERVE_EXEC: "reserveExec",
+  POPULATE_EXEC: "populateExec",
   ATTACH_SPAWNED_LANE: "attachSpawnedLane",
   PUBLISH_PROCESS: "publishProcess",
   PUBLISH_IMAGE: "publishImage",
@@ -344,26 +346,22 @@ export type KernelWorkerRequest =
       readonly context: number
       readonly retiresChildContextKey?: bigint
     }
-  /**
-   * Clone `fds` of live `sourceContext` into a new staged record pending under the sending port.
-   * The page's clone is always an exec successor, which keeps its source's task. A spawn names
-   * its child's task over the authority lane or, with no fds to clone, on the page's attach.
-   */
-  | {
+  /** The page reserves a same-task record, attaches its lane, then requests the snapshot. */
+  | (ExecSelection & {
       readonly id: number
-      readonly type: typeof KernelRequestType.SPAWN_FDS
+      readonly type: typeof KernelRequestType.RESERVE_EXEC
       readonly sourceContext: number
       readonly childContext: number
-      /** The program the child runs; absent, it keeps the source's. */
       readonly image?: ImageRecord
-      readonly fds: readonly number[]
-      readonly expectedIncarnations?: readonly number[]
-      /** The child fd each clone lands at; `0..n-1` in request order when absent. */
-      readonly targets?: readonly number[]
+    })
+  | {
+      readonly id: number
+      readonly type: typeof KernelRequestType.POPULATE_EXEC
+      readonly context: number
     }
   /**
    * Attach a spawned lane: `adopt` the pending record a spawn or exec staged, or `create` one for
-   * a context never used: a spawned child's, which runs for `task`, or an exec successor's.
+   * a spawned child whose context has never been used.
    */
   | {
       readonly id: number
@@ -374,7 +372,7 @@ export type KernelWorkerRequest =
       readonly doorbellPort: MessagePort
       readonly mode: "adopt" | "create"
       readonly sourceContext: number
-      /** The task a `create` record runs for; absent, it is the source's exec successor. */
+      /** Only a newly created spawn record takes a task here. */
       readonly task?: TaskBinding
       /** The program a `create` record runs; absent, it keeps the source's. */
       readonly image?: ImageRecord

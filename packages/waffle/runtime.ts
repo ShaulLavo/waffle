@@ -396,6 +396,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         const rawWasmLaunch = programLauncher(runtime)
         const rawWasmExecution: AdapterExecution = Object.freeze({
           kind: "guest",
+          preview1: true,
           launch: (context: ProcessContext) =>
             ownLaunch(() =>
               rawWasmLaunch(
@@ -524,6 +525,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     if (adapters.has(name)) throw new Error(`Adapter already registered: ${name}`)
     const execution: AdapterExecution = Object.freeze({
       kind,
+      ...(trustedLaunchers.has(launch) ? { preview1: true as const } : {}),
       launch: (context: ProcessContext) =>
         ownLaunch(() =>
           launch({ ...context, identity: createProcessIdentity(context, hostIdentity) }, service!),
@@ -592,8 +594,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           reap: (identity) => filesystem.reapProcess(identity),
           quiesce: (identity) => filesystem.quiesce(identity),
           releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-          stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets, image) =>
-            filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets, image),
+          reserveSuccessor: (...args) => filesystem.reserveSuccessor(...args),
           publishImage: (identity, argv, exePath) =>
             filesystem.publishImage(identity, argv, exePath),
           initProcessCwd: (identity, cwd, image) => filesystem.initProcessCwd(identity, cwd, image),

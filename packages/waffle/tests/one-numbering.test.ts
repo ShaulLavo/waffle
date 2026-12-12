@@ -67,6 +67,8 @@ const preview1 = guestModule("wasi_snapshot_preview1", [
     name: "path_open",
     parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
   },
+  { name: "path_create_directory", parameters: ["i32", "i32", "i32"] },
+  { name: "fd_readdir", parameters: ["i32", "i32", "i32", "i64", "i32"] },
   { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
   { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
   { name: "fd_close", parameters: ["i32"] },
@@ -328,6 +330,49 @@ test("T-I1: an eviction in B never closes A's slot, and a new incarnation rebind
     // Once A closes it, B's next use finds no slot.
     expect(a.call("fd_close", fd)).toBe(0)
     expect(readText(b, fd, 1).errno).toBe(WASI_EBADF)
+  })
+})
+
+/** One complete single-letter name and part of the next header, as a small libc buffer sees it. */
+function readScanEntry(lane: KernelLane, fd: number, cookie: bigint, expected: string): bigint {
+  const header = 24
+  const dots = cookie === 0n ? header * 2 + 3 : 0
+  const complete = dots + header + 1
+  const view = new DataView(lane.memory.buffer)
+  expect(lane.call("fd_readdir", fd, DATA, complete + 1, cookie, NBYTES)).toBe(0)
+  expect(view.getUint32(NBYTES, true)).toBeGreaterThanOrEqual(complete)
+  expect(view.getUint32(DATA + dots + 16, true)).toBe(1)
+  expect(String.fromCharCode(view.getUint8(DATA + dots + header))).toBe(expected)
+  return view.getBigUint64(DATA + dots, true)
+}
+
+test("fd_readdir resumes on a directory that reuses a slot closed by a sibling", () => {
+  withSiblingLanes((a, b) => {
+    expect(a.call("path_create_directory", 3, PATH_PTR, putPath(a, "scan"))).toBe(0)
+    for (const name of ["b", "c", "d"]) a.fs.writeFile(`/scan/${name}`, new Uint8Array())
+    const fd = pathOpen(a, 3, "scan", RIGHT_FD_READDIR | RIGHT_PATH_FILESTAT_GET)
+    expect(fd).toBe(4)
+    const old = a.wasi.descriptors.get(fd)?.resource
+    if (old?.kind !== NodeKinds.DIRECTORY) throw new Error("expected a directory")
+    const stale = readScanEntry(a, fd, 0n, "b")
+
+    // A still caches the old binding when the kernel gives it the same number again.
+    expect(b.call("fd_close", fd)).toBe(0)
+    expect(pathOpen(a, 3, "scan", RIGHT_FD_READDIR | RIGHT_PATH_FILESTAT_GET)).toBe(fd)
+    expect(a.fs.descriptorControl.inspectHandle(old.handle)).toBeUndefined()
+    expect(a.call("fd_readdir", fd, DATA, 64, stale, NBYTES)).toBe(EINVAL)
+    const first = readScanEntry(a, fd, 0n, "b")
+    const second = readScanEntry(a, fd, first, "c")
+
+    // Moving the descriptor preserves the scan, even if a new name sorts before its cookie.
+    const target = pathOpen(a, 3, "file")
+    expect(target).toBe(5)
+    expect(a.call("fd_renumber", fd, target)).toBe(0)
+    b.fs.writeFile("/scan/a", new Uint8Array())
+    const last = readScanEntry(a, target, second, "d")
+    expect(a.call("fd_readdir", target, DATA, 64, last, NBYTES)).toBe(0)
+    expect(new DataView(a.memory.buffer).getUint32(NBYTES, true)).toBe(0)
+    expect(a.call("fd_close", target)).toBe(0)
   })
 })
 

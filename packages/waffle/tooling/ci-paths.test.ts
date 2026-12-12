@@ -2008,6 +2008,8 @@ const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
   ".": ["test:browser", "programs:browser"],
   "packages/waffle": ["test:browser"],
 }
+const pthreadRunner = "packages/waffle/tests/pthread-conformance/runner.ts"
+
 /**
  * Directly launched runners that take their scratch from a variable of their own. Every other
  * runner needs STORAGE_SCRATCH_ROOT. An import closure cannot decide this: shared helpers such as
@@ -2015,6 +2017,7 @@ const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
  * runner's closure reaches it.
  */
 const ownScratchRoots: Readonly<Record<string, string>> = {
+  [pthreadRunner]: "PROCESS_SCRATCH_ROOT",
   "packages/waffle/tests/c-threads-runtime-browser-runner.ts": "PROCESS_SCRATCH_ROOT",
   "packages/waffle/tests/dns-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
   "packages/waffle/tests/fork-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
@@ -2073,8 +2076,8 @@ function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
 function scratchVariable(launch: BunLaunch): string | undefined {
   if (launch.file !== undefined) {
     const path = join(launch.cwd, launch.file)
-    if (!RUNNER_ENTRY.test(`/${path}`)) return undefined
-    return ownScratchRoots[path] ?? "STORAGE_SCRATCH_ROOT"
+    if (Object.hasOwn(ownScratchRoots, path)) return ownScratchRoots[path]
+    return RUNNER_ENTRY.test(`/${path}`) ? "STORAGE_SCRATCH_ROOT" : undefined
   }
   const suites = lifecycleSuites[launch.cwd] ?? []
   return launch.script !== undefined && suites.includes(launch.script)
@@ -2087,6 +2090,49 @@ function scratchVariables(step: Readonly<Record<string, unknown>>): string[] {
   return bunLaunches(step).flatMap((launch) => scratchVariable(launch) ?? [])
 }
 
+function workflowSteps() {
+  return Object.values(jobs).flatMap((job) => {
+    const jobSteps = record(job).steps
+    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
+  })
+}
+
+test("the pthread matrix selects the browser job for the native and Wasm fixture inputs", () => {
+  const sources = [
+    "packages/waffle/tests/pthread-conformance/fixture.h",
+    "packages/waffle/tests/pthread-conformance/sync.c",
+    "packages/waffle/tests/pthread-conformance/io.c",
+    "packages/waffle/tests/pthread-conformance/process.c",
+    "packages/waffle/tests/fixtures/libc-fixture.h",
+    "packages/waffle/scripts/build-wasi-libc.sh",
+    "packages/waffle/scripts/wasi-libc.json",
+  ]
+  const imports = importClosure([pthreadRunner], { dynamic: false })
+  expect(imports).toContain("packages/waffle/tests/pthread-conformance/page.ts")
+  expect(imports).toContain("packages/waffle/scripts/fixture-sysroot.ts")
+  for (const path of sources.concat(imports)) expect(selected("browser", path), path).toBe(true)
+})
+
+test("the pthread matrix runs once in browser-webkit with its installed SDK and engines", () => {
+  const runs = workflowSteps().filter((step) =>
+    bunLaunches(step).some(({ cwd, file }) => file && join(cwd, file) === pthreadRunner),
+  )
+  expect(runs).toHaveLength(1)
+  const step = runs[0]!
+  expect(step.run).toBe(`bun ${pthreadRunner}`)
+  expect(step.if).toBe("needs.artifacts.outputs.browser == 'true'")
+  expect(scratchVariables(step)).toEqual(["PROCESS_SCRATCH_ROOT"])
+  const index = browserWebkitSteps.indexOf(step)
+  expect(index).toBeGreaterThan(0)
+  const before = browserWebkitSteps.slice(0, index)
+  const sdk = before.find((item) => item.id === "sdk")
+  expect(record(sdk?.with).path).toBe("${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux")
+  expect(record(step.env).WASI_SDK_PATH).toBe(record(sdk?.with).path)
+  expect(before.some((item) => item.name === "Install pinned wasi-sdk 34")).toBe(true)
+  const install = before.find((item) => item.uses === "./.github/actions/playwright-browsers")
+  expect(record(install?.with).browsers).toBe("chromium firefox webkit")
+})
+
 test("browser suite steps keep their scratch under the runner's temp directory", () => {
   // String-based: the suites spawn their runners by path, so no import graph names them.
   for (const [directory, scripts] of Object.entries(lifecycleSuites)) {
@@ -2096,10 +2142,7 @@ test("browser suite steps keep their scratch under the runner's temp directory",
   }
   for (const path of Object.keys(ownScratchRoots))
     expect(existsSync(join(repoRoot, path)), path).toBe(true)
-  const steps = Object.values(jobs).flatMap((job) => {
-    const jobSteps = record(job).steps
-    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
-  })
+  const steps = workflowSteps()
   const storage = steps.filter((step) => scratchVariables(step).includes("STORAGE_SCRATCH_ROOT"))
   expect(storage.length).toBeGreaterThanOrEqual(3)
   for (const step of steps)

@@ -80,6 +80,44 @@ test("an exited thread leaves task immediately and an open file never follows a 
   await absent(`${TASK}/16`)
 })
 
+test("a held task file retains its refreshed owner while the task directory loses a link", async () => {
+  const { rows, leader, table, engine, absent } = await group()
+  const thread = rows.thread(leader, TID)
+  const path = `${TASK}/${TID}/status`
+  const open = () => engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER)
+  const tasks = await engine.openPath(
+    encodeBytePath(TASK),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  )
+  cleanup.push(() => tasks.close())
+  expect((await tasks.stat()).nlink).toBe(4n)
+  const first = await open()
+  cleanup.push(() => first.close())
+  table.setCaller(PID, { ...ROOT_CALLER, uid: 501, gid: 502 })
+  expect(await first.stat()).toMatchObject({ uid: 501, gid: 502 })
+  const owner = { uid: 503, gid: 504 }
+  table.setCaller(PID, { ...ROOT_CALLER, ...owner })
+  const last = await open()
+  cleanup.push(() => last.close())
+  expect(last.inode).toBe(first.inode)
+  rows.exit(thread)
+  await absent(path)
+  expect((await tasks.stat()).nlink).toBe(3n)
+  expect(await first.stat()).toMatchObject({ ...owner, mode: 0o444, size: 0n })
+  await first.close()
+  rows.reap(thread)
+  returnDirectoryProcess(thread)
+  table.setCaller(PID, { ...ROOT_CALLER, uid: 505, gid: 506 })
+  expect(await last.stat()).toMatchObject({ ...owner, mode: 0o444, size: 0n })
+  await expect(last.read(new Uint8Array(32))).rejects.toMatchObject({ errno: Errno.ESRCH })
+  const driver = engine.wasiOpsHost().getMount(last.mountId)!.driver
+  await last.close()
+  await expect(driver.getattr(ROOT_CALLER, last.inode)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  })
+})
+
 test("an exit and a creation during the context read invalidate the group capture", async () => {
   const { rows, leader, table } = await group()
   const source = new ProcfsSource(table)

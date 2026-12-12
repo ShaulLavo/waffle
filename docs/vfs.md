@@ -385,14 +385,15 @@ next read at offset 0. A shell reading `status` a byte at a time therefore sees 
 process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
 the open file and its render. To see the process again, seek back to 0 or open the file again.
 Once the process is reaped, the open file still finishes the render it holds; a new render fails
-with `ESRCH`. As Linux's `pid_getattr` does, `fstat` on an open `/proc/<pid>` entry answers in
-every state of its process. While the process lives or is a zombie, the entry is owned by the
-process. After reap, a held entry keeps its kind and mode and reports root
-ownership and size 0, so `SEEK_END` on `cmdline` returns 0.
+with `ESRCH`. A live lookup or stat refreshes the inode owner. A file or link held across reap
+keeps that owner and its mode. The pid
+directory falls back to root ownership, as in Linux's `pid_getattr`. A held `cmdline`
+still reports size 0, so `SEEK_END` returns 0.
 
-An `exe` link reports size 0. An open descriptor's `fd/N` link reports size 64 and mode
-0500 for read, 0300 for write or 0700 for both. Neither size measures the target.
-After close, a held descriptor link reports size 0. Reading either held link fails with
+An `exe` link reports size 0. A descriptor's `fd/N` link reports size 64 and mode
+0500 for read, 0300 for write, 0700 for both or 0000 for search only. Neither size
+measures the target. A held descriptor link keeps its size even after the descriptor
+closes or the process is reaped. Reading either held link fails with
 `ENOENT` for a zombie and `EACCES` after reap, following Linux 6.18. Linux 7.2 returns
 `ENOENT` in both cases. A fresh path lookup after reap fails with `ENOENT`.
 

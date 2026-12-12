@@ -91,11 +91,12 @@ async function fixture(options: FixtureOptions = {}) {
         async quiesce(filesystem) {
           await options.quiesce?.(filesystem)
         },
-        async stageSuccessor(source) {
+        async reserveSuccessor(source) {
           const identity = createFilesystemIdentity(source)
           return {
             identity,
             kernelFds: [],
+            populate: async () => undefined,
             publish() {},
             rollback: async () => {
               await options.rollbackSuccessor?.(identity)

@@ -168,6 +168,7 @@ import {
   requestSignal,
   SIGNAL_SEALED,
   signalMask,
+  snapshotForkExecSignals,
   type SpawnSignalInit,
   SignalAction,
 } from "./signals.js"
@@ -637,6 +638,46 @@ function unwindRowReservation(
   releaseUncommittedProcessRow(reserved.raw, pid)
 }
 
+/** A member can outlive its leader. A consuming wait can collect that leader even in
+ * the middle of this turn, so finish all tagged reads before changing the child's cells. */
+function inheritedSignalSets(
+  handle: DirectoryHandle,
+  parent: DirectoryCaller,
+  init?: SpawnSignalInit,
+) {
+  const member = parent?.processKind === "thread"
+  const source = member ? findDirectoryProcess(handle, parent.processIdentity.pid) : parent
+  if (!source) return
+  const state = source.signals.signalState
+  const inheritIgnored = init?.inheritIgnored
+  try {
+    if (inheritIgnored) return snapshotForkExecSignals(state)
+    return { signalMask: signalMask(state), signalIgnore: 0n }
+  } catch (error) {
+    if (!member || state.valid()) throw error
+    rethrowUnlessCollected(error)
+  }
+}
+
+/** Only leaders own catchable cells. Seal a member's unused range before publication. */
+function initializeRowSignals(
+  raw: BigInt64Array,
+  pid: number,
+  kind: ProcessKind,
+  handle: DirectoryHandle,
+  parent: DirectoryCaller,
+  init?: SpawnSignalInit,
+): void {
+  if (kind === "thread") return sealDirectorySignals(raw, pid)
+  const inherited = inheritedSignalSets(handle, parent, init)
+  initializeSpawnSignals(
+    cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
+    inherited?.signalMask ?? 0n,
+    init,
+    inherited?.signalIgnore,
+  )
+}
+
 function reserveDirectoryProcessIntent(
   handle: DirectoryHandle,
   pid: number,
@@ -705,14 +746,7 @@ function reserveDirectoryProcessIntent(
       groupMembership,
     )
     atomicsStore(raw, ProcessRow.OUTCOME, BigInt(pid) << 3n)
-    // The child's cells are initialized here, once: it inherits the mask before anyone can
-    // signal it, and adoption takes the published cells unchanged.
-    initializeSpawnSignals(
-      cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
-      liveParent ? signalMask(liveParent.signals.signalState) : 0n,
-      options?.signalInit,
-      liveParent?.signals.signalState,
-    )
+    initializeRowSignals(raw, pid, kind, handle, liveParent, options?.signalInit)
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent)
     storeRowContext(raw, pid, options?.contextKey)
@@ -846,7 +880,8 @@ function sealOneSignalCell(raw: BigInt64Array, index: number, pid: number, pidBi
 }
 function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
   const pidBits = BigIntConstructor(pid)
-  for (let index = 7; index <= 70; index++) sealOneSignalCell(raw, index, pid, pidBits)
+  for (let signal = 1; signal < SIGNAL_STATE_WORDS; signal++)
+    sealOneSignalCell(raw, ProcessRow.SIGNAL_STATE + signal, pid, pidBits)
 }
 export interface ConfirmDirectoryOptions {
   readonly autoReap?: boolean

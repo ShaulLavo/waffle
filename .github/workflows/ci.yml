@@ -105,6 +105,7 @@ jobs:
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
+              - "packages/waffle/programs/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
@@ -125,6 +126,8 @@ jobs:
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "tools/wasi-libc-install.ts"
               - "tools/program-build-tools.ts"
+              - "tools/program-derivation.ts"
+              - "tools/program-symbols.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -865,6 +868,7 @@ jobs:
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
+              - "packages/waffle/programs/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
@@ -885,6 +889,11 @@ jobs:
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "tools/wasi-libc-install.ts"
               - "tools/program-build-tools.ts"
+              - "tools/program-derivation.ts"
+              - "tools/program-fork-verifier.ts"
+              - "tools/program-fork-wasm.ts"
+              - "tools/program-optimize.ts"
+              - "tools/program-symbols.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -3265,6 +3274,12 @@ jobs:
           WASMTIME: wasmtime
           WASI_LIBC_FIXTURE_CACHE: ${{ runner.temp }}/libc-fixtures
           WASI_LIBC_SYSROOT_CACHE: ${{ runner.temp }}/libc-sysroot
+      - name: Compare pthreads with Linux in Bun, Chromium, Firefox and WebKit
+        if: needs.artifacts.outputs.browser == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun packages/waffle/tests/pthread-conformance/runner.ts
       - name: Escalate hung browser closes in the installed engines
         if: needs.artifacts.outputs.browser == 'true'
         working-directory: packages/waffle
@@ -3613,8 +3628,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.17"
-          STANDARDS_INTEGRITY: "sha512-pTafL0hpHMjaloLz+aDg+EdaxcTXikXo3/3ph1+0Ji2GkiieJF2WkEk/mey1+XZDuAe0J/TRWOZASzBK8w66fA=="
+          STANDARDS_VERSION: "0.2.19"
+          STANDARDS_INTEGRITY: "sha512-4cBMs1w8MzadvsdMgjk6qp+jpCdwZavjYZbzrcVfSqsxEcRNnGRlNrfweRaPF5EFBcZXz234ENFK1Rl8aW5LBQ=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"

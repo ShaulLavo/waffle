@@ -1878,20 +1878,15 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       // Register Root A (pid 10), spawn intermediate parent (pid 11) -> grandchild (pid 12)
       await host.handleRequest({ id: 2, type: "setTtyTable", context: 10, buffer: tableA })
       await host.handleRequest({ id: 3, type: "initProcessCwd", context: 10, cwd: "/" })
-      await host.handleRequest({
-        id: 4,
-        type: "spawnFds",
-        sourceContext: 10,
-        childContext: 11,
-        fds: [],
-      })
-      await host.handleRequest({
-        id: 5,
-        type: "spawnFds",
-        sourceContext: 11,
-        childContext: 12,
-        fds: [],
-      })
+      const epoch = 1
+      const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES)
+      Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, epoch)
+      const laneId = 500
+      const attached = await host.handleRequest({ id: 4, type: "attachAuthorityLane", laneId, sab })
+      expect(attached.response.ok).toBe(true)
+      const authority = new LaneKernel(sab, epoch)
+      await authority.spawnFds(10, 11, [], { taskPid: 11 })
+      await authority.spawnFds(11, 12, [], { taskPid: 12 })
 
       // Register Root B (pid 20) with colliding slot 0 / generation 1 (uid 2222)
       await host.handleRequest({ id: 6, type: "setTtyTable", context: 20, buffer: tableB })

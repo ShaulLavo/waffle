@@ -6,7 +6,7 @@ import type { ResolvedPath } from "../../core/filesystem.js"
 import {
   connectTestVfsIdentity,
   createTestVfsIdentity,
-  stageTestVfsSuccessor,
+  reserveTestVfsSuccessor,
 } from "../vfs-test-fs.js"
 import { revokeVfsIdentity, VfsRuntimeClient } from "../../vfs/runtime-bridge.js"
 import { rewriteInterrupts } from "../../interrupt/rewriter.js"
@@ -289,10 +289,10 @@ export async function runCommandCwdIntegration(
           })
           return connected.client
         },
-        async stageSuccessor(source, keptFds, cwd, _keptIncarnations, park) {
-          let successor: Awaited<ReturnType<typeof stageTestVfsSuccessor>>
+        async reserveSuccessor(source, selection, cwd, park) {
+          let successor: Awaited<ReturnType<typeof reserveTestVfsSuccessor>>
           try {
-            successor = await stageTestVfsSuccessor(source, keptFds, cwd, park?.sab)
+            successor = await reserveTestVfsSuccessor(source, selection, cwd, park?.sab)
           } catch (error) {
             park?.release()
             throw error

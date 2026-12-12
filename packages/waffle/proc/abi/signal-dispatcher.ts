@@ -36,7 +36,7 @@ export class SignalDispatcher implements SignalDispatcherHandle {
 
   /** Bind the guest's exported `__waffle_signal_dispatch` function right after instantiation. */
   bind(exportFn: unknown): void {
-    const takesSignals = this.options.signalClaim !== SignalClaim.PROCESS_WIDE
+    const takesSignals = (this.options.signalClaim ?? SignalClaim.MAIN) === SignalClaim.MAIN
     this.guestDispatch =
       takesSignals && typeof exportFn === "function" ? (exportFn as () => number) : undefined
   }
