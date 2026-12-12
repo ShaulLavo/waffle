@@ -463,13 +463,27 @@ export class PipeState {
       (total, ring) => total + (ring.owner !== 0 ? ring.available : 0),
     )
   }
-  /** Bytes in writer rings, staged by the relay (control word 4) and in delivery rings. Only the
-   * supervisor calls this directly: it is the one party that moves bytes between those places. */
+  /** Bytes in writer rings, staged by the relay and in delivery rings. Readers must validate
+   * the handoff generation because only the supervisor knows when these bytes are moving. */
   relayTotal(): number {
     return (
       this.queued() +
       Math.max(0, atomicsLoad(this.control, PipeControl.STAGED)) +
       ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
+    )
+  }
+  /** A reader can see the last close before the supervisor stops delivery. Check writers first
+   * so a final write cannot follow the byte count. A reopen or a move between rings invalidates
+   * the observation. A nonblocking read must never wait for the supervisor to finish a move. */
+  relayDrained(): boolean {
+    const handoff = atomicsLoad(this.handoff, 0)
+    if (handoff & 1) return false
+    const generation = atomicsLoad(this.control, PipeControl.GENERATION)
+    return (
+      this.eof() &&
+      this.relayTotal() === 0 &&
+      atomicsLoad(this.handoff, 0) === handoff &&
+      atomicsLoad(this.control, PipeControl.GENERATION) === generation
     )
   }
   /** `relayTotal` for `reader`, read as one snapshot. The generation word is odd while the
@@ -1107,7 +1121,10 @@ export class PipeEndpoint implements Stream {
       if (!this.live) return -PipeErrno.BADF
       const result = this.ring.read(chunks)
       if (result > 0) this.state.signal()
-      else if (result === -PipeErrno.AGAIN && this.ring.request(length(chunks))) this.state.signal()
+      if (result === -PipeErrno.AGAIN) {
+        if (this.state.relayDrained()) return 0
+        if (this.ring.request(length(chunks))) this.state.signal()
+      }
       return result
     } finally {
       this.ring.leave()
@@ -1152,7 +1169,9 @@ export class PipeEndpoint implements Stream {
     }
     const nbytes = this.state.relay ? this.state.relayAvailable(this) : this.state.queued()
     if (nbytes < 0) return this.closedReadiness()
-    const hangup = this.state.relay ? this.ring.closed : this.state.eof()
+    const hangup = this.state.relay
+      ? this.ring.closed || (nbytes === 0 && this.state.relayDrained())
+      : this.state.eof()
     return { readable: nbytes > 0 || hangup, writable: false, hangup, nbytes }
   }
   private closedReadiness(): Readiness {
