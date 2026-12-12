@@ -44,8 +44,13 @@ export async function stageLibrary(directory: string) {
   await cp(join(source, sources, "library"), library, { recursive: true })
   await cp(join(library, "vendor/libc-0.2.189"), libc, { recursive: true })
   const patch = (name: string) => join(import.meta.dir, name)
-  await runOwned(["git", "apply", patch("libc.patch")], { cwd: libc })
-  await runOwned(["git", "apply", patch("library.patch"), patch("std.patch")], { cwd: library })
+  // If the temporary directory is inside a checkout, Git would silently skip unrelated paths.
+  const env = { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: sdk }
+  await runOwned(["git", "apply", patch("libc.patch")], { cwd: libc, env })
+  await runOwned(["git", "apply", patch("library.patch"), patch("std.patch")], {
+    cwd: library,
+    env,
+  })
   // Calling Cargo through rustup can put the original driver ahead of the staged copy.
   return { cargo: join(source, "bin/cargo"), rustc: join(sdk, "bin/rustc"), libc }
 }

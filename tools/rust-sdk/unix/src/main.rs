@@ -30,6 +30,8 @@ static CONSTRUCTOR: extern "C" fn() = record_cwd;
 fn main() -> io::Result<()> {
     assert_eq!(env::consts::FAMILY, "unix");
     assert_eq!(env::consts::OS, "waffle");
+    assert_eq!(env::consts::EXE_SUFFIX, "");
+    assert_eq!(env::consts::EXE_EXTENSION, "");
     assert_eq!(
         INITIAL_CWD.get().unwrap().as_deref().unwrap(),
         Path::new(WORK)

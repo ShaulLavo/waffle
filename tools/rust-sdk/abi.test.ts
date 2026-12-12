@@ -1,5 +1,5 @@
 import { withCommand } from "./command.ts"
-import assert from "node:assert/strict"
+import { checkNegativeControls } from "./abi-controls.ts"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -45,13 +45,22 @@ async function buildAbi(
     cwd: join(import.meta.dir, "abi"),
     env: { ...env, RUSTC: sdk.rustc, WAFFLE_LIBC_SOURCE: sdk.libc },
   }
-  for (const profile of ["debug", "release"]) {
+  for (const profile of ["release", "debug"]) {
     await runOwned(profile === "debug" ? build : build.concat("--release"), project)
     await verifyLink(map, lib)
     const bytes = new Uint8Array(
       await readFile(join(directory, "target", stem, profile, "waffle-libc-abi.wasm")),
     )
     await checkAbi(bytes)
+    if (profile === "debug" && target !== WASI_THREADS_TARGET)
+      await checkNegativeControls({
+        project,
+        build,
+        lib,
+        sdk,
+        bytes,
+        output: join(directory, "target", stem, profile, "waffle-libc-abi.wasm"),
+      })
   }
 }
 

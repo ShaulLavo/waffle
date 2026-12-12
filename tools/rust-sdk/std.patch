@@ -170,8 +170,8 @@ index b14160c..c8a1b2a 100644
 +    pub const DLL_PREFIX: &str = "";
 +    pub const DLL_SUFFIX: &str = ".wasm";
 +    pub const DLL_EXTENSION: &str = "wasm";
-+    pub const EXE_SUFFIX: &str = ".wasm";
-+    pub const EXE_EXTENSION: &str = "wasm";
++    pub const EXE_SUFFIX: &str = "";
++    pub const EXE_EXTENSION: &str = "";
 +}
 +
 +#[cfg(all(target_family = "wasm", not(unix)))]
