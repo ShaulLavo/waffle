@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs"
+import { copyFileSync, existsSync } from "node:fs"
 import { join } from "node:path"
+import { prepareWafflify, WAFFLIFY_ASSETS } from "./tooling/program-tools-package.js"
 
 const root = import.meta.dir
 if (typeof Bun.Transpiler !== "function") {
@@ -8,9 +9,13 @@ if (typeof Bun.Transpiler !== "function") {
   )
 }
 const { buildNodeModules } = await import("./build")
+prepareWafflify(root)
 await buildNodeModules(root)
+for (const asset of [WAFFLIFY_ASSETS.module, WAFFLIFY_ASSETS.checksum])
+  copyFileSync(join(root, "interrupt", asset), join(root, "dist/interrupt", asset))
 const required = [
   "dist/index.js",
+  `dist/interrupt/${WAFFLIFY_ASSETS.module}`,
   "tooling/program/program-build-tools.ts",
   "dist/tooling/program/program-build-tools.js",
   "dist/browser/net/network.wasm",
