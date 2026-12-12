@@ -7,9 +7,14 @@ import {
   stampTtyTableBootTimeOnce,
   TTY_TABLE_BYTES,
   TTY_TABLE_SLOT_WORDS,
+  TTY_GROUP_OFFSET,
 } from "../../core/tty-table-boot.js"
+import { packedControl } from "../../core/control/cells.js"
 import { allocateSharedControl } from "../../memory/control.ts"
 import {
+  BigInt64ArrayConstructor,
+  NumberConstructor,
+  bigIntAsIntN,
   atomicsAdd,
   atomicsLoad,
   atomicsNotify,
@@ -305,7 +310,8 @@ export function decodeWinsize(src: Uint8Array): TtyWinsize {
 }
 
 /**
- * Shared `TtyTable` layout: 64 cache-line-aligned slots (16 int32 words = 64 B each, 4 KiB total).
+ * Shared `TtyTable` layout: 64 cache-line-aligned slots (64 B each), then one 64-bit
+ * session and foreground group per slot. The latter changes independently of I/O readiness.
  * The process owner is the sole writer; guests and devfs read coherently via word 0's seqlock.
  */
 const SLOT_WORDS = TTY_TABLE_SLOT_WORDS
@@ -406,11 +412,16 @@ function checkedSlot(slot: number): number {
 export class TtyTableWriter {
   readonly buffer: SharedArrayBuffer
   private readonly words: Int32Array
+  private readonly groups: BigInt64Array
   private readonly onSlotNotify: (() => void) | undefined
   constructor(buffer: SharedArrayBuffer, onSlotNotify?: () => void) {
     this.words = checkedTtyTable(buffer)
+    this.groups = new BigInt64ArrayConstructor(buffer, TTY_GROUP_OFFSET, MAX_PTYS)
     this.buffer = buffer
     this.onSlotNotify = onSlotNotify
+  }
+  publishForeground(slot: number, sid: number, pgid: number): void {
+    atomicsStore(this.groups, checkedSlot(slot), packedControl(sid, pgid))
   }
   publish(slot: number, state: TtySlotPublish): void {
     const base = checkedSlot(slot) * SLOT_WORDS
@@ -486,8 +497,10 @@ const DEAD_READINESS: Readiness = objectFreeze({
 export class TtyTableView {
   readonly buffer: SharedArrayBuffer
   private readonly words: Int32Array
+  private readonly groups: BigInt64Array
   constructor(buffer: SharedArrayBuffer) {
     this.words = checkedTtyTable(buffer)
+    this.groups = new BigInt64ArrayConstructor(buffer, TTY_GROUP_OFFSET, MAX_PTYS)
     this.buffer = buffer
   }
   get bootTimeNs(): bigint {
@@ -497,6 +510,13 @@ export class TtyTableView {
     const base = checkedSlot(slot) * SLOT_WORDS
     const word = base + (role === TtyRole.MASTER ? W_MASTER_NOTIFY : W_SLAVE_NOTIFY)
     return typedArraySubarray(this.words, word, word + 1)
+  }
+  /** A recycled slot under a different session never supplies the former session's tpgid. */
+  foregroundGroup(slot: number, sid: number): number | undefined {
+    const word = atomicsLoad(this.groups, checkedSlot(slot))
+    if (NumberConstructor(word >> 32n) !== sid) return undefined
+    const group = NumberConstructor(bigIntAsIntN(32, word))
+    return group > 0 ? group : undefined
   }
   readSlot(slot: number): TtySlotSnapshot {
     const base = checkedSlot(slot) * SLOT_WORDS
