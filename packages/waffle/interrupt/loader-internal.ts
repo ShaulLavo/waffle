@@ -880,15 +880,40 @@ async function compileEntry(
   return { ...verified.value, module: compiled.value }
 }
 
+let store: AdmittedModuleStore | null | undefined
 let modules: InterruptModuleCache | undefined
+
+/** Cache even an unavailable result. Every backend in this realm shares one mutation queue. */
+export function realmAdmittedStore(create = cacheStorageAdmittedStore): AdmittedModuleStore | null {
+  if (store === undefined) store = create()
+  return store
+}
+
+/** The runtime owns this binding. Its cache must never retain a previous page's ledger. */
+export interface WafflifyBinding {
+  readonly reservations: WafflifyPage["reservations"]
+  cache?: InterruptModuleCache
+}
+
+function compiler(binding?: WafflifyBinding): InterruptModuleCache {
+  if (!binding) return (modules ??= new InterruptModuleCache(16, realmAdmittedStore()))
+  return (binding.cache ??= new InterruptModuleCache(
+    16,
+    realmAdmittedStore(),
+    {},
+    {
+      wafflify: { reservations: binding.reservations },
+    },
+  ))
+}
+
 /** Called through the existing lazy loader import, not on the synchronous spawn path. */
 export function compileInterruptible(
   bytes: Uint8Array,
   profile: InterruptRewriteProfile = InterruptProfile.Ordinary,
   options?: InterruptCompileOptions,
 ): Promise<WebAssembly.Module> {
-  modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore())
-  return modules.compile(bytes, profile, options)
+  return compiler().compile(bytes, profile, options)
 }
 
 /** Internal runtime path that reserves active budget before taking a private snapshot. */
@@ -898,9 +923,9 @@ export function compileInterruptibleOwned(
     | InterruptRewriteProfile
     | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile) = InterruptProfile.Ordinary,
   options?: OwnedCompileOptions,
+  binding?: WafflifyBinding,
 ): Promise<WebAssembly.Module> {
-  modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore())
-  return modules[compileOwned](bytes, profileOrResolver, options)
+  return compiler(binding)[compileOwned](bytes, profileOrResolver, options)
 }
 
 /** Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget. */
@@ -912,9 +937,15 @@ export function compileInterruptibleRevision(
     bytes: Uint8Array<ArrayBuffer>,
   ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
   options?: RevisionCompileOptions,
+  binding?: WafflifyBinding,
 ): Promise<WebAssembly.Module> {
-  modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore())
-  return modules.compileRevision(revisionKey, sourceBytes, readOwned, resolveProfile, options)
+  return compiler(binding).compileRevision(
+    revisionKey,
+    sourceBytes,
+    readOwned,
+    resolveProfile,
+    options,
+  )
 }
 
 export { programStage } from "./admitted-store.js"

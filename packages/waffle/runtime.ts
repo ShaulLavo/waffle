@@ -289,6 +289,15 @@ function stopFailures(results: readonly PromiseSettledResult<void>[]): unknown[]
 
 /** The page is the sole owner. Duplicate bundles share only the guard, not a service locator. */
 export function createRuntime(options: RuntimeOptions = {}): Runtime {
+  return constructRuntime(options, false)
+}
+
+/** Internal comparison entry only. Never read a compiler choice from public options. */
+export function createWafflifyTestRuntime(options: RuntimeOptions = {}): Runtime {
+  return constructRuntime(options, true)
+}
+
+function constructRuntime(options: RuntimeOptions, useWafflify: boolean): Runtime {
   const observeOperations = options.observeOperations === true
   // Read once: the hand-out latch and the hand-out itself must see the same embedder code.
   const { processHost } = options
@@ -383,6 +392,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return abandonConstruction(error)
     }
   }
+  const compiler = useWafflify ? { reservations: { admit: reservations.admit } } : undefined
   const adapters = new Map<string, AdapterExecution>()
   const bindings = new ExecutableBindingStore<RegisteredExecutable | ScriptExecutable>({
     statFileIdentity: (path) => filesystem.statFileIdentity(path),
@@ -419,7 +429,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             )
           },
           probe: (path, cwdContext) => filesystem.probeExecutable(path, cwdContext),
-          compileRawWasm: (lease) => compileLeasedWasm(lease, assertLive),
+          compileRawWasm: (lease) => compileLeasedWasm(lease, assertLive, compiler),
         })
         return registry
       },
@@ -476,6 +486,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     assertLive,
   })
   const buildProgramDefinition = createProgramDefinitions({
+    compiler,
     assertLive,
     adapters,
     hasPath: (path) => bindings.hasPath(path),
