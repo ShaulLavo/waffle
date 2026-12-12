@@ -225,6 +225,20 @@ test("the step scan follows package scripts and package imports to the family in
   expect(staged.toSorted()).toEqual(Array.from(stagedFamilyIndexes.values()).toSorted())
 })
 
+test("Python's install export loads the staged index but its payload export does not", () => {
+  const caller = "packages/python/test/qualification.ts"
+  const install = "packages/python/src/install.ts"
+  const payload = "packages/python/src/python-payload.ts"
+  expect(resolveImport(caller, "@waffle-os/python/install")).toBe(install)
+  expect(resolveImport(caller, "@waffle-os/python/payload")).toBe(payload)
+  const early = (file: string) =>
+    unstagedLoads("browser-webkit", [{ name: "Early", run: `bun ${file}` }])
+  expect(early(install)).toEqual([
+    'browser-webkit: "Early" loads the python index before it is staged',
+  ])
+  expect(early(payload)).toEqual([])
+})
+
 test("every CI step that loads a family index runs after the family is staged", () => {
   for (const [job, families] of Object.entries(stagingSteps)) {
     const names = list(record(jobs[job]).steps).map((step) => String(step.name ?? ""))
