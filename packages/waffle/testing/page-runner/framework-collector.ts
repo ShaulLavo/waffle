@@ -33,21 +33,14 @@ export type FrameworkDocument = {
   pending: number | null
 }
 function task(value: unknown): value is FrameworkTask {
-  return (
-    record(value) &&
-    typeof value.id === "string" &&
-    Boolean(value.id) &&
-    (value.parentId === null || typeof value.parentId === "string") &&
-    typeof value.type === "string" &&
-    ["test", "suite", "file"].includes(value.type) &&
-    typeof value.file === "string" &&
-    typeof value.fullName === "string" &&
-    typeof value.mode === "string" &&
-    typeof value.timeoutMs === "number" &&
-    Number.isFinite(value.timeoutMs) &&
-    typeof value.retries === "number" &&
-    Number.isSafeInteger(value.retries)
-  )
+  if (!record(value) || typeof value.id !== "string" || !value.id) return false
+  if (value.parentId !== null && typeof value.parentId !== "string") return false
+  if (typeof value.type !== "string" || !["test", "suite", "file"].includes(value.type))
+    return false
+  if (typeof value.file !== "string" || typeof value.fullName !== "string") return false
+  if (typeof value.mode !== "string") return false
+  if (typeof value.timeoutMs !== "number" || !Number.isFinite(value.timeoutMs)) return false
+  return typeof value.retries === "number" && Number.isSafeInteger(value.retries)
 }
 function update(value: unknown): value is FrameworkUpdate {
   return (

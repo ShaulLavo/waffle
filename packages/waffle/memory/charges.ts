@@ -1,3 +1,4 @@
+import { PAGE_BYTES } from "./wasm-pages.js"
 import type { MemoryDeclaration } from "./declarations.js"
 import type { ReservedBytes, SharedMemoryPlatform, WasmPages } from "./platform.js"
 import type { ChargeState, SharedGuestMemoryShape } from "./shared-guest.js"
@@ -7,7 +8,6 @@ import type { ChargeState, SharedGuestMemoryShape } from "./shared-guest.js"
 // whole `maxByteLength` and a shared memory's whole maximum, so a shape counts at its declared
 // maximum, never at its current length or initial pages.
 
-export const PAGE_BYTES = 65_536
 export type BufferShape =
   | { readonly kind: "fixed-buffer"; readonly length: ReservedBytes }
   | { readonly kind: "growable-buffer"; readonly initial: number; readonly maximum: ReservedBytes }
