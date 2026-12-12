@@ -42,6 +42,7 @@ import {
   WORD_WATCH_KICK_ARMED,
 } from "../../vfs/transport/lane-layout.js"
 import { guestModule } from "./publication-wasm.js"
+import { GateState, OpenGate } from "./sibling-open-gate.js"
 
 const wasiSocketModule = guestModule("wasi_snapshot_preview1", [
   { name: "fd_close", parameters: ["i32"] },
@@ -217,7 +218,7 @@ export type SocketWorkerCommandBody =
       readonly directoryWake: SharedArrayBuffer
       readonly directoryWakeByteOffset: number
       readonly laneSab: SharedArrayBuffer
-      readonly readySab: SharedArrayBuffer
+      readonly gate: Int32Array<SharedArrayBuffer>
       readonly timeoutMs: number
     }
   | { readonly op: "dispose" }
@@ -819,7 +820,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       const watchSeqIndex = WORD_WATCH_CELLS_BASE + WATCH_CELL_SEQ
       const watchBefore = Atomics.load(ctrl, watchSeqIndex)
       const dirWake = new Int32Array(cmd.directoryWake, cmd.directoryWakeByteOffset, 1)
-      const readyCell = new Int32Array(cmd.readySab, 0, 1)
+      const { gate } = cmd
       // The ABI's optional directory-watch readiness hook, which the kernel client does not define.
       const watched: VfsRuntimeClient & { readiness?: () => { ready: boolean } } = e.fs
       watched.readiness = () => ({ ready: Atomics.load(ctrl, watchSeqIndex) !== watchBefore })
@@ -837,7 +838,10 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
           armedDuringWait = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === 1
-          Atomics.store(readyCell, 0, 1)
+          Atomics.store(gate, OpenGate.READY, GateState.OPEN)
+          Atomics.notify(gate, OpenGate.READY)
+          const release = Atomics.wait(gate, OpenGate.GO, GateState.CLOSED, cmd.timeoutMs)
+          if (release === "timed-out") throw new Error("mixed watch poll gate timed out")
           waitResult = controlWait(word, 0, expected, ms)
         },
       })

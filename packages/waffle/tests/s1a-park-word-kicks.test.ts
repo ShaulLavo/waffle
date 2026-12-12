@@ -98,6 +98,7 @@ import { groupLinkProgram } from "./fixtures/group-link-program.js"
 import { createNetHarness } from "./fixtures/n1-socket-harness.js"
 import { compileWat } from "./fixtures/preview1-runtime.js"
 import { guestModule } from "./fixtures/publication-wasm.js"
+import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js"
 
 const cleanups: (() => void | Promise<void>)[] = []
 const ignoreError = () => {}
@@ -669,8 +670,9 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
 
     const parkSab = new SharedArrayBuffer(4)
     const worker = await harness.spawnWorker({ parkSab })
-    const readySab = new SharedArrayBuffer(4)
-    const readyCell = new Int32Array(readySab)
+    const timeoutMs = 10_000
+    const gate = new Int32Array(new SharedArrayBuffer(OpenGate.WORDS * Int32Array.BYTES_PER_ELEMENT))
+    const entered = Atomics.waitAsync(gate, OpenGate.READY, GateState.CLOSED, timeoutMs)
     const dirWake = workerProcessState(transport).wake
     const pollCall = worker.call<{
       count: number
@@ -686,12 +688,22 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
       directoryWake: dirWake.buffer as SharedArrayBuffer,
       directoryWakeByteOffset: dirWake.byteOffset,
       laneSab: worker.identity.sab,
-      readySab,
-      timeoutMs: 5_000,
+      gate,
+      timeoutMs,
     })
 
-    await waitUntil(() => Atomics.load(readyCell, 0) === 1, "mixed watch poll entered wait")
-    await harness.fs.writeFile("/watched/a.txt", new Uint8Array([65]))
+    try {
+      expect(await Promise.race([entered.value, pollCall])).toBe("ok")
+      const before = Atomics.load(dirWake, 0)
+      const parked = Atomics.waitAsync(dirWake, 0, before, timeoutMs)
+      expect(parked.async).toBe(true)
+      await harness.fs.writeFile("/watched/a.txt", new Uint8Array([65]))
+      expect(await parked.value).toBe("ok")
+      expect(Atomics.load(dirWake, 0)).not.toBe(before)
+    } finally {
+      Atomics.store(gate, OpenGate.GO, GateState.OPEN)
+      Atomics.notify(gate, OpenGate.GO)
+    }
 
     const res = await pollCall
     expect(res.count).toBe(1)
@@ -700,7 +712,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     expect(res.waitResult).toBe("ok")
     expect(res.watchSeqAfter).toBeGreaterThan(res.watchSeqBefore)
     expect(res.kickArmedAfter).toBe(0)
-  })
+  }, 30_000)
 })
 
 describe("S1a: Idle socket polls park cleanly on threadPark and socket detach wakes externalPollWake", () => {
