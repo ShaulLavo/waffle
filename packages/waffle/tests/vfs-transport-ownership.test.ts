@@ -1,3 +1,4 @@
+import { PROCFS_OPTIONS } from "./fixtures/ephemeral-mounts.js"
 import {
   activeScratchBytes,
   closeProcess,
@@ -68,11 +69,6 @@ import {
   loadI64,
   storeI64,
 } from "../vfs/transport/lane-layout.js"
-import { workerClock } from "../vfs/kernel/kernel-clock.js"
-import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
-
-/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
-const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -562,6 +558,9 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         setComm: () => {
           throw new Error("unexpected comm write")
         },
+        cpuTicks: (cpus) => Array<number>(cpus).fill(0),
+        loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 42
@@ -579,6 +578,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
                 cmdline: enc.encode("sh"),
                 exePath: enc.encode("/bin/sh"),
                 memoryPages: 0,
+                userTicks: 0,
+                childTicks: 0,
                 terminal: undefined,
                 started: 0,
                 fds: [],

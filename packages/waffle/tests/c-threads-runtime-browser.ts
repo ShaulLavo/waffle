@@ -1,3 +1,4 @@
+import type { RuntimeFilesystem } from "../runtime/capabilities.js"
 import { checkMovedNote, cwdHandshake } from "./threads-runtime-cwd.js"
 import { inspectThreadSource } from "../memory/declarations.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
@@ -7,9 +8,9 @@ import { ThreadImageWorkers } from "./threads-runtime-images.js"
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested"
 export const cThreadArtifactSha256 =
-  "7568399b5760c2caacc7ec8d7ceffb5a03c20af72ca260df0c37b09dd6e75d6a"
+  "7ed935fc8e8378595bd45e12c46b6bd3ae2ad7d2b61628f45142c8fc61e91ea8"
 export const cThreadReceiptSha256 =
-  "07fca5ec97f4261d74c38b63a9f9e0502492d0ca21d40a801564fd0c9cd42cd3"
+  "50a421bb576628a58ec1366bfe9c600cc35a8ad4f3d86556801a01344201ddea"
 const EXECUTABLE = "/bin/c-threads"
 const PAGE = 65_536
 const BACKING = {
@@ -116,6 +117,21 @@ function controlDebt(before: DebtView, after: DebtView) {
   return { passed, controlDebts: controlDebts.map((holder) => holder.declaredBytes) }
 }
 
+async function pairOptions(fs: RuntimeFilesystem) {
+  const decoder = new TextDecoder()
+  const cpuinfo = decoder.decode(await fs.readFile("/proc/cpuinfo"))
+  const stat = decoder.decode(await fs.readFile("/proc/stat"))
+  const release = decoder.decode(await fs.readFile("/proc/sys/kernel/osrelease")).trim()
+  const cpus = navigator.hardwareConcurrency
+  check(cpuinfo.match(/^processor\s*:/gm)?.length === cpus, "cpuinfo disagrees with host")
+  check(stat.match(/^cpu[0-9]+ /gm)?.length === cpus, "stat disagrees with host")
+  check(release.length > 0, "empty procfs release")
+  return {
+    ...(await cwdHandshake(fs)),
+    env: { WAFFLE_TEST_CPUS: String(cpus), WAFFLE_TEST_RELEASE: release },
+  }
+}
+
 /** The retained C artifact runs through the default launcher: registry, admission and spawn. */
 export async function runCThreadsRuntime(
   source: Uint8Array<ArrayBuffer>,
@@ -146,7 +162,7 @@ export async function runCThreadsRuntime(
     ])
     const pair = selected === "pair"
     const processes = pair ? 2 : 1
-    const options = pair ? await cwdHandshake(runtime.filesystem) : {}
+    const options = pair ? await pairOptions(runtime.filesystem) : {}
     const result = await bounded(
       runtime.spawn(EXECUTABLE, [selected], options).result,
       "C Runtime exit deadline",

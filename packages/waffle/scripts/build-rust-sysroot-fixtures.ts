@@ -137,6 +137,7 @@ const threadsFixture: FixtureSpec = {
     "wasi_snapshot_preview1.sched_yield:function",
     "wasi.thread-spawn:function",
     "runtime_proc.cwd:function",
+    "runtime_fs.nprocessors:function",
     "runtime_fs.path_open_mode:function",
     "runtime_fs.fd_filestat_ext:function",
     "runtime_fs.path_filestat_ext:function",

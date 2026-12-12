@@ -7,6 +7,7 @@ export {
   atomicsExchange,
   atomicsNotify,
   atomicsWait,
+  observeWorkerParks,
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
   numberIsSafeInteger,

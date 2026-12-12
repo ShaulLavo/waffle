@@ -53,6 +53,8 @@ const linkObjects = [
 export const C_THREAD_FIXTURE_IMPORTS = [
   "env.memory:memory",
   "runtime_proc.cwd:function",
+  "runtime_fs.nprocessors:function",
+  "runtime_fs.uname_release:function",
   "runtime_fs.path_open_mode:function",
   "runtime_fs.path_filestat_ext:function",
   "runtime_fs.chdir:function",
@@ -67,6 +69,8 @@ export const C_THREAD_FIXTURE_IMPORTS = [
   "runtime_proc.release_start_status:function",
   "wasi_snapshot_preview1.args_get:function",
   "wasi_snapshot_preview1.args_sizes_get:function",
+  "wasi_snapshot_preview1.environ_get:function",
+  "wasi_snapshot_preview1.environ_sizes_get:function",
   "wasi_snapshot_preview1.clock_time_get:function",
   "wasi_snapshot_preview1.fd_close:function",
   "wasi_snapshot_preview1.fd_fdstat_get:function",

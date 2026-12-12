@@ -50,3 +50,45 @@ For each change, compare a C program's normalized observations on Linux and Waff
 capture invalidation and reuse, and verify the charged allocation. Run the package quality,
 unit, program and libc checks and compare runtime sizes. Keep new work off unchanged memory
 samples. No separate polling loop for process memory.
+
+## CPU time and load
+
+Each executing image measures active wall time between entry, synchronous waits and exit. A
+dedicated word extends its charged park lane. The image publishes cumulative ticks and rings
+the existing doorbell only on a change. The process owner reads each sample during its lane
+scan and once at retirement. It adds only the unreported delta, so threads and successive
+images contribute to one process. Each process slot also carries its lifetime total across
+reuse. Procfs folds those totals by slot into CPU counters and saves them when a root leaves.
+There is no reliable way to split time inside the engine from time in the kernel. Report the
+estimate as user time and leave system time at zero.
+
+Only a consuming wait credits the original live parent. The collector takes the child's totals
+before claiming the row and adds them only if it wins. A peek, automatic removal and orphan
+cleanup earn no credit. This follows Linux's
+[wait_task_zombie](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/kernel/exit.c)
+and gVisor's joined child accounting. The kernel samples runnable rows every five seconds while
+directories are mapped. The decay periods follow
+[Linux loadavg.c](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/kernel/sched/loadavg.c).
+Exercise missing and duplicate samples, exec, thread exit, reaping, orphan cleanup, slot reuse
+and delayed clock turns. No CPU clock is read on ordinary host calls that do not wait.
+
+## Runnable tasks
+
+At each sample the filesystem kernel already has the full park lanes of attached guests.
+Extend each lane by one charged 32-bit word. The guest records its filesystem lane ID while
+running, its negative while parked and zero before entry and at exit. The sign distinguishes
+the two states without another message to the process owner. Count a lane only when its ID
+matches, its current attachment is live and its base context still has the same incarnation.
+This excludes aliases of a lane, retired attachments, short wake words and inactive images.
+
+The dispatcher supplies task counts by context. Intersect them with the process directory at
+sample time. Distinct execution lanes for a shared address space each contribute one task,
+including the sibling lanes in #1390. Blocked tasks stay in the denominator. A process with no
+measured image counts once and contributes no runnable task. A stopped or exited row never
+contributes a runnable task. Use this one count for load, the current running fraction and
+`procs_running`, following [Linux loadavg.c](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/fs/proc/loadavg.c).
+
+Hold a real network reply, release it into a busy loop and hold a ring wait. Check the three
+load outputs on a controlled clock and verify stale and duplicate mappings cannot increase
+them. Measure the existing doorbell scan cost on a paired pipe workload before changing any
+wake policy. The earlier state-letter gap for blocked tasks remains separate.

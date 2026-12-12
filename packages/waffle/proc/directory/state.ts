@@ -17,6 +17,8 @@ import {
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
   PROCESS_CTTY,
+  PROCESS_USER_TICKS,
+  PROCESS_CHILD_TICKS,
   PROCESS_JOB_STOP_ACK,
   PROCESS_SIGCHLD_FLAGS,
   PROCESS_SIGCHLD_INFO,
@@ -312,6 +314,12 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     /** The filesystem context key of the image on this row; `NO_CONTEXT` names none. */
     get context() {
       return liveCells(raw, pid, PROCESS_CONTEXT)
+    },
+    get userTicks() {
+      return liveCells(raw, pid, PROCESS_USER_TICKS)
+    },
+    get childTicks() {
+      return liveCells(raw, pid, PROCESS_CHILD_TICKS)
     },
     get controllingTty() {
       return liveCells(raw, pid, PROCESS_CTTY)

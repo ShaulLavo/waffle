@@ -109,7 +109,7 @@ import {
   directoryControls,
   isCollectedProcess,
   readDirectoryMembership,
-  collectDirectoryProcess,
+  collectWaitedProcess,
   collectDirectoryJob,
   settleDirectoryJobLifetimes,
 } from "./directory.js"
@@ -733,7 +733,7 @@ export class WorkerProcessClient {
     const checked = checkedWaitFlags(flags)
     const target = this.child(parentPid, pid)
     if (controlLoad(target.confirmed) && controlLoad(target.jobConfirmed)) {
-      const result = collectDirectoryProcess({
+      const result = collectWaitedProcess({
         directory: this.options.transport.directory,
         slot: target.slot,
         pid,
