@@ -26,6 +26,11 @@ The names `fetchPolicy`, `previewHooks`, `sendNetRequest` and `writeGuestFile` a
 consumer callbacks. Preview hooks register and unregister this helper with the
 existing `PreviewRouter`. External fetch policy remains injected.
 
+`helper.changeFile(path, contents)` copies the supplied bytes before it queues a
+replacement. A standalone preview listener also copies each raw write before
+queueing it. Callers can reuse a `Uint8Array` or Node `Buffer` as soon as either
+call returns.
+
 Pass the admitted launch context as `owner` to `createHelper` or
 `createPreview1Network` to associate the helper with a process and job. Waffle
 copies the PID and job and registers cleanup with that process image's revocation
@@ -101,7 +106,9 @@ last snapshot, since a closed page may exit before sending an update.
 - Shutdown sends EOF in one direction; replies can still travel in the other.
   After a clean TCP close the first nonempty peer write succeeds and draws a reset. Later
   writes fail with `EPIPE`. Normal HTTP completion and orderly WebSocket close use this path.
-  Cancelling a virtual fetch, rejecting a receipt or disposing the client resets the connection.
+  Cancelling a virtual fetch, rejecting a receipt or disposing the network helper resets
+  the connection. If queued loopback writes fail while draining after `close()`, the sink
+  can still receive one `error` callback. It receives no further `data` or `end` callbacks.
   The server sees `ECONNRESET` once, or `EPIPE` if it received FIN first. A partial send still
   returns the number of bytes accepted.
 - Closing a listener resets queued accepts, which read `ECONNRESET` as in Linux, but does not
