@@ -537,10 +537,11 @@ export class VfsKernelWorkerHost {
       case KernelRequestType.COMMIT_PROCESS_CWD:
       case KernelRequestType.ROLLBACK_PROCESS_CWD:
         return ok(req.id, await this.spawns.handle(req, 0))
-      case KernelRequestType.SPAWN_FDS: {
+      case KernelRequestType.RESERVE_EXEC: {
         const result = await this.spawns.handle(req, 0)
         return ok(req.id, result, () => this.processTable.exitProcess(req.childContext))
       }
+      case KernelRequestType.POPULATE_EXEC:
       case KernelRequestType.ATTACH_SPAWNED_LANE:
       case KernelRequestType.PUBLISH_PROCESS:
       case KernelRequestType.PUBLISH_IMAGE:

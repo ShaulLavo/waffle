@@ -1,3 +1,4 @@
+import { validateWorkerBindings } from "./filesystem-codec.js"
 import { commandExecTransfer } from "./command-transfer.js"
 import { captureNativeReturn } from "./observation.js"
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js"
@@ -26,6 +27,7 @@ import {
 import { SpawnFinalizerState, SpawnFinalizer } from "./supervisor/spawn-finalizer.js"
 import { controlLoad, controlStore, controlCas } from "./control.js"
 import { DescriptorTable, type Resource } from "../core/descriptors.js"
+import { FilesystemError } from "../core/filesystem.js"
 import type { ExecutableCwdContext } from "../vfs/types.js"
 import { claimOutcome, readOutcome } from "./outcome.js"
 import { MAIN_THREAD_ID, releaseArbiterExecing } from "./directory/arbiter.js"
@@ -79,6 +81,14 @@ import { requestedImage, type ImageRecord } from "../vfs/kernel/image-record.js"
 
 export { attemptEach, throwFailures }
 
+export interface ReservedExec {
+  populate(): Promise<string | null | undefined>
+  /** Retained live kernel cwd for exact exec (`string` = canonical path, `null` = unlinked). */
+  readonly stagedCwd?: string | null
+  /** Retained kernel process identity whose live `cwdRef` resolves relative exec paths. */
+  readonly cwdContext?: ExecutableCwdContext
+}
+
 export interface WorkerProcessBrokerOptions {
   /** Reuse the host's supervisor and executable registry, including its legacy Bun children. */
   supervisor(): Promise<ProcessSupervisor>
@@ -114,24 +124,20 @@ export interface WorkerProcessBrokerOptions {
   filesystemContextKey?(transport: WorkerProcessTransport): number | undefined
   /**
    * Exec admission, before the commit: give the successor its own holds on the described
-   * descriptors and its own attached filesystem lane, then return its descriptor tokens. A
+   * descriptors and its own attached filesystem lane. Write the resources into the transport. A
    * rejection has already released whatever it took. `active` turns false once the source dies.
    */
-  stageExec?(
+  reserveExec?(
     transport: WorkerProcessTransport,
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
     /** The program the exec asked for, which `/proc` shows until the page resolves it. */
     image: ImageRecord,
-  ): Promise<{
-    readonly resources: unknown[]
-    readonly stagedCwd?: string | null
-    readonly cwdContext?: ExecutableCwdContext
-  }>
+  ): Promise<ReservedExec>
   /** The exec committed: the staged successor may become visible. */
   publishExec?(transport: WorkerProcessTransport): void
-  /** Release what `stageExec` staged for an exec that did not commit. */
+  /** Release what `reserveExec` staged for an exec that did not commit. */
   discardExec?(transport: WorkerProcessTransport): void | Promise<void>
   /** Route safe child exit confirmation through ProcessOwner (`SIGCHLD` + zero-window auto-reap). */
   confirmProcess?(
@@ -668,7 +674,8 @@ export class WorkerProcessBroker {
           this.releaseExec(message.transport, descriptors),
         )
     } finally {
-      this.completeExec(message, -spawnError(error).errno, error)
+      const errno = error instanceof FilesystemError ? error.errno : spawnError(error).errno
+      this.completeExec(message, -errno, error)
     }
   }
   private currentExecTransfer(transport: WorkerProcessTransport): boolean {
@@ -765,38 +772,46 @@ export class WorkerProcessBroker {
       const handoff = commandExecTransfer(transport)
       if (handoff && controlLoad(handoff) !== transport.generation)
         throw new ProcessError(ProcessErrno.INVAL, "exec transfer is not current")
-      if (!this.options.stageExec)
+      if (!this.options.reserveExec)
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires successor staging")
       // One exec per image stages at a time; a source retired during staging finishes
       // retiring only after the staged holds settle.
       release = supervisor.stageReplacement(transport.pid, staging.promise)
       this.execOwners.set(transport.pid, transport)
-      const stagedExec = await this.options.stageExec(
+      const reservedExec = await this.options.reserveExec(
         transport,
         sender,
         described,
         live,
         requestedImage(message.request.executable, message.request.argv),
       )
-      transport.resources = stagedExec.resources
       // A kill during the staging waits rolls the staged holds back through discardExec.
       if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
       codec = this.codec(transport)
       descriptors = new DescriptorTable()
-      installWorkerBindings(transport, descriptors, codec)
+      if (transport.exactDescriptors)
+        validateWorkerBindings(transport, descriptors.highestDescriptor)
+      else installWorkerBindings(transport, descriptors, codec)
       const execRequest = {
         executable: message.request.executable,
         argv: message.request.argv,
         env: message.request.env,
-        cwd: typeof stagedExec.stagedCwd === "string" ? stagedExec.stagedCwd : message.request.cwd,
+        cwd:
+          typeof reservedExec.stagedCwd === "string" ? reservedExec.stagedCwd : message.request.cwd,
         fds: message.request.fds,
         ...(message.request.exactDescriptors ? { exactDescriptors: true } : {}),
-        ...(stagedExec.stagedCwd === null ? { unresolvedCwd: true } : {}),
-        ...(stagedExec.cwdContext ? { cwdContext: stagedExec.cwdContext } : {}),
+        ...(reservedExec.stagedCwd === null ? { unresolvedCwd: true } : {}),
+        ...(reservedExec.cwdContext ? { cwdContext: reservedExec.cwdContext } : {}),
       }
       supervisor.beginReplacement(transport.pid, {
         request: execRequest,
         descriptors,
+        populate: async () => {
+          const cwd = await reservedExec.populate()
+          if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited")
+          if (transport.exactDescriptors) installWorkerBindings(transport, descriptors!, codec!)
+          return cwd
+        },
         complete: (result, error) => this.completeExec(message, result, error),
         install: () => {
           const state = workerProcessState(transport)

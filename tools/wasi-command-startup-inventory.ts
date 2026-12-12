@@ -163,6 +163,23 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "C pthread fixture linked against the Waffle threads sysroot's CRT + waffle-command-cwd.o, with its exact imports checked, for the default launcher's thread images.",
   },
   {
+    id: "waffle-pthread-conformance",
+    packageName: "waffle",
+    producer: "c-fixture",
+    commands: ["sync", "io", "process"],
+    buildRoute: "packages/waffle/tests/pthread-conformance/build.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/waffle/tests/pthread-conformance/sync.c",
+      "packages/waffle/tests/pthread-conformance/io.c",
+      "packages/waffle/tests/pthread-conformance/process.c",
+      "packages/waffle/tests/pthread-conformance/fixture.h",
+      "packages/waffle/tests/fixtures/libc-fixture.h",
+    ],
+    note: "Compare pthreads on the default launcher with the same C programs on Linux. The threads sysroot supplies waffle-command-cwd.o and waffle-process.o.",
+  },
+  {
     id: "waffle-proof-c-posix-modes",
     packageName: "waffle",
     producer: "c-command",

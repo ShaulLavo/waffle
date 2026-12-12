@@ -1,3 +1,4 @@
+import { SLOT_BYTES } from "../kernel/slot-table.js"
 import type { RetainedDirRef } from "../engine-helpers.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import { ForkExitMode } from "../kernel/fork-exit-mode.js"
@@ -15,6 +16,8 @@ type SpawnRequest =
       KernelWorkerRequest,
       {
         type:
+          | typeof KernelRequestType.RESERVE_EXEC
+          | typeof KernelRequestType.POPULATE_EXEC
           | typeof KernelRequestType.ATTACH_SPAWNED_LANE
           | typeof KernelRequestType.PUBLISH_PROCESS
           | typeof KernelRequestType.PUBLISH_IMAGE
@@ -65,7 +68,8 @@ export class SpawnHost {
   /** `tag` is `PAGE_PORT_TAG` for the page's host port, or the authority lane a request came from. */
   async handle(req: SpawnRequest, tag: number): Promise<unknown> {
     if (
-      req.type === KernelRequestType.SPAWN_FDS ||
+      req.type === KernelRequestType.RESERVE_EXEC ||
+      req.type === "spawnFds" ||
       req.type === KernelRequestType.EXIT_PROCESS ||
       req.type === "stageContext" ||
       req.type === "retireContext" ||
@@ -76,13 +80,17 @@ export class SpawnHost {
     }
     const table = this.kernel.processTable
     switch (req.type) {
-      case KernelRequestType.SPAWN_FDS:
+      case KernelRequestType.RESERVE_EXEC:
+        return table.reserveExec(req.sourceContext, req.childContext, req, tag, req.image)
+      case KernelRequestType.POPULATE_EXEC:
+        return table.populateExec(req.context)
+      case "spawnFds":
         return table.spawnProcess(
           req.sourceContext,
           req.childContext,
           req.fds,
           tag,
-          tag === PAGE_PORT_TAG || !("task" in req) ? undefined : req.task,
+          req.task,
           req.expectedIncarnations,
           req.targets,
           req.image,
@@ -293,6 +301,7 @@ export class SpawnHost {
         req.task,
         req.image,
       )
+      if (req.slotTable) proc.exec?.checkCapacity(req.slotTable.byteLength / SLOT_BYTES)
       let stagedCwd: string | null | undefined
       if (req.cwd !== undefined) {
         if (req.cwd === "/") await processTable.resetCwdToRoot(req.context)

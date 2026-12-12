@@ -43,7 +43,7 @@ import {
   copyForkChildSignals,
   createLocalSignalTransport,
   jobStopToken,
-  mirrorSignalDisposition,
+  applySignalDisposition,
   publishSignal,
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
@@ -196,7 +196,6 @@ function assertDequeueExitNoDoubleDelivery(
 ): void {
   const pair = spawnLeaderAndThread(env, root)
   controlStore(pair.leaderRow.signals.signalState, sig, SignalDisposition.HANDLE)
-  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE)
   let dequeued = 0
   const dqSpy = spyOnceOnOutcomeCheck(
     pair.leaderRow.signals.outcome,
@@ -225,14 +224,13 @@ function assertDequeueExitNoDoubleDelivery(
   expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0)
 }
 
-function assertExitWithoutDequeueRedirects(
+function assertWithdrawnOnExit(
   env: ReturnType<typeof makeS2a2OwnerEnv>,
   root: OwnerRoot,
   sig: number,
 ): void {
   const pair = spawnLeaderAndThread(env, root)
   controlStore(pair.leaderRow.signals.signalState, sig, SignalDisposition.HANDLE)
-  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE)
   if (sig === Signal.SIGCONT) {
     deliverLogicalJobControlSignal(
       root,
@@ -255,15 +253,15 @@ function assertExitWithoutDequeueRedirects(
   )
   wdSpy.restore()
   expect(wdSpy.fired).toBe(true)
-  expect(res.delivered).toBe(true)
-  expect(res.handled).toBe(true)
-  if (sig === Signal.SIGTSTP) expect(res.pids).toEqual([pair.threadPid])
+  expect(res.delivered).toBe(sig === Signal.SIGCONT)
+  expect(res.handled).toBe(false)
+  expect(res.stopped).toBe(false)
   expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false)
   expect(controlLoad(pair.threadRow.signals.jobStop!, 0)).toBe(0)
   expect((controlLoad(pair.leaderRow.signals.signalState, sig) & SIGNAL_PENDING) === 0).toBe(true)
   expect(controlLoad(pair.leaderRow.signals.interrupt, 0)).toBe(0)
-  expect((controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING) !== 0).toBe(true)
-  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(sig)
+  expect(controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING).toBe(0)
+  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0)
 }
 
 function assertCasCommitDequeueReapNoDoubleDelivery(
@@ -274,7 +272,6 @@ function assertCasCommitDequeueReapNoDoubleDelivery(
   const pair = spawnLeaderAndThread(env, root)
   const leaderState = pair.leaderRow.signals.signalState as TaggedCells
   controlStore(leaderState, sig, SignalDisposition.HANDLE)
-  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE)
 
   // Guard #1: if any trailing TaggedCells.check() ran on leaderState AFTER the CAS installed
   // SIGNAL_PENDING, inject dequeue + exit + reap right there so a regression to post-CAS check()
@@ -350,7 +347,7 @@ function assertCasCommitDequeueReapNoDoubleDelivery(
   expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0)
 }
 
-function assertPreCasReapRedirects(
+function assertReapBeforePublication(
   env: ReturnType<typeof makeS2a2OwnerEnv>,
   root: OwnerRoot,
   sig: number,
@@ -358,7 +355,6 @@ function assertPreCasReapRedirects(
   const pair = spawnLeaderAndThread(env, root)
   const leaderState = pair.leaderRow.signals.signalState as TaggedCells
   controlStore(leaderState, sig, SignalDisposition.HANDLE)
-  controlStore(pair.threadRow.signals.signalState, sig, SignalDisposition.HANDLE)
   if (sig === Signal.SIGCONT) {
     deliverLogicalJobControlSignal(
       root,
@@ -412,13 +408,13 @@ function assertPreCasReapRedirects(
   checkSpy.mockRestore()
   casSpy.mockRestore()
   expect(reapedAfterPreCheck).toBe(true)
-  expect(res.delivered).toBe(true)
-  expect(res.handled).toBe(true)
-  if (sig === Signal.SIGTSTP) expect(res.pids).toEqual([pair.threadPid])
+  expect(res.delivered).toBe(sig === Signal.SIGCONT)
+  expect(res.handled).toBe(false)
+  expect(res.stopped).toBe(false)
   expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false)
   expect(controlLoad(pair.threadRow.signals.jobStop!, 0)).toBe(0)
-  expect((controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING) !== 0).toBe(true)
-  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(sig)
+  expect(controlLoad(pair.threadRow.signals.signalState, sig) & SIGNAL_PENDING).toBe(0)
+  expect(controlLoad(pair.threadRow.signals.interrupt, 0)).toBe(0)
 }
 
 function mountRegressionOwner(capacity: number) {
@@ -1328,11 +1324,11 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     expect(continuedLogicals).toEqual([groupId, bPid, cPid])
   })
 
-  test("reaping the selected leader row during safePublishSignal falls through to a surviving live sibling for catchable SIGTSTP and non-waiter SIGCONT", () => {
+  test("reaping the leader during publication cannot redirect SIGTSTP or caught SIGCONT to a member", () => {
     const { env, root } = mountRegressionOwner(10)
 
     // 1. Catchable SIGTSTP: leader is live at selection time, collected inside safePublishSignal,
-    // and delivery falls through to surviving live typed-thread sibling so the logical process stops.
+    // so no catchable stop is delivered.
     const stopPair = spawnLeaderAndThread(env, root)
     const stopSpy = spyOnceOnSignalLoad(
       stopPair.leaderRow.signals.signalState as TaggedCells,
@@ -1352,17 +1348,16 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     )
     stopSpy.restore()
     expect(stopSpy.fired).toBe(true)
-    expect(stopRes.delivered).toBe(true)
-    expect(stopRes.stopped).toBe(true)
-    expect(isLogicalProcessStopped(root, stopPair.groupId)).toBe(true)
-    expect(controlLoad(stopPair.threadRow.signals.jobStop!, 0) & 0x7f).toBe(Signal.SIGTSTP)
+    expect(stopRes.delivered).toBe(false)
+    expect(stopRes.stopped).toBe(false)
+    expect(isLogicalProcessStopped(root, stopPair.groupId)).toBe(false)
+    expect(controlLoad(stopPair.threadRow.signals.jobStop!, 0)).toBe(0)
 
     // 2. Non-waiter SIGCONT: leader is live at selection time, collected inside safePublishSignal,
-    // and caught SIGCONT falls through to surviving live typed-thread sibling (pending + interrupt).
+    // so SIGCONT resumes the member without a handler.
     const contPair = spawnLeaderAndThread(env, root)
 
     controlStore(contPair.leaderRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE)
-    controlStore(contPair.threadRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE)
     deliverLogicalJobControlSignal(
       root,
       contPair.groupId,
@@ -1390,84 +1385,32 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     contSpy.restore()
     expect(contSpy.fired).toBe(true)
     expect(contRes.delivered).toBe(true)
-    expect(contRes.handled).toBe(true)
+    expect(contRes.handled).toBe(false)
     expect(isLogicalProcessStopped(root, contPair.groupId)).toBe(false)
     expect(controlLoad(contPair.threadRow.signals.jobStop!, 0)).toBe(0)
     expect(
-      (controlLoad(contPair.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) !== 0,
-    ).toBe(true)
-    expect(controlLoad(contPair.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT)
+      controlLoad(contPair.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING,
+    ).toBe(0)
+    expect(controlLoad(contPair.threadRow.signals.interrupt, 0)).toBe(0)
   })
 
-  test("terminal but unreaped leader: exit before publish or without dequeue redirects cleanly, while dequeue+exit (with or without reap) never double-delivers", () => {
+  test("leader exit before or after claim never moves a delivery to a surviving member", () => {
     const { env, root } = mountRegressionOwner(32)
-
-    // 1. Caught SIGTSTP — exit BEFORE publish (while candidateRows checks sibling): dead leader
-    // absorbs nothing and surviving sibling receives pending + interrupt.
-    const preStop = spawnLeaderAndThread(env, root)
-    controlStore(preStop.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    controlStore(preStop.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    const preStopSpy = spyOnceOnOutcomeCheck(
-      preStop.threadRow.signals.outcome,
-      () => true,
-      () => claimOutcome(preStop.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
-    )
-    const preStopRes = deliverLogicalJobControlSignal(
-      root,
-      preStop.groupId,
-      [preStop.leaderRow, preStop.threadRow],
-      Signal.SIGTSTP,
-    )
-    preStopSpy.restore()
-    expect(preStopSpy.fired).toBe(true)
-    expect(preStopRes.delivered).toBe(true)
-    expect(preStopRes.handled).toBe(true)
-    expect(preStopRes.pids).toEqual([preStop.threadPid])
-    expect(
-      (controlLoad(preStop.leaderRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) === 0,
-    ).toBe(true)
-    expect(controlLoad(preStop.leaderRow.signals.interrupt, 0)).toBe(0)
-    expect(
-      (controlLoad(preStop.threadRow.signals.signalState, Signal.SIGTSTP) & SIGNAL_PENDING) !== 0,
-    ).toBe(true)
-    expect(controlLoad(preStop.threadRow.signals.interrupt, 0)).toBe(Signal.SIGTSTP)
-
-    // 2. Caught non-waiter SIGCONT — exit BEFORE publish: dead leader absorbs nothing and sibling
-    // receives caught SIGCONT pending + interrupt.
-    const preCont = spawnLeaderAndThread(env, root)
-    controlStore(preCont.leaderRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE)
-    controlStore(preCont.threadRow.signals.signalState, Signal.SIGCONT, SignalDisposition.HANDLE)
-    deliverLogicalJobControlSignal(
-      root,
-      preCont.groupId,
-      [preCont.leaderRow, preCont.threadRow],
-      Signal.SIGSTOP,
-    )
-    const preContSpy = spyOnceOnOutcomeCheck(
-      preCont.threadRow.signals.outcome,
-      () => true,
-      () => claimOutcome(preCont.leaderRow.signals.outcome, { kind: "exited", code: 0 }),
-    )
-    const preContRes = deliverLogicalJobControlSignal(
-      root,
-      preCont.groupId,
-      [preCont.leaderRow, preCont.threadRow],
-      Signal.SIGCONT,
-    )
-    preContSpy.restore()
-    expect(preContSpy.fired).toBe(true)
-    expect(preContRes.delivered).toBe(true)
-    expect(preContRes.handled).toBe(true)
-    expect(isLogicalProcessStopped(root, preCont.groupId)).toBe(false)
-    expect(controlLoad(preCont.threadRow.signals.jobStop!, 0)).toBe(0)
-    expect(
-      (controlLoad(preCont.leaderRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) === 0,
-    ).toBe(true)
-    expect(controlLoad(preCont.leaderRow.signals.interrupt, 0)).toBe(0)
-    expect(
-      (controlLoad(preCont.threadRow.signals.signalState, Signal.SIGCONT) & SIGNAL_PENDING) !== 0,
-    ).toBe(true)
-    expect(controlLoad(preCont.threadRow.signals.interrupt, 0)).toBe(Signal.SIGCONT)
+    for (const sig of [Signal.SIGTSTP, Signal.SIGCONT]) {
+      const pair = spawnLeaderAndThread(env, root)
+      const rows = [pair.leaderRow, pair.threadRow]
+      controlStore(pair.leaderRow.signals.signalState, sig, SignalDisposition.HANDLE)
+      if (sig === Signal.SIGCONT)
+        deliverLogicalJobControlSignal(root, pair.groupId, rows, Signal.SIGSTOP)
+      claimOutcome(pair.leaderRow.signals.outcome, { kind: "exited", code: 0 })
+      const result = deliverLogicalJobControlSignal(root, pair.groupId, rows, sig)
+      expect(result.handled).toBe(false)
+      expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false)
+      for (const row of rows) {
+        expect(controlLoad(row.signals.signalState, sig) & SIGNAL_PENDING).toBe(0)
+        expect(controlLoad(row.signals.interrupt, 0)).toBe(0)
+      }
+    }
 
     // 3 & 4. Leader DEQUEUES via takeSignal and EXITS (both retained and reaped!) between
     // publishSignal and post-publication revalidation: MUST NOT double-deliver to surviving sibling!
@@ -1478,9 +1421,9 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
 
     // 5 & 6. Leader EXITS WITHOUT dequeuing between publishSignal and revalidation (both SIGTSTP
     // and stopped non-waiter SIGCONT): atomic withdrawal clears leader pending+interrupt and
-    // redirects cleanly to surviving sibling (and resumes the stopped sibling on SIGCONT).
-    assertExitWithoutDequeueRedirects(env, root, Signal.SIGTSTP)
-    assertExitWithoutDequeueRedirects(env, root, Signal.SIGCONT)
+    // leaves the member clear while still resuming it on SIGCONT.
+    assertWithdrawnOnExit(env, root, Signal.SIGTSTP)
+    assertWithdrawnOnExit(env, root, Signal.SIGCONT)
 
     // 7 & 8. Leader DEQUEUES, EXITS, and is REAPED immediately after the publish CAS commits
     // (before publishSignal returns, with zero trailing post-CAS check() on leaderState):
@@ -1490,9 +1433,9 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
 
     // 9 & 10. Leader EXITS, CONFIRMS, and is REAPED without dequeuing strictly AFTER the CAS
     // header pre-check succeeds and BEFORE the raw atomicsCompareExchange runs: SIGNAL_SEALED
-    // fails the CAS so delivery redirects cleanly to the surviving sibling!
-    assertPreCasReapRedirects(env, root, Signal.SIGTSTP)
-    assertPreCasReapRedirects(env, root, Signal.SIGCONT)
+    // fails the CAS. No member inherits that delivery.
+    assertReapBeforePublication(env, root, Signal.SIGTSTP)
+    assertReapBeforePublication(env, root, Signal.SIGCONT)
   })
 
   test("P1 #5: controlling terminal survives leader exit in both notice orders and leader retire-image, then emits exactly one SIGHUP and one SIGCONT on last-member retirement", async () => {
@@ -1599,55 +1542,28 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     }
   })
 
-  test("P1 #6: sibling restoring SIG_DFL consumes pending SIGTSTP on another row and stops the logical process", () => {
+  test("only a leader can reset pending SIGTSTP and stop the logical process", () => {
     const env = makeS2a2OwnerEnv({ capacity: 10 })
     const root = env.image.root
-    const job = directoryState(env.root).job
-    const leaderPid = env.identities.pid()
-    const aHandle = reserveDirectorySpawn(
-      env.root,
-      leaderPid,
-      job,
-      env.root.pid,
-      undefined,
-      false,
-      "independent",
-      "process",
-      { pgid: leaderPid, sid: env.root.pid },
-    )
-    const aRow = directoryState(aHandle)
-    addLogicalMember(root, leaderPid, aHandle.slot, leaderPid, 1, aRow)
-    const bPid = env.identities.pid()
-    const bHandle = reserveDirectorySpawn(
-      aHandle,
-      bPid,
-      job,
-      env.root.pid,
-      undefined,
-      false,
-      "independent",
-      "thread",
-      { pgid: leaderPid, sid: env.root.pid },
-    )
-    const bRow = directoryState(bHandle)
-    addLogicalMember(root, leaderPid, bHandle.slot, bPid, 1, bRow)
-
-    controlStore(aRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    controlStore(bRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    expect(publishSignal(aRow.signals.signalState, Signal.SIGTSTP)).toBe("handled")
-
-    const bImage = { ...env.image, key: 3, handle: bHandle }
-    serveGuestSignalDisposition(bImage, Signal.SIGTSTP, SignalDisposition.DEFAULT)
-    expect(isLogicalProcessStopped(root, leaderPid)).toBe(true)
-
-    deliverLogicalJobControlSignal(root, leaderPid, [aRow, bRow], Signal.SIGCONT)
-    expect(isLogicalProcessStopped(root, leaderPid)).toBe(false)
-    controlStore(aRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    controlStore(bRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    expect(publishSignal(aRow.signals.signalState, Signal.SIGTSTP)).toBe("handled")
-    deliverLogicalJobControlSignal(root, leaderPid, [aRow, bRow], Signal.SIGCONT)
-    serveGuestSignalDisposition(bImage, Signal.SIGTSTP, SignalDisposition.DEFAULT)
-    expect(isLogicalProcessStopped(root, leaderPid)).toBe(false)
+    const pair = spawnLeaderAndThread(env, root)
+    const { leaderRow, threadRow, groupId } = pair
+    const leader = { ...env.image, handle: pair.leaderHandle }
+    const member = { ...env.image, handle: pair.threadHandle }
+    const stop = Signal.SIGTSTP
+    for (const cancelled of [false, true]) {
+      serveGuestSignalDisposition(leader, stop, SignalDisposition.HANDLE)
+      expect(publishSignal(leaderRow.signals.signalState, stop)).toBe("handled")
+      expect(() => serveGuestSignalDisposition(member, stop, SignalDisposition.DEFAULT)).toThrow(
+        expect.objectContaining({ errno: ProcessErrno.INVAL }),
+      )
+      expect(isLogicalProcessStopped(root, groupId)).toBe(false)
+      const resume = () =>
+        deliverLogicalJobControlSignal(root, groupId, [leaderRow, threadRow], Signal.SIGCONT)
+      if (cancelled) resume()
+      serveGuestSignalDisposition(leader, stop, SignalDisposition.DEFAULT)
+      expect(isLogicalProcessStopped(root, groupId)).toBe(!cancelled)
+      resume()
+    }
   })
 
   test("confirmed zombie with pending caught SIGTSTP stays sealed and cannot stop a surviving sibling restoring SIG_DFL", () => {
@@ -1656,7 +1572,6 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     const pair = spawnLeaderAndThread(env, root)
 
     controlStore(pair.leaderRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
-    controlStore(pair.threadRow.signals.signalState, Signal.SIGTSTP, SignalDisposition.HANDLE)
     expect(publishSignal(pair.leaderRow.signals.signalState, Signal.SIGTSTP)).toBe("handled")
 
     // Leader exits and is confirmed WITHOUT reaping, leaving HANDLE | SIGNAL_PENDING | SIGNAL_SEALED.
@@ -1666,9 +1581,9 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     expect((sealedBefore & SIGNAL_SEALED) !== 0).toBe(true)
     expect((sealedBefore & SIGNAL_PENDING) !== 0).toBe(true)
 
-    // Direct mirrorSignalDisposition on the confirmed zombie must preserve SIGNAL_SEALED and never claim stop.
+    // Direct applySignalDisposition on the confirmed zombie must preserve SIGNAL_SEALED and never claim stop.
     expect(
-      mirrorSignalDisposition(
+      applySignalDisposition(
         pair.leaderRow.signals.signalState,
         Signal.SIGTSTP,
         SignalDisposition.DEFAULT,
@@ -1677,14 +1592,10 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
     ).toBe("none")
     expect(controlLoad(pair.leaderRow.signals.signalState, Signal.SIGTSTP)).toBe(sealedBefore)
 
-    // Surviving sibling restoring SIG_DFL through serveGuestSignalDisposition must stay runnable and leave the zombie sealed.
     const siblingImage = { ...env.image, key: 4, handle: pair.threadHandle }
-    const dispRes = serveGuestSignalDisposition(
-      siblingImage,
-      Signal.SIGTSTP,
-      SignalDisposition.DEFAULT,
-    )
-    expect(dispRes).toEqual({ result: 0, fatalPids: [], fatalSignal: 0 })
+    expect(() =>
+      serveGuestSignalDisposition(siblingImage, Signal.SIGTSTP, SignalDisposition.DEFAULT),
+    ).toThrow(expect.objectContaining({ errno: ProcessErrno.INVAL }))
     expect(controlLoad(pair.leaderRow.signals.signalState, Signal.SIGTSTP)).toBe(sealedBefore)
     expect(isLogicalProcessStopped(root, pair.groupId)).toBe(false)
     expect(controlLoad(pair.threadRow.signals.jobStop!, 0)).toBe(0)

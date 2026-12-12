@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { NetHelper, NetNamespace } from "../browser/net/helper.js"
+import { ProcessError } from "../core/control/errors.js"
 import { NetHost } from "../browser/net/host.js"
 import {
   AGAIN,
@@ -13,6 +14,7 @@ import {
   type NetRequest,
 } from "../browser/net/protocol.js"
 import {
+  CONTROL_GRANT_STATE_BYTES,
   consumedControlBytes,
   createSharedControlAllocator,
   installSharedControlAllocator,
@@ -308,6 +310,51 @@ test("literal writable ring event releases credit and revocation drops queued pu
     await Promise.resolve()
     expect(new RingReader(server.ring).generation()).toBe(generation)
     expect(client.host.write(1, new Uint8Array([2]))).toBe(-1)
+  } finally {
+    server.close()
+    client.close()
+    namespace.dispose()
+  }
+})
+
+test("connect and accept admit only a read count and keep the same child on refusal", async () => {
+  const namespace = await NetNamespace.create()
+  const server = peer(namespace)
+  const client = peer(namespace)
+  const received: SharedArrayBuffer[] = []
+  function admit(limit: number, run: () => number) {
+    const grant = {
+      kind: "bounded" as const,
+      limit,
+      state: new SharedArrayBuffer(CONTROL_GRANT_STATE_BYTES),
+    }
+    const restore = installSharedControlAllocator(
+      createSharedControlAllocator(grant, (buffer) => received.push(buffer)),
+    )
+    try {
+      return run()
+    } finally {
+      restore()
+      expect(consumedControlBytes(grant)).toBe(limit === READ_COUNT_BYTES ? limit : 0)
+    }
+  }
+  try {
+    const listener = server.host.listen("localhost", 0)
+    const connect = () => client.host.connect("localhost", server.host.localPort(listener))
+    expect(() => admit(READ_COUNT_BYTES - 1, connect)).toThrow(ProcessError)
+    expect(received).toEqual([])
+    expect(client.requests).toEqual([])
+    expect(admit(READ_COUNT_BYTES, connect)).toBe(1)
+    await published(server.ring, 1)
+    const accept = () => server.host.accept(listener)
+    const before = server.requests.length
+    expect(() => admit(READ_COUNT_BYTES - 1, accept)).toThrow(ProcessError)
+    expect(server.requests).toHaveLength(before)
+    expect(received).toHaveLength(1)
+    expect(admit(READ_COUNT_BYTES, accept)).toBeGreaterThan(0)
+    expect(received).toHaveLength(2)
+    expect(received[0]).toBe(client.counters[0])
+    expect(received[1]).toBe(server.counters[0])
   } finally {
     server.close()
     client.close()

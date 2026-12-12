@@ -20,7 +20,7 @@ import {
   NET_WORD_STATE,
   NetOp,
 } from "../browser/net/socket-lane-layout.js"
-import { EFAULT, EINTR, EINVAL, ENOSYS } from "../core/control/errno.js"
+import { EFAULT, EINTR, EINVAL } from "../core/control/errno.js"
 import {
   DispatchFlags,
   MAX_SIGNAL_NESTING,
@@ -50,6 +50,7 @@ import {
   setSignalDisposition,
   signalDisposition,
   SignalDisposition,
+  SignalClaim,
   signalMask,
   SignalMaskHow,
   signalPending,
@@ -526,7 +527,7 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
       -EINVAL,
     )
 
-    // Typed-thread member rejects both signal_mask and claim_signal with -ENOSYS.
+    // A member has the fixed non-main mask and no claim authority.
     const threadAbi = new ProcessABI({
       memory: () => memory,
       descriptors: new DescriptorTable(),
@@ -549,12 +550,12 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
       },
       signals: transport,
       signalView: makeSignalView(transport),
-      threadMember: true,
+      signalClaim: SignalClaim.MEMBER,
     })
-    expect(threadAbi.imports.signal_mask!(SignalMaskHow.BLOCK, 0, 8)).toBe(-ENOSYS)
-    expect(threadAbi.imports.claim_signal!(64)).toBe(-ENOSYS)
-    expect(threadAbi.imports.sigsuspend!(0, 0)).toBe(-ENOSYS)
-    expect(threadAbi.imports.sigsuspend!(64, SIGSET_BYTES)).toBe(-ENOSYS)
+    expect(threadAbi.imports.signal_mask!(SignalMaskHow.BLOCK, 0, 8)).toBe(0)
+    expect(threadAbi.imports.claim_signal!(64)).toBe(-EINVAL)
+    expect(threadAbi.imports.sigsuspend!(0, 0)).toBe(-EINVAL)
+    expect(threadAbi.imports.sigsuspend!(64, SIGSET_BYTES)).toBe(-EINVAL)
 
     // Prepare blocked pending handled SIGUSR1 (non-zero guest offsets; 0 is NULL).
     expect(imports.signal!(Signal.SIGUSR1, RuntimeSignalMode.HANDLE)).toBe(0)
@@ -1402,7 +1403,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     expect(events).toEqual(["request:3", "cancel:3:false", "handler:10"])
   })
 
-  test("managed signal disposition routes through ProcessOwner and mirrors process-wide across siblings (I11 two-writer & HANDLE->DFL barrier)", () => {
+  test("only the leader publishes dispositions and its pending signal has one winner", () => {
     // 1. Verify ProcessABI.signal(SIGUSR1, HANDLE) routes through service.signalDisposition.
     const transport = makeTransport()
     const view = makeSignalView(transport)
@@ -1418,6 +1419,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
         signalDisposition: (pid, sig, mode) => {
           routed.push({ pid, sig, mode })
           setSignalDisposition(transport.signalState, sig, mode, transport.interrupt)
+          return 0
         },
       }),
       signals: transport,
@@ -1426,8 +1428,7 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     expect(abi.imports.signal!(Signal.SIGUSR1, RuntimeSignalMode.HANDLE)).toBe(0)
     expect(routed).toEqual([{ pid: 7, sig: Signal.SIGUSR1, mode: RuntimeSignalMode.HANDLE }])
 
-    // 2. Real 2-row logical process: sibling sets SIGUSR1=HANDLE -> leader row mirrors HANDLE;
-    //    subsequent two-writer HANDLE->DFL with pending SIGUSR1 atomically claims fatal across rows.
+    // A separate memory has no access to the leader's libc action table.
     const env = makeS2a2OwnerEnv({ capacity: 8 })
     const root = env.image.root
     const leaderRow = directoryState(env.image.handle)
@@ -1448,24 +1449,25 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     addLogicalMember(root, leaderPid, siblingHandle.slot, siblingPid, 1, siblingRow)
     const siblingImage = { ...env.image, key: 2, handle: siblingHandle }
 
-    // Sibling installs HANDLE for ordinary signal SIGUSR1 -> leader row must see HANDLE too!
-    serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, SignalDisposition.HANDLE)
-    expect(signalDisposition(siblingRow.signals.signalState, Signal.SIGUSR1)).toBe(
+    const query = () =>
+      serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, RuntimeSignalMode.QUERY).result
+    for (const mode of [
       SignalDisposition.HANDLE,
-    )
-    expect(signalDisposition(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe(
-      SignalDisposition.HANDLE,
-    )
-
-    // Two-writer lockstep: leader switches to IGNORE, sibling back to HANDLE -> both rows agree.
-    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.IGNORE)
-    expect(signalDisposition(siblingRow.signals.signalState, Signal.SIGUSR1)).toBe(
       SignalDisposition.IGNORE,
+      SignalDisposition.DEFAULT,
+    ]) {
+      expect(() => serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, mode)).toThrow(
+        expect.objectContaining({ errno: ProcessErrno.INVAL }),
+      )
+    }
+    expect(query()).toBe(SignalDisposition.DEFAULT)
+    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.IGNORE)
+    expect(query()).toBe(SignalDisposition.IGNORE)
+    expect(signalDisposition(siblingRow.signals.signalState, Signal.SIGUSR1)).toBe(
+      SignalDisposition.DEFAULT,
     )
-    serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, SignalDisposition.HANDLE)
-    expect(signalDisposition(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe(
-      SignalDisposition.HANDLE,
-    )
+    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.HANDLE)
+    expect(query()).toBe(SignalDisposition.DEFAULT)
 
     const leaderMemory = new WebAssembly.Memory({ initial: 1 })
     const leaderAbi = new ProcessABI({
@@ -1480,12 +1482,12 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     })
 
     // Ordering A (claim beats HANDLE->DEFAULT on the SAME pending SIGUSR1 delivery):
-    // claim_signal consumes SIGUSR1 -> subsequent sibling reset observes no pending signal and
+    // claim_signal consumes SIGUSR1 -> subsequent leader reset observes no pending signal and
     // must NOT claim fatal (exactly one action wins).
     expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled")
     expect(leaderAbi.imports.claim_signal!(64)).toBe(Signal.SIGUSR1)
     const resetAfterClaim = serveGuestSignalDisposition(
-      siblingImage,
+      env.image,
       Signal.SIGUSR1,
       SignalDisposition.DEFAULT,
     )
@@ -1494,17 +1496,18 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     expect(readOutcome(leaderRow.signals.outcome)).toBeNull()
 
     // Ordering B (HANDLE->DEFAULT beats claim on the SAME pending SIGUSR1 delivery):
-    // sibling reset claims fatal across the logical process -> subsequent leader claim_signal
+    // leader reset claims fatal across the logical process -> subsequent leader claim_signal
     // unwinds fatally and NEVER returns SIGUSR1 (exactly one action wins).
-    serveGuestSignalDisposition(siblingImage, Signal.SIGUSR1, SignalDisposition.HANDLE)
+    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.HANDLE)
     expect(publishSignal(leaderRow.signals.signalState, Signal.SIGUSR1)).toBe("handled")
     const resetBeforeClaim = serveGuestSignalDisposition(
-      siblingImage,
+      env.image,
       Signal.SIGUSR1,
       SignalDisposition.DEFAULT,
     )
     expect(resetBeforeClaim.fatalSignal).toBe(Signal.SIGUSR1)
     expect(resetBeforeClaim.fatalPids).toContain(leaderPid)
+    expect(resetBeforeClaim.fatalPids).toContain(siblingPid)
     expect(readOutcome(leaderRow.signals.outcome)).toEqual({
       kind: "signaled",
       code: Signal.SIGUSR1,
