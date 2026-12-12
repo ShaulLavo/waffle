@@ -38,6 +38,7 @@ import {
 import { ProcessABI } from "../proc/abi.js"
 import { PollKind } from "../proc/abi/poll.js"
 import { controlLoad, controlStore } from "../proc/control.js"
+import { KickFlag } from "../proc/intrinsics/host.js"
 import { attachPipeEndpoint, PipeController, PipePublicationRegistry } from "../proc/pipes.js"
 import { createRuntime } from "../runtime.js"
 import { OwnerDoorbell } from "../proc/owner/doorbell.js"
@@ -654,7 +655,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     expect(new TextDecoder().decode(cwd)).toBe("/")
   })
 
-  test("mixed VFS-watch runtime_proc.poll arms WORD_WATCH_KICK_ARMED and wakes directory.wake via subscribeVfsRuntimeHooks", async () => {
+  test("mixed VFS-watch runtime_proc.poll sees the directory wake that releases an already parked waiter", async () => {
     const harness = await createNetHarness()
     cleanups.push(() => harness.dispose())
     await harness.fs.mkdirp("/watched")
@@ -671,14 +672,15 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     const parkSab = new SharedArrayBuffer(4)
     const worker = await harness.spawnWorker({ parkSab })
     const timeoutMs = 10_000
-    const gate = new Int32Array(new SharedArrayBuffer(OpenGate.WORDS * Int32Array.BYTES_PER_ELEMENT))
+    const gate = new Int32Array(
+      new SharedArrayBuffer(OpenGate.WORDS * Int32Array.BYTES_PER_ELEMENT),
+    )
     const entered = Atomics.waitAsync(gate, OpenGate.READY, GateState.CLOSED, timeoutMs)
     const dirWake = workerProcessState(transport).wake
     const pollCall = worker.call<{
       count: number
       userdata: number
-      armedDuringWait: boolean
-      waitResult: string
+      waits: { armed: boolean; result: string }[]
       watchSeqAfter: number
       watchSeqBefore: number
       kickArmedAfter: number
@@ -689,7 +691,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
       directoryWakeByteOffset: dirWake.byteOffset,
       laneSab: worker.identity.sab,
       gate,
-      timeoutMs,
+      timeoutMs: 2 * timeoutMs,
     })
 
     try {
@@ -698,7 +700,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
       const parked = Atomics.waitAsync(dirWake, 0, before, timeoutMs)
       expect(parked.async).toBe(true)
       await harness.fs.writeFile("/watched/a.txt", new Uint8Array([65]))
-      expect(await parked.value).toBe("ok")
+      expect(await Promise.race([parked.value, pollCall])).toBe("ok")
       expect(Atomics.load(dirWake, 0)).not.toBe(before)
     } finally {
       Atomics.store(gate, OpenGate.GO, GateState.OPEN)
@@ -708,10 +710,9 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     const res = await pollCall
     expect(res.count).toBe(1)
     expect(res.userdata).toBe(111)
-    expect(res.armedDuringWait).toBe(true)
-    expect(res.waitResult).toBe("ok")
+    expect(res.waits).toEqual([{ armed: true, result: "not-equal" }])
     expect(res.watchSeqAfter).toBeGreaterThan(res.watchSeqBefore)
-    expect(res.kickArmedAfter).toBe(0)
+    expect(res.kickArmedAfter).toBe(KickFlag.DISARMED)
   }, 30_000)
 })
 

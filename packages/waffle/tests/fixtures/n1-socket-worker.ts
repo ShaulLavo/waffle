@@ -6,6 +6,7 @@ import {
 } from "../../browser/worker/socket-abi.js"
 import { KernelSocketClient } from "../../browser/worker/socket-client.js"
 import { DispatchFlags } from "../../core/control/signal-restart.js"
+import { PollKind, sameWord } from "../../proc/abi/poll.js"
 import { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js"
 import type { SocketLaneConnection } from "../../browser/net/socket-lane-layout.js"
 import { OpenDescription } from "../../core/descriptors.js"
@@ -14,6 +15,7 @@ import { Wasi } from "../../core/wasi.js"
 import { ProcessABI } from "../../proc/abi.js"
 import { controlLoad, controlWait, type ControlCells } from "../../proc/control.js"
 import { directoryState } from "../../proc/directory.js"
+import { KickFlag } from "../../proc/intrinsics/host.js"
 import {
   readOutcome,
   reviveOutcome,
@@ -824,8 +826,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       // The ABI's optional directory-watch readiness hook, which the kernel client does not define.
       const watched: VfsRuntimeClient & { readiness?: () => { ready: boolean } } = e.fs
       watched.readiness = () => ({ ready: Atomics.load(ctrl, watchSeqIndex) !== watchBefore })
-      let armedDuringWait = false
-      let waitResult = ""
+      const waits: { armed: boolean; result: string }[] = []
       const procAbi = new ProcessABI({
         pid: 1,
         processIdentity: { pid: 1, parentPid: 0 },
@@ -837,33 +838,38 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         wake: dirWake,
         ...(e.park ? { park: e.park } : {}),
         wait: (ms, word, expected) => {
-          armedDuringWait = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === 1
+          if (!(word instanceof Int32Array) || !sameWord(word, dirWake))
+            throw new Error("mixed watch poll chose the wrong wake word")
+          if (Atomics.load(word, 0) !== expected)
+            throw new Error("mixed watch poll sampled a stale directory sequence")
+          const armed = Atomics.load(ctrl, WORD_WATCH_KICK_ARMED) === KickFlag.ARMED
           Atomics.store(gate, OpenGate.READY, GateState.OPEN)
           Atomics.notify(gate, OpenGate.READY)
           const release = Atomics.wait(gate, OpenGate.GO, GateState.CLOSED, cmd.timeoutMs)
           if (release === "timed-out") throw new Error("mixed watch poll gate timed out")
-          waitResult = controlWait(word, 0, expected, ms)
+          waits.push({ armed, result: controlWait(word, 0, expected, ms) })
         },
       })
       const inPtr = SCRATCH_BUF
       const outPtr = SCRATCH_BUF + 256
-      view.setUint32(inPtr, 3, true) // FS_COMPLETION
+      view.setUint32(inPtr, PollKind.FS_COMPLETION, true)
       view.setUint32(inPtr + 4, watchId, true)
       view.setBigUint64(inPtr + 8, 111n, true)
-      view.setUint32(inPtr + 16, 2, true) // CHILD_EXIT -> forces directoryWake
+      view.setUint32(inPtr + 16, PollKind.CHILD_EXIT, true)
       view.setUint32(inPtr + 20, 999, true)
       view.setBigUint64(inPtr + 24, 222n, true)
-      const count = procAbi.imports.poll!(inPtr, 2, cmd.timeoutMs, outPtr)
-      const userdata = count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0
-      e.fs.watches!.close(watchId)
-      return {
-        count,
-        userdata,
-        armedDuringWait,
-        waitResult,
-        watchSeqAfter: Atomics.load(ctrl, watchSeqIndex),
-        watchSeqBefore: watchBefore,
-        kickArmedAfter: Atomics.load(ctrl, WORD_WATCH_KICK_ARMED),
+      try {
+        const count = procAbi.imports.poll!(inPtr, 2, cmd.timeoutMs, outPtr)
+        return {
+          count,
+          userdata: count > 0 ? Number(view.getBigUint64(outPtr, true)) : 0,
+          waits,
+          watchSeqAfter: Atomics.load(ctrl, watchSeqIndex),
+          watchSeqBefore: watchBefore,
+          kickArmedAfter: Atomics.load(ctrl, WORD_WATCH_KICK_ARMED),
+        }
+      } finally {
+        e.fs.watches!.close(watchId)
       }
     }
     case "fdKind":
